@@ -1,0 +1,7 @@
+exp_type: fixtime
+exp_name: fixtime_debug
+
+defaults:
+ - model: mlp
+ - default
+ - _self_

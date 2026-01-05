@@ -1,0 +1,16 @@
+# experiment management
+hydra-core
+pytest
+pre-commit>=3.7
+tqdm
+
+# standard science stack
+numpy
+matplotlib
+
+# deep learning
+torch>=2.0.0
+
+# project-specific
+madevent7
+torchquad

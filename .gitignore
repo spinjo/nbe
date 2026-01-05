@@ -1,0 +1,16 @@
+# pytest
+.coverage
+.pytest
+.pytest_cache
+
+# Python
+*__pycache__*
+*.egg-info
+*.py[cod]
+*.sh.e*
+*.sh.o*
+
+venv/
+runs/
+notebooks/
+*~
