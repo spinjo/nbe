@@ -10,7 +10,11 @@
 *.sh.e*
 *.sh.o*
 
+# Folders
 venv/
 runs/
 notebooks/
+
+# Others
 *~
+*.md.backup
