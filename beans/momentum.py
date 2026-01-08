@@ -123,7 +123,7 @@ class GammaMixture(MomentumGenerator):
 
         params = params.view(*params.shape[:-1], -1, 3)
         weights = F.softmax(params[..., 0], dim=-1)
-        alpha = params[..., 1].exp() * 3
+        alpha = params[..., 1].exp() * 3  # initialize to Gamma(3,1)
         theta = params[..., 2].exp()
 
         mix = D.Categorical(probs=weights, validate_args=False)

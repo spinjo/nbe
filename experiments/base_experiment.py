@@ -405,13 +405,11 @@ class BaseExperiment:
         )
 
     def _step(self, step):
-        # forward pass
+        self.optimizer.zero_grad()
         loss, metrics = self.batch_loss()
+
         if not torch.isfinite(loss):
             LOGGER.warning(f"Loss is nonfinite (loss={loss}) at iteration {step}")
-
-        # backward pass
-        self.optimizer.zero_grad()
         loss.backward()
 
         grad_norm = (

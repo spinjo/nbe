@@ -40,10 +40,12 @@ class SingleParticleCollisionOperator(CollisionOperator):
         return integral_naive.detach(), std_naive.detach(), integral_grad, std_grad
 
     def _get_collision_operator(self, x, *args, **kwargs):
-        p, prob = self._sample_phase_space(x)
-        Lambda = self._get_Lambda(x, p)
+        p, prob_ys, prob_angles, jac_mapping = self._sample_phase_space(x)
+        prob = prob_ys * prob_angles * jac_mapping
+        llambda = self._get_Lambda(x, p)
         prefactor = self._get_prefactor(x)
-        integrand_naive = prefactor * Lambda / prob
+        matrix_element = self._get_matrix_element(x, p)
+        integrand_naive = prefactor * matrix_element * llambda / prob
 
         # second loss term required for correct gradients
         if self.momentum_importance_sampling:
@@ -55,7 +57,6 @@ class SingleParticleCollisionOperator(CollisionOperator):
             integrand_sampling = 0
 
         integrand = integrand_naive + integrand_sampling
-        integrand, integrand_naive = Lambda, Lambda
         return integrand, integrand_naive
 
     def _sample_phase_space(self, x):
@@ -141,18 +142,22 @@ class SingleParticleCollisionOperator(CollisionOperator):
         ) * self.particle.get_phasespace_factor(x, y4)
 
         # evaluate f1*f2(1 +/- f3)(1 +/- f4) - f3*f4(1 +/- f1)(1 +/- f2)
-        Lambda = (
+        llambda = (
             fwd_phasespace * fwd_statistics * fwd_extra
             - inv_phasespace * inv_statistics * inv_extra
         )
 
         # note: all particles have equal alpha -> this is trivial
         alpha_factors = self.particle.get_alpha(x).unsqueeze(-1) ** 2
-        Lambda *= alpha_factors
-        return Lambda
+        llambda *= alpha_factors
+        return llambda
 
     def _get_prefactor(self, x):
         # is this more complicated? dofs?
+        return 1
+
+    def _get_matrix_element(self, x, p):
+        # simple for now
         return 1
 
 
@@ -172,10 +177,10 @@ class NaiveApproach(SingleParticleCollisionOperator):
         sign = 1 if self.particle.data.is_boson else -1
         fwd_statistics = f1 * f2 * (1 + sign * f3) * (1 + sign * f4)
         inv_statistics = f3 * f4 * (1 + sign * f1) * (1 + sign * f2)
-        Lambda = fwd_statistics - inv_statistics
+        llambda = fwd_statistics - inv_statistics
 
         # play with ways to build the integrand
-        integrand = Lambda / prob_ys
+        integrand = llambda / prob_ys
 
         integral, std = monte_carlo_estimate(integrand)
         self.particle.reset_cache()
