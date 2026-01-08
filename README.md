@@ -34,5 +34,18 @@ Advanced unit tests might follow in other subdirectories of `tests/`
 We use hydra for config management. More information will follow once we have proper experiments.
 
 ```bash
-python run.py -cn fixtime
+python run.py
+```
+
+Many options can be controlled via the command line. The `config/` files serve as a living reference for the options. For example:
+
+```bash
+python run.py \
+	save=true \
+	training.iterations=42 \
+	physics.approach=naive \
+	training.heteroscedastic=false \
+	particle0.alpha_type=number_density \
+	particle0.generator_type=gamma \
+	particle0.net_momentum.hidden_layers=3
 ```
