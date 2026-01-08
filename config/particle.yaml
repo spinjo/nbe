@@ -6,8 +6,8 @@ data:
  mass: 0.0
  dofs: 1
 
-alpha_type: phasespace_factor
-generator_type: gamma
+alpha_type: number_density
+generator_type: rejection
 integrator_kwargs:
   approach: trapezoid
   N: 1000
