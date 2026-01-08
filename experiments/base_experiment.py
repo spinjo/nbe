@@ -12,6 +12,8 @@ import torch
 import torch.distributed as dist
 from hydra.utils import instantiate
 from omegaconf import OmegaConf, errors, open_dict
+from torchquad import set_log_level
+from tqdm.auto import tqdm
 
 import experiments.logger as logger_module
 from experiments.logger import FORMATTER, LOGGER, MEMORY_HANDLER, RankFilter
@@ -133,9 +135,9 @@ class BaseExperiment:
 
         if not self.warm_start:
             if self.cfg.run_name is None:
-                modelname = self.cfg.model._target_.rsplit(".", 1)[-1]
+                expname = self.cfg.exp_type
                 rnd_number = np.random.randint(low=0, high=9999)
-                run_name = f"{modelname}_{rnd_number:04}"
+                run_name = f"{expname}_{rnd_number:04}"
             else:
                 run_name = self.cfg.run_name
 
@@ -197,6 +199,7 @@ class BaseExperiment:
         for name, other_logger in logging.root.manager.loggerDict.items():
             if "main" not in name:
                 other_logger.level = logging.WARNING
+        set_log_level("WARNING")
 
         if logger_module.LOGGING_INITIALIZED:
             LOGGER.info("Logger already initialized")
@@ -338,21 +341,30 @@ class BaseExperiment:
         LOGGER.info(
             f"Starting to train for {self.cfg.training.iterations} iterations "
             f"using early stopping with patience {self.cfg.training.es_patience} "
-            f"while validating every {self.cfg.training.validate_every_n_steps} iterations"
+            f"while validating every {self.cfg.training.validate_interval} iterations"
         )
         self.training_start_time = time.time()
         self.training_start_time_corrected = time.time()  # reset at first iteration
         train_time, val_time = 0.0, 0.0
 
-        for step in range(self.cfg.training.iterations):
+        for step in (
+            pbar := tqdm(
+                range(self.cfg.training.iterations),
+                total=self.cfg.training.iterations,
+                dynamic_ncols=True,
+                leave=True,
+                desc="",
+            )
+        ):
             # training
             self.model.train()
             t0 = time.time()
-            self._step(step)
+            loss = self._step(step)
+            pbar.set_description(f"Loss = {loss:8>.2e}")
             train_time += time.time() - t0
 
             # validation (and early stopping)
-            if (step + 1) % self.cfg.training.validate_every_n_steps == 0:
+            if (step + 1) % self.cfg.training.validate_interval == 0:
                 t0 = time.time()
                 val_loss = self.validate(step)
                 val_time += time.time() - t0
@@ -373,7 +385,7 @@ class BaseExperiment:
             dt = time.time() - self.training_start_time
             if (
                 step in [9, 99, 999, 9999, 99999]
-                or (step + 1) % self.cfg.training.validate_every_n_steps == 0
+                or (step + 1) % self.cfg.training.validate_interval == 0
             ):
                 dt_corrected = time.time() - self.training_start_time_corrected
                 dt_estimate = dt_corrected * self.cfg.training.iterations / (step + 1)
@@ -434,6 +446,8 @@ class BaseExperiment:
         self.grad_norm_train.append(grad_norm)
         for key, value in metrics.items():
             self.train_metrics[key].append(value.cpu().item())
+
+        return loss.detach().item()
 
     @torch.no_grad()
     def validate(self, step):

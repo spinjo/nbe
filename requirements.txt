@@ -7,6 +7,7 @@ tqdm
 # standard science stack
 numpy
 matplotlib
+scipy
 
 # deep learning
 torch>=2.0.0
