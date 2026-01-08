@@ -1,7 +1,22 @@
 exp_type: fixtime
 exp_name: fixtime_debug
 
+physics:
+  approach: naive
+  freeze_alpha: true
+  momentum_importance_sampling: false
+
+training:
+ batchsize: 1
+ nsamples: 1000
+ heteroscedastic: false
+
+particles:
+ _target_: torch.nn.ModuleList
+ modules:
+  - ${particle0}
+
 defaults:
- - model: mlp
+ - particle@particle0
  - default
  - _self_

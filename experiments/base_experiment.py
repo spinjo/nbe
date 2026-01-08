@@ -55,7 +55,8 @@ class BaseExperiment:
     def full_run(self):
         t0 = time.time()
 
-        self.init_model()
+        self.init_particles()
+        self.init_physics()
 
         # save config
         self._save_config("config.yaml")
@@ -65,7 +66,7 @@ class BaseExperiment:
             self._init_optimizer()
             self._init_scheduler()
             self.train()
-            self._save_model()
+            self._save_state()
 
         if self.cfg.evaluate:
             self.evaluate()
@@ -85,35 +86,35 @@ class BaseExperiment:
             f"Finished experiment {self.cfg.exp_name}/{self.cfg.run_name} after {dt / 60:.2f}min = {dt / 60**2:.2f}h"
         )
 
-    def init_model(self):
-        # initialize model
-        self.model = instantiate(self.cfg.model)
-        num_parameters = sum(p.numel() for p in self.model.parameters() if p.requires_grad)
-        LOGGER.info(
-            f"Instantiated model {type(self.model).__name__} with {num_parameters} learnable parameters"
-        )
+    def init_particles(self):
+        # initialize particles
+        self.particles = instantiate(self.cfg.particles)
+        num_parameters = sum(p.numel() for p in self.particles.parameters() if p.requires_grad)
+        LOGGER.info(f"Instantiated particle list with {num_parameters} learnable parameters")
 
-        # load existing model if specified
+        # load existing particles if specified
         if self.warm_start:
-            model_path = os.path.join(
-                self.cfg.run_dir, "models", f"model_run{self.cfg.warm_start_idx}.pt"
+            state_path = os.path.join(
+                self.cfg.run_dir, "state", f"state_run{self.cfg.warm_start_idx}.pt"
             )
             try:
-                state_dict = torch.load(model_path, map_location="cpu", weights_only=False)["model"]
-                LOGGER.info(f"Loading model from {model_path}")
-                self.model.load_state_dict(state_dict)
+                state_dict = torch.load(state_path, map_location="cpu", weights_only=False)[
+                    "particles"
+                ]
+                LOGGER.info(f"Loading particles from {state_path}")
+                self.particles.load_state_dict(state_dict)
                 if self.ema is not None:
-                    LOGGER.info(f"Loading EMA from {model_path}")
-                    state_dict = torch.load(model_path, map_location="cpu", weights_only=False)[
+                    LOGGER.info(f"Loading EMA from {state_path}")
+                    state_dict = torch.load(state_path, map_location="cpu", weights_only=False)[
                         "ema"
                     ]
                     self.ema.load_state_dict(state_dict)
             except FileNotFoundError as err:
-                raise ValueError(f"Cannot load model from {model_path}") from err
+                raise ValueError(f"Cannot load particles from {state_path}") from err
 
         if self.world_size > 1:
-            self.model = torch.nn.parallel.DistributedDataParallel(
-                self.model,
+            self.particles = torch.nn.parallel.DistributedDataParallel(
+                self.particles,
                 device_ids=[self.rank],
                 output_device=self.rank,
                 broadcast_buffers=False,
@@ -250,7 +251,7 @@ class BaseExperiment:
 
     def _init_optimizer(self, param_groups=None):
         if param_groups is None:
-            param_groups = self.model.parameters()
+            param_groups = self.particles.parameters()
 
         if self.cfg.training.optimizer == "Adam":
             self.optimizer = torch.optim.Adam(
@@ -357,7 +358,7 @@ class BaseExperiment:
             )
         ):
             # training
-            self.model.train()
+            self.particles.train()
             t0 = time.time()
             loss = self._step(step)
             pbar.set_description(f"Loss = {loss:8>.2e}")
@@ -415,7 +416,7 @@ class BaseExperiment:
 
         grad_norm = (
             torch.nn.utils.clip_grad_norm_(
-                self.model.parameters(),
+                self.particles.parameters(),
                 float("inf"),
             )
             .detach()
@@ -425,7 +426,7 @@ class BaseExperiment:
         if self.cfg.training.clip_grad_norm is not None:
             grad_norm = (
                 torch.nn.utils.clip_grad_norm_(
-                    self.model.parameters(),
+                    self.particles.parameters(),
                     self.cfg.training.clip_grad_norm,
                 )
                 .detach()
@@ -454,7 +455,7 @@ class BaseExperiment:
         losses = []
         metrics = self._init_metrics()
 
-        self.model.eval()
+        self.particles.eval()
         for _ in range(self.cfg.training.validation_batches):
             loss, metric = self.batch_loss()
 
@@ -482,22 +483,25 @@ class BaseExperiment:
         with open(config_filename, "w", encoding="utf-8") as file:
             file.write(OmegaConf.to_yaml(self.cfg))
 
-    def _save_model(self, filename=None):
+    def _save_state(self, filename=None):
         if not self.cfg.save:
             return
 
         if filename is None:
-            filename = f"model_run{self.cfg.run_idx}.pt"
-        model_path = os.path.join(self.cfg.run_dir, "models", filename)
-        LOGGER.debug(f"Saving model at {model_path}")
+            filename = f"state_run{self.cfg.run_idx}.pt"
+        state_path = os.path.join(self.cfg.run_dir, "states", filename)
+        LOGGER.debug(f"Saving state at {state_path}")
         torch.save(
             {
-                "model": self.model.state_dict(),
+                "particles": self.particles.state_dict(),
                 "optimizer": self.optimizer.state_dict(),
                 "scheduler": (self.scheduler.state_dict() if self.scheduler is not None else None),
             },
-            model_path,
+            state_path,
         )
+
+    def init_physics():
+        pass
 
     @torch.no_grad()
     def evaluate(self):

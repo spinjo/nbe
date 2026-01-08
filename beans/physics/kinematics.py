@@ -1,0 +1,53 @@
+import torch
+
+
+def restframe_boost(p, eps=1e-10):
+    beta = p[..., 1:] / p[..., [0]]
+    beta2 = (beta**2).sum(dim=-1, keepdim=True)
+    gamma = torch.rsqrt(torch.clamp_min(1 - beta2, min=eps))
+    boost = -gamma * beta
+
+    eye3 = torch.eye(3, device=p.device, dtype=p.dtype)
+    eye3 = eye3.reshape(*(1,) * len(p.shape[:-1]), 3, 3).expand(*p.shape[:-1], 3, 3)
+    scale = (gamma - 1) / torch.clamp_min(beta2, min=eps)
+    outer = beta.unsqueeze(-1) * beta.unsqueeze(-2)
+    rot = eye3 + scale.unsqueeze(-1) * outer
+
+    row0 = torch.cat((gamma, boost), dim=-1)
+    lower = torch.cat((boost.unsqueeze(-1), rot), dim=-1)
+    trafo = torch.cat((row0.unsqueeze(-2), lower), dim=-2)
+    return trafo
+
+
+def trafo_to_z_axis(p1, p2):
+    boost = restframe_boost(p1 + p2)
+
+    p1_3 = torch.einsum("...ij,...j->...i", boost, p1)[..., 1:]
+    kx, ky, kz = p1_3.unbind(dim=-1)
+    k = p1_3.norm(dim=-1)
+    kT = (kx**2 + ky**2).sqrt()
+    c = kz / k
+
+    zeros = torch.zeros_like(c)
+    ones = torch.ones_like(c)
+    rotation = torch.stack(
+        [
+            torch.stack([ones, zeros, zeros, zeros], dim=-1),
+            torch.stack(
+                [zeros, c + (1 - c) * ky**2 / kT**2, -(1 - c) * kx * ky / kT**2, -kx / k], dim=-1
+            ),
+            torch.stack(
+                [zeros, -(1 - c) * kx * ky / kT**2, c + (1 - c) * kx**2 / kT**2, -ky / k], dim=-1
+            ),
+            torch.stack([zeros, kx / k, ky / k, c], dim=-1),
+        ],
+        dim=-2,
+    )
+
+    trafo = torch.einsum("...ij,...jk->...ik", rotation, boost)
+
+    signature = torch.tensor([1, -1, -1, -1], device=p1.device, dtype=p1.dtype)
+    g = torch.diag(signature).view(1, 4, 4)
+    trafo_inv = g @ trafo.transpose(-1, -2) @ g
+
+    return trafo, trafo_inv

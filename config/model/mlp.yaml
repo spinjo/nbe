@@ -1,8 +1,0 @@
-_target_: beans.networks.mlp.MLP
-
-in_channels: 2
-out_channels: 1
-
-hidden_channels: 32
-hidden_layers: 3
-dropout_prob: null
