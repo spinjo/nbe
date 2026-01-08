@@ -178,7 +178,7 @@ class BaseExperiment:
         if run_dir.exists() and not self.warm_start:
             raise ValueError(f"Experiment in directory {self.cfg.run_dir} alredy exists. Aborting.")
         os.makedirs(run_dir, exist_ok=True)
-        os.makedirs(os.path.join(run_dir, "models"), exist_ok=True)
+        os.makedirs(os.path.join(run_dir, "states"), exist_ok=True)
 
         # save source
         if self.cfg.save_source:
@@ -279,17 +279,17 @@ class BaseExperiment:
 
         # load existing optimizer if specified
         if self.warm_start:
-            model_path = os.path.join(
-                self.cfg.run_dir, "models", f"model_run{self.cfg.warm_start_idx}.pt"
+            state_path = os.path.join(
+                self.cfg.run_dir, "states", f"model_run{self.cfg.warm_start_idx}.pt"
             )
             try:
-                state_dict = torch.load(model_path, map_location="cpu", weights_only=False)[
+                state_dict = torch.load(state_path, map_location="cpu", weights_only=False)[
                     "optimizer"
                 ]
-                LOGGER.info(f"Loading optimizer from {model_path}")
+                LOGGER.info(f"Loading optimizer from {state_path}")
                 self.optimizer.load_state_dict(state_dict)
             except FileNotFoundError as err:
-                raise ValueError(f"Cannot load optimizer from {model_path}") from err
+                raise ValueError(f"Cannot load optimizer from {state_path}") from err
 
     def _init_scheduler(self):
         if self.cfg.training.scheduler is None:
@@ -305,17 +305,17 @@ class BaseExperiment:
 
         # load existing scheduler if specified
         if self.warm_start and self.scheduler is not None:
-            model_path = os.path.join(
-                self.cfg.run_dir, "models", f"model_run{self.cfg.warm_start_idx}.pt"
+            state_path = os.path.join(
+                self.cfg.run_dir, "states", f"model_run{self.cfg.warm_start_idx}.pt"
             )
             try:
-                state_dict = torch.load(model_path, map_location="cpu", weights_only=False)[
+                state_dict = torch.load(state_path, map_location="cpu", weights_only=False)[
                     "scheduler"
                 ]
-                LOGGER.info(f"Loading scheduler from {model_path}")
+                LOGGER.info(f"Loading scheduler from {state_path}")
                 self.scheduler.load_state_dict(state_dict)
             except FileNotFoundError as err:
-                raise ValueError(f"Cannot load scheduler from {model_path}") from err
+                raise ValueError(f"Cannot load scheduler from {state_path}") from err
 
     def train(self):
         # performance metrics
