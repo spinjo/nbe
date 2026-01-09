@@ -65,8 +65,8 @@ class SingleParticleCollisionOperator(CollisionOperator):
             y1, prob_y1 = self.particle.sample_momentum(x, nsamples=self.nsamples)
             y2, prob_y2 = self.particle.sample_momentum(x, nsamples=self.nsamples)
         else:
-            y1 = self.momentum_generator.sample((x.shape[0], self.nsamples))
-            y2 = self.momentum_generator.sample((x.shape[0], self.nsamples))
+            y1 = self.momentum_generator.sample((x.shape[0], self.nsamples)).to(x.device)
+            y2 = self.momentum_generator.sample((x.shape[0], self.nsamples)).to(x.device)
             prob_y1 = self.momentum_generator.log_prob(y1).exp()
             prob_y2 = self.momentum_generator.log_prob(y2).exp()
             y1, y2 = y1.squeeze(-1), y2.squeeze(-1)
@@ -93,7 +93,7 @@ class SingleParticleCollisionOperator(CollisionOperator):
         s = p_in[..., 0] ** 2 - p_in[..., 1:].square().sum(dim=-1)
         e_cm = s.sqrt()
         masses = [self.particle.get_mass(x).unsqueeze(-1).expand(*s.shape)] * 2
-        r1, r2 = torch.rand((*s.shape, 2), dtype=x.dtype).unbind(dim=-1)
+        r1, r2 = torch.rand((*s.shape, 2), device=x.device).unbind(dim=-1)
         inputs = [r1, r2, e_cm, *masses]
         inputs = [x.reshape(-1) for x in inputs]
         p, jac_mapping = self.mapping.map_forward(inputs)
