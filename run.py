@@ -13,10 +13,10 @@ from experiments.fixtime.experiment import FixTimeExperiment
 
 @hydra.main(config_path="config", config_name="fixtime", version_base=None)
 def main(cfg):
-    if cfg.device_count:
-        world_size = cfg.device_count
-    elif torch.cuda.is_available():
+    if torch.cuda.is_available() and cfg.gpus == -1:
         world_size = torch.cuda.device_count()
+    elif torch.cuda.is_available() and cfg.gpus >= 1:
+        world_size = cfg.gpus
     else:
         world_size = 1
 

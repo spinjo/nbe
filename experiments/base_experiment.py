@@ -239,7 +239,13 @@ class BaseExperiment:
         LOGGER.debug("Logger initialized")
 
     def _init_backend(self):
-        self.device = torch.device("cuda") if torch.cuda.is_available() and self.cfg.device_count!=0 else torch.device("cpu")
+        self.device = (
+            torch.device("cuda")
+            if torch.cuda.is_available() and self.cfg.gpus != 0
+            else torch.device("cpu")
+        )
+        if self.device == torch.device("cuda"):
+            enable_cuda()
         LOGGER.info(f"Using device {self.device}; see {self.world_size} GPUs in total")
 
         self.dtype = torch.float64 if self.cfg.use_float64 else torch.float32
