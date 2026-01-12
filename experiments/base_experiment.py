@@ -12,7 +12,7 @@ import torch
 import torch.distributed as dist
 from hydra.utils import instantiate
 from omegaconf import OmegaConf, errors, open_dict
-from torchquad import set_log_level
+from torchquad import enable_cuda, set_log_level
 from tqdm.auto import tqdm
 
 import experiments.logger as logger_module

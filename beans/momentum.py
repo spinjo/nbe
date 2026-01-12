@@ -9,10 +9,11 @@ from scipy.special import zeta
 from torchquad import Boole, GaussLegendre, Simpson, Trapezoid
 
 
-class MomentumGenerator:
+class MomentumGenerator(torch.nn.Module):
     """Abstract base class for momentum generative models."""
 
     def __init__(self, data, *args, **kwargs):
+        super().__init__()
         self.data = data
 
     def sample(self, x, *args, nsamples=1, **kwargs):
