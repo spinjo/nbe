@@ -47,7 +47,7 @@ def plot_2d(
         ax.set_yscale("log")
     for x, y, label in zip(xs, ys, labels, strict=True):
         ax.plot(x, y, label=label)
-    ax.text(0.95, 0.95, title, transform=ax.transAxes)
+    ax.text(0.95, 0.95, title, transform=ax.transAxes, ha="right", va="top")
     ax.set_xlabel(xlabel)
     ax.set_ylabel(ylabel)
     ax.legend(frameon=False, loc=2)
