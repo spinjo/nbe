@@ -60,7 +60,7 @@ class SingleParticleCollisionOperator(CollisionOperator):
         return integrand, integrand_naive
 
     def _sample_phase_space(self, x):
-        # generate initial state in the lab frame
+        # generate initial state (in the lab frame)
         if self.momentum_importance_sampling:
             y1, prob_y1 = self.particle.sample_momentum(x, nsamples=self.nsamples)
             y2, prob_y2 = self.particle.sample_momentum(x, nsamples=self.nsamples)
@@ -72,11 +72,12 @@ class SingleParticleCollisionOperator(CollisionOperator):
             y1, y2 = y1.squeeze(-1), y2.squeeze(-1)
             prob_y1, prob_y2 = prob_y1.squeeze(-1), prob_y2.squeeze(-1)
         prob_ys = prob_y1 * prob_y2
-        prob_angles = 1 / (2 * torch.pi) ** 2 * 1 / torch.pi**2
         phi1 = torch.rand_like(y1) * 2 * torch.pi
         phi2 = torch.rand_like(y2) * 2 * torch.pi
-        theta1 = torch.rand_like(y1) * torch.pi
-        theta2 = torch.rand_like(y2) * torch.pi
+        theta1 = torch.arccos(2 * torch.rand_like(y1) - 1)
+        theta2 = torch.arccos(2 * torch.rand_like(y2) - 1)
+        inv_prob_angles = (2 * torch.pi) ** 2 * torch.pi**2 * theta1.sin() * theta2.sin()
+        prob_angles = 1 / inv_prob_angles
         E1 = self.particle.get_energy(x, y1)
         E2 = self.particle.get_energy(x, y2)
         p1 = torch.stack(
