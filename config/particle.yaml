@@ -6,8 +6,8 @@ data:
  mass: 0.0
  dofs: 1
 
-alpha_type: number_density
-generator_type: rejection
+alpha: number_density
+generator: rejection
 integrator_kwargs:
   approach: trapezoid
   N: 1000

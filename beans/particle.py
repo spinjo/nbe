@@ -1,4 +1,4 @@
-""""""
+"""Parametrization of particle properties."""
 
 import math
 
@@ -9,8 +9,8 @@ from beans.momentum import (
     BetaMixture,
     EquilibriumRejectionSampler,
     GammaMixture,
-    MomentumIntegrator,
-    MomentumParametrization,
+    Integrator,
+    Parametrization,
     RejectionSampler,
 )
 
@@ -22,8 +22,8 @@ class Particle(nn.Module):
         net_momentum,
         data,
         *args,
-        alpha_type="phasespace_factor",
-        generator_type="gamma",
+        alpha="phasespace_factor",
+        generator="gamma",
         integrator_kwargs={},
         parametrization_kwargs={},
         generator_kwargs={},
@@ -33,47 +33,47 @@ class Particle(nn.Module):
         self.data = data
         self.net_alpha = net_alpha
 
-        self.alpha_type = alpha_type
-        self.param = MomentumParametrization(**parametrization_kwargs)
-        self.momentum_integrator = MomentumIntegrator(**integrator_kwargs)
+        self.alpha = alpha
+        self.param = Parametrization(**parametrization_kwargs)
+        self.integrator = Integrator(**integrator_kwargs)
 
         general_kwargs = dict(net=net_momentum, data=data)
         function_kwargs = dict(
             get_alpha=self.get_alpha,
             get_number_density=self.get_number_density,
             get_alpha_coefficient=self._get_alpha_coefficient,
-            alpha_type=self.alpha_type,
+            alpha=self.alpha,
         )
-        if generator_type == "beta":
-            self.momentum_generator = BetaMixture(
+        if generator == "beta":
+            self.generator = BetaMixture(
                 **general_kwargs,
                 **function_kwargs,
                 **generator_kwargs,
                 parametrization_kwargs=parametrization_kwargs,
             )
-        elif generator_type == "gamma":
-            self.momentum_generator = GammaMixture(
+        elif generator == "gamma":
+            self.generator = GammaMixture(
                 **general_kwargs,
                 **function_kwargs,
                 **generator_kwargs,
             )
-        elif generator_type == "rejection":
-            self.momentum_generator = RejectionSampler(
+        elif generator == "rejection":
+            self.generator = RejectionSampler(
                 **general_kwargs,
                 **function_kwargs,
                 **generator_kwargs,
             )
-        elif generator_type == "equilibrium_rejection":
-            self.momentum_generator = EquilibriumRejectionSampler(
+        elif generator == "equilibrium_rejection":
+            self.generator = EquilibriumRejectionSampler(
                 **general_kwargs,
                 **function_kwargs,
                 **generator_kwargs,
             )
         else:
-            raise ValueError(f"Unknown generator type {generator_type}")
+            raise ValueError(f"Unknown generator type {generator}")
 
     def reset_cache(self):
-        self.momentum_generator.reset_cache()
+        self.generator.reset_cache()
 
     def get_mass(self, x):
         return x * self.data.mass
@@ -106,8 +106,8 @@ class Particle(nn.Module):
     def _get_global_quantity(self, quantity, x, *args, **kwargs):
         alpha = self.get_alpha(x, *args, **kwargs)
 
-        if quantity == self.alpha_type:
-            # integrand is trivial because its just int dy p(x,y) = 1
+        if quantity == self.alpha:
+            # integrand is trivial int dy p(x,y) = 1
             effective_coefficient = 1
 
         else:
@@ -118,16 +118,16 @@ class Particle(nn.Module):
 
                 y_local = y_local.repeat(x.shape[0], 1)
                 alpha_coefficient = self._get_alpha_coefficient(
-                    self.alpha_type, x, y_local, *args, **kwargs
+                    self.alpha, x, y_local, *args, **kwargs
                 )
                 quantity_coefficient = self._get_alpha_coefficient(
                     quantity, x, y_local, *args, **kwargs
                 )
                 coefficient = alpha_coefficient / quantity_coefficient
-                prob = self.get_probability_density(x, y_local, *args, **kwargs)
+                prob = self.get_prob(x, y_local, *args, **kwargs)
                 return jacobian * prob * coefficient
 
-            effective_coefficient = self.momentum_integrator.integrate(func)
+            effective_coefficient = self.integrator.integrate(func)
 
         return alpha * effective_coefficient
 
@@ -138,26 +138,26 @@ class Particle(nn.Module):
         return self._get_global_quantity("energy_density", *args, **kwargs)
 
     def get_phasespace_factor(self, x, y, *args, **kwargs):
-        if self.alpha_type == "phasespace_factor":
+        if self.alpha == "phasespace_factor":
             return torch.ones_like(y)
         else:
-            coefficient = self._get_alpha_coefficient(self.alpha_type, x, y, *args, **kwargs)
+            coefficient = self._get_alpha_coefficient(self.alpha, x, y, *args, **kwargs)
             energy = self.get_energy(x, y)
             return coefficient * y**2 / energy
 
-    def sample_momentum(self, x, *args, nsamples=1, **kwargs):
-        return self.momentum_generator.sample(x, *args, nsamples=nsamples, **kwargs)
+    def sample_momentum(self, x, nsamples, *args, **kwargs):
+        return self.generator.sample(x, *args, nsamples=nsamples, **kwargs)
 
     def get_log_prob(self, x, y, *args, **kwargs):
-        return self.momentum_generator.log_prob(x, y, *args, **kwargs)
+        return self.generator.log_prob(x, y, *args, **kwargs)
 
-    def get_probability_density(self, x, y, *args, **kwargs):
+    def get_prob(self, x, y, *args, **kwargs):
         return self.get_log_prob(x, y, *args, **kwargs).exp()
 
-    def get_distribution_function(self, x, y, *args, **kwargs):
+    def get_f(self, x, y, *args, **kwargs):
         alpha = self.get_alpha(x, *args, **kwargs).unsqueeze(-1)
-        prob = self.get_probability_density(x, y, *args, **kwargs)
-        alpha_coefficient = self._get_alpha_coefficient(self.alpha_type, x, y, *args, **kwargs)
+        prob = self.get_prob(x, y, *args, **kwargs)
+        alpha_coefficient = self._get_alpha_coefficient(self.alpha, x, y, *args, **kwargs)
         f = alpha * prob * alpha_coefficient
         return f
 

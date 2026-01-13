@@ -4,13 +4,14 @@ import math
 
 import torch
 from scipy.special import zeta
+from torch import nn
 
-from beans.utils.utils import Loss
+from beans.utils.utils import HeteroscedasticLoss
 from experiments.base_experiment import BaseExperiment
-from experiments.fixtime.collision import NaiveApproach, SingleParticleCollisionOperator
+from experiments.detbal.collision import NaiveApproach, SingleParticleCollisionOperator
 
 
-class FixTimeExperiment(BaseExperiment):
+class DetailedBalanceExperiment(BaseExperiment):
     def init_physics(self):
         kwargs = dict(particle=self.particles[0], nsamples=self.cfg.training.nsamples)
         if self.cfg.physics.approach == "full":
@@ -25,7 +26,7 @@ class FixTimeExperiment(BaseExperiment):
         if self.cfg.physics.freeze_alpha:
             self.particles[0].net_alpha.requires_grad_(False)
 
-        self.loss_fn = Loss(heteroscedastic=self.cfg.training.heteroscedastic)
+        self.loss_fn = HeteroscedasticLoss() if self.cfg.training.heteroscedastic else nn.MSELoss()
 
     def batch_loss(self):
         # placeholder
@@ -44,7 +45,7 @@ class FixTimeExperiment(BaseExperiment):
         if True:
             x = self.get_x(1)
             y = 10 ** torch.linspace(-2, 2, 100000).unsqueeze(0)
-            prob = self.particles[0].get_probability_density(x, y)
+            prob = self.particles[0].get_prob(x, y)
             y, prob = y.squeeze(), prob.squeeze()
 
             n = self.particles[0].get_number_density(x)
@@ -54,7 +55,7 @@ class FixTimeExperiment(BaseExperiment):
 
             u = torch.linspace(1e-5, 1 - 1e-5, 100000).unsqueeze(0)
             y0 = self.particles[0].param.u_to_y(u)
-            prob_y = self.particles[0].get_probability_density(x, y0)
+            prob_y = self.particles[0].get_prob(x, y0)
             prob_u = prob_y * self.particles[0].param.dy_du(y=y0)
             u1 = self.particles[0].param.y_to_u(y)
             prob_u_true = prob_true * self.particles[0].param.dy_du(y=y)

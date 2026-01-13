@@ -11,21 +11,14 @@ def monte_carlo_estimate(integrand):
     return integral, std
 
 
-class Loss(nn.MSELoss):
-    def __init__(self, heteroscedastic=False, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.heteroscedastic = heteroscedastic
-
+class HeteroscedasticLoss(nn.MSELoss):
     def forward(self, input, input_std, target=None, eps=None):
         if target is None:
             target = torch.zeros_like(input)
 
-        if self.heteroscedastic:
-            eps = torch.finfo(input.dtype).eps if eps is None else eps
-            input_std = input_std.clamp(min=eps)
-            loss = ((input - target) ** 2) / (2 * input_std**2) + input_std.log()
-            loss = loss.mean()
-        else:
-            loss = (input - target).square().mean()
+        eps = torch.finfo(input.dtype).eps if eps is None else eps
+        input_std = input_std.clamp(min=eps)
 
-        return loss
+        # - log prob_normal(input-target, input_std)
+        loss = ((input - target) ** 2) / (2 * input_std**2) + input_std.log()
+        return loss.mean()

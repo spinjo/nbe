@@ -1,10 +1,10 @@
-exp_type: fixtime
-exp_name: fixtime_debug
+exp_type: detbal
+exp_name: detbal_debug
 
 physics:
-  approach: naive
-  freeze_alpha: true
-  momentum_importance_sampling: false
+ approach: naive
+ freeze_alpha: true
+ momentum_importance_sampling: false
 
 training:
  batchsize: 1

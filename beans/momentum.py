@@ -9,14 +9,14 @@ from scipy.special import zeta
 from torchquad import Boole, GaussLegendre, Simpson, Trapezoid
 
 
-class MomentumGenerator(torch.nn.Module):
+class Generator(torch.nn.Module):
     """Abstract base class for momentum generative models."""
 
     def __init__(self, data, *args, **kwargs):
         super().__init__()
         self.data = data
 
-    def sample(self, x, *args, nsamples=1, **kwargs):
+    def sample(self, x, nsamples, *args, **kwargs):
         raise NotImplementedError
 
     def log_prob(self, x, y, *args, **kwargs):
@@ -26,7 +26,7 @@ class MomentumGenerator(torch.nn.Module):
         pass
 
 
-class BetaMixture(MomentumGenerator):
+class BetaMixture(Generator):
     """Momentum generation with a mixture of Beta distributions.
     Fast, stable and expressive, but does not support fermions."""
 
@@ -36,16 +36,13 @@ class BetaMixture(MomentumGenerator):
 
         assert self.data.is_boson, "BetaMixture only supports bosons."
         self.get_alpha = get_alpha
-        self.eps = torch.finfo(torch.get_default_dtype()).eps
 
-        self.param = MomentumParametrization(**parametrization_kwargs)
+        self.param = Parametrization(**parametrization_kwargs)
 
     def log_prob(self, x, y, *args, **kwargs):
-        u = self.param.y_to_u(y)
-
-        u = u.clamp(self.eps, 1 - self.eps)
-        u = u.transpose(0, 1)
         distribution = self._get_distribution(x, *args, **kwargs)
+
+        u = self.param.y_to_u(y).transpose(0, 1)
         logprob = distribution.log_prob(u)
         logprob = logprob.transpose(0, 1)
 
@@ -53,13 +50,12 @@ class BetaMixture(MomentumGenerator):
         logprob = logprob + jac.log()
         return logprob
 
-    def sample(self, x, *args, nsamples=1, **kwargs):
+    def sample(self, x, nsamples, *args, **kwargs):
         distribution = self._get_distribution(x, *args, **kwargs)
+
         u = distribution.sample((nsamples,))
-        u = u.clamp(self.eps, 1 - self.eps)
         prob = distribution.log_prob(u).exp()
-        u = u.transpose(0, 1)
-        prob = prob.transpose(0, 1)
+        u, prob = u.transpose(0, 1), prob.transpose(0, 1)
 
         y = self.param.u_to_y(u)
         jac = self.param.dy_du(y=y)
@@ -85,7 +81,7 @@ class BetaMixture(MomentumGenerator):
         return distribution
 
 
-class GammaMixture(MomentumGenerator):
+class GammaMixture(Generator):
     """Momentum generation with a mixture of Beta distributions.
     Fast, stable and expressive, but does not support fermions."""
 
@@ -98,26 +94,24 @@ class GammaMixture(MomentumGenerator):
         self.eps = torch.finfo(torch.get_default_dtype()).eps
 
     def log_prob(self, x, y, *args, **kwargs):
-        y = y.clamp(min=self.eps)
-        y = y.transpose(0, 1)
         distribution = self._get_distribution(x, *args, **kwargs)
+
+        y = y.clamp(min=self.eps).transpose(0, 1)
         logprob = distribution.log_prob(y)
         logprob = logprob.transpose(0, 1)
         return logprob
 
-    def sample(self, x, *args, nsamples=1, **kwargs):
+    def sample(self, x, nsamples, *args, **kwargs):
         distribution = self._get_distribution(x, *args, **kwargs)
-        y = distribution.sample((nsamples,))
-        y = y.clamp(min=self.eps)
+
+        y = distribution.sample((nsamples,)).clamp(min=self.eps)
         prob = distribution.log_prob(y).exp()
-        y = y.transpose(0, 1)
-        prob = prob.transpose(0, 1)
+        y, prob = y.transpose(0, 1), prob.transpose(0, 1)
         return y, prob
 
     def _get_distribution(self, x, *args, **kwargs):
         alpha = self.get_alpha(x, *args, **kwargs)
-        logalpha = alpha.log()
-        logx = x.log()
+        logalpha, logx = alpha.log(), x.log()
 
         inputs = torch.stack([logx, logalpha], dim=-1)
         params = self.net(inputs).squeeze(-1)
@@ -133,7 +127,7 @@ class GammaMixture(MomentumGenerator):
         return distribution
 
 
-class RejectionSampler(MomentumGenerator):
+class RejectionSampler(Generator):
     """Momentum generation with rejection sampling.
     The most flexible approach, but requires care to run efficiently.
     We will eventually need this for fermions."""
@@ -154,8 +148,8 @@ class RejectionSampler(MomentumGenerator):
         if not self.data.is_boson:
             raise NotImplementedError("Fermion stuff to be done.")
 
-        self.param = MomentumParametrization(**parametrization_kwargs)
-        self.integrator = MomentumIntegrator(**integrator_kwargs)
+        self.param = Parametrization(**parametrization_kwargs)
+        self.integrator = Integrator(**integrator_kwargs)
 
         # cache x-dependent norm, because it is expensive to compute
         self.cache_norm = None
@@ -187,7 +181,7 @@ class RejectionSampler(MomentumGenerator):
         logprob_y = logprob_u + jacobian.log()
         return logprob_y
 
-    def sample(self, x, *args, nsamples=1, **kwargs):
+    def sample(self, x, nsamples, *args, **kwargs):
         raise NotImplementedError("Needed once we do momentum importance sampling.")
 
     def _get_u_grid(self, y):
@@ -213,23 +207,23 @@ class EquilibriumRejectionSampler(RejectionSampler):
         self,
         *args,
         get_alpha,
-        alpha_type,
+        alpha,
         get_number_density,
         get_alpha_coefficient,
         integrator_kwargs=dict(N=1000, eps=None),
         parametrization_kwargs=dict(alpha=2, beta=4),
         **kwargs,
     ):
-        MomentumGenerator.__init__(self, *args, **kwargs)
+        Generator.__init__(self, *args, **kwargs)
 
-        assert self.data.mass == 0
-        assert alpha_type == "number_density"
+        assert self.data.mass == 0.0
+        assert alpha == "number_density"
 
-        self.param = MomentumParametrization(**parametrization_kwargs)
-        self.integrator = MomentumIntegrator(**integrator_kwargs)
+        self.param = Parametrization(**parametrization_kwargs)
+        self.integrator = Integrator(**integrator_kwargs)
 
         self.get_alpha = get_alpha
-        self.alpha_type = alpha_type
+        self.alpha = alpha
         self.get_number_density = get_number_density
         self.get_alpha_coefficient = get_alpha_coefficient
 
@@ -247,29 +241,34 @@ class EquilibriumRejectionSampler(RejectionSampler):
             T = (4 / 3 * math.pi**2 / zeta(3) * n).pow(1 / 3)
             f = 1 / (torch.exp(y / T) + 1)
 
-        alpha_coefficient = self.get_alpha_coefficient(self.alpha_type, x, y, *args, **kwargs)
+        alpha_coefficient = self.get_alpha_coefficient(self.alpha, x, y, *args, **kwargs)
         prob_unnormalized = f / alpha_coefficient
         return prob_unnormalized
 
 
-class MomentumParametrization:
+class Parametrization:
     """Parametrize momentum y in [0, inf] based on u in [0, 1]
     using a parametrized transformation.
 
     The default values for alpha and beta make the probability density in y similar
-    to the fermion/boson equilibrium distributions for uniformly distributed u."""
+    to the fermion/boson equilibrium distributions for uniformly distributed u.
+    """
 
-    def __init__(self, alpha=2.5, beta=2.5):
+    def __init__(self, alpha=2.5, beta=2.5, eps=None):
         assert alpha >= 1
         assert beta > 0
 
         self.alpha = alpha
         self.beta = beta
 
+        self.eps = torch.finfo(torch.get_default_dtype()).eps if eps is None else eps
+
     def y_to_u(self, y):
-        return y**self.alpha / (self.beta**self.alpha + y**self.alpha)
+        u = y**self.alpha / (self.beta**self.alpha + y**self.alpha)
+        return u.clamp(min=self.eps, max=1 - self.eps)
 
     def u_to_y(self, u):
+        u = u.clamp(min=self.eps, max=1 - self.eps)
         return ((u * self.beta**self.alpha) / (1 - u)) ** (1 / self.alpha)
 
     def du_dy(self, y=None, u=None):
@@ -283,7 +282,7 @@ class MomentumParametrization:
         return 1 / self.du_dy(y=y, u=u)
 
 
-class MomentumIntegrator:
+class Integrator:
     def __init__(self, approach="trapezoid", N=1000, eps=1e-5):
         INTEGRATOR_DICT = {
             "trapezoid": Trapezoid,

@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from beans.momentum import MomentumParametrization
+from beans.momentum import Parametrization
 
 
 @pytest.mark.parametrize("alpha", [1.0, 2.0, 3.0, 5.0])
@@ -9,7 +9,7 @@ from beans.momentum import MomentumParametrization
 def test_parametrization(alpha, beta, N=1000):
     torch.set_default_dtype(torch.float64)
 
-    parametrization = MomentumParametrization(alpha=alpha, beta=beta)
+    parametrization = Parametrization(alpha=alpha, beta=beta)
     u = torch.rand(N)
 
     # test invertibility

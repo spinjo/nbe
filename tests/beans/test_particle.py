@@ -21,11 +21,9 @@ class DummyNetWithOneOutput(torch.nn.Module):
 @pytest.mark.parametrize("is_boson", [True])
 @pytest.mark.parametrize("mass", [0.0])
 @pytest.mark.parametrize("dofs", [1])
-@pytest.mark.parametrize("alpha_type", ["phasespace_factor", "energy_density", "number_density"])
-@pytest.mark.parametrize("generator_type", ["beta", "gamma"])
-def test_shapes(
-    is_boson, mass, dofs, alpha_type, generator_type, quantity_name="number_density", N=1
-):
+@pytest.mark.parametrize("alpha", ["phasespace_factor", "energy_density", "number_density"])
+@pytest.mark.parametrize("generator", ["beta", "gamma"])
+def test_shapes(is_boson, mass, dofs, alpha, generator, quantity_name="number_density", N=1):
     torch.set_default_dtype(torch.float64)
     set_log_level("WARNING")
 
@@ -40,8 +38,8 @@ def test_shapes(
         net_alpha=net_alpha,
         net_momentum=net_momentum,
         data=data,
-        alpha_type=alpha_type,
-        generator_type=generator_type,
+        alpha=alpha,
+        generator=generator,
     )
 
     x = torch.tensor([1]).repeat(N)

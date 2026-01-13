@@ -1,6 +1,11 @@
 import torch
 
 
+def get_mass(p):
+    mass2 = p[..., 0].square() - p[..., 1:].square().sum(dim=-1)
+    return mass2.sqrt()
+
+
 def sample_spherical_angles(shape, device=None, dtype=None):
     phi = 2 * torch.pi * torch.rand(shape, device=device, dtype=dtype)
     prob_phi = 1 / (2 * torch.pi)
@@ -17,6 +22,7 @@ def spherical_to_cartesian(r, phi, theta):
 
 
 def restframe_boost(p, eps=1e-10):
+    """Construct boost to rest frame."""
     beta = p[..., 1:] / p[..., [0]]
     beta2 = (beta**2).sum(dim=-1, keepdim=True)
     gamma = torch.rsqrt(torch.clamp_min(1 - beta2, min=eps))
@@ -35,6 +41,8 @@ def restframe_boost(p, eps=1e-10):
 
 
 def trafo_to_z_axis(p1, p2):
+    """Construct transformation to boost two momenta p1, p2 to the rest frame
+    and align with +z and -z."""
     boost = restframe_boost(p1 + p2)
 
     p1_3 = torch.einsum("...ij,...j->...i", boost, p1)[..., 1:]
