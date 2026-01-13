@@ -4,7 +4,11 @@ import torch
 from madevent7 import TPropagatorMapping
 
 from beans.collision import CollisionOperator
-from beans.physics.kinematics import trafo_to_z_axis
+from beans.physics.kinematics import (
+    sample_spherical_angles,
+    spherical_to_cartesian,
+    trafo_to_z_axis,
+)
 from beans.utils.utils import monte_carlo_estimate
 
 
@@ -65,29 +69,21 @@ class SingleParticleCollisionOperator(CollisionOperator):
             y1, prob_y1 = self.particle.sample_momentum(x, nsamples=self.nsamples)
             y2, prob_y2 = self.particle.sample_momentum(x, nsamples=self.nsamples)
         else:
-            y1 = self.momentum_generator.sample((x.shape[0], self.nsamples)).to(x.device)
-            y2 = self.momentum_generator.sample((x.shape[0], self.nsamples)).to(x.device)
+            y1 = self.momentum_generator.sample((x.shape[0], self.nsamples))
+            y2 = self.momentum_generator.sample((x.shape[0], self.nsamples))
+            y1, y2 = y1.to(x.device), y2.to(x.device)
             prob_y1 = self.momentum_generator.log_prob(y1).exp()
             prob_y2 = self.momentum_generator.log_prob(y2).exp()
             y1, y2 = y1.squeeze(-1), y2.squeeze(-1)
             prob_y1, prob_y2 = prob_y1.squeeze(-1), prob_y2.squeeze(-1)
         prob_ys = prob_y1 * prob_y2
-        phi1 = torch.rand_like(y1) * 2 * torch.pi
-        phi2 = torch.rand_like(y2) * 2 * torch.pi
-        theta1 = torch.arccos(2 * torch.rand_like(y1) - 1)
-        theta2 = torch.arccos(2 * torch.rand_like(y2) - 1)
-        inv_prob_angles = (2 * torch.pi) ** 2 * torch.pi**2 * theta1.sin() * theta2.sin()
-        prob_angles = 1 / inv_prob_angles
+        phi1, theta1, prob_angles1 = sample_spherical_angles(y1.shape, y1.device, y1.dtype)
+        phi2, theta2, prob_angles2 = sample_spherical_angles(y2.shape, y2.device, y2.dtype)
+        prob_angles = prob_angles1 * prob_angles2
         E1 = self.particle.get_energy(x, y1)
         E2 = self.particle.get_energy(x, y2)
-        p1 = torch.stack(
-            [E1, y1 * theta1.sin() * phi1.cos(), y1 * theta1.sin() * phi1.sin(), y1 * theta1.cos()],
-            dim=-1,
-        )
-        p2 = torch.stack(
-            [E2, y2 * theta2.sin() * phi2.cos(), y2 * theta2.sin() * phi2.sin(), y2 * theta2.cos()],
-            dim=-1,
-        )
+        p1 = torch.stack([E1, *spherical_to_cartesian(y1, phi1, theta1)], dim=-1)
+        p2 = torch.stack([E2, *spherical_to_cartesian(y2, phi2, theta2)], dim=-1)
 
         # generate final state (in madevent7 frame)
         p_in = p1 + p2

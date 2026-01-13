@@ -1,6 +1,21 @@
 import torch
 
 
+def sample_spherical_angles(shape, device=None, dtype=None):
+    phi = 2 * torch.pi * torch.rand(shape, device=device, dtype=dtype)
+    prob_phi = 1 / (2 * torch.pi)
+
+    u = torch.rand(shape, device=device, dtype=dtype)
+    theta = torch.arccos(2 * u - 1)
+    prob_theta = 1 / (torch.pi * theta.sin())
+    prob = prob_phi * prob_theta
+    return phi, theta, prob
+
+
+def spherical_to_cartesian(r, phi, theta):
+    return r * theta.sin() * phi.cos(), r * theta.sin() * phi.sin(), r * theta.cos()
+
+
 def restframe_boost(p, eps=1e-10):
     beta = p[..., 1:] / p[..., [0]]
     beta2 = (beta**2).sum(dim=-1, keepdim=True)
