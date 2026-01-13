@@ -4,50 +4,52 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 
-def plot_loss(file, losses, lr=None, labels=None, logy=True):
-    if len(losses[1]) == 0:  # catch no-validations case
-        losses = [losses[0]]
-        labels = [labels[0]]
-    labels = [None for _ in range(len(losses))] if labels is None else labels
-    iterations = range(1, len(losses[0]) + 1)
+def plot_training_metric(
+    file, metrics, metric_label, rightmetric=None, rightlabel=None, labels=None, logy=False
+):
+    labels = [None for _ in range(len(metrics))] if labels is None else labels
+    assert len(metrics) == len(labels)
     fig, ax = plt.subplots()
-    for loss, label in zip(losses, labels, strict=False):
-        if len(loss) == len(iterations):
+    for metric, label in zip(metrics, labels, strict=True):
+        iterations = range(1, len(metrics) + 1)
+        if len(metric) == len(iterations):
             its = iterations
+        elif len(metric) > 0:
+            frac = max(len(m) for m in metrics) / len(metric)
+            its = np.arange(1, len(metric) + 1) * frac
         else:
-            frac = len(losses[0]) / len(loss)
-            its = np.arange(1, len(loss) + 1) * frac
-        ax.plot(its, loss, label=label)
+            continue
+        ax.plot(its, metric, label=label)
 
     if logy:
         ax.set_yscale("log")
-    if lr is not None:
+    if rightmetric is not None:
         axright = ax.twinx()
-        axright.plot(iterations, lr, label="learning rate", color="crimson")
-        axright.set_ylabel("Learning rate")
+        iterations = range(1, len(rightmetric) + 1)
+        axright.plot(iterations, rightmetric, color="crimson")
+        axright.set_ylabel(rightlabel)
+    ax.set_ylabel(metric_label)
     ax.set_xlabel("Number of iterations")
-    ax.set_ylabel("Loss")
     ax.legend(frameon=False, loc="upper right")
     fig.savefig(file, format="pdf", bbox_inches="tight")
     plt.close()
 
 
-def plot_metric(file, metrics, metric_label, labels=None, logy=False):
-    labels = [None for _ in range(len(metrics))] if labels is None else labels
+def plot_2d(
+    file, xs, ys, xlabel=None, ylabel=None, labels=None, title=None, logx=False, logy=False
+):
+    assert len(xs) == len(ys)
+    labels = [None for _ in range(len(xs))] if labels is None else labels
     fig, ax = plt.subplots()
-    for metric, label in zip(metrics, labels, strict=False):
-        iterations = range(1, len(metric) + 1)
-        if len(metric) == len(iterations):
-            its = iterations
-        else:
-            frac = len(metrics[0]) / len(metric)
-            its = np.arange(1, len(metric) + 1) * frac
-        ax.plot(its, metric, label=label)
-
+    if logx:
+        ax.set_xscale("log")
     if logy:
         ax.set_yscale("log")
-    ax.set_ylabel(metric_label)
-    ax.set_xlabel("Number of iterations")
-    ax.legend(frameon=False, loc="upper left")
+    for x, y, label in zip(xs, ys, labels, strict=True):
+        ax.plot(x, y, label=label)
+    ax.text(0.95, 0.95, title, transform=ax.transAxes)
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel(ylabel)
+    ax.legend(frameon=False, loc=2)
     fig.savefig(file, format="pdf", bbox_inches="tight")
     plt.close()

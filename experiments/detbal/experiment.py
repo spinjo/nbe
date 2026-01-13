@@ -1,6 +1,7 @@
 """Experiment without time evolution."""
 
 import math
+import os
 
 import torch
 from scipy.special import zeta
@@ -9,6 +10,8 @@ from torch import nn
 from beans.utils.utils import HeteroscedasticLoss
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.collision import NaiveApproach, SingleParticleCollisionOperator
+from experiments.detbal.plots import get_y_test, plotter
+from experiments.logger import LOGGER
 
 
 class DetailedBalanceExperiment(BaseExperiment):
@@ -28,68 +31,60 @@ class DetailedBalanceExperiment(BaseExperiment):
 
         self.loss_fn = HeteroscedasticLoss() if self.cfg.training.heteroscedastic else nn.MSELoss()
 
+        # TODO: make this nicer
+        self.val_probs = dict()
+
     def batch_loss(self):
         # placeholder
         x = self.get_x(self.cfg.training.batchsize)
         _, _, dev, std = self.collision.get_collision_operator(x)
         loss = self.loss_fn(dev, std)
 
-        return loss, {}
-
-    def evaluate(self):
-        pass
+        return loss, dict()
 
     def validate(self, step):
         val_loss = super().validate(step)
 
-        if True:
+        if self.cfg.evaluation.track_prob:
             x = self.get_x(1)
-            y = 10 ** torch.linspace(-2, 2, 100000).unsqueeze(0)
-            prob = self.particles[0].get_prob(x, y)
-            y, prob = y.squeeze(), prob.squeeze()
+            y = get_y_test().unsqueeze(0)
+            prob_learned = self.particles[0].get_prob(x, y)
+            y, prob_learned = y.squeeze(), prob_learned.squeeze()
 
             n = self.particles[0].get_number_density(x)
             T = (math.pi**2 / zeta(3) * n) ** (1 / 3)
             prob_true = y**2 / ((y / T).exp() - 1)
             prob_true /= torch.trapz(prob_true, y)
 
-            u = torch.linspace(1e-5, 1 - 1e-5, 100000).unsqueeze(0)
-            y0 = self.particles[0].param.u_to_y(u)
-            prob_y = self.particles[0].get_prob(x, y0)
-            prob_u = prob_y * self.particles[0].param.dy_du(y=y0)
-            u1 = self.particles[0].param.y_to_u(y)
-            prob_u_true = prob_true * self.particles[0].param.dy_du(y=y)
-
-            import matplotlib.pyplot as plt
-
             y = y.detach().cpu()
-            prob = prob.detach().cpu()
+            prob_learned = prob_learned.detach().cpu()
             prob_true = prob_true.detach().cpu()
 
-            plt.plot(y, prob, label="learned")
-            plt.plot(y, prob_true, label="true")
-            plt.xscale("log")
-            plt.legend(frameon=False)
-            plt.show()
-
-            u = u.detach().cpu()
-            u1 = u1.detach().cpu()
-            prob_u = prob_u.detach().cpu()
-            prob_u_true = prob_u_true.detach().cpu()
-
-            plt.plot(u.squeeze(), prob_u.squeeze(), label="learned")
-            plt.plot(u1.squeeze(), prob_u_true.squeeze(), label="true")
-            plt.legend(frameon=False)
-            plt.ylim(0, 5)
-            plt.show()
+            self.val_probs[step] = {"prob_learned": prob_learned, "prob_true": prob_true}
 
         return val_loss
 
-    def plot(self):
+    def evaluate(self):
         pass
 
+    def plot(self):
+        plot_path = os.path.join(self.cfg.run_dir, f"plots_{self.cfg.run_idx}")
+        os.makedirs(plot_path, exist_ok=True)
+        LOGGER.info(f"Creating plots in {plot_path}")
+
+        plot_dict = dict()
+        if self.cfg.train:
+            plot_dict["train_loss"] = self.train_loss
+            plot_dict["val_loss"] = self.val_loss
+            plot_dict["train_lr"] = self.train_lr
+            plot_dict["grad_norm"] = torch.stack(self.grad_norm_train).cpu()
+            plot_dict["val_probs"] = self.val_probs
+            for key, value in self.train_metrics.items():
+                plot_dict[key] = value
+        plotter(self.cfg, plot_path, plot_dict)
+
     def _init_metrics(self):
-        return {}
+        return dict()
 
     def get_x(self, N):
         return torch.ones(N, device=self.device)

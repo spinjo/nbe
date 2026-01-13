@@ -16,6 +16,12 @@ particles:
  modules:
   - ${particle0}
 
+evaluation:
+ track_prob: true
+
+plotting:
+ plot_prob: true
+
 defaults:
  - particle@particle0
  - default
