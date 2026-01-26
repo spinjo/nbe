@@ -91,7 +91,7 @@ class Particle(nn.Module):
         elif quantity == "energy_density":
             energy = self.get_energy(x, y)
             factor = 1 / y**2 / energy
-        elif quantity == "phasespace_factor":
+        elif quantity == "phasespace":
             energy = self.get_energy(x, y)
             factor = energy / y**2
 

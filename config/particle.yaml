@@ -6,8 +6,8 @@ data:
  mass: 0.0
  dofs: 1
 
-alpha: number_density
-generator: rejection
+alpha: phasespace
+generator: gamma
 integrator_kwargs:
   approach: trapezoid
   N: 1000
@@ -15,7 +15,7 @@ parametrization_kwargs:
   alpha: 2.5
   beta: 2.5
 generator_kwargs:
-  n_dist: 20
+  n_dist: 50
 
 net_alpha:
  in_channels: 1

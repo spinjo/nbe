@@ -3,6 +3,6 @@ _target_: beans.networks.mlp.MLP
 in_channels: null
 out_channels: null
 
-hidden_channels: 64
+hidden_channels: 128
 hidden_layers: 5
 dropout_prob: null
