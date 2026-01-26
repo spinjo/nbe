@@ -1,5 +1,7 @@
 """Collision operator for fixed-time systems."""
 
+import math
+
 import torch
 from madevent7 import TPropagatorMapping
 
@@ -45,12 +47,11 @@ class SingleParticleCollisionOperator(CollisionOperator):
         return integral_naive.detach(), std_naive.detach(), integral_grad, std_grad
 
     def _get_collision_operator(self, x, *args, **kwargs):
-        p, prob_ys, prob_angles, jac_mapping = self._sample_phase_space(x)
-        prob = prob_ys * prob_angles * jac_mapping
+        p, det = self._sample_phase_space(x)
         Lambda = self._get_Lambda(x, p)
         prefactor = self._get_prefactor(x)
         matrix_element = self._get_matrix_element(x, p)
-        integrand_naive = prefactor * matrix_element * Lambda / prob
+        integrand_naive = prefactor * matrix_element * Lambda * det
 
         # second loss term required for correct gradients
         if self.momentum_importance_sampling:
@@ -77,10 +78,8 @@ class SingleParticleCollisionOperator(CollisionOperator):
             prob_y2 = self.momentum_generator.log_prob(y2).exp()
             y1, y2 = y1.squeeze(-1), y2.squeeze(-1)
             prob_y1, prob_y2 = prob_y1.squeeze(-1), prob_y2.squeeze(-1)
-        prob_ys = prob_y1 * prob_y2
         phi1, theta1, prob_angles1 = sample_spherical_angles(y1.shape, y1.device, y1.dtype)
         phi2, theta2, prob_angles2 = sample_spherical_angles(y2.shape, y2.device, y2.dtype)
-        prob_angles = prob_angles1 * prob_angles2
         E1 = self.particle.get_energy(x, y1)
         E2 = self.particle.get_energy(x, y2)
         p1 = torch.stack([E1, *spherical_to_cartesian(y1, phi1, theta1)], dim=-1)
@@ -92,59 +91,38 @@ class SingleParticleCollisionOperator(CollisionOperator):
         r1, r2 = torch.rand((*e_cm.shape, 2), device=x.device).unbind(dim=-1)
         inputs = [r1, r2, e_cm, *masses]
         inputs = [x.reshape(-1) for x in inputs]
-        p, jac_mapping = self.mapping.map_forward(inputs)
+        p, det_out = self.mapping.map_forward(inputs)
         p = torch.stack(p, dim=-2)
         p = p.view(x.shape[0], self.nsamples, 4, 4)
-        jac_mapping = jac_mapping.view(x.shape[0], self.nsamples)
+        det_out = det_out.view(x.shape[0], self.nsamples)
+        det_out *= (2 * math.pi) ** -2  # madevent7 convention
 
         # boost from madevent7 'z-aligned' frame back to lab frame
         _, trafo_inv = trafo_to_z_axis(p1, p2)
         p_lab = torch.einsum("...ij,...kj->...ki", trafo_inv, p)
         p_lab[..., 0, :] = p1  # overwrite initial states because madevent7 assumes mass=0
         p_lab[..., 1, :] = p2
-        return p_lab, prob_ys, prob_angles, jac_mapping
+        torch.cuda.synchronize()  # need this to run code on GPU without memory error; TODO: debug this
+
+        # collect transformation determinant
+        diff_in1 = y1**2 / ((2 * math.pi) ** 3 * 2 * E1)
+        diff_in2 = y2**2 / ((2 * math.pi) ** 3 * 2 * E2)
+        prob_in1 = prob_y1 * prob_angles1
+        prob_in2 = prob_y2 * prob_angles2
+        det = det_out * diff_in1 * diff_in2 / prob_in1 / prob_in2
+        return p_lab, det
 
     def _get_Lambda(self, x, p):
         ys = p[..., 1:].square().sum(dim=-1).sqrt().unbind(dim=-1)
         fs = [self.particle.get_f(x, y) for y in ys]
-
         f1, f2, f3, f4 = fs
-        y1, y2, y3, y4 = ys
 
         # statistics factors
         sign = 1 if self.particle.data.is_boson else -1
-        statistics_pls = (1 + sign * f3) * (1 + sign * f4)
-        statistics_mns = (1 + sign * f1) * (1 + sign * f2)
+        Lambda_pls = f1 * f2 * (1 + sign * f3) * (1 + sign * f4)
+        Lambda_mns = f3 * f4 * (1 + sign * f1) * (1 + sign * f2)
 
-        if self.momentum_importance_sampling:
-            extra_pls = 1
-            extra_mns = (
-                self.particle.get_prob(x, y3)
-                * self.particle.get_prob(x, y4)
-                / self.particle.get_prob(x, y1)
-                / self.particle.get_prob(x, y2)
-            )
-        else:
-            extra_pls = f1 * f2
-            extra_mns = f3 * f4
-
-        # phase space factors
-        phasespace_pls = self.particle.get_phasespace_factor(
-            x, y1
-        ) * self.particle.get_phasespace_factor(x, y2)
-        phasespace_mns = self.particle.get_phasespace_factor(
-            x, y3
-        ) * self.particle.get_phasespace_factor(x, y4)
-
-        # evaluate f1*f2(1 +/- f3)(1 +/- f4) - f3*f4(1 +/- f1)(1 +/- f2)
-        Lambda = (
-            phasespace_pls * statistics_pls * extra_pls
-            - phasespace_mns * statistics_mns * extra_mns
-        )
-
-        # note: all particles have equal alpha -> this is trivial
-        alpha_factors = self.particle.get_alpha(x).unsqueeze(-1) ** 2
-        Lambda *= alpha_factors
+        Lambda = Lambda_pls - Lambda_mns
         return Lambda
 
     def _get_prefactor(self, x):
@@ -163,19 +141,19 @@ class NaiveApproach(SingleParticleCollisionOperator):
         assert not self.momentum_importance_sampling
 
     def get_collision_operator(self, x, *args, **kwargs):
-        p, prob_ys, prob_angles, jac_mapping = self._sample_phase_space(x)
+        p, det = self._sample_phase_space(x)
 
         ys = p[..., 1:].square().sum(dim=-1).sqrt().unbind(dim=-1)
         fs = [self.particle.get_f(x, y) for y in ys]
-
         f1, f2, f3, f4 = fs
+
         sign = 1 if self.particle.data.is_boson else -1
-        statistics_pls = f1 * f2 * (1 + sign * f3) * (1 + sign * f4)
-        statistics_mns = f3 * f4 * (1 + sign * f1) * (1 + sign * f2)
-        Lambda = statistics_pls - statistics_mns
+        Lambda_pls = f1 * f2 * (1 + sign * f3) * (1 + sign * f4)
+        Lambda_mns = f3 * f4 * (1 + sign * f1) * (1 + sign * f2)
+        Lambda = Lambda_pls - Lambda_mns
 
         # play with ways to build the integrand
-        integrand = Lambda / prob_ys
+        integrand = Lambda * det
 
         integral, std = monte_carlo_estimate(integrand)
         self.particle.reset_cache()
