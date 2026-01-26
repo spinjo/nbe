@@ -73,7 +73,7 @@ class SingleParticleCollisionOperator(CollisionOperator):
         else:
             y1 = self.momentum_generator.sample((x.shape[0], self.nsamples))
             y2 = self.momentum_generator.sample((x.shape[0], self.nsamples))
-            y1, y2 = y1.to(x.device), y2.to(x.device)
+            y1, y2 = y1.to(dtype=x.dtype, device=x.device), y2.to(dtype=x.dtype, device=x.device)
             prob_y1 = self.momentum_generator.log_prob(y1).exp()
             prob_y2 = self.momentum_generator.log_prob(y2).exp()
             y1, y2 = y1.squeeze(-1), y2.squeeze(-1)

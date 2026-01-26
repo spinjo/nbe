@@ -93,11 +93,18 @@ class GammaMixture(Generator):
         self.get_alpha = get_alpha
         self.eps = torch.finfo(torch.get_default_dtype()).eps
 
+        # cache x-dependent norm, because it is expensive to compute
+        self.cache = {}
+
+    def reset_cache(self):
+        self.cache = {}
+
     def log_prob(self, x, y, *args, **kwargs):
         distribution = self._get_distribution(x, *args, **kwargs)
 
         y = y.clamp(min=self.eps).transpose(0, 1)
         logprob = distribution.log_prob(y)
+        logprob = logprob.to(dtype=x.dtype, device=x.device)
         logprob = logprob.transpose(0, 1)
         return logprob
 
@@ -105,11 +112,16 @@ class GammaMixture(Generator):
         distribution = self._get_distribution(x, *args, **kwargs)
 
         y = distribution.sample((nsamples,)).clamp(min=self.eps)
+        y = y.to(dtype=x.dtype, device=x.device)
         prob = distribution.log_prob(y).exp()
+        prob = prob.to(dtype=x.dtype, device=x.device)
         y, prob = y.transpose(0, 1), prob.transpose(0, 1)
         return y, prob
 
     def _get_distribution(self, x, *args, **kwargs):
+        if self.cache.get("distribution", None) is not None:
+            return self.cache["distribution"]
+
         alpha = self.get_alpha(x, *args, **kwargs)
         logalpha, logx = alpha.log(), x.log()
 
@@ -124,6 +136,7 @@ class GammaMixture(Generator):
         mix = D.Categorical(probs=weights, validate_args=False)
         gamma = D.Gamma(alpha, theta, validate_args=False)
         distribution = D.MixtureSameFamily(mix, gamma)
+        self.cache["distribution"] = distribution
         return distribution
 
 
@@ -152,21 +165,21 @@ class RejectionSampler(Generator):
         self.integrator = Integrator(**integrator_kwargs)
 
         # cache x-dependent norm, because it is expensive to compute
-        self.cache_norm = None
+        self.cache = {}
 
     def reset_cache(self):
-        self.cache_norm = None
+        self.cache = {}
 
     def _get_norm(self, x, *args, N_min=None, **kwargs):
-        if self.cache_norm is not None:
-            return self.cache_norm
+        if self.cache.get("norm", None) is not None:
+            return self.cache["norm"]
 
         def func_norm(u_local):
             return self._get_prob_unnormalized(x, u_local, *args, **kwargs)
 
         norm = self.integrator.integrate(func_norm, N_min=N_min)
         norm = norm.clamp(min=torch.finfo(torch.get_default_dtype()).eps)
-        self.cache_norm = norm
+        self.cache["norm"] = norm
         return norm
 
     def log_prob(self, x, y, *args, **kwargs):
@@ -228,7 +241,7 @@ class EquilibriumRejectionSampler(RejectionSampler):
         self.get_alpha_coefficient = get_alpha_coefficient
 
         # cache x-dependent norm, because it is expensive to compute
-        self.cache_norm = None
+        self.cache = {}
 
     def _get_prob_unnormalized(self, x, u, *args, **kwargs):
         y = self.param.u_to_y(u)
