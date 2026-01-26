@@ -7,6 +7,7 @@ from torch import nn
 
 from beans.momentum import (
     BetaMixture,
+    EquilibriumGammaMixture,
     EquilibriumRejectionSampler,
     GammaMixture,
     Integrator,
@@ -53,6 +54,12 @@ class Particle(nn.Module):
             )
         elif generator == "gamma":
             self.generator = GammaMixture(
+                **general_kwargs,
+                **function_kwargs,
+                **generator_kwargs,
+            )
+        elif generator == "equilibrium_gamma":
+            self.generator = EquilibriumGammaMixture(
                 **general_kwargs,
                 **function_kwargs,
                 **generator_kwargs,

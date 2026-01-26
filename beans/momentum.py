@@ -140,6 +140,44 @@ class GammaMixture(Generator):
         return distribution
 
 
+class EquilibriumGammaMixture(GammaMixture):
+    # note: this is not learnable!
+    def __init__(
+        self,
+        *args,
+        get_alpha,
+        alpha,
+        get_number_density,
+        get_alpha_coefficient,
+        **kwargs,
+    ):
+        Generator.__init__(self, *args, **kwargs)
+
+        assert self.data.mass == 0.0
+        assert self.data.is_boson  # fermions more complicated
+        assert alpha == "phasespace"  # could also implement others
+
+        self.eps = torch.finfo(torch.get_default_dtype()).eps
+
+        self.get_alpha = get_alpha
+        self.alpha = alpha
+        self.get_number_density = get_number_density
+        self.get_alpha_coefficient = get_alpha_coefficient
+
+    def _get_distribution(self, x, *args, **kwargs):
+        # initialize to analytical solution
+        num_components = 100
+        k = torch.arange(1, num_components).float().unsqueeze(0)
+        weights = 6 / (math.pi**2 * k**2)
+        alpha = 2
+        theta = k
+
+        mix = D.Categorical(probs=weights, validate_args=False)
+        gamma = D.Gamma(alpha, theta, validate_args=False)
+        distribution = D.MixtureSameFamily(mix, gamma)
+        return distribution
+
+
 class RejectionSampler(Generator):
     """Momentum generation with rejection sampling.
     The most flexible approach, but requires care to run efficiently.
