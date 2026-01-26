@@ -100,10 +100,10 @@ class SingleParticleCollisionOperator(CollisionOperator):
         # boost from madevent7 'z-aligned' frame back to lab frame
         _, trafo_inv = trafo_to_z_axis(p1, p2)
         p_lab = torch.einsum("...ij,...kj->...ki", trafo_inv, p)
+        torch.cuda.synchronize()  # get cudaErrorIllegalAddress without this; TODO: debug this
+
         p_lab[..., 0, :] = p1  # overwrite initial states because madevent7 assumes mass=0
         p_lab[..., 1, :] = p2
-        torch.cuda.synchronize()  # need this to run code on GPU without memory error; TODO: debug this
-
         # collect transformation determinant
         diff_in1 = y1**2 / ((2 * math.pi) ** 3 * 2 * E1)
         diff_in2 = y2**2 / ((2 * math.pi) ** 3 * 2 * E2)
