@@ -93,7 +93,7 @@ class Particle(nn.Module):
             factor = 1 / y**2 / energy
         elif quantity == "phasespace":
             energy = self.get_energy(x, y)
-            factor = energy / y**2
+            factor = 2 * energy / y**2
 
         return prefactor * factor
 

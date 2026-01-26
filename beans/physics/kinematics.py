@@ -12,8 +12,9 @@ def sample_spherical_angles(shape, device=None, dtype=None):
 
     u = torch.rand(shape, device=device, dtype=dtype)
     theta = torch.arccos(2 * u - 1)
-    prob_theta = 1 / (torch.pi * theta.sin())
-    prob = prob_phi * prob_theta
+    prob_costheta = 1 / 2
+
+    prob = prob_phi * prob_costheta
     return phi, theta, prob
 
 
