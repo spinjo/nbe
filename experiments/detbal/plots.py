@@ -36,7 +36,7 @@ def plotter(cfg, plot_path, plot_dict):
                     ys=[prob_learned, prob_true],
                     xlabel=r"$y$",
                     ylabel=r"$p(y)$",
-                    title=f"iteration {step+1}",
+                    title=f"iteration {step + 1}",
                     labels=["learned", "true"],
                     logx=True,
                 )
