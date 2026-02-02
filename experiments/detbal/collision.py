@@ -30,6 +30,9 @@ class SingleParticleCollisionOperator(CollisionOperator):
                 torch.tensor([2.0]), torch.tensor([1.0])
             )
 
+    def reset_cache(self):
+        self.particle.reset_cache()
+
     def get_collision_operator(self, x, *args, **kwargs):
         # Compute plus and minus contributions seperately (using the same samples).
         # Currently this doesn't do anything, because forward/inverse is symmetric anyways.
@@ -38,10 +41,9 @@ class SingleParticleCollisionOperator(CollisionOperator):
         mns_main, mns_norm = self._get_collision_operator(x, *args, **kwargs)
         mns_main, mns_norm = -mns_main, -mns_norm  # simple for now
         integrand_main = torch.cat([pls_main, mns_main], dim=-1)
-        integrand_norm = torch.cat([pls_norm, mns_norm], dim=-1)
+        # integrand_norm = torch.cat([pls_norm, mns_norm], dim=-1)
 
         integral_main, std_main = monte_carlo_estimate(integrand_main)
-        self.particle.reset_cache()
         return integral_main, std_main
 
         """

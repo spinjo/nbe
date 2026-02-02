@@ -26,7 +26,7 @@ class DetailedBalanceExperiment(BaseExperiment):
         self.loss_fn = HeteroscedasticLoss() if self.cfg.training.heteroscedastic else nn.MSELoss()
 
         # TODO: make this nicer
-        self.val_probs = dict()
+        self.val_tracking = {}
 
     def batch_loss(self):
         # placeholder
@@ -37,6 +37,7 @@ class DetailedBalanceExperiment(BaseExperiment):
         std = std.mean()
         mean = dev.mean()
 
+        self.collision.reset_cache()
         return loss, {"mse": mse, "mean": mean, "mean_abs": mean.abs(), "std": std}
 
     def validate(self, step):
@@ -55,7 +56,11 @@ class DetailedBalanceExperiment(BaseExperiment):
             prob_learned = prob_learned.detach().cpu()
             prob_true = prob_true.detach().cpu()
 
-            self.val_probs[step] = {"prob_learned": prob_learned, "prob_true": prob_true}
+            self.val_tracking[step] = {"prob_learned": prob_learned, "prob_true": prob_true}
+            for key in ["weights", "concentration", "rate"]:
+                self.val_tracking[step][key] = self.particles[0].generator.cache[key].detach().cpu()
+
+            self.collision.reset_cache()
 
         return val_loss
 
@@ -73,7 +78,7 @@ class DetailedBalanceExperiment(BaseExperiment):
             plot_dict["val_loss"] = self.val_loss
             plot_dict["train_lr"] = self.train_lr
             plot_dict["grad_norm"] = torch.stack(self.grad_norm_train).cpu()
-            plot_dict["val_probs"] = self.val_probs
+            plot_dict["val_tracking"] = self.val_tracking
             plot_dict["train_metrics"] = self.train_metrics
             plot_dict["val_metrics"] = self.val_metrics
             for key, value in self.train_metrics.items():

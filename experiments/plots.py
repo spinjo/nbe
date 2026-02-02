@@ -51,5 +51,5 @@ def plot_2d(
     ax.set_xlabel(xlabel)
     ax.set_ylabel(ylabel)
     ax.legend(frameon=False, loc=2)
-    fig.savefig(file, format="pdf", bbox_inches="tight")
+    fig.savefig(file, format="pdf")
     plt.close()

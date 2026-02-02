@@ -365,7 +365,7 @@ class BaseExperiment:
             train_time += time.time() - t0
 
             # validation (and early stopping)
-            if (step + 1) % self.cfg.training.validate_interval == 0:
+            if step == 0 or (step + 1) % self.cfg.training.validate_interval == 0:
                 t0 = time.time()
                 val_loss = self.validate(step)
                 val_time += time.time() - t0

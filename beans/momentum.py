@@ -85,13 +85,15 @@ class GammaMixture(Generator):
     """Momentum generation with a mixture of Beta distributions.
     Fast, stable and expressive, but does not support fermions."""
 
-    def __init__(self, net, get_alpha, *args, n_dist=10, **kwargs):
+    def __init__(self, net, get_alpha, *args, n_dist=10, concentration_0=2, rate_0=1, **kwargs):
         super().__init__(*args, **kwargs)
         self.net = net(in_channels=2, out_channels=3 * n_dist)
 
         assert self.data.is_boson, "GammaMixture only supports bosons."
         self.get_alpha = get_alpha
         self.eps = torch.finfo(torch.get_default_dtype()).eps
+        self.concentration_0 = concentration_0
+        self.rate_0 = rate_0
 
         # cache x-dependent norm, because it is expensive to compute
         self.cache = {}
@@ -132,15 +134,17 @@ class GammaMixture(Generator):
         weights = F.softmax(params[..., 0], dim=-1)
 
         # initialize to Gamma(2,1)
-        theta = params[..., 1].exp()
-        alpha = params[..., 2].exp() * 2
-
-        # theta = torch.arange(1, params.shape[-2]+1).double().unsqueeze(0) #params[..., 1].exp() * 0.1
+        concentration = params[..., 2].exp() * self.concentration_0
+        rate = params[..., 1].exp() * self.rate_0
+        print(rate.mean())
 
         mix = D.Categorical(probs=weights)
-        gamma = D.Gamma(alpha, theta)
+        gamma = D.Gamma(concentration, rate)
         distribution = D.MixtureSameFamily(mix, gamma)
         self.cache["distribution"] = distribution
+        self.cache["weights"] = weights.squeeze(0)
+        self.cache["rate"] = rate.squeeze(0)
+        self.cache["concentration"] = concentration.squeeze(0)
         return distribution
 
 
@@ -173,12 +177,12 @@ class ErlangMixture(GammaMixture):
 
         params = params.view(*params.shape[:-1], -1, 2)
         weights = F.softmax(params[..., 0], dim=-1)
-        alpha = params[..., 1].exp() * 2
-        theta = self.dk * torch.arange(1, self.n_dist + 1, device=x.device, dtype=params.dtype)
-        theta = theta.unsqueeze(0).expand(weights.shape)
+        concentration = params[..., 1].exp() * 2
+        rate = self.dk * torch.arange(1, self.n_dist + 1, device=x.device, dtype=params.dtype)
+        rate = rate.unsqueeze(0).expand(weights.shape)
 
         mix = D.Categorical(probs=weights)
-        gamma = D.Gamma(alpha, theta)
+        gamma = D.Gamma(concentration, rate)
         distribution = D.MixtureSameFamily(mix, gamma)
         self.cache["distribution"] = distribution
         return distribution
@@ -222,11 +226,11 @@ class EquilibriumGammaMixture(GammaMixture):
         true_weights = 6 / (math.pi**2 * k**2)
         log_weights = true_weights.log() * (1 + 1e-10 * params)
         weights = F.softmax(log_weights, dim=-1)
-        alpha = 2 * torch.ones_like(weights)
-        theta = k
+        concentration = 2 * torch.ones_like(weights)
+        rate = k
 
         mix = D.Categorical(probs=weights)
-        gamma = D.Gamma(alpha, theta)
+        gamma = D.Gamma(concentration, rate)
         distribution = D.MixtureSameFamily(mix, gamma)
         self.cache["distribution"] = distribution
         return distribution
