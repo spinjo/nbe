@@ -95,7 +95,7 @@ class BaseExperiment:
         # load existing particles if specified
         if self.warm_start:
             state_path = os.path.join(
-                self.cfg.run_dir, "state", f"state_run{self.cfg.warm_start_idx}.pt"
+                self.cfg.run_dir, "states", f"state_run{self.cfg.warm_start_idx}.pt"
             )
             try:
                 state_dict = torch.load(state_path, map_location="cpu", weights_only=False)[
@@ -103,12 +103,6 @@ class BaseExperiment:
                 ]
                 LOGGER.info(f"Loading particles from {state_path}")
                 self.particles.load_state_dict(state_dict)
-                if self.ema is not None:
-                    LOGGER.info(f"Loading EMA from {state_path}")
-                    state_dict = torch.load(state_path, map_location="cpu", weights_only=False)[
-                        "ema"
-                    ]
-                    self.ema.load_state_dict(state_dict)
             except FileNotFoundError as err:
                 raise ValueError(f"Cannot load particles from {state_path}") from err
 
@@ -286,7 +280,7 @@ class BaseExperiment:
         # load existing optimizer if specified
         if self.warm_start:
             state_path = os.path.join(
-                self.cfg.run_dir, "states", f"model_run{self.cfg.warm_start_idx}.pt"
+                self.cfg.run_dir, "states", f"state_run{self.cfg.warm_start_idx}.pt"
             )
             try:
                 state_dict = torch.load(state_path, map_location="cpu", weights_only=False)[
@@ -312,7 +306,7 @@ class BaseExperiment:
         # load existing scheduler if specified
         if self.warm_start and self.scheduler is not None:
             state_path = os.path.join(
-                self.cfg.run_dir, "states", f"model_run{self.cfg.warm_start_idx}.pt"
+                self.cfg.run_dir, "states", f"state_run{self.cfg.warm_start_idx}.pt"
             )
             try:
                 state_dict = torch.load(state_path, map_location="cpu", weights_only=False)[
