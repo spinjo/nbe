@@ -2,14 +2,13 @@ exp_type: detbal
 exp_name: detbal_debug
 
 physics:
- approach: naive
  freeze_alpha: true
- momentum_importance_sampling: false
+ momentum_importance_sampling: true
 
 training:
  batchsize: 1
- nsamples: 1000
- heteroscedastic: false
+ nsamples: 10000
+ heteroscedastic: true
 
 particles:
  _target_: torch.nn.ModuleList

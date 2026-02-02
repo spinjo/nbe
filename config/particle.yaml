@@ -15,7 +15,7 @@ parametrization_kwargs:
   alpha: 2.5
   beta: 2.5
 generator_kwargs:
-  n_dist: 50
+  n_dist: 100
 
 net_alpha:
  in_channels: 1

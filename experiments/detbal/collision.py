@@ -27,33 +27,52 @@ class SingleParticleCollisionOperator(CollisionOperator):
         if not self.momentum_importance_sampling:
             # baseline distribution: Gamma(3,1), i.e. p(y) = y^2 * exp(-y)
             self.momentum_generator = torch.distributions.Gamma(
-                torch.tensor([3.0]), torch.tensor([1.0])
+                torch.tensor([2.0]), torch.tensor([1.0])
             )
 
     def get_collision_operator(self, x, *args, **kwargs):
         # Compute plus and minus contributions seperately (using the same samples).
         # Currently this doesn't do anything, because forward/inverse is symmetric anyways.
         # But with different particles we have to be more careful here.
-        pls_grad, pls_naive = self._get_collision_operator(x, *args, **kwargs)
-        mns_grad, mns_naive = self._get_collision_operator(x, *args, **kwargs)
-        mns_grad, mns_naive = -mns_grad, -mns_naive  # simple for now
-        integrand_naive = torch.cat([pls_naive, mns_naive], dim=-1)
-        integrand_grad = torch.cat([pls_grad, mns_grad], dim=-1)
+        pls_main, pls_norm = self._get_collision_operator(x, *args, **kwargs)
+        mns_main, mns_norm = self._get_collision_operator(x, *args, **kwargs)
+        mns_main, mns_norm = -mns_main, -mns_norm  # simple for now
+        integrand_main = torch.cat([pls_main, mns_main], dim=-1)
+        integrand_norm = torch.cat([pls_norm, mns_norm], dim=-1)
 
-        integral_naive, std_naive = monte_carlo_estimate(integrand_naive)
-        integral_grad, std_grad = monte_carlo_estimate(integrand_grad)
-
+        integral_main, std_main = monte_carlo_estimate(integrand_main)
         self.particle.reset_cache()
-        return integral_naive.detach(), std_naive.detach(), integral_grad, std_grad
+        return integral_main, std_main
+
+        """
+        integral_norm, std_norm = monte_carlo_estimate(integrand_norm)
+        cov = (
+            1
+            / (integrand_main.shape[-1] - 1)
+            * torch.sum((integrand_main - integral_main) * (integrand_norm - integral_norm), dim=-1)
+        )
+        cov = 0  # otherwise nan
+        integral_eff = integral_main / integral_norm
+        std_eff = (
+            torch.sqrt(std_main**2 + integral_eff**2 * std_norm**2 - 2 * integral_eff * cov)
+            / integral_norm
+        )
+        # print(f"{integral_main.item():.2e}+-{std_main.item():.2e} {integral_norm.item():.2e}+-{std_norm.item():.2e} {integral_eff.item():.2e}+-{std_eff.item():.2e}")
+
+        return integral_eff, std_eff
+        """
 
     def _get_collision_operator(self, x, *args, **kwargs):
         p, det = self._sample_phase_space(x)
-        Lambda = self._get_Lambda(x, p)
+        Lambda, Lambda_sum = self._get_Lambda(x, p)
         prefactor = self._get_prefactor(x)
         matrix_element = self._get_matrix_element(x, p)
         integrand_naive = prefactor * matrix_element * Lambda * det
 
+        integrand_norm = prefactor * matrix_element * Lambda_sum * det
+
         # second loss term required for correct gradients
+        """
         if self.momentum_importance_sampling:
             ys = p[..., 1:].square().sum(dim=-1).sqrt().unbind(dim=-1)
             ys_in = ys[:2]
@@ -61,9 +80,9 @@ class SingleParticleCollisionOperator(CollisionOperator):
             integrand_sampling = integrand_naive.detach() * log_prob_in.sum(dim=-1)
         else:
             integrand_sampling = 0
+        """
 
-        integrand = integrand_naive + integrand_sampling
-        return integrand, integrand_naive
+        return integrand_naive, integrand_norm
 
     def _sample_phase_space(self, x):
         # generate initial state (in the lab frame)
@@ -100,10 +119,9 @@ class SingleParticleCollisionOperator(CollisionOperator):
         # boost from madevent7 'z-aligned' frame back to lab frame
         _, trafo_inv = trafo_to_z_axis(p1, p2)
         p_lab = torch.einsum("...ij,...kj->...ki", trafo_inv, p)
-        torch.cuda.synchronize()  # get cudaErrorIllegalAddress without this; TODO: debug this
-
         p_lab[..., 0, :] = p1  # overwrite initial states because madevent7 assumes mass=0
         p_lab[..., 1, :] = p2
+
         # collect transformation determinant
         diff_in1 = y1**2 / ((2 * math.pi) ** 3 * 2 * E1)
         diff_in2 = y2**2 / ((2 * math.pi) ** 3 * 2 * E2)
@@ -123,7 +141,8 @@ class SingleParticleCollisionOperator(CollisionOperator):
         Lambda_mns = f3 * f4 * (1 + sign * f1) * (1 + sign * f2)
 
         Lambda = Lambda_pls - Lambda_mns
-        return Lambda
+        Lambda_sum = Lambda_pls + Lambda_mns
+        return Lambda, Lambda_sum
 
     def _get_prefactor(self, x):
         # is this more complicated? dofs?
@@ -132,29 +151,3 @@ class SingleParticleCollisionOperator(CollisionOperator):
     def _get_matrix_element(self, x, p):
         # simple for now
         return 1
-
-
-class NaiveApproach(SingleParticleCollisionOperator):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-
-        assert not self.momentum_importance_sampling
-
-    def get_collision_operator(self, x, *args, **kwargs):
-        p, det = self._sample_phase_space(x)
-
-        ys = p[..., 1:].square().sum(dim=-1).sqrt().unbind(dim=-1)
-        fs = [self.particle.get_f(x, y) for y in ys]
-        f1, f2, f3, f4 = fs
-
-        sign = 1 if self.particle.data.is_boson else -1
-        Lambda_pls = f1 * f2 * (1 + sign * f3) * (1 + sign * f4)
-        Lambda_mns = f3 * f4 * (1 + sign * f1) * (1 + sign * f2)
-        Lambda = Lambda_pls - Lambda_mns
-
-        # play with ways to build the integrand
-        integrand = Lambda * det
-
-        integral, std = monte_carlo_estimate(integrand)
-        self.particle.reset_cache()
-        return integral.detach(), std.detach(), integral, std

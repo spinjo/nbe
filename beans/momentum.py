@@ -75,8 +75,8 @@ class BetaMixture(Generator):
         alpha = F.softplus(params[..., 1])
         beta = F.softplus(params[..., 2])
 
-        mix = D.Categorical(probs=weights, validate_args=False)
-        beta = D.Beta(alpha, beta, validate_args=False)
+        mix = D.Categorical(probs=weights)
+        beta = D.Beta(alpha, beta)
         distribution = D.MixtureSameFamily(mix, beta)
         return distribution
 
@@ -130,11 +130,55 @@ class GammaMixture(Generator):
 
         params = params.view(*params.shape[:-1], -1, 3)
         weights = F.softmax(params[..., 0], dim=-1)
-        alpha = params[..., 1].exp() * 3  # initialize to Gamma(3,1)
-        theta = params[..., 2].exp()
 
-        mix = D.Categorical(probs=weights, validate_args=False)
-        gamma = D.Gamma(alpha, theta, validate_args=False)
+        # initialize to Gamma(2,1)
+        theta = params[..., 1].exp()
+        alpha = params[..., 2].exp() * 2
+
+        # theta = torch.arange(1, params.shape[-2]+1).double().unsqueeze(0) #params[..., 1].exp() * 0.1
+
+        mix = D.Categorical(probs=weights)
+        gamma = D.Gamma(alpha, theta)
+        distribution = D.MixtureSameFamily(mix, gamma)
+        self.cache["distribution"] = distribution
+        return distribution
+
+
+class ErlangMixture(GammaMixture):
+    def __init__(self, net, *args, n_dist=100, dk=1, max_k=None, **kwargs):
+        Generator.__init__(self, *args, **kwargs)
+        self.net = net(in_channels=1, out_channels=2 * n_dist)
+        self.n_dist = n_dist
+        if dk is not None:
+            assert max_k is None
+            self.dk = dk
+        elif max_k is not None:
+            assert dk is None
+            self.dk = max_k / n_dist
+
+        self.eps = torch.finfo(torch.get_default_dtype()).eps
+
+        # cache x-dependent norm, because it is expensive to compute
+        self.cache = {}
+
+    def reset_cache(self):
+        self.cache = {}
+
+    def _get_distribution(self, x, *args, **kwargs):
+        if self.cache.get("distribution", None) is not None:
+            return self.cache["distribution"]
+        logx = x.log().unsqueeze(-1)
+
+        params = self.net(logx).squeeze(-1)
+
+        params = params.view(*params.shape[:-1], -1, 2)
+        weights = F.softmax(params[..., 0], dim=-1)
+        alpha = params[..., 1].exp() * 2
+        theta = self.dk * torch.arange(1, self.n_dist + 1, device=x.device, dtype=params.dtype)
+        theta = theta.unsqueeze(0).expand(weights.shape)
+
+        mix = D.Categorical(probs=weights)
+        gamma = D.Gamma(alpha, theta)
         distribution = D.MixtureSameFamily(mix, gamma)
         self.cache["distribution"] = distribution
         return distribution
@@ -144,14 +188,15 @@ class EquilibriumGammaMixture(GammaMixture):
     # note: this is not learnable!
     def __init__(
         self,
+        net,
         *args,
-        get_alpha,
         alpha,
-        get_number_density,
-        get_alpha_coefficient,
+        n_dist=100,
         **kwargs,
     ):
         Generator.__init__(self, *args, **kwargs)
+        self.net = net(in_channels=1, out_channels=n_dist)
+        self.n_dist = n_dist
 
         assert self.data.mass == 0.0
         assert self.data.is_boson  # fermions more complicated
@@ -159,22 +204,31 @@ class EquilibriumGammaMixture(GammaMixture):
 
         self.eps = torch.finfo(torch.get_default_dtype()).eps
 
-        self.get_alpha = get_alpha
-        self.alpha = alpha
-        self.get_number_density = get_number_density
-        self.get_alpha_coefficient = get_alpha_coefficient
+        # cache x-dependent norm, because it is expensive to compute
+        self.cache = {}
+
+    def reset_cache(self):
+        self.cache = {}
 
     def _get_distribution(self, x, *args, **kwargs):
+        if self.cache.get("distribution", None) is not None:
+            return self.cache["distribution"]
+        logx = x.log().unsqueeze(-1)
+
+        params = self.net(logx).squeeze(-1)
+
         # initialize to analytical solution
-        num_components = 100
-        k = torch.arange(1, num_components).float().unsqueeze(0)
-        weights = 6 / (math.pi**2 * k**2)
-        alpha = 2
+        k = torch.arange(1, self.n_dist + 1, device=x.device, dtype=x.dtype).unsqueeze(0)
+        true_weights = 6 / (math.pi**2 * k**2)
+        log_weights = true_weights.log() * (1 + 1e-10 * params)
+        weights = F.softmax(log_weights, dim=-1)
+        alpha = 2 * torch.ones_like(weights)
         theta = k
 
-        mix = D.Categorical(probs=weights, validate_args=False)
-        gamma = D.Gamma(alpha, theta, validate_args=False)
+        mix = D.Categorical(probs=weights)
+        gamma = D.Gamma(alpha, theta)
         distribution = D.MixtureSameFamily(mix, gamma)
+        self.cache["distribution"] = distribution
         return distribution
 
 

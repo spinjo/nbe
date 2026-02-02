@@ -4,12 +4,11 @@ import math
 import os
 
 import torch
-from scipy.special import zeta
 from torch import nn
 
 from beans.utils.utils import HeteroscedasticLoss
 from experiments.base_experiment import BaseExperiment
-from experiments.detbal.collision import NaiveApproach, SingleParticleCollisionOperator
+from experiments.detbal.collision import SingleParticleCollisionOperator
 from experiments.detbal.plots import get_y_test, plotter
 from experiments.logger import LOGGER
 
@@ -17,15 +16,10 @@ from experiments.logger import LOGGER
 class DetailedBalanceExperiment(BaseExperiment):
     def init_physics(self):
         kwargs = dict(particle=self.particles[0], nsamples=self.cfg.training.nsamples)
-        if self.cfg.physics.approach == "full":
-            self.collision = SingleParticleCollisionOperator(
-                momentum_importance_sampling=self.cfg.physics.momentum_importance_sampling, **kwargs
-            )
-        elif self.cfg.physics.approach == "naive":
-            self.collision = NaiveApproach(**kwargs)
-        else:
-            raise ValueError(f"Unknown approach {self.cfg.approach}")
 
+        self.collision = SingleParticleCollisionOperator(
+            momentum_importance_sampling=self.cfg.physics.momentum_importance_sampling, **kwargs
+        )
         if self.cfg.physics.freeze_alpha:
             self.particles[0].net_alpha.requires_grad_(False)
 
@@ -37,10 +31,13 @@ class DetailedBalanceExperiment(BaseExperiment):
     def batch_loss(self):
         # placeholder
         x = self.get_x(self.cfg.training.batchsize)
-        _, _, dev, std = self.collision.get_collision_operator(x)
+        dev, std = self.collision.get_collision_operator(x)
         loss = self.loss_fn(dev, std)
+        mse = dev.square().mean()
+        std = std.mean()
+        mean = dev.mean()
 
-        return loss, dict()
+        return loss, {"mse": mse, "mean": mean, "mean_abs": mean.abs(), "std": std}
 
     def validate(self, step):
         val_loss = super().validate(step)
@@ -49,12 +46,10 @@ class DetailedBalanceExperiment(BaseExperiment):
             x = self.get_x(1)
             y = get_y_test().unsqueeze(0)
             prob_learned = self.particles[0].get_prob(x, y)
-            y, prob_learned = y.squeeze(), prob_learned.squeeze()
+            y, prob_learned = y.squeeze(0), prob_learned.squeeze(0)
 
-            n = self.particles[0].get_number_density(x)
-            T = (math.pi**2 / zeta(3) * n) ** (1 / 3)
-            prob_true = y**2 / ((y / T).exp() - 1)
-            prob_true /= torch.trapz(prob_true, y)
+            f_true = 1 / (y.exp() - 1)
+            prob_true = 6 * y / math.pi**2 * f_true
 
             y = y.detach().cpu()
             prob_learned = prob_learned.detach().cpu()
@@ -79,12 +74,14 @@ class DetailedBalanceExperiment(BaseExperiment):
             plot_dict["train_lr"] = self.train_lr
             plot_dict["grad_norm"] = torch.stack(self.grad_norm_train).cpu()
             plot_dict["val_probs"] = self.val_probs
+            plot_dict["train_metrics"] = self.train_metrics
+            plot_dict["val_metrics"] = self.val_metrics
             for key, value in self.train_metrics.items():
                 plot_dict[key] = value
         plotter(self.cfg, plot_path, plot_dict)
 
     def _init_metrics(self):
-        return dict()
+        return {"mse": [], "mean": [], "mean_abs": [], "std": []}
 
     def get_x(self, N):
         return torch.ones(N, device=self.device)

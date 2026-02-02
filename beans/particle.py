@@ -9,6 +9,7 @@ from beans.momentum import (
     BetaMixture,
     EquilibriumGammaMixture,
     EquilibriumRejectionSampler,
+    ErlangMixture,
     GammaMixture,
     Integrator,
     Parametrization,
@@ -60,6 +61,12 @@ class Particle(nn.Module):
             )
         elif generator == "equilibrium_gamma":
             self.generator = EquilibriumGammaMixture(
+                **general_kwargs,
+                **function_kwargs,
+                **generator_kwargs,
+            )
+        elif generator == "erlang":
+            self.generator = ErlangMixture(
                 **general_kwargs,
                 **function_kwargs,
                 **generator_kwargs,

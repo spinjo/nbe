@@ -23,6 +23,14 @@ def plotter(cfg, plot_path, plot_dict):
                 metric_label="Gradient norm",
                 logy=True,
             )
+            for key in plot_dict["train_metrics"].keys():
+                plot_training_metric(
+                    file=file,
+                    metrics=[plot_dict["train_metrics"][key], plot_dict["val_metrics"][key]],
+                    metric_label=key,
+                    labels=["train", "val"],
+                    logy=key in ["mse", "mean_abs", "std"],
+                )
 
     if cfg.evaluation.track_prob and cfg.plotting.plot_prob and cfg.train:
         filename = f"{plot_path}/probs.pdf"
