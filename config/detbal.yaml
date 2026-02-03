@@ -19,7 +19,7 @@ evaluation:
  track_prob: true
 
 plotting:
- plot_prob: true
+ gifs: true
 
 defaults:
  - particle@particle0

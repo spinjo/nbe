@@ -140,12 +140,12 @@ class GammaMixture(Generator):
         rate = params[..., 1].exp() * self.rate_0
 
         # initialization that enforces correct p(0) behaviour
-        # concentration, weights = concentration.clone(), weights.clone()
-        # concentration[:, 0] = 1
-        # weight0 = 6 / math.pi**2 / rate[:, 0] #* torch.exp(params[:, 0, 0])
-        # weight0 = weight0.clamp(max=1)
-        # weights[:,0] = weight0
-        # weights[:,1:] = F.softmax(weights[..., 1:], dim=-1) * (1 - weight0)
+        concentration, weights = concentration.clone(), weights.clone()
+        concentration[:, 0] = 1
+        weight0 = 6 / math.pi**2 / rate[:, 0] * torch.exp(params[:, 0, 0])
+        weight0 = weight0.clamp(min=0, max=1)
+        weights[:, 0] = weight0
+        weights[:, 1:] = F.softmax(weights[..., 1:], dim=-1) * (1 - weight0)
 
         mix = D.Categorical(probs=weights)
         gamma = D.Gamma(concentration, rate)

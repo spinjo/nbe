@@ -1,7 +1,10 @@
+import imageio
+import matplotlib.pyplot as plt
 import torch
 from matplotlib.backends.backend_pdf import PdfPages
+from pdf2image import convert_from_path
 
-from experiments.plots import plot_2d, plot_training_metric
+from experiments.plots import plot_training_metric
 
 
 def plotter(cfg, plot_path, plot_dict):
@@ -32,28 +35,58 @@ def plotter(cfg, plot_path, plot_dict):
                     logy=key in ["mse", "mean_abs", "std"],
                 )
 
-    if cfg.evaluation.track_prob and cfg.plotting.plot_prob and cfg.train:
+    if cfg.evaluation.track_prob and cfg.train:
         filename = f"{plot_path}/probs.pdf"
         y = get_y_test().cpu()
         with PdfPages(filename) as file:
             for step, vals in plot_dict["val_tracking"].items():
                 prob_learned, prob_true = vals["prob_learned"], vals["prob_true"]
-                plot_2d(
-                    file=file,
-                    xs=[y, y],
-                    ys=[prob_learned, prob_true],
-                    xlabel=r"$y$",
-                    ylabel=r"$p(y)$",
-                    title=f"iteration {step + 1}",
-                    labels=["learned", "true"],
-                    logx=True,
+
+                fig, axs = plt.subplots(
+                    3,
+                    1,
+                    figsize=(5, 5),
+                    sharex=True,
+                    gridspec_kw={"height_ratios": [3, 1, 1], "hspace": 0.00},
+                )
+                ax1, ax2, ax3 = axs
+                ax1.plot(y, prob_learned, "r-", label="learned")
+                ax1.plot(y, prob_true, "k--", label="true")
+                ax1.set_ylabel(r"$p(y)$")
+                ax1.set_ylim(-0.05, prob_true.max() * 1.1)
+                ax1.legend(frameon=False, loc=3)
+                ax1.text(
+                    0.95,
+                    0.95,
+                    f"iteration {step + 1}",
+                    transform=ax1.transAxes,
+                    ha="right",
+                    va="top",
                 )
 
-    if cfg.evaluation.track_prob and cfg.train:
+                ratio = prob_learned / prob_true
+                ax2.plot(y, ratio - 1, "r-")
+                ax2.plot(y, y * 0, "k--")
+                dy = min(ratio.abs().max(), 0.1) * 1.1
+                ax2.set_ylim(-dy, dy)
+                ax2.set_ylabel(r"$\frac{p_\mathrm{learned}(y)}{p_\mathrm{true}(y)}$")
+
+                ax3.set_yscale("log")
+                ax3.plot(y, torch.abs(ratio - 1), "r-")
+                ax3.set_ylabel(r"$|\frac{p_\mathrm{learned}(y)}{p_\mathrm{truth}(y)}-1|$")
+                yvals = [1e0, 1e-2, 1e-4]
+                ax3.set_yticks(yvals)
+                for yval in yvals:
+                    ax3.plot(y, y * 0 + yval, "k--", lw=0.5)
+                ax3.set_ylim(1e-5, 1e1)
+
+                ax3.set_xscale("log")
+                ax3.set_ylabel(r"$y$")
+                fig.savefig(file, format="pdf")
+                plt.close()
+
         filename = f"{plot_path}/mixture.pdf"
         with PdfPages(filename) as file:
-            import matplotlib.pyplot as plt
-
             for step, vals in plot_dict["val_tracking"].items():
                 weights = cfg.particle0.generator_kwargs.n_dist * vals["weights"]
 
@@ -77,8 +110,6 @@ def plotter(cfg, plot_path, plot_dict):
 
         filename = f"{plot_path}/mixture_hist.pdf"
         with PdfPages(filename) as file:
-            import matplotlib.pyplot as plt
-
             xrange = [0, 5]
             yrange = [0, 2]
 
@@ -111,6 +142,15 @@ def plotter(cfg, plot_path, plot_dict):
                 fig.colorbar(hist[3], ax=ax, label="Sum of weights")
                 plt.savefig(file, format="pdf")
                 plt.close()
+
+    if cfg.evaluation.track_prob and cfg.plotting.gifs and cfg.train:
+        for file in ["probs", "mixture", "mixture_hist"]:
+            pdf_path = f"{cfg.run_dir}/plots_{cfg.run_idx}/{file}.pdf"
+            gif_path = f"{cfg.run_dir}/plots_{cfg.run_idx}/{file}.gif"
+
+            images = convert_from_path(pdf_path)
+            duration = 10 / len(images)
+            imageio.mimsave(gif_path, images, duration=duration)
 
 
 def get_y_test():
