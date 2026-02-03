@@ -19,4 +19,4 @@ torchquad
 # create gifs
 pdf2image
 pillow
-imageio
+imageio[ffmpeg]

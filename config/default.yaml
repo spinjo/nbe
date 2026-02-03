@@ -9,7 +9,7 @@ seed: null
 use_float64: true
 float32_matmul_precision: highest
 
-save: false
+save: true
 save_source: true
 warm_start_idx: null
 

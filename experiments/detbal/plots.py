@@ -1,4 +1,4 @@
-import imageio
+import imageio.v2 as imageio
 import matplotlib.pyplot as plt
 import torch
 from matplotlib.backends.backend_pdf import PdfPages
@@ -64,24 +64,29 @@ def plotter(cfg, plot_path, plot_dict):
                     va="top",
                 )
 
-                ratio = prob_learned / prob_true
-                ax2.plot(y, ratio - 1, "r-")
+                diff = (prob_learned - prob_true).abs()
+                ax2.set_yscale("log")
+                ax2.plot(y, diff, "r-")
                 ax2.plot(y, y * 0, "k--")
-                dy = min(ratio.abs().max(), 0.1) * 1.1
-                ax2.set_ylim(-dy, dy)
-                ax2.set_ylabel(r"$\frac{p_\mathrm{learned}(y)}{p_\mathrm{true}(y)}$")
+                ax2.set_ylabel(r"$|p_\mathrm{learned}(y) - p_\mathrm{true}(y)|$")
+                yvals = [1e0, 1e-2, 1e-4, 1e-6]
+                ax2.set_yticks(yvals)
+                for yval in yvals:
+                    ax2.plot(y, y * 0 + yval, "k--", lw=0.5)
+                ax2.set_ylim(1e-7, 1e1)
 
+                ratio = prob_learned / prob_true
                 ax3.set_yscale("log")
                 ax3.plot(y, torch.abs(ratio - 1), "r-")
                 ax3.set_ylabel(r"$|\frac{p_\mathrm{learned}(y)}{p_\mathrm{truth}(y)}-1|$")
-                yvals = [1e0, 1e-2, 1e-4]
+                yvals = [1e0, 1e-2, 1e-4, 1e-6]
                 ax3.set_yticks(yvals)
                 for yval in yvals:
                     ax3.plot(y, y * 0 + yval, "k--", lw=0.5)
-                ax3.set_ylim(1e-5, 1e1)
+                ax3.set_ylim(1e-7, 1e1)
 
                 ax3.set_xscale("log")
-                ax3.set_ylabel(r"$y$")
+                ax3.set_xlabel(r"$y$")
                 fig.savefig(file, format="pdf")
                 plt.close()
 
@@ -146,11 +151,11 @@ def plotter(cfg, plot_path, plot_dict):
     if cfg.evaluation.track_prob and cfg.plotting.gifs and cfg.train:
         for file in ["probs", "mixture", "mixture_hist"]:
             pdf_path = f"{cfg.run_dir}/plots_{cfg.run_idx}/{file}.pdf"
-            gif_path = f"{cfg.run_dir}/plots_{cfg.run_idx}/{file}.gif"
+            mp4_path = f"{cfg.run_dir}/plots_{cfg.run_idx}/{file}.mp4"
 
             images = convert_from_path(pdf_path)
-            duration = 10 / len(images)
-            imageio.mimsave(gif_path, images, duration=duration)
+            fps = min(10, max(1, len(images) / 10))
+            imageio.mimsave(mp4_path, images, fps=fps)
 
 
 def get_y_test():

@@ -1,5 +1,5 @@
-iterations: 1000
-batchsize: 128
+iterations: 10000
+batchsize: 1
 
 optimizer: AdamW
 lr: 3e-4
@@ -12,8 +12,8 @@ scheduler_scale: 1
 cosanneal_eta_min: 0
 
 log_every_n_steps: 200
-validate_interval: 500
+validate_interval: 100
 validation_batches: 10
 
-es_patience: 100
+es_patience: 100000000
 clip_grad_norm: null
