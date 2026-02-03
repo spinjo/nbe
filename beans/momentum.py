@@ -92,6 +92,8 @@ class GammaMixture(Generator):
         assert self.data.is_boson, "GammaMixture only supports bosons."
         self.get_alpha = get_alpha
         self.eps = torch.finfo(torch.get_default_dtype()).eps
+
+        self.n_dist = n_dist
         self.concentration_0 = concentration_0
         self.rate_0 = rate_0
 
@@ -131,12 +133,19 @@ class GammaMixture(Generator):
         params = self.net(inputs).squeeze(-1)
 
         params = params.view(*params.shape[:-1], -1, 3)
-        weights = F.softmax(params[..., 0], dim=-1)
 
         # initialize to Gamma(2,1)
-        concentration = params[..., 2].exp() * self.concentration_0
+        weights = F.softmax(params[..., 0], dim=-1)
+        concentration = 1 + F.softplus(params[..., 2]) * (self.concentration_0 - 1) / math.log(2)
         rate = params[..., 1].exp() * self.rate_0
-        print(rate.mean())
+
+        # initialization that enforces correct p(0) behaviour
+        # concentration, weights = concentration.clone(), weights.clone()
+        # concentration[:, 0] = 1
+        # weight0 = 6 / math.pi**2 / rate[:, 0] #* torch.exp(params[:, 0, 0])
+        # weight0 = weight0.clamp(max=1)
+        # weights[:,0] = weight0
+        # weights[:,1:] = F.softmax(weights[..., 1:], dim=-1) * (1 - weight0)
 
         mix = D.Categorical(probs=weights)
         gamma = D.Gamma(concentration, rate)
@@ -185,6 +194,9 @@ class ErlangMixture(GammaMixture):
         gamma = D.Gamma(concentration, rate)
         distribution = D.MixtureSameFamily(mix, gamma)
         self.cache["distribution"] = distribution
+        self.cache["weights"] = weights.squeeze(0)
+        self.cache["rate"] = rate.squeeze(0)
+        self.cache["concentration"] = concentration.squeeze(0)
         return distribution
 
 

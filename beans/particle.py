@@ -115,6 +115,9 @@ class Particle(nn.Module):
         inputs = x.log().unsqueeze(-1)
         logalpha = self.net_alpha(inputs).squeeze(-1)
         alpha = logalpha.exp()
+
+        # return equilibrium solution for now (probably not necessary though)
+        return 1 / 24 * torch.ones_like(alpha)
         return alpha
 
     def _get_global_quantity(self, quantity, x, *args, **kwargs):
