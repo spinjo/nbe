@@ -37,54 +37,34 @@ class SingleParticleCollisionOperator(CollisionOperator):
         # Compute plus and minus contributions seperately (using the same samples).
         # Currently this doesn't do anything, because forward/inverse is symmetric anyways.
         # But with different particles we have to be more careful here.
-        pls_main, pls_norm = self._get_collision_operator(x, *args, **kwargs)
-        mns_main, mns_norm = self._get_collision_operator(x, *args, **kwargs)
-        mns_main, mns_norm = -mns_main, -mns_norm  # simple for now
-        integrand_main = torch.cat([pls_main, mns_main], dim=-1)
-        # integrand_norm = torch.cat([pls_norm, mns_norm], dim=-1)
+        pls_grad, pls_detach = self._get_collision_operator(x, *args, **kwargs)
+        mns_grad, mns_detach = self._get_collision_operator(x, *args, **kwargs)
+        integrand_grad = torch.cat([pls_grad, -mns_grad], dim=-1)
+        integrand_detach = torch.cat([pls_detach, -mns_detach], dim=-1)
 
-        integral_main, std_main = monte_carlo_estimate(integrand_main)
-        return integral_main, std_main
-
-        """
-        integral_norm, std_norm = monte_carlo_estimate(integrand_norm)
-        cov = (
-            1
-            / (integrand_main.shape[-1] - 1)
-            * torch.sum((integrand_main - integral_main) * (integrand_norm - integral_norm), dim=-1)
-        )
-        cov = 0  # otherwise nan
-        integral_eff = integral_main / integral_norm
-        std_eff = (
-            torch.sqrt(std_main**2 + integral_eff**2 * std_norm**2 - 2 * integral_eff * cov)
-            / integral_norm
-        )
-        # print(f"{integral_main.item():.2e}+-{std_main.item():.2e} {integral_norm.item():.2e}+-{std_norm.item():.2e} {integral_eff.item():.2e}+-{std_eff.item():.2e}")
-
-        return integral_eff, std_eff
-        """
+        integral_grad, std_grad = monte_carlo_estimate(integrand_grad)
+        integral_detach, std_detach = monte_carlo_estimate(integrand_detach)
+        return integral_grad, std_grad, integral_detach, std_detach
 
     def _get_collision_operator(self, x, *args, **kwargs):
         p, det = self._sample_phase_space(x)
-        Lambda, Lambda_sum = self._get_Lambda(x, p)
+        Lambda = self._get_Lambda(x, p)
         prefactor = self._get_prefactor(x)
         matrix_element = self._get_matrix_element(x, p)
         integrand_naive = prefactor * matrix_element * Lambda * det
 
-        integrand_norm = prefactor * matrix_element * Lambda_sum * det
-
         # second loss term required for correct gradients
-        """
-        if self.momentum_importance_sampling:
+        if self.momentum_importance_sampling and False:
             ys = p[..., 1:].square().sum(dim=-1).sqrt().unbind(dim=-1)
             ys_in = ys[:2]
             log_prob_in = torch.stack([self.particle.get_log_prob(x, y) for y in ys_in], dim=-1)
             integrand_sampling = integrand_naive.detach() * log_prob_in.sum(dim=-1)
         else:
             integrand_sampling = 0
-        """
 
-        return integrand_naive, integrand_norm
+        integrand_grad = integrand_naive + integrand_sampling
+        integrand_detach = integrand_naive.detach()
+        return integrand_grad, integrand_detach
 
     def _sample_phase_space(self, x):
         # generate initial state (in the lab frame)
@@ -143,8 +123,7 @@ class SingleParticleCollisionOperator(CollisionOperator):
         Lambda_mns = f3 * f4 * (1 + sign * f1) * (1 + sign * f2)
 
         Lambda = Lambda_pls - Lambda_mns
-        Lambda_sum = Lambda_pls + Lambda_mns
-        return Lambda, Lambda_sum
+        return Lambda
 
     def _get_prefactor(self, x):
         # is this more complicated? dofs?

@@ -31,14 +31,21 @@ class DetailedBalanceExperiment(BaseExperiment):
     def batch_loss(self):
         # placeholder
         x = self.get_x(self.cfg.training.batchsize)
-        dev, std = self.collision.get_collision_operator(x)
+        dev, std, dev_detach, std_detach = self.collision.get_collision_operator(x)
         loss = self.loss_fn(dev, std)
-        mse = dev.square().mean()
-        std = std.mean()
-        mean = dev.mean()
+        loss_detach = self.loss_fn(dev_detach, std_detach)
+        mse = dev_detach.square().mean()
+        std = std_detach.mean()
+        mean = dev_detach.mean()
 
         self.collision.reset_cache()
-        return loss, {"mse": mse, "mean": mean, "mean_abs": mean.abs(), "std": std}
+        return loss, {
+            "loss_detach": loss_detach,
+            "mse": mse,
+            "mean": mean,
+            "mean_abs": mean.abs(),
+            "std": std,
+        }
 
     def validate(self, step):
         val_loss = super().validate(step)
@@ -86,7 +93,7 @@ class DetailedBalanceExperiment(BaseExperiment):
         plotter(self.cfg, plot_path, plot_dict)
 
     def _init_metrics(self):
-        return {"mse": [], "mean": [], "mean_abs": [], "std": []}
+        return {"loss_detach": [], "mse": [], "mean": [], "mean_abs": [], "std": []}
 
     def get_x(self, N):
         return torch.ones(N, device=self.device)
