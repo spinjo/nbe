@@ -100,6 +100,36 @@ class GammaMixture(Generator):
         return y, prob
 
 
+class EquilibriumGammaMixture(GammaMixture):
+    def __init__(self, *args, n_dist=100, eps_learned=1e-10, **kwargs):
+        super().__init__(*args, n_dist=n_dist, **kwargs)
+        self.num_params = self.n_dist
+        self.eps_learned = eps_learned
+
+    def fill_cache(self, params):
+        # gamma mixture representation of Bose-Einstein distribution
+        k = torch.arange(1, self.n_dist + 1, device=params.device, dtype=params.dtype).unsqueeze(0)
+        weights = 6 / (math.pi**2 * k**2)
+        learnable_pseudo_correction = (
+            1 + self.eps_learned * params
+        )  # gradient-dependent correction to enable learning
+        log_weights = weights.log() * learnable_pseudo_correction
+        weights = F.softmax(log_weights, dim=-1)
+        concentration = 2 * torch.ones_like(weights)
+        rate = k
+
+        mix = D.Categorical(probs=weights)
+        gamma = D.Gamma(concentration, rate)
+        distribution = D.MixtureSameFamily(mix, gamma)
+
+        self.cache = {
+            "weights": weights,
+            "concentration": concentration,
+            "rate": rate,
+            "distribution": distribution,
+        }
+
+
 class Integrator:
     def __init__(self, approach="trapezoid", N=1000, eps=1e-5):
         INTEGRATOR_DICT = {
