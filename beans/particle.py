@@ -48,7 +48,7 @@ class Particle(nn.Module):
         energy = (y**2 + mass**2).sqrt()
         return energy
 
-    def _get_alpha_coefficient(self, quantity, x, y, *args, **kwargs):
+    def get_C_alpha(self, quantity, x, y, *args, **kwargs):
         prefactor = 2 * math.pi**2 / self.data.dofs
 
         if quantity == "number_density":
@@ -92,8 +92,8 @@ class Particle(nn.Module):
     def get_f(self, x, y, *args, **kwargs):
         alpha = self.get_alpha(x, *args, **kwargs).unsqueeze(-1)
         prob = self.get_log_prob(x, y, *args, **kwargs).exp()
-        alpha_coefficient = self._get_alpha_coefficient(self.alpha, x, y, *args, **kwargs)
-        f = alpha * prob * alpha_coefficient
+        C_alpha = self.get_C_alpha(self.alpha, x, y, *args, **kwargs)
+        f = alpha * prob * C_alpha
         return f
 
 

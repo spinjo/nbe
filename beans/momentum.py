@@ -28,7 +28,9 @@ class Generator(torch.nn.Module):
 class GammaMixture(Generator):
     """Momentum generation with a mixture of Gamma distributions."""
 
-    def __init__(self, *args, n_dist=50, concentration_0=2, rate_0=1, **kwargs):
+    def __init__(
+        self, *args, n_dist=50, conc_mean=2, conc_std=1, rate_mean=1, rate_std=1, **kwargs
+    ):
         super().__init__(*args, **kwargs)
 
         assert self.data.is_boson, "GammaMixture only supports bosons."
@@ -36,8 +38,10 @@ class GammaMixture(Generator):
 
         self.num_params = 3 * n_dist
         self.n_dist = n_dist
-        self.concentration_0 = concentration_0
-        self.rate_0 = rate_0
+        self.conc_mean = conc_mean
+        self.conc_std = conc_std
+        self.rate_mean = rate_mean
+        self.rate_std = rate_std
 
         # cache x-dependent norm, because it is expensive to compute
         self.cache = None
@@ -50,8 +54,10 @@ class GammaMixture(Generator):
 
         # initialize to Gamma(2,1)
         weights = F.softmax(params[..., 0], dim=-1)
-        concentration = 1 + F.softplus(params[..., 2]) * (self.concentration_0 - 1) / math.log(2)
-        rate = params[..., 1].exp() * self.rate_0
+        concentration = 1 + F.softplus(self.conc_std * params[..., 2]) * (
+            self.conc_mean - 1
+        ) / math.log(2)
+        rate = params[..., 1].mul(self.rate_std).exp() * self.rate_mean
 
         # initialization that enforces correct p(0) behaviour
         concentration, weights = concentration.clone(), weights.clone()
