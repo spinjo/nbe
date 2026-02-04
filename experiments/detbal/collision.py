@@ -33,7 +33,12 @@ class SingleParticleCollisionOperator(CollisionOperator):
     def reset_cache(self):
         self.particle.reset_cache()
 
+    def fill_cache(self, x):
+        self.particle.fill_cache(x)
+
     def get_collision_operator(self, x, *args, **kwargs):
+        self.fill_cache(x)
+
         # Compute plus and minus contributions seperately (using the same samples).
         # Currently this doesn't do anything, because forward/inverse is symmetric anyways.
         # But with different particles we have to be more careful here.
@@ -69,8 +74,8 @@ class SingleParticleCollisionOperator(CollisionOperator):
     def _sample_phase_space(self, x):
         # generate initial state (in the lab frame)
         if self.momentum_importance_sampling:
-            y1, prob_y1 = self.particle.sample_momentum(x, nsamples=self.nsamples)
-            y2, prob_y2 = self.particle.sample_momentum(x, nsamples=self.nsamples)
+            y1, prob_y1 = self.particle.sample_y(x, nsamples=self.nsamples)
+            y2, prob_y2 = self.particle.sample_y(x, nsamples=self.nsamples)
         else:
             y1 = self.momentum_generator.sample((x.shape[0], self.nsamples))
             y2 = self.momentum_generator.sample((x.shape[0], self.nsamples))

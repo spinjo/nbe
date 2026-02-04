@@ -8,23 +8,20 @@ data:
 
 alpha: phasespace
 generator: gamma
+
 integrator_kwargs:
-  approach: trapezoid
-  N: 1000
-parametrization_kwargs:
-  alpha: 2.5
-  beta: 2.5
+ approach: trapezoid
+ N: 1000
+
 generator_kwargs:
-  n_dist: 100
+ n_dist: 100
 
-net_alpha:
+net:
+ _target_: beans.networks.mlp.MLP
+ _partial_: true
  in_channels: 1
- out_channels: 1
+ out_channels: null
 
-net_momentum:
-  _partial_: true
-
-defaults:
- - /mlp@net_alpha
- - /mlp@net_momentum
- - _self_
+ hidden_channels: 64
+ hidden_layers: 2
+ dropout_prob: null

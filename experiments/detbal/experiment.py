@@ -20,8 +20,6 @@ class DetailedBalanceExperiment(BaseExperiment):
         self.collision = SingleParticleCollisionOperator(
             momentum_importance_sampling=self.cfg.physics.momentum_importance_sampling, **kwargs
         )
-        if self.cfg.physics.freeze_alpha:
-            self.particles[0].net_alpha.requires_grad_(False)
 
         self.loss_fn = HeteroscedasticLoss() if self.cfg.training.heteroscedastic else nn.MSELoss()
 
@@ -52,8 +50,10 @@ class DetailedBalanceExperiment(BaseExperiment):
 
         if self.cfg.evaluation.track_prob:
             x = self.get_x(1)
+            self.collision.fill_cache(x)
+
             y = get_y_test().unsqueeze(0)
-            prob_learned = self.particles[0].get_prob(x, y)
+            prob_learned = self.particles[0].get_log_prob(x, y).exp()
             y, prob_learned = y.squeeze(0), prob_learned.squeeze(0)
 
             f_true = 1 / (y.exp() - 1)
@@ -65,7 +65,9 @@ class DetailedBalanceExperiment(BaseExperiment):
 
             self.val_tracking[step] = {"prob_learned": prob_learned, "prob_true": prob_true}
             for key in ["weights", "concentration", "rate"]:
-                self.val_tracking[step][key] = self.particles[0].generator.cache[key].detach().cpu()
+                self.val_tracking[step][key] = (
+                    self.particles[0].generator.cache[key].squeeze().detach().cpu()
+                )
 
             self.collision.reset_cache()
 

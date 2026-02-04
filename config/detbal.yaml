@@ -2,7 +2,6 @@ exp_type: detbal
 exp_name: detbal_debug
 
 physics:
- freeze_alpha: true
  momentum_importance_sampling: true
 
 training:
