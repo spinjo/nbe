@@ -14,7 +14,6 @@ torch>=2.0.0
 
 # project-specific
 madevent7
-torchquad
 
 # create gifs
 pdf2image

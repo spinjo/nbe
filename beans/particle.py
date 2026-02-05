@@ -5,7 +5,7 @@ import math
 import torch
 from torch import nn
 
-from beans.momentum import EquilibriumGammaMixture, GammaMixture, Integrator
+from beans.generator import EquilibriumGammaMixture, GammaMixture
 
 
 class Particle(nn.Module):
@@ -16,7 +16,6 @@ class Particle(nn.Module):
         *args,
         alpha="phasespace",
         generator="gamma",
-        integrator_kwargs={},
         generator_kwargs={},
         **kwargs,
     ):
@@ -25,7 +24,6 @@ class Particle(nn.Module):
 
         assert alpha == "phasespace", f"alpha={alpha} not implemented yet"
         self.alpha = alpha
-        self.integrator = Integrator(**integrator_kwargs)
 
         generator_kwargs["data"] = data
         if generator == "gamma":

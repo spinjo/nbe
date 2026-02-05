@@ -9,10 +9,6 @@ data:
 alpha: phasespace
 generator: gamma
 
-integrator_kwargs:
- approach: trapezoid
- N: 1000
-
 generator_kwargs:
  n_dist: 50
  conc_mean: 2

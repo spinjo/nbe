@@ -12,7 +12,6 @@ import torch
 import torch.distributed as dist
 from hydra.utils import instantiate
 from omegaconf import OmegaConf, errors, open_dict
-from torchquad import enable_cuda, set_log_level
 from tqdm.auto import tqdm
 
 import experiments.logger as logger_module
@@ -106,6 +105,7 @@ class BaseExperiment:
             except FileNotFoundError as err:
                 raise ValueError(f"Cannot load particles from {state_path}") from err
 
+        self.particles.to(self.device, dtype=self.dtype)
         if self.world_size > 1:
             self.particles = torch.nn.parallel.DistributedDataParallel(
                 self.particles,
@@ -194,7 +194,6 @@ class BaseExperiment:
         for name, other_logger in logging.root.manager.loggerDict.items():
             if "main" not in name:
                 other_logger.level = logging.WARNING
-        set_log_level("WARNING")
 
         if logger_module.LOGGING_INITIALIZED:
             LOGGER.info("Logger already initialized")
@@ -238,8 +237,7 @@ class BaseExperiment:
             if torch.cuda.is_available() and self.cfg.gpus != 0
             else torch.device("cpu")
         )
-        if self.device == torch.device("cuda"):
-            enable_cuda()
+        torch.set_default_device(self.device)
         LOGGER.info(f"Using device {self.device}; see {self.world_size} GPUs in total")
 
         self.dtype = torch.float64 if self.cfg.use_float64 else torch.float32

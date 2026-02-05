@@ -5,7 +5,6 @@ import math
 import torch
 import torch.distributions as D
 import torch.nn.functional as F
-from torchquad import Boole, GaussLegendre, Simpson, Trapezoid
 
 
 class Generator(torch.nn.Module):
@@ -128,36 +127,3 @@ class EquilibriumGammaMixture(GammaMixture):
             "rate": rate,
             "distribution": distribution,
         }
-
-
-class Integrator:
-    def __init__(self, approach="trapezoid", N=1000, eps=1e-5):
-        INTEGRATOR_DICT = {
-            "trapezoid": Trapezoid,
-            "simpson": Simpson,
-            "boole": Boole,
-            "gausslegendre": GaussLegendre,
-        }
-        self.integrator = INTEGRATOR_DICT[approach]()
-        self.N = N
-
-        if eps is None:
-            eps = torch.finfo(torch.get_default_dtype()).eps
-        self.eps = eps
-
-    def integrate(self, func, N_min=None, N_max=None):
-        def func_raw(u_local):
-            u_local = u_local.squeeze(-1).unsqueeze(0)
-            result = func(u_local)
-            return result.transpose(0, 1)
-
-        assert not (N_min and N_max), "Only one of N_min and N_max can be specified."
-        if N_max is not None:
-            N = min(self.N, N_max)
-        elif N_min is not None:
-            N = max(self.N, N_min)
-        else:
-            N = self.N
-        return self.integrator.integrate(
-            func_raw, dim=1, integration_domain=[[self.eps, 1 - self.eps]], N=N
-        )
