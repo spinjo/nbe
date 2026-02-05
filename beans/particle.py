@@ -40,9 +40,9 @@ class Particle(nn.Module):
 
         self.cache = None
 
-    def reset_cache(self):
+    def clear_cache(self):
         self.cache = None
-        self.generator.reset_cache()
+        self.generator.clear_cache()
 
     def fill_cache(self, x, *args, **kwargs):
         if self.cache is not None:

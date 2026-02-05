@@ -27,6 +27,15 @@ def plotter(cfg, plot_path, plot_dict):
                 metric_label="Gradient norm",
                 logy=True,
             )
+            plot_training_metric(
+                file=file,
+                metrics=[plot_dict["train_loss_grad"]],
+                metric_label="Loss_grad",
+                labels=["train"],
+                rightmetric=plot_dict["train_lr"],
+                rightlabel="Learning rate",
+                logy=not cfg.collision.heteroscedastic,
+            )
             for key in plot_dict["train_metrics"].keys():
                 plot_training_metric(
                     file=file,
@@ -40,7 +49,7 @@ def plotter(cfg, plot_path, plot_dict):
         filename = f"{plot_path}/probs.pdf"
         y = get_y_test().cpu()
         with PdfPages(filename) as file:
-            for step, vals in reversed(plot_dict["val_tracking"].items()):
+            for step, vals in reversed(plot_dict["val_tracker"].items()):
                 prob_learned, prob_true = vals["prob_learned"], vals["prob_true"]
 
                 fig, axs = plt.subplots(
@@ -93,7 +102,7 @@ def plotter(cfg, plot_path, plot_dict):
 
         filename = f"{plot_path}/mixture.pdf"
         with PdfPages(filename) as file:
-            for step, vals in reversed(plot_dict["val_tracking"].items()):
+            for step, vals in reversed(plot_dict["val_tracker"].items()):
                 weights = cfg.particle0.generator_kwargs.n_dist * vals["weights"]
 
                 fig, ax = plt.subplots(1, 1, figsize=(5, 4))

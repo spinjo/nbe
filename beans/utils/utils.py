@@ -27,7 +27,7 @@ class HeteroscedasticLossWithScoreFunction(nn.MSELoss):
 
         if self.heteroscedastic:
             # - log prob_normal(input-target, input_std)
-            loss_naive = dev**2 / (2 * input_std**2) + input_std.log() / 2
+            loss_naive = dev**2 / (2 * input_std**2) + input_std.log()
         else:
             loss_naive = dev**2
 

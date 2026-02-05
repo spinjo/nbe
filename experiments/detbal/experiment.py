@@ -14,30 +14,29 @@ from experiments.logger import LOGGER
 
 class DetailedBalanceExperiment(BaseExperiment):
     def init_physics(self):
-        kwargs = dict(particle=self.particles[0], nsamples=self.cfg.collision.nsamples)
-        self.collision = SingleParticleCollisionOperator(**kwargs)
+        self.collision = SingleParticleCollisionOperator(particle=self.particles[0])
 
         self.loss_fn = HeteroscedasticLossWithScoreFunction(
             heteroscedastic=self.cfg.collision.heteroscedastic,
             score_baseline=self.cfg.collision.score_baseline,
         )
 
-        # TODO: make this nicer
-        self.val_tracking = {}
+        self.val_tracker = {}
 
     def batch_loss(self):
         x = self.get_x(self.cfg.training.batchsize)
-        dev, std, integrand, score = self.collision.get_collision_operator(x)
-        loss, loss_detach = self.loss_fn(dev, std, integrand=integrand, score=score)
-        self.collision.reset_cache()
+        dev, std, integrand, score = self.collision.get_collision_operator(
+            x, nsamples=self.cfg.training.nsamples
+        )
+        loss_grad, loss = self.loss_fn(dev, std, integrand=integrand, score=score)
 
-        return loss, {
-            "loss_detach": loss_detach,
+        metrics = {
             "mse": dev.square().mean(),
             "mean": dev.mean(),
             "mean_abs": dev.mean().abs(),
             "std": std.mean(),
         }
+        return loss_grad, loss, metrics
 
     def validate(self, step):
         val_loss = super().validate(step)
@@ -57,18 +56,25 @@ class DetailedBalanceExperiment(BaseExperiment):
             prob_learned = prob_learned.detach().cpu()
             prob_true = prob_true.detach().cpu()
 
-            self.val_tracking[step] = {"prob_learned": prob_learned, "prob_true": prob_true}
+            self.val_tracker[step] = {"prob_learned": prob_learned, "prob_true": prob_true}
             for key in ["weights", "concentration", "rate"]:
-                self.val_tracking[step][key] = (
+                self.val_tracker[step][key] = (
                     self.particles[0].generator.cache[key].squeeze().detach().cpu()
                 )
 
-            self.collision.reset_cache()
+            self.collision.clear_cache()
 
         return val_loss
 
+    @torch.no_grad()
     def evaluate(self):
-        pass
+        x = self.get_x(1)
+        self.collision.fill_cache(x)
+        dev, std, _, _ = self.collision.get_collision_operator(
+            x, nsamples=self.cfg.evaluation.nsamples
+        )
+        dev, std = dev.squeeze(0).cpu().item(), std.squeeze(0).cpu().item()
+        LOGGER.info(f"Collision integral = {dev:.2e} +/- {std:.2e}")
 
     def plot(self):
         plot_path = os.path.join(self.cfg.run_dir, f"plots_{self.cfg.run_idx}")
@@ -77,11 +83,12 @@ class DetailedBalanceExperiment(BaseExperiment):
 
         plot_dict = dict()
         if self.cfg.train:
+            plot_dict["train_loss_grad"] = self.train_loss_grad
             plot_dict["train_loss"] = self.train_loss
             plot_dict["val_loss"] = self.val_loss
             plot_dict["train_lr"] = self.train_lr
             plot_dict["grad_norm"] = torch.stack(self.grad_norm_train).cpu()
-            plot_dict["val_tracking"] = self.val_tracking
+            plot_dict["val_tracker"] = self.val_tracker
             plot_dict["train_metrics"] = self.train_metrics
             plot_dict["val_metrics"] = self.val_metrics
             for key, value in self.train_metrics.items():
@@ -89,7 +96,7 @@ class DetailedBalanceExperiment(BaseExperiment):
         plotter(self.cfg, plot_path, plot_dict)
 
     def _init_metrics(self):
-        return {"loss_detach": [], "mse": [], "mean": [], "mean_abs": [], "std": []}
+        return {"mse": [], "mean": [], "mean_abs": [], "std": []}
 
     def get_x(self, N):
         return torch.ones(N, device=self.device)

@@ -2,7 +2,6 @@ exp_type: detbal
 exp_name: detbal_debug
 
 collision:
- nsamples: 10000
  heteroscedastic: true
  score_baseline: true
 
@@ -16,6 +15,7 @@ particles:
 
 evaluation:
  track_prob: true
+ nsamples: 100000
 
 plotting:
  gifs: true

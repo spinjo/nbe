@@ -21,7 +21,7 @@ class Generator(torch.nn.Module):
     def log_prob(self, x, y, *args, **kwargs):
         raise NotImplementedError
 
-    def reset_cache(self):
+    def clear_cache(self):
         pass
 
 
@@ -43,10 +43,9 @@ class GammaMixture(Generator):
         self.rate_mean = rate_mean
         self.rate_std = rate_std
 
-        # cache x-dependent norm, because it is expensive to compute
         self.cache = None
 
-    def reset_cache(self):
+    def clear_cache(self):
         self.cache = None
 
     def fill_cache(self, params):
@@ -60,6 +59,7 @@ class GammaMixture(Generator):
         rate = params[..., 1].mul(self.rate_std).exp() * self.rate_mean
 
         # initialization that enforces correct p(0) behaviour
+        # TODO: make this more systematic (currently very empirical, can find wrong solution)
         concentration, weights = concentration.clone(), weights.clone()
         concentration[:, 0] = 1
         weight0 = 6 / math.pi**2 / rate[:, 0] * torch.exp(params[:, 0, 0])

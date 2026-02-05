@@ -321,10 +321,12 @@ class BaseExperiment:
         # performance metrics
         (
             self.train_lr,
+            self.train_loss_grad,
             self.train_loss,
             self.val_loss,
             self.grad_norm_train,
         ) = (
+            [],
             [],
             [],
             [],
@@ -406,11 +408,11 @@ class BaseExperiment:
 
     def _step(self, step):
         self.optimizer.zero_grad()
-        loss, metrics = self.batch_loss()
+        loss_grad, loss, metrics = self.batch_loss()
 
-        if not torch.isfinite(loss):
-            LOGGER.warning(f"Loss is nonfinite (loss={loss}) at iteration {step}")
-        loss.backward()
+        if not torch.isfinite(loss_grad):
+            LOGGER.warning(f"Loss is nonfinite (loss={loss_grad}) at iteration {step}")
+        loss_grad.backward()
 
         grad_norm = (
             torch.nn.utils.clip_grad_norm_(
@@ -438,9 +440,12 @@ class BaseExperiment:
 
         # track metrics
         if self.world_size > 1:
+            dist.all_reduce(loss_grad, op=dist.ReduceOp.SUM)
             dist.all_reduce(loss, op=dist.ReduceOp.SUM)
+            loss_grad /= self.world_size
             loss /= self.world_size
         self.train_loss.append(loss.detach().item())
+        self.train_loss_grad.append(loss_grad.detach().item())
         self.train_lr.append(self.optimizer.param_groups[0]["lr"])
         self.grad_norm_train.append(grad_norm)
         for key, value in metrics.items():
@@ -455,7 +460,7 @@ class BaseExperiment:
 
         self.particles.eval()
         for _ in range(self.cfg.training.validation_batches):
-            loss, metric = self.batch_loss()
+            _, loss, metric = self.batch_loss()
 
             if self.world_size > 1:
                 dist.all_reduce(loss, op=dist.ReduceOp.SUM)

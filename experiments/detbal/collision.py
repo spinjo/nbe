@@ -16,41 +16,41 @@ from beans.utils.utils import monte_carlo_estimate
 
 
 class SingleParticleCollisionOperator(CollisionOperator):
-    def __init__(self, particle, nsamples, *args, **kwargs):
+    def __init__(self, particle, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.particle = particle
-        self.nsamples = nsamples
 
         self.mapping = TPropagatorMapping(integration_order=[0], invariant_power=0.7)
 
-    def reset_cache(self):
-        self.particle.reset_cache()
+    def clear_cache(self):
+        self.particle.clear_cache()
 
     def fill_cache(self, x):
         self.particle.fill_cache(x)
 
-    def get_collision_operator(self, x, *args, **kwargs):
+    def get_collision_operator(self, x, nsamples, *args, **kwargs):
         self.fill_cache(x)
 
         # Compute plus and minus contributions seperately (using the same samples).
         # Currently this doesn't do anything, because forward/inverse is symmetric anyways.
         # But with different particles we have to be more careful here.
-        integrand_pls, score_pls = self._get_collision_operator(x, *args, **kwargs)
-        integrand_mns, score_mns = self._get_collision_operator(x, *args, **kwargs)
+        integrand_pls, score_pls = self._get_collision_operator(x, nsamples, *args, **kwargs)
+        integrand_mns, score_mns = self._get_collision_operator(x, nsamples, *args, **kwargs)
         integrand = torch.cat([integrand_pls, -integrand_mns], dim=-1)
         score = torch.cat([score_pls, score_mns], dim=-1)
 
         integral, std = monte_carlo_estimate(integrand)
+        self.clear_cache()
         return integral, std, integrand.detach(), score
 
-    def _get_collision_operator(self, x, *args, **kwargs):
-        p, det = self._sample_phase_space(x)
+    def _get_collision_operator(self, x, nsamples, *args, **kwargs):
+        p, det = self._sample_phase_space(x, nsamples)
         Lambda = self._get_Lambda(x, p)
         prefactor = self._get_prefactor(x)
         matrix_element = self._get_matrix_element(x, p)
         integrand = prefactor * matrix_element * Lambda * det
 
-        # second loss term required for correct gradients
+        # score function required for extra loss term that ensures correct gradients
         ys = p[..., 1:].square().sum(dim=-1).sqrt().unbind(dim=-1)
         ys_in = ys[:2]
         log_prob_in = torch.stack([self.particle.get_log_prob(x, y) for y in ys_in], dim=-1)
@@ -58,10 +58,10 @@ class SingleParticleCollisionOperator(CollisionOperator):
 
         return integrand, score_function
 
-    def _sample_phase_space(self, x):
+    def _sample_phase_space(self, x, nsamples):
         # generate initial state (in lab frame)
-        y1, prob_y1 = self.particle.sample_y(x, nsamples=self.nsamples)
-        y2, prob_y2 = self.particle.sample_y(x, nsamples=self.nsamples)
+        y1, prob_y1 = self.particle.sample_y(x, nsamples=nsamples)
+        y2, prob_y2 = self.particle.sample_y(x, nsamples=nsamples)
         phi1, theta1, prob_angles1 = sample_spherical_angles(y1.shape, y1.device, y1.dtype)
         phi2, theta2, prob_angles2 = sample_spherical_angles(y2.shape, y2.device, y2.dtype)
         E1 = self.particle.get_energy(x, y1)
@@ -77,8 +77,8 @@ class SingleParticleCollisionOperator(CollisionOperator):
         inputs = [x.reshape(-1) for x in inputs]
         p, det_out = self.mapping.map_forward(inputs)
         p = torch.stack(p, dim=-2)
-        p = p.view(x.shape[0], self.nsamples, 4, 4)
-        det_out = det_out.view(x.shape[0], self.nsamples)
+        p = p.view(x.shape[0], nsamples, 4, 4)
+        det_out = det_out.view(x.shape[0], nsamples)
         det_out *= (2 * math.pi) ** -2  # madevent7 convention
 
         # boost from madevent7 'z-aligned' frame back to lab frame
@@ -108,7 +108,7 @@ class SingleParticleCollisionOperator(CollisionOperator):
         return Lambda
 
     def _get_prefactor(self, x):
-        # is this more complicated? dofs?
+        # simple for now
         return 1
 
     def _get_matrix_element(self, x, p):
