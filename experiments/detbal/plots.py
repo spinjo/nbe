@@ -123,8 +123,76 @@ def plotter(cfg, plot_path, plot_dict):
                 plt.savefig(file, format="pdf")
                 plt.close()
 
+        filename = f"{plot_path}/phi_check.pdf"
+        with PdfPages(filename) as file:
+            for step, vals in reversed(plot_dict["val_tracker"].items()):
+                f_learned = vals["f_learned"]
+
+                sign = 1 if cfg.particle0.data.is_boson else -1
+                Phi_learned = -torch.log(f_learned / (1 + sign * f_learned))
+                energy = (y**2 + (1 * cfg.particle0.data.mass) ** 2).sqrt()
+                slope, intercept = least_squares_linear_fit(energy, Phi_learned)
+                Phi_fit = slope * energy + intercept
+                temperature = 1 / slope
+                chem_potential = intercept * temperature
+
+                fig, axs = plt.subplots(
+                    3,
+                    1,
+                    figsize=(5, 5),
+                    sharex=True,
+                    gridspec_kw={"height_ratios": [3, 1, 1], "hspace": 0.00},
+                )
+                ax1, ax2, ax3 = axs
+                ax1.set_xscale("log")
+                ax1.set_yscale("log")
+                ax1.plot(energy, Phi_learned, "r-", label="learned")
+                ax1.plot(energy, Phi_fit, "k--", label="fit")
+                ax1.set_ylabel(r"$\Phi = -\log \frac{f}{1\pm f} = \frac{E + \mu}{T}$")
+                ax1.legend(frameon=False, loc=4)
+                ax1.text(
+                    0.95,
+                    0.95,
+                    f"iteration {step + 1}",
+                    transform=ax1.transAxes,
+                    ha="right",
+                    va="top",
+                )
+                ax1.text(
+                    0.05,
+                    0.95,
+                    rf"$T$ = {temperature:>10.4e}" "\n" rf"$\mu$ = {chem_potential:>10.4e}",
+                    transform=ax1.transAxes,
+                    ha="left",
+                    va="top",
+                )
+
+                diff = Phi_learned - Phi_fit
+                ax2.set_yscale("log")
+                ax2.plot(energy, diff.abs(), "r-")
+                ax2.set_ylabel(r"$|\Phi_\mathrm{NN}-\Phi_\mathrm{fit}|$")
+                ax2.set_xlabel(r"$E$")
+                yvals = [1e0, 1e-2, 1e-4, 1e-6]
+                ax2.set_yticks(yvals)
+                for yval in yvals:
+                    ax2.plot(y, y * 0 + yval, "k--", lw=0.5)
+                ax2.set_ylim(1e-7, 1e1)
+
+                ratio = diff / Phi_learned
+                ax3.set_yscale("log")
+                ax3.plot(energy, ratio.abs(), "r-")
+                ax3.set_ylabel(r"$\frac{|\Phi_\mathrm{NN}-\Phi_\mathrm{fit}|}{|\Phi_\mathrm{NN}|}$")
+                ax3.set_xlabel(r"$E$")
+                yvals = [1e0, 1e-2, 1e-4, 1e-6]
+                ax3.set_yticks(yvals)
+                for yval in yvals:
+                    ax3.plot(y, y * 0 + yval, "k--", lw=0.5)
+                ax3.set_ylim(1e-7, 1e1)
+                fig.savefig(file, format="pdf")
+                plt.close()
+
     if cfg.evaluation.track_prob and cfg.plotting.gifs and cfg.train:
-        for file in ["probs", "mixture"]:
+        for file in ["probs", "mixture", "phi_check"]:
             pdf_path = f"{cfg.run_dir}/plots_{cfg.run_idx}/{file}.pdf"
             mp4_path = f"{cfg.run_dir}/plots_{cfg.run_idx}/{file}.mp4"
 
@@ -138,3 +206,17 @@ def plotter(cfg, plot_path, plot_dict):
 
 def get_y_test():
     return 10 ** torch.linspace(-2, 2, 100000)
+
+
+def least_squares_linear_fit(x, y):
+    # closed-form solution for linear fit, using log-weights in x-space
+    diff = x.diff(dim=-1) / 2
+    w = 1 / torch.cat([diff, diff[..., [-1]]], dim=-1)
+    W = w.sum(dim=-1)
+    Sx = (w * x).sum(dim=-1)
+    Sy = (w * y).sum(dim=-1)
+    Sxx = (w * x**2).sum(dim=-1)
+    Sxy = (w * x * y).sum(dim=-1)
+    slope = (W * Sxy - Sx * Sy) / (W * Sxx - Sx**2)
+    intercept = (Sy - slope * Sx) / W
+    return slope, intercept

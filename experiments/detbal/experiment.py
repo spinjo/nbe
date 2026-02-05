@@ -47,6 +47,7 @@ class DetailedBalanceExperiment(BaseExperiment):
 
             y = get_y_test().unsqueeze(0)
             prob_learned = self.particles[0].get_log_prob(x, y).exp()
+            f_learned = self.particles[0].get_f(x, y).squeeze(0)
             y, prob_learned = y.squeeze(0), prob_learned.squeeze(0)
 
             f_true = 1 / (y.exp() - 1)
@@ -55,8 +56,13 @@ class DetailedBalanceExperiment(BaseExperiment):
             y = y.detach().cpu()
             prob_learned = prob_learned.detach().cpu()
             prob_true = prob_true.detach().cpu()
+            f_learned = f_learned.detach().cpu()
 
-            self.val_tracker[step] = {"prob_learned": prob_learned, "prob_true": prob_true}
+            self.val_tracker[step] = {
+                "prob_learned": prob_learned,
+                "prob_true": prob_true,
+                "f_learned": f_learned,
+            }
             for key in ["weights", "concentration", "rate"]:
                 self.val_tracker[step][key] = (
                     self.particles[0].generator.cache[key].squeeze().detach().cpu()

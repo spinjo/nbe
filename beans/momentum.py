@@ -51,7 +51,7 @@ class GammaMixture(Generator):
     def fill_cache(self, params):
         params = params.view(*params.shape[:-1], self.n_dist, 3)
 
-        # initialize to Gamma(2,1)
+        # initialize close to Gamma(conc_mean, rate_mean)
         weights = F.softmax(params[..., 0], dim=-1)
         concentration = 1 + F.softplus(self.conc_std * params[..., 2]) * (
             self.conc_mean - 1
