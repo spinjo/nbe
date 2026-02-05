@@ -4,9 +4,8 @@ import math
 import os
 
 import torch
-from torch import nn
 
-from beans.utils.utils import HeteroscedasticLoss
+from beans.utils.utils import HeteroscedasticLossWithScoreFunction
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.collision import SingleParticleCollisionOperator
 from experiments.detbal.plots import get_y_test, plotter
@@ -21,28 +20,23 @@ class DetailedBalanceExperiment(BaseExperiment):
             momentum_importance_sampling=self.cfg.physics.momentum_importance_sampling, **kwargs
         )
 
-        self.loss_fn = HeteroscedasticLoss() if self.cfg.training.heteroscedastic else nn.MSELoss()
+        self.loss_fn = HeteroscedasticLossWithScoreFunction(self.cfg.training.heteroscedastic)
 
         # TODO: make this nicer
         self.val_tracking = {}
 
     def batch_loss(self):
-        # placeholder
         x = self.get_x(self.cfg.training.batchsize)
-        dev, std, dev_detach, std_detach = self.collision.get_collision_operator(x)
-        loss = self.loss_fn(dev, std)
-        loss_detach = self.loss_fn(dev_detach, std_detach)
-        mse = dev_detach.square().mean()
-        std = std_detach.mean()
-        mean = dev_detach.mean()
-
+        dev, std, integrand, score = self.collision.get_collision_operator(x)
+        loss, loss_detach = self.loss_fn(dev, std, integrand=integrand, score=score)
         self.collision.reset_cache()
+
         return loss, {
             "loss_detach": loss_detach,
-            "mse": mse,
-            "mean": mean,
-            "mean_abs": mean.abs(),
-            "std": std,
+            "mse": dev.square().mean(),
+            "mean": dev.mean(),
+            "mean_abs": dev.mean().abs(),
+            "std": std.mean(),
         }
 
     def validate(self, step):

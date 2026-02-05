@@ -11,14 +11,41 @@ def monte_carlo_estimate(integrand):
     return integral, std
 
 
-class HeteroscedasticLoss(nn.MSELoss):
-    def forward(self, input, input_std, target=None, eps=None):
+class HeteroscedasticLossWithScoreFunction(nn.MSELoss):
+    def __init__(self, *args, heteroscedastic=True, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.heteroscedastic = heteroscedastic
+
+    def forward(self, input, input_std, target=None, score=None, integrand=None, eps=None):
         if target is None:
             target = torch.zeros_like(input)
+        dev = input - target
 
         eps = torch.finfo(input.dtype).eps if eps is None else eps
         input_std = input_std.clamp(min=eps)
 
-        # - log prob_normal(input-target, input_std)
-        loss = ((input - target) ** 2) / (2 * input_std**2) + input_std.log()
-        return loss.mean()
+        if self.heteroscedastic:
+            # - log prob_normal(input-target, input_std)
+            loss_naive = dev**2 / (2 * input_std**2) + input_std.log() / 2
+        else:
+            loss_naive = dev**2
+
+        if score is not None:
+            # extra loss term from score function in learned importance sampling
+            assert score is not None
+
+            if self.heteroscedastic:
+                pre1 = dev / input_std**2 * integrand
+                pre2_a = (input_std**2 - dev**2) / (2 * input_std**4)
+                pre2_b = 1 / score.shape[-1] * (integrand - dev) ** 2
+                smart_zero = input_std**2
+                pre = pre1 + pre2_a * (pre2_b - smart_zero)
+            else:
+                pre = 2 * dev * integrand
+
+            loss_score = torch.mean(pre.detach() * score, dim=-1)
+        else:
+            loss_score = 0
+
+        loss_full = loss_naive + loss_score
+        return loss_full.mean(), loss_naive.mean()

@@ -42,34 +42,33 @@ class SingleParticleCollisionOperator(CollisionOperator):
         # Compute plus and minus contributions seperately (using the same samples).
         # Currently this doesn't do anything, because forward/inverse is symmetric anyways.
         # But with different particles we have to be more careful here.
-        pls_grad, pls_detach = self._get_collision_operator(x, *args, **kwargs)
-        mns_grad, mns_detach = self._get_collision_operator(x, *args, **kwargs)
-        integrand_grad = torch.cat([pls_grad, -mns_grad], dim=-1)
-        integrand_detach = torch.cat([pls_detach, -mns_detach], dim=-1)
+        integrand_pls, score_pls = self._get_collision_operator(x, *args, **kwargs)
+        integrand_mns, score_mns = self._get_collision_operator(x, *args, **kwargs)
+        integrand = torch.cat([integrand_pls, -integrand_mns], dim=-1)
+        score = (
+            torch.cat([score_pls, score_mns], dim=-1) if self.momentum_importance_sampling else None
+        )
 
-        integral_grad, std_grad = monte_carlo_estimate(integrand_grad)
-        integral_detach, std_detach = monte_carlo_estimate(integrand_detach)
-        return integral_grad, std_grad, integral_detach, std_detach
+        integral, std = monte_carlo_estimate(integrand)
+        return integral, std, integrand.detach(), score
 
     def _get_collision_operator(self, x, *args, **kwargs):
         p, det = self._sample_phase_space(x)
         Lambda = self._get_Lambda(x, p)
         prefactor = self._get_prefactor(x)
         matrix_element = self._get_matrix_element(x, p)
-        integrand_naive = prefactor * matrix_element * Lambda * det
+        integrand = prefactor * matrix_element * Lambda * det
 
         # second loss term required for correct gradients
-        if self.momentum_importance_sampling and False:
+        if self.momentum_importance_sampling:
             ys = p[..., 1:].square().sum(dim=-1).sqrt().unbind(dim=-1)
             ys_in = ys[:2]
             log_prob_in = torch.stack([self.particle.get_log_prob(x, y) for y in ys_in], dim=-1)
-            integrand_sampling = integrand_naive.detach() * log_prob_in.sum(dim=-1)
+            score_function = log_prob_in.sum(dim=-1)
         else:
-            integrand_sampling = 0
+            score_function = None
 
-        integrand_grad = integrand_naive + integrand_sampling
-        integrand_detach = integrand_naive.detach()
-        return integrand_grad, integrand_detach
+        return integrand, score_function
 
     def _sample_phase_space(self, x):
         # generate initial state (in the lab frame)
