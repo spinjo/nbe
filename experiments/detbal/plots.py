@@ -68,7 +68,7 @@ def plotter(cfg, plot_path, plot_dict):
                 ax2.set_yscale("log")
                 ax2.plot(y, diff, "r-")
                 ax2.plot(y, y * 0, "k--")
-                ax2.set_ylabel(r"$|p_\mathrm{learned}(y) - p_\mathrm{true}(y)|$")
+                ax2.set_ylabel(r"$|p_\mathrm{NN}(y) - p_\mathrm{BE}(y)|$")
                 yvals = [1e0, 1e-2, 1e-4, 1e-6]
                 ax2.set_yticks(yvals)
                 for yval in yvals:
@@ -78,7 +78,7 @@ def plotter(cfg, plot_path, plot_dict):
                 ratio = prob_learned / prob_true
                 ax3.set_yscale("log")
                 ax3.plot(y, torch.abs(ratio - 1), "r-")
-                ax3.set_ylabel(r"$|\frac{p_\mathrm{learned}(y)}{p_\mathrm{truth}(y)}-1|$")
+                ax3.set_ylabel(r"$|p_\mathrm{NN}(y)/p_\mathrm{BE}(y)-1|$")
                 yvals = [1e0, 1e-2, 1e-4, 1e-6]
                 ax3.set_yticks(yvals)
                 for yval in yvals:
@@ -113,43 +113,8 @@ def plotter(cfg, plot_path, plot_dict):
                 plt.savefig(file, format="pdf")
                 plt.close()
 
-        filename = f"{plot_path}/mixture_hist.pdf"
-        with PdfPages(filename) as file:
-            xrange = [0, 5]
-            yrange = [0, 2]
-
-            for step, vals in plot_dict["val_tracking"].items():
-                fig, ax = plt.subplots(1, 1, figsize=(5, 4))
-                hist = ax.hist2d(
-                    vals["concentration"],
-                    vals["rate"],
-                    weights=vals["weights"],
-                    bins=20,
-                    range=[xrange, yrange],
-                    cmap="Oranges",
-                    vmin=0,
-                    vmax=1,
-                )
-                for mesh in hist[3].get_children():
-                    mesh.set_linestyle("none")
-                ax.set_xlabel(r"$\alpha$")
-                ax.set_ylabel(r"$\lambda$")
-                ax.set_xlim(xrange)
-                ax.set_ylim(yrange)
-                ax.text(
-                    0.95,
-                    0.95,
-                    f"iteration {step + 1}",
-                    transform=ax.transAxes,
-                    ha="right",
-                    va="top",
-                )
-                fig.colorbar(hist[3], ax=ax, label="Sum of weights")
-                plt.savefig(file, format="pdf")
-                plt.close()
-
     if cfg.evaluation.track_prob and cfg.plotting.gifs and cfg.train:
-        for file in ["probs", "mixture", "mixture_hist"]:
+        for file in ["probs", "mixture"]:
             pdf_path = f"{cfg.run_dir}/plots_{cfg.run_idx}/{file}.pdf"
             mp4_path = f"{cfg.run_dir}/plots_{cfg.run_idx}/{file}.mp4"
 
