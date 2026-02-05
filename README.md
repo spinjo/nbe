@@ -49,3 +49,9 @@ python run.py \
 	particle0.generator_type=gamma \
 	particle0.net_momentum.hidden_layers=3
 ```
+
+Finally, there is currently a memory bug in madevent7 that triggers on GPU with large batch sizes. To avoid that, run the code with
+
+```bash
+CUDA_LAUNCH_BLOCKING=1 python run.py
+```
