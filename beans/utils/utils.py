@@ -12,9 +12,10 @@ def monte_carlo_estimate(integrand):
 
 
 class HeteroscedasticLossWithScoreFunction(nn.MSELoss):
-    def __init__(self, *args, heteroscedastic=True, **kwargs):
+    def __init__(self, *args, heteroscedastic=True, score_baseline=True, **kwargs):
         super().__init__(*args, **kwargs)
         self.heteroscedastic = heteroscedastic
+        self.score_baseline = score_baseline
 
     def forward(self, input, input_std, target=None, score=None, integrand=None, eps=None):
         if target is None:
@@ -38,7 +39,7 @@ class HeteroscedasticLossWithScoreFunction(nn.MSELoss):
                 pre1 = dev / input_std**2 * integrand
                 pre2_a = (input_std**2 - dev**2) / (2 * input_std**4)
                 pre2_b = 1 / score.shape[-1] * (integrand - dev) ** 2
-                smart_zero = input_std**2
+                smart_zero = input_std**2 if self.score_baseline else 0  # trick to reduce variance
                 pre = pre1 + pre2_a * (pre2_b - smart_zero)
             else:
                 pre = 2 * dev * integrand

@@ -16,19 +16,12 @@ from beans.utils.utils import monte_carlo_estimate
 
 
 class SingleParticleCollisionOperator(CollisionOperator):
-    def __init__(self, particle, nsamples, *args, momentum_importance_sampling=False, **kwargs):
+    def __init__(self, particle, nsamples, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.particle = particle
         self.nsamples = nsamples
 
         self.mapping = TPropagatorMapping(integration_order=[0], invariant_power=0.7)
-
-        self.momentum_importance_sampling = momentum_importance_sampling
-        if not self.momentum_importance_sampling:
-            # baseline distribution: Gamma(3,1), i.e. p(y) = y^2 * exp(-y)
-            self.momentum_generator = torch.distributions.Gamma(
-                torch.tensor([2.0]), torch.tensor([1.0])
-            )
 
     def reset_cache(self):
         self.particle.reset_cache()
@@ -45,9 +38,7 @@ class SingleParticleCollisionOperator(CollisionOperator):
         integrand_pls, score_pls = self._get_collision_operator(x, *args, **kwargs)
         integrand_mns, score_mns = self._get_collision_operator(x, *args, **kwargs)
         integrand = torch.cat([integrand_pls, -integrand_mns], dim=-1)
-        score = (
-            torch.cat([score_pls, score_mns], dim=-1) if self.momentum_importance_sampling else None
-        )
+        score = torch.cat([score_pls, score_mns], dim=-1)
 
         integral, std = monte_carlo_estimate(integrand)
         return integral, std, integrand.detach(), score
@@ -60,29 +51,17 @@ class SingleParticleCollisionOperator(CollisionOperator):
         integrand = prefactor * matrix_element * Lambda * det
 
         # second loss term required for correct gradients
-        if self.momentum_importance_sampling:
-            ys = p[..., 1:].square().sum(dim=-1).sqrt().unbind(dim=-1)
-            ys_in = ys[:2]
-            log_prob_in = torch.stack([self.particle.get_log_prob(x, y) for y in ys_in], dim=-1)
-            score_function = log_prob_in.sum(dim=-1)
-        else:
-            score_function = None
+        ys = p[..., 1:].square().sum(dim=-1).sqrt().unbind(dim=-1)
+        ys_in = ys[:2]
+        log_prob_in = torch.stack([self.particle.get_log_prob(x, y) for y in ys_in], dim=-1)
+        score_function = log_prob_in.sum(dim=-1)
 
         return integrand, score_function
 
     def _sample_phase_space(self, x):
-        # generate initial state (in the lab frame)
-        if self.momentum_importance_sampling:
-            y1, prob_y1 = self.particle.sample_y(x, nsamples=self.nsamples)
-            y2, prob_y2 = self.particle.sample_y(x, nsamples=self.nsamples)
-        else:
-            y1 = self.momentum_generator.sample((x.shape[0], self.nsamples))
-            y2 = self.momentum_generator.sample((x.shape[0], self.nsamples))
-            y1, y2 = y1.to(dtype=x.dtype, device=x.device), y2.to(dtype=x.dtype, device=x.device)
-            prob_y1 = self.momentum_generator.log_prob(y1).exp()
-            prob_y2 = self.momentum_generator.log_prob(y2).exp()
-            y1, y2 = y1.squeeze(-1), y2.squeeze(-1)
-            prob_y1, prob_y2 = prob_y1.squeeze(-1), prob_y2.squeeze(-1)
+        # generate initial state (in lab frame)
+        y1, prob_y1 = self.particle.sample_y(x, nsamples=self.nsamples)
+        y2, prob_y2 = self.particle.sample_y(x, nsamples=self.nsamples)
         phi1, theta1, prob_angles1 = sample_spherical_angles(y1.shape, y1.device, y1.dtype)
         phi2, theta2, prob_angles2 = sample_spherical_angles(y2.shape, y2.device, y2.dtype)
         E1 = self.particle.get_energy(x, y1)
@@ -90,7 +69,7 @@ class SingleParticleCollisionOperator(CollisionOperator):
         p1 = torch.stack([E1, *spherical_to_cartesian(y1, phi1, theta1)], dim=-1)
         p2 = torch.stack([E2, *spherical_to_cartesian(y2, phi2, theta2)], dim=-1)
 
-        # generate final state (in madevent7 frame)
+        # generate final state (in madevent7 'z-aligned' frame)
         e_cm = get_mass(p1 + p2)
         masses = [self.particle.get_mass(x).unsqueeze(-1).expand(*e_cm.shape)] * 2
         r1, r2 = torch.rand((*e_cm.shape, 2), device=x.device).unbind(dim=-1)
@@ -108,7 +87,7 @@ class SingleParticleCollisionOperator(CollisionOperator):
         p_lab[..., 0, :] = p1  # overwrite initial states because madevent7 assumes mass=0
         p_lab[..., 1, :] = p2
 
-        # collect transformation determinant
+        # collect determinant
         diff_in1 = y1**2 / ((2 * math.pi) ** 3 * 2 * E1)
         diff_in2 = y2**2 / ((2 * math.pi) ** 3 * 2 * E2)
         prob_in1 = prob_y1 * prob_angles1
@@ -121,7 +100,6 @@ class SingleParticleCollisionOperator(CollisionOperator):
         fs = [self.particle.get_f(x, y) for y in ys]
         f1, f2, f3, f4 = fs
 
-        # statistics factors
         sign = 1 if self.particle.data.is_boson else -1
         Lambda_pls = f1 * f2 * (1 + sign * f3) * (1 + sign * f4)
         Lambda_mns = f3 * f4 * (1 + sign * f1) * (1 + sign * f2)

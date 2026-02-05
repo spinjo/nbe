@@ -12,7 +12,7 @@ scheduler_scale: 1
 cosanneal_eta_min: 0
 
 log_every_n_steps: 200
-validate_interval: 100
+validate_interval: 1000
 validation_batches: 10
 
 es_patience: 100000000

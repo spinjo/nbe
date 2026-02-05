@@ -1,13 +1,13 @@
 exp_type: detbal
 exp_name: detbal_debug
 
-physics:
- momentum_importance_sampling: true
+collision:
+ nsamples: 10000
+ heteroscedastic: true
+ score_baseline: true
 
 training:
  batchsize: 1
- nsamples: 10000
- heteroscedastic: true
 
 particles:
  _target_: torch.nn.ModuleList

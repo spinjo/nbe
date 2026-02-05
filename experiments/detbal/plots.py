@@ -1,5 +1,6 @@
 import imageio.v2 as imageio
 import matplotlib.pyplot as plt
+import numpy as np
 import torch
 from matplotlib.backends.backend_pdf import PdfPages
 from pdf2image import convert_from_path
@@ -18,7 +19,7 @@ def plotter(cfg, plot_path, plot_dict):
                 labels=["train", "val"],
                 rightmetric=plot_dict["train_lr"],
                 rightlabel="Learning rate",
-                logy=not cfg.training.heteroscedastic,
+                logy=not cfg.collision.heteroscedastic,
             )
             plot_training_metric(
                 file=file,
@@ -39,7 +40,7 @@ def plotter(cfg, plot_path, plot_dict):
         filename = f"{plot_path}/probs.pdf"
         y = get_y_test().cpu()
         with PdfPages(filename) as file:
-            for step, vals in plot_dict["val_tracking"].items():
+            for step, vals in reversed(plot_dict["val_tracking"].items()):
                 prob_learned, prob_true = vals["prob_learned"], vals["prob_true"]
 
                 fig, axs = plt.subplots(
@@ -68,7 +69,7 @@ def plotter(cfg, plot_path, plot_dict):
                 ax2.set_yscale("log")
                 ax2.plot(y, diff, "r-")
                 ax2.plot(y, y * 0, "k--")
-                ax2.set_ylabel(r"$|p_\mathrm{NN}(y) - p_\mathrm{BE}(y)|$")
+                ax2.set_ylabel(r"$|p_\mathrm{NN} - p_\mathrm{BE}|$")
                 yvals = [1e0, 1e-2, 1e-4, 1e-6]
                 ax2.set_yticks(yvals)
                 for yval in yvals:
@@ -78,7 +79,7 @@ def plotter(cfg, plot_path, plot_dict):
                 ratio = prob_learned / prob_true
                 ax3.set_yscale("log")
                 ax3.plot(y, torch.abs(ratio - 1), "r-")
-                ax3.set_ylabel(r"$|p_\mathrm{NN}(y)/p_\mathrm{BE}(y)-1|$")
+                ax3.set_ylabel(r"$|p_\mathrm{NN}/p_\mathrm{BE}-1|$")
                 yvals = [1e0, 1e-2, 1e-4, 1e-6]
                 ax3.set_yticks(yvals)
                 for yval in yvals:
@@ -92,7 +93,7 @@ def plotter(cfg, plot_path, plot_dict):
 
         filename = f"{plot_path}/mixture.pdf"
         with PdfPages(filename) as file:
-            for step, vals in plot_dict["val_tracking"].items():
+            for step, vals in reversed(plot_dict["val_tracking"].items()):
                 weights = cfg.particle0.generator_kwargs.n_dist * vals["weights"]
 
                 fig, ax = plt.subplots(1, 1, figsize=(5, 4))
@@ -120,7 +121,10 @@ def plotter(cfg, plot_path, plot_dict):
 
             images = convert_from_path(pdf_path)
             fps = min(10, max(1, len(images) / 10))
-            imageio.mimsave(mp4_path, images, fps=fps)
+
+            with imageio.get_writer(mp4_path, fps=fps) as writer:
+                for im in reversed(images):
+                    writer.append_data(np.asarray(im.convert("RGB")))
 
 
 def get_y_test():

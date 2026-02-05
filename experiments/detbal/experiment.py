@@ -14,13 +14,13 @@ from experiments.logger import LOGGER
 
 class DetailedBalanceExperiment(BaseExperiment):
     def init_physics(self):
-        kwargs = dict(particle=self.particles[0], nsamples=self.cfg.training.nsamples)
+        kwargs = dict(particle=self.particles[0], nsamples=self.cfg.collision.nsamples)
+        self.collision = SingleParticleCollisionOperator(**kwargs)
 
-        self.collision = SingleParticleCollisionOperator(
-            momentum_importance_sampling=self.cfg.physics.momentum_importance_sampling, **kwargs
+        self.loss_fn = HeteroscedasticLossWithScoreFunction(
+            heteroscedastic=self.cfg.collision.heteroscedastic,
+            score_baseline=self.cfg.collision.score_baseline,
         )
-
-        self.loss_fn = HeteroscedasticLossWithScoreFunction(self.cfg.training.heteroscedastic)
 
         # TODO: make this nicer
         self.val_tracking = {}

@@ -44,6 +44,21 @@ class Particle(nn.Module):
         self.cache = None
         self.generator.reset_cache()
 
+    def fill_cache(self, x, *args, **kwargs):
+        if self.cache is not None:
+            return
+
+        logx = x.log()
+        mass = self.get_mass(x)
+        inputs = torch.stack([logx, mass], dim=-1)
+        params = self.net(inputs).squeeze(-1)
+
+        alpha = params[..., 0].exp()
+        generator_params = params[..., 1:]
+
+        self.cache = {"x": x, "alpha": alpha}
+        self.generator.fill_cache(generator_params)
+
     def get_mass(self, x):
         return x * self.data.mass
 
@@ -65,19 +80,6 @@ class Particle(nn.Module):
             factor = 2 * energy / y**2
 
         return prefactor * factor
-
-    def fill_cache(self, x, *args, **kwargs):
-        if self.cache is not None:
-            return
-
-        inputs = x.log().unsqueeze(-1)
-        params = self.net(inputs).squeeze(-1)
-
-        alpha = params[..., 0].exp()
-        generator_params = params[..., 1:]
-
-        self.cache = {"x": x, "alpha": alpha}
-        self.generator.fill_cache(generator_params)
 
     def get_alpha(self, x, *args, **kwargs):
         if self.cache is None:
