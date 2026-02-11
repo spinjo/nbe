@@ -53,15 +53,15 @@ class SingleParticleCollisionOperator(CollisionOperator):
         # score function required for extra loss term that ensures correct gradients
         ys = p[..., 1:].square().sum(dim=-1).sqrt().unbind(dim=-1)
         ys_in = ys[:2]
-        log_prob_in = torch.stack([self.particle.get_log_prob(x, y) for y in ys_in], dim=-1)
+        log_prob_in = torch.stack([self.particle.get_log_prob(y) for y in ys_in], dim=-1)
         score_function = log_prob_in.sum(dim=-1)
 
         return integrand, score_function
 
     def _sample_phase_space(self, x, nsamples):
         # generate initial state (in lab frame)
-        y1, prob_y1 = self.particle.sample_y(x, nsamples=nsamples)
-        y2, prob_y2 = self.particle.sample_y(x, nsamples=nsamples)
+        y1, prob_y1 = self.particle.sample_y(nsamples=nsamples)
+        y2, prob_y2 = self.particle.sample_y(nsamples=nsamples)
         phi1, theta1, prob_angles1 = sample_spherical_angles(y1.shape, y1.device, y1.dtype)
         phi2, theta2, prob_angles2 = sample_spherical_angles(y2.shape, y2.device, y2.dtype)
         E1 = self.particle.get_energy(x, y1)
@@ -100,7 +100,7 @@ class SingleParticleCollisionOperator(CollisionOperator):
         fs = [self.particle.get_f(x, y) for y in ys]
         f1, f2, f3, f4 = fs
 
-        sign = 1 if self.particle.data.is_boson else -1
+        sign = 1 if self.particle.is_boson else -1
         Lambda_pls = f1 * f2 * (1 + sign * f3) * (1 + sign * f4)
         Lambda_mns = f3 * f4 * (1 + sign * f1) * (1 + sign * f2)
 

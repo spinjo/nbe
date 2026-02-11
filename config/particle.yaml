@@ -1,10 +1,10 @@
 _target_: beans.particle.Particle
 
-data:
- _target_: beans.particle.ParticleData
- is_boson: true
- mass: 0.0
- dofs: 1
+is_boson: true
+mass: 0.0
+dofs: 1
+alpha_density_0: null
+fix_alpha: true
 
 alpha: phasespace
 generator: gamma

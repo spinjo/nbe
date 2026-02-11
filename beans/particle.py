@@ -12,20 +12,31 @@ class Particle(nn.Module):
     def __init__(
         self,
         net,
-        data,
-        *args,
+        mass,
+        is_boson,
+        dofs=1,
+        alpha_density_0=None,
+        fix_alpha=False,
         alpha="phasespace",
         generator="gamma",
         generator_kwargs={},
         **kwargs,
     ):
         super().__init__()
-        self.data = data
+        self.mass = mass
+        self.is_boson = is_boson
+        self.dofs = dofs
 
         assert alpha == "phasespace", f"alpha={alpha} not implemented yet"
+        self.fix_alpha = fix_alpha
+        if alpha_density_0 is None:
+            # use equilibrium solution
+            assert alpha == "phasespace"
+            self.alpha_density_0 = 1 / 24 if self.is_boson else 1 / 48
+        else:
+            self.alpha_density_0 = alpha_density_0
         self.alpha = alpha
 
-        generator_kwargs["data"] = data
         if generator == "gamma":
             self.generator = GammaMixture(**generator_kwargs)
         elif generator == "gamma_equilibrium":
@@ -38,11 +49,15 @@ class Particle(nn.Module):
 
         self.cache = None
 
+    def __repr__(self):
+        stat = "Boson" if self.is_boson else "Fermion"
+        return f"{stat}(m={self.mass},dofs={self.dofs})"
+
     def clear_cache(self):
         self.cache = None
         self.generator.clear_cache()
 
-    def fill_cache(self, x, *args, **kwargs):
+    def fill_cache(self, x, **kwargs):
         if self.cache is not None:
             return
 
@@ -51,58 +66,91 @@ class Particle(nn.Module):
         inputs = torch.stack([logx, mass], dim=-1)
         params = self.net(inputs).squeeze(-1)
 
-        alpha = params[..., 0].exp()
+        alpha_density = params[..., 0].exp()
         generator_params = params[..., 1:]
 
-        self.cache = {"x": x, "alpha": alpha}
+        if self.fix_alpha:
+            multiplier = torch.ones_like(alpha_density)
+        else:
+            raise NotImplementedError
+        alpha_density = self.alpha_density_0 * multiplier
+
+        self.cache = {"x": x, "alpha_density": alpha_density}
         self.generator.fill_cache(generator_params)
 
     def get_mass(self, x):
-        return x * self.data.mass
+        return x * self.mass
 
     def get_energy(self, x, y):
         mass = self.get_mass(x).unsqueeze(-1)
         energy = (y**2 + mass**2).sqrt()
         return energy
 
-    def get_C_alpha(self, quantity, x, y, *args, **kwargs):
-        prefactor = 2 * math.pi**2 / self.data.dofs
+    def get_C_alpha(self, x, y):
+        prefactor = 2 * math.pi**2 / self.dofs
 
-        if quantity == "number_density":
+        if self.alpha == "number_density":
             factor = 1 / y**2
-        elif quantity == "energy_density":
+        elif self.alpha == "energy_density":
             energy = self.get_energy(x, y)
             factor = 1 / y**2 / energy
-        elif quantity == "phasespace":
+        elif self.alpha == "phasespace":
             energy = self.get_energy(x, y)
             factor = 2 * energy / y**2
 
         return prefactor * factor
 
-    def get_alpha(self, x, *args, **kwargs):
-        if self.cache is None:
-            self.fill_cache(x)
-        alpha = self.cache["alpha"]
+    def get_alpha_density(self, **kwargs):
+        assert self.cache is not None
+        return self.cache["alpha_density"]
 
-        return 1 / 24 * torch.ones_like(alpha)  # equilibrium solution (for now)
-        return alpha
+    def get_energy_density(self, **kwargs):
+        assert self.cache is not None
+        if self.cache["energy_density"] is not None:
+            return self.cache["energy_density"]
 
-    def sample_y(self, x, nsamples, *args, **kwargs):
-        return self.generator.sample(x, *args, nsamples=nsamples, **kwargs)
+        alpha_density = self.get_alpha_density(**kwargs)
+        y2_moment = self.generator.power_moment(2)
+        energy_density = 2 * alpha_density * (self.get_mass(self.cache["x"]) ** 2 + y2_moment)
+        self.cache["energy_density"] = energy_density
+        return energy_density
 
-    def get_log_prob(self, x, y, *args, **kwargs):
-        return self.generator.log_prob(x, y, *args, **kwargs)
+    def get_pressure_density(self, **kwargs):
+        assert self.cache is not None
+        if self.cache["pressure_density"] is not None:
+            return self.cache["pressure_density"]
 
-    def get_f(self, x, y, *args, **kwargs):
-        alpha = self.get_alpha(x, *args, **kwargs).unsqueeze(-1)
-        prob = self.get_log_prob(x, y, *args, **kwargs).exp()
-        C_alpha = self.get_C_alpha(self.alpha, x, y, *args, **kwargs)
-        f = alpha * prob * C_alpha
+        alpha_density = self.get_alpha_density(self.cache["x"], **kwargs)
+        y2_moment = self.generator.power_moment(2)
+        pressure_density = 2 / 3 * alpha_density * y2_moment
+        self.cache["pressure_density"] = pressure_density
+        return pressure_density
+
+    def get_number_density(self, **kwargs):
+        assert self.cache is not None
+        if self.cache["number_density"] is not None:
+            return self.cache["number_density"]
+
+        def g_func(y):
+            return self.get_energy(self.cache["x"], y)
+
+        alpha_density = self.get_alpha_density(self.cache["x"], **kwargs)
+        energy_moment = self.generator.general_moment(g_func, **kwargs)
+        number_density = 2 * alpha_density * energy_moment
+        self.cache["number_density"] = number_density
+        return number_density
+
+    def sample_y(self, nsamples, **kwargs):
+        assert self.cache is not None
+        return self.generator.sample(nsamples=nsamples, **kwargs)
+
+    def get_log_prob(self, y, **kwargs):
+        assert self.cache is not None
+        return self.generator.log_prob(y, **kwargs)
+
+    def get_f(self, x, y, **kwargs):
+        alpha_density = self.get_alpha_density(**kwargs).unsqueeze(-1)
+        prob = self.get_log_prob(y, **kwargs).exp()
+        C_alpha = self.get_C_alpha(x, y, **kwargs)
+        f = alpha_density * prob * C_alpha
         return f
-
-
-class ParticleData:
-    def __init__(self, is_boson, mass=0.0, dofs=1):
-        self.is_boson = is_boson
-        self.mass = mass
-        self.dofs = dofs

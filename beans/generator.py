@@ -5,19 +5,19 @@ import math
 import torch
 import torch.distributions as D
 import torch.nn.functional as F
+from numpy.polynomial.laguerre import laggauss
 
 
 class Generator(torch.nn.Module):
     """Abstract base class for momentum generative models."""
 
-    def __init__(self, data, *args, **kwargs):
-        super().__init__()
-        self.data = data
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
 
-    def sample(self, x, nsamples, *args, **kwargs):
+    def sample(self, nsamples, **kwargs):
         raise NotImplementedError
 
-    def log_prob(self, x, y, *args, **kwargs):
+    def log_prob(self, y, **kwargs):
         raise NotImplementedError
 
     def clear_cache(self):
@@ -28,19 +28,39 @@ class GammaMixture(Generator):
     """Momentum generation with a mixture of Gamma distributions."""
 
     def __init__(
-        self, *args, n_dist=50, conc_mean=2, conc_std=1, rate_mean=1, rate_std=1, **kwargs
+        self,
+        *args,
+        n_dist=50,
+        conc_mean=2,
+        conc_std=1,
+        rate_mean=1,
+        rate_std=1,
+        num_laggauss=64,
+        **kwargs,
     ):
         super().__init__(*args, **kwargs)
-
-        assert self.data.is_boson, "GammaMixture only supports bosons."
         self.eps = torch.finfo(torch.get_default_dtype()).eps
 
         self.num_params = 3 * n_dist
         self.n_dist = n_dist
+
+        assert conc_mean > 0
+        assert conc_std > 0
+        assert rate_mean > 0
+        assert rate_std > 0
         self.conc_mean = conc_mean
         self.conc_std = conc_std
         self.rate_mean = rate_mean
         self.rate_std = rate_std
+
+        assert num_laggauss <= 186, f"num_laggauss={num_laggauss}>186 not supported"
+        laggauss_nodes, laggauss_weights = laggauss(num_laggauss)
+        self.laggauss_nodes = torch.tensor(laggauss_nodes).unsqueeze(-1)
+        self.laggauss_weights = torch.tensor(laggauss_weights).unsqueeze(-1)
+        assert (
+            torch.isfinite(self.laggauss_nodes).all()
+            and torch.isfinite(self.laggauss_weights).all()
+        ), f"Gauss-Laguerre nodes+weights are non-finite for num_laggauss={num_laggauss}"
 
         self.cache = None
 
@@ -71,32 +91,63 @@ class GammaMixture(Generator):
         distribution = D.MixtureSameFamily(mix, gamma)
 
         self.cache = {
+            "device": params.device,
+            "dtype": params.dtype,
             "weights": weights,
             "concentration": concentration,
             "rate": rate,
             "distribution": distribution,
         }
 
-    def log_prob(self, x, y, *args, **kwargs):
+    def log_prob(self, y, **kwargs):
         assert self.cache is not None
         distribution = self.cache["distribution"]
 
         y = y.clamp(min=self.eps).transpose(0, 1)
         logprob = distribution.log_prob(y)
-        logprob = logprob.to(dtype=x.dtype, device=x.device)
+        logprob = logprob.to(dtype=y.dtype, device=y.device)
         logprob = logprob.transpose(0, 1)
         return logprob
 
-    def sample(self, x, nsamples, *args, **kwargs):
+    def sample(self, nsamples, **kwargs):
         assert self.cache is not None
         distribution = self.cache["distribution"]
+        device, dtype = self.cache["device"], self.cache["dtype"]
 
         y = distribution.sample((nsamples,)).clamp(min=self.eps)
-        y = y.to(dtype=x.dtype, device=x.device)
+        y = y.to(dtype=dtype, device=device)
         prob = distribution.log_prob(y).exp()
-        prob = prob.to(dtype=x.dtype, device=x.device)
+        prob = prob.to(dtype=dtype, device=device)
         y, prob = y.transpose(0, 1), prob.transpose(0, 1)
         return y, prob
+
+    def power_moment(self, r, **kwargs):
+        # Evaluate <y^r> with a positive real number r
+        # For the equation see https://en.wikipedia.org/wiki/Gamma_distribution#Properties
+        weights, conc, rate = [self.cache[k] for k in ["weights", "conc", "rate"]]
+
+        moment = weights * rate ** (-r) * torch.lgamma(conc + r).exp() / torch.lgamma(conc).exp()
+        moment = moment.sum(dim=-1)
+        return moment
+
+    def general_moment(self, g_func, **kwargs):
+        # Evaluate <g(y)> using Gauss-Laguerre quadrature
+        weights, conc, rate = [self.cache[k] for k in ["weights", "conc", "rate"]]
+        laggauss_nodes, laggauss_weights = (
+            self.laggauss_nodes.to(rate.dtype),
+            self.laggauss_weights.to(rate.dtype),
+        )
+
+        g_val = g_func(laggauss_nodes / rate)
+        moment = (
+            weights
+            / torch.lgamma(conc).exp()
+            * laggauss_weights
+            * laggauss_nodes.pow(conc - 1)
+            * g_val
+        )
+        moment = moment.sum([-1, -2])
+        return moment
 
 
 class EquilibriumGammaMixture(GammaMixture):
