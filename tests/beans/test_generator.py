@@ -1,0 +1,42 @@
+import pytest
+import torch
+
+from beans.generator import GammaMixture
+
+
+@pytest.mark.parametrize("n_dist", [1, 100])
+@pytest.mark.parametrize("conc_mean,conc_std,rate_mean,rate_std", [[2, 1, 1, 1]])
+@pytest.mark.parametrize("num_laggauss", [1, 16, 64, 186])
+def test_options(
+    n_dist, conc_mean, conc_std, rate_mean, rate_std, num_laggauss, batchsize=16, nsamples=100
+):
+    torch.set_default_dtype(torch.float64)
+
+    generator = GammaMixture(
+        n_dist=n_dist,
+        conc_mean=conc_mean,
+        conc_std=conc_std,
+        rate_mean=rate_mean,
+        rate_std=rate_std,
+        num_laggauss=num_laggauss,
+    )
+
+    params = torch.randn(batchsize, generator.num_params)
+    generator.fill_cache(params)
+
+    y, log_prob_original = generator.sample(nsamples)
+    assert y.shape == (batchsize, nsamples)
+
+    log_prob = generator.log_prob(y)
+    assert log_prob.shape == (batchsize, nsamples)
+    torch.testing.assert_close(log_prob, log_prob_original)
+
+    moment = generator.power_moment(0.123)
+    moment = generator.power_moment(42)
+    assert moment.shape == (batchsize,)
+
+    def g_func(y):
+        return generator.log_prob(y) ** 3
+
+    moment = generator.general_moment(g_func)
+    assert moment.shape == (batchsize,)

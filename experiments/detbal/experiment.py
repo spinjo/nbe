@@ -47,7 +47,7 @@ class DetailedBalanceExperiment(BaseExperiment):
 
             y = get_y_test().to(self.device).unsqueeze(0)
             prob_learned = self.particles[0].get_log_prob(y).exp()
-            f_learned = self.particles[0].get_f(x, y).squeeze(0)
+            f_learned = self.particles[0].get_f(y).squeeze(0)
             y, prob_learned = y.squeeze(0), prob_learned.squeeze(0)
 
             f_true = 1 / (y.exp() - 1)

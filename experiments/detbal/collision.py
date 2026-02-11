@@ -60,8 +60,8 @@ class SingleParticleCollisionOperator(CollisionOperator):
 
     def _sample_phase_space(self, x, nsamples):
         # generate initial state (in lab frame)
-        y1, prob_y1 = self.particle.sample_y(nsamples=nsamples)
-        y2, prob_y2 = self.particle.sample_y(nsamples=nsamples)
+        y1, log_prob_y1 = self.particle.sample_y(nsamples=nsamples)
+        y2, log_prob_y2 = self.particle.sample_y(nsamples=nsamples)
         phi1, theta1, prob_angles1 = sample_spherical_angles(y1.shape, y1.device, y1.dtype)
         phi2, theta2, prob_angles2 = sample_spherical_angles(y2.shape, y2.device, y2.dtype)
         E1 = self.particle.get_energy(x, y1)
@@ -90,14 +90,14 @@ class SingleParticleCollisionOperator(CollisionOperator):
         # collect determinant
         diff_in1 = y1**2 / ((2 * math.pi) ** 3 * 2 * E1)
         diff_in2 = y2**2 / ((2 * math.pi) ** 3 * 2 * E2)
-        prob_in1 = prob_y1 * prob_angles1
-        prob_in2 = prob_y2 * prob_angles2
+        prob_in1 = log_prob_y1.exp() * prob_angles1
+        prob_in2 = log_prob_y2.exp() * prob_angles2
         det = det_out * diff_in1 * diff_in2 / prob_in1 / prob_in2
         return p_lab, det
 
     def _get_Lambda(self, x, p):
         ys = p[..., 1:].square().sum(dim=-1).sqrt().unbind(dim=-1)
-        fs = [self.particle.get_f(x, y) for y in ys]
+        fs = [self.particle.get_f(y) for y in ys]
         f1, f2, f3, f4 = fs
 
         sign = 1 if self.particle.is_boson else -1

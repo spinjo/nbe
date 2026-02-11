@@ -29,7 +29,6 @@ class GammaMixture(Generator):
 
     def __init__(
         self,
-        *args,
         n_dist=50,
         conc_mean=2,
         conc_std=1,
@@ -38,7 +37,7 @@ class GammaMixture(Generator):
         num_laggauss=64,
         **kwargs,
     ):
-        super().__init__(*args, **kwargs)
+        super().__init__(**kwargs)
         self.eps = torch.finfo(torch.get_default_dtype()).eps
 
         self.num_params = 3 * n_dist
@@ -55,8 +54,8 @@ class GammaMixture(Generator):
 
         assert num_laggauss <= 186, f"num_laggauss={num_laggauss}>186 not supported"
         laggauss_nodes, laggauss_weights = laggauss(num_laggauss)
-        self.laggauss_nodes = torch.tensor(laggauss_nodes).unsqueeze(-1)
-        self.laggauss_weights = torch.tensor(laggauss_weights).unsqueeze(-1)
+        self.laggauss_nodes = torch.tensor(laggauss_nodes)[None, None, :]
+        self.laggauss_weights = torch.tensor(laggauss_weights)[None, None, :]
         assert (
             torch.isfinite(self.laggauss_nodes).all()
             and torch.isfinite(self.laggauss_weights).all()
@@ -84,7 +83,7 @@ class GammaMixture(Generator):
         weight0 = 6 / math.pi**2 / rate[:, 0] * torch.exp(params[:, 0, 0])
         weight0 = weight0.clamp(min=0, max=1)
         weights[:, 0] = weight0
-        weights[:, 1:] = F.softmax(weights[..., 1:], dim=-1) * (1 - weight0)
+        weights[:, 1:] = F.softmax(weights[..., 1:], dim=-1) * (1 - weight0.unsqueeze(-1))
 
         mix = D.Categorical(probs=weights)
         gamma = D.Gamma(concentration, rate)
@@ -116,15 +115,15 @@ class GammaMixture(Generator):
 
         y = distribution.sample((nsamples,)).clamp(min=self.eps)
         y = y.to(dtype=dtype, device=device)
-        prob = distribution.log_prob(y).exp()
-        prob = prob.to(dtype=dtype, device=device)
-        y, prob = y.transpose(0, 1), prob.transpose(0, 1)
-        return y, prob
+        log_prob = distribution.log_prob(y)
+        log_prob = log_prob.to(dtype=dtype, device=device)
+        y, log_prob = y.transpose(0, 1), log_prob.transpose(0, 1)
+        return y, log_prob
 
     def power_moment(self, r, **kwargs):
         # Evaluate <y^r> with a positive real number r
         # For the equation see https://en.wikipedia.org/wiki/Gamma_distribution#Properties
-        weights, conc, rate = [self.cache[k] for k in ["weights", "conc", "rate"]]
+        weights, conc, rate = [self.cache[k] for k in ["weights", "concentration", "rate"]]
 
         moment = weights * rate ** (-r) * torch.lgamma(conc + r).exp() / torch.lgamma(conc).exp()
         moment = moment.sum(dim=-1)
@@ -132,13 +131,17 @@ class GammaMixture(Generator):
 
     def general_moment(self, g_func, **kwargs):
         # Evaluate <g(y)> using Gauss-Laguerre quadrature
-        weights, conc, rate = [self.cache[k] for k in ["weights", "conc", "rate"]]
+        weights, conc, rate = [
+            self.cache[k].unsqueeze(-1) for k in ["weights", "concentration", "rate"]
+        ]
         laggauss_nodes, laggauss_weights = (
             self.laggauss_nodes.to(rate.dtype),
             self.laggauss_weights.to(rate.dtype),
         )
 
-        g_val = g_func(laggauss_nodes / rate)
+        arg = laggauss_nodes / rate
+        g_val = g_func(arg.reshape(rate.shape[0], -1))
+        g_val = g_val.reshape(arg.shape)
         moment = (
             weights
             / torch.lgamma(conc).exp()

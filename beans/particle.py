@@ -19,6 +19,7 @@ class Particle(nn.Module):
         fix_alpha=False,
         alpha="phasespace",
         generator="gamma",
+        fermion_sample_factor=3,
         generator_kwargs={},
         **kwargs,
     ):
@@ -36,6 +37,7 @@ class Particle(nn.Module):
         else:
             self.alpha_density_0 = alpha_density_0
         self.alpha = alpha
+        self.fermion_sample_factor = fermion_sample_factor
 
         if generator == "gamma":
             self.generator = GammaMixture(**generator_kwargs)
@@ -78,6 +80,15 @@ class Particle(nn.Module):
         self.cache = {"x": x, "alpha_density": alpha_density}
         self.generator.fill_cache(generator_params)
 
+        if not self.is_boson:
+
+            def g_func(y):
+                f = self._get_f_naive(y)
+                return 1 / (1 + f)
+
+            inv_norm = self.generator.general_moment(g_func)
+            self.cache["inv_norm"] = inv_norm
+
     def get_mass(self, x):
         return x * self.mass
 
@@ -106,7 +117,7 @@ class Particle(nn.Module):
 
     def get_energy_density(self, **kwargs):
         assert self.cache is not None
-        if self.cache["energy_density"] is not None:
+        if "energy_density" in self.cache:
             return self.cache["energy_density"]
 
         alpha_density = self.get_alpha_density(**kwargs)
@@ -117,10 +128,10 @@ class Particle(nn.Module):
 
     def get_pressure_density(self, **kwargs):
         assert self.cache is not None
-        if self.cache["pressure_density"] is not None:
+        if "pressure_density" in self.cache:
             return self.cache["pressure_density"]
 
-        alpha_density = self.get_alpha_density(self.cache["x"], **kwargs)
+        alpha_density = self.get_alpha_density(**kwargs)
         y2_moment = self.generator.power_moment(2)
         pressure_density = 2 / 3 * alpha_density * y2_moment
         self.cache["pressure_density"] = pressure_density
@@ -128,13 +139,13 @@ class Particle(nn.Module):
 
     def get_number_density(self, **kwargs):
         assert self.cache is not None
-        if self.cache["number_density"] is not None:
+        if "number_density" in self.cache:
             return self.cache["number_density"]
 
         def g_func(y):
             return self.get_energy(self.cache["x"], y)
 
-        alpha_density = self.get_alpha_density(self.cache["x"], **kwargs)
+        alpha_density = self.get_alpha_density(**kwargs)
         energy_moment = self.generator.general_moment(g_func, **kwargs)
         number_density = 2 * alpha_density * energy_moment
         self.cache["number_density"] = number_density
@@ -142,15 +153,52 @@ class Particle(nn.Module):
 
     def sample_y(self, nsamples, **kwargs):
         assert self.cache is not None
-        return self.generator.sample(nsamples=nsamples, **kwargs)
+
+        if self.is_boson:
+            return self.generator.sample(nsamples=nsamples, **kwargs)
+        else:
+            num_x_vals = self.cache["x"].shape[0]
+            buffer_samples = [[] for _ in range(num_x_vals)]
+            while max([sum([x.shape[0] for x in xs]) for xs in buffer_samples]) < nsamples:
+                samples_naive, _ = self.generator.sample(
+                    nsamples=self.fermion_sample_factor * nsamples, **kwargs
+                )
+
+                unweighting_factor = 1 / (1 + self._get_f_naive(samples_naive, **kwargs))
+                accept = unweighting_factor > torch.rand_like(unweighting_factor)
+
+                for i in range(num_x_vals):
+                    buffer_samples[i].append(samples_naive[i][accept[i]])
+
+            samples = torch.stack([torch.cat(xs, dim=0)[:nsamples] for xs in buffer_samples], dim=0)
+            log_probs = self.get_log_prob(samples)
+            return samples, log_probs
 
     def get_log_prob(self, y, **kwargs):
         assert self.cache is not None
-        return self.generator.log_prob(y, **kwargs)
+        log_prob = self.generator.log_prob(y, **kwargs)
 
-    def get_f(self, x, y, **kwargs):
+        if self.is_boson:
+            return log_prob
+        else:
+            f_naive = self._get_f_naive(y, **kwargs)
+            log_prob_full = (
+                log_prob - torch.log(1 + f_naive) - self.cache["inv_norm"].log().unsqueeze(-1)
+            )
+            return log_prob_full
+
+    def _get_f_naive(self, y, **kwargs):
+        # use self.generator.log_prob for f
+        # this only agrees with get_f for is_boson=True
+        alpha_density = self.get_alpha_density(**kwargs).unsqueeze(-1)
+        prob = self.generator.log_prob(y, **kwargs).exp()
+        C_alpha = self.get_C_alpha(self.cache["x"], y)
+        f_naive = alpha_density * prob * C_alpha
+        return f_naive
+
+    def get_f(self, y, **kwargs):
         alpha_density = self.get_alpha_density(**kwargs).unsqueeze(-1)
         prob = self.get_log_prob(y, **kwargs).exp()
-        C_alpha = self.get_C_alpha(x, y, **kwargs)
+        C_alpha = self.get_C_alpha(self.cache["x"], y)
         f = alpha_density * prob * C_alpha
         return f
