@@ -128,9 +128,9 @@ def plotter(cfg, plot_path, plot_dict):
             for step, vals in reversed(plot_dict["val_tracker"].items()):
                 f_learned = vals["f_learned"]
 
-                sign = 1 if cfg.particle0.data.is_boson else -1
+                sign = 1 if cfg.particle0.is_boson else -1
                 Phi_learned = -torch.log(f_learned / (1 + sign * f_learned))
-                energy = (y**2 + (1 * cfg.particle0.data.mass) ** 2).sqrt()
+                energy = (y**2 + (1 * cfg.particle0.mass) ** 2).sqrt()  # x = 1
                 slope, intercept = least_squares_linear_fit(energy, Phi_learned)
                 Phi_fit = slope * energy + intercept
                 temperature = 1 / slope

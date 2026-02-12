@@ -91,8 +91,7 @@ class Particle(nn.Module):
                 f = self._get_f_naive(y)
                 return 1 / (1 + f)
 
-            inv_norm = self.generator.general_moment(g_func)
-            self.cache["inv_norm"] = inv_norm
+            self.cache["inv_norm"] = self.generator.general_moment(g_func)
 
     def get_mass(self, x):
         return x * self.mass
@@ -112,7 +111,7 @@ class Particle(nn.Module):
             factor = 1 / y**2 / energy
         elif self.alpha == "phasespace":
             energy = self.get_energy(x, y)
-            factor = 2 * energy * self.dofs / y**2
+            factor = 2 * energy / y**2
 
         return prefactor * factor
 
@@ -162,17 +161,18 @@ class Particle(nn.Module):
         if self.is_boson:
             return self.generator.sample(nsamples=nsamples, **kwargs)
         else:
-            num_x_vals = self.cache["x"].shape[0]
-            buffer_samples = [[] for _ in range(num_x_vals)]
+            batchsize = self.cache["x"].shape[0]
+            buffer_samples = [[] for _ in range(batchsize)]
             while min([sum([x.shape[0] for x in xs]) for xs in buffer_samples]) < nsamples:
                 samples_naive, _ = self.generator.sample(
                     nsamples=self.fermion_sample_factor * nsamples, **kwargs
                 )
 
                 unweighting_factor = 1 / (1 + self._get_f_naive(samples_naive, **kwargs))
+                assert torch.all(unweighting_factor <= 1)
                 accept = unweighting_factor > torch.rand_like(unweighting_factor)
 
-                for i in range(num_x_vals):
+                for i in range(batchsize):
                     buffer_samples[i].append(samples_naive[i][accept[i]])
 
             samples = torch.stack([torch.cat(xs, dim=0)[:nsamples] for xs in buffer_samples], dim=0)
@@ -188,7 +188,7 @@ class Particle(nn.Module):
         else:
             f_naive = self._get_f_naive(y, **kwargs)
             log_prob_full = (
-                log_prob - torch.log(1 + f_naive) + self.cache["inv_norm"].log().unsqueeze(-1)
+                log_prob - torch.log(1 + f_naive) - self.cache["inv_norm"].log().unsqueeze(-1)
             )
             return log_prob_full
 
@@ -206,4 +206,6 @@ class Particle(nn.Module):
         prob = self.get_log_prob(y, **kwargs).exp()
         C_alpha = self.get_C_alpha(self.cache["x"], y)
         f = alpha_density * prob * C_alpha
+        if not self.is_boson:
+            f *= self.cache["inv_norm"].unsqueeze(-1)
         return f

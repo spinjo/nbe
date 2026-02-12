@@ -50,8 +50,10 @@ class DetailedBalanceExperiment(BaseExperiment):
             f_learned = self.particles[0].get_f(y).squeeze(0)
             y, prob_learned = y.squeeze(0), prob_learned.squeeze(0)
 
-            f_true = 1 / (y.exp() - 1)
-            prob_true = 6 * y / math.pi**2 * f_true
+            sign = -1 if self.particles[0].is_boson else 1
+            f_true = 1 / (y.exp() + sign * 1)
+            eta_true = 1 / 24 if self.particles[0].is_boson else 1 / 48
+            prob_true = y / (2 * math.pi**2 * eta_true) * f_true
 
             y = y.detach().cpu()
             prob_learned = prob_learned.detach().cpu()
