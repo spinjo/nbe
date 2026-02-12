@@ -75,7 +75,7 @@ class Particle(nn.Module):
             multiplier = torch.ones_like(alpha_density)
         else:
             raise NotImplementedError
-        alpha_density = self.alpha_density_0 * multiplier
+        alpha_density = self.dofs * self.alpha_density_0 * multiplier
 
         self.cache = {"x": x, "alpha_density": alpha_density}
         self.generator.fill_cache(generator_params)
@@ -107,7 +107,7 @@ class Particle(nn.Module):
             factor = 1 / y**2 / energy
         elif self.alpha == "phasespace":
             energy = self.get_energy(x, y)
-            factor = 2 * energy / y**2
+            factor = 2 * energy * self.dofs / y**2
 
         return prefactor * factor
 

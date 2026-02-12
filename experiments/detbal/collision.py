@@ -112,5 +112,5 @@ class SingleParticleCollisionOperator(CollisionOperator):
         return 1
 
     def _get_matrix_element(self, x, p):
-        # simple for now
+        # polarization summed matrix element
         return 1
