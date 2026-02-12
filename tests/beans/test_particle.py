@@ -40,5 +40,7 @@ def test_options(mass, is_boson, dofs, fix_alpha=True, batchsize=16, nsamples=10
     f = particle.get_f(y)
     assert f.shape == y.shape
     torch.testing.assert_close(log_prob, log_prob_original)
+    if not is_boson:
+        assert torch.all(f <= 1)
 
     particle.clear_cache()

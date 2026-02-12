@@ -159,7 +159,7 @@ class Particle(nn.Module):
         else:
             num_x_vals = self.cache["x"].shape[0]
             buffer_samples = [[] for _ in range(num_x_vals)]
-            while max([sum([x.shape[0] for x in xs]) for xs in buffer_samples]) < nsamples:
+            while min([sum([x.shape[0] for x in xs]) for xs in buffer_samples]) < nsamples:
                 samples_naive, _ = self.generator.sample(
                     nsamples=self.fermion_sample_factor * nsamples, **kwargs
                 )
@@ -183,7 +183,7 @@ class Particle(nn.Module):
         else:
             f_naive = self._get_f_naive(y, **kwargs)
             log_prob_full = (
-                log_prob - torch.log(1 + f_naive) - self.cache["inv_norm"].log().unsqueeze(-1)
+                log_prob - torch.log(1 + f_naive) + self.cache["inv_norm"].log().unsqueeze(-1)
             )
             return log_prob_full
 
