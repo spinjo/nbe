@@ -7,9 +7,10 @@ from beans.generator import GammaMixture
 @pytest.mark.parametrize("n_dist", [1, 100])
 @pytest.mark.parametrize("conc_mean,conc_std,rate_mean,rate_std", [[2, 1, 1, 1]])
 @pytest.mark.parametrize("num_laggauss", [1, 16, 64, 186])
-def test_options(
+def test_shapes(
     n_dist, conc_mean, conc_std, rate_mean, rate_std, num_laggauss, batchsize=16, nsamples=100
 ):
+    """Call basic functions and check that shapes match"""
     torch.set_default_dtype(torch.float64)
 
     generator = GammaMixture(
