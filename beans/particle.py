@@ -16,10 +16,12 @@ class Particle(nn.Module):
         is_boson,
         dofs=1,
         alpha_density_0=None,
-        fix_alpha=False,
+        learn_alpha=True,
         alpha="phasespace",
         generator="gamma",
         fermion_sample_factor=3,
+        logx_transition=1,
+        logx_scale=1,
         generator_kwargs={},
         **kwargs,
     ):
@@ -29,7 +31,7 @@ class Particle(nn.Module):
         self.dofs = dofs
 
         assert alpha == "phasespace", f"alpha={alpha} not implemented yet"
-        self.fix_alpha = fix_alpha
+        self.learn_alpha = learn_alpha
         if alpha_density_0 is None:
             # use equilibrium solution
             assert alpha == "phasespace"
@@ -37,6 +39,8 @@ class Particle(nn.Module):
         else:
             self.alpha_density_0 = alpha_density_0
         self.alpha = alpha
+        self.logx_transition = logx_transition
+        self.logx_scale = logx_scale
         self.fermion_sample_factor = fermion_sample_factor
 
         if generator == "gamma":
@@ -68,14 +72,15 @@ class Particle(nn.Module):
         inputs = torch.stack([logx, mass], dim=-1)
         params = self.net(inputs).squeeze(-1)
 
-        alpha_density = params[..., 0].exp()
+        alpha_correction = params[..., 0]
         generator_params = params[..., 1:]
 
-        if self.fix_alpha:
-            multiplier = torch.ones_like(alpha_density)
+        if self.learn_alpha:
+            impact = (x.log() - self.logx_transition) / self.logx_scale
+            correction = torch.nn.functional.softplus(impact) * alpha_correction
         else:
-            raise NotImplementedError
-        alpha_density = self.dofs * self.alpha_density_0 * multiplier
+            correction = torch.zeros_like(alpha_correction)
+        alpha_density = self.dofs * self.alpha_density_0 * (1 + correction).clamp(min=0)
 
         self.cache = {"x": x, "alpha_density": alpha_density}
         self.generator.fill_cache(generator_params)

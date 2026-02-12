@@ -4,7 +4,7 @@ is_boson: true
 mass: 0.0
 dofs: 1
 alpha_density_0: null
-fix_alpha: true
+learn_alpha: false
 
 alpha: phasespace
 generator: gamma
