@@ -1,6 +1,6 @@
 import pytest
 import torch
-from madevent7 import TPropagatorMapping
+from madspace import TPropagatorMapping
 
 from beans.physics.kinematics import restframe_boost, trafo_to_z_axis
 

@@ -3,7 +3,7 @@
 import math
 
 import torch
-from madevent7 import TPropagatorMapping
+from madspace import TPropagatorMapping
 
 from beans.collision import CollisionOperator
 from beans.physics.kinematics import (

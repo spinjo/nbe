@@ -13,7 +13,7 @@ scipy
 torch>=2.0.0
 
 # project-specific
-madevent7
+madspace
 
 # create gifs
 pdf2image
