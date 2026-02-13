@@ -76,6 +76,8 @@ class DetailedBalanceExperiment(BaseExperiment):
 
     @torch.no_grad()
     def evaluate(self):
+        self.validate(step=self.cfg.training.iterations)
+
         x = self.get_x(1)
         self.collision.fill_cache(x)
         dev, std, _, _ = self.collision.get_collision_operator(

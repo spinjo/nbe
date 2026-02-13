@@ -29,6 +29,7 @@ class GammaMixture(Generator):
 
     def __init__(
         self,
+        is_boson,
         n_dist=50,
         conc_mean=2,
         conc_std=1,
@@ -40,6 +41,7 @@ class GammaMixture(Generator):
         super().__init__(**kwargs)
         self.eps = torch.finfo(torch.get_default_dtype()).eps
 
+        self.is_boson = is_boson
         self.num_params = 3 * n_dist
         self.n_dist = n_dist
 
@@ -79,7 +81,7 @@ class GammaMixture(Generator):
         # initialization that enforces correct p(0) behaviour
         # TODO: make this more systematic (currently very empirical, can find wrong solution)
         concentration, weights = concentration.clone(), weights.clone()
-        concentration[:, 0] = 1
+        concentration[:, 0] = 1 if self.is_boson else 2  # fermions perfect for Gamma(2,rate)
         weight0 = 6 / math.pi**2 / rate[:, 0] * torch.exp(params[:, 0, 0])
         weight0 = weight0.clamp(min=0, max=1)
         weights[:, 0] = weight0

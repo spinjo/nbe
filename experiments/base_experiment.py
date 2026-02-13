@@ -380,6 +380,13 @@ class BaseExperiment:
                         )
                         break  # early stopping
 
+            # early stopping because reached target loss
+            if self.cfg.training.target_loss is not None and loss < self.cfg.training.target_loss:
+                LOGGER.info(
+                    f"Early stopping in iteration {step} because loss={loss} beats target_loss={self.cfg.training.target_loss}"
+                )
+                break  # early stopping
+
             # output
             if step == 0:
                 self.training_start_time_corrected = time.time()

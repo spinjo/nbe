@@ -19,7 +19,7 @@ class Particle(nn.Module):
         learn_alpha=True,
         alpha="phasespace",
         generator="gamma",
-        fermion_sample_factor=3,
+        fermion_factor=2,
         logx_transition=1,
         logx_scale=1,
         generator_kwargs={},
@@ -41,8 +41,9 @@ class Particle(nn.Module):
         self.alpha = alpha
         self.logx_transition = logx_transition
         self.logx_scale = logx_scale
-        self.fermion_sample_factor = fermion_sample_factor
+        self.fermion_factor = fermion_factor
 
+        generator_kwargs["is_boson"] = self.is_boson
         if generator == "gamma":
             self.generator = GammaMixture(**generator_kwargs)
         elif generator == "gamma_equilibrium":
@@ -91,7 +92,7 @@ class Particle(nn.Module):
                 f = self._get_f_naive(y)
                 return 1 / (1 + f)
 
-            self.cache["inv_norm"] = self.generator.general_moment(g_func)
+            self.cache["norm"] = self.generator.general_moment(g_func)
 
     def get_mass(self, x):
         return x * self.mass
@@ -165,7 +166,7 @@ class Particle(nn.Module):
             buffer_samples = [[] for _ in range(batchsize)]
             while min([sum([x.shape[0] for x in xs]) for xs in buffer_samples]) < nsamples:
                 samples_naive, _ = self.generator.sample(
-                    nsamples=self.fermion_sample_factor * nsamples, **kwargs
+                    nsamples=self.fermion_factor * nsamples, **kwargs
                 )
 
                 unweighting_factor = 1 / (1 + self._get_f_naive(samples_naive, **kwargs))
@@ -188,7 +189,7 @@ class Particle(nn.Module):
         else:
             f_naive = self._get_f_naive(y, **kwargs)
             log_prob_full = (
-                log_prob - torch.log(1 + f_naive) - self.cache["inv_norm"].log().unsqueeze(-1)
+                log_prob - torch.log(1 + f_naive) - self.cache["norm"].log().unsqueeze(-1)
             )
             return log_prob_full
 
@@ -207,5 +208,5 @@ class Particle(nn.Module):
         C_alpha = self.get_C_alpha(self.cache["x"], y)
         f = alpha_density * prob * C_alpha
         if not self.is_boson:
-            f *= self.cache["inv_norm"].unsqueeze(-1)
+            f *= self.cache["norm"].unsqueeze(-1)
         return f

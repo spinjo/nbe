@@ -1,6 +1,7 @@
 iterations: 10000
 batchsize: 1
 nsamples: 10000
+target_loss: -30
 
 optimizer: AdamW
 lr: 3e-4

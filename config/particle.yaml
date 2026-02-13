@@ -5,6 +5,7 @@ mass: 0.0
 dofs: 1
 alpha_density_0: null
 learn_alpha: false
+fermion_factor: 2
 
 alpha: phasespace
 generator: gamma
