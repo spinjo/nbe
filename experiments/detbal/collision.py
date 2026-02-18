@@ -93,6 +93,7 @@ class SingleParticleCollisionOperator(CollisionOperator):
         prob_in1 = log_prob_y1.exp() * prob_angles1
         prob_in2 = log_prob_y2.exp() * prob_angles2
         det = det_out * diff_in1 * diff_in2 / prob_in1 / prob_in2
+        torch.cuda.synchronize()  # avoid 'use after free' memory access bug from pytorch/madspace communication
         return p_lab, det
 
     def _get_Lambda(self, x, p):
