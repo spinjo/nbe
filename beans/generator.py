@@ -29,7 +29,7 @@ class GammaMixture(Generator):
 
     def __init__(
         self,
-        is_boson,
+        is_boson=True,
         n_dist=50,
         conc_mean=2,
         conc_std=1,
@@ -68,7 +68,7 @@ class GammaMixture(Generator):
     def clear_cache(self):
         self.cache = None
 
-    def fill_cache(self, params):
+    def fill_cache(self, params, equi_weight=None):
         params = params.view(*params.shape[:-1], self.n_dist, 3)
 
         # initialize close to Gamma(conc_mean, rate_mean)
@@ -80,12 +80,18 @@ class GammaMixture(Generator):
 
         # initialization that enforces correct p(0) behaviour
         # TODO: make this more systematic (currently very empirical, can find wrong solution)
-        concentration, weights = concentration.clone(), weights.clone()
-        concentration[:, 0] = 1 if self.is_boson else 2  # fermions perfect for Gamma(2,rate)
-        weight0 = 6 / math.pi**2 / rate[:, 0] * torch.exp(params[:, 0, 0])
-        weight0 = weight0.clamp(min=0, max=1)
-        weights[:, 0] = weight0
-        weights[:, 1:] = F.softmax(weights[..., 1:], dim=-1) * (1 - weight0.unsqueeze(-1))
+        # concentration, weights = concentration.clone(), weights.clone()
+        # concentration[:, 0] = 1 if self.is_boson else 2  # fermions perfect for Gamma(2,rate)
+        # weight0 = 6 / math.pi**2 / rate[:, 0] * torch.exp(params[:, 0, 0])
+        # weight0 = weight0.clamp(min=0, max=1)
+        # weights[:, 0] = weight0
+        # weights[:, 1:] = F.softmax(weights[..., 1:], dim=-1) * (1 - weight0.unsqueeze(-1))
+
+        if equi_weight is not None:
+            # fix pressure density; has to be evaluated for x=0
+            term2 = self.power_moment(2, weights=weights, rate=rate, conc=concentration)
+            rate_scale = torch.sqrt(term2 / equi_weight).unsqueeze(-1)
+            rate = rate * rate_scale
 
         mix = D.Categorical(probs=weights)
         gamma = D.Gamma(concentration, rate)
@@ -122,10 +128,11 @@ class GammaMixture(Generator):
         y, log_prob = y.transpose(0, 1), log_prob.transpose(0, 1)
         return y, log_prob
 
-    def power_moment(self, r, **kwargs):
+    def power_moment(self, r, weights=None, conc=None, rate=None, **kwargs):
         # Evaluate <y^r> with a positive real number r
         # For the equation see https://en.wikipedia.org/wiki/Gamma_distribution#Properties
-        weights, conc, rate = [self.cache[k] for k in ["weights", "concentration", "rate"]]
+        if weights is None or conc is None or rate is None:
+            weights, conc, rate = [self.cache[k] for k in ["weights", "concentration", "rate"]]
 
         moment = weights * rate ** (-r) * torch.lgamma(conc + r).exp() / torch.lgamma(conc).exp()
         moment = moment.sum(dim=-1)

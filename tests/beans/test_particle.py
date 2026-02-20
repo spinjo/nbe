@@ -23,8 +23,8 @@ def test_shapes(mass, is_boson, dofs, fix_alpha=True, batchsize=16, nsamples=100
         dofs=dofs,
         fix_alpha=fix_alpha,
     )
-    x = torch.randn(batchsize).exp()
-    particle.fill_cache(x)
+    u = torch.rand(batchsize)
+    particle.fill_cache(u)
 
     alpha_density = particle.get_alpha_density()
     pressure_density = particle.get_pressure_density()
@@ -62,7 +62,7 @@ def test_fermion_f_le_1(mass, fix_alpha=True, iterations=100):
         is_boson=False,
         fix_alpha=fix_alpha,
     )
-    x = torch.ones(1)
+    u = torch.zeros(1)
 
     optim = torch.optim.Adam(particle.parameters(), lr=1e-3, maximize=True)
     y = torch.linspace(1e-3, 10, 1000).unsqueeze(0)
@@ -70,7 +70,7 @@ def test_fermion_f_le_1(mass, fix_alpha=True, iterations=100):
     for _ in (
         pbar := tqdm(range(iterations), total=iterations, dynamic_ncols=True, leave=True, desc="")
     ):
-        particle.fill_cache(x)
+        particle.fill_cache(u)
         f = particle.get_f(y)
         fmax = f.max()
         fmax.backward()

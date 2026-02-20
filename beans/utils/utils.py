@@ -6,8 +6,8 @@ from torch import nn
 
 def monte_carlo_estimate(integrand):
     nsamples = integrand.shape[-1]
-    integral = integrand.mean(dim=-1)
-    std = integrand.std(dim=-1) / math.sqrt(nsamples)
+    integral = integrand.mean(dim=-1, keepdim=True)
+    std = integrand.std(dim=-1, keepdim=True) / math.sqrt(nsamples)
     return integral, std
 
 
@@ -23,10 +23,10 @@ class HeteroscedasticLossWithScoreFunction(nn.MSELoss):
         dev = input - target
 
         eps = torch.finfo(input.dtype).eps if eps is None else eps
-        input_std = input_std.clamp(min=eps)
 
         if self.heteroscedastic:
             # - log prob_normal(input-target, input_std)
+            input_std = input_std.clamp(min=eps)
             loss_naive = dev**2 / (2 * input_std**2) + input_std.log()
         else:
             loss_naive = dev**2

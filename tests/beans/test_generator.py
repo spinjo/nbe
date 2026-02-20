@@ -41,3 +41,41 @@ def test_shapes(
 
     moment = generator.general_moment(g_func)
     assert moment.shape == (batchsize,)
+
+
+@pytest.mark.parametrize("n_dist", [1, 100])
+@pytest.mark.parametrize("conc_mean,conc_std,rate_mean,rate_std", [[2, 1, 1, 1]])
+@pytest.mark.parametrize("num_laggauss", [16, 64, 186])
+@pytest.mark.parametrize("power", range(1, 10))
+def test_moments_agreement(
+    n_dist,
+    conc_mean,
+    conc_std,
+    rate_mean,
+    rate_std,
+    num_laggauss,
+    power,
+    batchsize=16,
+    nsamples=100,
+):
+    """Call basic functions and check that shapes match"""
+    torch.set_default_dtype(torch.float64)
+
+    generator = GammaMixture(
+        n_dist=n_dist,
+        conc_mean=conc_mean,
+        conc_std=conc_std,
+        rate_mean=rate_mean,
+        rate_std=rate_std,
+        num_laggauss=num_laggauss,
+    )
+
+    params = torch.randn(batchsize, generator.num_params)
+    generator.fill_cache(params)
+
+    def g_func(y):
+        return y**power
+
+    moment_analytical = generator.power_moment(power)
+    moment_laggauss = generator.general_moment(g_func)
+    torch.testing.assert_close(moment_analytical, moment_laggauss, atol=1e-3, rtol=1e-5)

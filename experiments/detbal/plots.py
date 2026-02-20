@@ -111,7 +111,7 @@ def plotter(cfg, plot_path, plot_dict):
                 ax.set_xlabel(r"$\alpha$")
                 ax.set_ylabel(r"$\lambda$")
                 ax.set_xlim(0, 5)
-                ax.set_ylim(0, 2)
+                ax.set_ylim(0, 5)
                 ax.grid()
                 ax.text(
                     0.95,

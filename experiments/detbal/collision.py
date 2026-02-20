@@ -25,29 +25,26 @@ class SingleParticleCollisionOperator(CollisionOperator):
     def clear_cache(self):
         self.particle.clear_cache()
 
-    def fill_cache(self, x):
-        self.particle.fill_cache(x)
+    def fill_cache(self, u):
+        self.particle.fill_cache(u)
 
-    def get_collision_operator(self, x, nsamples, *args, **kwargs):
-        self.fill_cache(x)
-
+    def get_collision_operator(self, u, nsamples, *args, **kwargs):
         # Compute plus and minus contributions seperately (using the same samples).
         # Currently this doesn't do anything, because forward/inverse is symmetric anyways.
         # But with different particles we have to be more careful here.
-        integrand_pls, score_pls = self._get_collision_operator(x, nsamples, *args, **kwargs)
-        integrand_mns, score_mns = self._get_collision_operator(x, nsamples, *args, **kwargs)
+        integrand_pls, score_pls = self._get_collision_operator(u, nsamples, *args, **kwargs)
+        integrand_mns, score_mns = self._get_collision_operator(u, nsamples, *args, **kwargs)
         integrand = torch.cat([integrand_pls, -integrand_mns], dim=-1)
         score = torch.cat([score_pls, score_mns], dim=-1)
 
         integral, std = monte_carlo_estimate(integrand)
-        self.clear_cache()
         return integral, std, integrand.detach(), score
 
-    def _get_collision_operator(self, x, nsamples, *args, **kwargs):
-        p, det = self._sample_phase_space(x, nsamples)
-        Lambda = self._get_Lambda(x, p)
-        prefactor = self._get_prefactor(x)
-        matrix_element = self._get_matrix_element(x, p)
+    def _get_collision_operator(self, u, nsamples, *args, **kwargs):
+        p, det = self._sample_phase_space(u, nsamples)
+        Lambda = self._get_Lambda(u, p)
+        prefactor = self._get_prefactor(u)
+        matrix_element = self._get_matrix_element(u, p)
         integrand = prefactor * matrix_element * Lambda * det
 
         # score function required for extra loss term that ensures correct gradients
@@ -58,27 +55,27 @@ class SingleParticleCollisionOperator(CollisionOperator):
 
         return integrand, score_function
 
-    def _sample_phase_space(self, x, nsamples):
+    def _sample_phase_space(self, u, nsamples):
         # generate initial state (in lab frame)
         y1, log_prob_y1 = self.particle.sample_y(nsamples=nsamples)
         y2, log_prob_y2 = self.particle.sample_y(nsamples=nsamples)
         phi1, theta1, prob_angles1 = sample_spherical_angles(y1.shape, y1.device, y1.dtype)
         phi2, theta2, prob_angles2 = sample_spherical_angles(y2.shape, y2.device, y2.dtype)
-        E1 = self.particle.get_energy(x, y1)
-        E2 = self.particle.get_energy(x, y2)
+        E1 = self.particle.get_energy(u, y1)
+        E2 = self.particle.get_energy(u, y2)
         p1 = torch.stack([E1, *spherical_to_cartesian(y1, phi1, theta1)], dim=-1)
         p2 = torch.stack([E2, *spherical_to_cartesian(y2, phi2, theta2)], dim=-1)
 
         # generate final state (in madevent7 'z-aligned' frame)
         e_cm = get_mass(p1 + p2)
-        masses = [self.particle.get_mass(x).unsqueeze(-1).expand(*e_cm.shape)] * 2
-        r1, r2 = torch.rand((*e_cm.shape, 2), device=x.device).unbind(dim=-1)
+        masses = [self.particle.get_mass(u).unsqueeze(-1).expand(*e_cm.shape)] * 2
+        r1, r2 = torch.rand((*e_cm.shape, 2), device=u.device).unbind(dim=-1)
         inputs = [r1, r2, e_cm, *masses]
         inputs = [x.reshape(-1) for x in inputs]
         p, det_out = self.mapping.map_forward(inputs)
         p = torch.stack(p, dim=-2)
-        p = p.view(x.shape[0], nsamples, 4, 4)
-        det_out = det_out.view(x.shape[0], nsamples)
+        p = p.view(u.shape[0], nsamples, 4, 4)
+        det_out = det_out.view(u.shape[0], nsamples)
         det_out *= (2 * math.pi) ** -2  # madevent7 convention
 
         # boost from madevent7 'z-aligned' frame back to lab frame
@@ -96,7 +93,7 @@ class SingleParticleCollisionOperator(CollisionOperator):
         torch.cuda.synchronize()  # avoid 'use after free' memory access bug from pytorch/madspace communication
         return p_lab, det
 
-    def _get_Lambda(self, x, p):
+    def _get_Lambda(self, u, p):
         ys = p[..., 1:].square().sum(dim=-1).sqrt().unbind(dim=-1)
         fs = [self.particle.get_f(y) for y in ys]
         f1, f2, f3, f4 = fs
@@ -108,10 +105,10 @@ class SingleParticleCollisionOperator(CollisionOperator):
         Lambda = Lambda_pls - Lambda_mns
         return Lambda
 
-    def _get_prefactor(self, x):
+    def _get_prefactor(self, u):
         # simple for now
         return 1
 
-    def _get_matrix_element(self, x, p):
+    def _get_matrix_element(self, u, p):
         # polarization summed matrix element
         return 1

@@ -3,8 +3,8 @@ _target_: beans.particle.Particle
 is_boson: true
 mass: 0.0
 dofs: 1
-alpha_density_0: null
 learn_alpha: false
+temperature: 1
 fermion_factor: 2
 
 alpha: phasespace

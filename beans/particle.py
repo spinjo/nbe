@@ -3,6 +3,7 @@
 import math
 
 import torch
+from scipy.special import zeta
 from torch import nn
 
 from beans.generator import EquilibriumGammaMixture, GammaMixture
@@ -15,7 +16,7 @@ class Particle(nn.Module):
         mass,
         is_boson,
         dofs=1,
-        alpha_density_0=None,
+        temperature=1,
         learn_alpha=True,
         alpha="phasespace",
         generator="gamma",
@@ -32,12 +33,20 @@ class Particle(nn.Module):
 
         assert alpha == "phasespace", f"alpha={alpha} not implemented yet"
         self.learn_alpha = learn_alpha
-        if alpha_density_0 is None:
-            # use equilibrium solution
-            assert alpha == "phasespace"
-            self.alpha_density_0 = 1 / 24 if self.is_boson else 1 / 48
-        else:
-            self.alpha_density_0 = alpha_density_0
+
+        # equilibrium values for moments (use mass_comoving=0)
+        self.alpha_density_equi = 1 / 24 if self.is_boson else 1 / 48
+        self.alpha_density_equi *= self.dofs * temperature**2
+        self.energy_density_equi = (
+            math.pi**2 / 60 if self.is_boson else 7 * math.pi**2 / 480
+        )  # assume mass=0
+        self.energy_density_equi *= self.dofs * temperature**4
+        self.pressure_density_equi = self.energy_density_equi / 3
+        self.number_density_equi = (
+            zeta(3) / (2 * math.pi**2) if self.is_boson else 3 * zeta(3) / (8 * math.pi**2)
+        )
+        self.number_density_equi *= self.dofs * temperature**3
+
         self.alpha = alpha
         self.logx_transition = logx_transition
         self.logx_scale = logx_scale
@@ -64,27 +73,29 @@ class Particle(nn.Module):
         self.cache = None
         self.generator.clear_cache()
 
-    def fill_cache(self, x, **kwargs):
+    def fill_cache(self, u, **kwargs):
         if self.cache is not None:
             return
 
-        logx = x.log()
-        mass = self.get_mass(x)
-        inputs = torch.stack([logx, mass], dim=-1)
+        mass = self.get_mass(u)
+        inputs = torch.stack([u, mass], dim=-1)
         params = self.net(inputs).squeeze(-1)
 
         alpha_correction = params[..., 0]
         generator_params = params[..., 1:]
 
         if self.learn_alpha:
-            impact = (x.log() - self.logx_transition) / self.logx_scale
+            impact = (get_x(u).log() - self.logx_transition) / self.logx_scale
             correction = torch.nn.functional.softplus(impact) * alpha_correction
         else:
             correction = torch.zeros_like(alpha_correction)
-        alpha_density = self.dofs * self.alpha_density_0 * (1 + correction).clamp(min=0)
+        alpha_density = self.alpha_density_equi * (1 + correction).clamp(min=0)
 
-        self.cache = {"x": x, "alpha_density": alpha_density}
-        self.generator.fill_cache(generator_params)
+        # enforce fixed pressure density
+        equi_weight = None  # 3 / 2 * self.pressure_density_equi / self.alpha_density_equi
+
+        self.cache = {"u": u, "alpha_density": alpha_density}
+        self.generator.fill_cache(generator_params, equi_weight=equi_weight)
 
         if not self.is_boson:
 
@@ -94,24 +105,46 @@ class Particle(nn.Module):
 
             self.cache["norm"] = self.generator.general_moment(g_func)
 
-    def get_mass(self, x):
+    def get_cache(self):
+        cache = {}
+
+        for i_u, u in enumerate(self.cache["u"].tolist()):
+            cache_u = {}
+            cache_u["alpha_density"] = self.cache["alpha_density"][i_u].cpu().item()
+
+            mixture_list = []
+            _, idx = torch.sort(-self.generator.cache["weights"][i_u])
+            for i_ev in range(len(self.generator.cache["weights"][i_u])):
+                mixture_list.append(
+                    {
+                        k: self.generator.cache[k][i_u][idx][i_ev].cpu().item()
+                        for k in ["weights", "rate", "concentration"]
+                    }
+                )
+            cache_u["mixture"] = mixture_list
+            cache[f"u={u}"] = cache_u
+
+        return cache
+
+    def get_mass(self, u):
+        x = get_x(u)
         return x * self.mass
 
-    def get_energy(self, x, y):
-        mass = self.get_mass(x).unsqueeze(-1)
+    def get_energy(self, u, y):
+        mass = self.get_mass(u).unsqueeze(-1)
         energy = (y**2 + mass**2).sqrt()
         return energy
 
-    def get_C_alpha(self, x, y):
+    def get_C_alpha(self, u, y):
         prefactor = 2 * math.pi**2 / self.dofs
 
         if self.alpha == "number_density":
             factor = 1 / y**2
         elif self.alpha == "energy_density":
-            energy = self.get_energy(x, y)
+            energy = self.get_energy(u, y)
             factor = 1 / y**2 / energy
         elif self.alpha == "phasespace":
-            energy = self.get_energy(x, y)
+            energy = self.get_energy(u, y)
             factor = 2 * energy / y**2
 
         return prefactor * factor
@@ -127,7 +160,7 @@ class Particle(nn.Module):
 
         alpha_density = self.get_alpha_density(**kwargs)
         y2_moment = self.generator.power_moment(2)
-        energy_density = 2 * alpha_density * (self.get_mass(self.cache["x"]) ** 2 + y2_moment)
+        energy_density = 2 * alpha_density * (self.get_mass(self.cache["u"]) ** 2 + y2_moment)
         self.cache["energy_density"] = energy_density
         return energy_density
 
@@ -148,11 +181,11 @@ class Particle(nn.Module):
             return self.cache["number_density"]
 
         def g_func(y):
-            return self.get_energy(self.cache["x"], y)
+            return 2 * self.get_energy(self.cache["u"], y)
 
         alpha_density = self.get_alpha_density(**kwargs)
         energy_moment = self.generator.general_moment(g_func, **kwargs)
-        number_density = 2 * alpha_density * energy_moment
+        number_density = alpha_density * energy_moment
         self.cache["number_density"] = number_density
         return number_density
 
@@ -162,7 +195,7 @@ class Particle(nn.Module):
         if self.is_boson:
             return self.generator.sample(nsamples=nsamples, **kwargs)
         else:
-            batchsize = self.cache["x"].shape[0]
+            batchsize = self.cache["u"].shape[0]
             buffer_samples = [[] for _ in range(batchsize)]
             while min([sum([x.shape[0] for x in xs]) for xs in buffer_samples]) < nsamples:
                 samples_naive, _ = self.generator.sample(
@@ -198,15 +231,20 @@ class Particle(nn.Module):
         # this only agrees with get_f for is_boson=True
         alpha_density = self.get_alpha_density(**kwargs).unsqueeze(-1)
         prob = self.generator.log_prob(y, **kwargs).exp()
-        C_alpha = self.get_C_alpha(self.cache["x"], y)
+        C_alpha = self.get_C_alpha(self.cache["u"], y)
         f_naive = alpha_density * prob * C_alpha
         return f_naive
 
     def get_f(self, y, **kwargs):
         alpha_density = self.get_alpha_density(**kwargs).unsqueeze(-1)
         prob = self.get_log_prob(y, **kwargs).exp()
-        C_alpha = self.get_C_alpha(self.cache["x"], y)
+        C_alpha = self.get_C_alpha(self.cache["u"], y)
         f = alpha_density * prob * C_alpha
         if not self.is_boson:
             f *= self.cache["norm"].unsqueeze(-1)
         return f
+
+
+def get_x(u):
+    logx = torch.logit(u)
+    return logx.exp()

@@ -1,5 +1,6 @@
 """Experiment without time evolution."""
 
+import json
 import math
 import os
 
@@ -24,26 +25,47 @@ class DetailedBalanceExperiment(BaseExperiment):
         self.val_tracker = {}
 
     def batch_loss(self):
-        x = self.get_x(self.cfg.training.batchsize)
+        u = self.get_u(self.cfg.training.batchsize)
+        self.collision.fill_cache(u)
         dev, std, integrand, score = self.collision.get_collision_operator(
-            x, nsamples=self.cfg.training.nsamples
+            u, nsamples=self.cfg.training.nsamples
         )
         loss_grad, loss = self.loss_fn(dev, std, integrand=integrand, score=score)
+
+        particle = self.particles[0]
+        alpha_density = (
+            particle.get_alpha_density() - particle.alpha_density_equi
+        ) / particle.alpha_density_equi
+        energy_density = (
+            particle.get_energy_density() - particle.energy_density_equi
+        ) / particle.energy_density_equi
+        pressure_density = (
+            particle.get_pressure_density() - particle.pressure_density_equi
+        ) / particle.pressure_density_equi
+        number_density = (
+            particle.get_number_density() - particle.number_density_equi
+        ) / particle.number_density_equi
 
         metrics = {
             "mse": dev.square().mean(),
             "mean": dev.mean(),
             "mean_abs": dev.mean().abs(),
-            "std": std.mean(),
+            "dev_alpha_density": alpha_density.mean(),
+            "dev_energy_density": energy_density.mean(),
+            "dev_pressure_density": pressure_density.mean(),
+            "dev_number_density": number_density.mean(),
         }
+        if std is not None:
+            metrics["std"] = std.mean()
+        self.collision.clear_cache()
         return loss_grad, loss, metrics
 
     def validate(self, step):
         val_loss = super().validate(step)
 
         if self.cfg.evaluation.track_prob:
-            x = self.get_x(1)
-            self.collision.fill_cache(x)
+            u = self.get_u(1)
+            self.collision.fill_cache(u)
 
             y = get_y_test().to(self.device).unsqueeze(0)
             prob_learned = self.particles[0].get_log_prob(y).exp()
@@ -51,9 +73,10 @@ class DetailedBalanceExperiment(BaseExperiment):
             y, prob_learned = y.squeeze(0), prob_learned.squeeze(0)
 
             sign = -1 if self.particles[0].is_boson else 1
-            f_true = 1 / (y.exp() + sign * 1)
-            eta_true = 1 / 24 if self.particles[0].is_boson else 1 / 48
-            prob_true = y / (2 * math.pi**2 * eta_true) * f_true
+            ya = y * 7.5877e-1 + 2.7063e-1
+            f_true = 1 / (ya.exp() + sign * 1)
+            alpha_true = self.particles[0].alpha_density_equi
+            prob_true = y / (4 * math.pi**2 * alpha_true) * f_true
 
             y = y.detach().cpu()
             prob_learned = prob_learned.detach().cpu()
@@ -78,13 +101,22 @@ class DetailedBalanceExperiment(BaseExperiment):
     def evaluate(self):
         self.validate(step=self.cfg.training.iterations)
 
-        x = self.get_x(1)
-        self.collision.fill_cache(x)
+        u = self.get_u(1)
+        self.collision.fill_cache(u)
         dev, std, _, _ = self.collision.get_collision_operator(
-            x, nsamples=self.cfg.evaluation.nsamples
+            u, nsamples=self.cfg.evaluation.nsamples
         )
-        dev, std = dev.squeeze(0).cpu().item(), std.squeeze(0).cpu().item()
+        dev = dev.squeeze(0).cpu().mean().item()
+        if std is not None:
+            std = std.squeeze(0).cpu().mean().item()
+        else:
+            std = 0
         LOGGER.info(f"Collision integral = {dev:.2e} +/- {std:.2e}")
+
+        if self.cfg.save:
+            cache_path = os.path.join(self.cfg.run_dir, "states", "cache.json")
+            with open(cache_path, "w") as f:
+                json.dump(self.particles[0].get_cache(), f, indent=2)
 
     def plot(self):
         plot_path = os.path.join(self.cfg.run_dir, f"plots_{self.cfg.run_idx}")
@@ -106,7 +138,17 @@ class DetailedBalanceExperiment(BaseExperiment):
         plotter(self.cfg, plot_path, plot_dict)
 
     def _init_metrics(self):
-        return {"mse": [], "mean": [], "mean_abs": [], "std": []}
+        return {
+            "mse": [],
+            "mean": [],
+            "mean_abs": [],
+            "std": [],
+            "dev_alpha_density": [],
+            "dev_energy_density": [],
+            "dev_pressure_density": [],
+            "dev_number_density": [],
+        }
 
-    def get_x(self, N):
-        return torch.ones(N, device=self.device)
+    def get_u(self, N):
+        # corresponds to x=-inf
+        return torch.zeros(N, device=self.device)
