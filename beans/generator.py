@@ -68,7 +68,7 @@ class GammaMixture(Generator):
     def clear_cache(self):
         self.cache = None
 
-    def fill_cache(self, params, equi_weight=None):
+    def fill_cache(self, params):
         params = params.view(*params.shape[:-1], self.n_dist, 3)
 
         # initialize close to Gamma(conc_mean, rate_mean)
@@ -77,23 +77,6 @@ class GammaMixture(Generator):
             self.conc_mean - 1
         ) / math.log(2)
         rate = params[..., 1].mul(self.rate_std).exp() * self.rate_mean
-
-        # initialization that enforces correct p(0) behaviour
-        # TODO: make this more systematic (currently very empirical, can find wrong solution)
-        # concentration, weights = concentration.clone(), weights.clone()
-        # concentration[:, 0] = 1 if self.is_boson else 2  # fermions perfect for Gamma(2,rate)
-        # weight0 = 6 / math.pi**2 / rate[:, 0] * torch.exp(params[:, 0, 0])
-        # weight0 = weight0.clamp(min=0, max=1)
-        # weights[:, 0] = weight0
-        # weights[:, 1:] = F.softmax(weights[..., 1:], dim=-1) * (1 - weight0.unsqueeze(-1))
-
-        if equi_weight is not None:
-            # fix number density; has to be evaluated for x=0
-            moment = self.power_moment(1, weights=weights, rate=rate, conc=concentration)
-            rate_scale = equi_weight * moment
-            # rate = rate * rate_scale.unsqueeze(-1)
-            conc_scale = 1 / rate_scale
-            concentration = concentration * conc_scale.unsqueeze(-1)
 
         mix = D.Categorical(probs=weights)
         gamma = D.Gamma(concentration, rate)

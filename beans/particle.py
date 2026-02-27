@@ -35,8 +35,6 @@ class Particle(nn.Module):
         self.learn_alpha = learn_alpha
 
         # equilibrium values for moments (use mass_comoving=0)
-        self.alpha_helper = 1 / 24 if self.is_boson else 1 / (4 * math.pi**2)
-        self.number_helper = zeta(3) / (2 * math.pi**2) if self.is_boson else 1 / math.pi**2
         self.alpha_density_equi = 1 / 24 if self.is_boson else 1 / 48
         self.alpha_density_equi *= self.dofs * temperature**2
         self.energy_density_equi = (
@@ -48,9 +46,6 @@ class Particle(nn.Module):
             zeta(3) / (2 * math.pi**2) if self.is_boson else 3 * zeta(3) / (8 * math.pi**2)
         )
         self.number_density_equi *= self.dofs * temperature**3
-
-        # enforce fixed pressure density
-        self.equi_weight = 2 * self.alpha_helper / self.number_helper
 
         self.alpha = alpha
         self.logx_transition = logx_transition
@@ -90,14 +85,13 @@ class Particle(nn.Module):
         generator_params = params[..., 1:]
 
         if self.learn_alpha:
-            impact = (get_x(u).log() - self.logx_transition) / self.logx_scale
-            correction = torch.nn.functional.softplus(impact) * alpha_correction
+            correction = alpha_correction
         else:
             correction = torch.zeros_like(alpha_correction)
-        alpha_density = self.alpha_density_equi * (1 + correction).clamp(min=0)
+        alpha_density = self.alpha_density_equi * correction.exp()
 
         self.cache = {"u": u, "alpha_density": alpha_density}
-        self.generator.fill_cache(generator_params, equi_weight=self.equi_weight)
+        self.generator.fill_cache(generator_params)
 
         if not self.is_boson:
 
