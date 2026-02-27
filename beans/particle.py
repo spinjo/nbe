@@ -35,6 +35,8 @@ class Particle(nn.Module):
         self.learn_alpha = learn_alpha
 
         # equilibrium values for moments (use mass_comoving=0)
+        self.alpha_helper = 1 / 24 if self.is_boson else 1 / (4 * math.pi**2)
+        self.number_helper = zeta(3) / (2 * math.pi**2) if self.is_boson else 1 / math.pi**2
         self.alpha_density_equi = 1 / 24 if self.is_boson else 1 / 48
         self.alpha_density_equi *= self.dofs * temperature**2
         self.energy_density_equi = (
@@ -46,6 +48,9 @@ class Particle(nn.Module):
             zeta(3) / (2 * math.pi**2) if self.is_boson else 3 * zeta(3) / (8 * math.pi**2)
         )
         self.number_density_equi *= self.dofs * temperature**3
+
+        # enforce fixed pressure density
+        self.equi_weight = 2 * self.alpha_helper / self.number_helper
 
         self.alpha = alpha
         self.logx_transition = logx_transition
@@ -91,11 +96,8 @@ class Particle(nn.Module):
             correction = torch.zeros_like(alpha_correction)
         alpha_density = self.alpha_density_equi * (1 + correction).clamp(min=0)
 
-        # enforce fixed pressure density
-        equi_weight = None  # 3 / 2 * self.pressure_density_equi / self.alpha_density_equi
-
         self.cache = {"u": u, "alpha_density": alpha_density}
-        self.generator.fill_cache(generator_params, equi_weight=equi_weight)
+        self.generator.fill_cache(generator_params, equi_weight=self.equi_weight)
 
         if not self.is_boson:
 
@@ -151,7 +153,10 @@ class Particle(nn.Module):
 
     def get_alpha_density(self, **kwargs):
         assert self.cache is not None
-        return self.cache["alpha_density"]
+        if self.is_boson:
+            return self.cache["alpha_density"]
+        else:
+            return self.cache["alpha_density"] * self.cache["norm"]
 
     def get_energy_density(self, **kwargs):
         assert self.cache is not None
@@ -159,7 +164,16 @@ class Particle(nn.Module):
             return self.cache["energy_density"]
 
         alpha_density = self.get_alpha_density(**kwargs)
-        y2_moment = self.generator.power_moment(2)
+        if self.is_boson:
+            y2_moment = self.generator.power_moment(2)
+        else:
+
+            def g_func(y):
+                f_naive = self._get_f_naive(y, **kwargs)
+                moment = y**2 / (1 + f_naive)
+                return moment
+
+            y2_moment = self.generator.general_moment(g_func)
         energy_density = 2 * alpha_density * (self.get_mass(self.cache["u"]) ** 2 + y2_moment)
         self.cache["energy_density"] = energy_density
         return energy_density
@@ -170,7 +184,16 @@ class Particle(nn.Module):
             return self.cache["pressure_density"]
 
         alpha_density = self.get_alpha_density(**kwargs)
-        y2_moment = self.generator.power_moment(2)
+        if self.is_boson:
+            y2_moment = self.generator.power_moment(2)
+        else:
+
+            def g_func(y):
+                f_naive = self._get_f_naive(y, **kwargs)
+                moment = y**2 / (1 + f_naive)
+                return moment
+
+            y2_moment = self.generator.general_moment(g_func)
         pressure_density = 2 / 3 * alpha_density * y2_moment
         self.cache["pressure_density"] = pressure_density
         return pressure_density
@@ -181,10 +204,14 @@ class Particle(nn.Module):
             return self.cache["number_density"]
 
         def g_func(y):
-            return 2 * self.get_energy(self.cache["u"], y)
+            moment = 2 * self.get_energy(self.cache["u"], y)
+            if not self.is_boson:
+                f_naive = self._get_f_naive(y, **kwargs)
+                moment *= 1 / (1 + f_naive)
+            return moment
 
-        alpha_density = self.get_alpha_density(**kwargs)
         energy_moment = self.generator.general_moment(g_func, **kwargs)
+        alpha_density = self.get_alpha_density(**kwargs)
         number_density = alpha_density * energy_moment
         self.cache["number_density"] = number_density
         return number_density
@@ -226,10 +253,14 @@ class Particle(nn.Module):
             )
             return log_prob_full
 
+    def _get_alpha_density_naive(self, **kwargs):
+        assert self.cache is not None
+        return self.cache["alpha_density"]
+
     def _get_f_naive(self, y, **kwargs):
         # use self.generator.log_prob for f
         # this only agrees with get_f for is_boson=True
-        alpha_density = self.get_alpha_density(**kwargs).unsqueeze(-1)
+        alpha_density = self._get_alpha_density_naive(**kwargs).unsqueeze(-1)
         prob = self.generator.log_prob(y, **kwargs).exp()
         C_alpha = self.get_C_alpha(self.cache["u"], y)
         f_naive = alpha_density * prob * C_alpha

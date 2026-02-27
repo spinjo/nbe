@@ -88,10 +88,12 @@ class GammaMixture(Generator):
         # weights[:, 1:] = F.softmax(weights[..., 1:], dim=-1) * (1 - weight0.unsqueeze(-1))
 
         if equi_weight is not None:
-            # fix pressure density; has to be evaluated for x=0
-            term2 = self.power_moment(2, weights=weights, rate=rate, conc=concentration)
-            rate_scale = torch.sqrt(term2 / equi_weight).unsqueeze(-1)
-            rate = rate * rate_scale
+            # fix number density; has to be evaluated for x=0
+            moment = self.power_moment(1, weights=weights, rate=rate, conc=concentration)
+            rate_scale = equi_weight * moment
+            # rate = rate * rate_scale.unsqueeze(-1)
+            conc_scale = 1 / rate_scale
+            concentration = concentration * conc_scale.unsqueeze(-1)
 
         mix = D.Categorical(probs=weights)
         gamma = D.Gamma(concentration, rate)
