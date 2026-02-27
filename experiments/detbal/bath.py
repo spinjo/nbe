@@ -61,8 +61,8 @@ class SingleParticleBath(Bath):
         y2, log_prob_y2 = self.particle.sample_y(nsamples=nsamples)
         phi1, theta1, prob_angles1 = sample_spherical_angles(y1.shape, y1.device, y1.dtype)
         phi2, theta2, prob_angles2 = sample_spherical_angles(y2.shape, y2.device, y2.dtype)
-        E1 = self.particle.get_energy(u, y1)
-        E2 = self.particle.get_energy(u, y2)
+        E1 = self.particle.get_energy(y1)
+        E2 = self.particle.get_energy(y2)
         p1 = torch.stack([E1, *spherical_to_cartesian(y1, phi1, theta1)], dim=-1)
         p2 = torch.stack([E2, *spherical_to_cartesian(y2, phi2, theta2)], dim=-1)
 

@@ -17,6 +17,7 @@ class Particle(nn.Module):
         is_boson,
         dofs=1,
         temperature=1,
+        chem_pot=0,
         learn_alpha=True,
         alpha="phasespace",
         generator="gamma",
@@ -30,6 +31,8 @@ class Particle(nn.Module):
         self.mass = mass
         self.is_boson = is_boson
         self.dofs = dofs
+        self.temperature = temperature
+        self.chem_pot = chem_pot
 
         assert alpha == "phasespace", f"alpha={alpha} not implemented yet"
         self.learn_alpha = learn_alpha
@@ -126,21 +129,21 @@ class Particle(nn.Module):
         x = get_x(u)
         return x * self.mass
 
-    def get_energy(self, u, y):
-        mass = self.get_mass(u).unsqueeze(-1)
+    def get_energy(self, y):
+        mass = self.get_mass(self.cache["u"]).unsqueeze(-1)
         energy = (y**2 + mass**2).sqrt()
         return energy
 
-    def get_C_alpha(self, u, y):
+    def get_C_alpha(self, y):
         prefactor = 2 * math.pi**2 / self.dofs
 
         if self.alpha == "number_density":
             factor = 1 / y**2
         elif self.alpha == "energy_density":
-            energy = self.get_energy(u, y)
+            energy = self.get_energy(y)
             factor = 1 / y**2 / energy
         elif self.alpha == "phasespace":
-            energy = self.get_energy(u, y)
+            energy = self.get_energy(y)
             factor = 2 * energy / y**2
 
         return prefactor * factor
@@ -198,7 +201,7 @@ class Particle(nn.Module):
             return self.cache["number_density"]
 
         def g_func(y):
-            moment = 2 * self.get_energy(self.cache["u"], y)
+            moment = 2 * self.get_energy(y)
             if not self.is_boson:
                 f_naive = self._get_f_naive(y, **kwargs)
                 moment *= 1 / (1 + f_naive)
