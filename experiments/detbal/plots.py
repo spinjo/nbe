@@ -19,7 +19,7 @@ def plotter(cfg, plot_path, plot_dict):
                 labels=["train", "val"],
                 rightmetric=plot_dict["train_lr"],
                 rightlabel="Learning rate",
-                logy=not cfg.collision.heteroscedastic,
+                logy=not cfg.bath.heteroscedastic,
             )
             plot_training_metric(
                 file=file,
@@ -34,7 +34,7 @@ def plotter(cfg, plot_path, plot_dict):
                 labels=["train"],
                 rightmetric=plot_dict["train_lr"],
                 rightlabel="Learning rate",
-                logy=not cfg.collision.heteroscedastic,
+                logy=not cfg.bath.heteroscedastic,
             )
             for key in plot_dict["train_metrics"].keys():
                 plot_training_metric(

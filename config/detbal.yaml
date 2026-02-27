@@ -1,7 +1,7 @@
 exp_type: detbal
 exp_name: detbal_debug
 
-collision:
+bath:
  heteroscedastic: true
  score_baseline: true
 

@@ -1,7 +1,7 @@
-"""Abstract base class for collision operators."""
+"""Abstract base class for thermal bath."""
 
 
-class CollisionOperator:
+class Bath:
     def __init__(self, *args, **kwargs):
         pass
 

@@ -8,26 +8,26 @@ import torch
 
 from beans.utils.utils import HeteroscedasticLossWithScoreFunction
 from experiments.base_experiment import BaseExperiment
-from experiments.detbal.collision import SingleParticleCollisionOperator
+from experiments.detbal.bath import SingleParticleBath
 from experiments.detbal.plots import get_y_test, plotter
 from experiments.logger import LOGGER
 
 
 class DetailedBalanceExperiment(BaseExperiment):
     def init_physics(self):
-        self.collision = SingleParticleCollisionOperator(particle=self.particles[0])
+        self.bath = SingleParticleBath(particle=self.particles[0])
 
         self.loss_fn = HeteroscedasticLossWithScoreFunction(
-            heteroscedastic=self.cfg.collision.heteroscedastic,
-            score_baseline=self.cfg.collision.score_baseline,
+            heteroscedastic=self.cfg.bath.heteroscedastic,
+            score_baseline=self.cfg.bath.score_baseline,
         )
 
         self.val_tracker = {}
 
     def batch_loss(self):
         u = self.get_u(self.cfg.training.batchsize)
-        self.collision.fill_cache(u)
-        dev, std, integrand, score = self.collision.get_collision_operator(
+        self.bath.fill_cache(u)
+        dev, std, integrand, score = self.bath.get_collision_operator(
             u, nsamples=self.cfg.training.nsamples
         )
         loss_grad, loss = self.loss_fn(dev, std, integrand=integrand, score=score)
@@ -57,7 +57,7 @@ class DetailedBalanceExperiment(BaseExperiment):
         }
         if std is not None:
             metrics["std"] = std.mean()
-        self.collision.clear_cache()
+        self.bath.clear_cache()
         return loss_grad, loss, metrics
 
     def validate(self, step):
@@ -65,7 +65,7 @@ class DetailedBalanceExperiment(BaseExperiment):
 
         if self.cfg.evaluation.track_prob:
             u = self.get_u(1)
-            self.collision.fill_cache(u)
+            self.bath.fill_cache(u)
 
             y = get_y_test().to(self.device).unsqueeze(0)
             prob_learned = self.particles[0].get_log_prob(y).exp()
@@ -93,7 +93,7 @@ class DetailedBalanceExperiment(BaseExperiment):
                     self.particles[0].generator.cache[key].squeeze().detach().cpu()
                 )
 
-            self.collision.clear_cache()
+            self.bath.clear_cache()
 
         return val_loss
 
@@ -102,10 +102,8 @@ class DetailedBalanceExperiment(BaseExperiment):
         self.validate(step=self.cfg.training.iterations)
 
         u = self.get_u(1)
-        self.collision.fill_cache(u)
-        dev, std, _, _ = self.collision.get_collision_operator(
-            u, nsamples=self.cfg.evaluation.nsamples
-        )
+        self.bath.fill_cache(u)
+        dev, std, _, _ = self.bath.get_collision_operator(u, nsamples=self.cfg.evaluation.nsamples)
         dev = dev.squeeze(0).cpu().mean().item()
         if std is not None:
             std = std.squeeze(0).cpu().mean().item()

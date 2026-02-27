@@ -5,7 +5,7 @@ import math
 import torch
 from madspace import TPropagatorMapping
 
-from beans.collision import CollisionOperator
+from beans.bath import Bath
 from beans.physics.kinematics import (
     get_mass,
     sample_spherical_angles,
@@ -15,7 +15,7 @@ from beans.physics.kinematics import (
 from beans.utils.utils import monte_carlo_estimate
 
 
-class SingleParticleCollisionOperator(CollisionOperator):
+class SingleParticleBath(Bath):
     def __init__(self, particle, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.particle = particle
