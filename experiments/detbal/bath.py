@@ -112,3 +112,20 @@ class SingleParticleBath(Bath):
     def _get_matrix_element(self, u, p):
         # polarization summed matrix element
         return 1
+
+    def get_boundary_condition_naive(self, nsamples):
+        y, _ = self.particle.sample_y(nsamples=nsamples)
+        Phi = self.particle.get_Phi(y)
+        energy = self.particle.get_energy(y)
+        Phi_expected = (energy - self.particle.chem_pot) / self.particle.temperature
+        violation = Phi / Phi_expected - 1
+        penalty = violation.square().mean(dim=-1)
+        return penalty
+
+    def get_boundary_condition_minimal(self):
+        eta_ratio = self.particle.get_eta_density() / self.particle.eta_density_equi
+        number_ratio = self.particle.get_number_density() / self.particle.number_density_equi
+        eta_penalty = (eta_ratio - 1) ** 2
+        number_penalty = (number_ratio - 1) ** 2
+        penalty = eta_penalty + number_penalty
+        return penalty

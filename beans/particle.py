@@ -256,6 +256,10 @@ class Particle(nn.Module):
         f = eta_density * prob * C_eta
         return f
 
+    def get_Phi(self, y, **kwargs):
+        f = self.get_f(y, **kwargs)
+        return torch.log((1 + self.sign * f) / f)
+
 
 def get_x(u):
     logx = torch.logit(u)

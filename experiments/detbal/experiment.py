@@ -27,10 +27,29 @@ class DetailedBalanceExperiment(BaseExperiment):
     def batch_loss(self):
         u = self.get_u(self.cfg.training.batchsize)
         self.bath.fill_cache(u)
-        dev, std, integrand, score = self.bath.get_collision_operator(
-            u, nsamples=self.cfg.training.nsamples
-        )
-        loss_grad, loss = self.loss_fn(dev, std, integrand=integrand, score=score)
+
+        if not self.cfg.bath.boundary_only:
+            dev, std, integrand, score = self.bath.get_collision_operator(
+                u, nsamples=self.cfg.training.nsamples
+            )
+            loss_main, loss_main_simple = self.loss_fn(dev, std, integrand=integrand, score=score)
+        else:
+            loss_main = torch.tensor(0.0, device=self.device, dtype=self.dtype)
+            loss_main_simple, dev, std = loss_main.clone(), loss_main.clone(), loss_main.clone()
+
+        if self.cfg.bath.boundary == "minimal":
+            penalty = self.bath.get_boundary_condition_minimal()
+            penalty = penalty.mean(dim=0)
+            loss_boundary = penalty / (2 * self.cfg.bath.boundary_std**2)
+        elif self.cfg.bath.boundary == "naive":
+            penalty = self.bath.get_boundary_condition_naive(nsamples=self.cfg.training.nsamples)
+            penalty = penalty.mean(dim=0)
+            loss_boundary = penalty / (2 * self.cfg.bath.boundary_std**2)
+        else:
+            loss_boundary = torch.tensor(0.0, device=self.device, dtype=self.dtype)
+
+        loss = loss_main + loss_boundary
+        loss_simple = loss_main_simple + loss_boundary
 
         particle = self.particles[0]
         eta_density = (
@@ -61,7 +80,7 @@ class DetailedBalanceExperiment(BaseExperiment):
         if std is not None:
             metrics["std"] = std.mean()
         self.bath.clear_cache()
-        return loss_grad, loss, metrics
+        return loss, loss_simple, metrics
 
     def validate(self, step):
         val_loss = super().validate(step)

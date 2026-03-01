@@ -4,6 +4,9 @@ exp_name: detbal_debug
 bath:
  heteroscedastic: true
  score_baseline: true
+ boundary: minimal
+ boundary_std: 1e-2
+ boundary_only: false
 
 training:
  batchsize: 1
