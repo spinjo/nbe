@@ -33,9 +33,9 @@ class DetailedBalanceExperiment(BaseExperiment):
         loss_grad, loss = self.loss_fn(dev, std, integrand=integrand, score=score)
 
         particle = self.particles[0]
-        alpha_density = (
-            particle.get_alpha_density() - particle.alpha_density_equi
-        ) / particle.alpha_density_equi
+        eta_density = (
+            particle.get_eta_density() - particle.eta_density_equi
+        ) / particle.eta_density_equi
         energy_density = (
             particle.get_energy_density() - particle.energy_density_equi
         ) / particle.energy_density_equi
@@ -50,10 +50,13 @@ class DetailedBalanceExperiment(BaseExperiment):
             "mse": dev.square().mean(),
             "mean": dev.mean(),
             "mean_abs": dev.mean().abs(),
-            "dev_alpha_density": alpha_density.mean(),
-            "dev_energy_density": energy_density.mean(),
-            "dev_pressure_density": pressure_density.mean(),
-            "dev_number_density": number_density.mean(),
+            "absdev_eta_density": eta_density.abs().mean(),
+            "absdev_energy_density": energy_density.abs().mean(),
+            "absdev_pressure_density": pressure_density.abs().mean(),
+            "absdev_number_density": number_density.abs().mean(),
+            "loss_boundary": loss_boundary,
+            "loss_main": loss_main,
+            "loss_main_simple": loss_main_simple,
         }
         if std is not None:
             metrics["std"] = std.mean()
@@ -72,11 +75,9 @@ class DetailedBalanceExperiment(BaseExperiment):
             f_learned = self.particles[0].get_f(y).squeeze(0)
             y, prob_learned = y.squeeze(0), prob_learned.squeeze(0)
 
-            sign = -1 if self.particles[0].is_boson else 1
-            ya = y * 7.5877e-1 + 2.7063e-1
-            f_true = 1 / (ya.exp() + sign * 1)
-            alpha_true = self.particles[0].alpha_density_equi
-            prob_true = y / (4 * math.pi**2 * alpha_true) * f_true
+            f_true = 1 / (y.exp() - self.particles[0].sign * 1)
+            eta_true = self.particles[0].eta_density_equi
+            prob_true = y / (4 * math.pi**2 * eta_true) * f_true
 
             y = y.detach().cpu()
             prob_learned = prob_learned.detach().cpu()
@@ -99,7 +100,7 @@ class DetailedBalanceExperiment(BaseExperiment):
 
     @torch.no_grad()
     def evaluate(self):
-        self.validate(step=self.cfg.training.iterations)
+        self.validate(step="final")
 
         u = self.get_u(1)
         self.bath.fill_cache(u)
@@ -141,10 +142,13 @@ class DetailedBalanceExperiment(BaseExperiment):
             "mean": [],
             "mean_abs": [],
             "std": [],
-            "dev_alpha_density": [],
-            "dev_energy_density": [],
-            "dev_pressure_density": [],
-            "dev_number_density": [],
+            "absdev_eta_density": [],
+            "absdev_energy_density": [],
+            "absdev_pressure_density": [],
+            "absdev_number_density": [],
+            "loss_boundary": [],
+            "loss_main": [],
+            "loss_main_simple": [],
         }
 
     def get_u(self, N):

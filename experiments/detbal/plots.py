@@ -42,7 +42,17 @@ def plotter(cfg, plot_path, plot_dict):
                     metrics=[plot_dict["train_metrics"][key], plot_dict["val_metrics"][key]],
                     metric_label=key,
                     labels=["train", "val"],
-                    logy=key in ["mse", "mean_abs", "std"],
+                    logy=key
+                    in [
+                        "mse",
+                        "mean_abs",
+                        "std",
+                        "loss_boundary",
+                        "absdev_eta_density",
+                        "absdev_number_density",
+                        "absdev_pressure_density",
+                        "absdev_energy_density",
+                    ],
                 )
 
     if cfg.evaluation.track_prob and cfg.train:
@@ -68,7 +78,7 @@ def plotter(cfg, plot_path, plot_dict):
                 ax1.text(
                     0.95,
                     0.95,
-                    f"iteration {step + 1}",
+                    f"iteration {step}",
                     transform=ax1.transAxes,
                     ha="right",
                     va="top",
@@ -116,7 +126,7 @@ def plotter(cfg, plot_path, plot_dict):
                 ax.text(
                     0.95,
                     0.95,
-                    f"iteration {step + 1}",
+                    f"iteration {step}",
                     transform=ax.transAxes,
                     ha="right",
                     va="top",
@@ -155,7 +165,7 @@ def plotter(cfg, plot_path, plot_dict):
                 ax1.text(
                     0.95,
                     0.95,
-                    f"iteration {step + 1}",
+                    f"iteration {step}",
                     transform=ax1.transAxes,
                     ha="right",
                     va="top",
@@ -225,7 +235,7 @@ def plotter(cfg, plot_path, plot_dict):
                 ax1.text(
                     0.95,
                     0.95,
-                    f"iteration {step + 1}",
+                    f"iteration {step}",
                     transform=ax1.transAxes,
                     ha="right",
                     va="top",

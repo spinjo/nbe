@@ -170,6 +170,8 @@ class EquilibriumGammaMixture(GammaMixture):
         distribution = D.MixtureSameFamily(mix, gamma)
 
         self.cache = {
+            "device": params.device,
+            "dtype": params.dtype,
             "weights": weights,
             "concentration": concentration,
             "rate": rate,

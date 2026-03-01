@@ -98,7 +98,7 @@ class SingleParticleBath(Bath):
         fs = [self.particle.get_f(y) for y in ys]
         f1, f2, f3, f4 = fs
 
-        sign = 1 if self.particle.is_boson else -1
+        sign = self.particle.sign
         Lambda_pls = f1 * f2 * (1 + sign * f3) * (1 + sign * f4)
         Lambda_mns = f3 * f4 * (1 + sign * f1) * (1 + sign * f2)
 

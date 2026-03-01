@@ -3,11 +3,10 @@ _target_: beans.particle.Particle
 is_boson: true
 mass: 0.0
 dofs: 1
-learn_alpha: false
+learn_eta: true
 temperature: 1
 fermion_factor: 2
 
-alpha: phasespace
 generator: gamma
 
 generator_kwargs:

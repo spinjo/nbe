@@ -18,8 +18,7 @@ class Particle(nn.Module):
         dofs=1,
         temperature=1,
         chem_pot=0,
-        learn_alpha=True,
-        alpha="phasespace",
+        learn_eta=True,
         generator="gamma",
         fermion_factor=2,
         logx_transition=1,
@@ -30,16 +29,15 @@ class Particle(nn.Module):
         super().__init__()
         self.mass = mass
         self.is_boson = is_boson
+        self.sign = 1 if is_boson else -1
         self.dofs = dofs
         self.temperature = temperature
         self.chem_pot = chem_pot
-
-        assert alpha == "phasespace", f"alpha={alpha} not implemented yet"
-        self.learn_alpha = learn_alpha
+        self.learn_eta = learn_eta
 
         # equilibrium values for moments (use mass_comoving=0)
-        self.alpha_density_equi = 1 / 24 if self.is_boson else 1 / 48
-        self.alpha_density_equi *= self.dofs * temperature**2
+        self.eta_density_equi = 1 / 24 if self.is_boson else 1 / 48
+        self.eta_density_equi *= self.dofs * temperature**2
         self.energy_density_equi = (
             math.pi**2 / 60 if self.is_boson else 7 * math.pi**2 / 480
         )  # assume mass=0
@@ -50,7 +48,6 @@ class Particle(nn.Module):
         )
         self.number_density_equi *= self.dofs * temperature**3
 
-        self.alpha = alpha
         self.logx_transition = logx_transition
         self.logx_scale = logx_scale
         self.fermion_factor = fermion_factor
@@ -84,16 +81,16 @@ class Particle(nn.Module):
         inputs = torch.stack([u, mass], dim=-1)
         params = self.net(inputs).squeeze(-1)
 
-        alpha_correction = params[..., 0]
+        eta_correction = params[..., 0]
         generator_params = params[..., 1:]
 
-        if self.learn_alpha:
-            correction = alpha_correction
+        if self.learn_eta:
+            correction = eta_correction
         else:
-            correction = torch.zeros_like(alpha_correction)
-        alpha_density = self.alpha_density_equi * correction.exp()
+            correction = torch.zeros_like(eta_correction)
+        eta_density = self.eta_density_equi * correction.exp()
 
-        self.cache = {"u": u, "alpha_density": alpha_density}
+        self.cache = {"u": u, "eta_density": eta_density}
         self.generator.fill_cache(generator_params)
 
         if not self.is_boson:
@@ -109,7 +106,7 @@ class Particle(nn.Module):
 
         for i_u, u in enumerate(self.cache["u"].tolist()):
             cache_u = {}
-            cache_u["alpha_density"] = self.cache["alpha_density"][i_u].cpu().item()
+            cache_u["eta_density"] = self.cache["eta_density"][i_u].cpu().item()
 
             mixture_list = []
             _, idx = torch.sort(-self.generator.cache["weights"][i_u])
@@ -134,33 +131,24 @@ class Particle(nn.Module):
         energy = (y**2 + mass**2).sqrt()
         return energy
 
-    def get_C_alpha(self, y):
-        prefactor = 2 * math.pi**2 / self.dofs
+    def get_C_eta(self, y):
+        energy = self.get_energy(y)
+        C_eta = 4 * math.pi**2 * energy / (self.dofs * y**2)
+        return C_eta
 
-        if self.alpha == "number_density":
-            factor = 1 / y**2
-        elif self.alpha == "energy_density":
-            energy = self.get_energy(y)
-            factor = 1 / y**2 / energy
-        elif self.alpha == "phasespace":
-            energy = self.get_energy(y)
-            factor = 2 * energy / y**2
-
-        return prefactor * factor
-
-    def get_alpha_density(self, **kwargs):
+    def get_eta_density(self, **kwargs):
         assert self.cache is not None
         if self.is_boson:
-            return self.cache["alpha_density"]
+            return self.cache["eta_density"]
         else:
-            return self.cache["alpha_density"] * self.cache["norm"]
+            return self.cache["eta_density"] * self.cache["norm"]
 
     def get_energy_density(self, **kwargs):
         assert self.cache is not None
         if "energy_density" in self.cache:
             return self.cache["energy_density"]
 
-        alpha_density = self.get_alpha_density(**kwargs)
+        eta_density = self.get_eta_density(**kwargs)
         if self.is_boson:
             y2_moment = self.generator.power_moment(2)
         else:
@@ -171,7 +159,7 @@ class Particle(nn.Module):
                 return moment
 
             y2_moment = self.generator.general_moment(g_func)
-        energy_density = 2 * alpha_density * (self.get_mass(self.cache["u"]) ** 2 + y2_moment)
+        energy_density = 2 * eta_density * (self.get_mass(self.cache["u"]) ** 2 + y2_moment)
         self.cache["energy_density"] = energy_density
         return energy_density
 
@@ -180,7 +168,7 @@ class Particle(nn.Module):
         if "pressure_density" in self.cache:
             return self.cache["pressure_density"]
 
-        alpha_density = self.get_alpha_density(**kwargs)
+        eta_density = self.get_eta_density(**kwargs)
         if self.is_boson:
             y2_moment = self.generator.power_moment(2)
         else:
@@ -191,7 +179,7 @@ class Particle(nn.Module):
                 return moment
 
             y2_moment = self.generator.general_moment(g_func)
-        pressure_density = 2 / 3 * alpha_density * y2_moment
+        pressure_density = 2 / 3 * eta_density * y2_moment
         self.cache["pressure_density"] = pressure_density
         return pressure_density
 
@@ -208,8 +196,8 @@ class Particle(nn.Module):
             return moment
 
         energy_moment = self.generator.general_moment(g_func, **kwargs)
-        alpha_density = self.get_alpha_density(**kwargs)
-        number_density = alpha_density * energy_moment
+        eta_density = self.get_eta_density(**kwargs)
+        number_density = eta_density * energy_moment
         self.cache["number_density"] = number_density
         return number_density
 
@@ -250,24 +238,24 @@ class Particle(nn.Module):
             )
             return log_prob_full
 
-    def _get_alpha_density_naive(self, **kwargs):
+    def _get_eta_density_naive(self, **kwargs):
         assert self.cache is not None
-        return self.cache["alpha_density"]
+        return self.cache["eta_density"]
 
     def _get_f_naive(self, y, **kwargs):
         # use self.generator.log_prob for f
         # this only agrees with get_f for is_boson=True
-        alpha_density = self._get_alpha_density_naive(**kwargs).unsqueeze(-1)
+        eta_density = self._get_eta_density_naive(**kwargs).unsqueeze(-1)
         prob = self.generator.log_prob(y, **kwargs).exp()
-        C_alpha = self.get_C_alpha(self.cache["u"], y)
-        f_naive = alpha_density * prob * C_alpha
+        C_eta = self.get_C_eta(y)
+        f_naive = eta_density * prob * C_eta
         return f_naive
 
     def get_f(self, y, **kwargs):
-        alpha_density = self.get_alpha_density(**kwargs).unsqueeze(-1)
+        eta_density = self.get_eta_density(**kwargs).unsqueeze(-1)
         prob = self.get_log_prob(y, **kwargs).exp()
-        C_alpha = self.get_C_alpha(self.cache["u"], y)
-        f = alpha_density * prob * C_alpha
+        C_eta = self.get_C_eta(y)
+        f = eta_density * prob * C_eta
         if not self.is_boson:
             f *= self.cache["norm"].unsqueeze(-1)
         return f

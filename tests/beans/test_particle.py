@@ -26,11 +26,11 @@ def test_shapes(mass, is_boson, dofs, fix_alpha=True, batchsize=16, nsamples=100
     u = torch.rand(batchsize)
     particle.fill_cache(u)
 
-    alpha_density = particle.get_alpha_density()
+    eta_density = particle.get_eta_density()
     pressure_density = particle.get_pressure_density()
     energy_density = particle.get_energy_density()
     number_density = particle.get_number_density()
-    assert alpha_density.shape == (batchsize,)
+    assert eta_density.shape == (batchsize,)
     assert pressure_density.shape == (batchsize,)
     assert energy_density.shape == (batchsize,)
     assert number_density.shape == (batchsize,)
@@ -49,7 +49,7 @@ def test_shapes(mass, is_boson, dofs, fix_alpha=True, batchsize=16, nsamples=100
 
 
 @pytest.mark.parametrize("mass", [0.0, 1.0])
-def test_fermion_f_le_1(mass, fix_alpha=True, iterations=100):
+def test_fermion_f_le_1(mass, fix_eta=True, iterations=100):
     """Check that a trained network can not break f<=1 for fermions"""
     torch.set_default_dtype(torch.float64)
 
@@ -60,7 +60,7 @@ def test_fermion_f_le_1(mass, fix_alpha=True, iterations=100):
         net=net,
         mass=mass,
         is_boson=False,
-        fix_alpha=fix_alpha,
+        fix_eta=fix_eta,
     )
     u = torch.zeros(1)
 
