@@ -38,13 +38,11 @@ class Particle(nn.Module):
         # equilibrium values for moments (use mass_comoving=0)
         self.eta_density_equi = 1 / 24 if self.is_boson else 1 / 48
         self.eta_density_equi *= self.dofs * temperature**2
-        self.energy_density_equi = (
-            math.pi**2 / 60 if self.is_boson else 7 * math.pi**2 / 480
-        )  # assume mass=0
+        self.energy_density_equi = math.pi**2 / 30 if self.is_boson else 7 * math.pi**2 / 240
         self.energy_density_equi *= self.dofs * temperature**4
         self.pressure_density_equi = self.energy_density_equi / 3
         self.number_density_equi = (
-            zeta(3) / (2 * math.pi**2) if self.is_boson else 3 * zeta(3) / (8 * math.pi**2)
+            zeta(3) / (math.pi**2) if self.is_boson else 3 * zeta(3) / (4 * math.pi**2)
         )
         self.number_density_equi *= self.dofs * temperature**3
 
@@ -256,8 +254,6 @@ class Particle(nn.Module):
         prob = self.get_log_prob(y, **kwargs).exp()
         C_eta = self.get_C_eta(y)
         f = eta_density * prob * C_eta
-        if not self.is_boson:
-            f *= self.cache["norm"].unsqueeze(-1)
         return f
 
 
