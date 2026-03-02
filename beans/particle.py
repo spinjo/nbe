@@ -145,7 +145,7 @@ class Particle(nn.Module):
 
         eta_density_naive = self._get_eta_density_naive(**kwargs)
         if self.is_boson:
-            y2_moment = self.generator.power_moment(2)
+            energy_moment = self.get_mass() ** 2 + self.generator.power_moment(2)
         else:
 
             def g_func(y):
@@ -154,7 +154,7 @@ class Particle(nn.Module):
                 return moment
 
             y2_moment = self.generator.general_moment(g_func)
-        energy_moment = self.cache["norm"] * self.get_mass() ** 2 + y2_moment
+            energy_moment = self.cache["norm"] * self.get_mass() ** 2 + y2_moment
         energy_density = 2 * eta_density_naive * energy_moment
         self.cache["energy_density"] = energy_density
         return energy_density
