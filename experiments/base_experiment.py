@@ -249,7 +249,13 @@ class BaseExperiment:
 
     def _init_optimizer(self, param_groups=None):
         if param_groups is None:
-            param_groups = self.particles.parameters()
+            param_groups = [
+                {
+                    "params": self.particles.parameters(),
+                    "lr": self.cfg.training.lr,
+                    "weight_decay": self.cfg.training.weight_decay,
+                }
+            ]
 
         if self.cfg.training.optimizer == "Adam":
             self.optimizer = torch.optim.Adam(

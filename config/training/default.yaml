@@ -5,6 +5,7 @@ target_loss: -30
 
 optimizer: AdamW
 lr: 3e-4
+mdmm_lr_multiplier: 1.0
 betas: [.9, .999]
 eps: 1e-8
 weight_decay: 0

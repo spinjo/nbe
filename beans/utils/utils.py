@@ -12,6 +12,11 @@ def monte_carlo_estimate(integrand):
 
 
 class HeteroscedasticLossWithScoreFunction(nn.MSELoss):
+    """Boltzmann equation loss term
+    - Option to use heteroscedastic loss or MSE (heteroscedastic recommended)
+    - Add score loss term if score is given (for correct gradients when sampling from learned distribution)
+    """
+
     def __init__(self, *args, heteroscedastic=True, score_baseline=True, **kwargs):
         super().__init__(*args, **kwargs)
         self.heteroscedastic = heteroscedastic
@@ -50,3 +55,30 @@ class HeteroscedasticLossWithScoreFunction(nn.MSELoss):
 
         loss_full = loss_naive + loss_score
         return loss_full.mean(), loss_naive.mean()
+
+
+class MDMMMSELoss(nn.MSELoss):
+    """Boundary condition loss term
+    - Option to use MDMM instead of simple MSE loss
+    """
+    def __init__(self, mdmm=True, scale=1.0, damping=1.0):
+        super().__init__()
+        self.mdmm = mdmm
+        self.damping = float(damping)
+        self.scale = float(scale)
+
+        if mdmm:
+            # NOTE: have to add self.lmbda manually to the optimizer, with negative lr
+            self.lmbda = nn.Parameter(torch.tensor(0.0))
+        else:
+            self.register_buffer("lmbda", torch.tensor(1.0))
+
+    def forward(self, penalty):
+        if not self.mdmm:
+            target = torch.zeros_like(input)
+            mse = super().forward(input, target)
+            return self.scale * mse
+
+        infeas = -penalty
+        penalty = self.scale * (self.lmbda * infeas + 0.5 * self.damping * infeas**2)
+        return penalty

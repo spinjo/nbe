@@ -6,7 +6,7 @@ import os
 
 import torch
 
-from beans.utils.utils import HeteroscedasticLossWithScoreFunction
+from beans.utils.utils import HeteroscedasticLossWithScoreFunction, MDMMMSELoss
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.bath import SingleParticleBath
 from experiments.detbal.plots import get_y_test, plotter
@@ -21,8 +21,26 @@ class DetailedBalanceExperiment(BaseExperiment):
             heteroscedastic=self.cfg.bath.heteroscedastic,
             score_baseline=self.cfg.bath.score_baseline,
         )
+        self.boundary_fn = MDMMMSELoss(
+            mdmm=self.cfg.bath.boundary_mdmm,
+            damping=self.cfg.bath.boundary_mdmm_damping,
+            scale=1 / (2 * self.cfg.bath.boundary_std**2),
+        )
 
         self.val_tracker = {}
+
+    def _init_optimizer(self, param_groups=None):
+        param_groups = [{"params": self.particles.parameters(), "lr": self.cfg.training.lr}]
+
+        if self.cfg.bath.boundary_mdmm:
+            param_groups.append(
+                {
+                    "params": [self.boundary_fn.lmbda],
+                    "lr": -self.cfg.training.lr * self.cfg.training.mdmm_lr_multiplier,
+                }
+            )
+
+        super()._init_optimizer(param_groups)
 
     def batch_loss(self):
         u = self.get_u(self.cfg.training.batchsize)
@@ -39,12 +57,10 @@ class DetailedBalanceExperiment(BaseExperiment):
 
         if self.cfg.bath.boundary == "minimal":
             penalty = self.bath.get_boundary_condition_minimal()
-            penalty = penalty.mean(dim=0)
-            loss_boundary = penalty / (2 * self.cfg.bath.boundary_std**2)
+            loss_boundary = self.boundary_fn(penalty)
         elif self.cfg.bath.boundary == "naive":
             penalty = self.bath.get_boundary_condition_naive(nsamples=self.cfg.training.nsamples)
-            penalty = penalty.mean(dim=0)
-            loss_boundary = penalty / (2 * self.cfg.bath.boundary_std**2)
+            loss_boundary = self.boundary_fn(penalty)
         else:
             loss_boundary = torch.tensor(0.0, device=self.device, dtype=self.dtype)
 
@@ -69,6 +85,7 @@ class DetailedBalanceExperiment(BaseExperiment):
             "mse": dev.square().mean(),
             "mean": dev.mean(),
             "mean_abs": dev.mean().abs(),
+            "lmbda": self.boundary_fn.lmbda,
             "absdev_eta_density": eta_density.abs().mean(),
             "absdev_energy_density": energy_density.abs().mean(),
             "absdev_pressure_density": pressure_density.abs().mean(),
@@ -161,6 +178,7 @@ class DetailedBalanceExperiment(BaseExperiment):
             "mean": [],
             "mean_abs": [],
             "std": [],
+            "lmbda": [],
             "absdev_eta_density": [],
             "absdev_energy_density": [],
             "absdev_pressure_density": [],

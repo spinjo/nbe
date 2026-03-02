@@ -7,6 +7,8 @@ bath:
  boundary: minimal
  boundary_std: 1e-2
  boundary_only: false
+ boundary_mdmm: true
+ boundary_mdmm_damping: 1.0
 
 training:
  batchsize: 1
