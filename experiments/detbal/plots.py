@@ -197,7 +197,7 @@ def plotter(cfg, plot_path, plot_dict):
                 sign = 1 if cfg.particle0.is_boson else -1
                 Phi_learned = torch.log((1 + sign * f_learned) / f_learned)
                 energy = (y**2 + (1 * cfg.particle0.mass) ** 2).sqrt()  # x = 1
-                slope, intercept = least_squares_linear_fit(energy, Phi_learned)
+                slope, intercept, wrmse = least_squares_linear_fit(energy, Phi_learned)
                 Phi_fit = slope * energy + intercept
                 temperature = 1 / slope
                 chem_potential = intercept * temperature
@@ -227,7 +227,11 @@ def plotter(cfg, plot_path, plot_dict):
                 ax1.text(
                     0.05,
                     0.95,
-                    rf"$T$ = {temperature:>10.4e}" "\n" rf"$\mu$ = {chem_potential:>10.4e}",
+                    rf"$T$ = {temperature:>10.4e}"
+                    "\n"
+                    rf"$\mu$ = {chem_potential:>10.4e}"
+                    "\n"
+                    rf"$\Delta_\Phi$ = {wrmse:>10.4e}",
                     transform=ax1.transAxes,
                     ha="left",
                     va="top",
@@ -269,7 +273,7 @@ def plotter(cfg, plot_path, plot_dict):
                 sign = 1 if cfg.particle0.is_boson else -1
                 Phi_learned = -torch.log(f_learned / (1 + sign * f_learned))
                 energy = (y**2 + (1 * cfg.particle0.mass) ** 2).sqrt()  # x = 1
-                slope, intercept = least_squares_linear_fit(energy, Phi_learned)
+                slope, intercept, wrmse = least_squares_linear_fit(energy, Phi_learned)
                 Phi_fit = slope * energy + intercept
                 temperature = 1 / slope
                 chem_potential = intercept * temperature
@@ -297,7 +301,11 @@ def plotter(cfg, plot_path, plot_dict):
                 ax1.text(
                     0.05,
                     0.95,
-                    rf"$T$ = {temperature:>10.4e}" "\n" rf"$\mu$ = {chem_potential:>10.4e}",
+                    rf"$T$ = {temperature:>10.4e}"
+                    "\n"
+                    rf"$\mu$ = {chem_potential:>10.4e}"
+                    "\n"
+                    rf"$\Delta_\Phi$ = {wrmse:>10.4e}",
                     transform=ax1.transAxes,
                     ha="left",
                     va="top",
@@ -355,4 +363,7 @@ def least_squares_linear_fit(x, y):
     Sxy = (w * x * y).sum(dim=-1)
     slope = (W * Sxy - Sx * Sy) / (W * Sxx - Sx**2)
     intercept = (Sy - slope * Sx) / W
-    return slope, intercept
+
+    yhat = slope.unsqueeze(-1) * x + intercept.unsqueeze(-1)
+    wrmse = torch.sqrt(torch.sum(w * (y - yhat) ** 2, dim=-1) / W)
+    return slope, intercept, wrmse

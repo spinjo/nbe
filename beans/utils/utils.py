@@ -61,6 +61,7 @@ class MDMMMSELoss(nn.MSELoss):
     """Boundary condition loss term
     - Option to use MDMM instead of simple MSE loss
     """
+
     def __init__(self, mdmm=True, scale=1.0, damping=1.0):
         super().__init__()
         self.mdmm = mdmm
@@ -74,11 +75,13 @@ class MDMMMSELoss(nn.MSELoss):
             self.register_buffer("lmbda", torch.tensor(1.0))
 
     def forward(self, penalty):
+        target = torch.zeros_like(penalty)
+        mse = super().forward(penalty, target)
+        mse = self.scale * mse
+
         if not self.mdmm:
-            target = torch.zeros_like(input)
-            mse = super().forward(input, target)
-            return self.scale * mse
+            return mse, mse
 
         infeas = -penalty
         penalty = self.scale * (self.lmbda * infeas + 0.5 * self.damping * infeas**2)
-        return penalty
+        return penalty, mse
