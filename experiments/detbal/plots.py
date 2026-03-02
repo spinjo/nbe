@@ -204,7 +204,7 @@ def plotter(cfg, plot_path, plot_dict):
                 chem_potential = intercept * temperature
                 if step == "final":
                     LOGGER.info(
-                        f"Log fit: T={temperature:.4e}, mu={chem_potential:.4f}, wrmse={wrmse:.4f}"
+                        f"Log fit: T={temperature:.4e}, mu={chem_potential:.4e}, wrmse={wrmse:.4e}"
                     )
 
                 fig, axs = plt.subplots(
@@ -284,7 +284,7 @@ def plotter(cfg, plot_path, plot_dict):
                 chem_potential = intercept * temperature
                 if step == "final":
                     LOGGER.info(
-                        f"Linear fit: T={temperature:.4e}, mu={chem_potential:.4f}, wrmse={wrmse:.4f}"
+                        f"Linear fit: T={temperature:.4e}, mu={chem_potential:.4e}, wrmse={wrmse:.4e}"
                     )
 
                 fig, axs = plt.subplots(
