@@ -23,7 +23,7 @@ evaluation:
  nsamples: 100000
 
 plotting:
- gifs: true
+ gifs: false
 
 defaults:
  - particle@particle0

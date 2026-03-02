@@ -12,17 +12,15 @@ from beans.generator import EquilibriumGammaMixture, GammaMixture
 class Particle(nn.Module):
     def __init__(
         self,
-        net,
-        mass,
-        is_boson,
-        dofs=1,
-        temperature=1,
-        chem_pot=0,
-        learn_eta=True,
-        generator="gamma",
-        fermion_factor=2,
-        logx_transition=1,
-        logx_scale=1,
+        net: callable,
+        mass: float,
+        is_boson: bool,
+        dofs: int = 1,
+        temperature: float = 1,
+        chem_pot: float = 0,
+        learn_eta: bool = True,
+        generator: str = "gamma",
+        fermion_sampling_factor: float = 2,
         generator_kwargs={},
         **kwargs,
     ):
@@ -34,6 +32,11 @@ class Particle(nn.Module):
         self.temperature = temperature
         self.chem_pot = chem_pot
         self.learn_eta = learn_eta
+        self.fermion_sampling_factor = fermion_sampling_factor
+
+        out_channels = 1 + self.generator.num_params
+        self.net = net(out_channels=out_channels)
+        self.cache = None
 
         # equilibrium values for moments (use mass_comoving=0)
         self.eta_density_equi = 1 / 24 if self.is_boson else 1 / 48
@@ -46,22 +49,14 @@ class Particle(nn.Module):
         )
         self.number_density_equi *= self.dofs * temperature**3
 
-        self.logx_transition = logx_transition
-        self.logx_scale = logx_scale
-        self.fermion_factor = fermion_factor
-
         generator_kwargs["is_boson"] = self.is_boson
         if generator == "gamma":
             self.generator = GammaMixture(**generator_kwargs)
         elif generator == "gamma_equilibrium":
+            assert is_boson, "Gamma mixture series representation only exists for bosons"
             self.generator = EquilibriumGammaMixture(**generator_kwargs)
         else:
             raise ValueError(f"Unknown generator type {generator}")
-
-        out_channels = 1 + self.generator.num_params
-        self.net = net(out_channels=out_channels)
-
-        self.cache = None
 
     def __repr__(self):
         stat = "Boson" if self.is_boson else "Fermion"
@@ -71,11 +66,12 @@ class Particle(nn.Module):
         self.cache = None
         self.generator.clear_cache()
 
-    def fill_cache(self, u, **kwargs):
+    def fill_cache(self, u: torch.Tensor, **kwargs):
         if self.cache is not None:
             return
+        self.cache = {"u": u}
 
-        mass = self.get_mass(u)
+        mass = self.get_mass()
         inputs = torch.stack([u, mass], dim=-1)
         params = self.net(inputs).squeeze(-1)
 
@@ -88,7 +84,7 @@ class Particle(nn.Module):
             correction = torch.zeros_like(eta_correction)
         eta_density = self.eta_density_equi * correction.exp()
 
-        self.cache = {"u": u, "eta_density": eta_density}
+        self.cache["eta_density"] = eta_density
         self.generator.fill_cache(generator_params)
 
         if not self.is_boson:
@@ -120,16 +116,16 @@ class Particle(nn.Module):
 
         return cache
 
-    def get_mass(self, u):
-        x = get_x(u)
+    def get_mass(self):
+        x = get_x(self.cache["u"])
         return x * self.mass
 
-    def get_energy(self, y):
-        mass = self.get_mass(self.cache["u"]).unsqueeze(-1)
+    def get_energy(self, y: torch.Tensor):
+        mass = self.get_mass().unsqueeze(-1)
         energy = (y**2 + mass**2).sqrt()
         return energy
 
-    def get_C_eta(self, y):
+    def get_C_eta(self, y: torch.Tensor):
         energy = self.get_energy(y)
         C_eta = 4 * math.pi**2 * energy / (self.dofs * y**2)
         return C_eta
@@ -157,7 +153,7 @@ class Particle(nn.Module):
                 return moment
 
             y2_moment = self.generator.general_moment(g_func)
-        energy_density = 2 * eta_density * (self.get_mass(self.cache["u"]) ** 2 + y2_moment)
+        energy_density = 2 * eta_density * (self.get_mass() ** 2 + y2_moment)
         self.cache["energy_density"] = energy_density
         return energy_density
 
@@ -199,7 +195,7 @@ class Particle(nn.Module):
         self.cache["number_density"] = number_density
         return number_density
 
-    def sample_y(self, nsamples, **kwargs):
+    def sample_y(self, nsamples: int, **kwargs):
         assert self.cache is not None
 
         if self.is_boson:
@@ -209,7 +205,7 @@ class Particle(nn.Module):
             buffer_samples = [[] for _ in range(batchsize)]
             while min([sum([x.shape[0] for x in xs]) for xs in buffer_samples]) < nsamples:
                 samples_naive, _ = self.generator.sample(
-                    nsamples=self.fermion_factor * nsamples, **kwargs
+                    nsamples=self.fermion_sampling_factor * nsamples, **kwargs
                 )
 
                 unweighting_factor = 1 / (1 + self._get_f_naive(samples_naive, **kwargs))
@@ -223,7 +219,7 @@ class Particle(nn.Module):
             log_probs = self.get_log_prob(samples)
             return samples, log_probs
 
-    def get_log_prob(self, y, **kwargs):
+    def get_log_prob(self, y: torch.Tensor, **kwargs):
         assert self.cache is not None
         log_prob = self.generator.log_prob(y, **kwargs)
 
@@ -240,7 +236,7 @@ class Particle(nn.Module):
         assert self.cache is not None
         return self.cache["eta_density"]
 
-    def _get_f_naive(self, y, **kwargs):
+    def _get_f_naive(self, y: torch.Tensor, **kwargs):
         # use self.generator.log_prob for f
         # this only agrees with get_f for is_boson=True
         eta_density = self._get_eta_density_naive(**kwargs).unsqueeze(-1)
@@ -249,18 +245,18 @@ class Particle(nn.Module):
         f_naive = eta_density * prob * C_eta
         return f_naive
 
-    def get_f(self, y, **kwargs):
+    def get_f(self, y: torch.Tensor, **kwargs):
         eta_density = self.get_eta_density(**kwargs).unsqueeze(-1)
         prob = self.get_log_prob(y, **kwargs).exp()
         C_eta = self.get_C_eta(y)
         f = eta_density * prob * C_eta
         return f
 
-    def get_Phi(self, y, **kwargs):
+    def get_Phi(self, y: torch.Tensor, **kwargs):
         f = self.get_f(y, **kwargs)
         return torch.log((1 + self.sign * f) / f)
 
 
-def get_x(u):
+def get_x(u: torch.Tensor):
     logx = torch.logit(u)
     return logx.exp()

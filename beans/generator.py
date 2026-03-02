@@ -14,10 +14,10 @@ class Generator(torch.nn.Module):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
 
-    def sample(self, nsamples, **kwargs):
+    def sample(self, nsamples: int, **kwargs):
         raise NotImplementedError
 
-    def log_prob(self, y, **kwargs):
+    def log_prob(self, y: torch.Tensor, **kwargs):
         raise NotImplementedError
 
     def clear_cache(self):
@@ -29,13 +29,13 @@ class GammaMixture(Generator):
 
     def __init__(
         self,
-        is_boson=True,
-        n_dist=50,
-        conc_mean=2,
-        conc_std=1,
-        rate_mean=1,
-        rate_std=1,
-        num_laggauss=64,
+        is_boson: bool = True,
+        n_dist: int = 50,
+        conc_mean: float = 2,
+        conc_std: float = 1,
+        rate_mean: float = 1,
+        rate_std: float = 1,
+        num_laggauss: int = 64,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -68,10 +68,10 @@ class GammaMixture(Generator):
     def clear_cache(self):
         self.cache = None
 
-    def fill_cache(self, params):
+    def fill_cache(self, params: torch.Tensor):
         params = params.view(*params.shape[:-1], self.n_dist, 3)
 
-        # initialize close to Gamma(conc_mean, rate_mean)
+        # initialize to Gamma(conc_mean+/-conc_std, rate_mean+/-rate_std)
         weights = F.softmax(params[..., 0], dim=-1)
         concentration = 1 + F.softplus(self.conc_std * params[..., 2]) * (
             self.conc_mean - 1
@@ -91,7 +91,7 @@ class GammaMixture(Generator):
             "distribution": distribution,
         }
 
-    def log_prob(self, y, **kwargs):
+    def log_prob(self, y: torch.Tensor, **kwargs):
         assert self.cache is not None
         distribution = self.cache["distribution"]
 
@@ -101,7 +101,7 @@ class GammaMixture(Generator):
         logprob = logprob.transpose(0, 1)
         return logprob
 
-    def sample(self, nsamples, **kwargs):
+    def sample(self, nsamples: int, **kwargs):
         assert self.cache is not None
         distribution = self.cache["distribution"]
         device, dtype = self.cache["device"], self.cache["dtype"]
@@ -113,9 +113,16 @@ class GammaMixture(Generator):
         y, log_prob = y.transpose(0, 1), log_prob.transpose(0, 1)
         return y, log_prob
 
-    def power_moment(self, r, weights=None, conc=None, rate=None, **kwargs):
+    def power_moment(
+        self,
+        r: float,
+        weights: torch.Tensor = None,
+        conc: torch.Tensor = None,
+        rate: torch.Tensor = None,
+        **kwargs,
+    ):
         # Evaluate <y^r> with a positive real number r
-        # For the equation see https://en.wikipedia.org/wiki/Gamma_distribution#Properties
+        # See https://en.wikipedia.org/wiki/Gamma_distribution#Properties
         if weights is None or conc is None or rate is None:
             weights, conc, rate = [self.cache[k] for k in ["weights", "concentration", "rate"]]
 
@@ -123,7 +130,7 @@ class GammaMixture(Generator):
         moment = moment.sum(dim=-1)
         return moment
 
-    def general_moment(self, g_func, **kwargs):
+    def general_moment(self, g_func: callable, **kwargs):
         # Evaluate <g(y)> using Gauss-Laguerre quadrature
         weights, conc, rate = [
             self.cache[k].unsqueeze(-1) for k in ["weights", "concentration", "rate"]
@@ -148,23 +155,27 @@ class GammaMixture(Generator):
 
 
 class EquilibriumGammaMixture(GammaMixture):
-    def __init__(self, *args, n_dist=100, eps_learned=1e-10, **kwargs):
-        super().__init__(*args, n_dist=n_dist, **kwargs)
+    """Hard-coded gamma mixture series representation.
+    Include tiny learnable correction to avoid complaints from boilerplate code.
+    """
+
+    def __init__(self, n_dist: int = 100, eps_learned: float = 1e-10, **kwargs):
+        super().__init__(n_dist=n_dist, **kwargs)
         self.num_params = self.n_dist
         self.eps_learned = eps_learned
 
-    def fill_cache(self, params):
+    def fill_cache(self, params: torch.Tensor):
         # gamma mixture representation of Bose-Einstein distribution
         k = torch.arange(1, self.n_dist + 1, device=params.device, dtype=params.dtype).unsqueeze(0)
         weights = 6 / (math.pi**2 * k**2)
-        learnable_pseudo_correction = (
-            1 + self.eps_learned * params
-        )  # gradient-dependent correction to enable learning
-        log_weights = weights.log() * learnable_pseudo_correction
-        weights = F.softmax(log_weights, dim=-1)
         concentration = 2 * torch.ones_like(weights)
         rate = k
 
+        # learnable correction to have gradients
+        learnable_pseudo_correction = 1 + self.eps_learned * params
+        log_weights = weights.log() * learnable_pseudo_correction
+
+        weights = F.softmax(log_weights, dim=-1)
         mix = D.Categorical(probs=weights)
         gamma = D.Gamma(concentration, rate)
         distribution = D.MixtureSameFamily(mix, gamma)

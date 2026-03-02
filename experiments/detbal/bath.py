@@ -68,7 +68,7 @@ class SingleParticleBath(Bath):
 
         # generate final state (in madevent7 'z-aligned' frame)
         e_cm = get_mass(p1 + p2)
-        masses = [self.particle.get_mass(u).unsqueeze(-1).expand(*e_cm.shape)] * 2
+        masses = [self.particle.get_mass().unsqueeze(-1).expand(*e_cm.shape)] * 2
         r1, r2 = torch.rand((*e_cm.shape, 2), device=u.device).unbind(dim=-1)
         inputs = [r1, r2, e_cm, *masses]
         inputs = [x.reshape(-1) for x in inputs]
