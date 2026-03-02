@@ -119,11 +119,13 @@ class DetailedBalanceExperiment(BaseExperiment):
             prob_learned = prob_learned.detach().cpu()
             prob_true = prob_true.detach().cpu()
             f_learned = f_learned.detach().cpu()
+            f_true = f_true.detach().cpu()
 
             self.val_tracker[step] = {
                 "prob_learned": prob_learned,
                 "prob_true": prob_true,
                 "f_learned": f_learned,
+                "f_true": f_true,
             }
             for key in ["weights", "concentration", "rate"]:
                 self.val_tracker[step][key] = (

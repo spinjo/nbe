@@ -56,7 +56,61 @@ def plotter(cfg, plot_path, plot_dict):
                 )
 
     if cfg.evaluation.track_prob and cfg.train:
-        filename = f"{plot_path}/probs.pdf"
+        filename = f"{plot_path}/distribution.pdf"
+        with PdfPages(filename) as file:
+            for step, vals in reversed(plot_dict["val_tracker"].items()):
+                y = get_y_test().cpu()
+                f_learned, f_true = vals["f_learned"], vals["f_true"]
+
+                fig, axs = plt.subplots(
+                    3,
+                    1,
+                    figsize=(5, 5),
+                    sharex=True,
+                    gridspec_kw={"height_ratios": [3, 1, 1], "hspace": 0.00},
+                )
+                ax1, ax2, ax3 = axs
+                ax1.plot(y, f_learned, "r-", label="learned")
+                ax1.plot(y, f_true, "k--", label="true")
+                ax1.set_ylabel(r"$f(y)$")
+                ax1.legend(frameon=False, loc=3)
+                ax1.text(
+                    0.95,
+                    0.95,
+                    f"iteration {step}",
+                    transform=ax1.transAxes,
+                    ha="right",
+                    va="top",
+                )
+
+                diff = (f_learned - f_true).abs()
+                ax2.set_yscale("log")
+                ax2.plot(y, diff, "r-")
+                ax2.plot(y, y * 0, "k--")
+                ax2.set_ylabel(r"$|f_\mathrm{NN} - f_\mathrm{equi}|$")
+                yvals = [1e0, 1e-2, 1e-4, 1e-6]
+                ax2.set_yticks(yvals)
+                for yval in yvals:
+                    ax2.plot(y, y * 0 + yval, "k--", lw=0.5)
+                ax2.set_ylim(1e-7, 1e1)
+
+                ratio = f_learned / f_true
+                ax3.set_yscale("log")
+                ax3.plot(y, torch.abs(ratio - 1), "r-")
+                ax3.set_ylabel(r"$|f_\mathrm{NN}/f_\mathrm{equi}-1|$")
+                yvals = [1e0, 1e-2, 1e-4, 1e-6]
+                ax3.set_yticks(yvals)
+                for yval in yvals:
+                    ax3.plot(y, y * 0 + yval, "k--", lw=0.5)
+                ax3.set_ylim(1e-7, 1e1)
+
+                ax3.set_xscale("log")
+                ax3.set_xlabel(r"$y$")
+                fig.savefig(file, format="pdf")
+                plt.close()
+
+    if cfg.evaluation.track_prob and cfg.train:
+        filename = f"{plot_path}/density.pdf"
         with PdfPages(filename) as file:
             for step, vals in reversed(plot_dict["val_tracker"].items()):
                 y = get_y_test().cpu()
@@ -88,7 +142,7 @@ def plotter(cfg, plot_path, plot_dict):
                 ax2.set_yscale("log")
                 ax2.plot(y, diff, "r-")
                 ax2.plot(y, y * 0, "k--")
-                ax2.set_ylabel(r"$|p_\mathrm{NN} - p_\mathrm{BE}|$")
+                ax2.set_ylabel(r"$|p_\mathrm{NN} - p_\mathrm{equi}|$")
                 yvals = [1e0, 1e-2, 1e-4, 1e-6]
                 ax2.set_yticks(yvals)
                 for yval in yvals:
@@ -98,7 +152,7 @@ def plotter(cfg, plot_path, plot_dict):
                 ratio = prob_learned / prob_true
                 ax3.set_yscale("log")
                 ax3.plot(y, torch.abs(ratio - 1), "r-")
-                ax3.set_ylabel(r"$|p_\mathrm{NN}/p_\mathrm{BE}-1|$")
+                ax3.set_ylabel(r"$|p_\mathrm{NN}/p_\mathrm{equi}-1|$")
                 yvals = [1e0, 1e-2, 1e-4, 1e-6]
                 ax3.set_yticks(yvals)
                 for yval in yvals:
@@ -274,7 +328,7 @@ def plotter(cfg, plot_path, plot_dict):
                 plt.close()
 
     if cfg.evaluation.track_prob and cfg.plotting.gifs and cfg.train:
-        for file in ["probs", "mixture", "phi_check_log", "phi_check_linear"]:
+        for file in ["distribution", "density", "mixture", "phi_check_log", "phi_check_linear"]:
             pdf_path = f"{cfg.run_dir}/plots_{cfg.run_idx}/{file}.pdf"
             mp4_path = f"{cfg.run_dir}/plots_{cfg.run_idx}/{file}.mp4"
 
