@@ -34,11 +34,8 @@ class Particle(nn.Module):
         self.learn_eta = learn_eta
         self.fermion_sampling_factor = fermion_sampling_factor
 
-        out_channels = 1 + self.generator.num_params
-        self.net = net(out_channels=out_channels)
-        self.cache = None
-
         # equilibrium values for moments (use mass_comoving=0)
+        assert abs(chem_pot) < 1e-5, "Chemical potential boundary conditions not fully implemented"
         self.eta_density_equi = 1 / 24 if self.is_boson else 1 / 48
         self.eta_density_equi *= self.dofs * temperature**2
         self.energy_density_equi = math.pi**2 / 30 if self.is_boson else 7 * math.pi**2 / 240
@@ -57,6 +54,10 @@ class Particle(nn.Module):
             self.generator = EquilibriumGammaMixture(**generator_kwargs)
         else:
             raise ValueError(f"Unknown generator type {generator}")
+
+        out_channels = 1 + self.generator.num_params
+        self.net = net(out_channels=out_channels)
+        self.cache = None
 
     def __repr__(self):
         stat = "Boson" if self.is_boson else "Fermion"
@@ -142,7 +143,7 @@ class Particle(nn.Module):
         if "energy_density" in self.cache:
             return self.cache["energy_density"]
 
-        eta_density = self.get_eta_density(**kwargs)
+        eta_density_naive = self._get_eta_density_naive(**kwargs)
         if self.is_boson:
             y2_moment = self.generator.power_moment(2)
         else:
@@ -153,7 +154,8 @@ class Particle(nn.Module):
                 return moment
 
             y2_moment = self.generator.general_moment(g_func)
-        energy_density = 2 * eta_density * (self.get_mass() ** 2 + y2_moment)
+        energy_moment = self.cache["norm"] * self.get_mass() ** 2 + y2_moment
+        energy_density = 2 * eta_density_naive * energy_moment
         self.cache["energy_density"] = energy_density
         return energy_density
 
@@ -162,7 +164,7 @@ class Particle(nn.Module):
         if "pressure_density" in self.cache:
             return self.cache["pressure_density"]
 
-        eta_density = self.get_eta_density(**kwargs)
+        eta_density_naive = self._get_eta_density_naive(**kwargs)
         if self.is_boson:
             y2_moment = self.generator.power_moment(2)
         else:
@@ -173,7 +175,7 @@ class Particle(nn.Module):
                 return moment
 
             y2_moment = self.generator.general_moment(g_func)
-        pressure_density = 2 / 3 * eta_density * y2_moment
+        pressure_density = 2 / 3 * eta_density_naive * y2_moment
         self.cache["pressure_density"] = pressure_density
         return pressure_density
 
@@ -190,8 +192,8 @@ class Particle(nn.Module):
             return moment
 
         energy_moment = self.generator.general_moment(g_func, **kwargs)
-        eta_density = self.get_eta_density(**kwargs)
-        number_density = eta_density * energy_moment
+        eta_density_naive = self._get_eta_density_naive(**kwargs)
+        number_density = eta_density_naive * energy_moment
         self.cache["number_density"] = number_density
         return number_density
 
@@ -237,8 +239,7 @@ class Particle(nn.Module):
         return self.cache["eta_density"]
 
     def _get_f_naive(self, y: torch.Tensor, **kwargs):
-        # use self.generator.log_prob for f
-        # this only agrees with get_f for is_boson=True
+        # use self.generator.log_prob for f (this only agrees with get_f for is_boson=True)
         eta_density = self._get_eta_density_naive(**kwargs).unsqueeze(-1)
         prob = self.generator.log_prob(y, **kwargs).exp()
         C_eta = self.get_C_eta(y)

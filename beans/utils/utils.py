@@ -4,7 +4,7 @@ import torch
 from torch import nn
 
 
-def monte_carlo_estimate(integrand):
+def monte_carlo_estimate(integrand: torch.Tensor):
     nsamples = integrand.shape[-1]
     integral = integrand.mean(dim=-1, keepdim=True)
     std = integrand.std(dim=-1, keepdim=True) / math.sqrt(nsamples)
@@ -17,12 +17,20 @@ class HeteroscedasticLossWithScoreFunction(nn.MSELoss):
     - Add score loss term if score is given (for correct gradients when sampling from learned distribution)
     """
 
-    def __init__(self, *args, heteroscedastic=True, score_baseline=True, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, heteroscedastic: bool = True, score_baseline: bool = True, **kwargs):
+        super().__init__(**kwargs)
         self.heteroscedastic = heteroscedastic
         self.score_baseline = score_baseline
 
-    def forward(self, input, input_std, target=None, score=None, integrand=None, eps=None):
+    def forward(
+        self,
+        input: torch.Tensor,
+        input_std: torch.Tensor | None = None,
+        target: torch.Tensor | None = None,
+        score: torch.Tensor | None = None,
+        integrand: torch.Tensor | None = None,
+        eps: float | None = None,
+    ):
         if target is None:
             target = torch.zeros_like(input)
         dev = input - target
@@ -62,26 +70,32 @@ class MDMMMSELoss(nn.MSELoss):
     - Option to use MDMM instead of simple MSE loss
     """
 
-    def __init__(self, mdmm=True, scale=1.0, damping=1.0):
+    def __init__(
+        self, mdmm: bool = True, num_lambdas: int = 1, scale: float = 1.0, damping: float = 1.0
+    ):
         super().__init__()
         self.mdmm = mdmm
         self.damping = float(damping)
         self.scale = float(scale)
 
-        if mdmm:
-            # NOTE: have to add self.lmbda manually to the optimizer, with negative lr
-            self.lmbda = nn.Parameter(torch.tensor(0.0))
-        else:
-            self.register_buffer("lmbda", torch.tensor(1.0))
+        # seperate MDMM learnable lambda for each penalty
+        if not mdmm:
+            num_lambdas = 0
+        # NOTE: have to add self.lambdas manually to the optimizer, with negative lr
+        self.lambdas = nn.Parameter(torch.zeros(num_lambdas))
 
-    def forward(self, penalty):
-        target = torch.zeros_like(penalty)
-        mse = super().forward(penalty, target)
-        mse = self.scale * mse
+    def forward(self, penalties: list[torch.Tensor]):
+        mse_sum = 0.0
+        for penalty in penalties:
+            target = torch.zeros_like(penalty)
+            mse = super().forward(penalty, target)
+            mse_sum += self.scale * mse
 
         if not self.mdmm:
-            return mse, mse
+            return mse_sum, mse_sum
 
-        infeas = -penalty
-        penalty = self.scale * (self.lmbda * infeas + 0.5 * self.damping * infeas**2)
-        return penalty, mse
+        penalty_sum = 0.0
+        for i, penalty in enumerate(penalties):
+            infeas = penalty.mean()
+            penalty_sum += self.scale * (self.lambdas[i] * infeas + 0.5 * self.damping * infeas**2)
+        return penalty_sum, mse_sum

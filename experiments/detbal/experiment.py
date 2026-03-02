@@ -21,10 +21,17 @@ class DetailedBalanceExperiment(BaseExperiment):
             heteroscedastic=self.cfg.bath.heteroscedastic,
             score_baseline=self.cfg.bath.score_baseline,
         )
+        if self.cfg.bath.boundary == "minimal":
+            num_lambdas = 2
+        elif self.cfg.bath.boundary == "naive":
+            num_lambdas = 1
+        else:
+            num_lambdas = 0
         self.boundary_fn = MDMMMSELoss(
             mdmm=self.cfg.bath.boundary_mdmm,
             damping=self.cfg.bath.boundary_mdmm_damping,
             scale=1 / (2 * self.cfg.bath.boundary_std**2),
+            num_lambdas=num_lambdas,
         )
 
         self.val_tracker = {}
@@ -35,7 +42,7 @@ class DetailedBalanceExperiment(BaseExperiment):
         if self.cfg.bath.boundary_mdmm:
             param_groups.append(
                 {
-                    "params": [self.boundary_fn.lmbda],
+                    "params": [self.boundary_fn.lambdas],
                     "lr": -self.cfg.training.lr * self.cfg.training.mdmm_lr_multiplier,
                 }
             )
@@ -56,11 +63,11 @@ class DetailedBalanceExperiment(BaseExperiment):
             loss_main_simple, dev, std = loss_main.clone(), loss_main.clone(), loss_main.clone()
 
         if self.cfg.bath.boundary == "minimal":
-            penalty = self.bath.get_boundary_condition_minimal()
-            loss_boundary, loss_boundary_simple = self.boundary_fn(penalty)
+            penalties = self.bath.get_boundary_condition_minimal()
+            loss_boundary, loss_boundary_simple = self.boundary_fn(penalties)
         elif self.cfg.bath.boundary == "naive":
-            penalty = self.bath.get_boundary_condition_naive(nsamples=self.cfg.training.nsamples)
-            loss_boundary, loss_boundary_simple = self.boundary_fn(penalty)
+            penalties = self.bath.get_boundary_condition_naive(nsamples=self.cfg.training.nsamples)
+            loss_boundary, loss_boundary_simple = self.boundary_fn(penalties)
         else:
             loss_boundary = torch.tensor(0.0, device=self.device, dtype=self.dtype)
             loss_boundary_simple = loss_boundary
@@ -84,19 +91,24 @@ class DetailedBalanceExperiment(BaseExperiment):
         ) / particle.number_density_equi
 
         metrics = {
-            "mse": dev.square().mean(),
-            "mean": dev.mean(),
-            "mean_abs": dev.mean().abs(),
-            "lmbda": self.boundary_fn.lmbda,
             "absdev_eta_density": eta_density.abs().mean(),
             "absdev_energy_density": energy_density.abs().mean(),
             "absdev_pressure_density": pressure_density.abs().mean(),
             "absdev_number_density": number_density.abs().mean(),
+            "eta_density": particle.get_eta_density(),
+            "energy_density": particle.get_energy_density(),
+            "pressure_density": particle.get_pressure_density(),
+            "number_density": particle.get_number_density(),
             "loss_main": loss_main,
             "loss_main_simple": loss_main_simple,
             "loss_boundary": loss_boundary,
             "loss_boundary_simple": loss_boundary_simple,
+            "mse": dev.square().mean(),
+            "mean": dev.mean(),
+            "mean_abs": dev.mean().abs(),
         }
+        for i in range(len(self.boundary_fn.lambdas)):
+            metrics[f"lambda_{i}"] = self.boundary_fn.lambdas[i]
         if std is not None:
             metrics["std"] = std.mean()
         self.bath.clear_cache()
@@ -150,6 +162,7 @@ class DetailedBalanceExperiment(BaseExperiment):
 
         u = self.get_u(1)
         self.bath.fill_cache(u)
+
         dev, std, _, _ = self.bath.get_collision_operator(u, nsamples=self.cfg.evaluation.nsamples)
         dev = dev.squeeze(0).cpu().mean().item()
         if std is not None:
@@ -157,6 +170,18 @@ class DetailedBalanceExperiment(BaseExperiment):
         else:
             std = 0
         LOGGER.info(f"Collision integral = {dev:.2e} +/- {std:.2e}")
+
+        if self.cfg.bath.boundary == "minimal":
+            penalties = self.bath.get_boundary_condition_minimal()
+            loss_boundary, loss_boundary_simple = self.boundary_fn(penalties)
+        elif self.cfg.bath.boundary == "naive":
+            penalties = self.bath.get_boundary_condition_naive(nsamples=self.cfg.training.nsamples)
+            loss_boundary, loss_boundary_simple = self.boundary_fn(penalties)
+        else:
+            loss_boundary = torch.tensor(0.0, device=self.device, dtype=self.dtype)
+            loss_boundary_simple = loss_boundary
+        boundary_absdev = (loss_boundary_simple * 2 * self.cfg.bath.boundary_std**2) ** 0.5
+        LOGGER.info(f"Boundary absdev = {boundary_absdev:.2e}")
 
         if self.cfg.save:
             cache_path = os.path.join(self.cfg.run_dir, "states", "cache.json")
@@ -183,21 +208,27 @@ class DetailedBalanceExperiment(BaseExperiment):
         plotter(self.cfg, plot_path, plot_dict)
 
     def _init_metrics(self):
-        return {
-            "mse": [],
-            "mean": [],
-            "mean_abs": [],
-            "std": [],
-            "lmbda": [],
+        metrics = {
             "absdev_eta_density": [],
             "absdev_energy_density": [],
             "absdev_pressure_density": [],
             "absdev_number_density": [],
+            "eta_density": [],
+            "energy_density": [],
+            "pressure_density": [],
+            "number_density": [],
             "loss_main": [],
             "loss_main_simple": [],
             "loss_boundary": [],
             "loss_boundary_simple": [],
+            "mse": [],
+            "mean": [],
+            "mean_abs": [],
+            "std": [],
         }
+        for i in range(len(self.boundary_fn.lambdas)):
+            metrics[f"lambda_{i}"] = []
+        return metrics
 
     def get_u(self, N):
         # corresponds to x=-inf

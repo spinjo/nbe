@@ -119,13 +119,13 @@ class SingleParticleBath(Bath):
         energy = self.particle.get_energy(y)
         Phi_expected = (energy - self.particle.chem_pot) / self.particle.temperature
         violation = Phi / Phi_expected - 1
-        penalty = violation.square().mean(dim=-1)
-        return penalty
+        penalties = [violation.mean(dim=-1)]
+        return penalties
 
     def get_boundary_condition_minimal(self):
         eta_ratio = self.particle.get_eta_density() / self.particle.eta_density_equi
         number_ratio = self.particle.get_number_density() / self.particle.number_density_equi
-        eta_penalty = (eta_ratio - 1) ** 2
-        number_penalty = (number_ratio - 1) ** 2
-        penalty = eta_penalty + number_penalty
-        return penalty
+        eta_penalty = eta_ratio - 1
+        number_penalty = number_ratio - 1
+        penalties = [eta_penalty, number_penalty]
+        return penalties

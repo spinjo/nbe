@@ -5,6 +5,7 @@ import torch
 from matplotlib.backends.backend_pdf import PdfPages
 from pdf2image import convert_from_path
 
+from experiments.logger import LOGGER
 from experiments.plots import plot_training_metric
 
 
@@ -201,6 +202,10 @@ def plotter(cfg, plot_path, plot_dict):
                 Phi_fit = slope * energy + intercept
                 temperature = 1 / slope
                 chem_potential = intercept * temperature
+                if step == "final":
+                    LOGGER.info(
+                        f"Log fit: T={temperature:.4e}, mu={chem_potential:.4f}, wrmse={wrmse:.4f}"
+                    )
 
                 fig, axs = plt.subplots(
                     3,
@@ -277,6 +282,10 @@ def plotter(cfg, plot_path, plot_dict):
                 Phi_fit = slope * energy + intercept
                 temperature = 1 / slope
                 chem_potential = intercept * temperature
+                if step == "final":
+                    LOGGER.info(
+                        f"Linear fit: T={temperature:.4e}, mu={chem_potential:.4f}, wrmse={wrmse:.4f}"
+                    )
 
                 fig, axs = plt.subplots(
                     3,
