@@ -6,10 +6,10 @@ import os
 
 import torch
 
-from beans.utils.utils import HeteroscedasticLossWithScoreFunction, MDMMMSELoss
+from beans.utils.loss import HeteroscedasticLossWithScoreFunction, MDMMMSELoss
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.bath import SingleParticleBath
-from experiments.detbal.plots import get_y_test, plotter
+from experiments.detbal.plots import get_z_test, plotter
 from experiments.logger import LOGGER
 
 
@@ -107,6 +107,8 @@ class DetailedBalanceExperiment(BaseExperiment):
             "mean": dev.mean(),
             "mean_abs": dev.mean().abs(),
         }
+        if not self.particles[0].is_boson:
+            metrics["efficiency"] = particle.cache["norm"].mean()
         for i in range(len(self.boundary_fn.lambdas)):
             metrics[f"lambda_{i}"] = self.boundary_fn.lambdas[i]
         if std is not None:
@@ -121,12 +123,13 @@ class DetailedBalanceExperiment(BaseExperiment):
             u = self.get_u(1)
             self.bath.fill_cache(u)
 
-            y = get_y_test().to(self.device).unsqueeze(0)
+            y = get_z_test().to(self.device).unsqueeze(0) * self.particles[0].temperature
             prob_learned = self.particles[0].get_log_prob(y).exp()
             f_learned = self.particles[0].get_f(y).squeeze(0)
             y, prob_learned = y.squeeze(0), prob_learned.squeeze(0)
 
-            f_true = 1 / (y.exp() - self.particles[0].sign * 1)
+            z = y / self.particles[0].temperature
+            f_true = 1 / (z.exp() - self.particles[0].sign * 1)
             eta_true = self.particles[0].eta_density_equi
             prob_true = (
                 self.particles[0].dofs
@@ -232,6 +235,7 @@ class DetailedBalanceExperiment(BaseExperiment):
             "mean": [],
             "mean_abs": [],
             "std": [],
+            "efficiency": [],
         }
         for i in range(len(self.boundary_fn.lambdas)):
             metrics[f"lambda_{i}"] = []

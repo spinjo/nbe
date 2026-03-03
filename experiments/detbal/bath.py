@@ -16,8 +16,8 @@ from beans.utils.utils import monte_carlo_estimate
 
 
 class SingleParticleBath(Bath):
-    def __init__(self, particle, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, particle):
+        super().__init__()
         self.particle = particle
 
         self.mapping = TPropagatorMapping(integration_order=[0], invariant_power=0.7)
@@ -28,7 +28,7 @@ class SingleParticleBath(Bath):
     def fill_cache(self, u):
         self.particle.fill_cache(u)
 
-    def get_collision_operator(self, u, nsamples, *args, **kwargs):
+    def get_collision_operator(self, u, nsamples):
         p, det = self._sample_phase_space(u, nsamples)
         Lambda = self._get_Lambda(u, p)
         prefactor = self._get_prefactor(u)

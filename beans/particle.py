@@ -4,19 +4,19 @@ import math
 
 import torch
 from scipy.special import zeta
-from torch import nn
+from torch.nn import Module
 
-from beans.generator import EquilibriumGammaMixture, GammaMixture
+from beans.generator import EquilibriumGammaMixture, GammaMixture, GeneratorTemperatureScaled
 
 
-class Particle(nn.Module):
+class Particle(Module):
     def __init__(
         self,
-        net: callable,
+        net: Module,
         mass: float,
         is_boson: bool,
+        temperature: float,
         dofs: int = 1,
-        temperature: float = 1,
         chem_pot: float = 0,
         learn_eta: bool = True,
         generator: str = "gamma",
@@ -46,14 +46,15 @@ class Particle(nn.Module):
         self.number_density_equi *= self.dofs * temperature**3
 
         if generator == "gamma":
-            self.generator = GammaMixture(**generator_kwargs)
+            generator = GammaMixture(**generator_kwargs)
         elif generator == "gamma_equilibrium":
             assert is_boson, "Gamma mixture series representation only exists for bosons"
-            self.generator = EquilibriumGammaMixture(**generator_kwargs)
+            generator = EquilibriumGammaMixture(**generator_kwargs)
         else:
             raise ValueError(f"Unknown generator type {generator}")
+        self.generator = GeneratorTemperatureScaled(generator, temperature)
 
-        out_channels = 1 + self.generator.num_params
+        out_channels = 1 + generator.num_params
         self.net = net(out_channels=out_channels)
         self.cache = None
 
@@ -233,6 +234,17 @@ class Particle(nn.Module):
             )
             return log_prob_full
 
+    def get_f(self, y: torch.Tensor):
+        eta_density = self.get_eta_density().unsqueeze(-1)
+        prob = self.get_log_prob(y).exp()
+        C_eta = self.get_C_eta(y)
+        f = eta_density * prob * C_eta
+        return f
+
+    def get_Phi(self, y: torch.Tensor):
+        f = self.get_f(y)
+        return torch.log((1 + self.sign * f) / f)
+
     def _get_eta_density_bare(self):
         # bare quantities directly correspond to mixture model properties
         # bare and 'full' quantities are equal for bosons, but not for fermions
@@ -247,17 +259,6 @@ class Particle(nn.Module):
         C_eta = self.get_C_eta(y)
         f_bare = eta_density * prob * C_eta
         return f_bare
-
-    def get_f(self, y: torch.Tensor):
-        eta_density = self.get_eta_density().unsqueeze(-1)
-        prob = self.get_log_prob(y).exp()
-        C_eta = self.get_C_eta(y)
-        f = eta_density * prob * C_eta
-        return f
-
-    def get_Phi(self, y: torch.Tensor):
-        f = self.get_f(y)
-        return torch.log((1 + self.sign * f) / f)
 
 
 def get_x(u: torch.Tensor):

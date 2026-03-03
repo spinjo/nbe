@@ -6,9 +6,10 @@ import torch
 import torch.distributions as D
 import torch.nn.functional as F
 from numpy.polynomial.laguerre import laggauss
+from torch.nn import Module
 
 
-class GammaMixture(torch.nn.Module):
+class GammaMixture(Module):
     """Momentum generation with a mixture of Gamma distributions."""
 
     def __init__(
@@ -93,7 +94,7 @@ class GammaMixture(torch.nn.Module):
 
     def power_moment(
         self,
-        r: float,
+        power: float,
         weights: torch.Tensor = None,
         conc: torch.Tensor = None,
         rate: torch.Tensor = None,
@@ -103,7 +104,9 @@ class GammaMixture(torch.nn.Module):
         if weights is None or conc is None or rate is None:
             weights, conc, rate = [self.cache[k] for k in ["weights", "concentration", "rate"]]
 
-        moment = weights * rate ** (-r) * torch.lgamma(conc + r).exp() / torch.lgamma(conc).exp()
+        moment = (
+            weights * rate**-power * torch.lgamma(conc + power).exp() / torch.lgamma(conc).exp()
+        )
         moment = moment.sum(dim=-1)
         return moment
 
@@ -165,3 +168,43 @@ class EquilibriumGammaMixture(GammaMixture):
             "rate": rate,
             "distribution": distribution,
         }
+
+
+class GeneratorTemperatureScaled(Module):
+    def __init__(self, generator, temperature):
+        super().__init__()
+        self.generator = generator
+        self.temperature = temperature
+
+    @property
+    def cache(self):
+        return self.generator.cache
+
+    def fill_cache(self, *args, **kwargs):
+        self.generator.fill_cache(*args, **kwargs)
+
+    def clear_cache(self):
+        self.generator.clear_cache()
+
+    def log_prob(self, y: torch.Tensor):
+        z = y / self.temperature
+        log_prob_z = self.generator.log_prob(z)
+        log_prob_y = log_prob_z - math.log(self.temperature)
+        return log_prob_y
+
+    def sample(self, nsamples: int):
+        z = self.generator.sample(nsamples)
+        y = z * self.temperature
+        return y
+
+    def power_moment(self, power: float):
+        moment_z = self.generator.power_moment(power)
+        moment_y = self.temperature**power * moment_z
+        return moment_y
+
+    def general_moment(self, g_func_y: callable):
+        def g_func_z(z):
+            y = z * self.temperature
+            return g_func_y(y)
+
+        return self.generator.general_moment(g_func_z)
