@@ -22,7 +22,6 @@ class Particle(nn.Module):
         generator: str = "gamma",
         fermion_sampling_factor: float = 2,
         generator_kwargs={},
-        **kwargs,
     ):
         super().__init__()
         self.mass = mass
@@ -66,7 +65,7 @@ class Particle(nn.Module):
         self.cache = None
         self.generator.clear_cache()
 
-    def fill_cache(self, u: torch.Tensor, **kwargs):
+    def fill_cache(self, u: torch.Tensor):
         if self.cache is not None:
             return
         self.cache = {"u": u}
@@ -130,25 +129,25 @@ class Particle(nn.Module):
         C_eta = 4 * math.pi**2 * energy / (self.dofs * y**2)
         return C_eta
 
-    def get_eta_density(self, **kwargs):
+    def get_eta_density(self):
         assert self.cache is not None
         if self.is_boson:
             return self.cache["eta_density"]
         else:
             return self.cache["eta_density"] * self.cache["norm"]
 
-    def get_energy_density(self, **kwargs):
+    def get_energy_density(self):
         assert self.cache is not None
         if "energy_density" in self.cache:
             return self.cache["energy_density"]
 
-        eta_density_bare = self._get_eta_density_bare(**kwargs)
+        eta_density_bare = self._get_eta_density_bare()
         if self.is_boson:
             energy_moment = self.get_mass() ** 2 + self.generator.power_moment(2)
         else:
 
             def g_func(y):
-                f_bare = self._get_f_bare(y, **kwargs)
+                f_bare = self._get_f_bare(y)
                 moment = y**2 / (1 + f_bare)
                 return moment
 
@@ -158,18 +157,18 @@ class Particle(nn.Module):
         self.cache["energy_density"] = energy_density
         return energy_density
 
-    def get_pressure_density(self, **kwargs):
+    def get_pressure_density(self):
         assert self.cache is not None
         if "pressure_density" in self.cache:
             return self.cache["pressure_density"]
 
-        eta_density_bare = self._get_eta_density_bare(**kwargs)
+        eta_density_bare = self._get_eta_density_bare()
         if self.is_boson:
             y2_moment = self.generator.power_moment(2)
         else:
 
             def g_func(y):
-                f_bare = self._get_f_bare(y, **kwargs)
+                f_bare = self._get_f_bare(y)
                 moment = y**2 / (1 + f_bare)
                 return moment
 
@@ -178,7 +177,7 @@ class Particle(nn.Module):
         self.cache["pressure_density"] = pressure_density
         return pressure_density
 
-    def get_number_density(self, **kwargs):
+    def get_number_density(self):
         assert self.cache is not None
         if "number_density" in self.cache:
             return self.cache["number_density"]
@@ -186,30 +185,30 @@ class Particle(nn.Module):
         def g_func(y):
             moment = 2 * self.get_energy(y)
             if not self.is_boson:
-                f_bare = self._get_f_bare(y, **kwargs)
+                f_bare = self._get_f_bare(y)
                 moment *= 1 / (1 + f_bare)
             return moment
 
-        energy_moment = self.generator.general_moment(g_func, **kwargs)
-        eta_density_bare = self._get_eta_density_bare(**kwargs)
+        energy_moment = self.generator.general_moment(g_func)
+        eta_density_bare = self._get_eta_density_bare()
         number_density = eta_density_bare * energy_moment
         self.cache["number_density"] = number_density
         return number_density
 
-    def sample(self, nsamples: int, **kwargs):
+    def sample(self, nsamples: int):
         assert self.cache is not None
 
         if self.is_boson:
-            samples = self.generator.sample(nsamples=nsamples, **kwargs)
+            samples = self.generator.sample(nsamples=nsamples)
         else:
             batchsize = self.cache["u"].shape[0]
             buffer_samples = [[] for _ in range(batchsize)]
             while min([sum([x.shape[0] for x in xs]) for xs in buffer_samples]) < nsamples:
                 samples_bare = self.generator.sample(
-                    nsamples=self.fermion_sampling_factor * nsamples, **kwargs
+                    nsamples=self.fermion_sampling_factor * nsamples
                 )
 
-                unweighting_factor = 1 / (1 + self._get_f_bare(samples_bare, **kwargs))
+                unweighting_factor = 1 / (1 + self._get_f_bare(samples_bare))
                 assert torch.all(unweighting_factor <= 1)
                 accept = unweighting_factor > torch.rand_like(unweighting_factor)
 
@@ -221,43 +220,43 @@ class Particle(nn.Module):
         log_probs = self.get_log_prob(samples)
         return samples, log_probs
 
-    def get_log_prob(self, y: torch.Tensor, **kwargs):
+    def get_log_prob(self, y: torch.Tensor):
         assert self.cache is not None
-        log_prob = self.generator.log_prob(y, **kwargs)
+        log_prob = self.generator.log_prob(y)
 
         if self.is_boson:
             return log_prob
         else:
-            f_bare = self._get_f_bare(y, **kwargs)
+            f_bare = self._get_f_bare(y)
             log_prob_full = (
                 log_prob - torch.log(1 + f_bare) - self.cache["norm"].log().unsqueeze(-1)
             )
             return log_prob_full
 
-    def _get_eta_density_bare(self, **kwargs):
+    def _get_eta_density_bare(self):
         # bare quantities directly correspond to mixture model properties
         # bare and 'full' quantities are equal for bosons, but not for fermions
         assert self.cache is not None
         return self.cache["eta_density"]
 
-    def _get_f_bare(self, y: torch.Tensor, **kwargs):
+    def _get_f_bare(self, y: torch.Tensor):
         # bare quantities directly correspond to mixture model properties
         # bare and 'full' quantities are equal for bosons, but not for fermions
-        eta_density = self._get_eta_density_bare(**kwargs).unsqueeze(-1)
-        prob = self.generator.log_prob(y, **kwargs).exp()
+        eta_density = self._get_eta_density_bare().unsqueeze(-1)
+        prob = self.generator.log_prob(y).exp()
         C_eta = self.get_C_eta(y)
         f_bare = eta_density * prob * C_eta
         return f_bare
 
-    def get_f(self, y: torch.Tensor, **kwargs):
-        eta_density = self.get_eta_density(**kwargs).unsqueeze(-1)
-        prob = self.get_log_prob(y, **kwargs).exp()
+    def get_f(self, y: torch.Tensor):
+        eta_density = self.get_eta_density().unsqueeze(-1)
+        prob = self.get_log_prob(y).exp()
         C_eta = self.get_C_eta(y)
         f = eta_density * prob * C_eta
         return f
 
-    def get_Phi(self, y: torch.Tensor, **kwargs):
-        f = self.get_f(y, **kwargs)
+    def get_Phi(self, y: torch.Tensor):
+        f = self.get_f(y)
         return torch.log((1 + self.sign * f) / f)
 
 

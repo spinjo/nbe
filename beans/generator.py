@@ -8,36 +8,19 @@ import torch.nn.functional as F
 from numpy.polynomial.laguerre import laggauss
 
 
-class Generator(torch.nn.Module):
-    """Abstract base class for momentum generative models."""
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-
-    def sample(self, nsamples: int, **kwargs):
-        raise NotImplementedError
-
-    def log_prob(self, y: torch.Tensor, **kwargs):
-        raise NotImplementedError
-
-    def clear_cache(self):
-        pass
-
-
-class GammaMixture(Generator):
+class GammaMixture(torch.nn.Module):
     """Momentum generation with a mixture of Gamma distributions."""
 
     def __init__(
         self,
         n_dist: int = 50,
         conc_mean: float = 2,
-        conc_std: float = 1,
+        conc_std: float = 5,
         rate_mean: float = 1,
         rate_std: float = 1,
         num_laggauss: int = 64,
-        **kwargs,
     ):
-        super().__init__(**kwargs)
+        super().__init__()
         self.eps = torch.finfo(torch.get_default_dtype()).eps
 
         self.num_params = 3 * n_dist
@@ -89,7 +72,7 @@ class GammaMixture(Generator):
             "distribution": distribution,
         }
 
-    def log_prob(self, y: torch.Tensor, **kwargs):
+    def log_prob(self, y: torch.Tensor):
         assert self.cache is not None
         distribution = self.cache["distribution"]
 
@@ -99,7 +82,7 @@ class GammaMixture(Generator):
         logprob = logprob.transpose(0, 1)
         return logprob
 
-    def sample(self, nsamples: int, **kwargs):
+    def sample(self, nsamples: int):
         assert self.cache is not None
         distribution = self.cache["distribution"]
         device, dtype = self.cache["device"], self.cache["dtype"]
@@ -114,7 +97,6 @@ class GammaMixture(Generator):
         weights: torch.Tensor = None,
         conc: torch.Tensor = None,
         rate: torch.Tensor = None,
-        **kwargs,
     ):
         # Evaluate <y^r> with a positive real number r
         # See https://en.wikipedia.org/wiki/Gamma_distribution#Properties
@@ -125,7 +107,7 @@ class GammaMixture(Generator):
         moment = moment.sum(dim=-1)
         return moment
 
-    def general_moment(self, g_func: callable, **kwargs):
+    def general_moment(self, g_func: callable):
         # Evaluate <g(y)> using Gauss-Laguerre quadrature
         weights, conc, rate = [
             self.cache[k].unsqueeze(-1) for k in ["weights", "concentration", "rate"]
