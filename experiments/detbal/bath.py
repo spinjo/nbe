@@ -29,18 +29,6 @@ class SingleParticleBath(Bath):
         self.particle.fill_cache(u)
 
     def get_collision_operator(self, u, nsamples, *args, **kwargs):
-        # Compute plus and minus contributions seperately (using the same samples).
-        # Currently this doesn't do anything, because forward/inverse is symmetric anyways.
-        # But with different particles we have to be more careful here.
-        integrand_pls, score_pls = self._get_collision_operator(u, nsamples, *args, **kwargs)
-        integrand_mns, score_mns = self._get_collision_operator(u, nsamples, *args, **kwargs)
-        integrand = torch.cat([integrand_pls, -integrand_mns], dim=-1)
-        score = torch.cat([score_pls, score_mns], dim=-1)
-
-        integral, std = monte_carlo_estimate(integrand)
-        return integral, std, integrand.detach(), score
-
-    def _get_collision_operator(self, u, nsamples, *args, **kwargs):
         p, det = self._sample_phase_space(u, nsamples)
         Lambda = self._get_Lambda(u, p)
         prefactor = self._get_prefactor(u)
@@ -53,7 +41,8 @@ class SingleParticleBath(Bath):
         log_prob_in = torch.stack([self.particle.get_log_prob(y) for y in ys_in], dim=-1)
         score_function = log_prob_in.sum(dim=-1)
 
-        return integrand, score_function
+        integral, std = monte_carlo_estimate(integrand)
+        return integral, std, integrand.detach(), score_function
 
     def _sample_phase_space(self, u, nsamples):
         # generate initial state (in lab frame)
@@ -106,8 +95,10 @@ class SingleParticleBath(Bath):
         return Lambda
 
     def _get_prefactor(self, u):
-        # simple for now
-        return 1
+        # expectation for collision integral result without any cancellation
+        expectation = self.particle.temperature**4 / (18432 * math.pi)
+        expectation *= 4 if self.particle.is_boson else 1
+        return 1 / expectation
 
     def _get_matrix_element(self, u, p):
         # polarization summed matrix element
