@@ -29,7 +29,6 @@ class GammaMixture(Generator):
 
     def __init__(
         self,
-        is_boson: bool = True,
         n_dist: int = 50,
         conc_mean: float = 2,
         conc_std: float = 1,
@@ -41,7 +40,6 @@ class GammaMixture(Generator):
         super().__init__(**kwargs)
         self.eps = torch.finfo(torch.get_default_dtype()).eps
 
-        self.is_boson = is_boson
         self.num_params = 3 * n_dist
         self.n_dist = n_dist
 
@@ -107,11 +105,8 @@ class GammaMixture(Generator):
         device, dtype = self.cache["device"], self.cache["dtype"]
 
         y = distribution.sample((nsamples,)).clamp(min=self.eps)
-        y = y.to(dtype=dtype, device=device)
-        log_prob = distribution.log_prob(y)
-        log_prob = log_prob.to(dtype=dtype, device=device)
-        y, log_prob = y.transpose(0, 1), log_prob.transpose(0, 1)
-        return y, log_prob
+        y = y.to(dtype=dtype, device=device).transpose(0, 1)
+        return y
 
     def power_moment(
         self,

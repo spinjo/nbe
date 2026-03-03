@@ -46,8 +46,8 @@ class SingleParticleBath(Bath):
 
     def _sample_phase_space(self, u, nsamples):
         # generate initial state (in lab frame)
-        y1, log_prob_y1 = self.particle.sample_y(nsamples=nsamples)
-        y2, log_prob_y2 = self.particle.sample_y(nsamples=nsamples)
+        y1, log_prob_y1 = self.particle.sample(nsamples=nsamples)
+        y2, log_prob_y2 = self.particle.sample(nsamples=nsamples)
         phi1, theta1, prob_angles1 = sample_spherical_angles(y1.shape, y1.device, y1.dtype)
         phi2, theta2, prob_angles2 = sample_spherical_angles(y2.shape, y2.device, y2.dtype)
         E1 = self.particle.get_energy(y1)
@@ -105,7 +105,7 @@ class SingleParticleBath(Bath):
         return 1
 
     def get_boundary_condition_naive(self, nsamples):
-        y, _ = self.particle.sample_y(nsamples=nsamples)
+        y, _ = self.particle.sample(nsamples=nsamples)
         Phi = self.particle.get_Phi(y)
         energy = self.particle.get_energy(y)
         Phi_expected = (energy - self.particle.chem_pot) / self.particle.temperature

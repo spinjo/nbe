@@ -35,7 +35,7 @@ def test_shapes(mass, is_boson, dofs, fix_alpha=True, batchsize=16, nsamples=100
     assert energy_density.shape == (batchsize,)
     assert number_density.shape == (batchsize,)
 
-    y, log_prob_original = particle.sample_y(nsamples=nsamples)
+    y, log_prob_original = particle.sample(nsamples=nsamples)
     assert y.shape == (batchsize, nsamples)
 
     log_prob = particle.get_log_prob(y)

@@ -25,7 +25,8 @@ def test_shapes(
     params = torch.randn(batchsize, generator.num_params)
     generator.fill_cache(params)
 
-    y, log_prob_original = generator.sample(nsamples)
+    y = generator.sample(nsamples)
+    log_prob_original = generator.log_prob(y)
     assert y.shape == (batchsize, nsamples)
 
     log_prob = generator.log_prob(y)
