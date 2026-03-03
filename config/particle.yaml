@@ -23,6 +23,6 @@ net:
  in_channels: 2
  out_channels: null
 
- hidden_channels: 64
- hidden_layers: 2
+ hidden_channels: 128
+ hidden_layers: 3
  dropout_prob: null
