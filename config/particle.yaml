@@ -1,0 +1,28 @@
+_target_: beans.particle.Particle
+
+is_boson: true
+mass: 0.0
+dofs: 1
+learn_eta: true
+temperature: 1
+fermion_sampling_factor: 2
+
+generator: gamma
+
+generator_kwargs:
+ n_dist: 50
+ num_laggauss: 64
+ conc_mean: 2
+ conc_std: 5
+ rate_mean: 1
+ rate_std: 1
+
+net:
+ _target_: beans.networks.mlp.MLP
+ _partial_: true
+ in_channels: 2
+ out_channels: null
+
+ hidden_channels: 128
+ hidden_layers: 3
+ dropout_prob: null

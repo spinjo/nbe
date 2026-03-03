@@ -8,15 +8,15 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from experiments.fixtime.experiment import FixTimeExperiment
+from experiments.detbal.experiment import DetailedBalanceExperiment
 
 
-@hydra.main(config_path="config", config_name="fixtime", version_base=None)
+@hydra.main(config_path="config", config_name="detbal", version_base=None)
 def main(cfg):
-    if cfg.device_count:
-        world_size = cfg.device_count
-    elif torch.cuda.is_available():
+    if torch.cuda.is_available() and cfg.gpus == -1:
         world_size = torch.cuda.device_count()
+    elif torch.cuda.is_available() and cfg.gpus >= 1:
+        world_size = cfg.gpus
     else:
         world_size = 1
 
@@ -50,8 +50,8 @@ def ddp_worker(rank, cfg):
         )
         torch.cuda.set_device(rank)
 
-    if cfg.exp_type == "fixtime":
-        constructor = FixTimeExperiment
+    if cfg.exp_type == "detbal":
+        constructor = DetailedBalanceExperiment
     else:
         raise ValueError(f"exp_type {cfg.exp_type} not implemented")
 

@@ -1,0 +1,31 @@
+exp_type: detbal
+exp_name: detbal_debug
+
+bath:
+ heteroscedastic: true
+ score_baseline: true
+ boundary: minimal
+ boundary_std: 1e-2
+ boundary_only: false
+ boundary_mdmm: true
+ boundary_mdmm_damping: 1.0
+
+training:
+ batchsize: 1
+
+particles:
+ _target_: torch.nn.ModuleList
+ modules:
+  - ${particle0}
+
+evaluation:
+ track_prob: true
+ nsamples: 100000
+
+plotting:
+ gifs: false
+
+defaults:
+ - particle@particle0
+ - default
+ - _self_

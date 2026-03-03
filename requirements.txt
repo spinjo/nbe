@@ -7,10 +7,15 @@ tqdm
 # standard science stack
 numpy
 matplotlib
+scipy
 
 # deep learning
 torch>=2.0.0
 
 # project-specific
-madevent7
-torchquad
+madspace
+
+# create gifs
+pdf2image
+pillow
+imageio[ffmpeg]

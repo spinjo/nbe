@@ -3,13 +3,13 @@ exp_type: ???
 run_name: null
 base_dir: .
 
-device_count: null # 0=cpu, n=n gpus, null=all available gpus
+gpus: -1 # 0=cpu, n=n gpus, -1=all available gpus
 jobid: null
 seed: null
 use_float64: true
 float32_matmul_precision: highest
 
-save: false
+save: true
 save_source: true
 warm_start_idx: null
 
