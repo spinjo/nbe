@@ -9,7 +9,8 @@ from beans.particle import Particle
 @pytest.mark.parametrize("mass", [0.0, 1.0])
 @pytest.mark.parametrize("is_boson", [True, False])
 @pytest.mark.parametrize("dofs", [1, 3])
-def test_shapes(mass, is_boson, dofs, fix_alpha=True, batchsize=16, nsamples=100):
+@pytest.mark.parametrize("temperature", [1e0, 1e-2, 1e2])
+def test_shapes(mass, is_boson, dofs, temperature, batchsize=16, nsamples=100):
     """Call basic functions and check that shapes match"""
     torch.set_default_dtype(torch.float64)
 
@@ -19,9 +20,9 @@ def test_shapes(mass, is_boson, dofs, fix_alpha=True, batchsize=16, nsamples=100
     particle = Particle(
         net=net,
         mass=mass,
+        temperature=temperature,
         is_boson=is_boson,
         dofs=dofs,
-        fix_alpha=fix_alpha,
     )
     u = torch.rand(batchsize)
     particle.fill_cache(u)
@@ -49,7 +50,7 @@ def test_shapes(mass, is_boson, dofs, fix_alpha=True, batchsize=16, nsamples=100
 
 
 @pytest.mark.parametrize("mass", [0.0, 1.0])
-def test_fermion_f_le_1(mass, fix_eta=True, iterations=100):
+def test_fermion_f_le_1(mass, temperature=1, iterations=100):
     """Check that a trained network can not break f<=1 for fermions"""
     torch.set_default_dtype(torch.float64)
 
@@ -59,8 +60,9 @@ def test_fermion_f_le_1(mass, fix_eta=True, iterations=100):
     particle = Particle(
         net=net,
         mass=mass,
+        temperature=temperature,
         is_boson=False,
-        fix_eta=fix_eta,
+        learn_eta=False,
     )
     u = torch.zeros(1)
 

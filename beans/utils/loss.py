@@ -1,6 +1,7 @@
 import torch
 from torch import nn
 
+
 class HeteroscedasticLossWithScoreFunction(nn.MSELoss):
     """Boltzmann equation loss term
     - Option to use heteroscedastic loss or MSE (heteroscedastic recommended)

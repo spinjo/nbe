@@ -45,12 +45,12 @@ class GammaMixture(Module):
             and torch.isfinite(self.laggauss_weights).all()
         ), f"Gauss-Laguerre nodes+weights are non-finite for num_laggauss={num_laggauss}"
 
-        self.cache = None
+        self.cache = {}
 
     def clear_cache(self):
-        self.cache = None
+        self.cache = {}
 
-    def fill_cache(self, params: torch.Tensor):
+    def fill_cache(self, params: torch.Tensor, cache: str = "default"):
         params = params.view(*params.shape[:-1], self.n_dist, 3)
 
         # initialize to Gamma(conc_mean+/-conc_std, rate_mean+/-rate_std)
@@ -64,7 +64,7 @@ class GammaMixture(Module):
         gamma = D.Gamma(concentration, rate)
         distribution = D.MixtureSameFamily(mix, gamma)
 
-        self.cache = {
+        self.cache[cache] = {
             "device": params.device,
             "dtype": params.dtype,
             "weights": weights,
@@ -73,9 +73,8 @@ class GammaMixture(Module):
             "distribution": distribution,
         }
 
-    def log_prob(self, y: torch.Tensor):
-        assert self.cache is not None
-        distribution = self.cache["distribution"]
+    def log_prob(self, y: torch.Tensor, cache: str = "default"):
+        distribution = self.cache[cache]["distribution"]
 
         y = y.clamp(min=self.eps).transpose(0, 1)
         logprob = distribution.log_prob(y)
@@ -83,10 +82,9 @@ class GammaMixture(Module):
         logprob = logprob.transpose(0, 1)
         return logprob
 
-    def sample(self, nsamples: int):
-        assert self.cache is not None
-        distribution = self.cache["distribution"]
-        device, dtype = self.cache["device"], self.cache["dtype"]
+    def sample(self, nsamples: int, cache: str = "default"):
+        distribution = self.cache[cache]["distribution"]
+        device, dtype = self.cache[cache]["device"], self.cache[cache]["dtype"]
 
         y = distribution.sample((nsamples,)).clamp(min=self.eps)
         y = y.to(dtype=dtype, device=device).transpose(0, 1)
@@ -98,11 +96,14 @@ class GammaMixture(Module):
         weights: torch.Tensor = None,
         conc: torch.Tensor = None,
         rate: torch.Tensor = None,
+        cache: str = "default",
     ):
         # Evaluate <y^r> with a positive real number r
         # See https://en.wikipedia.org/wiki/Gamma_distribution#Properties
         if weights is None or conc is None or rate is None:
-            weights, conc, rate = [self.cache[k] for k in ["weights", "concentration", "rate"]]
+            weights, conc, rate = [
+                self.cache[cache][k] for k in ["weights", "concentration", "rate"]
+            ]
 
         moment = (
             weights * rate**-power * torch.lgamma(conc + power).exp() / torch.lgamma(conc).exp()
@@ -110,10 +111,10 @@ class GammaMixture(Module):
         moment = moment.sum(dim=-1)
         return moment
 
-    def general_moment(self, g_func: callable):
+    def general_moment(self, g_func: callable, cache="default"):
         # Evaluate <g(y)> using Gauss-Laguerre quadrature
         weights, conc, rate = [
-            self.cache[k].unsqueeze(-1) for k in ["weights", "concentration", "rate"]
+            self.cache[cache][k].unsqueeze(-1) for k in ["weights", "concentration", "rate"]
         ]
         laggauss_nodes, laggauss_weights = (
             self.laggauss_nodes.to(rate.dtype),
@@ -144,7 +145,7 @@ class EquilibriumGammaMixture(GammaMixture):
         self.num_params = self.n_dist
         self.eps_learned = eps_learned
 
-    def fill_cache(self, params: torch.Tensor):
+    def fill_cache(self, params: torch.Tensor, cache: str = "default"):
         # gamma mixture representation of Bose-Einstein distribution
         k = torch.arange(1, self.n_dist + 1, device=params.device, dtype=params.dtype).unsqueeze(0)
         weights = 6 / (math.pi**2 * k**2)
@@ -160,7 +161,7 @@ class EquilibriumGammaMixture(GammaMixture):
         gamma = D.Gamma(concentration, rate)
         distribution = D.MixtureSameFamily(mix, gamma)
 
-        self.cache = {
+        self.cache[cache] = {
             "device": params.device,
             "dtype": params.dtype,
             "weights": weights,
@@ -171,6 +172,8 @@ class EquilibriumGammaMixture(GammaMixture):
 
 
 class GeneratorTemperatureScaled(Module):
+    """Wrapper around any generator class that rescales momentum by temperature"""
+
     def __init__(self, generator, temperature):
         super().__init__()
         self.generator = generator
@@ -186,25 +189,25 @@ class GeneratorTemperatureScaled(Module):
     def clear_cache(self):
         self.generator.clear_cache()
 
-    def log_prob(self, y: torch.Tensor):
+    def log_prob(self, y: torch.Tensor, **kwargs):
         z = y / self.temperature
-        log_prob_z = self.generator.log_prob(z)
+        log_prob_z = self.generator.log_prob(z, **kwargs)
         log_prob_y = log_prob_z - math.log(self.temperature)
         return log_prob_y
 
-    def sample(self, nsamples: int):
-        z = self.generator.sample(nsamples)
+    def sample(self, nsamples: int, **kwargs):
+        z = self.generator.sample(nsamples, **kwargs)
         y = z * self.temperature
         return y
 
-    def power_moment(self, power: float):
-        moment_z = self.generator.power_moment(power)
+    def power_moment(self, power: float, **kwargs):
+        moment_z = self.generator.power_moment(power, **kwargs)
         moment_y = self.temperature**power * moment_z
         return moment_y
 
-    def general_moment(self, g_func_y: callable):
+    def general_moment(self, g_func_y: callable, **kwargs):
         def g_func_z(z):
             y = z * self.temperature
             return g_func_y(y)
 
-        return self.generator.general_moment(g_func_z)
+        return self.generator.general_moment(g_func_z, **kwargs)
