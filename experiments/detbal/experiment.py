@@ -171,6 +171,11 @@ class DetailedBalanceExperiment(BaseExperiment):
             std = 0
         LOGGER.info(f"Collision integral = {dev:.2e} +/- {std:.2e}")
 
+        if not self.particles[0].is_boson:
+            LOGGER.info(
+                f"Fermion acceptance rate: {self.particles[0].cache['norm'].mean().item():.4f}"
+            )
+
         if self.cfg.bath.boundary == "minimal":
             penalties = self.bath.get_boundary_condition_minimal()
             loss_boundary, loss_boundary_simple = self.boundary_fn(penalties)
@@ -186,7 +191,9 @@ class DetailedBalanceExperiment(BaseExperiment):
         if self.cfg.save:
             cache_path = os.path.join(self.cfg.run_dir, "states", "cache.json")
             with open(cache_path, "w") as f:
-                json.dump(self.particles[0].get_cache(), f, indent=2)
+                json.dump(self.particles[0].export_cache(), f, indent=2)
+
+        self.bath.clear_cache()
 
     def plot(self):
         plot_path = os.path.join(self.cfg.run_dir, f"plots_{self.cfg.run_idx}")

@@ -96,7 +96,7 @@ class Particle(nn.Module):
 
             self.cache["norm"] = self.generator.general_moment(g_func)
 
-    def get_cache(self):
+    def export_cache(self):
         cache = {}
 
         for i_u, u in enumerate(self.cache["u"].tolist()):
