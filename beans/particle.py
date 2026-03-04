@@ -67,8 +67,6 @@ class Particle(Module):
         self.generator.clear_cache()
 
     def fill_cache(self, u: torch.Tensor, cache: str = "default"):
-        if len(list(self.cache.keys())) > 0:
-            return
         self.cache[cache] = {"u": u}
 
         mass = self.get_mass(cache=cache)
@@ -260,3 +258,7 @@ class Particle(Module):
 def get_x(u: torch.Tensor):
     logx = torch.logit(u)
     return logx.exp()
+
+
+def get_u(x: torch.Tensor):
+    return x / (1 + x)

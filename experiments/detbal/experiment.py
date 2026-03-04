@@ -55,7 +55,7 @@ class DetailedBalanceExperiment(BaseExperiment):
 
         if not self.cfg.bath.boundary_only:
             dev, std, integrand, score = self.bath.get_collision_operator(
-                u, nsamples=self.cfg.training.nsamples
+                nsamples=self.cfg.training.nsamples
             )
             loss_main, loss_main_simple = self.loss_fn(dev, std, integrand=integrand, score=score)
         else:
@@ -166,7 +166,7 @@ class DetailedBalanceExperiment(BaseExperiment):
         u = self.get_u(1)
         self.bath.fill_cache(u)
 
-        dev, std, _, _ = self.bath.get_collision_operator(u, nsamples=self.cfg.evaluation.nsamples)
+        dev, std, _, _ = self.bath.get_collision_operator(nsamples=self.cfg.evaluation.nsamples)
         dev = dev.squeeze(0).cpu().mean().item()
         if std is not None:
             std = std.squeeze(0).cpu().mean().item()
