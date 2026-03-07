@@ -367,7 +367,7 @@ class BaseExperiment:
             self.particles.train()
             t0 = time.time()
             loss = self._step(step)
-            pbar.set_description(f"Loss = {loss:8>.2e}")
+            pbar.set_description(f"Loss = {loss:>10.2e}")
             train_time += time.time() - t0
 
             # validation (and early stopping)

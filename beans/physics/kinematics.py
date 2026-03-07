@@ -3,7 +3,8 @@ import torch
 
 def get_mass(p):
     mass2 = p[..., 0].square() - p[..., 1:].square().sum(dim=-1)
-    return mass2.sqrt()
+    mass = mass2.clamp(min=0).sqrt()
+    return mass
 
 
 def sample_spherical_angles(shape, device=None, dtype=None):

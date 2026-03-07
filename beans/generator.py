@@ -47,8 +47,11 @@ class GammaMixture(Module):
 
         self.cache = {}
 
-    def clear_cache(self):
-        self.cache = {}
+    def clear_cache(self, cache: str | None = None):
+        if cache is None:
+            self.cache = {}
+        else:
+            del self.cache[cache]
 
     def fill_cache(self, params: torch.Tensor, cache: str = "default"):
         params = params.view(*params.shape[:-1], self.n_dist, 3)
@@ -186,8 +189,8 @@ class GeneratorTemperatureScaled(Module):
     def fill_cache(self, *args, **kwargs):
         self.generator.fill_cache(*args, **kwargs)
 
-    def clear_cache(self):
-        self.generator.clear_cache()
+    def clear_cache(self, cache: str | None = None):
+        self.generator.clear_cache(cache=cache)
 
     def log_prob(self, y: torch.Tensor, **kwargs):
         z = y / self.temperature

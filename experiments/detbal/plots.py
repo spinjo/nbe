@@ -48,7 +48,7 @@ def plotter(cfg, plot_path, plot_dict):
                         "mse",
                         "mean_abs",
                         "std",
-                        "loss_boundary",
+                        "loss_boundary_simple",
                         "absdev_eta_density",
                         "absdev_number_density",
                         "absdev_pressure_density",

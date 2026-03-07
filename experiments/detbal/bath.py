@@ -22,8 +22,8 @@ class SingleParticleBath(Bath):
 
         self.mapping = TPropagatorMapping(integration_order=[0], invariant_power=0.7)
 
-    def clear_cache(self):
-        self.particle.clear_cache()
+    def clear_cache(self, cache=None):
+        self.particle.clear_cache(cache=cache)
 
     def fill_cache(self, u, cache="default"):
         self.particle.fill_cache(u, cache=cache)

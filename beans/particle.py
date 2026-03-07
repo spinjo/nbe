@@ -62,9 +62,13 @@ class Particle(Module):
         stat = "Boson" if self.is_boson else "Fermion"
         return f"{stat}(m={self.mass},dofs={self.dofs})"
 
-    def clear_cache(self):
-        self.cache = {}
-        self.generator.clear_cache()
+    def clear_cache(self, cache=None):
+        if cache is None:
+            self.cache = {}
+        else:
+            del self.cache[cache]
+
+        self.generator.clear_cache(cache=cache)
 
     def fill_cache(self, u: torch.Tensor, cache: str = "default"):
         self.cache[cache] = {"u": u}
@@ -256,8 +260,8 @@ class Particle(Module):
 
 
 def get_x(u: torch.Tensor):
-    logx = torch.logit(u)
-    return logx.exp()
+    eps = torch.finfo(u.dtype).eps
+    return u / (1 - u).clamp(min=eps)
 
 
 def get_u(x: torch.Tensor):
