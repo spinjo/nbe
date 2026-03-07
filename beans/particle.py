@@ -2,11 +2,13 @@
 
 import math
 
+import mpmath as mp
 import torch
-from scipy.special import zeta
 from torch.nn import Module
 
 from beans.generator import EquilibriumGammaMixture, GammaMixture, GeneratorTemperatureScaled
+
+mp.mp.dps = 40
 
 
 class Particle(Module):
@@ -22,6 +24,7 @@ class Particle(Module):
         learn_eta: bool = True,
         generator: str = "gamma",
         fermion_sampling_factor: float = 2,
+        log_gate_x_init: float = -10,
         generator_kwargs={},
     ):
         super().__init__()
@@ -35,17 +38,19 @@ class Particle(Module):
         self.learn_eta = learn_eta
         self.fermion_sampling_factor = fermion_sampling_factor
 
-        # equilibrium values for moments (use mass_comoving=0)
-        assert abs(chem_pot) < 1e-5, "Chemical potential boundary conditions not fully implemented"
-        self.eta_density_equi = 1 / 24 if self.is_boson else 1 / 48
-        self.eta_density_equi *= self.dofs * temperature**2
-        self.energy_density_equi = math.pi**2 / 30 if self.is_boson else 7 * math.pi**2 / 240
-        self.energy_density_equi *= self.dofs * temperature**4
-        self.pressure_density_equi = self.energy_density_equi / 3
-        self.number_density_equi = (
-            zeta(3) / (math.pi**2) if self.is_boson else 3 * zeta(3) / (4 * math.pi**2)
+        self.register_parameter(
+            "_log_gate_x", torch.nn.Parameter(torch.tensor(float(log_gate_x_init)))
         )
-        self.number_density_equi *= self.dofs * temperature**3
+
+        def _polylog(order):
+            arg = math.exp(chem_pot / temperature)
+            return polylog(order, arg) if self.is_boson else -polylog(order, -arg)
+
+        # equilibrium moments at x=0, using mass=0
+        self.eta_density_equi = 1 / (4 * math.pi**2) * dofs * temperature**2 * _polylog(2)
+        self.number_density_equi = 1 / math.pi**2 * dofs * temperature**3 * _polylog(3)
+        self.energy_density_equi = 3 / math.pi**2 * dofs * temperature**4 * _polylog(4)
+        self.pressure_density_equi = self.energy_density_equi / 3
 
         if generator == "gamma":
             generator = GammaMixture(**generator_kwargs)
@@ -56,13 +61,17 @@ class Particle(Module):
             raise ValueError(f"Unknown generator type {generator}")
         self.generator = GeneratorTemperatureScaled(generator, temperature)
 
-        out_channels = 1 + generator.num_params
+        out_channels = 2 + generator.num_params
         self.net = net(out_channels=out_channels)
         self.cache = {}
 
     def __repr__(self):
         stat = "Boson" if self.is_boson else "Fermion"
         return f"{stat}(m={self.mass},dofs={self.dofs})"
+
+    @property
+    def gate_x(self):
+        return self._log_gate_x.clamp(min=-30, max=30).exp()
 
     def clear_cache(self, cache=None):
         if cache is None:
@@ -77,16 +86,20 @@ class Particle(Module):
 
         mass = self.get_mass(cache=cache)
         inputs = torch.stack([u, mass], dim=-1)
+        inputs = self.gate_x * inputs
         params = self.net(inputs).squeeze(-1)
 
-        eta_correction = params[..., 0]
-        generator_params = params[..., 1:]
+        eta_params = params[..., :2]
+        generator_params = params[..., 2:]
 
         if self.learn_eta:
-            correction = eta_correction
+            temperature = eta_params[..., 0].exp()
+            chem_pot = eta_params[..., 1]
+            mass = self.get_mass(cache=cache)
+            eta_correction = torch.exp(-(mass + chem_pot) / temperature)
         else:
-            correction = torch.zeros_like(eta_correction)
-        eta_density = self.eta_density_equi * correction.exp()
+            eta_correction = torch.ones_like(eta_params[..., 0])
+        eta_density = self.eta_density_equi * eta_correction
 
         self.cache[cache]["eta_density"] = eta_density
         self.generator.fill_cache(generator_params, cache=cache)
@@ -268,3 +281,9 @@ def get_x(u: torch.Tensor):
 
 def get_u(x: torch.Tensor):
     return x / (1 + x)
+
+
+def polylog(order, z):
+    z = mp.mpf(z)
+    res = mp.polylog(order, z)
+    return float(res)

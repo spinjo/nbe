@@ -6,6 +6,7 @@ dofs: 1
 learn_eta: true
 temperature: 1
 fermion_sampling_factor: 2
+log_gate_x_init: -10
 
 generator: gamma
 
