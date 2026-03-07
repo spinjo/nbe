@@ -12,7 +12,6 @@ from beans.physics.kinematics import (
     spherical_to_cartesian,
     trafo_to_z_axis,
 )
-from beans.utils.utils import monte_carlo_estimate
 
 
 class SingleParticleBath(Bath):
@@ -40,9 +39,7 @@ class SingleParticleBath(Bath):
         ys_in = ys[:2]
         log_prob_in = torch.stack([self.particle.get_log_prob(y) for y in ys_in], dim=-1)
         score_function = log_prob_in.sum(dim=-1)
-
-        integral, std = monte_carlo_estimate(integrand)
-        return integral, std, integrand.detach(), score_function
+        return integrand, score_function
 
     def _sample_phase_space(self, nsamples):
         # generate initial state (in lab frame)

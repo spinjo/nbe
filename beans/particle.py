@@ -17,6 +17,7 @@ class Particle(Module):
         is_boson: bool,
         temperature: float,
         dofs: int = 1,
+        mass0: float = 1,
         chem_pot: float = 0,
         learn_eta: bool = True,
         generator: str = "gamma",
@@ -25,6 +26,7 @@ class Particle(Module):
     ):
         super().__init__()
         self.mass = mass
+        self.mass0 = mass0
         self.is_boson = is_boson
         self.sign = 1 if is_boson else -1
         self.dofs = dofs
@@ -121,7 +123,7 @@ class Particle(Module):
     def get_mass(self, cache: str = "default"):
         u = self.cache[cache]["u"]
         x = get_x(u)
-        return x * self.mass
+        return x * self.mass / self.mass0
 
     def get_energy(self, y: torch.Tensor, cache: str = "default"):
         mass = self.get_mass(cache=cache).unsqueeze(-1)

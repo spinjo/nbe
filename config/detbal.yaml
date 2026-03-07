@@ -3,7 +3,7 @@ exp_name: detbal_debug
 
 bath:
  heteroscedastic: true
- score_baseline: true
+ baseline_alpha: 0.99
  boundary: minimal
  boundary_std: 1e-2
  boundary_only: false
