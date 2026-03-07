@@ -114,6 +114,7 @@ class DetailedBalanceExperiment(BaseExperiment):
         self.bath.clear_cache()
         return loss, loss_simple, metrics
 
+    @torch.no_grad()
     def validate(self, step):
         val_loss = super().validate(step)
 
