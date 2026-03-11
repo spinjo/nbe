@@ -1,0 +1,168 @@
+"""Collision operator for fixed-time systems."""
+
+import math
+
+import torch
+from madspace import TPropagatorMapping
+
+from beans.bath import Bath
+from beans.particle import get_u, get_x
+from beans.physics.kinematics import (
+    get_mass,
+    sample_spherical_angles,
+    spherical_to_cartesian,
+    trafo_to_z_axis,
+)
+
+
+class SingleParticle(Bath):
+    def __init__(self, particle, coupling, mP, mass0):
+        super().__init__()
+        self.particle = particle
+        self.coupling = coupling
+        self.mP = mP
+        self.mass0 = mass0
+
+        self.mapping = TPropagatorMapping(integration_order=[0], invariant_power=0.7)
+
+    def clear_cache(self, cache=None):
+        self.particle.clear_cache(cache=cache)
+
+    def fill_cache(self, u, cache="default"):
+        self.particle.fill_cache(u, cache=cache)
+
+    def get_boltzmann_violation(self, nsamples):
+        y1, _ = self.particle.sample(nsamples=1)
+        df_dx = self.get_df_dx(y1)
+
+        integrand, score_inner, score_outer = self.get_collision_operator(y1, nsamples)
+
+        hubble_x_inv = self.get_hubble_x_inv()
+        integrand = integrand * hubble_x_inv
+
+        violation = df_dx - integrand
+
+        prefactor = self._get_global_prefactor(y1)
+        violation = violation * prefactor
+        return violation, score_inner, score_outer
+
+    @torch.enable_grad()
+    def get_df_dx(self, y1):
+        u = self.particle.cache["default"]["u"].clone()
+        x = get_x(u)
+        x.requires_grad_()
+        u = get_u(x)
+        self.fill_cache(u, cache="df/dx")
+        f = self.particle.get_f(y1, cache="df/dx")
+        f = f.squeeze(dim=-1)
+
+        df_dx = torch.autograd.grad(
+            outputs=f,
+            inputs=x,
+            grad_outputs=torch.ones_like(f),
+            create_graph=True,
+            retain_graph=True,
+            only_inputs=True,
+        )[0]
+        df_dx = df_dx.unsqueeze(-1)
+        return df_dx
+
+    def get_hubble_x_inv(self):
+        # return 1/(x*H), factors of x cancel
+        mP = self.mP / self.mass0
+        grav = 1 / mP**2
+        rho_total = self.particle.get_energy_density().unsqueeze(-1)
+        hubble = (8 * math.pi / 3 * grav * rho_total) ** 0.5
+        return 1 / hubble
+
+    def get_collision_operator(self, y1, nsamples):
+        p, det = self._sample_phase_space(y1, nsamples)
+        Lambda = self._get_Lambda(p)
+        matrix_element = self._get_matrix_element(p)
+        energy_factor = 1 / (2 * self.particle.get_energy(y1))
+        integrand = matrix_element * Lambda * det * energy_factor
+
+        # score function required for extra loss term that ensures correct gradients
+        ys = p[..., 1:].square().sum(dim=-1).sqrt().unbind(dim=-1)
+        ys_inner = ys[1:2]
+        log_prob_inner = torch.stack([self.particle.get_log_prob(y) for y in ys_inner], dim=-1)
+        score_inner = log_prob_inner.sum(dim=-1)
+        score_outer = self.particle.get_log_prob(y1)
+        return integrand, score_inner, score_outer
+
+    def _sample_phase_space(self, y1, nsamples):
+        # generate initial state (in lab frame)
+        y2, log_prob_y2 = self.particle.sample(nsamples=nsamples)
+        phi1, theta1, _ = sample_spherical_angles(y1.shape, y1.device, y1.dtype)
+        phi2, theta2, prob_angles2 = sample_spherical_angles(y2.shape, y2.device, y2.dtype)
+        E1 = self.particle.get_energy(y1)
+        E2 = self.particle.get_energy(y2)
+        p1 = torch.stack([E1, *spherical_to_cartesian(y1, phi1, theta1)], dim=-1)
+        p2 = torch.stack([E2, *spherical_to_cartesian(y2, phi2, theta2)], dim=-1)
+
+        # generate final state (in madevent7 'z-aligned' frame)
+        e_cm = get_mass(p1 + p2)
+        masses = [self.particle.get_mass().unsqueeze(-1).expand(*e_cm.shape)] * 2
+        r1, r2 = torch.rand((*e_cm.shape, 2), device=y1.device).unbind(dim=-1)
+        inputs = [r1, r2, e_cm, *masses]
+        inputs = [x.reshape(-1) for x in inputs]
+        p, det_out = self.mapping.map_forward(inputs)
+        p = torch.stack(p, dim=-2)
+        p = p.view(y1.shape[0], nsamples, 4, 4)
+        det_out = det_out.view(p.shape[0], nsamples)
+        det_out *= (2 * math.pi) ** -2  # madevent7 convention
+
+        # boost from madevent7 'z-aligned' frame back to lab frame
+        _, trafo_inv = trafo_to_z_axis(p1, p2)
+        p_lab = torch.einsum("...ij,...kj->...ki", trafo_inv, p)
+        p_lab[..., 0, :] = p1  # overwrite initial states because madevent7 assumes mass=0
+        p_lab[..., 1, :] = p2
+
+        # collect determinant
+        diff_in2 = y2**2 / ((2 * math.pi) ** 3 * 2 * E2)
+        prob_in2 = log_prob_y2.exp() * prob_angles2
+        det = det_out * diff_in2 / prob_in2
+        torch.cuda.synchronize()  # avoid 'use after free' memory access bug from pytorch/madspace communication
+        return p_lab, det
+
+    def _get_Lambda(self, p):
+        ys = p[..., 1:].square().sum(dim=-1).clamp(min=0).sqrt().unbind(dim=-1)
+        fs = [self.particle.get_f(y) for y in ys]
+        f1, f2, f3, f4 = fs
+
+        sign = self.particle.sign
+        Lambda_pls = f1 * f2 * (1 + sign * f3) * (1 + sign * f4)
+        Lambda_mns = f3 * f4 * (1 + sign * f1) * (1 + sign * f2)
+
+        Lambda = Lambda_pls - Lambda_mns
+        return Lambda
+
+    def _get_global_prefactor(self, y1):
+        # d3y1 differential
+        diff_y1 = y1**2 / (2 * math.pi**2)
+        logprob_y1 = self.particle.get_log_prob(y1)
+        differential = diff_y1 / logprob_y1.exp()
+        return differential
+
+    def _get_matrix_element(self, p):
+        # polarization summed matrix element
+        return self.coupling**2
+
+    def get_boundary_condition_naive(self, nsamples, cache="boundary"):
+        y, _ = self.particle.sample(nsamples=nsamples, cache=cache)
+        Phi = self.particle.get_Phi(y, cache=cache)
+        energy = self.particle.get_energy(y, cache=cache)
+        Phi_expected = (energy - self.particle.chem_pot) / self.particle.temperature
+        violation = Phi / Phi_expected - 1
+        penalties = [violation.mean(dim=-1)]
+        return penalties
+
+    def get_boundary_condition_minimal(self, cache="boundary"):
+        eta_ratio = self.particle.get_eta_density(cache=cache) / self.particle.eta_density_equi
+        number_ratio = (
+            self.particle.get_number_density(cache=cache) / self.particle.number_density_equi
+        )
+        eta_penalty = eta_ratio - 1
+        number_penalty = number_ratio - 1
+        penalties = [eta_penalty, number_penalty]
+        return penalties

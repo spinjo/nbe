@@ -1,0 +1,40 @@
+exp_type: phi4_1
+exp_name: phi4_1_debug
+
+bath:
+ heteroscedastic: true
+ baseline_alpha: 0.99
+ boundary: minimal
+ boundary_std: 1e-2
+ boundary_mdmm: true
+ boundary_mdmm_damping: 1.0
+
+model:
+ coupling: 1.
+ mass: 0.
+ mP: 1
+ mass0: 1
+ dofs: 1
+
+training:
+ batchsize: 20
+ nsamples: 1000
+
+particles:
+ _target_: torch.nn.ModuleList
+ modules:
+  - ${particle0}
+
+evaluation:
+ track_prob: true
+ nsamples: 100000
+ x_points: [0.2,1,5]
+ xrange: [1e-4, 1e2, 100]
+
+plotting:
+ gifs: false
+
+defaults:
+ - particle@particle0
+ - default
+ - _self_
