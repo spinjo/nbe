@@ -71,7 +71,7 @@ class Particle(Module):
 
     @property
     def gate_x(self):
-        return self._log_gate_x.clamp(min=-30, max=30).exp()
+        return self._log_gate_x.exp()
 
     def clear_cache(self, cache=None):
         if cache is None:
@@ -84,19 +84,19 @@ class Particle(Module):
     def fill_cache(self, u: torch.Tensor, cache: str = "default"):
         self.cache[cache] = {"u": u}
 
-        mass = self.get_mass(cache=cache)
-        inputs = torch.stack([u, mass], dim=-1)
-        inputs = self.gate_x * inputs
+        u = u * self.gate_x
+        inputs = u.unsqueeze(-1)
         params = self.net(inputs).squeeze(-1)
 
         eta_params = params[..., :2]
         generator_params = params[..., 2:]
 
         if self.learn_eta:
-            temperature = eta_params[..., 0].exp()
-            chem_pot = eta_params[..., 1]
-            mass = self.get_mass(cache=cache)
-            eta_correction = torch.exp(-(mass + chem_pot) / temperature)
+            # redundant coefficients alpha, beta simplify settling for correct asymptotics
+            alpha = eta_params[..., 0]
+            # beta = eta_params[..., 1].exp()
+            # mass = self.get_mass(cache=cache).clamp(max=5)
+            eta_correction = torch.exp(alpha)  # torch.clamp(alpha - beta * mass, max=5))
         else:
             eta_correction = torch.ones_like(eta_params[..., 0])
         eta_density = self.eta_density_equi * eta_correction
@@ -274,13 +274,13 @@ class Particle(Module):
         return f_bare
 
 
-def get_x(u: torch.Tensor):
+def get_x(u: torch.Tensor, x0: float = 1, p: float = 1):
     eps = torch.finfo(u.dtype).eps
-    return u / (1 - u).clamp(min=eps)
+    return x0 * (u / (1 - u).clamp(min=eps)) ** 1 / p
 
 
-def get_u(x: torch.Tensor):
-    return x / (1 + x)
+def get_u(x: torch.Tensor, x0: float = 1, p: float = 1):
+    return x**p / (x0**p + x**p)
 
 
 def polylog(order, z):

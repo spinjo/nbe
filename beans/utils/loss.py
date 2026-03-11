@@ -23,6 +23,7 @@ class HeteroscedasticLossWithScoreFunction(nn.Module):
         score_inner: torch.Tensor | None = None,
         score_outer: torch.Tensor | None = None,
         eps: float | None = None,
+        no_reduce: bool = False,
     ):
         eps = torch.finfo(delta.dtype).eps if eps is None else eps
 
@@ -78,7 +79,10 @@ class HeteroscedasticLossWithScoreFunction(nn.Module):
             loss_score_outer = 0
 
         loss_full = loss_naive + loss_score_inner + loss_score_outer
-        return loss_full.mean(), loss_naive.mean(), Delta, std
+        if not no_reduce:
+            loss_full = loss_full.mean()
+            loss_naive = loss_naive.mean()
+        return loss_full, loss_naive, Delta, std
 
 
 class MDMMMSELoss(nn.MSELoss):
