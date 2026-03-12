@@ -6,7 +6,6 @@ import torch
 from madspace import TPropagatorMapping
 
 from beans.bath import Bath
-from beans.particle import get_u, get_x
 from beans.physics.kinematics import (
     get_mass,
     sample_spherical_angles,
@@ -28,8 +27,8 @@ class SingleParticle(Bath):
     def clear_cache(self, cache=None):
         self.particle.clear_cache(cache=cache)
 
-    def fill_cache(self, u, cache="default"):
-        self.particle.fill_cache(u, cache=cache)
+    def fill_cache(self, x, cache="default"):
+        self.particle.fill_cache(x, cache=cache)
 
     def get_boltzmann_violation(self, nsamples):
         y1, _ = self.particle.sample(nsamples=1)
@@ -48,11 +47,9 @@ class SingleParticle(Bath):
 
     @torch.enable_grad()
     def get_df_dx(self, y1):
-        u = self.particle.cache["default"]["u"].clone()
-        x = get_x(u)
+        x = self.particle.cache["default"]["x"].clone()
         x.requires_grad_()
-        u = get_u(x)
-        self.fill_cache(u, cache="df/dx")
+        self.fill_cache(x, cache="df/dx")
         f = self.particle.get_f(y1, cache="df/dx")
         f = f.squeeze(dim=-1)
 

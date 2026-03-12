@@ -24,8 +24,8 @@ class SingleParticleBath(Bath):
     def clear_cache(self, cache=None):
         self.particle.clear_cache(cache=cache)
 
-    def fill_cache(self, u, cache="default"):
-        self.particle.fill_cache(u, cache=cache)
+    def fill_cache(self, x, cache="default"):
+        self.particle.fill_cache(x, cache=cache)
 
     def get_collision_operator(self, nsamples):
         p, det = self._sample_phase_space(nsamples)

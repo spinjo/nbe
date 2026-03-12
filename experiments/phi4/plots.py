@@ -58,7 +58,7 @@ def plotter(cfg, plot_path, plot_dict):
     filename = f"{plot_path}/distribution.pdf"
     with PdfPages(filename) as file:
         z = get_z_test().cpu()
-        for key, vals in plot_dict["fixed_u"].items():
+        for key, vals in plot_dict["fixed_x"].items():
             f_learned, f_true = vals["f_learned"], vals["f_true"]
 
             fig, axs = plt.subplots(
@@ -111,7 +111,7 @@ def plotter(cfg, plot_path, plot_dict):
     filename = f"{plot_path}/density.pdf"
     with PdfPages(filename) as file:
         z = get_z_test().cpu()
-        for key, vals in plot_dict["fixed_u"].items():
+        for key, vals in plot_dict["fixed_x"].items():
             prob_learned, prob_true = vals["prob_learned"], vals["prob_true"]
 
             fig, axs = plt.subplots(
@@ -164,7 +164,7 @@ def plotter(cfg, plot_path, plot_dict):
 
     filename = f"{plot_path}/mixture.pdf"
     with PdfPages(filename) as file:
-        for key, vals in plot_dict["fixed_u"].items():
+        for key, vals in plot_dict["fixed_x"].items():
             weights = cfg.particle0.generator_kwargs.n_dist * vals["weights"]
 
             fig, ax = plt.subplots(1, 1, figsize=(5, 4))
@@ -187,7 +187,7 @@ def plotter(cfg, plot_path, plot_dict):
 
     filename = f"{plot_path}/phi_check_log.pdf"
     with PdfPages(filename) as file:
-        for key, vals in plot_dict["fixed_u"].items():
+        for key, vals in plot_dict["fixed_x"].items():
             energy_rel = vals["log_fit"]["energy_rel"]
             Phi_fit = vals["log_fit"]["Phi_fit"]
             Phi_learned = vals["log_fit"]["Phi_learned"]
@@ -256,7 +256,7 @@ def plotter(cfg, plot_path, plot_dict):
 
     filename = f"{plot_path}/phi_check_linear.pdf"
     with PdfPages(filename) as file:
-        for key, vals in plot_dict["fixed_u"].items():
+        for key, vals in plot_dict["fixed_x"].items():
             energy_rel = vals["linear_fit"]["energy_rel"]
             Phi_fit = vals["linear_fit"]["Phi_fit"]
             Phi_learned = vals["linear_fit"]["Phi_learned"]

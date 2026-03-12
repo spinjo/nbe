@@ -50,8 +50,8 @@ class DetailedBalanceExperiment(BaseExperiment):
         super()._init_optimizer(param_groups)
 
     def batch_loss(self):
-        u = self.get_u(self.cfg.training.batchsize)
-        self.bath.fill_cache(u)
+        x = self.get_x(self.cfg.training.batchsize)
+        self.bath.fill_cache(x)
 
         if not self.cfg.bath.boundary_only:
             integrand, score = self.bath.get_collision_operator(nsamples=self.cfg.training.nsamples)
@@ -119,8 +119,8 @@ class DetailedBalanceExperiment(BaseExperiment):
         val_loss = super().validate(step)
 
         if self.cfg.evaluation.track_prob:
-            u = self.get_u(1)
-            self.bath.fill_cache(u)
+            x = self.get_x(1)
+            self.bath.fill_cache(x)
 
             y = get_z_test().to(self.device).unsqueeze(0) * self.particles[0].temperature
             prob_learned = self.particles[0].get_log_prob(y).exp()
@@ -162,8 +162,8 @@ class DetailedBalanceExperiment(BaseExperiment):
     def evaluate(self):
         self.validate(step="final")
 
-        u = self.get_u(1)
-        self.bath.fill_cache(u)
+        x = self.get_x(1)
+        self.bath.fill_cache(x)
 
         integrand, score = self.bath.get_collision_operator(nsamples=self.cfg.evaluation.nsamples)
         _, _, dev, std = self.loss_fn(integrand, score_inner=score)
@@ -241,6 +241,5 @@ class DetailedBalanceExperiment(BaseExperiment):
             metrics[f"lambda_{i}"] = []
         return metrics
 
-    def get_u(self, N):
-        # corresponds to x=-inf
+    def get_x(self, N):
         return torch.zeros(N, device=self.device)

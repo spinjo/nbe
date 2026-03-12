@@ -81,11 +81,11 @@ class Particle(Module):
 
         self.generator.clear_cache(cache=cache)
 
-    def fill_cache(self, u: torch.Tensor, cache: str = "default"):
-        self.cache[cache] = {"u": u}
+    def fill_cache(self, x: torch.Tensor, cache: str = "default"):
+        self.cache[cache] = {"x": x}
 
-        u = u * self.gate_x
-        inputs = u.unsqueeze(-1)
+        x = x * self.gate_x
+        inputs = x.unsqueeze(-1)
         params = self.net(inputs).squeeze(-1)
 
         eta_params = params[..., :2]
@@ -115,27 +115,26 @@ class Particle(Module):
     def export_cache(self, cache: str = "default"):
         cache_export = {}
 
-        for i_u, u in enumerate(self.cache[cache]["u"].tolist()):
-            cache_export_u = {}
-            cache_export_u["eta_density"] = self.cache[cache]["eta_density"][i_u].cpu().item()
+        for i_x, x in enumerate(self.cache[cache]["x"].tolist()):
+            cache_export_x = {}
+            cache_export_x["eta_density"] = self.cache[cache]["eta_density"][i_x].cpu().item()
 
             mixture_list = []
-            _, idx = torch.sort(-self.generator.cache[cache]["weights"][i_u])
-            for i_ev in range(len(self.generator.cache[cache]["weights"][i_u])):
+            _, idx = torch.sort(-self.generator.cache[cache]["weights"][i_x])
+            for i_ev in range(len(self.generator.cache[cache]["weights"][i_x])):
                 mixture_list.append(
                     {
-                        k: self.generator.cache[cache][k][i_u][idx][i_ev].cpu().item()
+                        k: self.generator.cache[cache][k][i_x][idx][i_ev].cpu().item()
                         for k in ["weights", "rate", "concentration"]
                     }
                 )
-            cache_export_u["mixture"] = mixture_list
-            cache_export[f"u={u}"] = cache_export_u
+            cache_export_x["mixture"] = mixture_list
+            cache_export[f"x={x}"] = cache_export_x
 
         return cache_export
 
     def get_mass(self, cache: str = "default"):
-        u = self.cache[cache]["u"]
-        x = get_x(u)
+        x = self.cache[cache]["x"]
         return x * self.mass / self.mass0
 
     def get_energy(self, y: torch.Tensor, cache: str = "default"):

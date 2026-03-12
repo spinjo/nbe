@@ -6,7 +6,6 @@ import os
 
 import torch
 
-from beans.particle import get_u, get_x
 from beans.utils.loss import HeteroscedasticLossWithScoreFunction, MDMMMSELoss
 from experiments.base_experiment import BaseExperiment
 from experiments.logger import LOGGER
@@ -59,11 +58,11 @@ class Phi4SingleExeriment(BaseExperiment):
         super()._init_optimizer(param_groups)
 
     def batch_loss(self):
-        u = self.get_u(self.cfg.training.batchsize)
-        self.bath.fill_cache(u)
+        x = self.get_x(self.cfg.training.batchsize)
+        self.bath.fill_cache(x)
 
-        u_boundary = self.get_u_boundary()
-        self.bath.fill_cache(u_boundary, cache="boundary")
+        x_boundary = self.get_x_boundary()
+        self.bath.fill_cache(x_boundary, cache="boundary")
 
         integrand, score_inner, score_outer = self.bath.get_boltzmann_violation(
             nsamples=self.cfg.training.nsamples
@@ -138,18 +137,18 @@ class Phi4SingleExeriment(BaseExperiment):
         self._eval_print()
         self._eval_xdependence()
 
-        self.results_fixed_u = {}
-        u_boundary = self.get_u_boundary()
-        self._eval_fixed_u("boundary", u_boundary)
+        self.results_fixed_x = {}
+        x_boundary = self.get_x_boundary()
+        self._eval_fixed_x("boundary", x_boundary)
 
-        u_shape = self.get_u_boundary()
+        x_shape = self.get_x_boundary()
         for x in self.cfg.evaluation.x_points:
-            u = get_u(x * torch.ones_like(u_shape))
-            self._eval_fixed_u(f"x={x}", u)
+            x_tensor = x * torch.ones_like(x_shape)
+            self._eval_fixed_x(f"x={x}", x_tensor)
 
     def _eval_print(self):
-        u = self.get_u_boundary(1)
-        self.bath.fill_cache(u)
+        x = self.get_x_boundary(1)
+        self.bath.fill_cache(x)
 
         integrand, score_inner, score_outer = self.bath.get_boltzmann_violation(
             nsamples=self.cfg.evaluation.nsamples
@@ -167,8 +166,8 @@ class Phi4SingleExeriment(BaseExperiment):
                 f"Fermion acceptance rate: {self.particles[0].cache['default']['norm'].mean().item():.4f}"
             )
 
-        u_boundary = self.get_u_boundary()
-        self.bath.fill_cache(u_boundary, cache="boundary")
+        x_boundary = self.get_x_boundary()
+        self.bath.fill_cache(x_boundary, cache="boundary")
         if self.cfg.bath.boundary == "minimal":
             penalties = self.bath.get_boundary_condition_minimal()
             loss_boundary, loss_boundary_simple = self.boundary_fn(penalties)
@@ -194,8 +193,7 @@ class Phi4SingleExeriment(BaseExperiment):
             math.log(self.cfg.evaluation.xrange[1]),
             self.cfg.evaluation.xrange[2],
         ).exp()
-        u = get_u(x)
-        self.bath.fill_cache(u)
+        self.bath.fill_cache(x)
 
         # evaluate moments
         particle = self.particles[0]
@@ -246,8 +244,8 @@ class Phi4SingleExeriment(BaseExperiment):
 
         self.bath.clear_cache()
 
-    def _eval_fixed_u(self, label, u):
-        self.bath.fill_cache(u)
+    def _eval_fixed_x(self, label, x):
+        self.bath.fill_cache(x)
         particle = self.particles[0]
 
         y = get_z_test().to(self.device).unsqueeze(0) * particle.temperature
@@ -271,14 +269,14 @@ class Phi4SingleExeriment(BaseExperiment):
         f_learned = f_learned.cpu()
         f_true = f_true.cpu()
 
-        self.results_fixed_u[label] = {
+        self.results_fixed_x[label] = {
             "prob_learned": prob_learned,
             "prob_true": prob_true,
             "f_learned": f_learned,
             "f_true": f_true,
         }
         for key in ["weights", "concentration", "rate"]:
-            self.results_fixed_u[label][key] = (
+            self.results_fixed_x[label][key] = (
                 particle.generator.cache["default"][key].squeeze().detach().cpu()
             )
 
@@ -301,7 +299,7 @@ class Phi4SingleExeriment(BaseExperiment):
         LOGGER.info(
             f"Log fit ({label}): T={temperature_fit:.4e}, mu={chem_potential_fit:.4e}, wrmse={wrmse:.4e}"
         )
-        self.results_fixed_u[label]["log_fit"] = {
+        self.results_fixed_x[label]["log_fit"] = {
             "energy_rel": energy_rel,
             "Phi_fit": Phi_fit,
             "Phi_learned": Phi_learned,
@@ -323,7 +321,7 @@ class Phi4SingleExeriment(BaseExperiment):
         LOGGER.info(
             f"Linear fit ({label}): T={temperature_fit:.4e}, mu={chem_potential_fit:.4e}, wrmse={wrmse:.4e}"
         )
-        self.results_fixed_u[label]["linear_fit"] = {
+        self.results_fixed_x[label]["linear_fit"] = {
             "energy_rel": energy_rel,
             "Phi_fit": Phi_fit,
             "Phi_learned": Phi_learned,
@@ -346,11 +344,11 @@ class Phi4SingleExeriment(BaseExperiment):
             plot_dict["val_loss"] = self.val_loss
             plot_dict["train_lr"] = self.train_lr
             plot_dict["grad_norm"] = torch.stack(self.grad_norm_train).cpu()
-            plot_dict["fixed_u"] = self.results_fixed_u
+            plot_dict["fixed_x"] = self.results_fixed_x
             plot_dict["train_metrics"] = self.train_metrics
             plot_dict["val_metrics"] = self.val_metrics
             plot_dict["xdependence"] = self.results_xdependence
-            plot_dict["x_many"] = get_x(self.get_u(100000)).detach().cpu()
+            plot_dict["x_many"] = self.get_x(100000).detach().cpu()
             for key, value in self.train_metrics.items():
                 plot_dict[key] = value
         plotter(self.cfg, plot_path, plot_dict)
@@ -380,8 +378,8 @@ class Phi4SingleExeriment(BaseExperiment):
             metrics[f"lambda_{i}"] = []
         return metrics
 
-    def get_u(self, nsamples):
-        return torch.rand(nsamples, device=self.device)
+    def get_x(self, nsamples):
+        return torch.rand(nsamples, device=self.device).exp()
 
-    def get_u_boundary(self, nsamples=1):
+    def get_x_boundary(self, nsamples=1):
         return torch.zeros(nsamples, device=self.device)
