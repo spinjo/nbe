@@ -235,8 +235,9 @@ class DetailedBalanceExperiment(BaseExperiment):
             "mean": [],
             "mean_abs": [],
             "std": [],
-            "efficiency": [],
         }
+        if not self.particles[0].is_boson:
+            metrics["efficiency"] = []
         for i in range(len(self.boundary_fn.lambdas)):
             metrics[f"lambda_{i}"] = []
         return metrics

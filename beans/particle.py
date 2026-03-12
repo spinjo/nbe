@@ -24,7 +24,7 @@ class Particle(Module):
         learn_eta: bool = True,
         generator: str = "gamma",
         fermion_sampling_factor: float = 2,
-        log_gate_x_init: float = -10,
+        scale: float = 1,
         generator_kwargs={},
     ):
         super().__init__()
@@ -38,9 +38,7 @@ class Particle(Module):
         self.learn_eta = learn_eta
         self.fermion_sampling_factor = fermion_sampling_factor
 
-        self.register_parameter(
-            "_log_gate_x", torch.nn.Parameter(torch.tensor(float(log_gate_x_init)))
-        )
+        self.register_parameter("log_scale", torch.nn.Parameter(torch.tensor(math.log(scale))))
 
         def _polylog(order):
             arg = math.exp(chem_pot / temperature)
@@ -69,9 +67,12 @@ class Particle(Module):
         stat = "Boson" if self.is_boson else "Fermion"
         return f"{stat}(m={self.mass},dofs={self.dofs})"
 
-    @property
-    def gate_x(self):
-        return self._log_gate_x.exp()
+    def embed_x(self, x, dlogx=10, dscale=10):
+        # log-tanh compactification h(x) with dh(x)=0 at x=0/x=infty
+        logx = x.clamp(min=math.exp(-dlogx), max=math.exp(dlogx)).log()
+        scale = self.log_scale.clamp(min=-dscale, max=dscale).exp()
+        u = torch.tanh(logx / scale)
+        return u
 
     def clear_cache(self, cache=None):
         if cache is None:
@@ -84,8 +85,8 @@ class Particle(Module):
     def fill_cache(self, x: torch.Tensor, cache: str = "default"):
         self.cache[cache] = {"x": x}
 
-        x = x * self.gate_x
-        inputs = x.unsqueeze(-1)
+        u = self.embed_x(x)
+        inputs = u.unsqueeze(-1)
         params = self.net(inputs).squeeze(-1)
 
         eta_params = params[..., :2]

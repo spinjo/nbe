@@ -117,7 +117,7 @@ class Phi4SingleExeriment(BaseExperiment):
             "mse": dev.square().mean(),
             "mean": dev.mean(),
             "mean_abs": dev.mean().abs(),
-            "gate": particle.gate_x,
+            "scale": particle.log_scale.exp(),
         }
         if not self.particles[0].is_boson:
             metrics["efficiency"] = particle.cache["default"]["norm"].mean()
@@ -371,9 +371,10 @@ class Phi4SingleExeriment(BaseExperiment):
             "mean": [],
             "mean_abs": [],
             "std": [],
-            "efficiency": [],
-            "gate": [],
+            "scale": [],
         }
+        if not self.particles[0].is_boson:
+            metrics["efficiency"] = []
         for i in range(len(self.boundary_fn.lambdas)):
             metrics[f"lambda_{i}"] = []
         return metrics
