@@ -41,8 +41,10 @@ class Particle(Module):
         self.learn_eta = learn_eta
         self.fermion_sampling_factor = fermion_sampling_factor
 
-        self.register_parameter("log_scale", torch.nn.Parameter(torch.tensor(math.log(scale_embed))))
-        self.register_parameter("log_etax_largex", torch.nn.Parameter(torch.tensor(0.)))
+        self.register_parameter(
+            "log_scale", torch.nn.Parameter(torch.tensor(math.log(scale_embed)))
+        )
+        self.register_parameter("log_etax_largex", torch.nn.Parameter(torch.tensor(0.0)))
 
         def _polylog(order):
             arg = math.exp(chem_pot / temperature)
@@ -99,7 +101,7 @@ class Particle(Module):
         if self.learn_eta:
             xrel = (x / self.eta_x0) ** self.eta_power
             Txrel = self.log_etax_largex.exp()
-            asymptotic_correction = Txrel / (Txrel + x * xrel / (1+xrel))
+            asymptotic_correction = Txrel / (Txrel + x * xrel / (1 + xrel))
             alpha = eta_params[..., 0]
             eta_correction = asymptotic_correction * torch.exp(alpha)
         else:

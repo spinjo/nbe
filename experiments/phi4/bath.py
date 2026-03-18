@@ -119,7 +119,9 @@ class SingleParticle(Bath):
         diff_in2 = y2**2 / ((2 * math.pi) ** 3 * 2 * E2)
         prob_in2 = log_prob_y2.exp() * prob_angles2
         det = det_out * diff_in2 / prob_in2
-        torch.cuda.synchronize()  # avoid 'use after free' memory access bug from pytorch/madspace communication
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()  # avoid 'use after free' memory access bug from pytorch/madspace communication
         return p_lab, det
 
     def _get_Lambda(self, p):
