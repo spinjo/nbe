@@ -6,7 +6,7 @@ dofs: 1
 learn_eta: true
 temperature: 1
 fermion_sampling_factor: 2
-scale: 1e3
+scale_embed: 1e3
 
 generator: gamma
 

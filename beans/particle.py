@@ -24,7 +24,9 @@ class Particle(Module):
         learn_eta: bool = True,
         generator: str = "gamma",
         fermion_sampling_factor: float = 2,
-        scale: float = 1,
+        scale_embed: float = 1,
+        eta_x0: float = 1,
+        eta_power: float = 1,
         generator_kwargs={},
     ):
         super().__init__()
@@ -34,11 +36,13 @@ class Particle(Module):
         self.sign = 1 if is_boson else -1
         self.dofs = dofs
         self.temperature = temperature
-        self.chem_pot = chem_pot
+        self.eta_x0 = eta_x0
+        self.eta_power = eta_power
         self.learn_eta = learn_eta
         self.fermion_sampling_factor = fermion_sampling_factor
 
-        self.register_parameter("log_scale", torch.nn.Parameter(torch.tensor(math.log(scale))))
+        self.register_parameter("log_scale", torch.nn.Parameter(torch.tensor(math.log(scale_embed))))
+        self.register_parameter("log_etax_largex", torch.nn.Parameter(torch.tensor(0.)))
 
         def _polylog(order):
             arg = math.exp(chem_pot / temperature)
@@ -93,11 +97,11 @@ class Particle(Module):
         generator_params = params[..., 2:]
 
         if self.learn_eta:
-            # redundant coefficients alpha, beta simplify settling for correct asymptotics
+            xrel = (x / self.eta_x0) ** self.eta_power
+            Txrel = self.log_etax_largex.exp()
+            asymptotic_correction = Txrel / (Txrel + x * xrel / (1+xrel))
             alpha = eta_params[..., 0]
-            # beta = eta_params[..., 1].exp()
-            # mass = self.get_mass(cache=cache).clamp(max=5)
-            eta_correction = torch.exp(alpha)  # torch.clamp(alpha - beta * mass, max=5))
+            eta_correction = asymptotic_correction * torch.exp(alpha)
         else:
             eta_correction = torch.ones_like(eta_params[..., 0])
         eta_density = self.eta_density_equi * eta_correction
