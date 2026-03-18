@@ -7,6 +7,7 @@ import os
 import torch
 
 from beans.utils.loss import HeteroscedasticLossWithScoreFunction, MDMMMSELoss
+from beans.utils.xsampler import Deterministic
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.bath import SingleParticleBath
 from experiments.detbal.plots import get_z_test, plotter
@@ -16,6 +17,7 @@ from experiments.logger import LOGGER
 class DetailedBalanceExperiment(BaseExperiment):
     def init_physics(self):
         self.bath = SingleParticleBath(particle=self.particles[0])
+        self.xsampler = Deterministic(x0=0.0, device=self.device)
 
         self.loss_fn = HeteroscedasticLossWithScoreFunction(
             heteroscedastic=self.cfg.bath.heteroscedastic,
@@ -50,7 +52,7 @@ class DetailedBalanceExperiment(BaseExperiment):
         super()._init_optimizer(param_groups)
 
     def batch_loss(self):
-        x = self.get_x(self.cfg.training.batchsize)
+        x = self.xsampler.sample((self.cfg.training.batchsize,))
         self.bath.fill_cache(x)
 
         if not self.cfg.bath.boundary_only:
@@ -119,7 +121,7 @@ class DetailedBalanceExperiment(BaseExperiment):
         val_loss = super().validate(step)
 
         if self.cfg.evaluation.track_prob:
-            x = self.get_x(1)
+            x = self.xsampler.sample((1,))
             self.bath.fill_cache(x)
 
             y = get_z_test().to(self.device).unsqueeze(0) * self.particles[0].temperature
@@ -162,7 +164,7 @@ class DetailedBalanceExperiment(BaseExperiment):
     def evaluate(self):
         self.validate(step="final")
 
-        x = self.get_x(1)
+        x = self.xsampler.sample((1,))
         self.bath.fill_cache(x)
 
         integrand, score = self.bath.get_collision_operator(nsamples=self.cfg.evaluation.nsamples)
@@ -241,6 +243,3 @@ class DetailedBalanceExperiment(BaseExperiment):
         for i in range(len(self.boundary_fn.lambdas)):
             metrics[f"lambda_{i}"] = []
         return metrics
-
-    def get_x(self, N):
-        return torch.zeros(N, device=self.device)

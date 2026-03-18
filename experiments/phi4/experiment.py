@@ -7,6 +7,7 @@ import os
 import torch
 
 from beans.utils.loss import HeteroscedasticLossWithScoreFunction, MDMMMSELoss
+from beans.utils.xsampler import Deterministic, LogNormal
 from experiments.base_experiment import BaseExperiment
 from experiments.logger import LOGGER
 from experiments.phi4.bath import SingleParticle
@@ -19,6 +20,11 @@ class Phi4SingleExeriment(BaseExperiment):
         self.particles[0].mass = self.cfg.model.mass
         self.particles[0].mass0 = self.cfg.model.mass0
         self.particles[0].dofs = self.cfg.model.dofs
+
+        self.xsampler = LogNormal(
+            x0=self.cfg.model.mass0, s=self.cfg.bath.xsampler_s, device=self.device
+        )
+        self.xsampler_boundary = Deterministic(x0=0.0, device=self.device)
 
         self.bath = SingleParticle(
             particle=self.particles[0],
@@ -58,10 +64,10 @@ class Phi4SingleExeriment(BaseExperiment):
         super()._init_optimizer(param_groups)
 
     def batch_loss(self):
-        x = self.get_x(self.cfg.training.batchsize)
+        x = self.xsampler.sample((self.cfg.training.batchsize,))
         self.bath.fill_cache(x)
 
-        x_boundary = self.get_x_boundary()
+        x_boundary = self.xsampler_boundary.sample((1,))
         self.bath.fill_cache(x_boundary, cache="boundary")
 
         integrand, score_inner, score_outer = self.bath.get_boltzmann_violation(
@@ -138,16 +144,16 @@ class Phi4SingleExeriment(BaseExperiment):
         self._eval_xdependence()
 
         self.results_fixed_x = {}
-        x_boundary = self.get_x_boundary()
+        x_boundary = self.xsampler_boundary.sample((1,))
         self._eval_fixed_x("boundary", x_boundary)
 
-        x_shape = self.get_x_boundary()
+        x_shape = self.xsampler_boundary.sample((1,))
         for x in self.cfg.evaluation.x_points:
             x_tensor = x * torch.ones_like(x_shape)
             self._eval_fixed_x(f"x={x}", x_tensor)
 
     def _eval_print(self):
-        x = self.get_x_boundary(1)
+        x = self.xsampler_boundary.sample((1,))
         self.bath.fill_cache(x)
 
         integrand, score_inner, score_outer = self.bath.get_boltzmann_violation(
@@ -166,7 +172,7 @@ class Phi4SingleExeriment(BaseExperiment):
                 f"Fermion acceptance rate: {self.particles[0].cache['default']['norm'].mean().item():.4f}"
             )
 
-        x_boundary = self.get_x_boundary()
+        x_boundary = self.xsampler_boundary.sample((1,))
         self.bath.fill_cache(x_boundary, cache="boundary")
         if self.cfg.bath.boundary == "minimal":
             penalties = self.bath.get_boundary_condition_minimal()
@@ -348,7 +354,7 @@ class Phi4SingleExeriment(BaseExperiment):
             plot_dict["train_metrics"] = self.train_metrics
             plot_dict["val_metrics"] = self.val_metrics
             plot_dict["xdependence"] = self.results_xdependence
-            plot_dict["x_many"] = self.get_x(100000).detach().cpu()
+            plot_dict["x_many"] = self.xsampler.sample((100000,)).detach().cpu()
             for key, value in self.train_metrics.items():
                 plot_dict[key] = value
         plotter(self.cfg, plot_path, plot_dict)
@@ -378,9 +384,3 @@ class Phi4SingleExeriment(BaseExperiment):
         for i in range(len(self.boundary_fn.lambdas)):
             metrics[f"lambda_{i}"] = []
         return metrics
-
-    def get_x(self, nsamples):
-        return torch.rand(nsamples, device=self.device).exp()
-
-    def get_x_boundary(self, nsamples=1):
-        return torch.zeros(nsamples, device=self.device)

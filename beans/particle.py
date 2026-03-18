@@ -281,15 +281,6 @@ class Particle(Module):
         return f_bare
 
 
-def get_x(u: torch.Tensor, x0: float = 1, p: float = 1):
-    eps = torch.finfo(u.dtype).eps
-    return x0 * (u / (1 - u).clamp(min=eps)) ** 1 / p
-
-
-def get_u(x: torch.Tensor, x0: float = 1, p: float = 1):
-    return x**p / (x0**p + x**p)
-
-
 def polylog(order, z):
     z = mp.mpf(z)
     res = mp.polylog(order, z)
