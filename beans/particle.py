@@ -219,6 +219,22 @@ class Particle(Module):
         self.cache[cache]["number_density"] = number_density
         return number_density
 
+    def get_entropy_density(self, cache: str = "default"):
+        if "entropy_density" in self.cache[cache]:
+            return self.cache[cache]["entropy_density"]
+
+        def g_func(y):
+            double_energy = 2 * self.get_energy(y, cache=cache)
+            f = self.get_f(y, cache=cache)
+            moment = -f.log() + self.sign * (1 + self.sign * f) / f * torch.log(1 + self.sign * f)
+            return moment * double_energy
+
+        entropy_moment = self.generator.general_moment(g_func, cache=cache)
+        eta_density = self.get_eta_density(cache=cache)
+        entropy_density = eta_density * entropy_moment
+        self.cache[cache]["entropy_density"] = entropy_density
+        return entropy_density
+
     def sample(self, nsamples: int, cache: str = "default"):
         if self.is_boson:
             samples = self.generator.sample(nsamples=nsamples, cache=cache)
