@@ -20,6 +20,7 @@ class Phi4SingleExeriment(BaseExperiment):
         self.particles[0].mass = self.cfg.model.mass
         self.particles[0].mass0 = self.cfg.model.mass0
         self.particles[0].dofs = self.cfg.model.dofs
+        self.particles[0].temperature = self.cfg.model.temperature
 
         self.xsampler = LogNormal(
             x0=self.cfg.model.mass0, s=self.cfg.bath.xsampler_s, device=self.device
@@ -207,6 +208,7 @@ class Phi4SingleExeriment(BaseExperiment):
         energy_density = particle.get_energy_density()
         pressure_density = particle.get_pressure_density()
         number_density = particle.get_number_density()
+        entropy_density = particle.get_entropy_density()
         eta_density_rel = (eta_density - particle.eta_density_equi) / particle.eta_density_equi
         energy_density_rel = (
             energy_density - particle.energy_density_equi
@@ -236,6 +238,7 @@ class Phi4SingleExeriment(BaseExperiment):
             "energy_density": energy_density,
             "pressure_density": pressure_density,
             "number_density": number_density,
+            "entropy_density": entropy_density,
             "eta_density_rel": eta_density_rel.abs(),
             "energy_density_rel": energy_density_rel.abs(),
             "pressure_density_rel": pressure_density_rel.abs(),
