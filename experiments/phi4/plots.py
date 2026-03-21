@@ -340,6 +340,11 @@ def plotter(cfg, plot_path, plot_dict):
         vals = plot_dict["xdependence"]
         x = vals["x"]
         xvals = plot_dict["x_many"]
+        bins = np.geomspace(cfg.evaluation.xrange[0], cfg.evaluation.xrange[1], 50)
+        counts, edges = np.histogram(xvals, bins=bins)
+        log_widths = np.diff(np.log(edges))
+        heights = counts / (counts.sum() * log_widths)
+
         for key, val in vals.items():
             if key == "x":
                 continue
@@ -349,9 +354,8 @@ def plotter(cfg, plot_path, plot_dict):
             if key not in ["loss", "dev"]:
                 ax.set_yscale("log")
 
-            bins = np.geomspace(cfg.evaluation.xrange[0], cfg.evaluation.xrange[1], 50)
             axr = ax.twinx()
-            axr.hist(xvals, bins=bins, alpha=0.2, color="r", density=True)
+            axr.bar(edges[:-1], heights, width=np.diff(edges), align="edge", alpha=0.2, color="r")
 
             if len(val.shape) == 1:
                 ax.plot(x, val)

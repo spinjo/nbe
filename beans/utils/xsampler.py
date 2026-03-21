@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.distributions as D
 
@@ -11,8 +13,8 @@ class Deterministic(D.Distribution):
         return self.value.expand(sample_shape)
 
 
-class LogNormal(D.LogNormal):
-    def __init__(self, x0, s, device, n_sigma=3):
+class LogNormal(D.TransformedDistribution):
+    def __init__(self, x0, s, device):
         """
         Parameters
         ----------
@@ -20,14 +22,12 @@ class LogNormal(D.LogNormal):
             Mode of the distribution, must be positive.
             Note: Mean and median are different for log-normal distribution, mode is the most likely value.
         s: float
-            Width of the distribution, must be non-negative. s=0 means deterministic.
+            Width of the distribution in 10-folds. s=0 means deterministic, s=1 means that 67% of the probability mass is within [x0/10, x0*10].
         device: torch.device
             Device to store the parameters on.
-        n_sigma: float
-            Number of standard deviations to consider for the width. Defaults to 3.
         """
         x0 = torch.tensor(x0, device=device)
         s = torch.tensor(s, device=device)
-        std = torch.log(1 + s / n_sigma)
-        mean = torch.log(x0) + std**2
-        super().__init__(mean, std)
+        base = D.Normal(x0.log(), s * math.log(10))
+        transform = torch.distributions.transforms.ExpTransform()
+        super().__init__(base, transform)

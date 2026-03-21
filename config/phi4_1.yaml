@@ -8,7 +8,7 @@ bath:
  boundary_std: 1e-2
  boundary_mdmm: true
  boundary_mdmm_damping: 1.0
- xsampler_s: 1e2
+ xsampler_s: 1.5
 
 model:
  coupling: 1e4

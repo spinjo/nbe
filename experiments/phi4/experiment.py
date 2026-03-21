@@ -354,7 +354,7 @@ class Phi4SingleExeriment(BaseExperiment):
             plot_dict["train_metrics"] = self.train_metrics
             plot_dict["val_metrics"] = self.val_metrics
             plot_dict["xdependence"] = self.results_xdependence
-            plot_dict["x_many"] = self.xsampler.sample((100000,)).detach().cpu()
+            plot_dict["x_many"] = self.xsampler.sample((1000000,)).detach().cpu()
             for key, value in self.train_metrics.items():
                 plot_dict[key] = value
         plotter(self.cfg, plot_path, plot_dict)
