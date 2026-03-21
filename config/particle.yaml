@@ -12,6 +12,7 @@ generator: gamma
 
 generator_kwargs:
  n_dist: 50
+ square_fraction: 0.5
  num_laggauss: 64
  conc_mean: 2
  conc_std: 5

@@ -132,12 +132,20 @@ class Particle(Module):
             cache_export_x["eta_density"] = self.cache[cache]["eta_density"][i_x].cpu().item()
 
             mixture_list = []
-            _, idx = torch.sort(-self.generator.cache[cache]["weights"][i_x])
-            for i_ev in range(len(self.generator.cache[cache]["weights"][i_x])):
+            _, idx_lin = torch.sort(-self.generator.cache[cache]["weights_lin"][i_x])
+            for i_ev in range(len(self.generator.cache[cache]["weights_lin"][i_x])):
                 mixture_list.append(
                     {
-                        k: self.generator.cache[cache][k][i_x][idx][i_ev].cpu().item()
-                        for k in ["weights", "rate", "concentration"]
+                        k: self.generator.cache[cache][k][i_x][idx_lin[i_ev]].cpu().item()
+                        for k in ["weights_lin", "rate_lin", "conc_lin"]
+                    }
+                )
+            _, idx_sq = torch.sort(-self.generator.cache[cache]["weights_sq"][i_x])
+            for i_ev in range(len(self.generator.cache[cache]["weights_sq"][i_x])):
+                mixture_list.append(
+                    {
+                        k: self.generator.cache[cache][k][i_x][idx_sq[i_ev]].cpu().item()
+                        for k in ["weights_sq", "rate_sq", "conc_sq"]
                     }
                 )
             cache_export_x["mixture"] = mixture_list

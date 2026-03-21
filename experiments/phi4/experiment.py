@@ -281,7 +281,7 @@ class Phi4SingleExeriment(BaseExperiment):
             "f_learned": f_learned,
             "f_true": f_true,
         }
-        for key in ["weights", "concentration", "rate"]:
+        for key in ["weights_lin", "conc_lin", "rate_lin", "weights_sq", "conc_sq", "rate_sq"]:
             self.results_fixed_x[label][key] = (
                 particle.generator.cache["default"][key].squeeze().detach().cpu()
             )

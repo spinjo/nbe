@@ -15,6 +15,7 @@ class GammaMixture(Module):
     def __init__(
         self,
         n_dist: int = 50,
+        square_fraction: float = 0.5,
         conc_mean: float = 2,
         conc_std: float = 5,
         rate_mean: float = 1,
@@ -26,6 +27,9 @@ class GammaMixture(Module):
 
         self.num_params = 3 * n_dist
         self.n_dist = n_dist
+        square_mask = torch.ones(n_dist, dtype=torch.bool)
+        square_mask[int(square_fraction * n_dist) :] = False
+        self.register_buffer("square_mask", square_mask)
 
         assert conc_mean > 0
         assert conc_std > 0
@@ -63,16 +67,24 @@ class GammaMixture(Module):
         ) / math.log(2)
         rate = params[..., 1].mul(self.rate_std).exp() * self.rate_mean
 
+        conc_lin = concentration[..., ~self.square_mask]
+        rate_lin = rate[..., ~self.square_mask]
+        conc_sq = concentration[..., self.square_mask]
+        rate_sq = rate[..., self.square_mask].sqrt()
+        gamma = D.Gamma(conc_lin, rate_lin)
+        gamma_square = SquaredGamma(conc_sq, rate_sq)
         mix = D.Categorical(probs=weights)
-        gamma = D.Gamma(concentration, rate)
-        distribution = D.MixtureSameFamily(mix, gamma)
+        distribution = MixtureDifferentFamily(mix, components=[gamma_square, gamma])
 
         self.cache[cache] = {
             "device": params.device,
             "dtype": params.dtype,
-            "weights": weights,
-            "concentration": concentration,
-            "rate": rate,
+            "weights_lin": weights[..., ~self.square_mask],
+            "weights_sq": weights[..., self.square_mask],
+            "conc_lin": conc_lin,
+            "rate_lin": rate_lin,
+            "conc_sq": conc_sq,
+            "rate_sq": rate_sq,
             "distribution": distribution,
         }
 
@@ -93,21 +105,23 @@ class GammaMixture(Module):
         y = y.to(dtype=dtype, device=device).transpose(0, 1)
         return y
 
-    def power_moment(
+    def power_moment(self, power: float, cache: str = "default"):
+        kwargs_lin = [self.cache[cache][k] for k in ["weights_lin", "conc_lin", "rate_lin"]]
+        contribution_lin = self._power_moment(power, *kwargs_lin)
+
+        kwargs_sq = [self.cache[cache][k] for k in ["weights_sq", "conc_sq", "rate_sq"]]
+        contribution_sq = 0.5 * self._power_moment((power - 1) / 2, *kwargs_sq)
+        return contribution_lin + contribution_sq
+
+    def _power_moment(
         self,
         power: float,
-        weights: torch.Tensor = None,
-        conc: torch.Tensor = None,
-        rate: torch.Tensor = None,
-        cache: str = "default",
+        weights: torch.Tensor,
+        conc: torch.Tensor,
+        rate: torch.Tensor,
     ):
         # Evaluate <y^r> with a positive real number r
         # See https://en.wikipedia.org/wiki/Gamma_distribution#Properties
-        if weights is None or conc is None or rate is None:
-            weights, conc, rate = [
-                self.cache[cache][k] for k in ["weights", "concentration", "rate"]
-            ]
-
         moment = (
             weights * rate**-power * torch.lgamma(conc + power).exp() / torch.lgamma(conc).exp()
         )
@@ -115,15 +129,27 @@ class GammaMixture(Module):
         return moment
 
     def general_moment(self, g_func: callable, cache="default"):
+        kwargs_lin = [self.cache[cache][k] for k in ["weights_lin", "conc_lin", "rate_lin"]]
+        contribution_lin = self._general_moment(g_func, *kwargs_lin)
+
+        def g_func_sq(u):
+            z = u.sqrt()
+            return g_func(z) / (2 * z)
+
+        kwargs_sq = [self.cache[cache][k] for k in ["weights_sq", "conc_sq", "rate_sq"]]
+        contribution_sq = self._general_moment(g_func_sq, *kwargs_sq)
+        return contribution_lin + contribution_sq
+
+    def _general_moment(
+        self, g_func: callable, weights: torch.Tensor, conc: torch.Tensor, rate: torch.Tensor
+    ):
         # Evaluate <g(y)> using Gauss-Laguerre quadrature
-        weights, conc, rate = [
-            self.cache[cache][k].unsqueeze(-1) for k in ["weights", "concentration", "rate"]
-        ]
         laggauss_nodes, laggauss_weights = (
             self.laggauss_nodes.to(rate.dtype),
             self.laggauss_weights.to(rate.dtype),
         )
 
+        weights, conc, rate = weights.unsqueeze(-1), conc.unsqueeze(-1), rate.unsqueeze(-1)
         arg = laggauss_nodes / rate
         g_val = g_func(arg.reshape(rate.shape[0], -1))
         g_val = g_val.reshape(arg.shape)
@@ -214,3 +240,51 @@ class GeneratorTemperatureScaled(Module):
             return g_func_y(y)
 
         return self.generator.general_moment(g_func_z, **kwargs)
+
+
+class SquaredGamma(D.TransformedDistribution):
+    def __init__(self, concentration, rate):
+        gamma = D.Gamma(concentration, rate)
+        super().__init__(gamma, D.transforms.PowerTransform(exponent=2))
+
+
+class MixtureDifferentFamily(D.Distribution):
+    def __init__(self, mix, components, validate_args=None):
+        self.mix = mix
+        self.components = components
+        self.num_per_family = [d.batch_shape[-1] for d in components]
+        self.K = sum(self.num_per_family)
+        event_shapes = {d.event_shape for d in components}
+        event_shape = event_shapes.pop()
+        batch_shape = self.mix.batch_shape
+        super().__init__(batch_shape, event_shape, validate_args=validate_args)
+
+        self.log_mix_weights = torch.log_softmax(mix.logits, dim=-1)
+
+    @torch.no_grad()
+    def sample(self, sample_shape):
+        return self._sample(sample_shape)
+
+    def rsample(self, sample_shape):
+        return self._sample(sample_shape)
+
+    def _sample(self, sample_shape):
+        indices = self.mix.sample(sample_shape)
+        all_samples = torch.cat([c.rsample(sample_shape) for c in self.components], dim=-1)
+        idx = indices.unsqueeze(-1)
+        for _ in self.event_shape:
+            idx = idx.unsqueeze(-1)
+        idx = idx.expand_as(all_samples.select(-1, 0).unsqueeze(-1))
+        return all_samples.gather(-1, idx).squeeze(-1)
+
+    def log_prob(self, value):
+        value_expanded = value.unsqueeze(-1)
+        family_log_probs = []
+        for comp in self.components:
+            n = comp.batch_shape[-1]
+            expand_shape = list(value_expanded.shape)
+            expand_shape[-1] = n
+            lp = comp.log_prob(value_expanded.expand(*expand_shape))
+            family_log_probs.append(lp)
+        all_log_probs = torch.cat(family_log_probs, dim=-1)
+        return torch.logsumexp(all_log_probs + self.log_mix_weights, dim=-1)

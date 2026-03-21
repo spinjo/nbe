@@ -165,10 +165,12 @@ def plotter(cfg, plot_path, plot_dict):
     filename = f"{plot_path}/mixture.pdf"
     with PdfPages(filename) as file:
         for key, vals in plot_dict["fixed_x"].items():
-            weights = cfg.particle0.generator_kwargs.n_dist * vals["weights"]
+            weights_lin = cfg.particle0.generator_kwargs.n_dist * vals["weights_lin"]
+            weights_sq = cfg.particle0.generator_kwargs.n_dist * vals["weights_sq"]
 
             fig, ax = plt.subplots(1, 1, figsize=(5, 4))
-            ax.scatter(vals["concentration"], vals["rate"], s=weights, alpha=0.5)
+            ax.scatter(vals["conc_lin"], vals["rate_lin"], s=weights_lin, c="r", alpha=0.5)
+            ax.scatter(vals["conc_sq"], vals["rate_sq"], s=weights_sq, c="b", alpha=0.5)
             ax.set_xlabel(r"$\alpha$")
             ax.set_ylabel(r"$\lambda$")
             ax.set_xlim(0, 5)
