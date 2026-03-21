@@ -25,8 +25,6 @@ class Particle(Module):
         generator: str = "gamma",
         fermion_sampling_factor: float = 2,
         scale_embed: float = 1,
-        eta_mass0: float = 1,
-        eta_power: float = 1,
         generator_kwargs={},
     ):
         super().__init__()
@@ -36,8 +34,6 @@ class Particle(Module):
         self.sign = 1 if is_boson else -1
         self.dofs = dofs
         self.temperature = temperature
-        self.eta_mass0 = eta_mass0
-        self.eta_power = eta_power
         self.learn_eta = learn_eta
         self.fermion_sampling_factor = fermion_sampling_factor
 
@@ -94,23 +90,31 @@ class Particle(Module):
         u = self.embed_x(x)
         inputs = u.unsqueeze(-1)
         params = self.net(inputs).squeeze(-1)
+        assert torch.isfinite(params).all()
 
         eta_params = params[..., :2]
         generator_params = params[..., 2:]
 
+        self.generator.fill_cache(generator_params, cache=cache)
+
         if self.learn_eta:
-            mass = self.get_mass(cache=cache)
-            xrel = (mass / self.eta_mass0) ** self.eta_power
-            Txrel = self.log_etax_largex.exp()
-            asymptotic_correction = Txrel / (Txrel + x * xrel / (1 + xrel))
-            alpha = eta_params[..., 0]
-            eta_correction = asymptotic_correction * torch.exp(alpha)
+            # for fermions, y_over_E is determined based on the bare probability density
+
+            def g_func(y):
+                energy = self.get_energy(y, cache=cache)
+                return 2 * energy
+
+            y_over_E_moment = self.generator.power_moment(1, cache=cache)
+            f_moment = self.generator.general_moment(g_func, cache=cache)
+            y_over_E = y_over_E_moment / f_moment
+            alpha = eta_params[..., 0].clamp(min=-10, max=10)
+            eta_correction = y_over_E * torch.exp(alpha)
         else:
             eta_correction = torch.ones_like(eta_params[..., 0])
         eta_density = self.eta_density_equi * eta_correction
+        assert torch.isfinite(eta_density).all()
 
         self.cache[cache]["eta_density"] = eta_density
-        self.generator.fill_cache(generator_params, cache=cache)
 
         if not self.is_boson:
 
@@ -239,7 +243,7 @@ class Particle(Module):
         if self.is_boson:
             samples = self.generator.sample(nsamples=nsamples, cache=cache)
         else:
-            batchsize = self.cache[cache]["u"].shape[0]
+            batchsize = self.cache[cache]["x"].shape[0]
             buffer_samples = [[] for _ in range(batchsize)]
             while min([sum([x.shape[0] for x in xs]) for xs in buffer_samples]) < nsamples:
                 samples_bare = self.generator.sample(
