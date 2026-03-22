@@ -58,8 +58,7 @@ class SingleParticleBath(Bath):
         r1, r2 = torch.rand((*e_cm.shape, 2), device=y1.device).unbind(dim=-1)
         inputs = [r1, r2, e_cm, *masses]
         inputs = [x.reshape(-1) for x in inputs]
-        p, det_out = self.mapping.map_forward(inputs)
-        p = torch.stack(p, dim=-2)
+        p, det_out = self._madspace_map(inputs, y1.device)
         p = p.view(y1.shape[0], nsamples, 4, 4)
         det_out = det_out.view(p.shape[0], nsamples)
         det_out *= (2 * math.pi) ** -2  # madevent7 convention
@@ -76,10 +75,23 @@ class SingleParticleBath(Bath):
         prob_in1 = log_prob_y1.exp() * prob_angles1
         prob_in2 = log_prob_y2.exp() * prob_angles2
         det = det_out * diff_in1 * diff_in2 / prob_in1 / prob_in2
-
-        if det.device.type == "cuda":
-            torch.cuda.current_stream().synchronize()  # avoid 'use after free' memory access bug from pytorch/madspace communication
         return p_lab, det
+
+    def _madspace_map(self, inputs, device):
+        on_cuda = device.type == "cuda"
+
+        if on_cuda:
+            torch.cuda.synchronize(device)
+        p_list, det = self.mapping.map_forward(inputs)
+        if on_cuda:
+            torch.cuda.synchronize(device)
+
+        p = torch.stack(p_list, dim=-2)
+        det = det.clone()
+
+        if on_cuda:
+            torch.cuda.current_stream(device).synchronize()
+        return p, det
 
     def _get_Lambda(self, p):
         ys = p[..., 1:].square().sum(dim=-1).sqrt().unbind(dim=-1)
