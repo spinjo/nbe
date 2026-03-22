@@ -10,12 +10,13 @@ class HeteroscedasticLossWithScoreFunction(nn.Module):
     - Add score loss term if score is given (for correct gradients when sampling from learned distribution)
     """
 
-    def __init__(self, heteroscedastic: bool = True, baseline_alpha: float = 0):
+    def __init__(self, dtype, heteroscedastic: bool = True, baseline_alpha: float = 0):
         super().__init__()
         self.heteroscedastic = heteroscedastic
         self.baseline_alpha = baseline_alpha
         self.register_buffer("baseline_inner", torch.tensor(0.0))
         self.register_buffer("baseline_outer", torch.tensor(0.0))
+        self.loss_min = math.log(torch.finfo(dtype).eps) if heteroscedastic else 0.0
 
     def forward(
         self,
@@ -35,7 +36,8 @@ class HeteroscedasticLossWithScoreFunction(nn.Module):
             std = std.clamp(min=eps)
 
             # - log prob_normal(Delta|0, std)
-            loss_naive = Delta**2 / (2 * std**2) + std.log()
+            # add constant loss_min to make the loss non-negative
+            loss_naive = Delta**2 / (2 * std**2) + std.log() - self.loss_min
         else:
             loss_naive = Delta**2
 

@@ -44,10 +44,11 @@ def plotter(cfg, plot_path, plot_dict):
                     labels=["train", "val"],
                     logy=key
                     in [
+                        "loss_main_simple",
+                        "loss_boundary_simple",
                         "mse",
                         "mean_abs",
                         "std",
-                        "loss_boundary_simple",
                         "absdev_eta_density",
                         "absdev_number_density",
                         "absdev_pressure_density",
@@ -373,7 +374,7 @@ def plotter(cfg, plot_path, plot_dict):
 
                 fig, ax = plt.subplots()
                 ax.set_xscale("log")
-                if key not in ["loss", "dev", "C", "C/H_x", "fluid_LHS", "fluid_RHS"]:
+                if key not in ["dev", "C", "C/H_x", "fluid_LHS", "fluid_RHS"]:
                     ax.set_yscale("log")
 
                 axr = ax.twinx()

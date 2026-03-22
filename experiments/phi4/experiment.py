@@ -35,9 +35,11 @@ class Phi4SingleExeriment(BaseExperiment):
         )
 
         self.loss_fn = HeteroscedasticLossWithScoreFunction(
+            dtype=self.dtype,
             heteroscedastic=self.cfg.bath.heteroscedastic,
             baseline_alpha=self.cfg.bath.baseline_alpha,
         )
+
         if self.cfg.bath.boundary == "minimal":
             num_lambdas = 2
         elif self.cfg.bath.boundary == "naive":
@@ -221,9 +223,9 @@ class Phi4SingleExeriment(BaseExperiment):
         ) / particle.number_density_equi
 
         # loss evaluation
-        loss, dev, std, fluid_LHS, fluid_RHS = [], [], [], [], []
+        loss_main_simple, dev, std, fluid_LHS, fluid_RHS = [], [], [], [], []
         diagnostics = {"H_x": [], "C": [], "Gamma_pls": [], "Gamma_mns": []}
-        for _ in range(10):
+        for _ in range(100):
             integrand, _, _, diagnostic = self.bath.get_boltzmann_violation(
                 nsamples=self.cfg.training.nsamples, diagnostics=True
             )
@@ -231,14 +233,14 @@ class Phi4SingleExeriment(BaseExperiment):
             fluid_LHS0, fluid_RHS0 = self.bath.get_fluid_violation(
                 nsamples=self.cfg.training.nsamples
             )
-            loss.append(loss_main_simple)
+            loss_main_simple.append(loss_main_simple)
             dev.append(dev0)
             std.append(std0)
             fluid_LHS.append(fluid_LHS0)
             fluid_RHS.append(fluid_RHS0)
             for key, val in diagnostic.items():
                 diagnostics[key].append(val)
-        loss = torch.stack(loss, dim=0).squeeze(dim=-1)
+        loss_main_simple = torch.stack(loss_main_simple, dim=0).squeeze(dim=-1)
         dev = torch.stack(dev, dim=0).squeeze(dim=-1)
         std = torch.stack(std, dim=0).squeeze(dim=-1)
         fluid_LHS = torch.stack(fluid_LHS, dim=0).squeeze(dim=-1)
@@ -273,7 +275,7 @@ class Phi4SingleExeriment(BaseExperiment):
             "fluid_RHS": fluid_RHS,
             "fluid_LHS abs": fluid_LHS.abs(),
             "fluid_RHS abs": fluid_RHS.abs(),
-            "loss": loss,
+            "loss_main_simple": loss_main_simple,
             "dev": dev,
             "absdev": dev.abs(),
             "std": std,
@@ -393,6 +395,10 @@ class Phi4SingleExeriment(BaseExperiment):
 
     def _init_metrics(self):
         metrics = {
+            "loss_main": [],
+            "loss_main_simple": [],
+            "loss_boundary": [],
+            "loss_boundary_simple": [],
             "absdev_eta_density": [],
             "absdev_energy_density": [],
             "absdev_pressure_density": [],
@@ -401,10 +407,6 @@ class Phi4SingleExeriment(BaseExperiment):
             "energy_density": [],
             "pressure_density": [],
             "number_density": [],
-            "loss_main": [],
-            "loss_main_simple": [],
-            "loss_boundary": [],
-            "loss_boundary_simple": [],
             "mse": [],
             "mean": [],
             "mean_abs": [],

@@ -46,6 +46,7 @@ def plotter(cfg, plot_path, plot_dict):
                     labels=["train", "val"],
                     logy=key
                     in [
+                        "loss_main_simple",
                         "mse",
                         "mean_abs",
                         "std",

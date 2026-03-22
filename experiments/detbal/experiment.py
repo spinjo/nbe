@@ -20,6 +20,7 @@ class DetailedBalanceExperiment(BaseExperiment):
         self.xsampler = Deterministic(x0=0.0, device=self.device)
 
         self.loss_fn = HeteroscedasticLossWithScoreFunction(
+            dtype=self.dtype,
             heteroscedastic=self.cfg.bath.heteroscedastic,
             baseline_alpha=self.cfg.bath.baseline_alpha,
         )
@@ -219,6 +220,10 @@ class DetailedBalanceExperiment(BaseExperiment):
 
     def _init_metrics(self):
         metrics = {
+            "loss_main": [],
+            "loss_main_simple": [],
+            "loss_boundary": [],
+            "loss_boundary_simple": [],
             "absdev_eta_density": [],
             "absdev_energy_density": [],
             "absdev_pressure_density": [],
@@ -227,10 +232,6 @@ class DetailedBalanceExperiment(BaseExperiment):
             "energy_density": [],
             "pressure_density": [],
             "number_density": [],
-            "loss_main": [],
-            "loss_main_simple": [],
-            "loss_boundary": [],
-            "loss_boundary_simple": [],
             "mse": [],
             "mean": [],
             "mean_abs": [],
