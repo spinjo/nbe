@@ -1,9 +1,7 @@
-import imageio.v2 as imageio
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from matplotlib.backends.backend_pdf import PdfPages
-from pdf2image import convert_from_path
 
 from experiments.plots import plot_training_metric
 
@@ -339,24 +337,6 @@ def plotter(cfg, plot_path, plot_dict):
                 ax3.set_ylim(1e-7, 1e1)
                 fig.savefig(file, format="pdf")
                 plt.close()
-
-            if cfg.plotting.gifs:
-                for file in [
-                    "distribution",
-                    "density",
-                    "mixture",
-                    "phi_check_log",
-                    "phi_check_linear",
-                ]:
-                    pdf_path = f"{cfg.run_dir}/plots_{cfg.run_idx}/{file}.pdf"
-                    mp4_path = f"{cfg.run_dir}/plots_{cfg.run_idx}/{file}.mp4"
-
-                    images = convert_from_path(pdf_path)
-                    fps = min(10, max(1, len(images) / 10))
-
-                    with imageio.get_writer(mp4_path, fps=fps) as writer:
-                        for im in reversed(images):
-                            writer.append_data(np.asarray(im.convert("RGB")))
 
         filename = f"{plot_path}/xdependence.pdf"
         with PdfPages(filename) as file:

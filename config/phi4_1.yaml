@@ -33,9 +33,6 @@ evaluation:
  x_points: [1e-2, 1e-1, 0.5, 1, 2, 1e1, 1e2]
  xrange: [1e-4, 1e4, 100]
 
-plotting:
- gifs: false
-
 defaults:
  - particle@particle0
  - default
