@@ -71,7 +71,7 @@ class Phi4SingleExeriment(BaseExperiment):
         x_boundary = self.xsampler_boundary.sample((1,))
         self.bath.fill_cache(x_boundary, cache="boundary")
 
-        integrand, score_inner, score_outer = self.bath.get_boltzmann_violation(
+        integrand, score_inner, score_outer, _ = self.bath.get_boltzmann_violation(
             nsamples=self.cfg.training.nsamples
         )
         loss_main, loss_main_simple, dev, std = self.loss_fn(
@@ -157,7 +157,7 @@ class Phi4SingleExeriment(BaseExperiment):
         x = self.xsampler_boundary.sample((1,))
         self.bath.fill_cache(x)
 
-        integrand, score_inner, score_outer = self.bath.get_boltzmann_violation(
+        integrand, score_inner, score_outer, _ = self.bath.get_boltzmann_violation(
             nsamples=self.cfg.evaluation.nsamples
         )
         _, _, dev, std = self.loss_fn(integrand, score_inner=score_inner, score_outer=score_outer)
@@ -222,15 +222,23 @@ class Phi4SingleExeriment(BaseExperiment):
 
         # loss evaluation
         loss, dev, std = [], [], []
-        for _ in range(100):
-            integrand, _, _ = self.bath.get_boltzmann_violation(nsamples=self.cfg.training.nsamples)
+        diagnostics = {"H_x": [], "C": [], "Gamma_pls": [], "Gamma_mns": []}
+        for _ in range(10):
+            integrand, _, _, diagnostic = self.bath.get_boltzmann_violation(
+                nsamples=self.cfg.training.nsamples, diagnostics=True
+            )
             _, loss_main_simple, dev0, std0 = self.loss_fn(integrand, no_reduce=True)
             loss.append(loss_main_simple)
             dev.append(dev0)
             std.append(std0)
+            for key, val in diagnostic.items():
+                diagnostics[key].append(val)
         loss = torch.stack(loss, dim=0).squeeze(dim=-1)
         dev = torch.stack(dev, dim=0).squeeze(dim=-1)
         std = torch.stack(std, dim=0).squeeze(dim=-1)
+        diagnostics = {
+            key: torch.stack(val, dim=0).squeeze(dim=-1) for key, val in diagnostics.items()
+        }
 
         self.results_xdependence = {
             "x": x,
@@ -243,6 +251,15 @@ class Phi4SingleExeriment(BaseExperiment):
             "energy_density_rel": energy_density_rel.abs(),
             "pressure_density_rel": pressure_density_rel.abs(),
             "number_density_rel": number_density_rel.abs(),
+            "H_x": diagnostics["H_x"],
+            "C": diagnostics["C"],
+            "C_abs": diagnostics["C"].abs(),
+            "Gamma_pls": diagnostics["Gamma_pls"],
+            "Gamma_mns": diagnostics["Gamma_mns"],
+            "C/H_x": diagnostics["C"] / diagnostics["H_x"],
+            "C/H_x abs": (diagnostics["C"] / diagnostics["H_x"]).abs(),
+            "Gamma_pls/H_x": diagnostics["Gamma_pls"] / diagnostics["H_x"],
+            "Gamma_mns/H_x": diagnostics["Gamma_mns"] / diagnostics["H_x"],
             "loss": loss,
             "dev": dev,
             "absdev": dev.abs(),

@@ -358,7 +358,7 @@ def plotter(cfg, plot_path, plot_dict):
 
                 fig, ax = plt.subplots()
                 ax.set_xscale("log")
-                if key not in ["loss", "dev"]:
+                if key not in ["loss", "dev", "C", "C/H_x"]:
                     ax.set_yscale("log")
 
                 axr = ax.twinx()
