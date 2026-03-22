@@ -354,7 +354,15 @@ def plotter(cfg, plot_path, plot_dict):
 
                 fig, ax = plt.subplots()
                 ax.set_xscale("log")
-                if key not in ["dev", "C", "C/H_x", "fluid_LHS", "fluid_RHS"]:
+                if key not in [
+                    "dev",
+                    "C",
+                    "C/H_x",
+                    "fluid_LHS",
+                    "fluid_RHS",
+                    "C/Gamma_pls",
+                    "C/Gamma_mns",
+                ]:
                     ax.set_yscale("log")
 
                 axr = ax.twinx()

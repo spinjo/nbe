@@ -61,7 +61,7 @@ class Particle(Module):
             raise ValueError(f"Unknown generator type {generator}")
         self.generator = GeneratorTemperatureScaled(generator, temperature)
 
-        out_channels = 2 + generator.num_params
+        out_channels = 1 + generator.num_params
         self.net = net(out_channels=out_channels)
         self.cache = {}
 
@@ -92,8 +92,8 @@ class Particle(Module):
         params = self.net(inputs).squeeze(-1)
         assert torch.isfinite(params).all()
 
-        eta_params = params[..., :2]
-        generator_params = params[..., 2:]
+        eta_params = params[..., :1]
+        generator_params = params[..., 1:]
 
         self.generator.fill_cache(generator_params, cache=cache)
 
