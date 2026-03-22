@@ -215,8 +215,6 @@ class DetailedBalanceExperiment(BaseExperiment):
             plot_dict["val_tracker"] = self.val_tracker
             plot_dict["train_metrics"] = self.train_metrics
             plot_dict["val_metrics"] = self.val_metrics
-            for key, value in self.train_metrics.items():
-                plot_dict[key] = value
         plotter(self.cfg, plot_path, plot_dict)
 
     def _init_metrics(self):

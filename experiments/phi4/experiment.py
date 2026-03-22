@@ -353,13 +353,12 @@ class Phi4SingleExeriment(BaseExperiment):
             plot_dict["val_loss"] = self.val_loss
             plot_dict["train_lr"] = self.train_lr
             plot_dict["grad_norm"] = torch.stack(self.grad_norm_train).cpu()
-            plot_dict["fixed_x"] = self.results_fixed_x
             plot_dict["train_metrics"] = self.train_metrics
             plot_dict["val_metrics"] = self.val_metrics
+        if self.cfg.evaluate:
+            plot_dict["fixed_x"] = self.results_fixed_x
             plot_dict["xdependence"] = self.results_xdependence
             plot_dict["x_many"] = self.xsampler.sample((1000000,)).detach().cpu()
-            for key, value in self.train_metrics.items():
-                plot_dict[key] = value
         plotter(self.cfg, plot_path, plot_dict)
 
     def _init_metrics(self):
