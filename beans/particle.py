@@ -69,10 +69,10 @@ class Particle(Module):
         stat = "Boson" if self.is_boson else "Fermion"
         return f"{stat}(m={self.mass},dofs={self.dofs})"
 
-    def embed_x(self, x, dlogx=10, dscale=10):
+    def embed_x(self, x, max=10):
         # log-tanh compactification h(x) with dh(x)=0 at x=0/x=infty
-        logx = x.clamp(min=math.exp(-dlogx), max=math.exp(dlogx)).log()
-        scale = self.log_scale.clamp(min=-dscale, max=dscale).exp()
+        logx = x.clamp(min=math.exp(-max), max=math.exp(max)).log()
+        scale = self.log_scale.clamp(min=-max, max=max).exp()
         u = torch.tanh(logx / scale)
         return u
 
@@ -90,10 +90,9 @@ class Particle(Module):
         u = self.embed_x(x)
         inputs = u.unsqueeze(-1)
         params = self.net(inputs).squeeze(-1)
-        assert torch.isfinite(params).all()
-
         eta_params = params[..., :1]
         generator_params = params[..., 1:]
+        assert torch.isfinite(params).all()
 
         self.generator.fill_cache(generator_params, cache=cache)
 
@@ -109,10 +108,10 @@ class Particle(Module):
             y_over_E = y_over_E_moment / f_moment
             alpha = eta_params[..., 0].clamp(min=-10, max=10)
             eta_correction = y_over_E * torch.exp(alpha)
+            assert torch.isfinite(eta_correction).all()
         else:
             eta_correction = torch.ones_like(eta_params[..., 0])
         eta_density = self.eta_density_equi * eta_correction
-        assert torch.isfinite(eta_density).all()
 
         self.cache[cache]["eta_density"] = eta_density
 
@@ -123,6 +122,7 @@ class Particle(Module):
                 return 1 / (1 + f)
 
             self.cache[cache]["norm"] = self.generator.general_moment(g_func, cache=cache)
+            assert torch.isfinite(self.cache[cache]["norm"]).all()
 
     def export_cache(self, cache: str = "default"):
         cache_export = {}
@@ -160,11 +160,13 @@ class Particle(Module):
     def get_energy(self, y: torch.Tensor, cache: str = "default"):
         mass = self.get_mass(cache=cache).unsqueeze(-1)
         energy = (y**2 + mass**2).sqrt()
+        assert torch.isfinite(energy).all()
         return energy
 
     def get_C_eta(self, y: torch.Tensor, cache: str = "default"):
         energy = self.get_energy(y, cache=cache)
         C_eta = 4 * math.pi**2 * energy / (self.dofs * y**2)
+        assert torch.isfinite(C_eta).all()
         return C_eta
 
     def get_eta_density(self, cache: str = "default"):
@@ -191,6 +193,7 @@ class Particle(Module):
 
             y2_moment = self.generator.general_moment(g_func, cache=cache)
             energy_moment = self.cache[cache]["norm"] * self.get_mass(cache) ** 2 + y2_moment
+        assert torch.isfinite(energy_moment).all()
         energy_density = 2 * eta_density_bare * energy_moment
         self.cache[cache]["energy_density"] = energy_density
         return energy_density
@@ -267,6 +270,7 @@ class Particle(Module):
             samples = torch.stack([torch.cat(xs, dim=0)[:nsamples] for xs in buffer_samples], dim=0)
 
         log_probs = self.get_log_prob(samples, cache=cache)
+        assert torch.isfinite(samples).all()
         return samples, log_probs
 
     def get_log_prob(self, y: torch.Tensor, cache: str = "default"):
@@ -278,6 +282,7 @@ class Particle(Module):
             f_bare = self._get_f_bare(y, cache=cache)
             norm = self.cache[cache]["norm"]
             log_prob_full = log_prob - torch.log(1 + f_bare) - norm.log().unsqueeze(-1)
+            assert torch.isfinite(log_prob_full).all()
             return log_prob_full
 
     def get_f(self, y: torch.Tensor, cache: str = "default"):
@@ -285,6 +290,7 @@ class Particle(Module):
         prob = self.get_log_prob(y, cache=cache).exp()
         C_eta = self.get_C_eta(y, cache=cache)
         f = eta_density * prob * C_eta
+        assert torch.isfinite(f).all()
         return f
 
     def get_Phi(self, y: torch.Tensor, cache: str = "default"):

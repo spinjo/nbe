@@ -57,20 +57,22 @@ class GammaMixture(Module):
         else:
             del self.cache[cache]
 
-    def fill_cache(self, params: torch.Tensor, cache: str = "default"):
+    def fill_cache(self, params: torch.Tensor, cache: str = "default", max: float = 20):
         params = params.view(*params.shape[:-1], self.n_dist, 3)
 
         # initialize to Gamma(conc_mean+/-conc_std, rate_mean+/-rate_std)
-        weights = F.softmax(params[..., 0], dim=-1)
-        concentration = 1 + F.softplus(self.conc_std * params[..., 2]) * (
-            self.conc_mean - 1
-        ) / math.log(2)
-        rate = params[..., 1].mul(self.rate_std).exp() * self.rate_mean
+        weights = F.softmax(params[..., 0].clamp(max=max), dim=-1)
+        arg = F.softplus(self.conc_std * params[..., 2].clamp(max=max))
+        concentration = 1 + arg * (self.conc_mean - 1) / math.log(2)
+        rate = params[..., 1].mul(self.rate_std).clamp(max=max).exp() * self.rate_mean
+        assert torch.isfinite(weights).all()
+        assert torch.isfinite(concentration).all()
+        assert torch.isfinite(rate).all()
 
         conc_lin = concentration[..., ~self.square_mask]
         rate_lin = rate[..., ~self.square_mask]
         conc_sq = concentration[..., self.square_mask]
-        rate_sq = rate[..., self.square_mask].sqrt()
+        rate_sq = rate[..., self.square_mask]
         gamma = D.Gamma(conc_lin, rate_lin)
         gamma_square = SquaredGamma(conc_sq, rate_sq)
         mix = D.Categorical(probs=weights)
@@ -91,7 +93,7 @@ class GammaMixture(Module):
     def log_prob(self, y: torch.Tensor, cache: str = "default"):
         distribution = self.cache[cache]["distribution"]
 
-        y = y.clamp(min=self.eps).transpose(0, 1)
+        y = y.transpose(0, 1).clamp(min=self.eps)
         logprob = distribution.log_prob(y)
         logprob = logprob.to(dtype=y.dtype, device=y.device)
         logprob = logprob.transpose(0, 1)
@@ -102,7 +104,7 @@ class GammaMixture(Module):
         device, dtype = self.cache[cache]["device"], self.cache[cache]["dtype"]
 
         y = distribution.sample((nsamples,)).clamp(min=self.eps)
-        y = y.to(dtype=dtype, device=device).transpose(0, 1)
+        y = y.transpose(0, 1).to(dtype=dtype, device=device)
         return y
 
     def power_moment(self, power: float, cache: str = "default"):
@@ -122,9 +124,7 @@ class GammaMixture(Module):
     ):
         # Evaluate <y^r> with a positive real number r
         # See https://en.wikipedia.org/wiki/Gamma_distribution#Properties
-        moment = (
-            weights * rate**-power * torch.lgamma(conc + power).exp() / torch.lgamma(conc).exp()
-        )
+        moment = weights * rate**-power * (torch.lgamma(conc + power) - torch.lgamma(conc)).exp()
         moment = moment.sum(dim=-1)
         return moment
 
@@ -153,13 +153,9 @@ class GammaMixture(Module):
         arg = laggauss_nodes / rate
         g_val = g_func(arg.reshape(rate.shape[0], -1))
         g_val = g_val.reshape(arg.shape)
-        moment = (
-            weights
-            / torch.lgamma(conc).exp()
-            * laggauss_weights
-            * laggauss_nodes.pow(conc - 1)
-            * g_val
-        )
+        prefactor = weights * torch.exp(-torch.lgamma(conc.clamp(min=1e-10)))
+        term = laggauss_weights * laggauss_nodes.pow(conc - 1) * g_val
+        moment = prefactor * term
         moment = moment.sum([-1, -2])
         return moment
 
@@ -167,6 +163,7 @@ class GammaMixture(Module):
 class EquilibriumGammaMixture(GammaMixture):
     """Hard-coded gamma mixture series representation.
     Include tiny learnable correction to avoid complaints from boilerplate code.
+    NOTE: This was added for testing purposes, not actually used.
     """
 
     def __init__(self, n_dist: int = 100, eps_learned: float = 1e-10, **kwargs):
