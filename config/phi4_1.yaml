@@ -8,10 +8,10 @@ bath:
  boundary_std: 1e-2
  boundary_mdmm: true
  boundary_mdmm_damping: 1.0
- xsampler_s: 1.5
+ xsampler_s: 2
 
 model:
- coupling: 1e4
+ coupling: 1e2
  mass: 1
  mP: 1
  mass0: 1
@@ -31,7 +31,7 @@ evaluation:
  track_prob: true
  nsamples: 100000
  x_points: [1e-2, 1e-1, 0.5, 1, 2, 1e1, 1e2]
- xrange: [1e-4, 1e4, 100]
+ xrange: [1e-6, 1e6, 1000]
 
 defaults:
  - particle@particle0
