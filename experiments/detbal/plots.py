@@ -173,13 +173,28 @@ def plotter(cfg, plot_path, plot_dict):
                 weights_sq = cfg.particle0.generator_kwargs.n_dist * vals["weights_sq"]
 
                 fig, ax = plt.subplots(1, 1, figsize=(5, 4))
-                ax.scatter(vals["conc_lin"], vals["rate_lin"], s=weights_lin, c="r", alpha=0.5)
-                ax.scatter(vals["conc_sq"], vals["rate_sq"], s=weights_sq, c="b", alpha=0.5)
+                ax.scatter(
+                    vals["conc_lin"],
+                    vals["rate_lin"],
+                    s=weights_lin,
+                    c="r",
+                    alpha=0.5,
+                    label=r"$\gamma (z|\alpha, \lambda)$ terms",
+                )
+                ax.scatter(
+                    vals["conc_sq"],
+                    vals["rate_sq"],
+                    s=weights_sq,
+                    c="b",
+                    alpha=0.5,
+                    label=r"$\gamma (z^2|\alpha, \lambda)$ terms",
+                )
                 ax.set_xlabel(r"$\alpha$")
                 ax.set_ylabel(r"$\lambda$")
                 ax.set_xlim(0, 5)
                 ax.set_ylim(0, 5)
                 ax.grid()
+                ax.legend(frameon=False, loc=2)
                 ax.text(
                     0.95,
                     0.95,
