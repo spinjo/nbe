@@ -221,21 +221,28 @@ class Phi4SingleExeriment(BaseExperiment):
         ) / particle.number_density_equi
 
         # loss evaluation
-        loss, dev, std = [], [], []
+        loss, dev, std, fluid_LHS, fluid_RHS = [], [], [], [], []
         diagnostics = {"H_x": [], "C": [], "Gamma_pls": [], "Gamma_mns": []}
         for _ in range(10):
             integrand, _, _, diagnostic = self.bath.get_boltzmann_violation(
                 nsamples=self.cfg.training.nsamples, diagnostics=True
             )
             _, loss_main_simple, dev0, std0 = self.loss_fn(integrand, no_reduce=True)
+            fluid_LHS0, fluid_RHS0 = self.bath.get_fluid_violation(
+                nsamples=self.cfg.training.nsamples
+            )
             loss.append(loss_main_simple)
             dev.append(dev0)
             std.append(std0)
+            fluid_LHS.append(fluid_LHS0)
+            fluid_RHS.append(fluid_RHS0)
             for key, val in diagnostic.items():
                 diagnostics[key].append(val)
         loss = torch.stack(loss, dim=0).squeeze(dim=-1)
         dev = torch.stack(dev, dim=0).squeeze(dim=-1)
         std = torch.stack(std, dim=0).squeeze(dim=-1)
+        fluid_LHS = torch.stack(fluid_LHS, dim=0).squeeze(dim=-1)
+        fluid_RHS = torch.stack(fluid_RHS, dim=0).squeeze(dim=-1)
         diagnostics = {
             key: torch.stack(val, dim=0).squeeze(dim=-1) for key, val in diagnostics.items()
         }
@@ -260,6 +267,12 @@ class Phi4SingleExeriment(BaseExperiment):
             "C/H_x abs": (diagnostics["C"] / diagnostics["H_x"]).abs(),
             "Gamma_pls/H_x": diagnostics["Gamma_pls"] / diagnostics["H_x"],
             "Gamma_mns/H_x": diagnostics["Gamma_mns"] / diagnostics["H_x"],
+            "Gamma_pls/C": diagnostics["Gamma_pls"] / diagnostics["C"],
+            "Gamma_mns/C": diagnostics["Gamma_mns"] / diagnostics["C"],
+            "fluid_LHS": fluid_LHS,
+            "fluid_RHS": fluid_RHS,
+            "fluid_LHS abs": fluid_LHS.abs(),
+            "fluid_RHS abs": fluid_RHS.abs(),
             "loss": loss,
             "dev": dev,
             "absdev": dev.abs(),

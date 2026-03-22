@@ -71,7 +71,6 @@ class SingleParticle(Bath):
             grad_outputs=torch.ones_like(f),
             create_graph=True,
             retain_graph=True,
-            only_inputs=True,
         )[0]
         df_dx = df_dx.unsqueeze(-1)
         return df_dx
@@ -173,6 +172,33 @@ class SingleParticle(Bath):
     def _get_matrix_element(self, p):
         # polarization summed matrix element
         return self.coupling**2
+
+    @torch.no_grad()
+    def get_fluid_violation(self, nsamples, cache="default"):
+        # LHS: moments of the distribution function (standard 'fluid equation')
+        x = self.particle.cache[cache]["x"].clone()
+        with torch.enable_grad():
+            x.requires_grad_()
+            self.fill_cache(x, cache="drho/dx")
+            rho = self.particle.get_energy_density(cache="drho/dx")
+            drho_dx = torch.autograd.grad(
+                outputs=rho,
+                inputs=x,
+                grad_outputs=torch.ones_like(rho),
+            )[0]
+        rho = self.particle.get_energy_density(cache=cache)
+        pressure = self.particle.get_pressure_density(cache=cache)
+        fluid_violation = drho_dx - (rho - 3 * pressure) / x
+
+        # RHS: energy density transfer
+        y1, _ = self.particle.sample(nsamples=1, cache=cache)
+        integrand, _, _, _ = self.get_collision_operator(y1, nsamples, cache=cache)
+        hubble_x_inv = self.get_hubble_x_inv(cache=cache)
+        prefactor = self._get_global_prefactor(y1, cache=cache)
+        prefactor2 = self.particle.get_energy(y1, cache=cache)
+        energy_transfer = prefactor * prefactor2 * integrand * hubble_x_inv
+        energy_transfer = energy_transfer.mean(dim=-1, keepdim=True)
+        return fluid_violation, energy_transfer
 
     def get_boundary_condition_naive(self, nsamples, cache="boundary"):
         y, _ = self.particle.sample(nsamples=nsamples, cache=cache)
