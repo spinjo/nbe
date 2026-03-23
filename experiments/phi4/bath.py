@@ -49,6 +49,7 @@ class SingleParticle(Bath):
 
         diagnostics_dict = {}
         if diagnostics:
+            diagnostics_dict["df_dlogx"] = torch.mean(prefactor * df_dlogx, dim=-1, keepdim=True)
             diagnostics_dict["H"] = torch.mean(prefactor * hubble, dim=-1, keepdim=True)
             diagnostics_dict["C"] = torch.mean(prefactor * integrand, dim=-1, keepdim=True)
             diagnostics_dict["Gamma_pls"] = torch.mean(
@@ -79,12 +80,11 @@ class SingleParticle(Bath):
         return df_dlogx
 
     def get_hubble(self, cache="default"):
-        # return 1/(x*H), factors of x cancel
         x = self.particle.cache[cache]["x"].clone().unsqueeze(-1)
-        mP = x / self.mass0 * self.mP
+        mP = self.mass0 * self.mP
         grav = 1 / mP**2
         rho_total = self.particle.get_energy_density(cache).unsqueeze(-1)
-        hubble = (8 * math.pi / 3 * grav * rho_total) ** 0.5
+        hubble = (8 * math.pi / 3 * grav * rho_total) ** 0.5 / x.clamp(min=1e-10)
         return hubble
 
     def get_collision_operator(self, y1, nsamples, cache="default"):
