@@ -357,7 +357,7 @@ def plotter(cfg, plot_path, plot_dict):
                 if key not in [
                     "dev",
                     "C",
-                    "C/H_x",
+                    "C/H",
                     "fluid_LHS",
                     "fluid_RHS",
                     "C/Gamma_pls",
@@ -381,6 +381,7 @@ def plotter(cfg, plot_path, plot_dict):
 
                 ax.set_xlabel(r"$x$")
                 ax.set_ylabel(key)
+                ax.set_xlim(cfg.evaluation.xrange)
                 fig.savefig(file, format="pdf", bbox_inches="tight")
                 plt.close()
 

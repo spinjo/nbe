@@ -26,6 +26,7 @@ class HeteroscedasticLossWithScoreFunction(nn.Module):
         eps: float | None = 1e-10,
         no_reduce: bool = False,
     ):
+        assert torch.isfinite(delta).all()
         eps = torch.finfo(delta.dtype).eps if eps is None else eps
 
         N = delta.shape[-1]

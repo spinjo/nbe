@@ -157,9 +157,9 @@ class Particle(Module):
         x = self.cache[cache]["x"]
         return x * self.mass / self.mass0
 
-    def get_energy(self, y: torch.Tensor, cache: str = "default"):
+    def get_energy(self, y: torch.Tensor, cache: str = "default", min=1e-10):
         mass = self.get_mass(cache=cache).unsqueeze(-1)
-        energy = (y**2 + mass**2).sqrt()
+        energy = (y**2 + mass**2).clamp(min=min).sqrt()
         assert torch.isfinite(energy).all()
         return energy
 

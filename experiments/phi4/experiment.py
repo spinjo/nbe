@@ -224,7 +224,7 @@ class Phi4SingleExeriment(BaseExperiment):
 
         # loss evaluation
         losses_main_simple, dev, std, fluid_LHS, fluid_RHS = [], [], [], [], []
-        diagnostics = {"H_x": [], "C": [], "Gamma_pls": [], "Gamma_mns": []}
+        diagnostics = {"H": [], "C": [], "Gamma_pls": [], "Gamma_mns": []}
         for _ in range(100):
             integrand, _, _, diagnostic = self.bath.get_boltzmann_violation(
                 nsamples=self.cfg.training.nsamples, diagnostics=True
@@ -261,18 +261,18 @@ class Phi4SingleExeriment(BaseExperiment):
             "pressure_density_rel": pressure_density_rel.abs(),
             "number_density_rel": number_density_rel.abs(),
             "H_x": diagnostics["H_x"],
-            "C": diagnostics["C"],
             "C_abs": diagnostics["C"].abs(),
-            "Gamma_pls": diagnostics["Gamma_pls"],
-            "Gamma_mns": diagnostics["Gamma_mns"],
-            "C/H_x": diagnostics["C"] / diagnostics["H_x"],
-            "C/H_x abs": (diagnostics["C"] / diagnostics["H_x"]).abs(),
-            "Gamma_pls/H_x": diagnostics["Gamma_pls"] / diagnostics["H_x"],
-            "Gamma_mns/H_x": diagnostics["Gamma_mns"] / diagnostics["H_x"],
-            "C/Gamma_pls": diagnostics["C"] / diagnostics["Gamma_pls"],
-            "C/Gamma_mns": diagnostics["C"] / diagnostics["Gamma_mns"],
+            "C/H abs": (diagnostics["C"] / diagnostics["H"]).abs(),
             "C/Gamma_pls abs": (diagnostics["C"] / diagnostics["Gamma_pls"]).abs(),
             "C/Gamma_mns abs": (diagnostics["C"] / diagnostics["Gamma_mns"]).abs(),
+            "C": diagnostics["C"],
+            "Gamma_pls": diagnostics["Gamma_pls"],
+            "Gamma_mns": diagnostics["Gamma_mns"],
+            "C/H": diagnostics["C"] / diagnostics["H"],
+            "Gamma_pls/H": diagnostics["Gamma_pls"] / diagnostics["H"],
+            "Gamma_mns/H": diagnostics["Gamma_mns"] / diagnostics["H"],
+            "C/Gamma_pls": diagnostics["C"] / diagnostics["Gamma_pls"],
+            "C/Gamma_mns": diagnostics["C"] / diagnostics["Gamma_mns"],
             "fluid_LHS": fluid_LHS,
             "fluid_RHS": fluid_RHS,
             "fluid_LHS abs": fluid_LHS.abs(),

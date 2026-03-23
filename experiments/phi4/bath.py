@@ -34,19 +34,22 @@ class SingleParticle(Bath):
         y1, _ = self.particle.sample(nsamples=1, cache=cache)
         score_outer = self.particle.get_log_prob(y1, cache=cache)
 
-        df_dx = self.get_df_dx(y1, cache=cache)
+        df_dlogx = self.get_df_dlogx(y1, cache=cache)
+        assert torch.isfinite(df_dlogx).all()
         integrand, score_inner, integrand_pls, integrand_mns = self.get_collision_operator(
             y1, nsamples, cache=cache
         )
-        hubble_x_inv = self.get_hubble_x_inv(cache=cache)
-        violation = df_dx - integrand * hubble_x_inv
+        hubble = self.get_hubble(cache=cache)
+        assert torch.isfinite(hubble).all()
+        violation = df_dlogx - integrand / hubble
 
         prefactor = self._get_global_prefactor(y1, cache=cache)
+        assert torch.isfinite(prefactor).all()
         violation = violation * prefactor
 
         diagnostics_dict = {}
         if diagnostics:
-            diagnostics_dict["H_x"] = torch.mean(prefactor / hubble_x_inv, dim=-1, keepdim=True)
+            diagnostics_dict["H"] = torch.mean(prefactor * hubble, dim=-1, keepdim=True)
             diagnostics_dict["C"] = torch.mean(prefactor * integrand, dim=-1, keepdim=True)
             diagnostics_dict["Gamma_pls"] = torch.mean(
                 prefactor * integrand_pls, dim=-1, keepdim=True
@@ -58,34 +61,36 @@ class SingleParticle(Bath):
         return violation, score_inner, score_outer, diagnostics_dict
 
     @torch.enable_grad()
-    def get_df_dx(self, y1, cache="default"):
-        x = self.particle.cache[cache]["x"].clone()
-        x.requires_grad_()
-        self.fill_cache(x, cache="df/dx")
-        f = self.particle.get_f(y1, cache="df/dx")
+    def get_df_dlogx(self, y1, cache="default"):
+        logx = self.particle.cache[cache]["x"].log()
+        logx.requires_grad_()
+        self.fill_cache(logx.exp(), cache="df/dlogx")
+        f = self.particle.get_f(y1, cache="df/dlogx")
         f = f.squeeze(dim=-1)
 
-        df_dx = torch.autograd.grad(
+        df_dlogx = torch.autograd.grad(
             outputs=f,
-            inputs=x,
+            inputs=logx,
             grad_outputs=torch.ones_like(f),
             create_graph=True,
             retain_graph=True,
         )[0]
-        df_dx = df_dx.unsqueeze(-1)
-        return df_dx
+        df_dlogx = df_dlogx.unsqueeze(-1)
+        return df_dlogx
 
-    def get_hubble_x_inv(self, cache="default"):
+    def get_hubble(self, cache="default"):
         # return 1/(x*H), factors of x cancel
-        mP = self.mP / self.mass0
+        x = self.particle.cache[cache]["x"].clone().unsqueeze(-1)
+        mP = x / self.mass0 * self.mP
         grav = 1 / mP**2
         rho_total = self.particle.get_energy_density(cache).unsqueeze(-1)
         hubble = (8 * math.pi / 3 * grav * rho_total) ** 0.5
-        return 1 / hubble
+        return hubble
 
     def get_collision_operator(self, y1, nsamples, cache="default"):
         p, det = self._sample_phase_space(y1, nsamples, cache=cache)
         Lambda, Lambda_pls, Lambda_mns = self._get_Lambda(p, cache=cache)
+        assert torch.isfinite(Lambda).all()
         matrix_element = self._get_matrix_element(p)
         energy_factor = 1 / (2 * self.particle.get_energy(y1, cache=cache))
         integrand = matrix_element * Lambda * det * energy_factor
@@ -176,27 +181,27 @@ class SingleParticle(Bath):
     @torch.no_grad()
     def get_fluid_violation(self, nsamples, cache="default"):
         # LHS: moments of the distribution function (standard 'fluid equation')
-        x = self.particle.cache[cache]["x"].clone()
+        logx = self.particle.cache[cache]["x"].log()
         with torch.enable_grad():
-            x.requires_grad_()
-            self.fill_cache(x, cache="drho/dx")
-            rho = self.particle.get_energy_density(cache="drho/dx")
-            drho_dx = torch.autograd.grad(
+            logx.requires_grad_()
+            self.fill_cache(logx, cache="drho/dlogx")
+            rho = self.particle.get_energy_density(cache="drho/dlogx")
+            drho_dlogx = torch.autograd.grad(
                 outputs=rho,
-                inputs=x,
+                inputs=logx,
                 grad_outputs=torch.ones_like(rho),
             )[0]
         rho = self.particle.get_energy_density(cache=cache)
         pressure = self.particle.get_pressure_density(cache=cache)
-        fluid_violation = drho_dx - (rho - 3 * pressure) / x
+        fluid_violation = drho_dlogx - (rho - 3 * pressure)
 
         # RHS: energy density transfer
         y1, _ = self.particle.sample(nsamples=1, cache=cache)
         integrand, _, _, _ = self.get_collision_operator(y1, nsamples, cache=cache)
-        hubble_x_inv = self.get_hubble_x_inv(cache=cache)
+        hubble = self.get_hubble(cache=cache)
         prefactor = self._get_global_prefactor(y1, cache=cache)
         prefactor2 = self.particle.get_energy(y1, cache=cache)
-        energy_transfer = prefactor * prefactor2 * integrand * hubble_x_inv
+        energy_transfer = prefactor * prefactor2 * integrand / hubble
         energy_transfer = energy_transfer.mean(dim=-1, keepdim=True)
         return fluid_violation, energy_transfer
 
