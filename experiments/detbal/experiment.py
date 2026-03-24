@@ -82,17 +82,17 @@ class DetailedBalanceExperiment(BaseExperiment):
 
         particle = self.particles[0]
         eta_density = (
-            particle.get_eta_density() - particle.eta_density_equi
-        ) / particle.eta_density_equi
+            particle.get_eta_density() - particle.eta_density_equi()
+        ) / particle.eta_density_equi()
         energy_density = (
-            particle.get_energy_density() - particle.energy_density_equi
-        ) / particle.energy_density_equi
+            particle.get_energy_density() - particle.energy_density_equi()
+        ) / particle.energy_density_equi()
         pressure_density = (
-            particle.get_pressure_density() - particle.pressure_density_equi
-        ) / particle.pressure_density_equi
+            particle.get_pressure_density() - particle.pressure_density_equi()
+        ) / particle.pressure_density_equi()
         number_density = (
-            particle.get_number_density() - particle.number_density_equi
-        ) / particle.number_density_equi
+            particle.get_number_density() - particle.number_density_equi()
+        ) / particle.number_density_equi()
 
         metrics = {
             "absdev_eta_density": eta_density.abs().mean(),
@@ -135,7 +135,7 @@ class DetailedBalanceExperiment(BaseExperiment):
 
             z = y / self.particles[0].temperature
             f_true = 1 / (z.exp() - self.particles[0].sign * 1)
-            eta_true = self.particles[0].eta_density_equi
+            eta_true = self.particles[0].eta_density_equi()
             prob_true = (
                 self.particles[0].dofs
                 * y**2

@@ -91,7 +91,7 @@ class SingleParticle(Bath):
         p, det = self._sample_phase_space(y1, nsamples, cache=cache)
         Lambda, Lambda_pls, Lambda_mns = self._get_Lambda(p, cache=cache)
         assert torch.isfinite(Lambda).all()
-        matrix_element = self._get_matrix_element(p)
+        matrix_element = self._get_matrix_element(p, cache=cache)
         energy_factor = 1 / (2 * self.particle.get_energy(y1, cache=cache))
         integrand = matrix_element * Lambda * det * energy_factor
         integrand_pls = matrix_element * Lambda_pls * det * energy_factor
@@ -174,7 +174,7 @@ class SingleParticle(Bath):
         differential = diff_y1 / logprob_y1.exp()
         return differential
 
-    def _get_matrix_element(self, p):
+    def _get_matrix_element(self, p, cache: str = "default"):
         # polarization summed matrix element
         return self.coupling**2
 
@@ -215,10 +215,12 @@ class SingleParticle(Bath):
         return penalties
 
     def get_boundary_condition_minimal(self, cache="boundary"):
-        eta_ratio = self.particle.get_eta_density(cache=cache) / self.particle.eta_density_equi
-        number_ratio = (
-            self.particle.get_number_density(cache=cache) / self.particle.number_density_equi
+        eta_ratio = self.particle.get_eta_density(cache=cache) / self.particle.eta_density_equi(
+            cache=cache
         )
+        number_ratio = self.particle.get_number_density(
+            cache=cache
+        ) / self.particle.number_density_equi(cache=cache)
         eta_penalty = eta_ratio - 1
         number_penalty = number_ratio - 1
         penalties = [eta_penalty, number_penalty]

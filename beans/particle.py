@@ -50,7 +50,7 @@ class Particle(Module):
             return polylog(order, arg) if is_boson else -polylog(order, -arg)
 
         # equilibrium moments at x=0, using mass=0
-        self.number_density_equi = (
+        self._number_density_equi = (
             1 / math.pi**2 * dofs * temperature**3 * _polylog(3)
         )  # truely constant
         self._eta_density_equi = 1 / (4 * math.pi**2) * dofs * temperature**2 * _polylog(2)
@@ -82,17 +82,17 @@ class Particle(Module):
     def temperature(self):
         return self._temperature
 
-    @property
+    def number_density_equi(self, cache: str = "default"):
+        return self._number_density_equi
+
     def eta_density_equi(self, cache: str = "default"):
         y_over_E = self.cache[cache]["y_over_E"]
         return self._eta_density_equi * y_over_E
 
-    @property
     def energy_density_equi(self, cache: str = "default"):
         y_over_E = self.cache[cache]["y_over_E"]
         return self._energy_density_equi / y_over_E
 
-    @property
     def pressure_density_equi(self, cache: str = "default"):
         y_over_E = self.cache[cache]["y_over_E"]
         return self._pressure_density_equi * y_over_E
@@ -133,7 +133,7 @@ class Particle(Module):
 
         def g_func(y):
             energy = self.get_energy(y, cache=cache)
-            return 2 * energy
+            return energy
 
         # for fermions, y_over_E is determined based on the bare probability density
         y_over_E_moment = self.generator.power_moment(1, cache=cache)
@@ -147,7 +147,7 @@ class Particle(Module):
             assert torch.isfinite(eta_correction).all()
         else:
             eta_correction = torch.ones_like(eta_params[..., 0])
-        eta_density = self.eta_density_equi * y_over_E * eta_correction
+        eta_density = self.eta_density_equi(cache) * eta_correction
 
         self.cache[cache]["eta_density"] = eta_density
 
