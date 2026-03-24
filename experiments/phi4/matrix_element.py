@@ -1,0 +1,158 @@
+import torch
+
+
+def get_M2_NLO(momenta, self_coupling, particle_a, cache: str = "default"):
+    mu2 = particle_a.get_mass(cache).square().unsqueeze(-1)
+    M_LO = -self_coupling
+
+    p1, p2, p3, p4 = momenta.unbind(dim=-2)
+    s_real, _ = master_NLO(particle_a, particle_a, p1 + p2, mu2, cache)
+    t_real, _ = master_NLO(particle_a, particle_a, p1 - p3, mu2, cache)
+    u_real, _ = master_NLO(particle_a, particle_a, p1 - p4, mu2, cache)
+    ReM_NLO = self_coupling**2 / 2 * (s_real + t_real + u_real)
+
+    M2_NLO = 2 * M_LO * ReM_NLO
+    assert torch.isfinite(M2_NLO).all()
+    return M2_NLO
+
+
+def master_NLO(particle_a, particle_b, P, mu2, cache: str = "default"):
+    ma = particle_a.get_mass(cache).unsqueeze(-1)
+    mb = particle_b.get_mass(cache).unsqueeze(-1)
+    P0 = P[..., 0]
+    Pabs = P[..., 1:].norm(dim=-1)
+    P2 = P0**2 - Pabs**2
+    B0_real, B0_imaginary = B0_onshell(P2, ma, mb, mu2)
+    cut1_real, cut1_imaginary = master_cut1(particle_a, particle_b, Pabs, P0, cache)
+    # TODO: cut2 imaginary contribution
+    real = 1 / (16 * torch.pi**2) * B0_real + cut1_real
+    imaginary = 1 / (16 * torch.pi**2) * B0_imaginary + cut1_imaginary
+    assert torch.isfinite(real).all()
+    assert torch.isfinite(imaginary).all()
+    return real, imaginary
+
+
+def B0_onshell(P2, ma, mb, mu2):
+    real, imaginary = B0_MSbar(P2, ma, mb, mu2)
+    real = real - B0_MSbar_zeroP2(ma, mb, mu2)
+    return real, imaginary
+
+
+def B0_MSbar_zeroP2(ma, mb, mu2, eps=1e-6):
+    equal_mask = (ma - mb).abs() / (ma + mb) < eps
+    numerator = torch.xlogy(mb**2, mb**2 / mu2) - torch.xlogy(ma**2, ma**2 / mu2)
+    denom = torch.where(equal_mask, torch.ones_like(numerator), mb**2 - ma**2)
+    real = 1 - numerator / denom
+    real = torch.where(equal_mask, -torch.log(ma**2 / mu2), real)
+    assert torch.isfinite(real).all()
+    return real
+
+
+def B0_MSbar(P2, ma, mb, mu2, eps=1e-50):
+    lmbda = (P2 - (ma + mb) ** 2) * (P2 - (ma - mb) ** 2)
+
+    def real_lmbda_ge0(lmbda):
+        term1 = 2 - torch.log(P2.abs().clamp(min=eps) / mu2)
+        lmbda = lmbda.clamp(min=0)
+        xpls = (P2 + ma**2 - mb**2 + lmbda.sqrt()) / (2 * P2)
+        xmns = (P2 + ma**2 - mb**2 - lmbda.sqrt()) / (2 * P2)
+
+        def term(x):
+            result = torch.xlogy(1 - x, (1 - x).abs()) - torch.xlogy(x, x.abs())
+            return -result
+
+        result = term1 + term(xpls) + term(xmns)
+        assert torch.isfinite(result).all()
+        return result
+
+    def real_lmbda_le0(lmbda):
+        alpha = (P2 + ma**2 - mb**2) / (2 * P2)
+        term1 = 2 - (1 - alpha) * torch.log(mb**2 / mu2) - alpha * torch.log(ma**2 / mu2)
+        sqrt_minus_lmbda = (-lmbda).clamp(min=0).sqrt()
+        term2 = -sqrt_minus_lmbda / P2 * torch.atan2(sqrt_minus_lmbda, ma**2 + mb**2 - P2)
+        result = term1 + term2
+        return result
+
+    real = torch.where(lmbda >= 0, real_lmbda_ge0(lmbda), real_lmbda_le0(lmbda))
+    imaginary = torch.where(
+        P2 > (ma + mb) ** 2, torch.pi * lmbda.clamp(min=0).sqrt() / P2, torch.zeros_like(P2)
+    )
+    assert torch.isfinite(real).all()
+    assert torch.isfinite(imaginary).all()
+    return real, imaginary
+
+
+def master_cut1_signed(
+    particle_a, particle_b, Pabs, P0, cache: str = "default", eps=1e-50, tr=1e-6
+):
+    prefactor = 1 / (16 * torch.pi**2 * Pabs.clamp(min=eps))
+    P0, Pabs = P0.unsqueeze(-1), Pabs.unsqueeze(-1)
+    P2 = P0**2 - Pabs**2
+    ma = particle_a.get_mass(cache).unsqueeze(-1).unsqueeze(-1)
+    mb = particle_b.get_mass(cache).unsqueeze(-1).unsqueeze(-1)
+    alpha = P2 + ma**2 - mb**2
+    small_P = Pabs < tr * P0.abs()
+
+    def integrand_real(k):
+        omega = particle_a.get_energy(k.flatten(start_dim=1), cache).reshape(k.shape)
+        B = 2 * k * Pabs
+        B2 = B**2
+        ApAm = alpha**2 - 4 * omega**2 * P0**2
+        two_alpha_B = 2 * alpha * B
+        N = ApAm + two_alpha_B + B2
+        D = ApAm - two_alpha_B + B2
+
+        # default: seperate logs (good except for N=D)
+        log_ratio = torch.log(N.abs().clamp(min=eps)) - torch.log(D.abs().clamp(min=eps))
+
+        # if |N/D-1| is small, use log1p
+        D_safe = torch.where(D.abs() > eps, D, torch.ones_like(D))
+        log1p_arg = (4 * alpha * B) / D_safe
+        use_log1p = (log1p_arg.abs() < 0.5) & (D.abs() > eps)
+        log_ratio = torch.where(use_log1p, torch.log1p(log1p_arg), log_ratio)
+
+        normal = k / omega * log_ratio
+
+        # special treatment for |P| -> 0
+        ApAm_safe = torch.where(ApAm.abs() > eps, ApAm, torch.ones_like(ApAm) * eps)
+        limit_inner = 8 * alpha * k**2 * Pabs.clamp(min=eps) / (omega * ApAm_safe)
+
+        result = torch.where(small_P, limit_inner, normal)
+        assert torch.isfinite(result).all()
+        return result
+
+    def integrand_imaginary(k):
+        omega = particle_a.get_energy(k.flatten(start_dim=1), cache).reshape(k.shape)
+
+        B_sq = 4 * k**2 * Pabs**2
+        A_plus = alpha - 2 * omega * P0
+        A_minus = alpha + 2 * omega * P0
+
+        theta_plus = (B_sq > A_plus**2).to(k.dtype)
+        theta_minus = (B_sq > A_minus**2).to(k.dtype)
+
+        result = -torch.pi * k / omega * (theta_plus + theta_minus)
+
+        result = torch.where(small_P, torch.zeros_like(result), result)
+        assert torch.isfinite(result).all()
+        return result
+
+    kwargs = {"cache": cache, "arg_shape": Pabs.shape[1:-1], "num_laggauss": 16}
+    real_integral = particle_a.generator.general_moment(integrand_real, **kwargs)
+    imaginary_integral = particle_a.generator.general_moment(integrand_imaginary, **kwargs)
+    real = prefactor * real_integral
+    imaginary = prefactor * imaginary_integral
+    assert torch.isfinite(real).all()
+    assert torch.isfinite(imaginary).all()
+    return real, imaginary
+
+
+def master_cut1(particle_a, particle_b, *args, **kwargs):
+    # return 0,0
+    real_1, imaginary_1 = master_cut1_signed(particle_a, particle_b, *args, **kwargs)
+    real_2, imaginary_2 = master_cut1_signed(particle_b, particle_a, *args, **kwargs)
+    real = real_1 + real_2
+    imaginary = imaginary_1 + imaginary_2
+    assert torch.isfinite(real).all()
+    assert torch.isfinite(imaginary).all()
+    return real, imaginary

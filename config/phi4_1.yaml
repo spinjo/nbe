@@ -17,6 +17,7 @@ model:
  mass0: 1
  temperature: 1
  dofs: 1
+ include_NLO: false
 
 training:
  batchsize: 20

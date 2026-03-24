@@ -12,15 +12,17 @@ from beans.physics.kinematics import (
     spherical_to_cartesian,
     trafo_to_z_axis,
 )
+from experiments.phi4.matrix_element import get_M2_NLO
 
 
 class SingleParticle(Bath):
-    def __init__(self, particle, coupling, mP, mass0):
+    def __init__(self, particle, coupling, mP, mass0, include_NLO=False):
         super().__init__()
         self.particle = particle
         self.coupling = coupling
         self.mP = mP
         self.mass0 = mass0
+        self.include_NLO = include_NLO
 
         self.mapping = TPropagatorMapping(integration_order=[0], invariant_power=0.7)
 
@@ -176,7 +178,10 @@ class SingleParticle(Bath):
 
     def _get_matrix_element(self, p, cache: str = "default"):
         # polarization summed matrix element
-        return self.coupling**2
+        M2_LO = self.coupling**2
+        M2_NLO = get_M2_NLO(p, self.coupling, self.particle, cache) if self.include_NLO else 0.0
+        result = M2_LO + M2_NLO
+        return result
 
     @torch.no_grad()
     def get_fluid_violation(self, nsamples, cache="default"):

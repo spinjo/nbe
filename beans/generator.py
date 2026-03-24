@@ -40,16 +40,21 @@ class GammaMixture(Module):
         self.rate_mean = rate_mean
         self.rate_std = rate_std
 
-        assert num_laggauss <= 186, f"num_laggauss={num_laggauss}>186 not supported"
-        laggauss_nodes, laggauss_weights = laggauss(num_laggauss)
-        self.laggauss_nodes = torch.tensor(laggauss_nodes)[None, None, :]
-        self.laggauss_weights = torch.tensor(laggauss_weights)[None, None, :]
-        assert (
-            torch.isfinite(self.laggauss_nodes).all()
-            and torch.isfinite(self.laggauss_weights).all()
-        ), f"Gauss-Laguerre nodes+weights are non-finite for num_laggauss={num_laggauss}"
+        self.laggauss_cache = {}
+        self.num_laggauss = num_laggauss
+        self.load_laggauss(num_laggauss)
 
         self.cache = {}
+
+    def load_laggauss(self, num_laggauss: int):
+        assert num_laggauss <= 186, f"num_laggauss={num_laggauss}>186 not supported"
+        laggauss_nodes, laggauss_weights = laggauss(num_laggauss)
+        laggauss_nodes = torch.tensor(laggauss_nodes)[None, None, :]
+        laggauss_weights = torch.tensor(laggauss_weights)[None, None, :]
+        assert torch.isfinite(laggauss_nodes).all() and torch.isfinite(laggauss_weights).all(), (
+            f"Gauss-Laguerre nodes+weights are non-finite for num_laggauss={num_laggauss}"
+        )
+        self.laggauss_cache[num_laggauss] = [laggauss_nodes, laggauss_weights]
 
     def clear_cache(self, cache: str | None = None):
         if cache is None:
@@ -128,16 +133,16 @@ class GammaMixture(Module):
         moment = moment.sum(dim=-1)
         return moment
 
-    def general_moment(self, g_func: callable, arg_shape=None, cache="default"):
+    def general_moment(self, g_func: callable, cache="default", **kwargs):
         kwargs_lin = [self.cache[cache][k] for k in ["weights_lin", "conc_lin", "rate_lin"]]
-        contribution_lin = self._general_moment(g_func, *kwargs_lin, arg_shape=arg_shape)
+        contribution_lin = self._general_moment(g_func, *kwargs_lin, **kwargs)
 
         def g_func_sq(u):
             z = u.sqrt()
             return g_func(z) / (2 * z)
 
         kwargs_sq = [self.cache[cache][k] for k in ["weights_sq", "conc_sq", "rate_sq"]]
-        contribution_sq = self._general_moment(g_func_sq, *kwargs_sq, arg_shape=arg_shape)
+        contribution_sq = self._general_moment(g_func_sq, *kwargs_sq, **kwargs)
         return contribution_lin + contribution_sq
 
     def _general_moment(
@@ -146,31 +151,29 @@ class GammaMixture(Module):
         weights: torch.Tensor,
         conc: torch.Tensor,
         rate: torch.Tensor,
-        arg_shape=None,
+        arg_shape: torch.Size | None = None,
+        num_laggauss: int | None = None,
     ):
         # Evaluate <g(y)> using Gauss-Laguerre quadrature
-        laggauss_nodes, laggauss_weights = (
-            self.laggauss_nodes.to(rate.dtype),
-            self.laggauss_weights.to(rate.dtype),
-        )
+        num_laggauss = self.num_laggauss if num_laggauss is None else num_laggauss
+        if num_laggauss not in self.laggauss_cache.keys():
+            self.load_laggauss(num_laggauss)
+        lg_nodes, lg_weights = self.laggauss_cache[num_laggauss]
+        lg_nodes, lg_weights = lg_nodes.to(rate.dtype), lg_weights.to(rate.dtype)
 
         arg_shape = () if arg_shape is None else arg_shape
         weights = weights.reshape(weights.shape[0], *[1] * len(arg_shape), weights.shape[-1], 1)
         conc = conc.reshape(conc.shape[0], *[1] * len(arg_shape), conc.shape[-1], 1)
         rate = rate.reshape(rate.shape[0], *[1] * len(arg_shape), rate.shape[-1], 1)
-        laggauss_nodes = laggauss_nodes.reshape(
-            1, *[1] * len(arg_shape), 1, laggauss_nodes.shape[-1]
-        )
-        laggauss_weights = laggauss_weights.reshape(
-            1, *[1] * len(arg_shape), 1, laggauss_weights.shape[-1]
-        )
-        arg = laggauss_nodes / rate
+        lg_nodes = lg_nodes.reshape(1, *[1] * len(arg_shape), 1, lg_nodes.shape[-1])
+        lg_weights = lg_weights.reshape(1, *[1] * len(arg_shape), 1, lg_weights.shape[-1])
+        arg = lg_nodes / rate
 
         g_val = g_func(arg.flatten(start_dim=-2))
         g_val = g_val.reshape(*g_val.shape[:-1], *arg.shape[-2:])
 
-        prefactor = weights * torch.exp(-torch.lgamma(conc.clamp(min=1e-10)))
-        term = laggauss_weights * laggauss_nodes.pow(conc - 1) * g_val
+        prefactor = lg_weights * torch.exp(-torch.lgamma(conc.clamp(min=1e-10)))
+        term = weights * lg_nodes.pow(conc - 1) * g_val
         moment = prefactor * term
         moment = moment.sum([-1, -2])
         return moment
