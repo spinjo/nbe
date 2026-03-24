@@ -28,7 +28,8 @@ particles:
   - ${particle0}
 
 evaluation:
- track_prob: true
+ fixed_x: true
+ xdependence: true
  nsamples: 100000
  x_points: [1e-2, 1e-1, 0.5, 1, 2, 1e1, 1e2]
  xrange: [1e-6, 1e6, 1000]

@@ -16,12 +16,13 @@ from experiments.utils import least_squares_linear_fit
 
 
 class Phi4SingleExeriment(BaseExperiment):
-    def init_physics(self):
-        self.particles[0].mass = self.cfg.model.mass
-        self.particles[0].mass0 = self.cfg.model.mass0
-        self.particles[0].dofs = self.cfg.model.dofs
-        self.particles[0].temperature = self.cfg.model.temperature
+    def init_physics_pre(self):
+        self.cfg.particles.modules[0].mass = self.cfg.model.mass
+        self.cfg.particles.modules[0].mass0 = self.cfg.model.mass0
+        self.cfg.particles.modules[0].dofs = self.cfg.model.dofs
+        self.cfg.particles.modules[0].temperature = self.cfg.model.temperature
 
+    def init_physics_post(self):
         self.xsampler = LogNormal(
             x0=self.cfg.model.mass0, s=self.cfg.bath.xsampler_s, device=self.device
         )
@@ -144,16 +145,18 @@ class Phi4SingleExeriment(BaseExperiment):
     @torch.no_grad()
     def evaluate(self):
         self._eval_print()
-        self._eval_xdependence()
+        if self.cfg.evaluation.xdependence:
+            self._eval_xdependence()
 
-        self.results_fixed_x = {}
-        x_boundary = self.xsampler_boundary.sample((1,))
-        self._eval_fixed_x("boundary", x_boundary)
+        if self.cfg.evaluation.fixed_x:
+            self.results_fixed_x = {}
+            x_boundary = self.xsampler_boundary.sample((1,))
+            self._eval_fixed_x("boundary", x_boundary)
 
-        x_shape = self.xsampler_boundary.sample((1,))
-        for x in self.cfg.evaluation.x_points:
-            x_tensor = x * torch.ones_like(x_shape)
-            self._eval_fixed_x(f"x={x}", x_tensor)
+            x_shape = self.xsampler_boundary.sample((1,))
+            for x in self.cfg.evaluation.x_points:
+                x_tensor = x * torch.ones_like(x_shape)
+                self._eval_fixed_x(f"x={x}", x_tensor)
 
     def _eval_print(self):
         LOGGER.info("Evaluating printable quantities...")
@@ -296,20 +299,17 @@ class Phi4SingleExeriment(BaseExperiment):
         self.bath.fill_cache(x)
         particle = self.particles[0]
 
-        y = get_z_test().to(self.device).unsqueeze(0) * particle.temperature
+        z = get_z_test().to(self.device)
+        y = z.unsqueeze(0) * particle.temperature
         prob_learned = particle.get_log_prob(y).exp()
         f_learned = particle.get_f(y).squeeze(0)
         y, prob_learned = y.squeeze(0), prob_learned.squeeze(0)
 
-        e_over_T = particle.get_energy(y).squeeze(0) / particle.temperature
-        f_true = 1 / (e_over_T.exp() - particle.sign * 1)
-        eta_true = particle.eta_density_equi
-        prob_true = (
-            particle.dofs
-            * y**2
-            / (4 * math.pi**2 * particle.get_energy(y).squeeze(0) * eta_true)
-            * f_true
-        )
+        E_over_T = particle.get_energy(y).squeeze(0) / particle.temperature
+        f_true = 1 / (E_over_T.exp() - particle.sign * 1)
+        eta_true = particle.number_density_equi
+        C_eta = particle.get_C_eta(y.unsqueeze(0)).squeeze(0)
+        prob_true = f_true / (C_eta * eta_true)
 
         y = y.cpu()
         prob_learned = prob_learned.cpu()
@@ -318,6 +318,7 @@ class Phi4SingleExeriment(BaseExperiment):
         f_true = f_true.cpu()
 
         self.results_fixed_x[label] = {
+            "z": z,
             "prob_learned": prob_learned,
             "prob_true": prob_true,
             "f_learned": f_learned,
@@ -373,9 +374,11 @@ class Phi4SingleExeriment(BaseExperiment):
             plot_dict["train_metrics"] = self.train_metrics
             plot_dict["val_metrics"] = self.val_metrics
         if self.cfg.evaluate:
-            plot_dict["fixed_x"] = self.results_fixed_x
-            plot_dict["xdependence"] = self.results_xdependence
-            plot_dict["x_many"] = self.xsampler.sample((1000000,)).detach().cpu()
+            if self.cfg.evaluation.fixed_x:
+                plot_dict["fixed_x"] = self.results_fixed_x
+            if self.cfg.evaluation.xdependence:
+                plot_dict["xdependence"] = self.results_xdependence
+                plot_dict["x_many"] = self.xsampler.sample((1000000,)).detach().cpu()
         plotter(self.cfg, plot_path, plot_dict)
 
     def _init_metrics(self):

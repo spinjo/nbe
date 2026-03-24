@@ -28,29 +28,34 @@ class Particle(Module):
         generator_kwargs={},
     ):
         super().__init__()
-        self.mass = mass
+        self._mass = mass
         self.mass0 = mass0
-        self.is_boson = is_boson
+        self._temperature = temperature
+        self._is_boson = is_boson
         self.sign = 1 if is_boson else -1
-        self.dofs = dofs
-        self.temperature = temperature
+        self._dofs = dofs
         self.learn_eta = learn_eta
         self.fermion_sampling_factor = fermion_sampling_factor
 
-        self.register_parameter(
-            "log_scale", torch.nn.Parameter(torch.tensor(math.log(scale_embed)))
-        )
+        self.use_scale_embed = scale_embed is not None
+        if scale_embed is not None:
+            self.register_parameter(
+                "log_scale", torch.nn.Parameter(torch.tensor(math.log(scale_embed)))
+            )
+
         self.register_parameter("log_etax_largex", torch.nn.Parameter(torch.tensor(0.0)))
 
         def _polylog(order):
             arg = math.exp(chem_pot / temperature)
-            return polylog(order, arg) if self.is_boson else -polylog(order, -arg)
+            return polylog(order, arg) if is_boson else -polylog(order, -arg)
 
         # equilibrium moments at x=0, using mass=0
-        self.eta_density_equi = 1 / (4 * math.pi**2) * dofs * temperature**2 * _polylog(2)
-        self.number_density_equi = 1 / math.pi**2 * dofs * temperature**3 * _polylog(3)
-        self.energy_density_equi = 3 / math.pi**2 * dofs * temperature**4 * _polylog(4)
-        self.pressure_density_equi = self.energy_density_equi / 3
+        self.number_density_equi = (
+            1 / math.pi**2 * dofs * temperature**3 * _polylog(3)
+        )  # truely constant
+        self._eta_density_equi = 1 / (4 * math.pi**2) * dofs * temperature**2 * _polylog(2)
+        self._energy_density_equi = 3 / math.pi**2 * dofs * temperature**4 * _polylog(4)
+        self._pressure_density_equi = self._energy_density_equi / 3
 
         if generator == "gamma":
             generator = GammaMixture(**generator_kwargs)
@@ -65,11 +70,41 @@ class Particle(Module):
         self.net = net(out_channels=out_channels)
         self.cache = {}
 
+    @property
+    def is_boson(self):
+        return self._is_boson
+
+    @property
+    def dofs(self):
+        return self._dofs
+
+    @property
+    def temperature(self):
+        return self._temperature
+
+    @property
+    def eta_density_equi(self, cache: str = "default"):
+        y_over_E = self.cache[cache]["y_over_E"]
+        return self._eta_density_equi * y_over_E
+
+    @property
+    def energy_density_equi(self, cache: str = "default"):
+        y_over_E = self.cache[cache]["y_over_E"]
+        return self._energy_density_equi / y_over_E
+
+    @property
+    def pressure_density_equi(self, cache: str = "default"):
+        y_over_E = self.cache[cache]["y_over_E"]
+        return self._pressure_density_equi * y_over_E
+
     def __repr__(self):
         stat = "Boson" if self.is_boson else "Fermion"
-        return f"{stat}(m={self.mass},dofs={self.dofs})"
+        return f"{stat}(mphys={self._mass},dofs={self.dofs})"
 
     def embed_x(self, x, max=10):
+        if not self.use_scale_embed:
+            return x.unsqueeze(-1)
+
         # log-tanh compactification h(x) with dh(x)=0 at x=0/x=infty
         logx = x.clamp(min=math.exp(-max), max=math.exp(max)).log()
         scale = self.log_scale.clamp(min=-max, max=max).exp()
@@ -96,22 +131,23 @@ class Particle(Module):
 
         self.generator.fill_cache(generator_params, cache=cache)
 
+        def g_func(y):
+            energy = self.get_energy(y, cache=cache)
+            return 2 * energy
+
+        # for fermions, y_over_E is determined based on the bare probability density
+        y_over_E_moment = self.generator.power_moment(1, cache=cache)
+        f_moment = self.generator.general_moment(g_func, cache=cache)
+        y_over_E = y_over_E_moment / f_moment
+        self.cache[cache]["y_over_E"] = y_over_E
+
         if self.learn_eta:
-            # for fermions, y_over_E is determined based on the bare probability density
-
-            def g_func(y):
-                energy = self.get_energy(y, cache=cache)
-                return 2 * energy
-
-            y_over_E_moment = self.generator.power_moment(1, cache=cache)
-            f_moment = self.generator.general_moment(g_func, cache=cache)
-            y_over_E = y_over_E_moment / f_moment
             alpha = eta_params[..., 0].clamp(min=-10, max=10)
-            eta_correction = y_over_E * torch.exp(alpha)
+            eta_correction = torch.exp(alpha)
             assert torch.isfinite(eta_correction).all()
         else:
             eta_correction = torch.ones_like(eta_params[..., 0])
-        eta_density = self.eta_density_equi * eta_correction
+        eta_density = self.eta_density_equi * y_over_E * eta_correction
 
         self.cache[cache]["eta_density"] = eta_density
 
@@ -155,7 +191,7 @@ class Particle(Module):
 
     def get_mass(self, cache: str = "default"):
         x = self.cache[cache]["x"]
-        return x * self.mass / self.mass0
+        return x * self._mass / self.mass0
 
     def get_energy(self, y: torch.Tensor, cache: str = "default", min=1e-10):
         mass = self.get_mass(cache=cache).unsqueeze(-1)

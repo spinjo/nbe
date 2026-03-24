@@ -54,8 +54,9 @@ class BaseExperiment:
     def full_run(self):
         t0 = time.time()
 
+        self.init_physics_pre()
         self.init_particles()
-        self.init_physics()
+        self.init_physics_post()
 
         # save config
         self._save_config("config.yaml")

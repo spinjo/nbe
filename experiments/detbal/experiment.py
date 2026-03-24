@@ -15,7 +15,10 @@ from experiments.logger import LOGGER
 
 
 class DetailedBalanceExperiment(BaseExperiment):
-    def init_physics(self):
+    def init_physics_pre(self):
+        pass
+
+    def init_physics_post(self):
         self.bath = SingleParticleBath(particle=self.particles[0])
         self.xsampler = Deterministic(x0=0.0, device=self.device)
 

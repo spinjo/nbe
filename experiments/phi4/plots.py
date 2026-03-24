@@ -54,12 +54,11 @@ def plotter(cfg, plot_path, plot_dict):
                     ],
                 )
 
-    if cfg.evaluate:
+    if cfg.evaluate and cfg.evaluation.fixed_x:
         filename = f"{plot_path}/distribution.pdf"
         with PdfPages(filename) as file:
-            z = get_z_test().cpu()
             for key, vals in plot_dict["fixed_x"].items():
-                f_learned, f_true = vals["f_learned"], vals["f_true"]
+                z, f_learned, f_true = vals["z"], vals["f_learned"], vals["f_true"]
 
                 fig, axs = plt.subplots(
                     3,
@@ -111,9 +110,8 @@ def plotter(cfg, plot_path, plot_dict):
 
         filename = f"{plot_path}/density.pdf"
         with PdfPages(filename) as file:
-            z = get_z_test().cpu()
             for key, vals in plot_dict["fixed_x"].items():
-                prob_learned, prob_true = vals["prob_learned"], vals["prob_true"]
+                z, prob_learned, prob_true = vals["z"], vals["prob_learned"], vals["prob_true"]
 
                 fig, axs = plt.subplots(
                     3,
@@ -275,6 +273,7 @@ def plotter(cfg, plot_path, plot_dict):
                 fig.savefig(file, format="pdf")
                 plt.close()
 
+    if cfg.evaluate and cfg.evaluation.xdependence:
         filename = f"{plot_path}/xdependence.pdf"
         with PdfPages(filename) as file:
             vals = plot_dict["xdependence"]
