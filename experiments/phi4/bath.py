@@ -170,15 +170,15 @@ class SingleParticle(Bath):
         Lambda = Lambda_pls - Lambda_mns
         return Lambda, Lambda_pls, Lambda_mns
 
-    def _get_global_prefactor(self, y1, cache="default"):
+    def _get_global_prefactor(self, y1, cache="default", eps=1e-10):
         # d3y1 differential
         diff_y1 = y1**2 / (2 * math.pi**2)
         logprob_y1 = self.particle.get_log_prob(y1, cache=cache)
         differential = diff_y1 / logprob_y1.exp()
 
-        if self.x_lhs:
+        if not self.x_lhs:
             # prefactor from LHS of Boltzmann equation (x * df/dlogx)
-            x = self.particle.cache[cache]["x"].unsqueeze(-1)
+            x = self.particle.cache[cache]["x"].unsqueeze(-1).clamp(min=min)
             differential /= x
         return differential
 
