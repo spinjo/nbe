@@ -16,14 +16,13 @@ from experiments.phi4.matrix_element import get_M2_NLO
 
 
 class SingleParticle(Bath):
-    def __init__(self, particle, coupling, mP, mass0, include_NLO=False, x_lhs=True):
+    def __init__(self, particle, coupling, mP, mass0, include_NLO=False):
         super().__init__()
         self.particle = particle
         self.coupling = coupling
         self.mP = mP
         self.mass0 = mass0
         self.include_NLO = include_NLO
-        self.x_lhs = x_lhs
 
         self.mapping = TPropagatorMapping(integration_order=[0], invariant_power=0.7)
 
@@ -37,14 +36,14 @@ class SingleParticle(Bath):
         y1, _ = self.particle.sample(nsamples=1, cache=cache)
         score_outer = self.particle.get_log_prob(y1, cache=cache)
 
-        df_dlogx = self.get_df_dlogx(y1, cache=cache)
-        assert torch.isfinite(df_dlogx).all()
+        df_dx = self.get_df_dx(y1, cache=cache)
+        assert torch.isfinite(df_dx).all()
         integrand, score_inner, integrand_pls, integrand_mns = self.get_collision_operator(
             y1, nsamples, cache=cache
         )
-        hubble = self.get_hubble(cache=cache)
-        assert torch.isfinite(hubble).all()
-        violation = df_dlogx - integrand / hubble
+        hubble_x = self.get_hubble_x(cache=cache)
+        assert torch.isfinite(hubble_x).all()
+        violation = df_dx - integrand / hubble_x
 
         prefactor = self._get_global_prefactor(y1, cache=cache)
         assert torch.isfinite(prefactor).all()
@@ -52,8 +51,8 @@ class SingleParticle(Bath):
 
         diagnostics_dict = {}
         if diagnostics:
-            diagnostics_dict["df_dlogx"] = torch.mean(prefactor * df_dlogx, dim=-1, keepdim=True)
-            diagnostics_dict["H"] = torch.mean(prefactor * hubble, dim=-1, keepdim=True)
+            diagnostics_dict["df_dx"] = torch.mean(prefactor * df_dx, dim=-1, keepdim=True)
+            diagnostics_dict["H_x"] = torch.mean(prefactor * hubble_x, dim=-1, keepdim=True)
             diagnostics_dict["C"] = torch.mean(prefactor * integrand, dim=-1, keepdim=True)
             diagnostics_dict["Gamma_pls"] = torch.mean(
                 prefactor * integrand_pls, dim=-1, keepdim=True
@@ -65,29 +64,28 @@ class SingleParticle(Bath):
         return violation, score_inner, score_outer, diagnostics_dict
 
     @torch.enable_grad()
-    def get_df_dlogx(self, y1, cache="default"):
-        logx = self.particle.cache[cache]["x"].log()
-        logx.requires_grad_()
-        self.fill_cache(logx.exp(), cache="df/dlogx")
-        f = self.particle.get_f(y1, cache="df/dlogx")
+    def get_df_dx(self, y1, cache="default"):
+        x = self.particle.cache[cache]["x"].clone()
+        x.requires_grad_()
+        self.fill_cache(x, cache="df/dx")
+        f = self.particle.get_f(y1, cache="df/dx")
         f = f.squeeze(dim=-1)
 
-        df_dlogx = torch.autograd.grad(
+        df_dx = torch.autograd.grad(
             outputs=f,
-            inputs=logx,
+            inputs=x,
             grad_outputs=torch.ones_like(f),
             create_graph=True,
             retain_graph=True,
         )[0]
-        df_dlogx = df_dlogx.unsqueeze(-1)
-        return df_dlogx
+        df_dx = df_dx.unsqueeze(-1)
+        return df_dx
 
-    def get_hubble(self, cache="default"):
-        x = self.particle.cache[cache]["x"].clone().unsqueeze(-1)
+    def get_hubble_x(self, cache="default"):
         mP = self.mass0 * self.mP
         grav = 1 / mP**2
         rho_total = self.particle.get_energy_density(cache).unsqueeze(-1)
-        hubble = (8 * math.pi / 3 * grav * rho_total) ** 0.5 / x.clamp(min=1e-10)
+        hubble = (8 * math.pi / 3 * grav * rho_total) ** 0.5
         return hubble
 
     def get_collision_operator(self, y1, nsamples, cache="default"):
@@ -175,11 +173,6 @@ class SingleParticle(Bath):
         diff_y1 = y1**2 / (2 * math.pi**2)
         logprob_y1 = self.particle.get_log_prob(y1, cache=cache)
         differential = diff_y1 / logprob_y1.exp()
-
-        if not self.x_lhs:
-            # prefactor from LHS of Boltzmann equation (x * df/dlogx)
-            x = self.particle.cache[cache]["x"].unsqueeze(-1).clamp(min=min)
-            differential /= x
         return differential
 
     def _get_matrix_element(self, p, cache: str = "default"):
@@ -192,27 +185,27 @@ class SingleParticle(Bath):
     @torch.no_grad()
     def get_fluid_violation(self, nsamples, cache="default"):
         # LHS: moments of the distribution function (standard 'fluid equation')
-        logx = self.particle.cache[cache]["x"].log()
+        x = self.particle.cache[cache]["x"].clone()
         with torch.enable_grad():
-            logx.requires_grad_()
-            self.fill_cache(logx, cache="drho/dlogx")
-            rho = self.particle.get_energy_density(cache="drho/dlogx")
-            drho_dlogx = torch.autograd.grad(
+            x.requires_grad_()
+            self.fill_cache(x, cache="drho/dx")
+            rho = self.particle.get_energy_density(cache="drho/dx")
+            drho_dx = torch.autograd.grad(
                 outputs=rho,
-                inputs=logx,
+                inputs=x,
                 grad_outputs=torch.ones_like(rho),
             )[0]
         rho = self.particle.get_energy_density(cache=cache)
         pressure = self.particle.get_pressure_density(cache=cache)
-        fluid_violation = drho_dlogx - (rho - 3 * pressure)
+        fluid_violation = drho_dx - (rho - 3 * pressure) / x.clamp(min=1e-50)
 
         # RHS: energy density transfer
         y1, _ = self.particle.sample(nsamples=1, cache=cache)
         integrand, _, _, _ = self.get_collision_operator(y1, nsamples, cache=cache)
-        hubble = self.get_hubble(cache=cache)
+        hubble_x = self.get_hubble_x(cache=cache)
         prefactor = self._get_global_prefactor(y1, cache=cache)
         prefactor2 = self.particle.get_energy(y1, cache=cache)
-        energy_transfer = prefactor * prefactor2 * integrand / hubble
+        energy_transfer = prefactor * prefactor2 * integrand / hubble_x
         energy_transfer = energy_transfer.mean(dim=-1, keepdim=True)
         return fluid_violation, energy_transfer
 
