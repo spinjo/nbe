@@ -1,8 +1,7 @@
 import torch
 
 
-def get_M2_NLO(momenta, self_coupling, particle_a, cache: str = "default"):
-    mu2 = particle_a.get_mass(cache).square().unsqueeze(-1)
+def get_M2_NLO(momenta, self_coupling, particle_a, mu2, cache: str = "default"):
     M_LO = -self_coupling
 
     p1, p2, p3, p4 = momenta.unbind(dim=-2)
@@ -32,44 +31,54 @@ def master_NLO(particle_a, particle_b, P, mu2, cache: str = "default"):
     return real, imaginary
 
 
-def B0_onshell(P2, ma, mb, mu2):
-    real, imaginary = B0_MSbar(P2, ma, mb, mu2)
-    real = real - B0_MSbar_zeroP2(ma, mb, mu2)
+def B0_onshell(P2, ma, mb, mu2, guard=1e-6, eps=1e-50):
+    massless = (ma**2 + mb**2) < eps
+
+    m_scale2 = (ma**2 + mb**2).clamp(min=eps)
+    small_P2 = P2.abs() < guard * m_scale2
+    real_bare, imaginary = B0_MSbar(P2, ma, mb, mu2)
+    real = real_bare - B0_MSbar_zeroP2(ma, mb, mu2)
+    real = torch.where(small_P2, torch.zeros_like(real), real)
+    imaginary = torch.where(small_P2, torch.zeros_like(imaginary), imaginary)
+
+    real = torch.where(massless, real_bare, real)  # use MSbar for massless case
+    assert torch.isfinite(real).all()
+    assert torch.isfinite(imaginary).all()
     return real, imaginary
 
 
-def B0_MSbar_zeroP2(ma, mb, mu2, eps=1e-6):
-    equal_mask = (ma - mb).abs() / (ma + mb) < eps
+def B0_MSbar_zeroP2(ma, mb, mu2, guard=1e-6, eps=1e-50):
+    equal_mask = (ma - mb).abs() / (ma + mb).clamp(min=eps) < guard
     numerator = torch.xlogy(mb**2, mb**2 / mu2) - torch.xlogy(ma**2, ma**2 / mu2)
     denom = torch.where(equal_mask, torch.ones_like(numerator), mb**2 - ma**2)
     real = 1 - numerator / denom
-    real = torch.where(equal_mask, -torch.log(ma**2 / mu2), real)
+    real = torch.where(equal_mask, -torch.log(ma.clamp(min=eps) ** 2 / mu2), real)
     assert torch.isfinite(real).all()
     return real
 
 
 def B0_MSbar(P2, ma, mb, mu2, eps=1e-50):
     lmbda = (P2 - (ma + mb) ** 2) * (P2 - (ma - mb) ** 2)
+    P2_safe = torch.where(P2.abs() > eps, P2, torch.ones_like(P2))  # avoid garbage propagation
 
     def real_lmbda_ge0(lmbda):
         term1 = 2 - torch.log(P2.abs().clamp(min=eps) / mu2)
         lmbda = lmbda.clamp(min=0)
-        xpls = (P2 + ma**2 - mb**2 + lmbda.sqrt()) / (2 * P2)
-        xmns = (P2 + ma**2 - mb**2 - lmbda.sqrt()) / (2 * P2)
+        xpls = (P2 + ma**2 - mb**2 + lmbda.sqrt()) / (2 * P2_safe)
+        xmns = (P2 + ma**2 - mb**2 - lmbda.sqrt()) / (2 * P2_safe)
 
         def term(x):
-            result = torch.xlogy(1 - x, (1 - x).abs()) - torch.xlogy(x, x.abs())
-            return -result
+            result = torch.xlogy(1 - x, (1 - x).abs()) + torch.xlogy(x, x.abs())
+            return result
 
-        result = term1 + term(xpls) + term(xmns)
-        assert torch.isfinite(result).all()
+        result = term1 - term(xpls) - term(xmns)
         return result
 
     def real_lmbda_le0(lmbda):
-        alpha = (P2 + ma**2 - mb**2) / (2 * P2)
+        alpha = (P2 + ma**2 - mb**2) / (2 * P2_safe)
         term1 = 2 - (1 - alpha) * torch.log(mb**2 / mu2) - alpha * torch.log(ma**2 / mu2)
         sqrt_minus_lmbda = (-lmbda).clamp(min=0).sqrt()
-        term2 = -sqrt_minus_lmbda / P2 * torch.atan2(sqrt_minus_lmbda, ma**2 + mb**2 - P2)
+        term2 = -sqrt_minus_lmbda / P2_safe * torch.atan2(sqrt_minus_lmbda, ma**2 + mb**2 - P2_safe)
         result = term1 + term2
         return result
 
@@ -83,7 +92,7 @@ def B0_MSbar(P2, ma, mb, mu2, eps=1e-50):
 
 
 def master_cut1_signed(
-    particle_a, particle_b, Pabs, P0, cache: str = "default", eps=1e-50, tr=1e-6
+    particle_a, particle_b, Pabs, P0, cache: str = "default", guard=1e-6, eps=1e-50
 ):
     prefactor = 1 / (16 * torch.pi**2 * Pabs.clamp(min=eps))
     P0, Pabs = P0.unsqueeze(-1), Pabs.unsqueeze(-1)
@@ -91,7 +100,7 @@ def master_cut1_signed(
     ma = particle_a.get_mass(cache).unsqueeze(-1).unsqueeze(-1)
     mb = particle_b.get_mass(cache).unsqueeze(-1).unsqueeze(-1)
     alpha = P2 + ma**2 - mb**2
-    small_P = Pabs < tr * P0.abs()
+    small_P = Pabs < guard * P0.abs()
 
     def integrand_real(k):
         omega = particle_a.get_energy(k.flatten(start_dim=1), cache).reshape(k.shape)
