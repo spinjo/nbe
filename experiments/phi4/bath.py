@@ -16,13 +16,14 @@ from experiments.phi4.matrix_element import get_M2_NLO
 
 
 class SingleParticle(Bath):
-    def __init__(self, particle, coupling, mP, mass0, include_NLO=False):
+    def __init__(self, particle, coupling, mP, mass0, include_NLO=False, x_lhs=True):
         super().__init__()
         self.particle = particle
         self.coupling = coupling
         self.mP = mP
         self.mass0 = mass0
         self.include_NLO = include_NLO
+        self.x_lhs = x_lhs
 
         self.mapping = TPropagatorMapping(integration_order=[0], invariant_power=0.7)
 
@@ -174,6 +175,11 @@ class SingleParticle(Bath):
         diff_y1 = y1**2 / (2 * math.pi**2)
         logprob_y1 = self.particle.get_log_prob(y1, cache=cache)
         differential = diff_y1 / logprob_y1.exp()
+
+        if self.x_lhs:
+            # prefactor from LHS of Boltzmann equation (x * df/dlogx)
+            x = self.particle.cache[cache]["x"].unsqueeze(-1)
+            differential /= x
         return differential
 
     def _get_matrix_element(self, p, cache: str = "default"):

@@ -34,6 +34,7 @@ class Phi4SingleExeriment(BaseExperiment):
             mass0=self.cfg.model.mass0,
             mP=self.cfg.model.mP,
             include_NLO=self.cfg.model.include_NLO,
+            x_lhs=self.cfg.bath.x_lhs,
         )
 
         self.loss_fn = HeteroscedasticLossWithScoreFunction(

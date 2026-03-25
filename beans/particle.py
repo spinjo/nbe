@@ -101,7 +101,7 @@ class Particle(Module):
         stat = "Boson" if self.is_boson else "Fermion"
         return f"{stat}(mphys={self._mass},dofs={self.dofs})"
 
-    def embed_x(self, x, max=10):
+    def embed_x(self, x, max=50):
         if not self.use_scale_embed:
             return x.unsqueeze(-1)
 
