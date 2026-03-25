@@ -12,8 +12,8 @@ bath:
  x_lhs: true
 
 model:
- coupling: 1e2
- mass: 1
+ coupling: 173
+ mass: 1e-4
  mP: 1
  mass0: 1
  temperature: 1

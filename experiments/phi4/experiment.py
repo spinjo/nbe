@@ -314,7 +314,7 @@ class Phi4SingleExeriment(BaseExperiment):
 
         E_over_T = particle.get_energy(y).squeeze(0) / particle.temperature
         f_true = 1 / (E_over_T.exp() - particle.sign * 1)
-        eta_true = particle.number_density_equi()
+        eta_true = particle.eta_density_equi()
         C_eta = particle.get_C_eta(y.unsqueeze(0)).squeeze(0)
         prob_true = f_true / (C_eta * eta_true)
 
