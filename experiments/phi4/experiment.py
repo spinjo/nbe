@@ -132,7 +132,9 @@ class Phi4SingleExeriment(BaseExperiment):
             "mse": dev.square().mean(),
             "mean": dev.mean(),
             "mean_abs": dev.mean().abs(),
-            "scale": particle.log_scale.exp(),
+            "scale": particle.log_scale.exp()
+            if hasattr(particle, "log_scale")
+            else torch.tensor(1.0, device=self.device),
         }
         if not self.particles[0].is_boson:
             metrics["efficiency"] = particle.cache["default"]["norm"].mean()

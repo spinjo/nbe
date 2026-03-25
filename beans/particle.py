@@ -102,14 +102,14 @@ class Particle(Module):
         return f"{stat}(mphys={self._mass},dofs={self.dofs})"
 
     def embed_x(self, x, max=50):
-        if not self.use_scale_embed:
-            return x.unsqueeze(-1)
-
-        # log-tanh compactification h(x) with dh(x)=0 at x=0/x=infty
         logx = x.clamp(min=math.exp(-max), max=math.exp(max)).log()
-        scale = self.log_scale.clamp(min=-max, max=max).exp()
-        u = torch.tanh(logx / scale)
-        return u
+        if not self.use_scale_embed:
+            u = logx
+        else:
+            # log-tanh compactification h(x) with dh(x)=0 at x=0/x=infty
+            scale = self.log_scale.clamp(min=-max, max=max).exp()
+            u = torch.tanh(logx / scale)
+        return u.unsqueeze(-1)
 
     def clear_cache(self, cache=None):
         if cache is None:
@@ -122,8 +122,7 @@ class Particle(Module):
     def fill_cache(self, x: torch.Tensor, cache: str = "default"):
         self.cache[cache] = {"x": x}
 
-        u = self.embed_x(x)
-        inputs = u.unsqueeze(-1)
+        inputs = self.embed_x(x)
         params = self.net(inputs).squeeze(-1)
         eta_params = params[..., :1]
         generator_params = params[..., 1:]
