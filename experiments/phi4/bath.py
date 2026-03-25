@@ -45,21 +45,25 @@ class SingleParticle(Bath):
         assert torch.isfinite(hubble_x).all()
         violation = df_dx - integrand / hubble_x
 
-        prefactor = self._get_global_prefactor(y1, cache=cache)
-        assert torch.isfinite(prefactor).all()
-        violation = violation * prefactor
+        differential = self._get_differential(y1, cache=cache)
+        Gamma_scale = 1 / torch.mean(
+            differential * (integrand_pls + integrand_mns), dim=-1, keepdim=True
+        ).clamp(min=1e-10)
+        violation = violation * differential * Gamma_scale
 
         diagnostics_dict = {}
         if diagnostics:
-            diagnostics_dict["df_dx"] = torch.mean(prefactor * df_dx, dim=-1, keepdim=True)
-            diagnostics_dict["H_x"] = torch.mean(prefactor * hubble_x, dim=-1, keepdim=True)
-            diagnostics_dict["C"] = torch.mean(prefactor * integrand, dim=-1, keepdim=True)
+            diagnostics_dict["df_dx"] = torch.mean(differential * df_dx, dim=-1, keepdim=True)
+            diagnostics_dict["H_x"] = torch.mean(differential * hubble_x, dim=-1, keepdim=True)
+            diagnostics_dict["C"] = torch.mean(differential * integrand, dim=-1, keepdim=True)
             diagnostics_dict["Gamma_pls"] = torch.mean(
-                prefactor * integrand_pls, dim=-1, keepdim=True
+                differential * integrand_pls, dim=-1, keepdim=True
             )
             diagnostics_dict["Gamma_mns"] = torch.mean(
-                prefactor * integrand_mns, dim=-1, keepdim=True
+                differential * integrand_mns, dim=-1, keepdim=True
             )
+            diagnostics_dict["Gamma_scale"] = Gamma_scale
+            diagnostics_dict["Delta"] = torch.mean(violation, dim=-1, keepdim=True)
 
         return violation, score_inner, score_outer, diagnostics_dict
 
@@ -168,7 +172,7 @@ class SingleParticle(Bath):
         Lambda = Lambda_pls - Lambda_mns
         return Lambda, Lambda_pls, Lambda_mns
 
-    def _get_global_prefactor(self, y1, cache="default", eps=1e-10):
+    def _get_differential(self, y1, cache="default"):
         # d3y1 differential
         diff_y1 = y1**2 / (2 * math.pi**2)
         logprob_y1 = self.particle.get_log_prob(y1, cache=cache)
@@ -178,7 +182,11 @@ class SingleParticle(Bath):
     def _get_matrix_element(self, p, cache: str = "default"):
         # polarization summed matrix element
         M2_LO = self.coupling**2
-        M2_NLO = get_M2_NLO(p, self.coupling, self.particle, cache) if self.include_NLO else 0.0
+        if self.include_NLO:
+            mu2 = self.particle.temperature
+            M2_NLO = get_M2_NLO(p, self.coupling, self.particle, mu2, cache)
+        else:
+            M2_NLO = 0.0
         result = M2_LO + M2_NLO
         return result
 
@@ -203,9 +211,9 @@ class SingleParticle(Bath):
         y1, _ = self.particle.sample(nsamples=1, cache=cache)
         integrand, _, _, _ = self.get_collision_operator(y1, nsamples, cache=cache)
         hubble_x = self.get_hubble_x(cache=cache)
-        prefactor = self._get_global_prefactor(y1, cache=cache)
-        prefactor2 = self.particle.get_energy(y1, cache=cache)
-        energy_transfer = prefactor * prefactor2 * integrand / hubble_x
+        differential = self._get_differential(y1, cache=cache)
+        moment = self.particle.get_energy(y1, cache=cache)
+        energy_transfer = differential * moment * integrand / hubble_x
         energy_transfer = energy_transfer.mean(dim=-1, keepdim=True)
         return fluid_violation, energy_transfer
 

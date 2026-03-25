@@ -292,13 +292,14 @@ def plotter(cfg, plot_path, plot_dict):
                 ax.set_xscale("log")
                 if key not in [
                     "dev",
+                    "Delta",
                     "C",
                     "C/H_x",
                     "fluid_LHS",
                     "fluid_RHS",
                     "C/Gamma_pls",
                     "C/Gamma_mns",
-                    "df_dlogx",
+                    "df_dx",
                 ]:
                     ax.set_yscale("log")
 
@@ -307,7 +308,7 @@ def plotter(cfg, plot_path, plot_dict):
                     edges[:-1], heights, width=np.diff(edges), align="edge", alpha=0.2, color="r"
                 )
 
-                if key in ["C/H_x abs", "Gamma_pls/H_x", "Gamma_mns/H_x"]:
+                if key in ["C/H_x abs", "Gamma_pls/H_x", "Gamma_mns/H_x", "Delta_abs"]:
                     ax.plot(x, x * 0 + 1, "k--")
 
                 if len(val.shape) == 1:

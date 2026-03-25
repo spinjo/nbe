@@ -235,7 +235,15 @@ class Phi4SingleExeriment(BaseExperiment):
 
         # loss evaluation
         losses_main_simple, dev, std, fluid_LHS, fluid_RHS = [], [], [], [], []
-        diagnostics = {"df_dx": [], "H_x": [], "C": [], "Gamma_pls": [], "Gamma_mns": []}
+        diagnostics = {
+            "df_dx": [],
+            "H_x": [],
+            "C": [],
+            "Gamma_pls": [],
+            "Gamma_mns": [],
+            "Gamma_scale": [],
+            "Delta": [],
+        }
         for _ in range(self.cfg.evaluation.nbatches):
             integrand, _, _, diagnostic = self.bath.get_boltzmann_violation(
                 nsamples=self.cfg.training.nsamples, diagnostics=True
@@ -271,6 +279,8 @@ class Phi4SingleExeriment(BaseExperiment):
             "energy_density_rel": energy_density_rel.abs(),
             "pressure_density_rel": pressure_density_rel.abs(),
             "number_density_rel": number_density_rel.abs(),
+            "Delta": diagnostics["Delta"],
+            "Delta_abs": diagnostics["Delta"].abs(),
             "df_dx": diagnostics["df_dx"],
             "df_dx_abs": diagnostics["df_dx"].abs(),
             "H_x": diagnostics["H_x"],
@@ -278,6 +288,7 @@ class Phi4SingleExeriment(BaseExperiment):
             "C/H_x abs": (diagnostics["C"] / diagnostics["H_x"]).abs(),
             "C/Gamma_pls abs": (diagnostics["C"] / diagnostics["Gamma_pls"]).abs(),
             "C/Gamma_mns abs": (diagnostics["C"] / diagnostics["Gamma_mns"]).abs(),
+            "Gamma_scale": diagnostics["Gamma_scale"],
             "C": diagnostics["C"],
             "Gamma_pls": diagnostics["Gamma_pls"],
             "Gamma_mns": diagnostics["Gamma_mns"],
