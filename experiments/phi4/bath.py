@@ -58,7 +58,7 @@ class SingleParticle(Bath):
         diagnostics_dict = {}
         if diagnostics:
             diagnostics_dict["df_dx"] = torch.mean(differential * df_dx, dim=-1, keepdim=True)
-            diagnostics_dict["H_x"] = torch.mean(differential * hubble_x, dim=-1, keepdim=True)
+            diagnostics_dict["1/H_x"] = torch.mean(differential / hubble_x, dim=-1, keepdim=True)
             diagnostics_dict["C"] = torch.mean(differential * integrand, dim=-1, keepdim=True)
             diagnostics_dict["Gamma_pls"] = torch.mean(
                 differential * integrand_pls, dim=-1, keepdim=True

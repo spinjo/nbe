@@ -79,7 +79,7 @@ class Phi4SingleExeriment(BaseExperiment):
         integrand, score_inner, score_outer, _ = self.bath.get_boltzmann_violation(
             nsamples=self.cfg.training.nsamples
         )
-        loss_main, loss_main_simple, dev, std = self.loss_fn(
+        loss_main, diagnostics = self.loss_fn(
             integrand, score_inner=score_inner, score_outer=score_outer
         )
 
@@ -97,7 +97,7 @@ class Phi4SingleExeriment(BaseExperiment):
 
         # loss (good gradients, to be used in backprop) vs loss_simple (interpretable, nicely goes down)
         loss = loss_main + loss_boundary
-        loss_simple = loss_main_simple + loss_boundary_simple
+        loss_simple = diagnostics["loss_simple"] + loss_boundary_simple
 
         particle = self.particles[0]
         eta_density = (
@@ -126,12 +126,14 @@ class Phi4SingleExeriment(BaseExperiment):
             "pressure_density": particle.get_pressure_density(cache="boundary").mean(),
             "number_density": particle.get_number_density(cache="boundary").mean(),
             "loss_main": loss_main,
-            "loss_main_simple": loss_main_simple,
+            "loss_main_simple": diagnostics["loss_simple"],
+            "loss_score_outer": diagnostics["loss_score_outer"],
+            "loss_score_inner": diagnostics["loss_score_inner"],
             "loss_boundary": loss_boundary,
             "loss_boundary_simple": loss_boundary_simple,
-            "mse": dev.square().mean(),
-            "mean": dev.mean(),
-            "mean_abs": dev.mean().abs(),
+            "mse": diagnostics["Delta"].square().mean(),
+            "mean": diagnostics["Delta"].mean(),
+            "mean_abs": diagnostics["Delta"].mean().abs(),
             "scale": particle.log_scale.exp()
             if hasattr(particle, "log_scale")
             else torch.tensor(1.0, device=self.device),
@@ -140,6 +142,7 @@ class Phi4SingleExeriment(BaseExperiment):
             metrics["efficiency"] = particle.cache["default"]["norm"].mean()
         for i in range(len(self.boundary_fn.lambdas)):
             metrics[f"lambda_{i}"] = self.boundary_fn.lambdas[i]
+        std = diagnostics["std"]
         if std is not None:
             metrics["std"] = std.mean()
         self.bath.clear_cache()
@@ -173,7 +176,8 @@ class Phi4SingleExeriment(BaseExperiment):
         integrand, score_inner, score_outer, _ = self.bath.get_boltzmann_violation(
             nsamples=self.cfg.evaluation.nsamples
         )
-        _, _, dev, std = self.loss_fn(integrand, score_inner=score_inner, score_outer=score_outer)
+        _, diagnostics = self.loss_fn(integrand, score_inner=score_inner, score_outer=score_outer)
+        dev, std = diagnostics["Delta"], diagnostics["std"]
         dev = dev.squeeze(0).cpu().mean().item()
         if std is not None:
             std = std.squeeze(0).cpu().mean().item()
@@ -244,7 +248,7 @@ class Phi4SingleExeriment(BaseExperiment):
             losses_main_simple, dev, std, fluid_LHS, fluid_RHS = [], [], [], [], []
             diagnostics = {
                 "df_dx": [],
-                "H_x": [],
+                "1/H_x": [],
                 "C": [],
                 "Gamma_pls": [],
                 "Gamma_mns": [],
@@ -255,13 +259,13 @@ class Phi4SingleExeriment(BaseExperiment):
                 integrand, _, _, diagnostic = self.bath.get_boltzmann_violation(
                     nsamples=self.cfg.training.nsamples, diagnostics=True
                 )
-                _, loss_main_simple, dev0, std0 = self.loss_fn(integrand, no_reduce=True)
+                _, diagnostics2 = self.loss_fn(integrand, no_reduce=True)
                 fluid_LHS0, fluid_RHS0 = self.bath.get_fluid_violation(
                     nsamples=self.cfg.training.nsamples
                 )
-                losses_main_simple.append(loss_main_simple)
-                dev.append(dev0)
-                std.append(std0)
+                losses_main_simple.append(diagnostics2["loss_simple"])
+                dev.append(diagnostics2["Delta"])
+                std.append(diagnostics2["std"])
                 fluid_LHS.append(fluid_LHS0)
                 fluid_RHS.append(fluid_RHS0)
                 for key, val in diagnostic.items():
@@ -290,18 +294,18 @@ class Phi4SingleExeriment(BaseExperiment):
                 "Delta_abs": diagnostics["Delta"].abs(),
                 "df_dx": diagnostics["df_dx"],
                 "df_dx_abs": diagnostics["df_dx"].abs(),
-                "H_x": diagnostics["H_x"],
+                "1/H_x": diagnostics["1/H_x"],
                 "C_abs": diagnostics["C"].abs(),
-                "C/H_x abs": (diagnostics["C"] / diagnostics["H_x"]).abs(),
+                "C/H_x abs": (diagnostics["C"] * diagnostics["1/H_x"]).abs(),
                 "C/Gamma_pls abs": (diagnostics["C"] / diagnostics["Gamma_pls"]).abs(),
                 "C/Gamma_mns abs": (diagnostics["C"] / diagnostics["Gamma_mns"]).abs(),
                 "Gamma_scale": diagnostics["Gamma_scale"],
                 "C": diagnostics["C"],
                 "Gamma_pls": diagnostics["Gamma_pls"],
                 "Gamma_mns": diagnostics["Gamma_mns"],
-                "C/H_x": diagnostics["C"] / diagnostics["H_x"],
-                "Gamma_pls/H_x": diagnostics["Gamma_pls"] / diagnostics["H_x"],
-                "Gamma_mns/H_x": diagnostics["Gamma_mns"] / diagnostics["H_x"],
+                "C/H_x": diagnostics["C"] * diagnostics["1/H_x"],
+                "Gamma_pls/H_x": diagnostics["Gamma_pls"] * diagnostics["1/H_x"],
+                "Gamma_mns/H_x": diagnostics["Gamma_mns"] * diagnostics["1/H_x"],
                 "C/Gamma_pls": diagnostics["C"] / diagnostics["Gamma_pls"],
                 "C/Gamma_mns": diagnostics["C"] / diagnostics["Gamma_mns"],
                 "fluid_LHS": fluid_LHS,
@@ -417,6 +421,8 @@ class Phi4SingleExeriment(BaseExperiment):
         metrics = {
             "loss_main": [],
             "loss_main_simple": [],
+            "loss_score_outer": [],
+            "loss_score_inner": [],
             "loss_boundary": [],
             "loss_boundary_simple": [],
             "absdev_eta_density": [],

@@ -299,6 +299,15 @@ class BaseExperiment:
     def _init_scheduler(self):
         if self.cfg.training.scheduler is None:
             self.scheduler = None  # constant lr
+        elif self.cfg.training.scheduler == "OneCycleLR":
+            self.scheduler = torch.optim.lr_scheduler.OneCycleLR(
+                self.optimizer,
+                max_lr=self.cfg.training.lr,
+                pct_start=self.cfg.training.onecycle_pct_start,
+                div_factor=self.cfg.training.onecycle_div_factor,
+                final_div_factor=self.cfg.training.onecycle_final_div_factor,
+                total_steps=int(self.cfg.training.iterations * self.cfg.training.scheduler_scale),
+            )
         elif self.cfg.training.scheduler == "CosineAnnealingLR":
             self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
                 self.optimizer,

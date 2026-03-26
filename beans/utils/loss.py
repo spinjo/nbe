@@ -38,10 +38,10 @@ class HeteroscedasticLossWithScoreFunction(nn.Module):
 
             # - log prob_normal(Delta|0, std)
             # add constant loss_min to make the loss non-negative
-            loss_naive = Delta**2 / (2 * std**2) + std.log() - self.loss_min
+            loss_simple = Delta**2 / (2 * std**2) + std.log() - self.loss_min
         else:
-            loss_naive = Delta**2
-        assert torch.isfinite(loss_naive).all()
+            loss_simple = Delta**2
+        assert torch.isfinite(loss_simple).all()
 
         if score_inner is not None:
             # extra loss term from score function in learned importance sampling (inner sampling)
@@ -70,7 +70,7 @@ class HeteroscedasticLossWithScoreFunction(nn.Module):
         if score_outer is not None:
             # extra loss term from score function in learned importance sampling (outer sampling)
             # batchsize_y = 1 -> no mean required
-            gscore0 = loss_naive
+            gscore0 = loss_simple
             baseline_estimate = gscore0
             self.baseline_outer = (
                 self.baseline_alpha * self.baseline_outer
@@ -82,12 +82,22 @@ class HeteroscedasticLossWithScoreFunction(nn.Module):
         else:
             loss_score_outer = 0
 
-        loss_full = loss_naive + loss_score_inner + loss_score_outer
+        loss_full = loss_simple + loss_score_inner + loss_score_outer
         assert torch.isfinite(loss_full).all()
         if not no_reduce:
             loss_full = loss_full.mean()
-            loss_naive = loss_naive.mean()
-        return loss_full, loss_naive, Delta, std
+            loss_simple = loss_simple.mean()
+            loss_score_inner = loss_score_inner.mean()
+            loss_score_outer = loss_score_outer.mean()
+
+        diagnostics = {
+            "loss_simple": loss_simple,
+            "loss_score_inner": loss_score_inner,
+            "loss_score_outer": loss_score_outer,
+            "Delta": Delta,
+            "std": std if self.heteroscedastic else None,
+        }
+        return loss_full, diagnostics
 
 
 class MDMMMSELoss(nn.MSELoss):
