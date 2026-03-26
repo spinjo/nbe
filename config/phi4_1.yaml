@@ -9,6 +9,7 @@ bath:
  boundary_mdmm: true
  boundary_mdmm_damping: 1.0
  xsampler_s: 2
+ gamma_scale: false
 
 model:
  coupling: 173

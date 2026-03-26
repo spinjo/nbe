@@ -16,13 +16,14 @@ from experiments.phi4.matrix_element import get_M2_NLO
 
 
 class SingleParticle(Bath):
-    def __init__(self, particle, coupling, mP, mass0, include_NLO=False):
+    def __init__(self, particle, coupling, mP, mass0, include_NLO=False, gamma_scale=False):
         super().__init__()
         self.particle = particle
         self.coupling = coupling
         self.mP = mP
         self.mass0 = mass0
         self.include_NLO = include_NLO
+        self.gamma_scale = gamma_scale
 
         self.mapping = TPropagatorMapping(integration_order=[0], invariant_power=0.7)
 
@@ -46,10 +47,13 @@ class SingleParticle(Bath):
         violation = df_dx - integrand / hubble_x
 
         differential = self._get_differential(y1, cache=cache)
+        violation = violation * differential
+
         Gamma_scale = 1 / torch.mean(
             differential * (integrand_pls + integrand_mns), dim=-1, keepdim=True
         ).clamp(min=1e-10)
-        violation = violation * differential * Gamma_scale
+        if self.gamma_scale:
+            violation = violation * Gamma_scale
 
         diagnostics_dict = {}
         if diagnostics:
