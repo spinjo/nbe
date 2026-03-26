@@ -214,103 +214,116 @@ class Phi4SingleExeriment(BaseExperiment):
             math.log(self.cfg.evaluation.xrange[1]),
             self.cfg.evaluation.xrange[2],
         ).exp()
-        self.bath.fill_cache(x)
 
-        # evaluate moments
-        particle = self.particles[0]
-        eta_density = particle.get_eta_density()
-        energy_density = particle.get_energy_density()
-        pressure_density = particle.get_pressure_density()
-        number_density = particle.get_number_density()
-        entropy_density = particle.get_entropy_density()
-        eta_density_rel = (eta_density - particle.eta_density_equi()) / particle.eta_density_equi()
-        energy_density_rel = (
-            energy_density - particle.energy_density_equi()
-        ) / particle.energy_density_equi()
-        pressure_density_rel = (
-            pressure_density - particle.pressure_density_equi()
-        ) / particle.pressure_density_equi()
-        number_density_rel = (
-            number_density - particle.number_density_equi()
-        ) / particle.number_density_equi()
+        xs = x.split(self.cfg.training.batchsize)
+        self.results_xdependence = None
+        for x in xs:
+            self.bath.fill_cache(x)
 
-        # loss evaluation
-        losses_main_simple, dev, std, fluid_LHS, fluid_RHS = [], [], [], [], []
-        diagnostics = {
-            "df_dx": [],
-            "H_x": [],
-            "C": [],
-            "Gamma_pls": [],
-            "Gamma_mns": [],
-            "Gamma_scale": [],
-            "Delta": [],
-        }
-        for _ in range(self.cfg.evaluation.nbatches):
-            integrand, _, _, diagnostic = self.bath.get_boltzmann_violation(
-                nsamples=self.cfg.training.nsamples, diagnostics=True
-            )
-            _, loss_main_simple, dev0, std0 = self.loss_fn(integrand, no_reduce=True)
-            fluid_LHS0, fluid_RHS0 = self.bath.get_fluid_violation(
-                nsamples=self.cfg.training.nsamples
-            )
-            losses_main_simple.append(loss_main_simple)
-            dev.append(dev0)
-            std.append(std0)
-            fluid_LHS.append(fluid_LHS0)
-            fluid_RHS.append(fluid_RHS0)
-            for key, val in diagnostic.items():
-                diagnostics[key].append(val)
-        losses_main_simple = torch.stack(losses_main_simple, dim=0).squeeze(dim=-1)
-        dev = torch.stack(dev, dim=0).squeeze(dim=-1)
-        std = torch.stack(std, dim=0).squeeze(dim=-1)
-        fluid_LHS = torch.stack(fluid_LHS, dim=0).squeeze(dim=-1)
-        fluid_RHS = torch.stack(fluid_RHS, dim=0).squeeze(dim=-1)
-        diagnostics = {
-            key: torch.stack(val, dim=0).squeeze(dim=-1) for key, val in diagnostics.items()
-        }
+            # evaluate moments
+            particle = self.particles[0]
+            eta_density = particle.get_eta_density()
+            energy_density = particle.get_energy_density()
+            pressure_density = particle.get_pressure_density()
+            number_density = particle.get_number_density()
+            entropy_density = particle.get_entropy_density()
+            eta_density_rel = (
+                eta_density - particle.eta_density_equi()
+            ) / particle.eta_density_equi()
+            energy_density_rel = (
+                energy_density - particle.energy_density_equi()
+            ) / particle.energy_density_equi()
+            pressure_density_rel = (
+                pressure_density - particle.pressure_density_equi()
+            ) / particle.pressure_density_equi()
+            number_density_rel = (
+                number_density - particle.number_density_equi()
+            ) / particle.number_density_equi()
 
-        self.results_xdependence = {
-            "x": x,
-            "eta_density": eta_density,
-            "energy_density": energy_density,
-            "pressure_density": pressure_density,
-            "number_density": number_density,
-            "entropy_density": entropy_density,
-            "eta_density_rel": eta_density_rel.abs(),
-            "energy_density_rel": energy_density_rel.abs(),
-            "pressure_density_rel": pressure_density_rel.abs(),
-            "number_density_rel": number_density_rel.abs(),
-            "Delta": diagnostics["Delta"],
-            "Delta_abs": diagnostics["Delta"].abs(),
-            "df_dx": diagnostics["df_dx"],
-            "df_dx_abs": diagnostics["df_dx"].abs(),
-            "H_x": diagnostics["H_x"],
-            "C_abs": diagnostics["C"].abs(),
-            "C/H_x abs": (diagnostics["C"] / diagnostics["H_x"]).abs(),
-            "C/Gamma_pls abs": (diagnostics["C"] / diagnostics["Gamma_pls"]).abs(),
-            "C/Gamma_mns abs": (diagnostics["C"] / diagnostics["Gamma_mns"]).abs(),
-            "Gamma_scale": diagnostics["Gamma_scale"],
-            "C": diagnostics["C"],
-            "Gamma_pls": diagnostics["Gamma_pls"],
-            "Gamma_mns": diagnostics["Gamma_mns"],
-            "C/H_x": diagnostics["C"] / diagnostics["H_x"],
-            "Gamma_pls/H_x": diagnostics["Gamma_pls"] / diagnostics["H_x"],
-            "Gamma_mns/H_x": diagnostics["Gamma_mns"] / diagnostics["H_x"],
-            "C/Gamma_pls": diagnostics["C"] / diagnostics["Gamma_pls"],
-            "C/Gamma_mns": diagnostics["C"] / diagnostics["Gamma_mns"],
-            "fluid_LHS": fluid_LHS,
-            "fluid_RHS": fluid_RHS,
-            "fluid_LHS abs": fluid_LHS.abs(),
-            "fluid_RHS abs": fluid_RHS.abs(),
-            "loss_main_simple": losses_main_simple,
-            "dev": dev,
-            "absdev": dev.abs(),
-            "std": std,
-        }
-        for key, val in self.results_xdependence.items():
-            self.results_xdependence[key] = val.detach().cpu()
+            # loss evaluation
+            losses_main_simple, dev, std, fluid_LHS, fluid_RHS = [], [], [], [], []
+            diagnostics = {
+                "df_dx": [],
+                "H_x": [],
+                "C": [],
+                "Gamma_pls": [],
+                "Gamma_mns": [],
+                "Gamma_scale": [],
+                "Delta": [],
+            }
+            for _ in range(self.cfg.evaluation.nbatches):
+                integrand, _, _, diagnostic = self.bath.get_boltzmann_violation(
+                    nsamples=self.cfg.training.nsamples, diagnostics=True
+                )
+                _, loss_main_simple, dev0, std0 = self.loss_fn(integrand, no_reduce=True)
+                fluid_LHS0, fluid_RHS0 = self.bath.get_fluid_violation(
+                    nsamples=self.cfg.training.nsamples
+                )
+                losses_main_simple.append(loss_main_simple)
+                dev.append(dev0)
+                std.append(std0)
+                fluid_LHS.append(fluid_LHS0)
+                fluid_RHS.append(fluid_RHS0)
+                for key, val in diagnostic.items():
+                    diagnostics[key].append(val)
+            losses_main_simple = torch.stack(losses_main_simple, dim=0).squeeze(dim=-1)
+            dev = torch.stack(dev, dim=0).squeeze(dim=-1)
+            std = torch.stack(std, dim=0).squeeze(dim=-1)
+            fluid_LHS = torch.stack(fluid_LHS, dim=0).squeeze(dim=-1)
+            fluid_RHS = torch.stack(fluid_RHS, dim=0).squeeze(dim=-1)
+            diagnostics = {
+                key: torch.stack(val, dim=0).squeeze(dim=-1) for key, val in diagnostics.items()
+            }
 
-        self.bath.clear_cache()
+            results_xdependence = {
+                "x": x,
+                "eta_density": eta_density,
+                "energy_density": energy_density,
+                "pressure_density": pressure_density,
+                "number_density": number_density,
+                "entropy_density": entropy_density,
+                "eta_density_rel": eta_density_rel.abs(),
+                "energy_density_rel": energy_density_rel.abs(),
+                "pressure_density_rel": pressure_density_rel.abs(),
+                "number_density_rel": number_density_rel.abs(),
+                "Delta": diagnostics["Delta"],
+                "Delta_abs": diagnostics["Delta"].abs(),
+                "df_dx": diagnostics["df_dx"],
+                "df_dx_abs": diagnostics["df_dx"].abs(),
+                "H_x": diagnostics["H_x"],
+                "C_abs": diagnostics["C"].abs(),
+                "C/H_x abs": (diagnostics["C"] / diagnostics["H_x"]).abs(),
+                "C/Gamma_pls abs": (diagnostics["C"] / diagnostics["Gamma_pls"]).abs(),
+                "C/Gamma_mns abs": (diagnostics["C"] / diagnostics["Gamma_mns"]).abs(),
+                "Gamma_scale": diagnostics["Gamma_scale"],
+                "C": diagnostics["C"],
+                "Gamma_pls": diagnostics["Gamma_pls"],
+                "Gamma_mns": diagnostics["Gamma_mns"],
+                "C/H_x": diagnostics["C"] / diagnostics["H_x"],
+                "Gamma_pls/H_x": diagnostics["Gamma_pls"] / diagnostics["H_x"],
+                "Gamma_mns/H_x": diagnostics["Gamma_mns"] / diagnostics["H_x"],
+                "C/Gamma_pls": diagnostics["C"] / diagnostics["Gamma_pls"],
+                "C/Gamma_mns": diagnostics["C"] / diagnostics["Gamma_mns"],
+                "fluid_LHS": fluid_LHS,
+                "fluid_RHS": fluid_RHS,
+                "fluid_LHS abs": fluid_LHS.abs(),
+                "fluid_RHS abs": fluid_RHS.abs(),
+                "loss_main_simple": losses_main_simple,
+                "dev": dev,
+                "absdev": dev.abs(),
+                "std": std,
+            }
+            for key, val in results_xdependence.items():
+                results_xdependence[key] = val.detach().cpu()
+            if self.results_xdependence is None:
+                self.results_xdependence = results_xdependence
+            else:
+                for key in self.results_xdependence.keys():
+                    self.results_xdependence[key] = torch.cat(
+                        [self.results_xdependence[key], results_xdependence[key]], dim=-1
+                    )
+
+            self.bath.clear_cache()
 
     def _eval_fixed_x(self, label, x):
         LOGGER.info("Evaluating at fixed x...")
