@@ -117,7 +117,7 @@ class GammaMixture(Module):
         contribution_lin = self._power_moment(power, *kwargs_lin)
 
         kwargs_sq = [self.cache[cache][k] for k in ["weights_sq", "conc_sq", "rate_sq"]]
-        contribution_sq = 0.5 * self._power_moment((power - 1) / 2, *kwargs_sq)
+        contribution_sq = self._power_moment(power / 2, *kwargs_sq)
         return contribution_lin + contribution_sq
 
     def _power_moment(
@@ -138,8 +138,7 @@ class GammaMixture(Module):
         contribution_lin = self._general_moment(g_func, *kwargs_lin, **kwargs)
 
         def g_func_sq(u):
-            z = u.sqrt()
-            return g_func(z) / (2 * z)
+            return g_func(u.sqrt())
 
         kwargs_sq = [self.cache[cache][k] for k in ["weights_sq", "conc_sq", "rate_sq"]]
         contribution_sq = self._general_moment(g_func_sq, *kwargs_sq, **kwargs)
@@ -261,7 +260,7 @@ class GeneratorTemperatureScaled(Module):
 class SquaredGamma(D.TransformedDistribution):
     def __init__(self, concentration, rate):
         gamma = D.Gamma(concentration, rate)
-        super().__init__(gamma, D.transforms.PowerTransform(exponent=2))
+        super().__init__(gamma, D.transforms.PowerTransform(exponent=0.5))
 
 
 class MixtureDifferentFamily(D.Distribution):

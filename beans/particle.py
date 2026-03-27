@@ -50,9 +50,7 @@ class Particle(Module):
             return polylog(order, arg) if is_boson else -polylog(order, -arg)
 
         # equilibrium moments at x=0, using mass=0
-        self._number_density_equi = (
-            1 / math.pi**2 * dofs * temperature**3 * _polylog(3)
-        )  # truely constant
+        self._number_density_equi = 1 / math.pi**2 * dofs * temperature**3 * _polylog(3)
         self._eta_density_equi = 1 / (4 * math.pi**2) * dofs * temperature**2 * _polylog(2)
         self._energy_density_equi = 3 / math.pi**2 * dofs * temperature**4 * _polylog(4)
         self._pressure_density_equi = self._energy_density_equi / 3

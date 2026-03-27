@@ -15,7 +15,7 @@ def test_shapes(mass, is_boson, dofs, temperature, batchsize=16, nsamples=100):
     torch.set_default_dtype(torch.float64)
 
     def net(out_channels):
-        return MLP(in_channels=2, out_channels=out_channels, hidden_channels=32, hidden_layers=2)
+        return MLP(in_channels=1, out_channels=out_channels, hidden_channels=32, hidden_layers=2)
 
     particle = Particle(
         net=net,
@@ -55,7 +55,7 @@ def test_fermion_f_le_1(mass, temperature=1, iterations=100):
     torch.set_default_dtype(torch.float64)
 
     def net(out_channels):
-        return MLP(in_channels=2, out_channels=out_channels, hidden_channels=32, hidden_layers=2)
+        return MLP(in_channels=1, out_channels=out_channels, hidden_channels=32, hidden_layers=2)
 
     particle = Particle(
         net=net,
