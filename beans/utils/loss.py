@@ -10,12 +10,9 @@ class HeteroscedasticLossWithScoreFunction(nn.Module):
     - Add score loss term if score is given (for correct gradients when sampling from learned distribution)
     """
 
-    def __init__(self, dtype, heteroscedastic: bool = True, baseline_alpha: float = 0):
+    def __init__(self, dtype, heteroscedastic: bool = True):
         super().__init__()
         self.heteroscedastic = heteroscedastic
-        self.baseline_alpha = baseline_alpha
-        self.register_buffer("baseline_inner", torch.tensor(0.0))
-        self.register_buffer("baseline_outer", torch.tensor(0.0))
         self.loss_min = math.log(torch.finfo(dtype).eps) if heteroscedastic else 0.0
 
     def forward(
@@ -51,34 +48,26 @@ class HeteroscedasticLossWithScoreFunction(nn.Module):
                     Delta * delta / std**2
                     + 1 / N * (std**2 - Delta**2) / (2 * std**4) * (delta - Delta) ** 2
                 )
-
             else:
                 gscore0 = 2 * Delta * delta
 
             # subtract constant baseline to minimize variance
-            baseline_estimate = gscore0.mean(dim=-1, keepdim=True)
-            self.baseline_inner = (
-                self.baseline_alpha * self.baseline_inner
-                + (1 - self.baseline_alpha) * baseline_estimate
-            )
-            gscore = gscore0 - self.baseline_inner
-
+            baseline_inner = gscore0.mean(dim=-1, keepdim=True)
+            gscore = gscore0 - baseline_inner
             loss_score_inner = torch.mean(gscore.detach() * score_inner, dim=-1)
         else:
             loss_score_inner = 0
 
         if score_outer is not None:
             # extra loss term from score function in learned importance sampling (outer sampling)
-            # batchsize_y = 1 -> no mean required
             gscore0 = loss_simple
-            baseline_estimate = gscore0
-            self.baseline_outer = (
-                self.baseline_alpha * self.baseline_outer
-                + (1 - self.baseline_alpha) * baseline_estimate
-            )
-            gscore = gscore0 - self.baseline_outer
+            B = gscore0.shape[0]
+            if B > 1:
+                # leave-one-out baseline to avoid bias
+                batch_sum = gscore0.detach().sum(dim=0, keepdim=True)
+                baseline_outer = (batch_sum - gscore0.detach()) / (B - 1)
+                gscore = gscore0 - baseline_outer
             loss_score_outer = gscore.detach() * score_outer
-
         else:
             loss_score_outer = 0
 

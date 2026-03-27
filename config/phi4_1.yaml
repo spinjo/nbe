@@ -3,7 +3,6 @@ exp_name: phi4_1_debug
 
 bath:
  heteroscedastic: true
- baseline_alpha: 0.
  boundary: minimal
  boundary_std: 1e-2
  boundary_mdmm: true
