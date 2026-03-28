@@ -217,6 +217,7 @@ class Particle(Module):
         return energy
 
     def get_C_eta(self, y: torch.Tensor, cache: str = "default"):
+        y = y.clamp(min=self.generator.generator.eps)
         energy = self.get_energy(y, cache=cache)
         C_eta = 4 * math.pi**2 * energy / (self.dofs * y**2)
         assert torch.isfinite(C_eta).all()

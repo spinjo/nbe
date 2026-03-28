@@ -212,7 +212,8 @@ class NParticles(Bath):
         return p, det
 
     def _get_Lambda(self, p, cache="default"):
-        ys = p[..., 1:].square().sum(dim=-1).clamp(min=0).sqrt().unbind(dim=-1)
+        ys = p[..., 1:].square().sum(dim=-1).clamp(min=0).sqrt()
+        ys = ys.clamp(min=self.particle.generator.generator.eps).unbind(dim=-1)
         fs = [self.particle.get_f(y, cache=cache) for y in ys]
         f1, f2, f3, f4 = fs
 
