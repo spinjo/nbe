@@ -25,7 +25,6 @@ class DetailedBalanceExperiment(BaseExperiment):
         self.loss_fn = HeteroscedasticLossWithScoreFunction(
             dtype=self.dtype,
             heteroscedastic=self.cfg.bath.heteroscedastic,
-            baseline_alpha=self.cfg.bath.baseline_alpha,
         )
         if self.cfg.bath.boundary == "minimal":
             num_lambdas = 2
@@ -61,7 +60,9 @@ class DetailedBalanceExperiment(BaseExperiment):
 
         if not self.cfg.bath.boundary_only:
             integrand, score = self.bath.get_collision_operator(nsamples=self.cfg.training.nsamples)
-            loss_main, loss_main_simple, dev, std = self.loss_fn(integrand, score_inner=score)
+            loss_main, diagnostics = self.loss_fn(integrand, score_inner=score)
+            loss_main_simple = diagnostics["loss_simple"]
+            dev, std = diagnostics["Delta"], diagnostics["std"]
         else:
             loss_main = torch.tensor(0.0, device=self.device, dtype=self.dtype)
             loss_main_simple, dev, std = loss_main.clone(), loss_main.clone(), loss_main.clone()
@@ -172,10 +173,10 @@ class DetailedBalanceExperiment(BaseExperiment):
         self.bath.fill_cache(x)
 
         integrand, score = self.bath.get_collision_operator(nsamples=self.cfg.evaluation.nsamples)
-        _, _, dev, std = self.loss_fn(integrand, score_inner=score)
-        dev = dev.squeeze(0).cpu().mean().item()
-        if std is not None:
-            std = std.squeeze(0).cpu().mean().item()
+        _, diagnostics = self.loss_fn(integrand, score_inner=score)
+        dev = diagnostics["Delta"].squeeze(0).cpu().mean().item()
+        if diagnostics["std"] is not None:
+            std = diagnostics["std"].squeeze(0).cpu().mean().item()
         else:
             std = 0
         LOGGER.info(f"Collision integral = {dev:.2e} +/- {std:.2e}")
