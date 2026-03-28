@@ -1,0 +1,44 @@
+exp_type: phi4_n
+exp_name: phi4_n_debug
+
+bath:
+ boundary: minimal
+ boundary_std: 1e-2
+ boundary_mdmm: true
+ boundary_mdmm_damping: 1.0
+ xsampler_s: 1
+ gamma_scale: false
+
+model:
+ num_particles: 2
+ coupling_mean: 1e0
+ coupling_std_rel: 0.1
+ mass: 0
+ mP: 1e4
+ mass0: 1
+ temperature_mean: 1
+ temperature_std_rel: 0.1
+ dofs: 1
+ include_NLO: false
+ seed: null
+
+training:
+ batchsize: 50
+ nsamples: 1000
+
+particles:
+ _target_: torch.nn.ModuleList
+ modules: []
+
+evaluation:
+ fixed_x: true
+ xdependence: true
+ nsamples: 100000
+ x_points: [1e-2, 1e-1, 0.5, 1, 2, 1e1, 1e2]
+ xrange: [1e-6, 1e6, 200]
+ nbatches: 100
+
+defaults:
+ - particle@particle0
+ - default
+ - _self_

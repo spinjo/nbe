@@ -10,6 +10,7 @@ import torch.multiprocessing as mp
 
 from experiments.detbal.experiment import DetailedBalanceExperiment
 from experiments.phi4.experiment import Phi4SingleExeriment
+from experiments.phi4.experiment_n import Phi4NExeriment
 
 
 @hydra.main(config_path="config", config_name="detbal", version_base=None)
@@ -56,6 +57,8 @@ def ddp_worker(rank, cfg):
         constructor = DetailedBalanceExperiment
     elif cfg.exp_type == "phi4_1":
         constructor = Phi4SingleExeriment
+    elif cfg.exp_type == "phi4_n":
+        constructor = Phi4NExeriment
     else:
         raise ValueError(f"exp_type {cfg.exp_type} not implemented")
 

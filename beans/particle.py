@@ -107,7 +107,7 @@ class Particle(Module):
 
     def __repr__(self):
         stat = "Boson" if self.is_boson else "Fermion"
-        return f"{stat}(mphys={self._mass},dofs={self.dofs})"
+        return f"{stat}(mphys={self._mass},dofs={self.dofs},T0={self.temperature:.2e})"
 
     def embed_x(self, x, max=50):
         logx = x.clamp(min=math.exp(-max), max=math.exp(max)).log()
