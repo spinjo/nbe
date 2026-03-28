@@ -76,8 +76,16 @@ class HeteroscedasticLossWithScoreFunction(nn.Module):
         if not no_reduce:
             loss_full = loss_full.mean()
             loss_simple = loss_simple.mean()
-            loss_score_inner = loss_score_inner.mean()
-            loss_score_outer = loss_score_outer.mean()
+            loss_score_inner = (
+                loss_score_inner.mean()
+                if isinstance(loss_score_inner, torch.Tensor)
+                else loss_score_inner
+            )
+            loss_score_outer = (
+                loss_score_outer.mean()
+                if isinstance(loss_score_outer, torch.Tensor)
+                else loss_score_outer
+            )
 
         diagnostics = {
             "loss_simple": loss_simple,

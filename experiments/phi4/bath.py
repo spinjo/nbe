@@ -34,9 +34,6 @@ class SingleParticle(Bath):
 
             self.particle.set_thermal_mass_func(thermal_mass)
 
-        else:
-            self.particle.set_thermal_mass_func(lambda cache: 0.0)
-
     def clear_cache(self, cache=None):
         self.particle.clear_cache(cache=cache)
 

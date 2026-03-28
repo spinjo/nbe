@@ -39,7 +39,10 @@ class Particle(Module):
         self.fermion_sampling_factor = fermion_sampling_factor
         self.conc_offset = conc_offset
 
-        self._thermal_mass_func = None
+        def no_thermal_mass(cache):
+            return 0.0
+
+        self._thermal_mass_func = no_thermal_mass
 
         self.use_scale_embed = scale_embed is not None
         if scale_embed is not None:
