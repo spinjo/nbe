@@ -25,6 +25,7 @@ class Particle(Module):
         generator: str = "gamma",
         fermion_sampling_factor: float = 2,
         scale_embed: float = 1,
+        conc_offset: bool = False,
         generator_kwargs={},
     ):
         super().__init__()
@@ -36,6 +37,7 @@ class Particle(Module):
         self._dofs = dofs
         self.learn_eta = learn_eta
         self.fermion_sampling_factor = fermion_sampling_factor
+        self.conc_offset = conc_offset
 
         self.use_scale_embed = scale_embed is not None
         if scale_embed is not None:
@@ -126,7 +128,12 @@ class Particle(Module):
         generator_params = params[..., 1:]
         assert torch.isfinite(params).all()
 
-        self.generator.fill_cache(generator_params, cache=cache)
+        if self.conc_offset:
+            mass = self.get_mass(cache=cache).unsqueeze(-1)
+            conc_lin_offset = 2 * mass / (mass + self.temperature)
+        else:
+            conc_lin_offset = 0.0
+        self.generator.fill_cache(generator_params, conc_lin_offset=conc_lin_offset, cache=cache)
 
         def g_func(y):
             energy = self.get_energy(y, cache=cache)

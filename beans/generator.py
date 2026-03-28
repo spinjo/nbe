@@ -62,13 +62,19 @@ class GammaMixture(Module):
         else:
             del self.cache[cache]
 
-    def fill_cache(self, params: torch.Tensor, cache: str = "default", max: float = 20):
+    def fill_cache(
+        self,
+        params: torch.Tensor,
+        conc_lin_offset: torch.Tensor | float = 0.0,
+        cache: str = "default",
+        max: float = 20,
+    ):
         params = params.view(*params.shape[:-1], self.n_dist, 3)
 
         # initialize to Gamma(conc_mean+/-conc_std, rate_mean+/-rate_std)
         weights = F.softmax(params[..., 0].clamp(max=max), dim=-1)
         arg = F.softplus(self.conc_std * params[..., 2].clamp(max=max))
-        concentration = 1 + arg * (self.conc_mean - 1) / math.log(2)
+        concentration = 1 + conc_lin_offset + arg * (self.conc_mean - 1) / math.log(2)
         rate = params[..., 1].mul(self.rate_std).clamp(max=max).exp() * self.rate_mean
         assert torch.isfinite(weights).all()
         assert torch.isfinite(concentration).all()
