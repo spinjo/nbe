@@ -39,6 +39,8 @@ class Particle(Module):
         self.fermion_sampling_factor = fermion_sampling_factor
         self.conc_offset = conc_offset
 
+        self._thermal_mass_func = None
+
         self.use_scale_embed = scale_embed is not None
         if scale_embed is not None:
             self.register_parameter(
@@ -81,6 +83,9 @@ class Particle(Module):
     @property
     def temperature(self):
         return self._temperature
+
+    def set_thermal_mass_func(self, func):
+        self._thermal_mass_func = func
 
     def number_density_equi(self, cache: str = "default"):
         return self._number_density_equi
@@ -129,14 +134,14 @@ class Particle(Module):
         assert torch.isfinite(params).all()
 
         if self.conc_offset:
-            mass = self.get_mass(cache=cache).unsqueeze(-1)
+            mass = self.get_mass(cache=cache, neglect_thermal=True).unsqueeze(-1)
             conc_lin_offset = 2 * mass / (mass + self.temperature)
         else:
             conc_lin_offset = 0.0
         self.generator.fill_cache(generator_params, conc_lin_offset=conc_lin_offset, cache=cache)
 
         def g_func(y):
-            energy = self.get_energy(y, cache=cache)
+            energy = self.get_energy(y, cache=cache, neglect_thermal=True)
             return energy
 
         # for fermions, y_over_E is determined based on the bare probability density
@@ -193,12 +198,17 @@ class Particle(Module):
 
         return cache_export
 
-    def get_mass(self, cache: str = "default"):
+    def get_mass(self, cache: str = "default", min=1e-50, neglect_thermal=False):
+        assert self._thermal_mass_func is not None, "Thermal mass function not set"
         x = self.cache[cache]["x"]
-        return x * self._mass / self.mass0
+        vacuum_mass = x * self._mass / self.mass0
+        thermal_mass = 0.0 if neglect_thermal else self._thermal_mass_func(cache=cache)
+        effective_mass = (vacuum_mass**2 + thermal_mass**2).clamp(min=min).sqrt()
+        assert torch.isfinite(effective_mass).all()
+        return effective_mass
 
-    def get_energy(self, y: torch.Tensor, cache: str = "default", min=1e-10):
-        mass = self.get_mass(cache=cache).unsqueeze(-1)
+    def get_energy(self, y: torch.Tensor, cache: str = "default", min=1e-10, neglect_thermal=False):
+        mass = self.get_mass(cache=cache, neglect_thermal=neglect_thermal).unsqueeze(-1)
         energy = (y**2 + mass**2).clamp(min=min).sqrt()
         assert torch.isfinite(energy).all()
         return energy

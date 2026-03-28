@@ -27,6 +27,16 @@ class SingleParticle(Bath):
 
         self.mapping = TPropagatorMapping(integration_order=[0], invariant_power=0.7)
 
+        if self.include_NLO:
+
+            def thermal_mass(cache: str = "default"):
+                return self.coupling * self.particle.get_eta_density(cache=cache).detach()
+
+            self.particle.set_thermal_mass_func(thermal_mass)
+
+        else:
+            self.particle.set_thermal_mass_func(lambda cache: 0.0)
+
     def clear_cache(self, cache=None):
         self.particle.clear_cache(cache=cache)
 
