@@ -1,59 +1,100 @@
+import math
+
 import torch
 from torch import nn
 
 
-class HeteroscedasticLossWithScoreFunction(nn.MSELoss):
+class HeteroscedasticLossWithScoreFunction(nn.Module):
     """Boltzmann equation loss term
     - Option to use heteroscedastic loss or MSE (heteroscedastic recommended)
     - Add score loss term if score is given (for correct gradients when sampling from learned distribution)
     """
 
-    def __init__(self, heteroscedastic: bool = True, score_baseline: bool = True, **kwargs):
-        super().__init__(**kwargs)
+    def __init__(self, dtype, heteroscedastic: bool = True):
+        super().__init__()
         self.heteroscedastic = heteroscedastic
-        self.score_baseline = score_baseline
+        self.loss_min = math.log(torch.finfo(dtype).eps) if heteroscedastic else 0.0
 
     def forward(
         self,
-        input: torch.Tensor,
-        input_std: torch.Tensor | None = None,
-        target: torch.Tensor | None = None,
-        score: torch.Tensor | None = None,
-        integrand: torch.Tensor | None = None,
-        eps: float | None = None,
+        delta: torch.Tensor,
+        score_inner: torch.Tensor | None = None,
+        score_outer: torch.Tensor | None = None,
+        eps: float | None = 1e-10,
+        no_reduce: bool = False,
     ):
-        if target is None:
-            target = torch.zeros_like(input)
-        dev = input - target
+        assert torch.isfinite(delta).all()
+        eps = torch.finfo(delta.dtype).eps if eps is None else eps
 
-        eps = torch.finfo(input.dtype).eps if eps is None else eps
+        N = delta.shape[-1]
+        Delta = delta.mean(dim=-1, keepdim=True)
 
         if self.heteroscedastic:
-            # - log prob_normal(input-target, input_std)
-            input_std = input_std.clamp(min=eps)
-            loss_naive = dev**2 / (2 * input_std**2) + input_std.log()
-        else:
-            loss_naive = dev**2
+            std = delta.std(dim=-1, keepdim=True) / math.sqrt(N)
+            std = std.clamp(min=eps)
 
-        if score is not None:
-            # extra loss term from score function in learned importance sampling
-            assert score is not None
+            # - log prob_normal(Delta|0, std)
+            # add constant loss_min to make the loss non-negative
+            loss_simple = Delta**2 / (2 * std**2) + std.log() - self.loss_min
+        else:
+            loss_simple = Delta**2
+        assert torch.isfinite(loss_simple).all()
+
+        if score_inner is not None:
+            # extra loss term from score function in learned importance sampling (inner sampling)
 
             if self.heteroscedastic:
-                pre1 = dev / input_std**2 * integrand
-                pre2_a = (input_std**2 - dev**2) / (2 * input_std**4)
-                pre2_b = 1 / score.shape[-1] * (integrand - dev) ** 2
-                smart_zero = input_std**2 if self.score_baseline else 0  # trick to reduce variance
-                pre = pre1 + pre2_a * (pre2_b - smart_zero)
+                gscore0 = (
+                    Delta * delta / std**2
+                    + 1 / N * (std**2 - Delta**2) / (2 * std**4) * (delta - Delta) ** 2
+                )
             else:
-                pre = 2 * dev * integrand
+                gscore0 = 2 * Delta * delta
 
-            loss_score = torch.mean(pre.detach() * score, dim=-1)
+            # subtract constant baseline to minimize variance
+            baseline_inner = gscore0.mean(dim=-1, keepdim=True)
+            gscore = gscore0 - baseline_inner
+            loss_score_inner = torch.mean(gscore.detach() * score_inner, dim=-1)
         else:
-            loss_score = 0
+            loss_score_inner = 0
 
-        loss_full = loss_naive + loss_score
-        return loss_full.mean(), loss_naive.mean()
+        if score_outer is not None:
+            # extra loss term from score function in learned importance sampling (outer sampling)
+            gscore0 = loss_simple
+            B = gscore0.shape[0]
+            if B > 1:
+                # leave-one-out baseline to avoid bias
+                batch_sum = gscore0.detach().sum(dim=0, keepdim=True)
+                baseline_outer = (batch_sum - gscore0.detach()) / (B - 1)
+                gscore = gscore0 - baseline_outer
+            loss_score_outer = gscore.detach() * score_outer
+        else:
+            loss_score_outer = 0
+
+        loss_full = loss_simple + loss_score_inner + loss_score_outer
+        assert torch.isfinite(loss_full).all()
+        if not no_reduce:
+            loss_full = loss_full.mean()
+            loss_simple = loss_simple.mean()
+            loss_score_inner = (
+                loss_score_inner.mean()
+                if isinstance(loss_score_inner, torch.Tensor)
+                else loss_score_inner
+            )
+            loss_score_outer = (
+                loss_score_outer.mean()
+                if isinstance(loss_score_outer, torch.Tensor)
+                else loss_score_outer
+            )
+
+        diagnostics = {
+            "loss_simple": loss_simple,
+            "loss_score_inner": loss_score_inner,
+            "loss_score_outer": loss_score_outer,
+            "Delta": Delta,
+            "std": std if self.heteroscedastic else None,
+        }
+        return loss_full, diagnostics
 
 
 class MDMMMSELoss(nn.MSELoss):

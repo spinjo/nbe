@@ -2,11 +2,13 @@
 
 import math
 
+import mpmath as mp
 import torch
-from scipy.special import zeta
 from torch.nn import Module
 
 from beans.generator import EquilibriumGammaMixture, GammaMixture, GeneratorTemperatureScaled
+
+mp.mp.dps = 40
 
 
 class Particle(Module):
@@ -17,33 +19,48 @@ class Particle(Module):
         is_boson: bool,
         temperature: float,
         dofs: int = 1,
+        mass0: float = 1,
         chem_pot: float = 0,
         learn_eta: bool = True,
         generator: str = "gamma",
         fermion_sampling_factor: float = 2,
+        scale_embed: float = 1,
+        conc_offset: bool = False,
         generator_kwargs={},
     ):
         super().__init__()
-        self.mass = mass
-        self.is_boson = is_boson
+        self._mass = mass
+        self.mass0 = mass0
+        self._temperature = temperature
+        self._is_boson = is_boson
         self.sign = 1 if is_boson else -1
-        self.dofs = dofs
-        self.temperature = temperature
-        self.chem_pot = chem_pot
+        self._dofs = dofs
         self.learn_eta = learn_eta
         self.fermion_sampling_factor = fermion_sampling_factor
+        self.conc_offset = conc_offset
 
-        # equilibrium values for moments (use mass_comoving=0)
-        assert abs(chem_pot) < 1e-5, "Chemical potential boundary conditions not fully implemented"
-        self.eta_density_equi = 1 / 24 if self.is_boson else 1 / 48
-        self.eta_density_equi *= self.dofs * temperature**2
-        self.energy_density_equi = math.pi**2 / 30 if self.is_boson else 7 * math.pi**2 / 240
-        self.energy_density_equi *= self.dofs * temperature**4
-        self.pressure_density_equi = self.energy_density_equi / 3
-        self.number_density_equi = (
-            zeta(3) / (math.pi**2) if self.is_boson else 3 * zeta(3) / (4 * math.pi**2)
-        )
-        self.number_density_equi *= self.dofs * temperature**3
+        def no_thermal_mass(cache):
+            return 0.0
+
+        self._thermal_mass_func = no_thermal_mass
+
+        self.use_scale_embed = scale_embed is not None
+        if scale_embed is not None:
+            self.register_parameter(
+                "log_scale", torch.nn.Parameter(torch.tensor(math.log(scale_embed)))
+            )
+
+        self.register_parameter("log_etax_largex", torch.nn.Parameter(torch.tensor(0.0)))
+
+        def _polylog(order):
+            arg = math.exp(chem_pot / temperature)
+            return polylog(order, arg) if is_boson else -polylog(order, -arg)
+
+        # equilibrium moments at x=0, using mass=0
+        self._number_density_equi = 1 / math.pi**2 * dofs * temperature**3 * _polylog(3)
+        self._eta_density_equi = 1 / (4 * math.pi**2) * dofs * temperature**2 * _polylog(2)
+        self._energy_density_equi = 3 / math.pi**2 * dofs * temperature**4 * _polylog(4)
+        self._pressure_density_equi = self._energy_density_equi / 3
 
         if generator == "gamma":
             generator = GammaMixture(**generator_kwargs)
@@ -58,34 +75,93 @@ class Particle(Module):
         self.net = net(out_channels=out_channels)
         self.cache = {}
 
+    @property
+    def is_boson(self):
+        return self._is_boson
+
+    @property
+    def dofs(self):
+        return self._dofs
+
+    @property
+    def temperature(self):
+        return self._temperature
+
+    def set_thermal_mass_func(self, func):
+        self._thermal_mass_func = func
+
+    def number_density_equi(self, cache: str = "default"):
+        return self._number_density_equi
+
+    def eta_density_equi(self, cache: str = "default"):
+        y_over_E = self.cache[cache]["y_over_E"]
+        return self._eta_density_equi * y_over_E
+
+    def energy_density_equi(self, cache: str = "default"):
+        y_over_E = self.cache[cache]["y_over_E"]
+        return self._energy_density_equi / y_over_E
+
+    def pressure_density_equi(self, cache: str = "default"):
+        y_over_E = self.cache[cache]["y_over_E"]
+        return self._pressure_density_equi * y_over_E
+
     def __repr__(self):
         stat = "Boson" if self.is_boson else "Fermion"
-        return f"{stat}(m={self.mass},dofs={self.dofs})"
+        return f"{stat}(mphys={self._mass},dofs={self.dofs})"
 
-    def clear_cache(self):
-        self.cache = {}
-        self.generator.clear_cache()
+    def embed_x(self, x, max=50):
+        logx = x.clamp(min=math.exp(-max), max=math.exp(max)).log()
+        if not self.use_scale_embed:
+            u = logx
+        else:
+            # log-tanh compactification h(x) with dh(x)=0 at x=0/x=infty
+            scale = self.log_scale.clamp(min=-max, max=max).exp()
+            u = torch.tanh(logx / scale)
+        return u.unsqueeze(-1)
 
-    def fill_cache(self, u: torch.Tensor, cache: str = "default"):
-        if len(list(self.cache.keys())) > 0:
-            return
-        self.cache[cache] = {"u": u}
+    def clear_cache(self, cache=None):
+        if cache is None:
+            self.cache = {}
+        else:
+            del self.cache[cache]
 
-        mass = self.get_mass(cache=cache)
-        inputs = torch.stack([u, mass], dim=-1)
+        self.generator.clear_cache(cache=cache)
+
+    def fill_cache(self, x: torch.Tensor, cache: str = "default"):
+        self.cache[cache] = {"x": x}
+
+        inputs = self.embed_x(x)
         params = self.net(inputs).squeeze(-1)
-
-        eta_correction = params[..., 0]
+        eta_params = params[..., :1]
         generator_params = params[..., 1:]
+        assert torch.isfinite(params).all()
+
+        if self.conc_offset:
+            mass = self.get_mass(cache=cache, neglect_thermal=True).unsqueeze(-1)
+            conc_lin_offset = 2 * mass / (mass + self.temperature)
+        else:
+            conc_lin_offset = 0.0
+        self.generator.fill_cache(generator_params, conc_lin_offset=conc_lin_offset, cache=cache)
+
+        def g_func(y):
+            energy = self.get_energy(y, cache=cache, neglect_thermal=True)
+            return energy
+
+        # for fermions, y_over_E is determined based on the bare probability density
+        y_over_E_moment = self.generator.power_moment(1, cache=cache)
+        f_moment = self.generator.general_moment(g_func, cache=cache)
+        y_over_E = y_over_E_moment / f_moment
+        self.cache[cache]["y_over_E"] = y_over_E
 
         if self.learn_eta:
-            correction = eta_correction
+            alpha = eta_params[..., 0].clamp(min=-10, max=10)
+            eta_correction = torch.exp(alpha)
+            assert torch.isfinite(eta_correction).all()
         else:
-            correction = torch.zeros_like(eta_correction)
-        eta_density = self.eta_density_equi * correction.exp()
+            eta_correction = torch.ones_like(eta_params[..., 0])
+        eta_density = self.eta_density_equi(cache) * eta_correction
 
         self.cache[cache]["eta_density"] = eta_density
-        self.generator.fill_cache(generator_params, cache=cache)
 
         if not self.is_boson:
 
@@ -94,41 +170,56 @@ class Particle(Module):
                 return 1 / (1 + f)
 
             self.cache[cache]["norm"] = self.generator.general_moment(g_func, cache=cache)
+            assert torch.isfinite(self.cache[cache]["norm"]).all()
 
     def export_cache(self, cache: str = "default"):
         cache_export = {}
 
-        for i_u, u in enumerate(self.cache[cache]["u"].tolist()):
-            cache_export_u = {}
-            cache_export_u["eta_density"] = self.cache[cache]["eta_density"][i_u].cpu().item()
+        for i_x, x in enumerate(self.cache[cache]["x"].tolist()):
+            cache_export_x = {}
+            cache_export_x["eta_density"] = self.cache[cache]["eta_density"][i_x].cpu().item()
 
             mixture_list = []
-            _, idx = torch.sort(-self.generator.cache[cache]["weights"][i_u])
-            for i_ev in range(len(self.generator.cache[cache]["weights"][i_u])):
+            _, idx_lin = torch.sort(-self.generator.cache[cache]["weights_lin"][i_x])
+            for i_ev in range(len(self.generator.cache[cache]["weights_lin"][i_x])):
                 mixture_list.append(
                     {
-                        k: self.generator.cache[cache][k][i_u][idx][i_ev].cpu().item()
-                        for k in ["weights", "rate", "concentration"]
+                        k: self.generator.cache[cache][k][i_x][idx_lin[i_ev]].cpu().item()
+                        for k in ["weights_lin", "rate_lin", "conc_lin"]
                     }
                 )
-            cache_export_u["mixture"] = mixture_list
-            cache_export[f"u={u}"] = cache_export_u
+            _, idx_sq = torch.sort(-self.generator.cache[cache]["weights_sq"][i_x])
+            for i_ev in range(len(self.generator.cache[cache]["weights_sq"][i_x])):
+                mixture_list.append(
+                    {
+                        k: self.generator.cache[cache][k][i_x][idx_sq[i_ev]].cpu().item()
+                        for k in ["weights_sq", "rate_sq", "conc_sq"]
+                    }
+                )
+            cache_export_x["mixture"] = mixture_list
+            cache_export[f"x={x}"] = cache_export_x
 
         return cache_export
 
-    def get_mass(self, cache: str = "default"):
-        u = self.cache[cache]["u"]
-        x = get_x(u)
-        return x * self.mass
+    def get_mass(self, cache: str = "default", min=1e-50, neglect_thermal=False):
+        assert self._thermal_mass_func is not None, "Thermal mass function not set"
+        x = self.cache[cache]["x"]
+        vacuum_mass = x * self._mass / self.mass0
+        thermal_mass = 0.0 if neglect_thermal else self._thermal_mass_func(cache=cache)
+        effective_mass = (vacuum_mass**2 + thermal_mass**2).clamp(min=min).sqrt()
+        assert torch.isfinite(effective_mass).all()
+        return effective_mass
 
-    def get_energy(self, y: torch.Tensor, cache: str = "default"):
-        mass = self.get_mass(cache=cache).unsqueeze(-1)
-        energy = (y**2 + mass**2).sqrt()
+    def get_energy(self, y: torch.Tensor, cache: str = "default", min=1e-10, neglect_thermal=False):
+        mass = self.get_mass(cache=cache, neglect_thermal=neglect_thermal).unsqueeze(-1)
+        energy = (y**2 + mass**2).clamp(min=min).sqrt()
+        assert torch.isfinite(energy).all()
         return energy
 
     def get_C_eta(self, y: torch.Tensor, cache: str = "default"):
         energy = self.get_energy(y, cache=cache)
         C_eta = 4 * math.pi**2 * energy / (self.dofs * y**2)
+        assert torch.isfinite(C_eta).all()
         return C_eta
 
     def get_eta_density(self, cache: str = "default"):
@@ -155,6 +246,7 @@ class Particle(Module):
 
             y2_moment = self.generator.general_moment(g_func, cache=cache)
             energy_moment = self.cache[cache]["norm"] * self.get_mass(cache) ** 2 + y2_moment
+        assert torch.isfinite(energy_moment).all()
         energy_density = 2 * eta_density_bare * energy_moment
         self.cache[cache]["energy_density"] = energy_density
         return energy_density
@@ -195,11 +287,27 @@ class Particle(Module):
         self.cache[cache]["number_density"] = number_density
         return number_density
 
+    def get_entropy_density(self, cache: str = "default"):
+        if "entropy_density" in self.cache[cache]:
+            return self.cache[cache]["entropy_density"]
+
+        def g_func(y):
+            double_energy = 2 * self.get_energy(y, cache=cache)
+            f = self.get_f(y, cache=cache)
+            moment = -f.log() + self.sign * (1 + self.sign * f) / f * torch.log(1 + self.sign * f)
+            return moment * double_energy
+
+        entropy_moment = self.generator.general_moment(g_func, cache=cache)
+        eta_density = self.get_eta_density(cache=cache)
+        entropy_density = eta_density * entropy_moment
+        self.cache[cache]["entropy_density"] = entropy_density
+        return entropy_density
+
     def sample(self, nsamples: int, cache: str = "default"):
         if self.is_boson:
             samples = self.generator.sample(nsamples=nsamples, cache=cache)
         else:
-            batchsize = self.cache[cache]["u"].shape[0]
+            batchsize = self.cache[cache]["x"].shape[0]
             buffer_samples = [[] for _ in range(batchsize)]
             while min([sum([x.shape[0] for x in xs]) for xs in buffer_samples]) < nsamples:
                 samples_bare = self.generator.sample(
@@ -215,6 +323,7 @@ class Particle(Module):
             samples = torch.stack([torch.cat(xs, dim=0)[:nsamples] for xs in buffer_samples], dim=0)
 
         log_probs = self.get_log_prob(samples, cache=cache)
+        assert torch.isfinite(samples).all()
         return samples, log_probs
 
     def get_log_prob(self, y: torch.Tensor, cache: str = "default"):
@@ -226,6 +335,7 @@ class Particle(Module):
             f_bare = self._get_f_bare(y, cache=cache)
             norm = self.cache[cache]["norm"]
             log_prob_full = log_prob - torch.log(1 + f_bare) - norm.log().unsqueeze(-1)
+            assert torch.isfinite(log_prob_full).all()
             return log_prob_full
 
     def get_f(self, y: torch.Tensor, cache: str = "default"):
@@ -233,6 +343,7 @@ class Particle(Module):
         prob = self.get_log_prob(y, cache=cache).exp()
         C_eta = self.get_C_eta(y, cache=cache)
         f = eta_density * prob * C_eta
+        assert torch.isfinite(f).all()
         return f
 
     def get_Phi(self, y: torch.Tensor, cache: str = "default"):
@@ -257,6 +368,7 @@ class Particle(Module):
         return f_bare
 
 
-def get_x(u: torch.Tensor):
-    logx = torch.logit(u)
-    return logx.exp()
+def polylog(order, z):
+    z = mp.mpf(z)
+    res = mp.polylog(order, z)
+    return float(res)

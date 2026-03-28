@@ -54,8 +54,9 @@ class BaseExperiment:
     def full_run(self):
         t0 = time.time()
 
+        self.init_physics_pre()
         self.init_particles()
-        self.init_physics()
+        self.init_physics_post()
 
         # save config
         self._save_config("config.yaml")
@@ -298,6 +299,15 @@ class BaseExperiment:
     def _init_scheduler(self):
         if self.cfg.training.scheduler is None:
             self.scheduler = None  # constant lr
+        elif self.cfg.training.scheduler == "OneCycleLR":
+            self.scheduler = torch.optim.lr_scheduler.OneCycleLR(
+                self.optimizer,
+                max_lr=self.cfg.training.lr,
+                pct_start=self.cfg.training.onecycle_pct_start,
+                div_factor=self.cfg.training.onecycle_div_factor,
+                final_div_factor=self.cfg.training.onecycle_final_div_factor,
+                total_steps=int(self.cfg.training.iterations * self.cfg.training.scheduler_scale),
+            )
         elif self.cfg.training.scheduler == "CosineAnnealingLR":
             self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
                 self.optimizer,
@@ -367,7 +377,7 @@ class BaseExperiment:
             self.particles.train()
             t0 = time.time()
             loss = self._step(step)
-            pbar.set_description(f"Loss = {loss:8>.2e}")
+            pbar.set_description(f"Loss = {loss:>10.2e}")
             train_time += time.time() - t0
 
             # validation (and early stopping)

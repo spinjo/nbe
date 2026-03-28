@@ -7,6 +7,7 @@ from pdf2image import convert_from_path
 
 from experiments.logger import LOGGER
 from experiments.plots import plot_training_metric
+from experiments.utils import least_squares_linear_fit
 
 
 def plotter(cfg, plot_path, plot_dict):
@@ -45,10 +46,11 @@ def plotter(cfg, plot_path, plot_dict):
                     labels=["train", "val"],
                     logy=key
                     in [
+                        "loss_main_simple",
                         "mse",
                         "mean_abs",
                         "std",
-                        "loss_boundary",
+                        "loss_boundary_simple",
                         "absdev_eta_density",
                         "absdev_number_density",
                         "absdev_pressure_density",
@@ -168,15 +170,32 @@ def plotter(cfg, plot_path, plot_dict):
         filename = f"{plot_path}/mixture.pdf"
         with PdfPages(filename) as file:
             for step, vals in reversed(plot_dict["val_tracker"].items()):
-                weights = cfg.particle0.generator_kwargs.n_dist * vals["weights"]
+                weights_lin = cfg.particle0.generator_kwargs.n_dist * vals["weights_lin"]
+                weights_sq = cfg.particle0.generator_kwargs.n_dist * vals["weights_sq"]
 
                 fig, ax = plt.subplots(1, 1, figsize=(5, 4))
-                ax.scatter(vals["concentration"], vals["rate"], s=weights, alpha=0.5)
+                ax.scatter(
+                    vals["conc_lin"],
+                    vals["rate_lin"],
+                    s=weights_lin,
+                    c="r",
+                    alpha=0.5,
+                    label=r"$\gamma (z|\alpha, \lambda)$ terms",
+                )
+                ax.scatter(
+                    vals["conc_sq"],
+                    vals["rate_sq"],
+                    s=weights_sq,
+                    c="b",
+                    alpha=0.5,
+                    label=r"$\gamma (z^2|\alpha, \lambda)$ terms",
+                )
                 ax.set_xlabel(r"$\alpha$")
                 ax.set_ylabel(r"$\lambda$")
                 ax.set_xlim(0, 5)
                 ax.set_ylim(0, 5)
                 ax.grid()
+                ax.legend(frameon=False, loc=2)
                 ax.text(
                     0.95,
                     0.95,
@@ -361,20 +380,3 @@ def plotter(cfg, plot_path, plot_dict):
 
 def get_z_test():
     return 10 ** torch.linspace(-2, 2, 100000)
-
-
-def least_squares_linear_fit(x, y):
-    # closed-form solution for linear fit, using log-weights in x-space
-    diff = x.diff(dim=-1) / 2
-    w = 1 / torch.cat([diff, diff[..., [-1]]], dim=-1)
-    W = w.sum(dim=-1)
-    Sx = (w * x).sum(dim=-1)
-    Sy = (w * y).sum(dim=-1)
-    Sxx = (w * x**2).sum(dim=-1)
-    Sxy = (w * x * y).sum(dim=-1)
-    slope = (W * Sxy - Sx * Sy) / (W * Sxx - Sx**2)
-    intercept = (Sy - slope * Sx) / W
-
-    yhat = slope.unsqueeze(-1) * x + intercept.unsqueeze(-1)
-    wrmse = torch.sqrt(torch.sum(w * (y - yhat) ** 2, dim=-1) / W)
-    return slope, intercept, wrmse

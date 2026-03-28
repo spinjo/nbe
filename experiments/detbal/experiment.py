@@ -7,6 +7,7 @@ import os
 import torch
 
 from beans.utils.loss import HeteroscedasticLossWithScoreFunction, MDMMMSELoss
+from beans.utils.xsampler import Deterministic
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.bath import SingleParticleBath
 from experiments.detbal.plots import get_z_test, plotter
@@ -14,12 +15,16 @@ from experiments.logger import LOGGER
 
 
 class DetailedBalanceExperiment(BaseExperiment):
-    def init_physics(self):
+    def init_physics_pre(self):
+        pass
+
+    def init_physics_post(self):
         self.bath = SingleParticleBath(particle=self.particles[0])
+        self.xsampler = Deterministic(x0=0.0, device=self.device)
 
         self.loss_fn = HeteroscedasticLossWithScoreFunction(
+            dtype=self.dtype,
             heteroscedastic=self.cfg.bath.heteroscedastic,
-            score_baseline=self.cfg.bath.score_baseline,
         )
         if self.cfg.bath.boundary == "minimal":
             num_lambdas = 2
@@ -50,14 +55,14 @@ class DetailedBalanceExperiment(BaseExperiment):
         super()._init_optimizer(param_groups)
 
     def batch_loss(self):
-        u = self.get_u(self.cfg.training.batchsize)
-        self.bath.fill_cache(u)
+        x = self.xsampler.sample((self.cfg.training.batchsize,))
+        self.bath.fill_cache(x)
 
         if not self.cfg.bath.boundary_only:
-            dev, std, integrand, score = self.bath.get_collision_operator(
-                u, nsamples=self.cfg.training.nsamples
-            )
-            loss_main, loss_main_simple = self.loss_fn(dev, std, integrand=integrand, score=score)
+            integrand, score = self.bath.get_collision_operator(nsamples=self.cfg.training.nsamples)
+            loss_main, diagnostics = self.loss_fn(integrand, score_inner=score)
+            loss_main_simple = diagnostics["loss_simple"]
+            dev, std = diagnostics["Delta"], diagnostics["std"]
         else:
             loss_main = torch.tensor(0.0, device=self.device, dtype=self.dtype)
             loss_main_simple, dev, std = loss_main.clone(), loss_main.clone(), loss_main.clone()
@@ -78,17 +83,17 @@ class DetailedBalanceExperiment(BaseExperiment):
 
         particle = self.particles[0]
         eta_density = (
-            particle.get_eta_density() - particle.eta_density_equi
-        ) / particle.eta_density_equi
+            particle.get_eta_density() - particle.eta_density_equi()
+        ) / particle.eta_density_equi()
         energy_density = (
-            particle.get_energy_density() - particle.energy_density_equi
-        ) / particle.energy_density_equi
+            particle.get_energy_density() - particle.energy_density_equi()
+        ) / particle.energy_density_equi()
         pressure_density = (
-            particle.get_pressure_density() - particle.pressure_density_equi
-        ) / particle.pressure_density_equi
+            particle.get_pressure_density() - particle.pressure_density_equi()
+        ) / particle.pressure_density_equi()
         number_density = (
-            particle.get_number_density() - particle.number_density_equi
-        ) / particle.number_density_equi
+            particle.get_number_density() - particle.number_density_equi()
+        ) / particle.number_density_equi()
 
         metrics = {
             "absdev_eta_density": eta_density.abs().mean(),
@@ -116,12 +121,13 @@ class DetailedBalanceExperiment(BaseExperiment):
         self.bath.clear_cache()
         return loss, loss_simple, metrics
 
+    @torch.no_grad()
     def validate(self, step):
         val_loss = super().validate(step)
 
         if self.cfg.evaluation.track_prob:
-            u = self.get_u(1)
-            self.bath.fill_cache(u)
+            x = self.xsampler.sample((1,))
+            self.bath.fill_cache(x)
 
             y = get_z_test().to(self.device).unsqueeze(0) * self.particles[0].temperature
             prob_learned = self.particles[0].get_log_prob(y).exp()
@@ -130,7 +136,7 @@ class DetailedBalanceExperiment(BaseExperiment):
 
             z = y / self.particles[0].temperature
             f_true = 1 / (z.exp() - self.particles[0].sign * 1)
-            eta_true = self.particles[0].eta_density_equi
+            eta_true = self.particles[0].eta_density_equi()
             prob_true = (
                 self.particles[0].dofs
                 * y**2
@@ -150,7 +156,7 @@ class DetailedBalanceExperiment(BaseExperiment):
                 "f_learned": f_learned,
                 "f_true": f_true,
             }
-            for key in ["weights", "concentration", "rate"]:
+            for key in ["weights_lin", "conc_lin", "rate_lin", "weights_sq", "conc_sq", "rate_sq"]:
                 self.val_tracker[step][key] = (
                     self.particles[0].generator.cache["default"][key].squeeze().detach().cpu()
                 )
@@ -163,13 +169,14 @@ class DetailedBalanceExperiment(BaseExperiment):
     def evaluate(self):
         self.validate(step="final")
 
-        u = self.get_u(1)
-        self.bath.fill_cache(u)
+        x = self.xsampler.sample((1,))
+        self.bath.fill_cache(x)
 
-        dev, std, _, _ = self.bath.get_collision_operator(u, nsamples=self.cfg.evaluation.nsamples)
-        dev = dev.squeeze(0).cpu().mean().item()
-        if std is not None:
-            std = std.squeeze(0).cpu().mean().item()
+        integrand, score = self.bath.get_collision_operator(nsamples=self.cfg.evaluation.nsamples)
+        _, diagnostics = self.loss_fn(integrand, score_inner=score)
+        dev = diagnostics["Delta"].squeeze(0).cpu().mean().item()
+        if diagnostics["std"] is not None:
+            std = diagnostics["std"].squeeze(0).cpu().mean().item()
         else:
             std = 0
         LOGGER.info(f"Collision integral = {dev:.2e} +/- {std:.2e}")
@@ -213,12 +220,14 @@ class DetailedBalanceExperiment(BaseExperiment):
             plot_dict["val_tracker"] = self.val_tracker
             plot_dict["train_metrics"] = self.train_metrics
             plot_dict["val_metrics"] = self.val_metrics
-            for key, value in self.train_metrics.items():
-                plot_dict[key] = value
         plotter(self.cfg, plot_path, plot_dict)
 
     def _init_metrics(self):
         metrics = {
+            "loss_main": [],
+            "loss_main_simple": [],
+            "loss_boundary": [],
+            "loss_boundary_simple": [],
             "absdev_eta_density": [],
             "absdev_energy_density": [],
             "absdev_pressure_density": [],
@@ -227,20 +236,13 @@ class DetailedBalanceExperiment(BaseExperiment):
             "energy_density": [],
             "pressure_density": [],
             "number_density": [],
-            "loss_main": [],
-            "loss_main_simple": [],
-            "loss_boundary": [],
-            "loss_boundary_simple": [],
             "mse": [],
             "mean": [],
             "mean_abs": [],
             "std": [],
-            "efficiency": [],
         }
+        if not self.particles[0].is_boson:
+            metrics["efficiency"] = []
         for i in range(len(self.boundary_fn.lambdas)):
             metrics[f"lambda_{i}"] = []
         return metrics
-
-    def get_u(self, N):
-        # corresponds to x=-inf
-        return torch.zeros(N, device=self.device)

@@ -13,6 +13,9 @@ weight_decay: 0
 scheduler: CosineAnnealingLR
 scheduler_scale: 1
 cosanneal_eta_min: 0
+onecycle_div_factor: 25
+onecycle_final_div_factor: 1e4
+onecycle_pct_start: 0.1
 
 log_every_n_steps: 200
 validate_interval: 1000

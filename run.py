@@ -9,6 +9,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from experiments.detbal.experiment import DetailedBalanceExperiment
+from experiments.phi4.experiment import Phi4SingleExeriment
 
 
 @hydra.main(config_path="config", config_name="detbal", version_base=None)
@@ -20,7 +21,8 @@ def main(cfg):
     else:
         world_size = 1
 
-    if world_size > 1:
+    # if world_size > 1:
+    if False:
         os.environ.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
         os.environ.setdefault("NCCL_DEBUG", "WARN")
         os.environ.setdefault("NCCL_IB_DISABLE", "1")
@@ -52,6 +54,8 @@ def ddp_worker(rank, cfg):
 
     if cfg.exp_type == "detbal":
         constructor = DetailedBalanceExperiment
+    elif cfg.exp_type == "phi4_1":
+        constructor = Phi4SingleExeriment
     else:
         raise ValueError(f"exp_type {cfg.exp_type} not implemented")
 
