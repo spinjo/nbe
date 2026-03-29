@@ -40,6 +40,7 @@ class Phi4SingleExeriment(BaseExperiment):
         self.loss_fn = HeteroscedasticLossWithScoreFunction(
             dtype=self.dtype,
             heteroscedastic=self.cfg.bath.heteroscedastic,
+            advantage_norm=self.cfg.bath.advantage_norm,
         )
 
         if self.cfg.bath.boundary == "minimal":
