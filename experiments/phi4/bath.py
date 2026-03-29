@@ -114,12 +114,15 @@ class SingleParticle(Bath):
         integrand_mns = matrix_element * Lambda_mns * det * energy_factor
 
         # score function required for extra loss term that ensures correct gradients
-        ys = p[..., 1:].square().sum(dim=-1).sqrt().unbind(dim=-1)
-        ys_inner = ys[1:2]
-        log_prob_inner = torch.stack(
-            [self.particle.get_log_prob(y, cache=cache) for y in ys_inner], dim=-1
+        y2 = (
+            p[..., 1, 1:]
+            .square()
+            .sum(dim=-1)
+            .clamp(min=0)
+            .sqrt()
+            .clamp(min=self.particle.generator.generator.eps)
         )
-        score_inner = log_prob_inner.sum(dim=-1)
+        score_inner = self.particle.get_log_prob(y2, cache=cache)
         return integrand, score_inner, integrand_pls, integrand_mns
 
     def _sample_phase_space(self, y1, nsamples, cache="default"):

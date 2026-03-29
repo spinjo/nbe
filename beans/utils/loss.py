@@ -10,9 +10,10 @@ class HeteroscedasticLossWithScoreFunction(nn.Module):
     - Add score loss term if score is given (for correct gradients when sampling from learned distribution)
     """
 
-    def __init__(self, dtype, heteroscedastic: bool = True):
+    def __init__(self, dtype, heteroscedastic: bool = True, advantage_norm: bool = False):
         super().__init__()
         self.heteroscedastic = heteroscedastic
+        self.advantage_norm = advantage_norm
         self.loss_min = math.log(torch.finfo(dtype).eps) if heteroscedastic else 0.0
 
     def forward(
@@ -44,30 +45,33 @@ class HeteroscedasticLossWithScoreFunction(nn.Module):
             # extra loss term from score function in learned importance sampling (inner sampling)
 
             if self.heteroscedastic:
-                gscore0 = (
+                advantage = (
                     Delta * delta / std**2
                     + 1 / N * (std**2 - Delta**2) / (2 * std**4) * (delta - Delta) ** 2
                 )
             else:
-                gscore0 = 2 * Delta * delta
+                advantage = 2 * Delta * delta
 
             # subtract constant baseline to minimize variance
-            baseline_inner = gscore0.mean(dim=-1, keepdim=True)
-            gscore = gscore0 - baseline_inner
-            loss_score_inner = torch.mean(gscore.detach() * score_inner, dim=-1)
+            advantage = advantage - advantage.mean(dim=-1, keepdim=True)
+            if self.advantage_norm:
+                advantage = advantage / advantage.std(dim=-1, keepdim=True).clamp(min=eps)
+            loss_score_inner = torch.mean(advantage.detach() * score_inner, dim=-1, keepdim=True)
         else:
             loss_score_inner = 0
 
         if score_outer is not None:
             # extra loss term from score function in learned importance sampling (outer sampling)
-            gscore0 = loss_simple
-            B = gscore0.shape[0]
+            advantage = loss_simple
+            B = advantage.shape[0]
             if B > 1:
                 # leave-one-out baseline to avoid bias
-                batch_sum = gscore0.detach().sum(dim=0, keepdim=True)
-                baseline_outer = (batch_sum - gscore0.detach()) / (B - 1)
-                gscore = gscore0 - baseline_outer
-            loss_score_outer = gscore.detach() * score_outer
+                batch_sum = advantage.detach().sum(dim=0, keepdim=True)
+                baseline_outer = (batch_sum - advantage.detach()) / (B - 1)
+                advantage = advantage - baseline_outer
+                if self.advantage_norm:
+                    advantage = advantage / advantage.std(dim=0, keepdim=True).clamp(min=eps)
+            loss_score_outer = advantage.detach() * score_outer
         else:
             loss_score_outer = 0
 
