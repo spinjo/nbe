@@ -105,32 +105,7 @@ class Phi4NExeriment(BaseExperiment):
         loss = loss_main + loss_boundary
         loss_simple = diagnostics["loss_simple"] + loss_boundary_simple
 
-        particle = self.particles[0]
-        eta_density = (
-            particle.get_eta_density(cache="boundary") - particle.eta_density_equi(cache="boundary")
-        ) / particle.eta_density_equi(cache="boundary")
-        energy_density = (
-            particle.get_energy_density(cache="boundary")
-            - particle.energy_density_equi(cache="boundary")
-        ) / particle.energy_density_equi(cache="boundary")
-        pressure_density = (
-            particle.get_pressure_density(cache="boundary")
-            - particle.pressure_density_equi(cache="boundary")
-        ) / particle.pressure_density_equi(cache="boundary")
-        number_density = (
-            particle.get_number_density(cache="boundary")
-            - particle.number_density_equi(cache="boundary")
-        ) / particle.number_density_equi(cache="boundary")
-
         metrics = {
-            "absdev_eta_density": eta_density.abs().mean(),
-            "absdev_energy_density": energy_density.abs().mean(),
-            "absdev_pressure_density": pressure_density.abs().mean(),
-            "absdev_number_density": number_density.abs().mean(),
-            "eta_density": particle.get_eta_density(cache="boundary").mean(),
-            "energy_density": particle.get_energy_density(cache="boundary").mean(),
-            "pressure_density": particle.get_pressure_density(cache="boundary").mean(),
-            "number_density": particle.get_number_density(cache="boundary").mean(),
             "loss_main": loss_main,
             "loss_main_simple": diagnostics["loss_simple"],
             "loss_score_outer": diagnostics["loss_score_outer"],
@@ -140,14 +115,7 @@ class Phi4NExeriment(BaseExperiment):
             "mse": diagnostics["Delta"].square().mean(),
             "mean": diagnostics["Delta"].mean(),
             "mean_abs": diagnostics["Delta"].mean().abs(),
-            "scale": particle.log_scale.exp()
-            if hasattr(particle, "log_scale")
-            else torch.tensor(1.0, device=self.device),
         }
-        if not self.particles[0].is_boson:
-            metrics["efficiency"] = particle.cache["default"]["norm"].mean()
-        for i in range(len(self.boundary_fn.lambdas)):
-            metrics[f"lambda_{i}"] = self.boundary_fn.lambdas[i]
         std = diagnostics["std"]
         if std is not None:
             metrics["std"] = std.mean()
@@ -431,22 +399,9 @@ class Phi4NExeriment(BaseExperiment):
             "loss_score_inner": [],
             "loss_boundary": [],
             "loss_boundary_simple": [],
-            "absdev_eta_density": [],
-            "absdev_energy_density": [],
-            "absdev_pressure_density": [],
-            "absdev_number_density": [],
-            "eta_density": [],
-            "energy_density": [],
-            "pressure_density": [],
-            "number_density": [],
             "mse": [],
             "mean": [],
             "mean_abs": [],
             "std": [],
-            "scale": [],
         }
-        if not self.particles[0].is_boson:
-            metrics["efficiency"] = []
-        for i in range(len(self.boundary_fn.lambdas)):
-            metrics[f"lambda_{i}"] = []
         return metrics

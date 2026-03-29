@@ -55,23 +55,33 @@ class NParticles(Bath):
                 particle.set_thermal_mass_func(thermal_mass)
 
         self.processes = {}
-        idxs = [(i, i, i, i) for i in range(len(self.particles))]
-        self.processes["self"] = {"idxs": idxs}
-        idxs = [
-            (i, i, j, j)
-            for i in range(len(self.particles))
-            for j in range(len(self.particles))
-            if i != j
-        ]
-        idxs = [
-            (i, j, i, j)
-            for i in range(len(self.particles))
-            for j in range(len(self.particles))
-            if i != j
-        ]
+        for i in range(len(self.particles)):
+            self.processes[i] = []
+            process = {
+                "type": "self-interaction",
+                "idxs": (i, i, i, i),
+                "coupling": self.couplings[(i, i)],
+            }
+            self.processes[i].append(process)
+            for j in range(len(self.particles)):
+                if i == j:
+                    continue
+                process = {
+                    "type": "annihilation",
+                    "idxs": (i, i, j, j),
+                    "coupling": self.couplings[(i, j)],
+                }
+                self.processes[i].append(process)
+                process = {
+                    "type": "scattering",
+                    "idxs": (i, j, i, j),
+                    "coupling": self.couplings[(i, j)],
+                }
+                self.processes[i].append(process)
+        self.use_processes = ["self-interaction", "annihilation", "scattering"]
 
     def clear_cache(self, cache=None):
-        for particle in self.particles:  # TODO: parallelize
+        for particle in self.particles:
             particle.clear_cache(cache=cache)
 
     def fill_cache(self, x, cache="default"):
@@ -79,42 +89,47 @@ class NParticles(Bath):
             particle.fill_cache(x, cache=cache)
 
     def get_boltzmann_violation(self, nsamples, cache="default", diagnostics=False):
-        y1, _ = self.particle.sample(nsamples=1, cache=cache)
-        score_outer = self.particle.get_log_prob(y1, cache=cache)
-
-        df_dx = self.get_df_dx(y1, cache=cache)
-        assert torch.isfinite(df_dx).all()
-        integrand, score_inner, integrand_pls, integrand_mns = self.get_collision_operator(
-            y1, nsamples, cache=cache
-        )
         hubble_x = self.get_hubble_x(cache=cache)
-        assert torch.isfinite(hubble_x).all()
-        violation = df_dx - integrand / hubble_x
 
-        differential = self._get_differential(y1, cache=cache)
-        violation = violation * differential
+        violations, scores_inner, scores_outer = [], [], []
+        for i, particle in enumerate(self.particles):
+            y1, _ = particle.sample(nsamples=1, cache=cache)
+            score_outer = particle.get_log_prob(y1, cache=cache)
+            df_dx = self.get_df_dx(particle, y1, cache=cache)
+            assert torch.isfinite(df_dx).all()
 
-        Gamma_scale = 1 / torch.mean(
-            differential * (integrand_pls + integrand_mns), dim=-1, keepdim=True
-        ).clamp(min=1e-10)
-        if self.gamma_scale:
-            violation = violation * Gamma_scale
+            differential = self._get_differential(particle, y1, cache=cache)
+
+            fours = [0.0] * 4
+            for process in self.processes[i]:
+                if process["type"] not in self.use_processes:
+                    continue
+
+                four = self.get_collision_contribution(
+                    particle, y1, process["idxs"], process["coupling"], nsamples, cache=cache
+                )
+                for j in range(4):
+                    fours[j] += four[j]
+
+            collision, score_inner, collision_pls, collision_mns = fours
+            violation = df_dx - collision / hubble_x
+            violation = violation * differential
+
+            Gamma_scale = 1 / torch.mean(
+                differential * (collision_pls + collision_mns), dim=-1, keepdim=True
+            ).clamp(min=1e-10)
+            if self.gamma_scale:
+                violation = violation * Gamma_scale
+
+            violations.append(violation)
+            scores_inner.append(score_inner)
+            scores_outer.append(score_outer)
+        violations = torch.stack(violations, dim=1)
+        scores_inner = torch.stack(scores_inner, dim=1)
+        scores_outer = torch.stack(scores_outer, dim=1)
 
         diagnostics_dict = {}
-        if diagnostics:
-            diagnostics_dict["df_dx"] = torch.mean(differential * df_dx, dim=-1, keepdim=True)
-            diagnostics_dict["1/H_x"] = torch.mean(differential / hubble_x, dim=-1, keepdim=True)
-            diagnostics_dict["C"] = torch.mean(differential * integrand, dim=-1, keepdim=True)
-            diagnostics_dict["Gamma_pls"] = torch.mean(
-                differential * integrand_pls, dim=-1, keepdim=True
-            )
-            diagnostics_dict["Gamma_mns"] = torch.mean(
-                differential * integrand_mns, dim=-1, keepdim=True
-            )
-            diagnostics_dict["Gamma_scale"] = Gamma_scale
-            diagnostics_dict["Delta"] = torch.mean(violation, dim=-1, keepdim=True)
-
-        return violation, score_inner, score_outer, diagnostics_dict
+        return violations, scores_inner, scores_outer, diagnostics_dict
 
     @torch.enable_grad()
     def get_df_dx(self, particle, y1, cache="default"):
@@ -143,38 +158,45 @@ class NParticles(Bath):
         hubble = (8 * math.pi / 3 * grav * rho_total) ** 0.5
         return hubble
 
-    def get_collision_operator(self, y1, nsamples, cache="default"):
-        p, det = self._sample_phase_space(y1, nsamples, cache=cache)
-        Lambda, Lambda_pls, Lambda_mns = self._get_Lambda(p, cache=cache)
+    def get_collision_contribution(self, particle, y1, idxs, coupling, nsamples, cache="default"):
+        p, det = self._sample_phase_space(y1, idxs, nsamples, cache=cache)
+        Lambda, Lambda_pls, Lambda_mns = self._get_Lambda(p, idxs, cache=cache)
         assert torch.isfinite(Lambda).all()
-        matrix_element = self._get_matrix_element(p, cache=cache)
-        energy_factor = 1 / (2 * self.particle.get_energy(y1, cache=cache))
+        matrix_element = coupling**2
+        energy_factor = 1 / (2 * particle.get_energy(y1, cache=cache))
         integrand = matrix_element * Lambda * det * energy_factor
         integrand_pls = matrix_element * Lambda_pls * det * energy_factor
         integrand_mns = matrix_element * Lambda_mns * det * energy_factor
 
         # score function required for extra loss term that ensures correct gradients
-        ys = p[..., 1:].square().sum(dim=-1).sqrt().unbind(dim=-1)
-        ys_inner = ys[1:2]
-        log_prob_inner = torch.stack(
-            [self.particle.get_log_prob(y, cache=cache) for y in ys_inner], dim=-1
+        y2 = (
+            p[..., 1, 1:]
+            .square()
+            .sum(dim=-1)
+            .clamp(min=0)
+            .sqrt()
+            .clamp(min=self.particles[idxs[1]].generator.generator.eps)
         )
-        score_inner = log_prob_inner.sum(dim=-1)
+        score_inner = self.particles[idxs[1]].get_log_prob(y2, cache=cache)
         return integrand, score_inner, integrand_pls, integrand_mns
 
-    def _sample_phase_space(self, y1, nsamples, cache="default"):
+    def _sample_phase_space(self, y1, idxs, nsamples, cache="default"):
+        i1, i2, i3, i4 = idxs
+
         # generate initial state (in lab frame)
-        y2, log_prob_y2 = self.particle.sample(nsamples=nsamples, cache=cache)
+        y2, log_prob_y2 = self.particles[i2].sample(nsamples=nsamples, cache=cache)
         phi1, theta1, _ = sample_spherical_angles(y1.shape, y1.device, y1.dtype)
         phi2, theta2, prob_angles2 = sample_spherical_angles(y2.shape, y2.device, y2.dtype)
-        E1 = self.particle.get_energy(y1, cache=cache)
-        E2 = self.particle.get_energy(y2, cache=cache)
+        E1 = self.particles[i1].get_energy(y1, cache=cache)
+        E2 = self.particles[i2].get_energy(y2, cache=cache)
         p1 = torch.stack([E1, *spherical_to_cartesian(y1, phi1, theta1)], dim=-1)
         p2 = torch.stack([E2, *spherical_to_cartesian(y2, phi2, theta2)], dim=-1)
 
         # generate final state (in madspace 'z-aligned' frame)
         e_cm = get_mass(p1 + p2)
-        masses = [self.particle.get_mass(cache).unsqueeze(-1).expand(*e_cm.shape)] * 2
+        masses = [
+            self.particles[i].get_mass(cache).unsqueeze(-1).expand(*e_cm.shape) for i in [i3, i4]
+        ]
         r1, r2 = torch.rand((*e_cm.shape, 2), device=y1.device).unbind(dim=-1)
         inputs = [r1, r2, e_cm, *masses]
         inputs = [x.reshape(-1) for x in inputs]
@@ -211,15 +233,19 @@ class NParticles(Bath):
             torch.cuda.current_stream(device).synchronize()
         return p, det
 
-    def _get_Lambda(self, p, cache="default"):
+    def _get_Lambda(self, p, idxs, cache="default"):
+        i1, i2, i3, i4 = idxs
         ys = p[..., 1:].square().sum(dim=-1).clamp(min=0).sqrt()
-        ys = ys.clamp(min=self.particle.generator.generator.eps).unbind(dim=-1)
-        fs = [self.particle.get_f(y, cache=cache) for y in ys]
+        ys = ys.clamp(min=self.particles[i1].generator.generator.eps).unbind(dim=-1)
+        fs = [self.particles[idxs[i]].get_f(y, cache=cache) for i, y in enumerate(ys)]
         f1, f2, f3, f4 = fs
 
-        sign = self.particle.sign
-        Lambda_pls = f1 * f2 * (1 + sign * f3) * (1 + sign * f4)
-        Lambda_mns = f3 * f4 * (1 + sign * f1) * (1 + sign * f2)
+        Lambda_pls = (
+            f1 * f2 * (1 + self.particles[i3].sign * f3) * (1 + self.particles[i4].sign * f4)
+        )
+        Lambda_mns = (
+            f3 * f4 * (1 + self.particles[i1].sign * f1) * (1 + self.particles[i2].sign * f2)
+        )
 
         Lambda = Lambda_pls - Lambda_mns
         return Lambda, Lambda_pls, Lambda_mns
@@ -277,12 +303,12 @@ class NParticles(Bath):
             energy = particle.get_energy(y, cache=cache)
             Phi_expected = (energy - particle.chem_pot) / particle.temperature
             violation = Phi / Phi_expected - 1
-            penalty = [violation.mean(dim=-1)]
+            penalty = violation.mean(dim=-1)
             penalties += penalty
-        return penalties
+        return [penalties]
 
     def get_boundary_condition_minimal(self, cache="boundary"):
-        penalties = 0.0
+        eta_penalties, number_penalties = 0.0, 0.0
         for particle in self.particles:
             eta_ratio = particle.get_eta_density(cache=cache) / particle.eta_density_equi(
                 cache=cache
@@ -292,6 +318,6 @@ class NParticles(Bath):
             )
             eta_penalty = eta_ratio - 1
             number_penalty = number_ratio - 1
-            penalty = eta_penalty + number_penalty
-            penalties += penalty
-        return penalties
+            eta_penalties += eta_penalty
+            number_penalties += number_penalty
+        return [eta_penalties, number_penalties]
