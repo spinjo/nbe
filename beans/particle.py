@@ -300,7 +300,7 @@ class Particle(Module):
         def g_func(y):
             double_energy = 2 * self.get_energy(y, cache=cache)
             f = self.get_f(y, cache=cache)
-            moment = -f.log() + self.sign * (1 + self.sign * f) / f * torch.log(1 + self.sign * f)
+            moment = -f.log() + self.sign * (1 + self.sign * f) / f * torch.log1p(self.sign * f)
             return moment * double_energy
 
         entropy_moment = self.generator.general_moment(g_func, cache=cache)
@@ -332,19 +332,20 @@ class Particle(Module):
         assert torch.isfinite(samples).all()
         return samples, log_probs
 
-    def get_log_prob(self, y: torch.Tensor, cache: str = "default"):
+    def get_log_prob(self, y: torch.Tensor, cache: str = "default", min=1e-50):
         log_prob = self._get_log_prob_bare(y, cache=cache)
 
         if self.is_boson:
             return log_prob
         else:
             f_bare = self._get_f_bare(y, cache=cache)
-            norm = self.cache[cache]["norm"]
+            norm = self.cache[cache]["norm"].clamp(min=min)
             log_prob_full = log_prob - torch.log(1 + f_bare) - norm.log().unsqueeze(-1)
             assert torch.isfinite(log_prob_full).all()
             return log_prob_full
 
     def get_f(self, y: torch.Tensor, cache: str = "default"):
+        y = y.clamp(min=self.generator.generator.eps)
         eta_density = self.get_eta_density(cache=cache).unsqueeze(-1)
         prob = self.get_log_prob(y, cache=cache).exp()
         C_eta = self.get_C_eta(y, cache=cache)
@@ -354,7 +355,7 @@ class Particle(Module):
 
     def get_Phi(self, y: torch.Tensor, cache: str = "default"):
         f = self.get_f(y, cache=cache)
-        return torch.log((1 + self.sign * f) / f)
+        return torch.log1p(self.sign * f) - torch.log(f)
 
     def _get_eta_density_bare(self, cache: str = "default"):
         # bare quantities directly correspond to mixture model properties
@@ -367,6 +368,7 @@ class Particle(Module):
     def _get_f_bare(self, y: torch.Tensor, cache: str = "default"):
         # bare quantities directly correspond to mixture model properties
         # bare and 'full' quantities are equal for bosons, but not for fermions
+        y = y.clamp(min=self.generator.generator.eps)
         eta_density = self._get_eta_density_bare(cache=cache).unsqueeze(-1)
         prob = self._get_log_prob_bare(y, cache=cache).exp()
         C_eta = self.get_C_eta(y, cache=cache)

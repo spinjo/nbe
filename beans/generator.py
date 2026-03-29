@@ -177,10 +177,11 @@ class GammaMixture(Module):
         g_val = g_func(arg.flatten(start_dim=-2))
         g_val = g_val.reshape(*g_val.shape[:-1], *arg.shape[-2:])
 
-        prefactor = lg_weights * torch.exp(-torch.lgamma(conc.clamp(min=1e-10)))
-        term = weights * lg_nodes.pow(conc - 1) * g_val
-        moment = prefactor * term
-        moment = moment.sum([-1, -2])
+        log_kernel = (conc - 1) * lg_nodes.clamp(min=self.eps).log() - torch.lgamma(
+            conc.clamp(min=self.eps)
+        )
+        term = weights * log_kernel.exp() * g_val
+        moment = (lg_weights * term).sum([-1, -2])
         return moment
 
 
