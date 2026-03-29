@@ -80,11 +80,15 @@ class NParticles(Bath):
                 self.processes[i].append(process)
         self.use_processes = ["self-interaction", "annihilation", "scattering"]
 
+        self.cache = {}
+
     def clear_cache(self, cache=None):
+        self.cache = {}
         for particle in self.particles:
             particle.clear_cache(cache=cache)
 
     def fill_cache(self, x, cache="default"):
+        self.cache[cache] = {"x": x}
         for particle in self.particles:  # TODO: parallelize
             particle.fill_cache(x, cache=cache)
 
@@ -92,7 +96,8 @@ class NParticles(Bath):
         hubble_x = self.get_hubble_x(cache=cache)
 
         violations, scores_inner, scores_outer = [], [], []
-        for i, particle in enumerate(self.particles):
+        diagnostics_dict = {}
+        for ip, particle in enumerate(self.particles):
             y1, _ = particle.sample(nsamples=1, cache=cache)
             score_outer = particle.get_log_prob(y1, cache=cache)
             df_dx = self.get_df_dx(particle, y1, cache=cache)
@@ -101,7 +106,7 @@ class NParticles(Bath):
             differential = self._get_differential(particle, y1, cache=cache)
 
             fours = [0.0] * 4
-            for process in self.processes[i]:
+            for process in self.processes[ip]:
                 if process["type"] not in self.use_processes:
                     continue
 
@@ -111,8 +116,8 @@ class NParticles(Bath):
                 for j in range(4):
                     fours[j] += four[j]
 
-            collision, score_inner, collision_pls, collision_mns = fours
-            violation = df_dx - collision / hubble_x
+            integrand, score_inner, collision_pls, collision_mns = fours
+            violation = df_dx - integrand / hubble_x
             violation = violation * differential
 
             Gamma_scale = 1 / torch.mean(
@@ -124,11 +129,45 @@ class NParticles(Bath):
             violations.append(violation)
             scores_inner.append(score_inner)
             scores_outer.append(score_outer)
+
+            if diagnostics:
+                if len(diagnostics_dict.keys()) == 0:
+                    for key in [
+                        "df_dx",
+                        "1/H_x",
+                        "C",
+                        "Gamma_pls",
+                        "Gamma_mns",
+                        "Gamma_scale",
+                        "Delta",
+                    ]:
+                        diagnostics_dict[key] = []
+                diagnostics_dict["df_dx"].append(
+                    torch.mean(differential * df_dx, dim=-1, keepdim=True)
+                )
+                diagnostics_dict["1/H_x"].append(
+                    torch.mean(differential / hubble_x, dim=-1, keepdim=True)
+                )
+                diagnostics_dict["C"].append(
+                    torch.mean(differential * integrand, dim=-1, keepdim=True)
+                )
+                diagnostics_dict["Gamma_pls"].append(
+                    torch.mean(differential * collision_pls, dim=-1, keepdim=True)
+                )
+                diagnostics_dict["Gamma_mns"].append(
+                    torch.mean(differential * collision_mns, dim=-1, keepdim=True)
+                )
+                diagnostics_dict["Gamma_scale"].append(Gamma_scale)
+                diagnostics_dict["Delta"].append(torch.mean(violation, dim=-1, keepdim=True))
+
         violations = torch.stack(violations, dim=1)
         scores_inner = torch.stack(scores_inner, dim=1)
         scores_outer = torch.stack(scores_outer, dim=1)
 
-        diagnostics_dict = {}
+        if diagnostics:
+            for key in ["df_dx", "1/H_x", "C", "Gamma_pls", "Gamma_mns", "Gamma_scale", "Delta"]:
+                diagnostics_dict[key] = torch.stack(diagnostics_dict[key], dim=1)
+
         return violations, scores_inner, scores_outer, diagnostics_dict
 
     @torch.enable_grad()
@@ -267,33 +306,6 @@ class NParticles(Bath):
             M2_NLO = 0.0
         result = M2_LO + M2_NLO
         return result
-
-    @torch.no_grad()
-    def get_fluid_violation(self, nsamples, cache="default"):
-        # LHS: moments of the distribution function (standard 'fluid equation')
-        x = self.particle.cache[cache]["x"].clone()
-        with torch.enable_grad():
-            x.requires_grad_()
-            self.fill_cache(x, cache="drho/dx")
-            rho = self.particle.get_energy_density(cache="drho/dx")
-            drho_dx = torch.autograd.grad(
-                outputs=rho,
-                inputs=x,
-                grad_outputs=torch.ones_like(rho),
-            )[0]
-        rho = self.particle.get_energy_density(cache=cache)
-        pressure = self.particle.get_pressure_density(cache=cache)
-        fluid_violation = drho_dx - (rho - 3 * pressure) / x.clamp(min=1e-50)
-
-        # RHS: energy density transfer
-        y1, _ = self.particle.sample(nsamples=1, cache=cache)
-        integrand, _, _, _ = self.get_collision_operator(y1, nsamples, cache=cache)
-        hubble_x = self.get_hubble_x(cache=cache)
-        differential = self._get_differential(y1, cache=cache)
-        moment = self.particle.get_energy(y1, cache=cache)
-        energy_transfer = differential * moment * integrand / hubble_x
-        energy_transfer = energy_transfer.mean(dim=-1, keepdim=True)
-        return fluid_violation, energy_transfer
 
     def get_boundary_condition_naive(self, nsamples, cache="boundary"):
         penalties = 0.0

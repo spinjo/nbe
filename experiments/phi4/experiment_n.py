@@ -1,6 +1,5 @@
 """Experiment without time evolution."""
 
-import json
 import math
 import os
 import random
@@ -13,7 +12,7 @@ from beans.utils.xsampler import Deterministic, LogNormal
 from experiments.base_experiment import BaseExperiment
 from experiments.logger import LOGGER
 from experiments.phi4.bath_n import NParticles
-from experiments.phi4.plots import get_z_test, plotter
+from experiments.phi4.plots_n import get_z_test, plotter
 from experiments.utils import least_squares_linear_fit
 
 
@@ -30,7 +29,6 @@ class Phi4NExeriment(BaseExperiment):
             self.cfg.particles.modules.append(OmegaConf.create(p))
 
     def init_physics_post(self):
-        print(self.particles)
         self.xsampler = LogNormal(
             x0=self.cfg.model.mass0, s=self.cfg.bath.xsampler_s, device=self.device
         )
@@ -115,10 +113,8 @@ class Phi4NExeriment(BaseExperiment):
             "mse": diagnostics["Delta"].square().mean(),
             "mean": diagnostics["Delta"].mean(),
             "mean_abs": diagnostics["Delta"].mean().abs(),
+            "std": diagnostics["std"].mean(),
         }
-        std = diagnostics["std"]
-        if std is not None:
-            metrics["std"] = std.mean()
         self.bath.clear_cache()
         return loss, loss_simple, metrics
 
@@ -128,7 +124,6 @@ class Phi4NExeriment(BaseExperiment):
 
     @torch.no_grad()
     def evaluate(self):  # TODO
-        self._eval_print()
         if self.cfg.evaluation.xdependence:
             self._eval_xdependence()
 
@@ -141,49 +136,6 @@ class Phi4NExeriment(BaseExperiment):
             for x in self.cfg.evaluation.x_points:
                 x_tensor = x * torch.ones_like(x_shape)
                 self._eval_fixed_x(f"x={x}", x_tensor)
-
-    def _eval_print(self):
-        LOGGER.info("Evaluating printable quantities...")
-        x = self.xsampler_boundary.sample((1,))
-        self.bath.fill_cache(x)
-
-        integrand, score_inner, score_outer, _ = self.bath.get_boltzmann_violation(
-            nsamples=self.cfg.evaluation.nsamples
-        )
-        _, diagnostics = self.loss_fn(integrand, score_inner=score_inner, score_outer=score_outer)
-        dev, std = diagnostics["Delta"], diagnostics["std"]
-        dev = dev.squeeze(0).cpu().mean().item()
-        if std is not None:
-            std = std.squeeze(0).cpu().mean().item()
-        else:
-            std = 0
-        LOGGER.info(f"Collision integral = {dev:.2e} +/- {std:.2e}")
-
-        if not self.particles[0].is_boson:
-            LOGGER.info(
-                f"Fermion acceptance rate: {self.particles[0].cache['default']['norm'].mean().item():.4f}"
-            )
-
-        x_boundary = self.xsampler_boundary.sample((1,))
-        self.bath.fill_cache(x_boundary, cache="boundary")
-        if self.cfg.bath.boundary == "minimal":
-            penalties = self.bath.get_boundary_condition_minimal()
-            loss_boundary, loss_boundary_simple = self.boundary_fn(penalties)
-        elif self.cfg.bath.boundary == "naive":
-            penalties = self.bath.get_boundary_condition_naive(nsamples=self.cfg.training.nsamples)
-            loss_boundary, loss_boundary_simple = self.boundary_fn(penalties)
-        else:
-            loss_boundary = torch.tensor(0.0, device=self.device, dtype=self.dtype)
-            loss_boundary_simple = loss_boundary
-        boundary_absdev = (loss_boundary_simple * 2 * self.cfg.bath.boundary_std**2) ** 0.5
-        LOGGER.info(f"Boundary absdev = {boundary_absdev:.2e}")
-
-        if self.cfg.save:
-            cache_path = os.path.join(self.cfg.run_dir, "states", "cache.json")
-            with open(cache_path, "w") as f:
-                json.dump(self.particles[0].export_cache("default"), f, indent=2)
-
-        self.bath.clear_cache()
 
     def _eval_xdependence(self):
         LOGGER.info("Evaluating x-dependence...")
@@ -198,28 +150,8 @@ class Phi4NExeriment(BaseExperiment):
         for x in xs:
             self.bath.fill_cache(x)
 
-            # evaluate moments
-            particle = self.particles[0]
-            eta_density = particle.get_eta_density()
-            energy_density = particle.get_energy_density()
-            pressure_density = particle.get_pressure_density()
-            number_density = particle.get_number_density()
-            entropy_density = particle.get_entropy_density()
-            eta_density_rel = (
-                eta_density - particle.eta_density_equi()
-            ) / particle.eta_density_equi()
-            energy_density_rel = (
-                energy_density - particle.energy_density_equi()
-            ) / particle.energy_density_equi()
-            pressure_density_rel = (
-                pressure_density - particle.pressure_density_equi()
-            ) / particle.pressure_density_equi()
-            number_density_rel = (
-                number_density - particle.number_density_equi()
-            ) / particle.number_density_equi()
-
             # loss evaluation
-            losses_main_simple, dev, std, fluid_LHS, fluid_RHS = [], [], [], [], []
+            losses_main_simple, dev, std = [], [], []
             diagnostics = {
                 "df_dx": [],
                 "1/H_x": [],
@@ -234,138 +166,167 @@ class Phi4NExeriment(BaseExperiment):
                     nsamples=self.cfg.training.nsamples, diagnostics=True
                 )
                 _, diagnostics2 = self.loss_fn(integrand, no_reduce=True)
-                fluid_LHS0, fluid_RHS0 = self.bath.get_fluid_violation(
-                    nsamples=self.cfg.training.nsamples
-                )
                 losses_main_simple.append(diagnostics2["loss_simple"])
                 dev.append(diagnostics2["Delta"])
                 std.append(diagnostics2["std"])
-                fluid_LHS.append(fluid_LHS0)
-                fluid_RHS.append(fluid_RHS0)
                 for key, val in diagnostic.items():
                     diagnostics[key].append(val)
             losses_main_simple = torch.stack(losses_main_simple, dim=0).squeeze(dim=-1)
             dev = torch.stack(dev, dim=0).squeeze(dim=-1)
             std = torch.stack(std, dim=0).squeeze(dim=-1)
-            fluid_LHS = torch.stack(fluid_LHS, dim=0).squeeze(dim=-1)
-            fluid_RHS = torch.stack(fluid_RHS, dim=0).squeeze(dim=-1)
             diagnostics = {
                 key: torch.stack(val, dim=0).squeeze(dim=-1) for key, val in diagnostics.items()
             }
+            results_xdependence_all = None
 
-            results_xdependence = {
-                "x": x,
-                "eta_density": eta_density,
-                "energy_density": energy_density,
-                "pressure_density": pressure_density,
-                "number_density": number_density,
-                "entropy_density": entropy_density,
-                "eta_density_rel": eta_density_rel.abs(),
-                "energy_density_rel": energy_density_rel.abs(),
-                "pressure_density_rel": pressure_density_rel.abs(),
-                "number_density_rel": number_density_rel.abs(),
-                "Delta": diagnostics["Delta"],
-                "Delta_abs": diagnostics["Delta"].abs(),
-                "df_dx": diagnostics["df_dx"],
-                "df_dx_abs": diagnostics["df_dx"].abs(),
-                "1/H_x": diagnostics["1/H_x"],
-                "C_abs": diagnostics["C"].abs(),
-                "C/H_x abs": (diagnostics["C"] * diagnostics["1/H_x"]).abs(),
-                "C/Gamma_pls abs": (diagnostics["C"] / diagnostics["Gamma_pls"]).abs(),
-                "C/Gamma_mns abs": (diagnostics["C"] / diagnostics["Gamma_mns"]).abs(),
-                "Gamma_scale": diagnostics["Gamma_scale"],
-                "C": diagnostics["C"],
-                "Gamma_pls": diagnostics["Gamma_pls"],
-                "Gamma_mns": diagnostics["Gamma_mns"],
-                "C/H_x": diagnostics["C"] * diagnostics["1/H_x"],
-                "Gamma_pls/H_x": diagnostics["Gamma_pls"] * diagnostics["1/H_x"],
-                "Gamma_mns/H_x": diagnostics["Gamma_mns"] * diagnostics["1/H_x"],
-                "C/Gamma_pls": diagnostics["C"] / diagnostics["Gamma_pls"],
-                "C/Gamma_mns": diagnostics["C"] / diagnostics["Gamma_mns"],
-                "fluid_LHS": fluid_LHS,
-                "fluid_RHS": fluid_RHS,
-                "fluid_LHS abs": fluid_LHS.abs(),
-                "fluid_RHS abs": fluid_RHS.abs(),
-                "loss_main_simple": losses_main_simple,
-                "dev": dev,
-                "absdev": dev.abs(),
-                "std": std,
-            }
-            for key, val in results_xdependence.items():
-                results_xdependence[key] = val.detach().cpu()
+            for ip, particle in enumerate(self.particles):
+                # evaluate moments
+                particle = self.particles[ip]
+                eta_density = particle.get_eta_density()
+                energy_density = particle.get_energy_density()
+                pressure_density = particle.get_pressure_density()
+                number_density = particle.get_number_density()
+                entropy_density = particle.get_entropy_density()
+                eta_density_rel = (
+                    eta_density - particle.eta_density_equi()
+                ) / particle.eta_density_equi()
+                energy_density_rel = (
+                    energy_density - particle.energy_density_equi()
+                ) / particle.energy_density_equi()
+                pressure_density_rel = (
+                    pressure_density - particle.pressure_density_equi()
+                ) / particle.pressure_density_equi()
+                number_density_rel = (
+                    number_density - particle.number_density_equi()
+                ) / particle.number_density_equi()
+
+                results_xdependence = {
+                    "x": x,
+                    "eta_density": eta_density,
+                    "energy_density": energy_density,
+                    "pressure_density": pressure_density,
+                    "number_density": number_density,
+                    "entropy_density": entropy_density,
+                    "eta_density_rel": eta_density_rel.abs(),
+                    "energy_density_rel": energy_density_rel.abs(),
+                    "pressure_density_rel": pressure_density_rel.abs(),
+                    "number_density_rel": number_density_rel.abs(),
+                    "Delta": diagnostics["Delta"][..., ip],
+                    "Delta_abs": diagnostics["Delta"][..., ip].abs(),
+                    "df_dx": diagnostics["df_dx"][..., ip],
+                    "df_dx_abs": diagnostics["df_dx"][..., ip].abs(),
+                    "1/H_x": diagnostics["1/H_x"][..., ip],
+                    "C_abs": diagnostics["C"][..., ip].abs(),
+                    "C/H_x abs": (diagnostics["C"][..., ip] * diagnostics["1/H_x"][..., ip]).abs(),
+                    "C/Gamma_pls abs": (
+                        diagnostics["C"][..., ip] / diagnostics["Gamma_pls"][..., ip]
+                    ).abs(),
+                    "C/Gamma_mns abs": (
+                        diagnostics["C"][..., ip] / diagnostics["Gamma_mns"][..., ip]
+                    ).abs(),
+                    "Gamma_scale": diagnostics["Gamma_scale"][..., ip],
+                    "C": diagnostics["C"][..., ip],
+                    "Gamma_pls": diagnostics["Gamma_pls"][..., ip],
+                    "Gamma_mns": diagnostics["Gamma_mns"][..., ip],
+                    "C/H_x": diagnostics["C"][..., ip] * diagnostics["1/H_x"][..., ip],
+                    "Gamma_pls/H_x": diagnostics["Gamma_pls"][..., ip]
+                    * diagnostics["1/H_x"][..., ip],
+                    "Gamma_mns/H_x": diagnostics["Gamma_mns"][..., ip]
+                    * diagnostics["1/H_x"][..., ip],
+                    "C/Gamma_pls": diagnostics["C"][..., ip] / diagnostics["Gamma_pls"][..., ip],
+                    "C/Gamma_mns": diagnostics["C"][..., ip] / diagnostics["Gamma_mns"][..., ip],
+                    "loss_main_simple": losses_main_simple[..., ip],
+                    "dev": dev[..., ip],
+                    "absdev": dev[..., ip].abs(),
+                    "std": std[..., ip],
+                }
+                initiate = results_xdependence_all is None
+                for key, val in results_xdependence.items():
+                    results_xdependence[key] = val.detach().cpu()
+                    if initiate:
+                        if results_xdependence_all is None:
+                            results_xdependence_all = {key: {ip: results_xdependence[key]}}
+                        else:
+                            results_xdependence_all[key] = {ip: results_xdependence[key]}
+                    else:
+                        results_xdependence_all[key][ip] = results_xdependence[key]
+
             if self.results_xdependence is None:
-                self.results_xdependence = results_xdependence
+                self.results_xdependence = results_xdependence_all
             else:
                 for key in self.results_xdependence.keys():
-                    self.results_xdependence[key] = torch.cat(
-                        [self.results_xdependence[key], results_xdependence[key]], dim=-1
-                    )
+                    for ip in range(len(self.particles)):
+                        self.results_xdependence[key][ip] = torch.cat(
+                            [self.results_xdependence[key][ip], results_xdependence_all[key][ip]],
+                            dim=-1,
+                        )
 
             self.bath.clear_cache()
 
     def _eval_fixed_x(self, label, x):
         LOGGER.info("Evaluating at fixed x...")
         self.bath.fill_cache(x)
-        particle = self.particles[0]
 
-        z = get_z_test().to(self.device)
-        y = z.unsqueeze(0) * particle.temperature
-        prob_learned = particle.get_log_prob(y).exp()
-        f_learned = particle.get_f(y).squeeze(0)
-        y, prob_learned = y.squeeze(0), prob_learned.squeeze(0)
+        self.results_fixed_x[label] = {}
+        for ip, particle in enumerate(self.particles):
+            z = get_z_test().to(self.device)
+            y = z.unsqueeze(0) * particle.temperature
+            prob_learned = particle.get_log_prob(y).exp()
+            f_learned = particle.get_f(y).squeeze(0)
+            y, prob_learned = y.squeeze(0), prob_learned.squeeze(0)
 
-        E_over_T = particle.get_energy(y).squeeze(0) / particle.temperature
-        f_true = 1 / (E_over_T.exp() - particle.sign * 1)
-        eta_true = particle.eta_density_equi()
-        C_eta = particle.get_C_eta(y.unsqueeze(0)).squeeze(0)
-        prob_true = f_true / (C_eta * eta_true)
+            E_over_T = particle.get_energy(y).squeeze(0) / particle.temperature
+            f_true = 1 / (E_over_T.exp() - particle.sign * 1)
+            eta_true = particle.eta_density_equi()
+            C_eta = particle.get_C_eta(y.unsqueeze(0)).squeeze(0)
+            prob_true = f_true / (C_eta * eta_true)
 
-        z = z.cpu()
-        y = y.cpu()
-        prob_learned = prob_learned.cpu()
-        prob_true = prob_true.cpu()
-        f_learned = f_learned.cpu()
-        f_true = f_true.cpu()
+            z = z.cpu()
+            y = y.cpu()
+            prob_learned = prob_learned.cpu()
+            prob_true = prob_true.cpu()
+            f_learned = f_learned.cpu()
+            f_true = f_true.cpu()
 
-        self.results_fixed_x[label] = {
-            "z": z,
-            "prob_learned": prob_learned,
-            "prob_true": prob_true,
-            "f_learned": f_learned,
-            "f_true": f_true,
-        }
-        for key in ["weights_lin", "conc_lin", "rate_lin", "weights_sq", "conc_sq", "rate_sq"]:
-            self.results_fixed_x[label][key] = (
-                particle.generator.cache["default"][key].squeeze().detach().cpu()
+            self.results_fixed_x[label][ip] = {
+                "z": z,
+                "prob_learned": prob_learned,
+                "prob_true": prob_true,
+                "f_learned": f_learned,
+                "f_true": f_true,
+            }
+            for key in ["weights_lin", "conc_lin", "rate_lin", "weights_sq", "conc_sq", "rate_sq"]:
+                self.results_fixed_x[label][ip][key] = (
+                    particle.generator.cache["default"][key].squeeze().detach().cpu()
+                )
+
+            # fit preparations
+            temperature = particle.temperature
+            z = get_z_test()
+            y = z * temperature
+            energy = particle.get_energy(y).squeeze()
+            energy_rel = energy / temperature
+            Phi_learned = torch.log((1 + particle.sign * f_learned) / f_learned)
+            z = z.cpu()
+            energy = energy.cpu()
+            energy_rel = energy_rel.cpu()
+
+            # fit
+            slope, intercept, wrmse = least_squares_linear_fit(energy, Phi_learned)
+            Phi_fit = slope * energy + intercept
+            temperature_fit = 1 / slope
+            chem_potential_fit = intercept * temperature
+            LOGGER.info(
+                f"Fit ({label}, particle {ip}): T={temperature_fit:.4e}, mu={chem_potential_fit:.4e}, wrmse={wrmse:.4e}"
             )
-
-        # fit preparations
-        temperature = particle.temperature
-        z = get_z_test()
-        y = z * temperature
-        energy = particle.get_energy(y).squeeze()
-        energy_rel = energy / temperature
-        Phi_learned = torch.log((1 + particle.sign * f_learned) / f_learned)
-        z = z.cpu()
-        energy = energy.cpu()
-        energy_rel = energy_rel.cpu()
-
-        # fit
-        slope, intercept, wrmse = least_squares_linear_fit(energy, Phi_learned)
-        Phi_fit = slope * energy + intercept
-        temperature_fit = 1 / slope
-        chem_potential_fit = intercept * temperature
-        LOGGER.info(
-            f"Fit ({label}): T={temperature_fit:.4e}, mu={chem_potential_fit:.4e}, wrmse={wrmse:.4e}"
-        )
-        self.results_fixed_x[label]["fit"] = {
-            "energy_rel": energy_rel,
-            "Phi_fit": Phi_fit,
-            "Phi_learned": Phi_learned,
-            "temperature": temperature_fit,
-            "chem_potential": chem_potential_fit,
-            "wrmse": wrmse,
-        }
+            self.results_fixed_x[label][ip]["fit"] = {
+                "energy_rel": energy_rel,
+                "Phi_fit": Phi_fit,
+                "Phi_learned": Phi_learned,
+                "temperature": temperature_fit,
+                "chem_potential": chem_potential_fit,
+                "wrmse": wrmse,
+            }
 
         self.bath.clear_cache()
 
