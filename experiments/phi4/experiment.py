@@ -6,7 +6,7 @@ import os
 
 import torch
 
-from beans.utils.loss import HeteroscedasticLossWithScoreFunction, MDMMMSELoss
+from beans.utils.loss import MDMMMSELoss, StudentTLossWithScoreFunction
 from beans.utils.xsampler import Deterministic, LogNormal
 from experiments.base_experiment import BaseExperiment
 from experiments.logger import LOGGER
@@ -37,9 +37,9 @@ class Phi4SingleExeriment(BaseExperiment):
             gamma_scale=self.cfg.bath.gamma_scale,
         )
 
-        self.loss_fn = HeteroscedasticLossWithScoreFunction(
+        self.loss_fn = StudentTLossWithScoreFunction(
             dtype=self.dtype,
-            heteroscedastic=self.cfg.bath.heteroscedastic,
+            nu=self.cfg.bath.nu,
             advantage_norm=self.cfg.bath.advantage_norm,
         )
 

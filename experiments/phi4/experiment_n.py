@@ -8,7 +8,7 @@ import torch
 from hydra.utils import instantiate
 from omegaconf import OmegaConf
 
-from beans.utils.loss import HeteroscedasticLossWithScoreFunction
+from beans.utils.loss import StudentTLossWithScoreFunction
 from beans.utils.xsampler import Deterministic, LogNormal
 from experiments.base_experiment import BaseExperiment
 from experiments.logger import LOGGER
@@ -35,7 +35,7 @@ class Phi4NExeriment(BaseExperiment):
         self.xsampler_boundary = Deterministic(x0=0.0, device=self.device)
 
         self.bath = instantiate(self.cfg.bath, particles=self.particles)
-        self.loss_fn = HeteroscedasticLossWithScoreFunction(dtype=self.dtype)
+        self.loss_fn = StudentTLossWithScoreFunction(dtype=self.dtype, nu=self.cfg.approach.nu)
 
         if self.cfg.approach.boundary == "minimal":
             num_lambdas = 2

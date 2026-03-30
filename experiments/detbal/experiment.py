@@ -6,7 +6,7 @@ import os
 
 import torch
 
-from beans.utils.loss import HeteroscedasticLossWithScoreFunction, MDMMMSELoss
+from beans.utils.loss import MDMMMSELoss, StudentTLossWithScoreFunction
 from beans.utils.xsampler import Deterministic
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.bath import SingleParticleBath
@@ -22,9 +22,9 @@ class DetailedBalanceExperiment(BaseExperiment):
         self.bath = SingleParticleBath(particle=self.particles[0])
         self.xsampler = Deterministic(x0=0.0, device=self.device)
 
-        self.loss_fn = HeteroscedasticLossWithScoreFunction(
+        self.loss_fn = StudentTLossWithScoreFunction(
             dtype=self.dtype,
-            heteroscedastic=self.cfg.bath.heteroscedastic,
+            nu=self.cfg.bath.nu,
         )
         if self.cfg.bath.boundary == "minimal":
             num_lambdas = 2

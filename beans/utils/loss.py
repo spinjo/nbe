@@ -4,17 +4,16 @@ import torch
 from torch import nn
 
 
-class HeteroscedasticLossWithScoreFunction(nn.Module):
+class StudentTLossWithScoreFunction(nn.Module):
     """Boltzmann equation loss term
-    - Option to use heteroscedastic loss or MSE (heteroscedastic recommended)
+    - StudentT distribution to model the Boltzmann violation (gaussian for nu->infty and Cauchy for nu->1)
     - Add score loss term if score is given (for correct gradients when sampling from learned distribution)
     """
 
-    def __init__(self, dtype, heteroscedastic: bool = True, advantage_norm: bool = False):
+    def __init__(self, dtype, nu: float = 50, advantage_norm: bool = False):
         super().__init__()
-        self.heteroscedastic = heteroscedastic
+        self.nu = nu
         self.advantage_norm = advantage_norm
-        self.loss_min = math.log(torch.finfo(dtype).eps) if heteroscedastic else 0.0
 
     def forward(
         self,
@@ -28,32 +27,26 @@ class HeteroscedasticLossWithScoreFunction(nn.Module):
 
         N = delta.shape[-1]
         Delta = delta.mean(dim=-1, keepdim=True)
+        std = delta.std(dim=-1, keepdim=True) / math.sqrt(N)
+        std = std.clamp(min=eps)
 
-        if self.heteroscedastic:
-            std = delta.std(dim=-1, keepdim=True) / math.sqrt(N)
-            std = std.clamp(min=eps)
-
-            # loss_simple = - log prob_normal(Delta|0, std) - loss_min
-            # subtract constant loss_min to make the loss non-negative
-            loss_simple = Delta**2 / (2 * std**2) + std.log() - self.loss_min
-        else:
-            loss_simple = Delta**2
+        # loss_simple = - log prob_StudentT(Delta/std|nu)
+        t_sq = (Delta / std) ** 2
+        loss_simple = (self.nu + 1) / 2 * torch.log1p(t_sq / self.nu)
 
         if score_inner is not None:
             # extra loss term from score function in learned importance sampling (inner sampling)
 
-            if self.heteroscedastic:
-                advantage = (
-                    Delta * delta / std**2
-                    + 1 / N * (std**2 - Delta**2) / (2 * std**4) * (delta - Delta) ** 2
-                )
-            else:
-                advantage = 2 * Delta * delta
+            w = (self.nu + 1) / (self.nu + t_sq)
+            advantage = w * (
+                Delta * delta / std**2 - Delta**2 / (2 * N * std**4) * (delta - Delta) ** 2
+            )
 
             # subtract constant baseline to minimize variance
             advantage = advantage - advantage.mean(dim=-1, keepdim=True)
             if self.advantage_norm:
                 advantage = advantage / advantage.std(dim=-1, keepdim=True).clamp(min=eps)
+
             loss_score_inner = torch.mean(advantage.detach() * score_inner, dim=-1, keepdim=True)
         else:
             loss_score_inner = 0
@@ -61,6 +54,8 @@ class HeteroscedasticLossWithScoreFunction(nn.Module):
         if score_outer is not None:
             # extra loss term from score function in learned importance sampling (outer sampling)
             advantage = loss_simple
+
+            # leave-one-out baseline to avoid bias
             B = advantage.shape[0]
             if B > 1:
                 # leave-one-out baseline to avoid bias
@@ -69,6 +64,7 @@ class HeteroscedasticLossWithScoreFunction(nn.Module):
                 advantage = advantage - baseline_outer
                 if self.advantage_norm:
                     advantage = advantage / advantage.std(dim=0, keepdim=True).clamp(min=eps)
+
             loss_score_outer = advantage.detach() * score_outer
         else:
             loss_score_outer = 0
@@ -93,7 +89,8 @@ class HeteroscedasticLossWithScoreFunction(nn.Module):
             "loss_score_inner": loss_score_inner,
             "loss_score_outer": loss_score_outer,
             "Delta": Delta,
-            "std": std if self.heteroscedastic else None,
+            "std": std,
+            "t_sq": t_sq,
         }
         return loss_full, diagnostics
 
