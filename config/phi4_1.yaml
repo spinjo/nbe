@@ -3,7 +3,7 @@ exp_name: phi4_1_debug
 
 approach:
  boundary: minimal
- nu: 50
+ nu: 20
  xsampler_s: 1
  gamma_scale: false
 

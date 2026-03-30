@@ -220,11 +220,12 @@ class Particle(Module):
         energy = (y**2 + mass**2).clamp(min=self.tiny).sqrt()
         return energy
 
-    def get_C_eta(self, y: torch.Tensor, cache: str = "default"):
-        y = y.clamp(min=self.eps)
+    def get_log_C_eta(self, y: torch.Tensor, cache: str = "default"):
+        y = y.clamp(min=self.tiny)
         energy = self.get_energy(y, cache=cache)
-        C_eta = 4 * math.pi**2 * energy / (self.dofs * y**2)
-        return C_eta
+        prefactor = math.log(4 * math.pi**2 / self.dofs)
+        log_C_eta = prefactor + energy.log() - 2 * y.log()
+        return log_C_eta
 
     def get_eta_density(self, cache: str = "default"):
         eta_density_bare = self._get_eta_density_bare(cache=cache)
@@ -339,12 +340,12 @@ class Particle(Module):
             log_prob_full = log_prob - torch.log(1 + f_bare) - norm.log().unsqueeze(-1)
             return log_prob_full
 
-    def get_f(self, y: torch.Tensor, cache: str = "default"):
-        y = y.clamp(min=self.eps)
+    def get_f(self, y: torch.Tensor, cache: str = "default", max=20):
+        y = y.clamp(min=self.tiny)
         eta_density = self.get_eta_density(cache=cache).unsqueeze(-1)
-        prob = self.get_log_prob(y, cache=cache).exp()
-        C_eta = self.get_C_eta(y, cache=cache)
-        f = eta_density * prob * C_eta
+        log_prob = self.get_log_prob(y, cache=cache)
+        log_C_eta = self.get_log_C_eta(y, cache=cache)
+        f = eta_density * (log_prob + log_C_eta).clamp(min=-max, max=max).exp()
         return f
 
     def get_Phi(self, y: torch.Tensor, cache: str = "default"):
@@ -359,14 +360,14 @@ class Particle(Module):
     def _get_log_prob_bare(self, y: torch.Tensor, cache: str = "default"):
         return self.generator.log_prob(y, cache=cache)
 
-    def _get_f_bare(self, y: torch.Tensor, cache: str = "default"):
+    def _get_f_bare(self, y: torch.Tensor, cache: str = "default", max=20):
         # bare quantities directly correspond to mixture model properties
         # bare and 'full' quantities are equal for bosons, but not for fermions
-        y = y.clamp(min=self.eps)
+        y = y.clamp(min=self.tiny)
         eta_density = self._get_eta_density_bare(cache=cache).unsqueeze(-1)
-        prob = self._get_log_prob_bare(y, cache=cache).exp()
-        C_eta = self.get_C_eta(y, cache=cache)
-        f_bare = eta_density * prob * C_eta
+        log_prob = self._get_log_prob_bare(y, cache=cache)
+        log_C_eta = self.get_log_C_eta(y, cache=cache)
+        f_bare = eta_density * (log_prob + log_C_eta).clamp(min=-max, max=max).exp()
         return f_bare
 
 

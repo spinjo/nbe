@@ -104,7 +104,7 @@ class GammaMixture(Module):
     def log_prob(self, y: torch.Tensor, cache: str = "default"):
         distribution = self.cache[cache]["distribution"]
 
-        y = y.transpose(0, 1).clamp(min=self.eps)
+        y = y.transpose(0, 1).clamp(min=self.tiny)
         logprob = distribution.log_prob(y)
         logprob = logprob.to(dtype=y.dtype, device=y.device)
         logprob = logprob.transpose(0, 1)
@@ -114,7 +114,7 @@ class GammaMixture(Module):
         distribution = self.cache[cache]["distribution"]
         device, dtype = self.cache[cache]["device"], self.cache[cache]["dtype"]
 
-        y = distribution.sample((nsamples,)).clamp(min=self.eps)
+        y = distribution.sample((nsamples,)).clamp(min=self.tiny)
         y = y.transpose(0, 1).to(dtype=dtype, device=device)
         return y
 

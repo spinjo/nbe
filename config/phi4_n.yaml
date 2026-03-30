@@ -4,7 +4,7 @@ exp_name: phi4_n_debug
 approach:
  boundary: minimal
  xsampler_s: 1
- nu: 50
+ nu: 20
 
 bath:
  _target_: experiments.phi4.bath_n.NParticles

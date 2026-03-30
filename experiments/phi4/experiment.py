@@ -339,7 +339,7 @@ class Phi4SingleExeriment(BaseExperiment):
         E_over_T = particle.get_energy(y).squeeze(0) / particle.temperature
         f_true = 1 / (E_over_T.exp() - particle.sign * 1)
         eta_true = particle.eta_density_equi()
-        C_eta = particle.get_C_eta(y.unsqueeze(0)).squeeze(0)
+        C_eta = particle.get_log_C_eta(y.unsqueeze(0)).squeeze(0).exp()
         prob_true = f_true / (C_eta * eta_true)
 
         z = z.cpu()
@@ -433,8 +433,8 @@ class Phi4SingleExeriment(BaseExperiment):
             "mean": [],
             "mean_abs": [],
             "std": [],
-            "scale": [],
             "t_sq": [],
+            "scale": [],
         }
         if not self.particles[0].is_boson:
             metrics["efficiency"] = []
