@@ -24,7 +24,6 @@ class HeteroscedasticLossWithScoreFunction(nn.Module):
         eps: float | None = 1e-10,
         no_reduce: bool = False,
     ):
-        assert torch.isfinite(delta).all()
         eps = torch.finfo(delta.dtype).eps if eps is None else eps
 
         N = delta.shape[-1]
@@ -34,12 +33,11 @@ class HeteroscedasticLossWithScoreFunction(nn.Module):
             std = delta.std(dim=-1, keepdim=True) / math.sqrt(N)
             std = std.clamp(min=eps)
 
-            # - log prob_normal(Delta|0, std)
-            # add constant loss_min to make the loss non-negative
+            # loss_simple = - log prob_normal(Delta|0, std) - loss_min
+            # subtract constant loss_min to make the loss non-negative
             loss_simple = Delta**2 / (2 * std**2) + std.log() - self.loss_min
         else:
             loss_simple = Delta**2
-        assert torch.isfinite(loss_simple).all()
 
         if score_inner is not None:
             # extra loss term from score function in learned importance sampling (inner sampling)
@@ -76,7 +74,6 @@ class HeteroscedasticLossWithScoreFunction(nn.Module):
             loss_score_outer = 0
 
         loss_full = loss_simple + loss_score_inner + loss_score_outer
-        assert torch.isfinite(loss_full).all()
         if not no_reduce:
             loss_full = loss_full.mean()
             loss_simple = loss_simple.mean()

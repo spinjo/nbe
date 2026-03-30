@@ -24,6 +24,7 @@ class GammaMixture(Module):
     ):
         super().__init__()
         self.eps = torch.finfo(torch.get_default_dtype()).eps
+        self.tiny = torch.finfo(torch.get_default_dtype()).tiny
 
         self.num_params = 3 * n_dist
         self.n_dist = n_dist
@@ -76,18 +77,17 @@ class GammaMixture(Module):
         arg = F.softplus(self.conc_std * params[..., 2].clamp(max=max))
         concentration = 1 + conc_lin_offset + arg * (self.conc_mean - 1) / math.log(2)
         rate = params[..., 1].mul(self.rate_std).clamp(min=-max, max=max).exp() * self.rate_mean
-        assert torch.isfinite(weights).all()
-        assert torch.isfinite(concentration).all()
-        assert torch.isfinite(rate).all()
 
         conc_lin = concentration[..., ~self.square_mask]
         rate_lin = rate[..., ~self.square_mask]
         conc_sq = concentration[..., self.square_mask]
         rate_sq = rate[..., self.square_mask]
-        gamma = D.Gamma(conc_lin, rate_lin)
-        gamma_square = SquaredGamma(conc_sq, rate_sq)
+        gamma = D.Gamma(conc_lin, rate_lin, validate_args=False)
+        gamma_square = SquaredGamma(conc_sq, rate_sq, validate_args=False)
         mix = D.Categorical(probs=weights)
-        distribution = MixtureDifferentFamily(mix, components=[gamma_square, gamma])
+        distribution = MixtureDifferentFamily(
+            mix, components=[gamma_square, gamma], validate_args=False
+        )
 
         self.cache[cache] = {
             "device": params.device,
@@ -191,10 +191,9 @@ class EquilibriumGammaMixture(GammaMixture):
     NOTE: This was added for testing purposes, not actually used.
     """
 
-    def __init__(self, n_dist: int = 100, eps_learned: float = 1e-10, **kwargs):
+    def __init__(self, n_dist: int = 100, **kwargs):
         super().__init__(n_dist=n_dist, **kwargs)
         self.num_params = self.n_dist
-        self.eps_learned = eps_learned
 
     def fill_cache(self, params: torch.Tensor, cache: str = "default"):
         # gamma mixture representation of Bose-Einstein distribution
@@ -204,7 +203,7 @@ class EquilibriumGammaMixture(GammaMixture):
         rate = k
 
         # learnable correction to have gradients
-        learnable_pseudo_correction = 1 + self.eps_learned * params
+        learnable_pseudo_correction = 1 + self.eps * params
         log_weights = weights.log() * learnable_pseudo_correction
 
         weights = F.softmax(log_weights, dim=-1)
@@ -265,9 +264,11 @@ class GeneratorTemperatureScaled(Module):
 
 
 class SquaredGamma(D.TransformedDistribution):
-    def __init__(self, concentration, rate):
-        gamma = D.Gamma(concentration, rate)
-        super().__init__(gamma, D.transforms.PowerTransform(exponent=0.5))
+    def __init__(self, concentration, rate, validate_args=None):
+        gamma = D.Gamma(concentration, rate, validate_args=validate_args)
+        super().__init__(
+            gamma, D.transforms.PowerTransform(exponent=0.5), validate_args=validate_args
+        )
 
 
 class MixtureDifferentFamily(D.Distribution):

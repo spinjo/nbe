@@ -45,12 +45,10 @@ class SingleParticle(Bath):
         score_outer = self.particle.get_log_prob(y1, cache=cache)
 
         df_dx = self.get_df_dx(y1, cache=cache)
-        assert torch.isfinite(df_dx).all()
         integrand, score_inner, integrand_pls, integrand_mns = self.get_collision_operator(
             y1, nsamples, cache=cache
         )
         hubble_x = self.get_hubble_x(cache=cache)
-        assert torch.isfinite(hubble_x).all()
         violation = df_dx - integrand / hubble_x
 
         differential = self._get_differential(y1, cache=cache)
@@ -106,7 +104,6 @@ class SingleParticle(Bath):
     def get_collision_operator(self, y1, nsamples, cache="default"):
         p, det = self._sample_phase_space(y1, nsamples, cache=cache)
         Lambda, Lambda_pls, Lambda_mns = self._get_Lambda(p, cache=cache)
-        assert torch.isfinite(Lambda).all()
         matrix_element = self._get_matrix_element(p, cache=cache)
         energy_factor = 1 / (2 * self.particle.get_energy(y1, cache=cache))
         integrand = matrix_element * Lambda * det * energy_factor
@@ -175,8 +172,7 @@ class SingleParticle(Bath):
         return p, det
 
     def _get_Lambda(self, p, cache="default"):
-        ys = p[..., 1:].square().sum(dim=-1).clamp(min=0).sqrt()
-        ys = ys.clamp(min=self.particle.generator.generator.eps).unbind(dim=-1)
+        ys = p[..., 1:].square().sum(dim=-1).clamp(min=0).sqrt().unbind(dim=-1)
         fs = [self.particle.get_f(y, cache=cache) for y in ys]
         f1, f2, f3, f4 = fs
 

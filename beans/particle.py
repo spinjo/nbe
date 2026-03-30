@@ -29,6 +29,9 @@ class Particle(Module):
         generator_kwargs={},
     ):
         super().__init__()
+        self.eps = torch.finfo(torch.get_default_dtype()).eps
+        self.tiny = torch.finfo(torch.get_default_dtype()).tiny
+
         self._mass = mass
         self.mass0 = mass0
         self._temperature = temperature
@@ -109,7 +112,7 @@ class Particle(Module):
         stat = "Boson" if self.is_boson else "Fermion"
         return f"{stat}(mphys={self._mass},dofs={self.dofs},T0={self.temperature:.2e})"
 
-    def embed_x(self, x, max=50):
+    def embed_x(self, x, max=20):
         logx = x.clamp(min=math.exp(-max), max=math.exp(max)).log()
         if not self.use_scale_embed:
             u = logx
@@ -127,7 +130,7 @@ class Particle(Module):
 
         self.generator.clear_cache(cache=cache)
 
-    def fill_cache(self, x: torch.Tensor, cache: str = "default"):
+    def fill_cache(self, x: torch.Tensor, cache: str = "default", max=20):
         self.cache[cache] = {"x": x}
 
         inputs = self.embed_x(x)
@@ -136,10 +139,9 @@ class Particle(Module):
         params_NR = all_params[..., all_params.shape[-1] // 2 :]
         mass = self.get_mass(cache=cache, neglect_thermal=True).unsqueeze(-1)
         w = mass / (mass + self.temperature)
-        params = w * params_rel + (1 - w) * params_NR
+        params = (1 - w) * params_rel + w * params_NR
         eta_params = params[..., :1]
         generator_params = params[..., 1:]
-        assert torch.isfinite(params).all()
 
         if self.conc_offset:
             mass = self.get_mass(cache=cache, neglect_thermal=True).unsqueeze(-1)
@@ -159,9 +161,8 @@ class Particle(Module):
         self.cache[cache]["y_over_E"] = y_over_E
 
         if self.learn_eta:
-            alpha = eta_params[..., 0].clamp(min=-10, max=10)
+            alpha = eta_params[..., 0].clamp(min=-max, max=max)
             eta_correction = torch.exp(alpha)
-            assert torch.isfinite(eta_correction).all()
         else:
             eta_correction = torch.ones_like(eta_params[..., 0])
         eta_density = self.eta_density_equi(cache) * eta_correction
@@ -175,7 +176,6 @@ class Particle(Module):
                 return 1 / (1 + f)
 
             self.cache[cache]["norm"] = self.generator.general_moment(g_func, cache=cache)
-            assert torch.isfinite(self.cache[cache]["norm"]).all()
 
     def export_cache(self, cache: str = "default"):
         cache_export = {}
@@ -206,26 +206,23 @@ class Particle(Module):
 
         return cache_export
 
-    def get_mass(self, cache: str = "default", min=1e-50, neglect_thermal=False):
+    def get_mass(self, cache: str = "default", neglect_thermal=False):
         assert self._thermal_mass_func is not None, "Thermal mass function not set"
         x = self.cache[cache]["x"]
         vacuum_mass = x * self._mass / self.mass0
         thermal_mass = 0.0 if neglect_thermal else self._thermal_mass_func(cache=cache)
-        effective_mass = (vacuum_mass**2 + thermal_mass**2).clamp(min=min).sqrt()
-        assert torch.isfinite(effective_mass).all()
+        effective_mass = (vacuum_mass**2 + thermal_mass**2).clamp(min=self.tiny).sqrt()
         return effective_mass
 
-    def get_energy(self, y: torch.Tensor, cache: str = "default", min=1e-10, neglect_thermal=False):
+    def get_energy(self, y: torch.Tensor, cache: str = "default", neglect_thermal=False):
         mass = self.get_mass(cache=cache, neglect_thermal=neglect_thermal).unsqueeze(-1)
-        energy = (y**2 + mass**2).clamp(min=min).sqrt()
-        assert torch.isfinite(energy).all()
+        energy = (y**2 + mass**2).clamp(min=self.tiny).sqrt()
         return energy
 
     def get_C_eta(self, y: torch.Tensor, cache: str = "default"):
-        y = y.clamp(min=self.generator.generator.eps)
+        y = y.clamp(min=self.eps)
         energy = self.get_energy(y, cache=cache)
         C_eta = 4 * math.pi**2 * energy / (self.dofs * y**2)
-        assert torch.isfinite(C_eta).all()
         return C_eta
 
     def get_eta_density(self, cache: str = "default"):
@@ -252,7 +249,6 @@ class Particle(Module):
 
             y2_moment = self.generator.general_moment(g_func, cache=cache)
             energy_moment = self.cache[cache]["norm"] * self.get_mass(cache) ** 2 + y2_moment
-        assert torch.isfinite(energy_moment).all()
         energy_density = 2 * eta_density_bare * energy_moment
         self.cache[cache]["energy_density"] = energy_density
         return energy_density
@@ -329,28 +325,25 @@ class Particle(Module):
             samples = torch.stack([torch.cat(xs, dim=0)[:nsamples] for xs in buffer_samples], dim=0)
 
         log_probs = self.get_log_prob(samples, cache=cache)
-        assert torch.isfinite(samples).all()
         return samples, log_probs
 
-    def get_log_prob(self, y: torch.Tensor, cache: str = "default", min=1e-50):
+    def get_log_prob(self, y: torch.Tensor, cache: str = "default"):
         log_prob = self._get_log_prob_bare(y, cache=cache)
 
         if self.is_boson:
             return log_prob
         else:
             f_bare = self._get_f_bare(y, cache=cache)
-            norm = self.cache[cache]["norm"].clamp(min=min)
+            norm = self.cache[cache]["norm"].clamp(min=self.tiny)
             log_prob_full = log_prob - torch.log(1 + f_bare) - norm.log().unsqueeze(-1)
-            assert torch.isfinite(log_prob_full).all()
             return log_prob_full
 
     def get_f(self, y: torch.Tensor, cache: str = "default"):
-        y = y.clamp(min=self.generator.generator.eps)
+        y = y.clamp(min=self.eps)
         eta_density = self.get_eta_density(cache=cache).unsqueeze(-1)
         prob = self.get_log_prob(y, cache=cache).exp()
         C_eta = self.get_C_eta(y, cache=cache)
         f = eta_density * prob * C_eta
-        assert torch.isfinite(f).all()
         return f
 
     def get_Phi(self, y: torch.Tensor, cache: str = "default"):
@@ -368,7 +361,7 @@ class Particle(Module):
     def _get_f_bare(self, y: torch.Tensor, cache: str = "default"):
         # bare quantities directly correspond to mixture model properties
         # bare and 'full' quantities are equal for bosons, but not for fermions
-        y = y.clamp(min=self.generator.generator.eps)
+        y = y.clamp(min=self.eps)
         eta_density = self._get_eta_density_bare(cache=cache).unsqueeze(-1)
         prob = self._get_log_prob_bare(y, cache=cache).exp()
         C_eta = self.get_C_eta(y, cache=cache)
