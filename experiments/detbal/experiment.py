@@ -6,7 +6,7 @@ import os
 
 import torch
 
-from beans.utils.loss import MDMMMSELoss, StudentTLossWithScoreFunction
+from beans.utils.loss import BoundaryLoss, StudentTLossWithScoreFunction
 from beans.utils.xsampler import Deterministic
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.bath import SingleParticleBath
@@ -22,17 +22,14 @@ class DetailedBalanceExperiment(BaseExperiment):
         self.bath = SingleParticleBath(particle=self.particles[0])
         self.xsampler = Deterministic(x0=0.0, device=self.device)
 
-        self.loss_fn = StudentTLossWithScoreFunction(
-            dtype=self.dtype,
-            nu=self.cfg.bath.nu,
-        )
+        self.loss_fn = StudentTLossWithScoreFunction(nu=self.cfg.bath.nu)
         if self.cfg.bath.boundary == "minimal":
             num_lambdas = 2
         elif self.cfg.bath.boundary == "naive":
             num_lambdas = 1
         else:
             num_lambdas = 0
-        self.boundary_fn = MDMMMSELoss(
+        self.boundary_fn = BoundaryLoss(
             mdmm=self.cfg.bath.boundary_mdmm,
             damping=self.cfg.bath.boundary_mdmm_damping,
             scale=1 / (2 * self.cfg.bath.boundary_std**2),

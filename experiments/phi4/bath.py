@@ -111,14 +111,7 @@ class SingleParticle(Bath):
         integrand_mns = matrix_element * Lambda_mns * det * energy_factor
 
         # score function required for extra loss term that ensures correct gradients
-        y2 = (
-            p[..., 1, 1:]
-            .square()
-            .sum(dim=-1)
-            .clamp(min=0)
-            .sqrt()
-            .clamp(min=self.particle.generator.generator.eps)
-        )
+        y2 = p[..., 1, 1:].square().sum(dim=-1).clamp(min=0).sqrt()
         score_inner = self.particle.get_log_prob(y2, cache=cache)
         return integrand, score_inner, integrand_pls, integrand_mns
 

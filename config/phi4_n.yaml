@@ -18,11 +18,11 @@ bath:
  num_threads: 10
  num_streams: 10
 
-mdmm:
- _target_: beans.utils.loss.MDMMMSELoss
+boundary:
+ _target_: beans.utils.loss.BoundaryLoss
  mdmm: true
  damping: 1.0
- scale: 50.0
+ std: 1e-2
  num_lambdas: null
 
 model:

@@ -10,7 +10,7 @@ class StudentTLossWithScoreFunction(nn.Module):
     - Add score loss term if score is given (for correct gradients when sampling from learned distribution)
     """
 
-    def __init__(self, dtype, nu: float = 50, advantage_norm: bool = False):
+    def __init__(self, nu: float = 50, advantage_norm: bool = False):
         super().__init__()
         self.nu = nu
         self.advantage_norm = advantage_norm
@@ -95,18 +95,18 @@ class StudentTLossWithScoreFunction(nn.Module):
         return loss_full, diagnostics
 
 
-class MDMMMSELoss(nn.MSELoss):
+class BoundaryLoss(nn.MSELoss):
     """Boundary condition loss term
     - Option to use MDMM instead of simple MSE loss
     """
 
     def __init__(
-        self, mdmm: bool = True, num_lambdas: int = 1, scale: float = 1.0, damping: float = 1.0
+        self, mdmm: bool = True, num_lambdas: int = 1, std: float = 1e-2, damping: float = 1.0
     ):
         super().__init__()
         self.mdmm = mdmm
         self.damping = float(damping)
-        self.scale = float(scale)
+        self.scale = 1 / (2.0 * std**2)
 
         # seperate MDMM learnable lambda for each penalty
         if not mdmm:

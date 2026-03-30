@@ -164,6 +164,7 @@ def plotter(cfg, plot_path, plot_dict):
         filename = f"{plot_path}/mixture.pdf"
         with PdfPages(filename) as file:
             for key, vals in plot_dict["fixed_x"].items():
+                z = vals["z"]
                 weights_lin = cfg.particle0.generator_kwargs.n_dist * vals["weights_lin"]
                 weights_sq = cfg.particle0.generator_kwargs.n_dist * vals["weights_sq"]
                 lin_frac = vals["weights_lin"].sum()

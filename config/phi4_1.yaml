@@ -1,15 +1,18 @@
 exp_type: phi4_1
 exp_name: phi4_1_debug
 
-bath:
- nu: 50
- advantage_norm: false
+approach:
  boundary: minimal
- boundary_std: 1e-2
- boundary_mdmm: true
- boundary_mdmm_damping: 1.0
+ nu: 50
  xsampler_s: 1
  gamma_scale: false
+
+boundary:
+ _target_: beans.utils.loss.BoundaryLoss
+ mdmm: true
+ damping: 1.0
+ std: 1e-2
+ num_lambdas: null
 
 model:
  coupling: 1e0

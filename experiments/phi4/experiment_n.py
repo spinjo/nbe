@@ -35,7 +35,7 @@ class Phi4NExeriment(BaseExperiment):
         self.xsampler_boundary = Deterministic(x0=0.0, device=self.device)
 
         self.bath = instantiate(self.cfg.bath, particles=self.particles)
-        self.loss_fn = StudentTLossWithScoreFunction(dtype=self.dtype, nu=self.cfg.approach.nu)
+        self.loss_fn = StudentTLossWithScoreFunction(nu=self.cfg.approach.nu)
 
         if self.cfg.approach.boundary == "minimal":
             num_lambdas = 2
@@ -43,12 +43,12 @@ class Phi4NExeriment(BaseExperiment):
             num_lambdas = 1
         else:
             num_lambdas = 0
-        self.boundary_fn = instantiate(self.cfg.mdmm, num_lambdas=num_lambdas)
+        self.boundary_fn = instantiate(self.cfg.boundary, num_lambdas=num_lambdas)
 
     def _init_optimizer(self, param_groups=None):
         param_groups = [{"params": self.particles.parameters(), "lr": self.cfg.training.lr}]
 
-        if self.cfg.mdmm.mdmm:
+        if self.cfg.boundary.mdmm:
             param_groups.append(
                 {
                     "params": [self.boundary_fn.lambdas],
@@ -58,7 +58,7 @@ class Phi4NExeriment(BaseExperiment):
 
         super()._init_optimizer(param_groups)
 
-    def batch_loss(self):  # TODO
+    def batch_loss(self):
         x = self.xsampler.sample((self.cfg.training.batchsize,))
         self.bath.fill_cache(x)
 
@@ -99,6 +99,7 @@ class Phi4NExeriment(BaseExperiment):
             "mean": diagnostics["Delta"].mean(),
             "mean_abs": diagnostics["Delta"].mean().abs(),
             "std": diagnostics["std"].mean(),
+            "t_sq": diagnostics["t_sq"].mean().abs(),
         }
         self.bath.clear_cache()
         return loss, loss_simple, metrics
@@ -108,7 +109,7 @@ class Phi4NExeriment(BaseExperiment):
         return val_loss
 
     @torch.no_grad()
-    def evaluate(self):  # TODO
+    def evaluate(self):
         if self.cfg.evaluation.xdependence:
             self._eval_xdependence()
 
@@ -136,7 +137,7 @@ class Phi4NExeriment(BaseExperiment):
             self.bath.fill_cache(x)
 
             # loss evaluation
-            losses_main_simple, dev, std = [], [], []
+            losses_main_simple, dev, std, t_sq = [], [], [], []
             diagnostics = {
                 "df_dx": [],
                 "1/H_x": [],
@@ -154,11 +155,13 @@ class Phi4NExeriment(BaseExperiment):
                 losses_main_simple.append(diagnostics2["loss_simple"])
                 dev.append(diagnostics2["Delta"])
                 std.append(diagnostics2["std"])
+                t_sq.append(diagnostics2["t_sq"])
                 for key, val in diagnostic.items():
                     diagnostics[key].append(val)
             losses_main_simple = torch.stack(losses_main_simple, dim=0).squeeze(dim=-1)
             dev = torch.stack(dev, dim=0).squeeze(dim=-1)
             std = torch.stack(std, dim=0).squeeze(dim=-1)
+            t_sq = torch.stack(t_sq, dim=0).squeeze(dim=-1)
             diagnostics = {
                 key: torch.stack(val, dim=0).squeeze(dim=-1) for key, val in diagnostics.items()
             }
@@ -224,6 +227,7 @@ class Phi4NExeriment(BaseExperiment):
                     "dev": dev[..., ip],
                     "absdev": dev[..., ip].abs(),
                     "std": std[..., ip],
+                    "t_sq": t_sq[..., ip],
                 }
                 initiate = results_xdependence_all is None
                 for key, val in results_xdependence.items():
@@ -385,5 +389,6 @@ class Phi4NExeriment(BaseExperiment):
             "mean": [],
             "mean_abs": [],
             "std": [],
+            "t_sq": [],
         }
         return metrics

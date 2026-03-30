@@ -14,7 +14,6 @@ from beans.physics.kinematics import (
     trafo_to_z_axis,
 )
 from experiments.logger import LOGGER
-from experiments.phi4.matrix_element import get_M2_NLO
 
 
 class NParticles(Bath):
@@ -67,23 +66,25 @@ class NParticles(Bath):
         self.process_list = []
         self.process_list_by_particle = {i: [] for i in range(len(self.particles))}
         for i in range(len(self.particles)):
-            for partner in range(len(self.particles)):
+            for j in range(len(self.particles)):
                 proc = CollisionTerm(
-                    i, partner, coupling=self.couplings[(i, partner)], nsamples=1024, bath=self
+                    i, i, j, j, coupling=self.couplings[(i, j)], nsamples=1024, bath=self
                 )
                 self.process_list.append(proc)
                 self.process_list_by_particle[i].append(proc)
+                if i != j:
+                    proc = CollisionTerm(
+                        i, j, i, j, coupling=self.couplings[(i, j)], nsamples=1024, bath=self
+                    )
+                    self.process_list.append(proc)
+                    self.process_list_by_particle[i].append(proc)
         LOGGER.info(f"Initialized {len(self.process_list)} processes: {self.process_list}")
 
-        self.cache = {}
-
     def clear_cache(self, cache=None):
-        self.cache = {}
         for particle in self.particles:
             particle.clear_cache(cache=cache)
 
     def fill_cache(self, x, cache="default"):
-        self.cache[cache] = {"x": x}
         for particle in self.particles:
             particle.fill_cache(x, cache=cache)
 
@@ -129,14 +130,16 @@ class NParticles(Bath):
 
         diagnostics_dict = {}
         if diagnostics:
-            diagnostics_dict["df_dx"] = df_dxs
-            diagnostics_dict["1/H_x"] = 1 / hubble_x
-            diagnostics_dict["C"] = torch.mean(results["integrand"], dim=-1, keepdim=True)
+            diagnostics_dict["df_dx"] = torch.mean(differentials * df_dxs, dim=-1, keepdim=True)
+            diagnostics_dict["1/H_x"] = torch.mean(differentials / hubble_x, dim=-1, keepdim=True)
+            diagnostics_dict["C"] = torch.mean(
+                differentials * results["integrand"], dim=-1, keepdim=True
+            )
             diagnostics_dict["Gamma_pls"] = torch.mean(
-                results["integrand_pls"], dim=-1, keepdim=True
+                differentials * results["integrand_pls"], dim=-1, keepdim=True
             )
             diagnostics_dict["Gamma_mns"] = torch.mean(
-                results["integrand_mns"], dim=-1, keepdim=True
+                differentials * results["integrand_mns"], dim=-1, keepdim=True
             )
             diagnostics_dict["Gamma_scale"] = Gamma_scale
             diagnostics_dict["Delta"] = torch.mean(violation, dim=-1, keepdim=True)
@@ -169,20 +172,6 @@ class NParticles(Bath):
             rho_total += particle.get_energy_density(cache).unsqueeze(-1)
         hubble = (8 * math.pi / 3 * grav * rho_total) ** 0.5
         return hubble
-
-    def get_collision_contribution(self, particle, y1, idxs, coupling, nsamples, cache="default"):
-        p, det = self._sample_phase_space(y1, nsamples, idxs=idxs, cache=cache)
-        Lambda, Lambda_pls, Lambda_mns = self._get_Lambda(p, idxs, cache=cache)
-        matrix_element = coupling**2
-        energy_factor = 1 / (2 * particle.get_energy(y1, cache=cache))
-        integrand = matrix_element * Lambda * det * energy_factor
-        integrand_pls = matrix_element * Lambda_pls * det * energy_factor
-        integrand_mns = matrix_element * Lambda_mns * det * energy_factor
-
-        # score function required for extra loss term that ensures correct gradients
-        y2 = p[..., 1, 1:].square().sum(dim=-1).clamp(min=0).sqrt()
-        score_inner = self.particles[idxs[1]].get_log_prob(y2, cache=cache)
-        return integrand, score_inner, integrand_pls, integrand_mns
 
     def _sample_phase_space(self, y1, nsamples, idxs, cache="default"):
         i1, i2, i3, i4 = idxs
@@ -261,17 +250,6 @@ class NParticles(Bath):
         differential = diff_y1 / logprob_y1.exp()
         return differential
 
-    def _get_matrix_element(self, p, cache: str = "default"):
-        # polarization summed matrix element
-        M2_LO = self.coupling**2
-        if self.include_NLO:
-            mu2 = self.particle.temperature
-            M2_NLO = get_M2_NLO(p, self.coupling, self.particle, mu2, cache)
-        else:
-            M2_NLO = 0.0
-        result = M2_LO + M2_NLO
-        return result
-
     def get_boundary_condition_naive(self, nsamples, cache="boundary"):
         penalties = 0.0
         for particle in self.particles:
@@ -310,27 +288,21 @@ class Task:
 
 
 class CollisionTerm(Task):
-    def __init__(self, idx1, idx2, nsamples, coupling, bath):
+    def __init__(self, idx1, idx2, idx3, idx4, nsamples, coupling, bath):
         super().__init__()
         self.bath = bath
         self.coupling = coupling
+        self.nsamples = nsamples
         self.idx1 = idx1
         self.idx2 = idx2
-        self.nsamples = nsamples if idx1 == idx2 else nsamples // 2
-        if idx1 == idx2:
-            self.idxs_list = [(idx1, idx1, idx1, idx1)]
-            self.perm_list = [(0, 1, 2, 3)]
-        else:
-            self.idxs_list = [(idx1, idx1, idx2, idx2), (idx1, idx2, idx1, idx2)]
-            self.perm_list = [(0, 1, 2, 3), (0, 2, 1, 3)]
+        self.idx3 = idx3
+        self.idx4 = idx4
+        self.idxs = (idx1, idx2, idx3, idx4)
 
         self.results = {}
 
     def __repr__(self):
-        if self.idx1 == self.idx2:
-            return f"Process({self.idx1}{self.idx1}<->{self.idx1}{self.idx1})"
-        else:
-            return f"Process({self.idx1}{self.idx1}<->{self.idx2}{self.idx2}/{self.idx1}{self.idx2}<->{self.idx1}{self.idx2})"
+        return f"{self.idx1}{self.idx2}<->{self.idx3}{self.idx4}"
 
     def set_kwargs(self, **kwargs):
         self.kwargs = kwargs
@@ -340,34 +312,22 @@ class CollisionTerm(Task):
         nsamples = self.kwargs.get("nsamples", self.nsamples)
         cache = self.kwargs.get("cache", "default")
 
-        ps, dets, scores = [], [], []
-        for idxs, perm in zip(self.idxs_list, self.perm_list, strict=True):
-            p, det = self.bath._sample_phase_space(y1, nsamples, idxs=idxs, cache=cache)
-            p = p[..., perm, :]
-            y2 = p[..., 1, 1:].square().sum(dim=-1).clamp(min=0).sqrt()
-            score = self.bath.particles[idxs[1]].get_log_prob(y2, cache=cache)
-            ps.append(p)
-            dets.append(det)
-            scores.append(score)
-        ps = torch.cat(ps, dim=1)
-        dets = torch.cat(dets, dim=1)
-        scores = torch.cat(scores, dim=1)
+        p, det = self.bath._sample_phase_space(y1, nsamples, idxs=self.idxs, cache=cache)
+        y2 = p[..., 1, 1:].square().sum(dim=-1).clamp(min=0).sqrt()
+        score = self.bath.particles[self.idxs[1]].get_log_prob(y2, cache=cache)
 
-        integrand, integrand_pls, integrand_mns = 0.0, 0.0, 0.0
-        for idxs, perm in zip(self.idxs_list, self.perm_list, strict=True):
-            p = ps[..., perm, :]
-            Lambda, Lambda_pls, Lambda_mns = self.bath._get_Lambda(p, idxs, cache=cache)
-            matrix_element = self.coupling**2
-            energy_factor = 1 / (2 * self.bath.particles[self.idx1].get_energy(y1, cache=cache))
-            integrand += matrix_element * Lambda * dets * energy_factor
-            integrand_pls += matrix_element * Lambda_pls * dets * energy_factor
-            integrand_mns += matrix_element * Lambda_mns * dets * energy_factor
+        Lambda, Lambda_pls, Lambda_mns = self.bath._get_Lambda(p, self.idxs, cache=cache)
+        matrix_element = self.coupling**2
+        energy_factor = 1 / (2 * self.bath.particles[self.idx1].get_energy(y1, cache=cache))
+        integrand = matrix_element * Lambda * det * energy_factor
+        integrand_pls = matrix_element * Lambda_pls * det * energy_factor
+        integrand_mns = matrix_element * Lambda_mns * det * energy_factor
 
         self.results["integrand"] = integrand
         self.results["integrand_pls"] = integrand_pls
         self.results["integrand_mns"] = integrand_mns
         self.results["integrand_sum"] = integrand_pls + integrand_mns
-        self.results["score"] = scores
+        self.results["score"] = score
 
 
 class CPUThreadPool:

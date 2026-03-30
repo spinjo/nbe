@@ -45,6 +45,7 @@ def plotter(cfg, plot_path, plot_dict):
                         "mse",
                         "mean_abs",
                         "std",
+                        "t_sq",
                     ],
                 )
 
@@ -162,6 +163,7 @@ def plotter(cfg, plot_path, plot_dict):
         with PdfPages(filename) as file:
             for key, vals_all in plot_dict["fixed_x"].items():
                 for ip, vals in vals_all.items():
+                    z = vals["z"]
                     energy_rel = vals["fit"]["energy_rel"]
                     Phi_fit = vals["fit"]["Phi_fit"]
                     Phi_learned = vals["fit"]["Phi_learned"]
@@ -268,14 +270,14 @@ def plotter(cfg, plot_path, plot_dict):
                 if key in ["C/H_x abs", "Gamma_pls/H_x", "Gamma_mns/H_x", "Delta_abs"]:
                     ax.plot(x, x * 0 + 1, "k--")
 
-                def plot_func(y, x=x, ax=ax, ip=ip):
+                def plot_func(y, label=None, x=x, ax=ax):
                     if len(y.shape) == 1:
-                        ax.plot(x, y, label=f"particle {ip}")
+                        ax.plot(x, y, label=label)
                     else:
                         lower, mid, upper = torch.quantile(
                             y, torch.tensor([0.1, 0.5, 0.9]).cpu(), dim=0
                         )
-                        ax.plot(x, mid, label=f"particle {ip}")
+                        ax.plot(x, mid, label=label)
                         color = ax.lines[-1].get_color()
                         ax.plot(x, lower, "r-", alpha=0.3, color=color)
                         ax.plot(x, upper, "r-", alpha=0.3, color=color)
@@ -283,7 +285,7 @@ def plotter(cfg, plot_path, plot_dict):
 
                 if isinstance(val, dict):
                     for ip in range(len(val)):
-                        plot_func(val[ip])
+                        plot_func(val[ip], f"particle {ip}")
                 else:
                     plot_func(val)
                 ax.set_xlabel(r"$x$")
