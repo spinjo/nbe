@@ -135,6 +135,7 @@ class Particle(Module):
 
         inputs = self.embed_x(x)
         all_params = self.net(inputs).squeeze(-1)
+        assert torch.isfinite(all_params).all()
         params_rel = all_params[..., : all_params.shape[-1] // 2]
         params_NR = all_params[..., all_params.shape[-1] // 2 :]
         mass = self.get_mass(cache=cache, neglect_thermal=True).unsqueeze(-1)
