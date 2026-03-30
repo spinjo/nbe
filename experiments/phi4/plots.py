@@ -49,6 +49,7 @@ def plotter(cfg, plot_path, plot_dict):
                         "absdev_number_density",
                         "absdev_pressure_density",
                         "absdev_energy_density",
+                        "t_sq",
                     ],
                 )
 

@@ -134,6 +134,7 @@ class Phi4SingleExeriment(BaseExperiment):
             "mse": diagnostics["Delta"].square().mean(),
             "mean": diagnostics["Delta"].mean(),
             "mean_abs": diagnostics["Delta"].mean().abs(),
+            "t_sq": diagnostics["t_sq"].mean().abs(),
             "scale": particle.log_scale.exp()
             if hasattr(particle, "log_scale")
             else torch.tensor(1.0, device=self.device),
@@ -245,7 +246,7 @@ class Phi4SingleExeriment(BaseExperiment):
             ) / particle.number_density_equi()
 
             # loss evaluation
-            losses_main_simple, dev, std, fluid_LHS, fluid_RHS = [], [], [], [], []
+            losses_main_simple, dev, std, t_sq, fluid_LHS, fluid_RHS = [], [], [], [], [], []
             diagnostics = {
                 "df_dx": [],
                 "1/H_x": [],
@@ -266,6 +267,7 @@ class Phi4SingleExeriment(BaseExperiment):
                 losses_main_simple.append(diagnostics2["loss_simple"])
                 dev.append(diagnostics2["Delta"])
                 std.append(diagnostics2["std"])
+                t_sq.append(diagnostics2["t_sq"])
                 fluid_LHS.append(fluid_LHS0)
                 fluid_RHS.append(fluid_RHS0)
                 for key, val in diagnostic.items():
@@ -273,6 +275,7 @@ class Phi4SingleExeriment(BaseExperiment):
             losses_main_simple = torch.stack(losses_main_simple, dim=0).squeeze(dim=-1)
             dev = torch.stack(dev, dim=0).squeeze(dim=-1)
             std = torch.stack(std, dim=0).squeeze(dim=-1)
+            t_sq = torch.stack(t_sq, dim=0).squeeze(dim=-1)
             fluid_LHS = torch.stack(fluid_LHS, dim=0).squeeze(dim=-1)
             fluid_RHS = torch.stack(fluid_RHS, dim=0).squeeze(dim=-1)
             diagnostics = {
@@ -316,6 +319,7 @@ class Phi4SingleExeriment(BaseExperiment):
                 "dev": dev,
                 "absdev": dev.abs(),
                 "std": std,
+                "t_sq": t_sq.abs(),
             }
             for key, val in results_xdependence.items():
                 results_xdependence[key] = val.detach().cpu()
@@ -438,6 +442,7 @@ class Phi4SingleExeriment(BaseExperiment):
             "mean_abs": [],
             "std": [],
             "scale": [],
+            "t_sq": [],
         }
         if not self.particles[0].is_boson:
             metrics["efficiency"] = []
