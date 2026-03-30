@@ -5,13 +5,13 @@ import os
 import random
 
 import torch
+from hydra.utils import instantiate
 from omegaconf import OmegaConf
 
-from beans.utils.loss import HeteroscedasticLossWithScoreFunction, MDMMMSELoss
+from beans.utils.loss import HeteroscedasticLossWithScoreFunction
 from beans.utils.xsampler import Deterministic, LogNormal
 from experiments.base_experiment import BaseExperiment
 from experiments.logger import LOGGER
-from experiments.phi4.bath_n import NParticles
 from experiments.phi4.plots_n import get_z_test, plotter
 from experiments.utils import least_squares_linear_fit
 
@@ -30,40 +30,25 @@ class Phi4NExeriment(BaseExperiment):
 
     def init_physics_post(self):
         self.xsampler = LogNormal(
-            x0=self.cfg.model.mass0, s=self.cfg.bath.xsampler_s, device=self.device
+            x0=self.cfg.model.mass0, s=self.cfg.approach.xsampler_s, device=self.device
         )
         self.xsampler_boundary = Deterministic(x0=0.0, device=self.device)
 
-        self.bath = NParticles(
-            particles=self.particles,
-            coupling_mean=self.cfg.model.coupling_mean,
-            coupling_std=self.cfg.model.coupling_mean * self.cfg.model.coupling_std_rel,
-            coupling_seed=self.cfg.model.seed,
-            mass0=self.cfg.model.mass0,
-            mP=self.cfg.model.mP,
-            include_NLO=self.cfg.model.include_NLO,
-            gamma_scale=self.cfg.bath.gamma_scale,
-        )
-
+        self.bath = instantiate(self.cfg.bath, particles=self.particles)
         self.loss_fn = HeteroscedasticLossWithScoreFunction(dtype=self.dtype)
 
-        if self.cfg.bath.boundary == "minimal":
+        if self.cfg.approach.boundary == "minimal":
             num_lambdas = 2
-        elif self.cfg.bath.boundary == "naive":
+        elif self.cfg.approach.boundary == "naive":
             num_lambdas = 1
         else:
             num_lambdas = 0
-        self.boundary_fn = MDMMMSELoss(
-            mdmm=self.cfg.bath.boundary_mdmm,
-            damping=self.cfg.bath.boundary_mdmm_damping,
-            scale=1 / (2 * self.cfg.bath.boundary_std**2),
-            num_lambdas=num_lambdas,
-        )
+        self.boundary_fn = instantiate(self.cfg.mdmm, num_lambdas=num_lambdas)
 
     def _init_optimizer(self, param_groups=None):
         param_groups = [{"params": self.particles.parameters(), "lr": self.cfg.training.lr}]
 
-        if self.cfg.bath.boundary_mdmm:
+        if self.cfg.mdmm.mdmm:
             param_groups.append(
                 {
                     "params": [self.boundary_fn.lambdas],
@@ -87,10 +72,10 @@ class Phi4NExeriment(BaseExperiment):
             integrand, score_inner=score_inner, score_outer=score_outer
         )
 
-        if self.cfg.bath.boundary == "minimal":
+        if self.cfg.approach.boundary == "minimal":
             penalties = self.bath.get_boundary_condition_minimal(cache="boundary")
             loss_boundary, loss_boundary_simple = self.boundary_fn(penalties)
-        elif self.cfg.bath.boundary == "naive":
+        elif self.cfg.approach.boundary == "naive":
             penalties = self.bath.get_boundary_condition_naive(
                 nsamples=self.cfg.training.nsamples, cache="boundary"
             )
@@ -250,6 +235,43 @@ class Phi4NExeriment(BaseExperiment):
                             results_xdependence_all[key] = {ip: results_xdependence[key]}
                     else:
                         results_xdependence_all[key][ip] = results_xdependence[key]
+
+                results_xdependence_all["eta_density_total"] = torch.stack(
+                    [
+                        results_xdependence_all["eta_density"][ip]
+                        for ip in range(len(self.particles))
+                    ]
+                ).sum(dim=0)
+                results_xdependence_all["number_density_total"] = torch.stack(
+                    [
+                        results_xdependence_all["number_density"][ip]
+                        for ip in range(len(self.particles))
+                    ]
+                ).sum(dim=0)
+                results_xdependence_all["energy_density_total"] = torch.stack(
+                    [
+                        results_xdependence_all["energy_density"][ip]
+                        for ip in range(len(self.particles))
+                    ]
+                ).sum(dim=0)
+                results_xdependence_all["pressure_density_total"] = torch.stack(
+                    [
+                        results_xdependence_all["pressure_density"][ip]
+                        for ip in range(len(self.particles))
+                    ]
+                ).sum(dim=0)
+                results_xdependence_all["entropy_density_total"] = torch.stack(
+                    [
+                        results_xdependence_all["entropy_density"][ip]
+                        for ip in range(len(self.particles))
+                    ]
+                ).sum(dim=0)
+                results_xdependence_all["loss_main_simple_total"] = torch.stack(
+                    [
+                        results_xdependence_all["loss_main_simple"][ip]
+                        for ip in range(len(self.particles))
+                    ]
+                ).sum(dim=0)
 
             if self.results_xdependence is None:
                 self.results_xdependence = results_xdependence_all

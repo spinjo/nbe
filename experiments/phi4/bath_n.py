@@ -13,6 +13,7 @@ from beans.physics.kinematics import (
     spherical_to_cartesian,
     trafo_to_z_axis,
 )
+from experiments.logger import LOGGER
 from experiments.phi4.matrix_element import get_M2_NLO
 
 
@@ -21,12 +22,14 @@ class NParticles(Bath):
         self,
         particles,
         coupling_mean,
-        coupling_std,
+        coupling_std_rel,
         coupling_seed,
         mP,
         mass0,
         include_NLO=False,
         gamma_scale=False,
+        num_streams=10,
+        num_threads=10,
     ):
         super().__init__()
         assert not include_NLO
@@ -40,7 +43,7 @@ class NParticles(Bath):
         rng = random.Random(coupling_seed)
         for i in range(len(self.particles)):
             for j in range(i, len(self.particles)):
-                coupling = max(0, rng.gauss(coupling_mean, coupling_std))
+                coupling = max(0, rng.gauss(coupling_mean, coupling_std_rel * coupling_mean))
                 self.couplings[(i, j)] = coupling
                 self.couplings[(j, i)] = coupling
 
@@ -54,31 +57,23 @@ class NParticles(Bath):
 
                 particle.set_thermal_mass_func(thermal_mass)
 
-        self.processes = {}
+        self.pool = (
+            CUDAStreamPool(num_streams=num_streams)
+            if torch.cuda.is_available()
+            else CPUThreadPool(num_workers=num_threads)
+        )
+        LOGGER.info(f"Initialized {self.pool}")
+
+        self.process_list = []
+        self.process_list_by_particle = {i: [] for i in range(len(self.particles))}
         for i in range(len(self.particles)):
-            self.processes[i] = []
-            process = {
-                "type": "self-interaction",
-                "idxs": (i, i, i, i),
-                "coupling": self.couplings[(i, i)],
-            }
-            self.processes[i].append(process)
-            for j in range(len(self.particles)):
-                if i == j:
-                    continue
-                process = {
-                    "type": "annihilation",
-                    "idxs": (i, i, j, j),
-                    "coupling": self.couplings[(i, j)],
-                }
-                self.processes[i].append(process)
-                process = {
-                    "type": "scattering",
-                    "idxs": (i, j, i, j),
-                    "coupling": self.couplings[(i, j)],
-                }
-                self.processes[i].append(process)
-        self.use_processes = ["self-interaction", "annihilation", "scattering"]
+            for partner in range(len(self.particles)):
+                proc = CollisionTerm(
+                    i, partner, coupling=self.couplings[(i, partner)], nsamples=1024, bath=self
+                )
+                self.process_list.append(proc)
+                self.process_list_by_particle[i].append(proc)
+        LOGGER.info(f"Initialized {len(self.process_list)} processes: {self.process_list}")
 
         self.cache = {}
 
@@ -89,92 +84,70 @@ class NParticles(Bath):
 
     def fill_cache(self, x, cache="default"):
         self.cache[cache] = {"x": x}
-        for particle in self.particles:  # TODO: parallelize
+        for particle in self.particles:
             particle.fill_cache(x, cache=cache)
 
     def get_boltzmann_violation(self, nsamples, cache="default", diagnostics=False):
-        hubble_x = self.get_hubble_x(cache=cache)
+        hubble_x = self.get_hubble_x(cache=cache).unsqueeze(-1)
 
-        violations, scores_inner, scores_outer = [], [], []
-        diagnostics_dict = {}
+        scores_outer, df_dxs, differentials = [], [], []
         for ip, particle in enumerate(self.particles):
             y1, _ = particle.sample(nsamples=1, cache=cache)
             score_outer = particle.get_log_prob(y1, cache=cache)
             df_dx = self.get_df_dx(particle, y1, cache=cache)
-            assert torch.isfinite(df_dx).all()
-
             differential = self._get_differential(particle, y1, cache=cache)
-
-            fours = [0.0] * 4
-            for process in self.processes[ip]:
-                if process["type"] not in self.use_processes:
-                    continue
-
-                four = self.get_collision_contribution(
-                    particle, y1, process["idxs"], process["coupling"], nsamples, cache=cache
-                )
-                for j in range(4):
-                    fours[j] += four[j]
-
-            integrand, score_inner, collision_pls, collision_mns = fours
-            violation = df_dx - integrand / hubble_x
-            violation = violation * differential
-
-            Gamma_scale = 1 / torch.mean(
-                differential * (collision_pls + collision_mns), dim=-1, keepdim=True
-            ).clamp(min=1e-10)
-            if self.gamma_scale:
-                violation = violation * Gamma_scale
-
-            violations.append(violation)
-            scores_inner.append(score_inner)
             scores_outer.append(score_outer)
+            df_dxs.append(df_dx)
+            differentials.append(differential)
 
-            if diagnostics:
-                if len(diagnostics_dict.keys()) == 0:
-                    for key in [
-                        "df_dx",
-                        "1/H_x",
-                        "C",
-                        "Gamma_pls",
-                        "Gamma_mns",
-                        "Gamma_scale",
-                        "Delta",
-                    ]:
-                        diagnostics_dict[key] = []
-                diagnostics_dict["df_dx"].append(
-                    torch.mean(differential * df_dx, dim=-1, keepdim=True)
-                )
-                diagnostics_dict["1/H_x"].append(
-                    torch.mean(differential / hubble_x, dim=-1, keepdim=True)
-                )
-                diagnostics_dict["C"].append(
-                    torch.mean(differential * integrand, dim=-1, keepdim=True)
-                )
-                diagnostics_dict["Gamma_pls"].append(
-                    torch.mean(differential * collision_pls, dim=-1, keepdim=True)
-                )
-                diagnostics_dict["Gamma_mns"].append(
-                    torch.mean(differential * collision_mns, dim=-1, keepdim=True)
-                )
-                diagnostics_dict["Gamma_scale"].append(Gamma_scale)
-                diagnostics_dict["Delta"].append(torch.mean(violation, dim=-1, keepdim=True))
-
-        violations = torch.stack(violations, dim=1)
-        scores_inner = torch.stack(scores_inner, dim=1)
+            for proc in self.process_list:
+                if proc.idx1 == ip:
+                    proc.set_kwargs(y1=y1, nsamples=nsamples, cache=cache)
         scores_outer = torch.stack(scores_outer, dim=1)
+        df_dxs = torch.stack(df_dxs, dim=1)
+        differentials = torch.stack(differentials, dim=1)
 
+        self.pool.execute(self.process_list)
+
+        results = {}
+        for key in self.process_list[0].results.keys():
+            terms = [[] for _ in self.particles]
+            for ip in range(len(self.particles)):
+                for proc in self.process_list_by_particle[ip]:
+                    terms[ip].append(proc.results[key])
+            results[key] = torch.stack(
+                [torch.cat(terms[ip], dim=1) for ip in range(len(self.particles))], dim=1
+            )
+
+        violation = df_dxs - results["integrand"] / hubble_x
+        violation = violation * differentials
+
+        Gamma_scale = torch.mean(differentials * results["integrand_sum"], dim=-1, keepdim=True)
+        Gamma_scale = 1 / Gamma_scale.clamp(min=1e-10)
+        if self.gamma_scale:
+            violation = violation * Gamma_scale
+
+        diagnostics_dict = {}
         if diagnostics:
-            for key in ["df_dx", "1/H_x", "C", "Gamma_pls", "Gamma_mns", "Gamma_scale", "Delta"]:
-                diagnostics_dict[key] = torch.stack(diagnostics_dict[key], dim=1)
+            diagnostics_dict["df_dx"] = df_dxs
+            diagnostics_dict["1/H_x"] = 1 / hubble_x
+            diagnostics_dict["C"] = torch.mean(results["integrand"], dim=-1, keepdim=True)
+            diagnostics_dict["Gamma_pls"] = torch.mean(
+                results["integrand_pls"], dim=-1, keepdim=True
+            )
+            diagnostics_dict["Gamma_mns"] = torch.mean(
+                results["integrand_mns"], dim=-1, keepdim=True
+            )
+            diagnostics_dict["Gamma_scale"] = Gamma_scale
+            diagnostics_dict["Delta"] = torch.mean(violation, dim=-1, keepdim=True)
 
-        return violations, scores_inner, scores_outer, diagnostics_dict
+        return violation, results["score"], scores_outer, diagnostics_dict
 
     @torch.enable_grad()
     def get_df_dx(self, particle, y1, cache="default"):
         x = particle.cache[cache]["x"].clone()
         x.requires_grad_()
-        self.fill_cache(x, cache="df/dx")
+        particle.fill_cache(x, cache="df/dx")
         f = particle.get_f(y1, cache="df/dx")
         f = f.squeeze(dim=-1)
 
@@ -198,9 +171,8 @@ class NParticles(Bath):
         return hubble
 
     def get_collision_contribution(self, particle, y1, idxs, coupling, nsamples, cache="default"):
-        p, det = self._sample_phase_space(y1, idxs, nsamples, cache=cache)
+        p, det = self._sample_phase_space(y1, nsamples, idxs=idxs, cache=cache)
         Lambda, Lambda_pls, Lambda_mns = self._get_Lambda(p, idxs, cache=cache)
-        assert torch.isfinite(Lambda).all()
         matrix_element = coupling**2
         energy_factor = 1 / (2 * particle.get_energy(y1, cache=cache))
         integrand = matrix_element * Lambda * det * energy_factor
@@ -208,18 +180,11 @@ class NParticles(Bath):
         integrand_mns = matrix_element * Lambda_mns * det * energy_factor
 
         # score function required for extra loss term that ensures correct gradients
-        y2 = (
-            p[..., 1, 1:]
-            .square()
-            .sum(dim=-1)
-            .clamp(min=0)
-            .sqrt()
-            .clamp(min=self.particles[idxs[1]].generator.generator.eps)
-        )
+        y2 = p[..., 1, 1:].square().sum(dim=-1).clamp(min=0).sqrt()
         score_inner = self.particles[idxs[1]].get_log_prob(y2, cache=cache)
         return integrand, score_inner, integrand_pls, integrand_mns
 
-    def _sample_phase_space(self, y1, idxs, nsamples, cache="default"):
+    def _sample_phase_space(self, y1, nsamples, idxs, cache="default"):
         i1, i2, i3, i4 = idxs
 
         # generate initial state (in lab frame)
@@ -333,3 +298,103 @@ class NParticles(Bath):
             eta_penalties += eta_penalty
             number_penalties += number_penalty
         return [eta_penalties, number_penalties]
+
+
+class Task:
+    def execute(self, stream: torch.cuda.Stream | None = None, **kwargs):
+        if stream is not None:
+            with torch.cuda.stream(stream):
+                self._execute(**kwargs)
+        else:
+            self._execute(**kwargs)
+
+
+class CollisionTerm(Task):
+    def __init__(self, idx1, idx2, nsamples, coupling, bath):
+        super().__init__()
+        self.bath = bath
+        self.coupling = coupling
+        self.idx1 = idx1
+        self.idx2 = idx2
+        self.nsamples = nsamples if idx1 == idx2 else nsamples // 2
+        if idx1 == idx2:
+            self.idxs_list = [(idx1, idx1, idx1, idx1)]
+            self.perm_list = [(0, 1, 2, 3)]
+        else:
+            self.idxs_list = [(idx1, idx1, idx2, idx2), (idx1, idx2, idx1, idx2)]
+            self.perm_list = [(0, 1, 2, 3), (0, 2, 1, 3)]
+
+        self.results = {}
+
+    def __repr__(self):
+        if self.idx1 == self.idx2:
+            return f"Process({self.idx1}{self.idx1}<->{self.idx1}{self.idx1})"
+        else:
+            return f"Process({self.idx1}{self.idx1}<->{self.idx2}{self.idx2}/{self.idx1}{self.idx2}<->{self.idx1}{self.idx2})"
+
+    def set_kwargs(self, **kwargs):
+        self.kwargs = kwargs
+
+    def _execute(self):
+        y1 = self.kwargs["y1"]
+        nsamples = self.kwargs.get("nsamples", self.nsamples)
+        cache = self.kwargs.get("cache", "default")
+
+        ps, dets, scores = [], [], []
+        for idxs, perm in zip(self.idxs_list, self.perm_list, strict=True):
+            p, det = self.bath._sample_phase_space(y1, nsamples, idxs=idxs, cache=cache)
+            p = p[..., perm, :]
+            y2 = p[..., 1, 1:].square().sum(dim=-1).clamp(min=0).sqrt()
+            score = self.bath.particles[idxs[1]].get_log_prob(y2, cache=cache)
+            ps.append(p)
+            dets.append(det)
+            scores.append(score)
+        ps = torch.cat(ps, dim=1)
+        dets = torch.cat(dets, dim=1)
+        scores = torch.cat(scores, dim=1)
+
+        integrand, integrand_pls, integrand_mns = 0.0, 0.0, 0.0
+        for idxs, perm in zip(self.idxs_list, self.perm_list, strict=True):
+            p = ps[..., perm, :]
+            Lambda, Lambda_pls, Lambda_mns = self.bath._get_Lambda(p, idxs, cache=cache)
+            matrix_element = self.coupling**2
+            energy_factor = 1 / (2 * self.bath.particles[self.idx1].get_energy(y1, cache=cache))
+            integrand += matrix_element * Lambda * dets * energy_factor
+            integrand_pls += matrix_element * Lambda_pls * dets * energy_factor
+            integrand_mns += matrix_element * Lambda_mns * dets * energy_factor
+
+        self.results["integrand"] = integrand
+        self.results["integrand_pls"] = integrand_pls
+        self.results["integrand_mns"] = integrand_mns
+        self.results["integrand_sum"] = integrand_pls + integrand_mns
+        self.results["score"] = scores
+
+
+class CPUThreadPool:
+    def __init__(self, num_workers: int):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.executor = ThreadPoolExecutor(max_workers=num_workers)
+
+    def __repr__(self):
+        return f"CPUThreadPool(num_workers={self.executor._max_workers})"
+
+    def execute(self, processes: list):
+        futures = [self.executor.submit(proc.execute) for proc in processes]
+        for f in futures:
+            f.result()
+
+
+class CUDAStreamPool:
+    def __init__(self, num_streams: int, device: torch.device = None):
+        self.device = device or torch.device("cuda")
+        self.streams = [torch.cuda.Stream(device=self.device) for _ in range(num_streams)]
+
+    def __repr__(self):
+        return f"CUDAStreamPool(num_streams={len(self.streams)}, device={self.device})"
+
+    def execute(self, processes: list):
+        for i, proc in enumerate(processes):
+            stream = self.streams[i % len(self.streams)]
+            proc.execute(stream=stream)
+        torch.cuda.synchronize(self.device)
