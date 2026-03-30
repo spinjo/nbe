@@ -200,9 +200,9 @@ class Phi4NExeriment(BaseExperiment):
                     "Delta_abs": diagnostics["Delta"][..., ip].abs(),
                     "df_dx": diagnostics["df_dx"][..., ip],
                     "df_dx_abs": diagnostics["df_dx"][..., ip].abs(),
-                    "1/H_x": diagnostics["1/H_x"][..., ip],
+                    "1/H_x": diagnostics["1/H_x"][..., 0],
                     "C_abs": diagnostics["C"][..., ip].abs(),
-                    "C/H_x abs": (diagnostics["C"][..., ip] * diagnostics["1/H_x"][..., ip]).abs(),
+                    "C/H_x abs": (diagnostics["C"][..., ip] * diagnostics["1/H_x"][..., 0]).abs(),
                     "C/Gamma_pls abs": (
                         diagnostics["C"][..., ip] / diagnostics["Gamma_pls"][..., ip]
                     ).abs(),
@@ -213,11 +213,11 @@ class Phi4NExeriment(BaseExperiment):
                     "C": diagnostics["C"][..., ip],
                     "Gamma_pls": diagnostics["Gamma_pls"][..., ip],
                     "Gamma_mns": diagnostics["Gamma_mns"][..., ip],
-                    "C/H_x": diagnostics["C"][..., ip] * diagnostics["1/H_x"][..., ip],
+                    "C/H_x": diagnostics["C"][..., ip] * diagnostics["1/H_x"][..., 0],
                     "Gamma_pls/H_x": diagnostics["Gamma_pls"][..., ip]
-                    * diagnostics["1/H_x"][..., ip],
+                    * diagnostics["1/H_x"][..., 0],
                     "Gamma_mns/H_x": diagnostics["Gamma_mns"][..., ip]
-                    * diagnostics["1/H_x"][..., ip],
+                    * diagnostics["1/H_x"][..., 0],
                     "C/Gamma_pls": diagnostics["C"][..., ip] / diagnostics["Gamma_pls"][..., ip],
                     "C/Gamma_mns": diagnostics["C"][..., ip] / diagnostics["Gamma_mns"][..., ip],
                     "loss_main_simple": losses_main_simple[..., ip],
@@ -236,51 +236,50 @@ class Phi4NExeriment(BaseExperiment):
                     else:
                         results_xdependence_all[key][ip] = results_xdependence[key]
 
-                results_xdependence_all["eta_density_total"] = torch.stack(
-                    [
-                        results_xdependence_all["eta_density"][ip]
-                        for ip in range(len(self.particles))
-                    ]
-                ).sum(dim=0)
-                results_xdependence_all["number_density_total"] = torch.stack(
-                    [
-                        results_xdependence_all["number_density"][ip]
-                        for ip in range(len(self.particles))
-                    ]
-                ).sum(dim=0)
-                results_xdependence_all["energy_density_total"] = torch.stack(
-                    [
-                        results_xdependence_all["energy_density"][ip]
-                        for ip in range(len(self.particles))
-                    ]
-                ).sum(dim=0)
-                results_xdependence_all["pressure_density_total"] = torch.stack(
-                    [
-                        results_xdependence_all["pressure_density"][ip]
-                        for ip in range(len(self.particles))
-                    ]
-                ).sum(dim=0)
-                results_xdependence_all["entropy_density_total"] = torch.stack(
-                    [
-                        results_xdependence_all["entropy_density"][ip]
-                        for ip in range(len(self.particles))
-                    ]
-                ).sum(dim=0)
-                results_xdependence_all["loss_main_simple_total"] = torch.stack(
-                    [
-                        results_xdependence_all["loss_main_simple"][ip]
-                        for ip in range(len(self.particles))
-                    ]
-                ).sum(dim=0)
+            results_xdependence_all["eta_density_total"] = torch.stack(
+                [results_xdependence_all["eta_density"][ip] for ip in range(len(self.particles))]
+            ).sum(dim=0)
+            results_xdependence_all["number_density_total"] = torch.stack(
+                [results_xdependence_all["number_density"][ip] for ip in range(len(self.particles))]
+            ).sum(dim=0)
+            results_xdependence_all["energy_density_total"] = torch.stack(
+                [results_xdependence_all["energy_density"][ip] for ip in range(len(self.particles))]
+            ).sum(dim=0)
+            results_xdependence_all["pressure_density_total"] = torch.stack(
+                [
+                    results_xdependence_all["pressure_density"][ip]
+                    for ip in range(len(self.particles))
+                ]
+            ).sum(dim=0)
+            results_xdependence_all["entropy_density_total"] = torch.stack(
+                [
+                    results_xdependence_all["entropy_density"][ip]
+                    for ip in range(len(self.particles))
+                ]
+            ).sum(dim=0)
+            results_xdependence_all["loss_main_simple_total"] = torch.stack(
+                [
+                    results_xdependence_all["loss_main_simple"][ip]
+                    for ip in range(len(self.particles))
+                ]
+            ).sum(dim=0)
 
             if self.results_xdependence is None:
                 self.results_xdependence = results_xdependence_all
             else:
                 for key in self.results_xdependence.keys():
-                    for ip in range(len(self.particles)):
-                        self.results_xdependence[key][ip] = torch.cat(
-                            [self.results_xdependence[key][ip], results_xdependence_all[key][ip]],
-                            dim=-1,
+                    if isinstance(self.results_xdependence[key], dict):
+                        for ip in range(len(self.particles)):
+                            self.results_xdependence[key][ip] = torch.cat(
+                                [
+                                    self.results_xdependence[key][ip],
+                                    results_xdependence_all[key][ip],
+                                ],
+                                dim=-1,
+                            )
+                    else:
+                        self.results_xdependence[key] = torch.cat(
+                            [self.results_xdependence[key], results_xdependence_all[key]], dim=-1
                         )
 
             self.bath.clear_cache()

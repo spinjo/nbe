@@ -268,12 +268,12 @@ def plotter(cfg, plot_path, plot_dict):
                 if key in ["C/H_x abs", "Gamma_pls/H_x", "Gamma_mns/H_x", "Delta_abs"]:
                     ax.plot(x, x * 0 + 1, "k--")
 
-                for ip in range(len(vals[key])):
-                    if len(val[ip].shape) == 1:
-                        ax.plot(x, val[ip], label=f"particle {ip}")
+                def plot_func(y, x=x, ax=ax, ip=ip):
+                    if len(y.shape) == 1:
+                        ax.plot(x, y, label=f"particle {ip}")
                     else:
                         lower, mid, upper = torch.quantile(
-                            val[ip], torch.tensor([0.1, 0.5, 0.9]).cpu(), dim=0
+                            y, torch.tensor([0.1, 0.5, 0.9]).cpu(), dim=0
                         )
                         ax.plot(x, mid, label=f"particle {ip}")
                         color = ax.lines[-1].get_color()
@@ -281,6 +281,11 @@ def plotter(cfg, plot_path, plot_dict):
                         ax.plot(x, upper, "r-", alpha=0.3, color=color)
                         ax.fill_between(x, lower, upper, alpha=0.2, color=color)
 
+                if isinstance(val, dict):
+                    for ip in range(len(val)):
+                        plot_func(val[ip])
+                else:
+                    plot_func(val)
                 ax.set_xlabel(r"$x$")
                 ax.set_ylabel(key)
                 ax.set_xlim(cfg.evaluation.xrange[:2])
