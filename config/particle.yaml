@@ -9,6 +9,7 @@ temperature: 1
 fermion_sampling_factor: 2
 scale_embed: 2
 conc_offset: false
+two_networks: false
 
 generator: gamma
 

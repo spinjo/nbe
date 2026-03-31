@@ -10,10 +10,10 @@ class StudentTLossWithScoreFunction(nn.Module):
     - Add score loss term if score is given (for correct gradients when sampling from learned distribution)
     """
 
-    def __init__(self, nu: float = 50, advantage_norm: bool = False):
+    def __init__(self, nu: float = 50, nu_factor: float | None = None):
         super().__init__()
         self.nu = nu
-        self.advantage_norm = advantage_norm
+        self.nu_max = nu * nu_factor if nu_factor is not None else None
 
     def forward(
         self,
@@ -24,6 +24,7 @@ class StudentTLossWithScoreFunction(nn.Module):
         no_reduce: bool = False,
     ):
         eps = torch.finfo(delta.dtype).eps if eps is None else eps
+        assert torch.isfinite(delta).all()
 
         N = delta.shape[-1]
         Delta = delta.mean(dim=-1, keepdim=True)
@@ -33,6 +34,11 @@ class StudentTLossWithScoreFunction(nn.Module):
         # loss_simple = - log prob_StudentT(Delta/std|nu)
         t_sq = (Delta / std) ** 2
         loss_simple = (self.nu + 1) / 2 * torch.log1p(t_sq / self.nu)
+        if self.nu_max is not None:
+            slope = (self.nu + 1) / (2 * (self.nu + self.nu_max))
+            offset = (self.nu + 1) / 2 * math.log1p(self.nu_max / self.nu)
+            loss_large = slope * (t_sq - self.nu_max) + offset
+            loss_simple = torch.where(t_sq < self.nu_max, loss_simple, loss_large)
 
         if score_inner is not None:
             # extra loss term from score function in learned importance sampling (inner sampling)
@@ -44,8 +50,6 @@ class StudentTLossWithScoreFunction(nn.Module):
 
             # subtract constant baseline to minimize variance
             advantage = advantage - advantage.mean(dim=-1, keepdim=True)
-            if self.advantage_norm:
-                advantage = advantage / advantage.std(dim=-1, keepdim=True).clamp(min=eps)
 
             loss_score_inner = torch.mean(advantage.detach() * score_inner, dim=-1, keepdim=True)
         else:
@@ -62,14 +66,13 @@ class StudentTLossWithScoreFunction(nn.Module):
                 batch_sum = advantage.detach().sum(dim=0, keepdim=True)
                 baseline_outer = (batch_sum - advantage.detach()) / (B - 1)
                 advantage = advantage - baseline_outer
-                if self.advantage_norm:
-                    advantage = advantage / advantage.std(dim=0, keepdim=True).clamp(min=eps)
 
             loss_score_outer = advantage.detach() * score_outer
         else:
             loss_score_outer = 0
 
         loss_full = loss_simple + loss_score_inner + loss_score_outer
+        assert torch.isfinite(loss_full).all()
         if not no_reduce:
             loss_full = loss_full.mean()
             loss_simple = loss_simple.mean()

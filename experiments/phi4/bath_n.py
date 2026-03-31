@@ -27,6 +27,7 @@ class NParticles(Bath):
         mass0,
         include_NLO=False,
         gamma_scale=False,
+        processes="all",
         num_streams=10,
         num_threads=10,
     ):
@@ -37,6 +38,7 @@ class NParticles(Bath):
         self.mass0 = mass0
         self.include_NLO = include_NLO
         self.gamma_scale = gamma_scale
+        assert processes in ["self", "elastic", "all"], f"processes={processes} not supported"
 
         self.couplings = {}
         rng = random.Random(coupling_seed)
@@ -67,14 +69,16 @@ class NParticles(Bath):
         self.process_list_by_particle = {i: [] for i in range(len(self.particles))}
         for i in range(len(self.particles)):
             for j in range(len(self.particles)):
+                if processes == "self" and i != j:
+                    continue
                 proc = CollisionTerm(
-                    i, i, j, j, coupling=self.couplings[(i, j)], nsamples=1024, bath=self
+                    i, j, i, j, coupling=self.couplings[(i, j)], nsamples=1024, bath=self
                 )
                 self.process_list.append(proc)
                 self.process_list_by_particle[i].append(proc)
-                if i != j:
+                if processes == "all" and i != j:
                     proc = CollisionTerm(
-                        i, j, i, j, coupling=self.couplings[(i, j)], nsamples=1024, bath=self
+                        i, i, j, j, coupling=self.couplings[(i, j)], nsamples=1024, bath=self
                     )
                     self.process_list.append(proc)
                     self.process_list_by_particle[i].append(proc)
@@ -117,7 +121,8 @@ class NParticles(Bath):
                 for proc in self.process_list_by_particle[ip]:
                     terms[ip].append(proc.results[key])
             results[key] = torch.stack(
-                [torch.cat(terms[ip], dim=1) for ip in range(len(self.particles))], dim=1
+                [torch.stack(terms[ip], dim=-1).sum(dim=-1) for ip in range(len(self.particles))],
+                dim=1,
             )
 
         violation = df_dxs - results["integrand"] / hubble_x
@@ -317,7 +322,8 @@ class CollisionTerm(Task):
         score = self.bath.particles[self.idxs[1]].get_log_prob(y2, cache=cache)
 
         Lambda, Lambda_pls, Lambda_mns = self.bath._get_Lambda(p, self.idxs, cache=cache)
-        matrix_element = self.coupling**2
+        symmetry_factor = 2 if self.idx3 == self.idx4 else 1
+        matrix_element = self.coupling**2 / symmetry_factor
         energy_factor = 1 / (2 * self.bath.particles[self.idx1].get_energy(y1, cache=cache))
         integrand = matrix_element * Lambda * det * energy_factor
         integrand_pls = matrix_element * Lambda_pls * det * energy_factor

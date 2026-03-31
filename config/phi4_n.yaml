@@ -5,6 +5,7 @@ approach:
  boundary: minimal
  xsampler_s: 1
  nu: 20
+ nu_factor: null
 
 bath:
  _target_: experiments.phi4.bath_n.NParticles
@@ -15,6 +16,7 @@ bath:
  mass0: ${model.mass0}
  mP: ${model.mP}
  coupling_seed: ${model.seed}
+ processes: all
  num_threads: 10
  num_streams: 10
 

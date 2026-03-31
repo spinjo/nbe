@@ -52,12 +52,11 @@ class SingleParticle(Bath):
         violation = df_dx - integrand / hubble_x
 
         differential = self._get_differential(y1, cache=cache)
-        violation = violation * differential
-
         Gamma_scale = 1 / torch.mean(
             differential * (integrand_pls + integrand_mns), dim=-1, keepdim=True
         ).clamp(min=1e-10)
         if self.gamma_scale:
+            # maybe remove this later
             violation = violation * Gamma_scale
 
         diagnostics_dict = {}
@@ -185,7 +184,7 @@ class SingleParticle(Bath):
 
     def _get_matrix_element(self, p, cache: str = "default"):
         # polarization summed matrix element
-        M2_LO = self.coupling**2
+        M2_LO = self.coupling**2 / 2  # symmetry factor for identical particles
         if self.include_NLO:
             mu2 = self.particle.temperature
             M2_NLO = get_M2_NLO(p, self.coupling, self.particle, mu2, cache)

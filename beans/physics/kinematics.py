@@ -42,7 +42,7 @@ def restframe_boost(p, eps=1e-10):
     return trafo
 
 
-def trafo_to_z_axis(p1, p2):
+def trafo_to_z_axis(p1, p2, min=1e-10):
     """Construct transformation to boost two momenta p1, p2 to the rest frame
     and align with +z and -z."""
     boost = restframe_boost(p1 + p2)
@@ -51,7 +51,8 @@ def trafo_to_z_axis(p1, p2):
     kx, ky, kz = p1_3.unbind(dim=-1)
     k = p1_3.norm(dim=-1)
     kT = (kx**2 + ky**2).sqrt()
-    c = kz / k
+    c = kz / k.clamp(min=min)
+    kT = kT.clamp(min=min)
 
     zeros = torch.zeros_like(c)
     ones = torch.ones_like(c)

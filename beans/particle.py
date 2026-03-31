@@ -26,6 +26,7 @@ class Particle(Module):
         fermion_sampling_factor: float = 2,
         scale_embed: float = 1,
         conc_offset: bool = False,
+        two_networks: bool = False,
         generator_kwargs={},
     ):
         super().__init__()
@@ -35,12 +36,14 @@ class Particle(Module):
         self._mass = mass
         self.mass0 = mass0
         self._temperature = temperature
+        self.chem_pot = chem_pot
         self._is_boson = is_boson
         self.sign = 1 if is_boson else -1
         self._dofs = dofs
         self.learn_eta = learn_eta
         self.fermion_sampling_factor = fermion_sampling_factor
         self.conc_offset = conc_offset
+        self.two_networks = two_networks
 
         def no_thermal_mass(cache):
             return 0.0
@@ -52,8 +55,6 @@ class Particle(Module):
             self.register_parameter(
                 "log_scale", torch.nn.Parameter(torch.tensor(math.log(scale_embed)))
             )
-
-        self.register_parameter("log_etax_largex", torch.nn.Parameter(torch.tensor(0.0)))
 
         def _polylog(order):
             arg = math.exp(chem_pot / temperature)
@@ -74,7 +75,8 @@ class Particle(Module):
             raise ValueError(f"Unknown generator type {generator}")
         self.generator = GeneratorTemperatureScaled(generator, temperature)
 
-        out_channels = 2 * (1 + generator.num_params)
+        num_params = 1 + generator.num_params
+        out_channels = (2 if two_networks else 1) * num_params
         self.net = net(out_channels=out_channels)
         self.cache = {}
 
@@ -122,6 +124,20 @@ class Particle(Module):
             u = torch.tanh(logx / scale)
         return u.unsqueeze(-1)
 
+    def get_params(self, inputs, cache: str = "default"):
+        all_params = self.net(inputs).squeeze(-1)
+        assert torch.isfinite(all_params).all()
+
+        if self.two_networks:
+            params_rel = all_params[..., : all_params.shape[-1] // 2]
+            params_NR = all_params[..., all_params.shape[-1] // 2 :]
+            mass = self.get_mass(cache=cache, neglect_thermal=True).unsqueeze(-1)
+            w = mass / (mass + self.temperature)
+            params = (1 - w) * params_rel + w * params_NR
+        else:
+            params = all_params
+        return params
+
     def clear_cache(self, cache=None):
         if cache is None:
             self.cache = {}
@@ -134,13 +150,7 @@ class Particle(Module):
         self.cache[cache] = {"x": x}
 
         inputs = self.embed_x(x)
-        all_params = self.net(inputs).squeeze(-1)
-        assert torch.isfinite(all_params).all()
-        params_rel = all_params[..., : all_params.shape[-1] // 2]
-        params_NR = all_params[..., all_params.shape[-1] // 2 :]
-        mass = self.get_mass(cache=cache, neglect_thermal=True).unsqueeze(-1)
-        w = mass / (mass + self.temperature)
-        params = (1 - w) * params_rel + w * params_NR
+        params = self.get_params(inputs, cache=cache)
         eta_params = params[..., :1]
         generator_params = params[..., 1:]
 
@@ -148,7 +158,7 @@ class Particle(Module):
             mass = self.get_mass(cache=cache, neglect_thermal=True).unsqueeze(-1)
             conc_lin_offset = 2 * mass / (mass + self.temperature)
         else:
-            conc_lin_offset = 0.0
+            conc_lin_offset = None
         self.generator.fill_cache(generator_params, conc_lin_offset=conc_lin_offset, cache=cache)
 
         def g_func(y):
