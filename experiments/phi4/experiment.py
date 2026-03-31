@@ -39,7 +39,9 @@ class Phi4SingleExeriment(BaseExperiment):
         )
 
         self.loss_fn = StudentTLossWithScoreFunction(
-            nu=self.cfg.approach.nu, nu_factor=self.cfg.approach.nu_factor
+            loss_type=self.cfg.approach.loss_type,
+            nu=self.cfg.approach.nu,
+            nu_factor=self.cfg.approach.nu_factor,
         )
 
         if self.cfg.approach.boundary == "minimal":
@@ -125,9 +127,8 @@ class Phi4SingleExeriment(BaseExperiment):
             "loss_score_inner": diagnostics["loss_score_inner"],
             "loss_boundary": loss_boundary,
             "loss_boundary_simple": loss_boundary_simple,
-            "mse": diagnostics["Delta"].square().mean(),
-            "mean": diagnostics["Delta"].mean(),
-            "mean_abs": diagnostics["Delta"].mean().abs(),
+            "Delta": diagnostics["Delta"].mean(),
+            "Delta_abs": diagnostics["Delta"].mean().abs(),
             "t_sq": diagnostics["t_sq"].mean(),
             "scale": particle.log_scale.exp()
             if hasattr(particle, "log_scale")
@@ -172,13 +173,13 @@ class Phi4SingleExeriment(BaseExperiment):
             nsamples=self.cfg.evaluation.nsamples
         )
         _, diagnostics = self.loss_fn(integrand, score_inner=score_inner, score_outer=score_outer)
-        dev, std = diagnostics["Delta"], diagnostics["std"]
-        dev = dev.squeeze(0).cpu().mean().item()
+        Delta, std = diagnostics["Delta"], diagnostics["std"]
+        Delta = Delta.squeeze(0).cpu().mean().item()
         if std is not None:
             std = std.squeeze(0).cpu().mean().item()
         else:
             std = 0
-        LOGGER.info(f"Collision integral = {dev:.2e} +/- {std:.2e}")
+        LOGGER.info(f"Collision integral = {Delta:.2e} +/- {std:.2e}")
 
         if not self.particles[0].is_boson:
             LOGGER.info(
@@ -240,7 +241,7 @@ class Phi4SingleExeriment(BaseExperiment):
             ) / particle.number_density_equi()
 
             # loss evaluation
-            losses_main_simple, dev, std, t_sq, fluid_LHS, fluid_RHS = [], [], [], [], [], []
+            losses_main_simple, Delta, std, t_sq, fluid_LHS, fluid_RHS = [], [], [], [], [], []
             diagnostics = {
                 "df_dx": [],
                 "1/H_x": [],
@@ -259,7 +260,7 @@ class Phi4SingleExeriment(BaseExperiment):
                     nsamples=self.cfg.training.nsamples
                 )
                 losses_main_simple.append(diagnostics2["loss_simple"])
-                dev.append(diagnostics2["Delta"])
+                Delta.append(diagnostics2["Delta"])
                 std.append(diagnostics2["std"])
                 t_sq.append(diagnostics2["t_sq"])
                 fluid_LHS.append(fluid_LHS0)
@@ -267,7 +268,7 @@ class Phi4SingleExeriment(BaseExperiment):
                 for key, val in diagnostic.items():
                     diagnostics[key].append(val)
             losses_main_simple = torch.stack(losses_main_simple, dim=0).squeeze(dim=-1)
-            dev = torch.stack(dev, dim=0).squeeze(dim=-1)
+            Delta = torch.stack(Delta, dim=0).squeeze(dim=-1)
             std = torch.stack(std, dim=0).squeeze(dim=-1)
             t_sq = torch.stack(t_sq, dim=0).squeeze(dim=-1)
             fluid_LHS = torch.stack(fluid_LHS, dim=0).squeeze(dim=-1)
@@ -287,8 +288,6 @@ class Phi4SingleExeriment(BaseExperiment):
                 "energy_density_rel": energy_density_rel.abs(),
                 "pressure_density_rel": pressure_density_rel.abs(),
                 "number_density_rel": number_density_rel.abs(),
-                "Delta": diagnostics["Delta"],
-                "Delta_abs": diagnostics["Delta"].abs(),
                 "df_dx": diagnostics["df_dx"],
                 "df_dx_abs": diagnostics["df_dx"].abs(),
                 "1/H_x": diagnostics["1/H_x"],
@@ -310,8 +309,8 @@ class Phi4SingleExeriment(BaseExperiment):
                 "fluid_LHS abs": fluid_LHS.abs(),
                 "fluid_RHS abs": fluid_RHS.abs(),
                 "loss_main_simple": losses_main_simple,
-                "dev": dev,
-                "absdev": dev.abs(),
+                "Delta": Delta,
+                "Delta_abs": Delta.abs(),
                 "std": std,
                 "t_sq": t_sq.abs(),
             }
@@ -332,7 +331,8 @@ class Phi4SingleExeriment(BaseExperiment):
         self.bath.fill_cache(x)
         particle = self.particles[0]
 
-        z = get_z_test().to(self.device)
+        m_over_T = particle.get_mass().item() / particle.temperature
+        z = get_z_test(m_over_T).to(self.device)
         y = z.unsqueeze(0) * particle.temperature
         prob_learned = particle.get_log_prob(y).exp()
         f_learned = particle.get_f(y).squeeze(0)
@@ -357,6 +357,7 @@ class Phi4SingleExeriment(BaseExperiment):
             "prob_true": prob_true,
             "f_learned": f_learned,
             "f_true": f_true,
+            "m_over_T": m_over_T,
         }
         for key in ["weights_lin", "conc_lin", "rate_lin", "weights_sq", "conc_sq", "rate_sq"]:
             self.results_fixed_x[label][key] = (
@@ -365,12 +366,10 @@ class Phi4SingleExeriment(BaseExperiment):
 
         # fit preparations
         temperature = particle.temperature
-        z = get_z_test()
         y = z * temperature
         energy = particle.get_energy(y).squeeze()
         energy_rel = energy / temperature
         Phi_learned = torch.log((1 + particle.sign * f_learned) / f_learned)
-        z = z.cpu()
         energy = energy.cpu()
         energy_rel = energy_rel.cpu()
 
@@ -431,9 +430,8 @@ class Phi4SingleExeriment(BaseExperiment):
             "energy_density": [],
             "pressure_density": [],
             "number_density": [],
-            "mse": [],
-            "mean": [],
-            "mean_abs": [],
+            "Delta": [],
+            "Delta_abs": [],
             "std": [],
             "t_sq": [],
             "scale": [],

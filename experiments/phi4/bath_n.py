@@ -257,7 +257,7 @@ class NParticles(Bath):
         return differential
 
     def get_boundary_condition_naive(self, nsamples, cache="boundary"):
-        penalties = 0.0
+        penalties = []
         for particle in self.particles:
             y, _ = particle.sample(nsamples=nsamples, cache=cache)
             Phi = particle.get_Phi(y, cache=cache)
@@ -265,11 +265,11 @@ class NParticles(Bath):
             Phi_expected = (energy - particle.chem_pot) / particle.temperature
             violation = Phi / Phi_expected - 1
             penalty = violation.mean(dim=-1)
-            penalties += penalty
-        return [penalties]
+            penalties.append(penalty)
+        return penalties
 
     def get_boundary_condition_minimal(self, cache="boundary"):
-        eta_penalties, number_penalties = 0.0, 0.0
+        eta_penalties, number_penalties = [], []
         for particle in self.particles:
             eta_ratio = particle.get_eta_density(cache=cache) / particle.eta_density_equi(
                 cache=cache
@@ -279,9 +279,9 @@ class NParticles(Bath):
             )
             eta_penalty = eta_ratio - 1
             number_penalty = number_ratio - 1
-            eta_penalties += eta_penalty
-            number_penalties += number_penalty
-        return [eta_penalties, number_penalties]
+            eta_penalties.append(eta_penalty)
+            number_penalties.append(number_penalty)
+        return eta_penalties + number_penalties
 
 
 class Task:

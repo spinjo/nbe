@@ -80,8 +80,8 @@ class GammaMixture(Module):
 
         conc_lin = concentration[..., ~self.square_mask]
         if conc_lin_offset is not None:
-            # avoid 1/y poles in f
-            conc_lin[..., ~self.square_mask] += conc_lin_offset
+            # treshold to avoid 1/y poles in f
+            conc_lin += conc_lin_offset
         rate_lin = rate[..., ~self.square_mask]
         conc_sq = concentration[..., self.square_mask]
         rate_sq = rate[..., self.square_mask]

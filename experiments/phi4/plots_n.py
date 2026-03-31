@@ -42,8 +42,7 @@ def plotter(cfg, plot_path, plot_dict):
                     in [
                         "loss_main_simple",
                         "loss_boundary_simple",
-                        "mse",
-                        "mean_abs",
+                        "Delta_abs",
                         "std",
                         "t_sq",
                     ],
@@ -163,7 +162,6 @@ def plotter(cfg, plot_path, plot_dict):
         with PdfPages(filename) as file:
             for key, vals_all in plot_dict["fixed_x"].items():
                 for ip, vals in vals_all.items():
-                    z = vals["z"]
                     energy_rel = vals["fit"]["energy_rel"]
                     Phi_fit = vals["fit"]["Phi_fit"]
                     Phi_learned = vals["fit"]["Phi_learned"]
@@ -171,6 +169,7 @@ def plotter(cfg, plot_path, plot_dict):
                     chem_potential = vals["fit"]["chem_potential"]
                     wrmse = vals["fit"]["wrmse"]
                     temperature0 = vals["fit"]["temperature0"]
+                    energy_rel -= vals["m_over_T"]
 
                     fig, axs = plt.subplots(
                         3,
@@ -211,7 +210,6 @@ def plotter(cfg, plot_path, plot_dict):
                     ax2.set_yscale("log")
                     ax2.plot(energy_rel, diff.abs(), "r-")
                     ax2.set_ylabel(r"$|\Phi_\mathrm{NN}-\Phi_\mathrm{fit}|$")
-                    ax2.set_xlabel(r"$E$")
                     yvals = [1e0, 1e-2, 1e-4, 1e-6]
                     ax2.set_yticks(yvals)
                     for yval in yvals:
@@ -224,13 +222,13 @@ def plotter(cfg, plot_path, plot_dict):
                     ax3.set_ylabel(
                         r"$\frac{|\Phi_\mathrm{NN}-\Phi_\mathrm{fit}|}{|\Phi_\mathrm{NN}|}$"
                     )
-                    ax3.set_xlabel(r"$E/T_0$")
+                    ax3.set_xlabel(r"$(E-m)/T_0$")
                     yvals = [1e0, 1e-2, 1e-4, 1e-6]
                     ax3.set_yticks(yvals)
                     for yval in yvals:
                         ax3.plot(energy_rel, energy_rel * 0 + yval, "k--", lw=0.5)
                     ax3.set_ylim(1e-7, 1e1)
-                    ax3.set_xlim(z.min(), z.max())
+                    ax3.set_xlim(energy_rel.min(), energy_rel.max())
 
                     fig.savefig(file, format="pdf")
                     plt.close()
@@ -253,7 +251,6 @@ def plotter(cfg, plot_path, plot_dict):
                 fig, ax = plt.subplots()
                 ax.set_xscale("log")
                 if key not in [
-                    "dev",
                     "Delta",
                     "C",
                     "C/H_x",
@@ -299,5 +296,6 @@ def plotter(cfg, plot_path, plot_dict):
                 plt.close()
 
 
-def get_z_test():
-    return torch.linspace(1e-5, 10, 10000)
+def get_z_test(m_over_T, zmin=1e-5, zmax=10):
+    zmax = (2 * zmax * m_over_T + zmax**2) ** 0.5
+    return torch.linspace(zmin, zmax, 10000)

@@ -3,9 +3,10 @@ exp_name: phi4_n_debug
 
 approach:
  boundary: minimal
- xsampler_s: 1
+ xsampler_s: 2
  nu: 20
  nu_factor: null
+ loss_type: student-t
 
 bath:
  _target_: experiments.phi4.bath_n.NParticles

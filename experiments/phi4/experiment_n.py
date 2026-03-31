@@ -37,7 +37,9 @@ class Phi4NExeriment(BaseExperiment):
 
         self.bath = instantiate(self.cfg.bath, particles=self.particles)
         self.loss_fn = StudentTLossWithScoreFunction(
-            nu=self.cfg.approach.nu, nu_factor=self.cfg.approach.nu_factor
+            loss_type=self.cfg.approach.loss_type,
+            nu=self.cfg.approach.nu,
+            nu_factor=self.cfg.approach.nu_factor,
         )
 
         if self.cfg.approach.boundary == "minimal":
@@ -46,6 +48,7 @@ class Phi4NExeriment(BaseExperiment):
             num_lambdas = 1
         else:
             num_lambdas = 0
+        num_lambdas *= len(self.particles)
         self.boundary_fn = instantiate(self.cfg.boundary, num_lambdas=num_lambdas)
 
     def _init_optimizer(self, param_groups=None):
@@ -98,9 +101,8 @@ class Phi4NExeriment(BaseExperiment):
             "loss_score_inner": diagnostics["loss_score_inner"],
             "loss_boundary": loss_boundary,
             "loss_boundary_simple": loss_boundary_simple,
-            "mse": diagnostics["Delta"].square().mean(),
-            "mean": diagnostics["Delta"].mean(),
-            "mean_abs": diagnostics["Delta"].mean().abs(),
+            "Delta": diagnostics["Delta"].mean(),
+            "Delta_abs": diagnostics["Delta"].mean().abs(),
             "std": diagnostics["std"].mean(),
             "t_sq": diagnostics["t_sq"].mean(),
         }
@@ -140,7 +142,7 @@ class Phi4NExeriment(BaseExperiment):
             self.bath.fill_cache(x)
 
             # loss evaluation
-            losses_main_simple, dev, std, t_sq = [], [], [], []
+            losses_main_simple, Delta, std, t_sq = [], [], [], []
             diagnostics = {
                 "df_dx": [],
                 "1/H_x": [],
@@ -156,13 +158,13 @@ class Phi4NExeriment(BaseExperiment):
                 )
                 _, diagnostics2 = self.loss_fn(integrand, no_reduce=True)
                 losses_main_simple.append(diagnostics2["loss_simple"])
-                dev.append(diagnostics2["Delta"])
+                Delta.append(diagnostics2["Delta"])
                 std.append(diagnostics2["std"])
                 t_sq.append(diagnostics2["t_sq"])
                 for key, val in diagnostic.items():
                     diagnostics[key].append(val)
             losses_main_simple = torch.stack(losses_main_simple, dim=0).squeeze(dim=-1)
-            dev = torch.stack(dev, dim=0).squeeze(dim=-1)
+            Delta = torch.stack(Delta, dim=0).squeeze(dim=-1)
             std = torch.stack(std, dim=0).squeeze(dim=-1)
             t_sq = torch.stack(t_sq, dim=0).squeeze(dim=-1)
             diagnostics = {
@@ -202,8 +204,6 @@ class Phi4NExeriment(BaseExperiment):
                     "energy_density_rel": energy_density_rel.abs(),
                     "pressure_density_rel": pressure_density_rel.abs(),
                     "number_density_rel": number_density_rel.abs(),
-                    "Delta": diagnostics["Delta"][..., ip],
-                    "Delta_abs": diagnostics["Delta"][..., ip].abs(),
                     "df_dx": diagnostics["df_dx"][..., ip],
                     "df_dx_abs": diagnostics["df_dx"][..., ip].abs(),
                     "1/H_x": diagnostics["1/H_x"][..., 0],
@@ -227,8 +227,8 @@ class Phi4NExeriment(BaseExperiment):
                     "C/Gamma_pls": diagnostics["C"][..., ip] / diagnostics["Gamma_pls"][..., ip],
                     "C/Gamma_mns": diagnostics["C"][..., ip] / diagnostics["Gamma_mns"][..., ip],
                     "loss_main_simple": losses_main_simple[..., ip],
-                    "dev": dev[..., ip],
-                    "absdev": dev[..., ip].abs(),
+                    "Delta": Delta[..., ip],
+                    "Delta_abs": Delta[..., ip].abs(),
                     "std": std[..., ip],
                     "t_sq": t_sq[..., ip],
                 }
@@ -297,7 +297,8 @@ class Phi4NExeriment(BaseExperiment):
 
         self.results_fixed_x[label] = {}
         for ip, particle in enumerate(self.particles):
-            z = get_z_test().to(self.device)
+            m_over_T = particle.get_mass().item() / particle.temperature
+            z = get_z_test(m_over_T).to(self.device)
             y = z.unsqueeze(0) * particle.temperature
             prob_learned = particle.get_log_prob(y).exp()
             f_learned = particle.get_f(y).squeeze(0)
@@ -322,6 +323,7 @@ class Phi4NExeriment(BaseExperiment):
                 "prob_true": prob_true,
                 "f_learned": f_learned,
                 "f_true": f_true,
+                "m_over_T": m_over_T,
             }
             for key in ["weights_lin", "conc_lin", "rate_lin", "weights_sq", "conc_sq", "rate_sq"]:
                 self.results_fixed_x[label][ip][key] = (
@@ -330,8 +332,7 @@ class Phi4NExeriment(BaseExperiment):
 
             # fit preparations
             temperature = particle.temperature
-            z = get_z_test()
-            y = z * temperature
+            y = z.to(self.device) * temperature
             energy = particle.get_energy(y).squeeze()
             energy_rel = energy / temperature
             Phi_learned = torch.log((1 + particle.sign * f_learned) / f_learned)
@@ -389,9 +390,8 @@ class Phi4NExeriment(BaseExperiment):
             "loss_score_inner": [],
             "loss_boundary": [],
             "loss_boundary_simple": [],
-            "mse": [],
-            "mean": [],
-            "mean_abs": [],
+            "Delta": [],
+            "Delta_abs": [],
             "std": [],
             "t_sq": [],
         }
