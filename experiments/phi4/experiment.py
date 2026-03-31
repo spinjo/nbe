@@ -128,7 +128,7 @@ class Phi4SingleExeriment(BaseExperiment):
             "mse": diagnostics["Delta"].square().mean(),
             "mean": diagnostics["Delta"].mean(),
             "mean_abs": diagnostics["Delta"].mean().abs(),
-            "t_sq": diagnostics["t_sq"].mean().abs(),
+            "t_sq": diagnostics["t_sq"].mean(),
             "scale": particle.log_scale.exp()
             if hasattr(particle, "log_scale")
             else torch.tensor(1.0, device=self.device),

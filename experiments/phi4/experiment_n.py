@@ -19,7 +19,7 @@ from experiments.utils import least_squares_linear_fit
 class Phi4NExeriment(BaseExperiment):
     def init_physics_pre(self):
         rng = random.Random(self.cfg.model.seed)
-        for _ in range(self.cfg.model.num_particles):
+        for ip in range(self.cfg.model.num_particles):
             p = OmegaConf.to_container(self.cfg.particle0, resolve=True)
             p["mass"] = self.cfg.model.mass
             p["dofs"] = self.cfg.model.dofs
@@ -27,6 +27,7 @@ class Phi4NExeriment(BaseExperiment):
             T = self.cfg.model.temperature_mean
             p["temperature"] = max(0, rng.gauss(T, T * self.cfg.model.temperature_std_rel))
             self.cfg.particles.modules.append(OmegaConf.create(p))
+            LOGGER.info(f"Generated particle {ip} with temperature={p['temperature']:.4e}")
 
     def init_physics_post(self):
         self.xsampler = LogNormal(
@@ -101,7 +102,7 @@ class Phi4NExeriment(BaseExperiment):
             "mean": diagnostics["Delta"].mean(),
             "mean_abs": diagnostics["Delta"].mean().abs(),
             "std": diagnostics["std"].mean(),
-            "t_sq": diagnostics["t_sq"].mean().abs(),
+            "t_sq": diagnostics["t_sq"].mean(),
         }
         self.bath.clear_cache()
         return loss, loss_simple, metrics
@@ -344,7 +345,7 @@ class Phi4NExeriment(BaseExperiment):
             temperature_fit = 1 / slope
             chem_potential_fit = intercept * temperature
             LOGGER.info(
-                f"Fit ({label}, particle {ip}): T={temperature_fit:.4e}, mu={chem_potential_fit:.4e}, wrmse={wrmse:.4e}"
+                f"Fit ({label}, particle {ip}): T={temperature_fit:.4e}, mu={chem_potential_fit:.4e}, wrmse={wrmse:.4e} (T0={temperature:.4e})"
             )
             self.results_fixed_x[label][ip]["fit"] = {
                 "energy_rel": energy_rel,
@@ -353,6 +354,7 @@ class Phi4NExeriment(BaseExperiment):
                 "temperature": temperature_fit,
                 "chem_potential": chem_potential_fit,
                 "wrmse": wrmse,
+                "temperature0": temperature,
             }
 
         self.bath.clear_cache()

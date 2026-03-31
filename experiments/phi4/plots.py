@@ -171,6 +171,10 @@ def plotter(cfg, plot_path, plot_dict):
                 sq_frac = vals["weights_sq"].sum()
 
                 fig, ax = plt.subplots(1, 1, figsize=(5, 4))
+                ax.set_xscale("log")
+                ax.set_yscale("log")
+                ax.set_xlim(1e0, 1e3)
+                ax.set_ylim(1e-2, 1e2)
                 ax.scatter(
                     vals["conc_lin"],
                     vals["rate_lin"],
@@ -189,8 +193,6 @@ def plotter(cfg, plot_path, plot_dict):
                 )
                 ax.set_xlabel(r"$\alpha$")
                 ax.set_ylabel(r"$\lambda$")
-                ax.set_xlim(0, 5)
-                ax.set_ylim(0, 5)
                 ax.legend(frameon=False, loc=2)
                 ax.grid()
                 ax.text(

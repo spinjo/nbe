@@ -17,8 +17,8 @@ bath:
  mP: ${model.mP}
  coupling_seed: ${model.seed}
  processes: all
- num_threads: 10
- num_streams: 10
+ num_threads: 1
+ num_streams: 1
 
 boundary:
  _target_: beans.utils.loss.BoundaryLoss

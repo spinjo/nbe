@@ -44,6 +44,8 @@ class StudentTLossWithScoreFunction(nn.Module):
             # extra loss term from score function in learned importance sampling (inner sampling)
 
             w = (self.nu + 1) / (self.nu + t_sq)
+            if self.nu_max is not None:
+                w = w.clamp(min=(self.nu + 1) / (self.nu + self.nu_max))
             advantage = w * (
                 Delta * delta / std**2 - Delta**2 / (2 * N * std**4) * (delta - Delta) ** 2
             )

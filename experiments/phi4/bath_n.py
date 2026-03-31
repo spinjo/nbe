@@ -219,16 +219,17 @@ class NParticles(Bath):
         on_cuda = device.type == "cuda"
 
         if on_cuda:
-            torch.cuda.synchronize(device)
+            current = torch.cuda.current_stream(device)
+            current.synchronize()
         p_list, det = self.mapping.map_forward(inputs)
         if on_cuda:
-            torch.cuda.synchronize(device)
+            current.synchronize()
 
         p = torch.stack(p_list, dim=-2)
         det = det.clone()
 
         if on_cuda:
-            torch.cuda.current_stream(device).synchronize()
+            current.synchronize()
         return p, det
 
     def _get_Lambda(self, p, idxs, cache="default"):
@@ -340,10 +341,15 @@ class CPUThreadPool:
     def __init__(self, num_workers: int):
         from concurrent.futures import ThreadPoolExecutor
 
-        self.executor = ThreadPoolExecutor(max_workers=num_workers)
+        self.num_workers = num_workers
+        self.threads_per_worker = max(1, torch.get_num_threads() // num_workers)
+        self.executor = ThreadPoolExecutor(max_workers=num_workers, initializer=self._init_worker)
+
+    def _init_worker(self):
+        torch.set_num_threads(self.threads_per_worker)
 
     def __repr__(self):
-        return f"CPUThreadPool(num_workers={self.executor._max_workers})"
+        return f"CPUThreadPool(num_workers={self.executor._max_workers}, threads_per_worker={self.threads_per_worker})"
 
     def execute(self, processes: list):
         futures = [self.executor.submit(proc.execute) for proc in processes]

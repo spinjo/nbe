@@ -170,6 +170,7 @@ def plotter(cfg, plot_path, plot_dict):
                     temperature = vals["fit"]["temperature"]
                     chem_potential = vals["fit"]["chem_potential"]
                     wrmse = vals["fit"]["wrmse"]
+                    temperature0 = vals["fit"]["temperature0"]
 
                     fig, axs = plt.subplots(
                         3,
@@ -186,7 +187,9 @@ def plotter(cfg, plot_path, plot_dict):
                     ax1.text(
                         0.95,
                         0.95,
-                        f"{key}, particle {ip}",
+                        f"{key}, particle {ip}"
+                        "\n"
+                        rf"$T_0$ = {temperature0:>10.4e}",
                         transform=ax1.transAxes,
                         ha="right",
                         va="top",

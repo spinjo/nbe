@@ -20,7 +20,8 @@ def sample_spherical_angles(shape, device=None, dtype=None):
 
 
 def spherical_to_cartesian(r, phi, theta):
-    return r * theta.sin() * phi.cos(), r * theta.sin() * phi.sin(), r * theta.cos()
+    sin_theta = theta.sin()
+    return r * sin_theta * phi.cos(), r * sin_theta * phi.sin(), r * theta.cos()
 
 
 def restframe_boost(p, eps=1e-10):
