@@ -68,13 +68,13 @@ class GammaMixture(Module):
         params: torch.Tensor,
         conc_lin_offset: torch.Tensor | None = None,
         cache: str = "default",
-        max: float = 5,
+        max: float = 3,
     ):
         params = params.view(*params.shape[:-1], self.n_dist, 3)
 
         # initialize to Gamma(conc_mean+/-conc_std, rate_mean+/-rate_std)
         weights = F.softmax(params[..., 0].clamp(max=max), dim=-1)
-        arg = F.softplus(self.conc_std * params[..., 2].clamp(max=max))
+        arg = F.softplus(self.conc_std * params[..., 2].clamp(max=math.exp(max)))
         concentration = 1 + arg * (self.conc_mean - 1) / math.log(2)
         rate = params[..., 1].mul(self.rate_std).clamp(min=-max, max=max).exp() * self.rate_mean
 

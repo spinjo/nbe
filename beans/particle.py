@@ -146,7 +146,7 @@ class Particle(Module):
 
         self.generator.clear_cache(cache=cache)
 
-    def fill_cache(self, x: torch.Tensor, cache: str = "default", max=20):
+    def fill_cache(self, x: torch.Tensor, cache: str = "default", max=5):
         self.cache[cache] = {"x": x}
 
         inputs = self.embed_x(x)
