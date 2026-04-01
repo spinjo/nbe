@@ -55,6 +55,7 @@ class SingleParticle(Bath):
         Gamma_scale = 1 / torch.mean(
             differential * (integrand_pls + integrand_mns), dim=-1, keepdim=True
         ).clamp(min=1e-10)
+        violation = violation * differential
         if self.gamma_scale:
             # maybe remove this later
             violation = violation * Gamma_scale

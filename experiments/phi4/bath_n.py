@@ -103,7 +103,7 @@ class NParticles(Bath):
             differentials.append(differential)
 
             for proc in self.process_list:
-                if proc.idx1 == ip:
+                if proc.idxs[0] == ip:
                     proc.set_kwargs(y1=y1, nsamples=nsamples, cache=cache)
         scores_outer = torch.stack(scores_outer, dim=1)
         df_dxs = torch.stack(df_dxs, dim=1)
