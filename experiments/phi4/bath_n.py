@@ -14,6 +14,7 @@ from beans.physics.kinematics import (
     trafo_to_z_axis,
 )
 from experiments.logger import LOGGER
+from experiments.phi4.matrix_element import get_M2_NLO
 
 
 class NParticles(Bath):
@@ -32,7 +33,6 @@ class NParticles(Bath):
         num_threads=10,
     ):
         super().__init__()
-        assert not include_NLO
         self.particles = particles
         self.mP = mP
         self.mass0 = mass0
@@ -49,10 +49,15 @@ class NParticles(Bath):
                 self.couplings[(j, i)] = coupling
 
         if self.include_NLO:
-            for particle in self.particles:
+            for ip, particle in enumerate(self.particles):
 
-                def thermal_mass(cache: str = "default", particle=particle):
-                    return self.coupling * particle.get_eta_density(cache=cache).detach()
+                def thermal_mass(cache: str = "default", particle=particle, ip=ip):
+                    contributions = []
+                    for j in range(len(self.particles)):
+                        coupling = self.couplings[(ip, j)]
+                        eta = self.particles[j].get_eta_density(cache=cache).detach()
+                        contributions.append(coupling * eta)
+                    return sum(contributions)
 
                 particle.set_thermal_mass_func(thermal_mass)
 
@@ -65,18 +70,23 @@ class NParticles(Bath):
 
         self.process_list = []
         self.process_list_by_particle = {i: [] for i in range(len(self.particles))}
-        kwargs = {"nsamples": 1024, "particles": self.particles}
+        kwargs = {
+            "nsamples": 1024,
+            "particles": self.particles,
+            "couplings": self.couplings,
+            "include_NLO": self.include_NLO,
+        }
         for i in range(len(self.particles)):
             for j in range(len(self.particles)):
                 if processes == "self" and i != j:
                     continue
                 idxs = (i, j, i, j)
-                proc = CollisionTerm(idxs, coupling=self.couplings[(i, j)], **kwargs)
+                proc = CollisionTerm(idxs, **kwargs)
                 self.process_list.append(proc)
                 self.process_list_by_particle[i].append(proc)
                 if processes == "all" and i != j:
                     idxs = (i, i, j, j)
-                    proc = CollisionTerm(idxs, coupling=self.couplings[(i, j)], **kwargs)
+                    proc = CollisionTerm(idxs, **kwargs)
                     self.process_list.append(proc)
                     self.process_list_by_particle[i].append(proc)
         LOGGER.info(f"Initialized {len(self.process_list)} processes: {self.process_list}")
@@ -96,8 +106,8 @@ class NParticles(Bath):
         for ip, particle in enumerate(self.particles):
             y1, _ = particle.sample(nsamples=1, cache=cache)
             score_outer = particle.get_log_prob(y1, cache=cache)
-            df_dx = self.get_df_dx(particle, y1, cache=cache)
-            differential = self._get_differential(particle, y1, cache=cache)
+            df_dx = self.get_df_dx(ip, y1, cache=cache)
+            differential = self._get_differential(ip, y1, cache=cache)
             scores_outer.append(score_outer)
             df_dxs.append(df_dx)
             differentials.append(differential)
@@ -149,11 +159,12 @@ class NParticles(Bath):
         return violation, results["score"], scores_outer, diagnostics_dict
 
     @torch.enable_grad()
-    def get_df_dx(self, particle, y1, cache="default"):
+    def get_df_dx(self, ip, y1, cache="default"):
+        particle = self.particles[ip]
         x = particle.cache[cache]["x"].clone()
         x.requires_grad_()
-        particle.fill_cache(x, cache="df/dx")
-        f = particle.get_f(y1, cache="df/dx")
+        self.fill_cache(x, cache=f"df/dx_{ip}")
+        f = particle.get_f(y1, cache=f"df/dx_{ip}")
         f = f.squeeze(dim=-1)
 
         df_dx = torch.autograd.grad(
@@ -175,10 +186,10 @@ class NParticles(Bath):
         hubble = (8 * math.pi / 3 * grav * rho_total) ** 0.5
         return hubble
 
-    def _get_differential(self, particle, y1, cache="default"):
+    def _get_differential(self, ip, y1, cache="default"):
         # d3y1 differential
         diff_y1 = y1**2 / (2 * math.pi**2)
-        logprob_y1 = particle.get_log_prob(y1, cache=cache)
+        logprob_y1 = self.particles[ip].get_log_prob(y1, cache=cache)
         differential = diff_y1 / logprob_y1.exp()
         return differential
 
@@ -220,12 +231,13 @@ class Task:
 
 
 class CollisionTerm(Task):
-    def __init__(self, idxs, nsamples, coupling, particles):
+    def __init__(self, idxs, nsamples, couplings, particles, include_NLO=False):
         super().__init__()
         self.particles = particles
-        self.coupling = coupling
+        self.couplings = couplings
         self.nsamples = nsamples
         self.idxs = idxs
+        self.include_NLO = include_NLO
 
         self.mapping = TPropagatorMapping(integration_order=[0], invariant_power=0.7)
 
@@ -248,12 +260,10 @@ class CollisionTerm(Task):
         p, det = self.sample_phase_space(y1, nsamples, cache=cache)
         y2 = p[..., 1, 1:].square().sum(dim=-1).clamp(min=0).sqrt()
         score = self.particles[self.idxs[1]].get_log_prob(y2, cache=cache)
-        idx1, idx2, idx3, idx4 = self.idxs
 
         Lambda, Lambda_pls, Lambda_mns = self.get_Lambda(p, cache=cache)
-        symmetry_factor = 2 if idx3 == idx4 else 1
-        matrix_element = self.coupling**2 / symmetry_factor
-        energy_factor = 1 / (2 * self.particles[idx1].get_energy(y1, cache=cache))
+        matrix_element = self.get_matrix_element(p, cache=cache)
+        energy_factor = 1 / (2 * self.particles[self.idxs[0]].get_energy(y1, cache=cache))
         integrand = matrix_element * Lambda * det * energy_factor
         integrand_pls = matrix_element * Lambda_pls * det * energy_factor
         integrand_mns = matrix_element * Lambda_mns * det * energy_factor
@@ -317,6 +327,18 @@ class CollisionTerm(Task):
 
         Lambda = Lambda_pls - Lambda_mns
         return Lambda, Lambda_pls, Lambda_mns
+
+    def get_matrix_element(self, p, cache="default"):
+        idx1, idx2, idx3, idx4 = self.idxs
+        symmetry_factor = 2 if idx3 == idx4 else 1
+        coupling = self.couplings[(idx1, idx2)]
+        me_LO = coupling**2 / symmetry_factor
+        if self.include_NLO:
+            mu2 = self.particles[idx1].temperature ** 2
+            me_NLO = get_M2_NLO(p, coupling, self.particles[idx1], mu2, cache)
+        else:
+            me_NLO = 0.0
+        return me_LO + me_NLO
 
     def _madspace_map(self, inputs, device):
         on_cuda = device.type == "cuda"

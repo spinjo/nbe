@@ -187,7 +187,7 @@ class SingleParticle(Bath):
         # polarization summed matrix element
         M2_LO = self.coupling**2 / 2  # symmetry factor for identical particles
         if self.include_NLO:
-            mu2 = self.particle.temperature
+            mu2 = self.particle.temperature**2
             M2_NLO = get_M2_NLO(p, self.coupling, self.particle, mu2, cache)
         else:
             M2_NLO = 0.0
