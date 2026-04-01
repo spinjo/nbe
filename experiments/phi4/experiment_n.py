@@ -206,7 +206,6 @@ class Phi4NExeriment(BaseExperiment):
                     "number_density_rel": number_density_rel.abs(),
                     "df_dx": diagnostics["df_dx"][..., ip],
                     "df_dx_abs": diagnostics["df_dx"][..., ip].abs(),
-                    "1/H_x": diagnostics["1/H_x"][..., 0],
                     "C_abs": diagnostics["C"][..., ip].abs(),
                     "C/H_x abs": (diagnostics["C"][..., ip] * diagnostics["1/H_x"][..., 0]).abs(),
                     "C/Gamma_pls abs": (
@@ -243,6 +242,7 @@ class Phi4NExeriment(BaseExperiment):
                     else:
                         results_xdependence_all[key][ip] = results_xdependence[key]
 
+            results_xdependence_all["1/H_x"] = diagnostics["1/H_x"][..., 0].detach().cpu()
             results_xdependence_all["eta_density_total"] = torch.stack(
                 [results_xdependence_all["eta_density"][ip] for ip in range(len(self.particles))]
             ).sum(dim=0)

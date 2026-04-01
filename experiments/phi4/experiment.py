@@ -367,11 +367,9 @@ class Phi4SingleExeriment(BaseExperiment):
         # fit preparations
         temperature = particle.temperature
         y = z * temperature
-        energy = particle.get_energy(y).squeeze()
+        energy = particle.get_energy(y.to(self.device)).squeeze().cpu()
         energy_rel = energy / temperature
         Phi_learned = torch.log((1 + particle.sign * f_learned) / f_learned)
-        energy = energy.cpu()
-        energy_rel = energy_rel.cpu()
 
         # fit
         slope, intercept, wrmse = least_squares_linear_fit(energy, Phi_learned)

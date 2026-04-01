@@ -48,8 +48,6 @@ class NParticles(Bath):
                 self.couplings[(i, j)] = coupling
                 self.couplings[(j, i)] = coupling
 
-        self.mapping = TPropagatorMapping(integration_order=[0], invariant_power=0.7)
-
         if self.include_NLO:
             for particle in self.particles:
 
@@ -67,19 +65,18 @@ class NParticles(Bath):
 
         self.process_list = []
         self.process_list_by_particle = {i: [] for i in range(len(self.particles))}
+        kwargs = {"nsamples": 1024, "particles": self.particles}
         for i in range(len(self.particles)):
             for j in range(len(self.particles)):
                 if processes == "self" and i != j:
                     continue
-                proc = CollisionTerm(
-                    i, j, i, j, coupling=self.couplings[(i, j)], nsamples=1024, bath=self
-                )
+                idxs = (i, j, i, j)
+                proc = CollisionTerm(idxs, coupling=self.couplings[(i, j)], **kwargs)
                 self.process_list.append(proc)
                 self.process_list_by_particle[i].append(proc)
                 if processes == "all" and i != j:
-                    proc = CollisionTerm(
-                        i, i, j, j, coupling=self.couplings[(i, j)], nsamples=1024, bath=self
-                    )
+                    idxs = (i, i, j, j)
+                    proc = CollisionTerm(idxs, coupling=self.couplings[(i, j)], **kwargs)
                     self.process_list.append(proc)
                     self.process_list_by_particle[i].append(proc)
         LOGGER.info(f"Initialized {len(self.process_list)} processes: {self.process_list}")
@@ -178,77 +175,6 @@ class NParticles(Bath):
         hubble = (8 * math.pi / 3 * grav * rho_total) ** 0.5
         return hubble
 
-    def _sample_phase_space(self, y1, nsamples, idxs, cache="default"):
-        i1, i2, i3, i4 = idxs
-
-        # generate initial state (in lab frame)
-        y2, log_prob_y2 = self.particles[i2].sample(nsamples=nsamples, cache=cache)
-        phi1, theta1, _ = sample_spherical_angles(y1.shape, y1.device, y1.dtype)
-        phi2, theta2, prob_angles2 = sample_spherical_angles(y2.shape, y2.device, y2.dtype)
-        E1 = self.particles[i1].get_energy(y1, cache=cache)
-        E2 = self.particles[i2].get_energy(y2, cache=cache)
-        p1 = torch.stack([E1, *spherical_to_cartesian(y1, phi1, theta1)], dim=-1)
-        p2 = torch.stack([E2, *spherical_to_cartesian(y2, phi2, theta2)], dim=-1)
-
-        # generate final state (in madspace 'z-aligned' frame)
-        e_cm = get_mass(p1 + p2)
-        masses = [
-            self.particles[i].get_mass(cache).unsqueeze(-1).expand(*e_cm.shape) for i in [i3, i4]
-        ]
-        r1, r2 = torch.rand((*e_cm.shape, 2), device=y1.device).unbind(dim=-1)
-        inputs = [r1, r2, e_cm, *masses]
-        inputs = [x.reshape(-1) for x in inputs]
-        p, det_out = self._madspace_map(inputs, y1.device)
-        p = p.view(y1.shape[0], nsamples, 4, 4)
-        det_out = det_out.view(p.shape[0], nsamples)
-        det_out *= (2 * math.pi) ** -2  # madspace convention
-
-        # boost from madspace 'z-aligned' frame back to lab frame
-        _, trafo_inv = trafo_to_z_axis(p1, p2)
-        p_lab = torch.einsum("...ij,...kj->...ki", trafo_inv, p)
-        p_lab[..., 0, :] = p1  # overwrite initial states because madspace assumes mass=0
-        p_lab[..., 1, :] = p2
-
-        # collect determinant
-        diff_in2 = y2**2 / ((2 * math.pi) ** 3 * 2 * E2)
-        prob_in2 = log_prob_y2.exp() * prob_angles2
-        det = det_out * diff_in2 / prob_in2
-        return p_lab, det
-
-    def _madspace_map(self, inputs, device):
-        on_cuda = device.type == "cuda"
-
-        if on_cuda:
-            current = torch.cuda.current_stream(device)
-            current.synchronize()
-        p_list, det = self.mapping.map_forward(inputs)
-        if on_cuda:
-            current.synchronize()
-
-        p = torch.stack(p_list, dim=-2)
-        det = det.clone()
-
-        if on_cuda:
-            current.synchronize()
-        return p, det
-
-    def _get_Lambda(self, p, idxs, cache="default"):
-        i1, i2, i3, i4 = idxs
-        ys = p[..., 1:].square().sum(dim=-1).clamp(min=0).sqrt()
-        ys = ys.clamp(min=self.particles[i1].generator.generator.eps).unbind(dim=-1)
-        fs = [self.particles[idxs[i]].get_f(y, cache=cache) for i, y in enumerate(ys)]
-        f1, f2, f3, f4 = fs
-
-        Lambda_pls = (
-            f1 * f2 * (1 + self.particles[i3].sign * f3) * (1 + self.particles[i4].sign * f4)
-        )
-        Lambda_mns = (
-            f3 * f4 * (1 + self.particles[i1].sign * f1) * (1 + self.particles[i2].sign * f2)
-        )
-
-        Lambda = Lambda_pls - Lambda_mns
-        return Lambda, Lambda_pls, Lambda_mns
-
     def _get_differential(self, particle, y1, cache="default"):
         # d3y1 differential
         diff_y1 = y1**2 / (2 * math.pi**2)
@@ -294,21 +220,20 @@ class Task:
 
 
 class CollisionTerm(Task):
-    def __init__(self, idx1, idx2, idx3, idx4, nsamples, coupling, bath):
+    def __init__(self, idxs, nsamples, coupling, particles):
         super().__init__()
-        self.bath = bath
+        self.particles = particles
         self.coupling = coupling
         self.nsamples = nsamples
-        self.idx1 = idx1
-        self.idx2 = idx2
-        self.idx3 = idx3
-        self.idx4 = idx4
-        self.idxs = (idx1, idx2, idx3, idx4)
+        self.idxs = idxs
+
+        self.mapping = TPropagatorMapping(integration_order=[0], invariant_power=0.7)
 
         self.results = {}
 
     def __repr__(self):
-        return f"{self.idx1}{self.idx2}<->{self.idx3}{self.idx4}"
+        idx1, idx2, idx3, idx4 = self.idxs
+        return f"{idx1}{idx2}<->{idx3}{idx4}"
 
     def set_kwargs(self, **kwargs):
         self.kwargs = kwargs
@@ -317,15 +242,18 @@ class CollisionTerm(Task):
         y1 = self.kwargs["y1"]
         nsamples = self.kwargs.get("nsamples", self.nsamples)
         cache = self.kwargs.get("cache", "default")
+        return self.collision_contribution(y1, nsamples, cache=cache)
 
-        p, det = self.bath._sample_phase_space(y1, nsamples, idxs=self.idxs, cache=cache)
+    def collision_contribution(self, y1, nsamples, cache: str = "default"):
+        p, det = self.sample_phase_space(y1, nsamples, cache=cache)
         y2 = p[..., 1, 1:].square().sum(dim=-1).clamp(min=0).sqrt()
-        score = self.bath.particles[self.idxs[1]].get_log_prob(y2, cache=cache)
+        score = self.particles[self.idxs[1]].get_log_prob(y2, cache=cache)
+        idx1, idx2, idx3, idx4 = self.idxs
 
-        Lambda, Lambda_pls, Lambda_mns = self.bath._get_Lambda(p, self.idxs, cache=cache)
-        symmetry_factor = 2 if self.idx3 == self.idx4 else 1
+        Lambda, Lambda_pls, Lambda_mns = self.get_Lambda(p, cache=cache)
+        symmetry_factor = 2 if idx3 == idx4 else 1
         matrix_element = self.coupling**2 / symmetry_factor
-        energy_factor = 1 / (2 * self.bath.particles[self.idx1].get_energy(y1, cache=cache))
+        energy_factor = 1 / (2 * self.particles[idx1].get_energy(y1, cache=cache))
         integrand = matrix_element * Lambda * det * energy_factor
         integrand_pls = matrix_element * Lambda_pls * det * energy_factor
         integrand_mns = matrix_element * Lambda_mns * det * energy_factor
@@ -335,6 +263,77 @@ class CollisionTerm(Task):
         self.results["integrand_mns"] = integrand_mns
         self.results["integrand_sum"] = integrand_pls + integrand_mns
         self.results["score"] = score
+
+    def sample_phase_space(self, y1, nsamples, cache="default"):
+        i1, i2, i3, i4 = self.idxs
+
+        # generate initial state (in lab frame)
+        y2, log_prob_y2 = self.particles[i2].sample(nsamples=nsamples, cache=cache)
+        phi1, theta1, _ = sample_spherical_angles(y1.shape, y1.device, y1.dtype)
+        phi2, theta2, prob_angles2 = sample_spherical_angles(y2.shape, y2.device, y2.dtype)
+        E1 = self.particles[i1].get_energy(y1, cache=cache)
+        E2 = self.particles[i2].get_energy(y2, cache=cache)
+        p1 = torch.stack([E1, *spherical_to_cartesian(y1, phi1, theta1)], dim=-1)
+        p2 = torch.stack([E2, *spherical_to_cartesian(y2, phi2, theta2)], dim=-1)
+
+        # generate final state (in madspace 'z-aligned' frame)
+        e_cm = get_mass(p1 + p2)
+        masses = [
+            self.particles[i].get_mass(cache).unsqueeze(-1).expand(*e_cm.shape) for i in [i3, i4]
+        ]
+        r1, r2 = torch.rand((*e_cm.shape, 2), device=y1.device).unbind(dim=-1)
+        inputs = [r1, r2, e_cm, *masses]
+        inputs = [x.reshape(-1) for x in inputs]
+        p, det_out = self._madspace_map(inputs, y1.device)
+        p = p.view(y1.shape[0], nsamples, 4, 4)
+        det_out = det_out.view(p.shape[0], nsamples)
+        det_out *= (2 * math.pi) ** -2  # madspace convention
+
+        # boost from madspace 'z-aligned' frame back to lab frame
+        _, trafo_inv = trafo_to_z_axis(p1, p2)
+        p_lab = torch.einsum("...ij,...kj->...ki", trafo_inv, p)
+        p_lab[..., 0, :] = p1  # overwrite initial states because madspace assumes mass=0
+        p_lab[..., 1, :] = p2
+
+        # collect determinant
+        diff_in2 = y2**2 / ((2 * math.pi) ** 3 * 2 * E2)
+        prob_in2 = log_prob_y2.exp() * prob_angles2
+        det = det_out * diff_in2 / prob_in2
+        return p_lab, det
+
+    def get_Lambda(self, p, cache="default"):
+        i1, i2, i3, i4 = self.idxs
+        ys = p[..., 1:].square().sum(dim=-1).clamp(min=0).sqrt()
+        ys = ys.clamp(min=self.particles[i1].generator.generator.eps).unbind(dim=-1)
+        fs = [self.particles[self.idxs[i]].get_f(y, cache=cache) for i, y in enumerate(ys)]
+        f1, f2, f3, f4 = fs
+
+        Lambda_pls = (
+            f1 * f2 * (1 + self.particles[i3].sign * f3) * (1 + self.particles[i4].sign * f4)
+        )
+        Lambda_mns = (
+            f3 * f4 * (1 + self.particles[i1].sign * f1) * (1 + self.particles[i2].sign * f2)
+        )
+
+        Lambda = Lambda_pls - Lambda_mns
+        return Lambda, Lambda_pls, Lambda_mns
+
+    def _madspace_map(self, inputs, device):
+        on_cuda = device.type == "cuda"
+
+        if on_cuda:
+            current = torch.cuda.current_stream(device)
+            current.synchronize()
+        p_list, det = self.mapping.map_forward(inputs)
+        if on_cuda:
+            current.synchronize()
+
+        p = torch.stack(p_list, dim=-2)
+        det = det.clone()
+
+        if on_cuda:
+            current.synchronize()
+        return p, det
 
 
 class CPUThreadPool:
