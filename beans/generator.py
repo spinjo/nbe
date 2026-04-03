@@ -25,6 +25,7 @@ class GammaMixture(Module):
         super().__init__()
         self.eps = torch.finfo(torch.get_default_dtype()).eps
         self.tiny = torch.finfo(torch.get_default_dtype()).tiny
+        self.y_min = self.eps
 
         self.num_params = 3 * n_dist
         self.n_dist = n_dist
@@ -74,7 +75,7 @@ class GammaMixture(Module):
 
         # initialize to Gamma(conc_mean+/-conc_std, rate_mean+/-rate_std)
         weights = F.softmax(params[..., 0].clamp(max=max), dim=-1)
-        arg = F.softplus(self.conc_std * params[..., 2].clamp(max=math.exp(max)))
+        arg = F.softplus(self.conc_std * params[..., 2].clamp(max=max))
         concentration = 1 + arg * (self.conc_mean - 1) / math.log(2)
         rate = params[..., 1].mul(self.rate_std).clamp(min=-max, max=max).exp() * self.rate_mean
 
@@ -110,7 +111,7 @@ class GammaMixture(Module):
     def log_prob(self, y: torch.Tensor, cache: str = "default"):
         distribution = self.cache[cache]["distribution"]
 
-        y = y.transpose(0, 1).clamp(min=self.eps)
+        y = y.transpose(0, 1).clamp(min=self.y_min)
         logprob = distribution.log_prob(y)
         logprob = logprob.to(dtype=y.dtype, device=y.device)
         logprob = logprob.transpose(0, 1)
@@ -120,7 +121,7 @@ class GammaMixture(Module):
         distribution = self.cache[cache]["distribution"]
         device, dtype = self.cache[cache]["device"], self.cache[cache]["dtype"]
 
-        y = distribution.sample((nsamples,)).clamp(min=self.eps)
+        y = distribution.sample((nsamples,)).clamp(min=self.y_min)
         y = y.transpose(0, 1).to(dtype=dtype, device=device)
         return y
 

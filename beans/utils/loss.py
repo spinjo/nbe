@@ -61,7 +61,7 @@ class StudentTLossWithScoreFunction(nn.Module):
             else:
                 advantage = (
                     Delta * delta / std**2
-                    - (std**2 - Delta**2) / (2 * N * std**4) * (delta - Delta) ** 2
+                    + (std**2 - Delta**2) / (2 * N * std**4) * (delta - Delta) ** 2
                 )
 
             # subtract constant baseline to minimize variance

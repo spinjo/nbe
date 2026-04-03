@@ -32,6 +32,7 @@ class Particle(Module):
         super().__init__()
         self.eps = torch.finfo(torch.get_default_dtype()).eps
         self.tiny = torch.finfo(torch.get_default_dtype()).tiny
+        self.y_min = self.eps
 
         self._mass = mass
         self.mass0 = mass0
@@ -231,7 +232,7 @@ class Particle(Module):
         return energy
 
     def get_log_C_eta(self, y: torch.Tensor, cache: str = "default"):
-        y = y.clamp(min=self.eps)
+        y = y.clamp(min=self.y_min)
         energy = self.get_energy(y, cache=cache)
         prefactor = math.log(4 * math.pi**2 / self.dofs)
         log_C_eta = prefactor + energy.log() - 2 * y.log()
@@ -340,6 +341,7 @@ class Particle(Module):
         return samples, log_probs
 
     def get_log_prob(self, y: torch.Tensor, cache: str = "default"):
+        y = y.clamp(min=self.y_min)
         log_prob = self._get_log_prob_bare(y, cache=cache)
 
         if self.is_boson:
@@ -351,7 +353,7 @@ class Particle(Module):
             return log_prob_full
 
     def get_f(self, y: torch.Tensor, cache: str = "default", max=20):
-        y = y.clamp(min=self.eps)
+        y = y.clamp(min=self.y_min)
         eta_density = self.get_eta_density(cache=cache).unsqueeze(-1)
         log_prob = self.get_log_prob(y, cache=cache)
         log_C_eta = self.get_log_C_eta(y, cache=cache)
@@ -368,12 +370,13 @@ class Particle(Module):
         return self.cache[cache]["eta_density"]
 
     def _get_log_prob_bare(self, y: torch.Tensor, cache: str = "default"):
+        y = y.clamp(min=self.y_min)
         return self.generator.log_prob(y, cache=cache)
 
     def _get_f_bare(self, y: torch.Tensor, cache: str = "default", max=20):
         # bare quantities directly correspond to mixture model properties
         # bare and 'full' quantities are equal for bosons, but not for fermions
-        y = y.clamp(min=self.eps)
+        y = y.clamp(min=self.y_min)
         eta_density = self._get_eta_density_bare(cache=cache).unsqueeze(-1)
         log_prob = self._get_log_prob_bare(y, cache=cache)
         log_C_eta = self.get_log_C_eta(y, cache=cache)
