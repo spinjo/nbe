@@ -352,12 +352,12 @@ class Particle(Module):
             log_prob_full = log_prob - torch.log(1 + f_bare) - norm.log().unsqueeze(-1)
             return log_prob_full
 
-    def get_f(self, y: torch.Tensor, cache: str = "default", max=20):
+    def get_f(self, y: torch.Tensor, cache: str = "default", max=50):
         y = y.clamp(min=self.y_min)
         eta_density = self.get_eta_density(cache=cache).unsqueeze(-1)
         log_prob = self.get_log_prob(y, cache=cache)
         log_C_eta = self.get_log_C_eta(y, cache=cache)
-        f = eta_density * (log_prob + log_C_eta).clamp(min=-max, max=max).exp()
+        f = eta_density * (log_prob + log_C_eta).clamp(max=max).exp()
         return f
 
     def get_Phi(self, y: torch.Tensor, cache: str = "default"):
@@ -373,14 +373,14 @@ class Particle(Module):
         y = y.clamp(min=self.y_min)
         return self.generator.log_prob(y, cache=cache)
 
-    def _get_f_bare(self, y: torch.Tensor, cache: str = "default", max=20):
+    def _get_f_bare(self, y: torch.Tensor, cache: str = "default", max=50):
         # bare quantities directly correspond to mixture model properties
         # bare and 'full' quantities are equal for bosons, but not for fermions
         y = y.clamp(min=self.y_min)
         eta_density = self._get_eta_density_bare(cache=cache).unsqueeze(-1)
         log_prob = self._get_log_prob_bare(y, cache=cache)
         log_C_eta = self.get_log_C_eta(y, cache=cache)
-        f_bare = eta_density * (log_prob + log_C_eta).clamp(min=-max, max=max).exp()
+        f_bare = eta_density * (log_prob + log_C_eta).clamp(max=max).exp()
         return f_bare
 
 

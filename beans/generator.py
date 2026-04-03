@@ -69,7 +69,7 @@ class GammaMixture(Module):
         params: torch.Tensor,
         conc_lin_offset: torch.Tensor | None = None,
         cache: str = "default",
-        max: float = 10,
+        max: float = 20,
     ):
         params = params.view(*params.shape[:-1], self.n_dist, 3)
 
@@ -165,7 +165,7 @@ class GammaMixture(Module):
         rate: torch.Tensor,
         arg_shape: torch.Size | None = None,
         num_laggauss: int | None = None,
-        max: float = 20,
+        max: float = 50,
     ):
         # Evaluate <g(y)> using Gauss-Laguerre quadrature
         num_laggauss = self.num_laggauss if num_laggauss is None else num_laggauss
@@ -185,10 +185,10 @@ class GammaMixture(Module):
         g_val = g_func(arg.flatten(start_dim=-2))
         g_val = g_val.reshape(*g_val.shape[:-1], *arg.shape[-2:])
 
-        log_kernel = (conc - 1) * lg_nodes.clamp(min=self.eps).log() - torch.lgamma(
-            conc.clamp(min=self.eps)
+        log_kernel = (conc - 1) * lg_nodes.clamp(min=self.tiny).log() - torch.lgamma(
+            conc.clamp(min=self.tiny)
         )
-        term = weights * log_kernel.clamp(min=-max, max=max).exp() * g_val
+        term = weights * log_kernel.clamp(max=max).exp() * g_val
         moment = (lg_weights * term).sum([-1, -2])
         return moment
 
