@@ -35,6 +35,7 @@ class Phi4SingleExeriment(BaseExperiment):
             mass0=self.cfg.model.mass0,
             mP=self.cfg.model.mP,
             include_NLO=self.cfg.model.include_NLO,
+            cfg_NLO=self.cfg.model.cfg_NLO,
             gamma_scale=self.cfg.approach.gamma_scale,
         )
 

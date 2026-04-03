@@ -12,17 +12,27 @@ from beans.physics.kinematics import (
     spherical_to_cartesian,
     trafo_to_z_axis,
 )
-from experiments.phi4.matrix_element import get_M2_NLO
+from experiments.phi4.amplitude import get_amp_NLO
 
 
 class SingleParticle(Bath):
-    def __init__(self, particle, coupling, mP, mass0, include_NLO=False, gamma_scale=False):
+    def __init__(
+        self,
+        particle,
+        coupling,
+        mP,
+        mass0,
+        include_NLO=False,
+        cfg_NLO=None,
+        gamma_scale=False,
+    ):
         super().__init__()
         self.particle = particle
         self.coupling = coupling
         self.mP = mP
         self.mass0 = mass0
         self.include_NLO = include_NLO
+        self.cfg_NLO = cfg_NLO
         self.gamma_scale = gamma_scale
 
         self.mapping = TPropagatorMapping(integration_order=[0], invariant_power=0.7)
@@ -95,6 +105,7 @@ class SingleParticle(Bath):
         return df_dx
 
     def get_hubble_x(self, cache="default"):
+        # Note: mP is non-comoving and we compute the comoving hubble constant, so the factors of x are correct
         mP = self.mass0 * self.mP
         grav = 1 / mP**2
         rho_total = self.particle.get_energy_density(cache).unsqueeze(-1)
@@ -104,11 +115,11 @@ class SingleParticle(Bath):
     def get_collision_operator(self, y1, nsamples, cache="default"):
         p, det = self._sample_phase_space(y1, nsamples, cache=cache)
         Lambda, Lambda_pls, Lambda_mns = self._get_Lambda(p, cache=cache)
-        matrix_element = self._get_matrix_element(p, cache=cache)
+        amplitude = self._get_amplitude(p, cache=cache)
         energy_factor = 1 / (2 * self.particle.get_energy(y1, cache=cache))
-        integrand = matrix_element * Lambda * det * energy_factor
-        integrand_pls = matrix_element * Lambda_pls * det * energy_factor
-        integrand_mns = matrix_element * Lambda_mns * det * energy_factor
+        integrand = amplitude * Lambda * det * energy_factor
+        integrand_pls = amplitude * Lambda_pls * det * energy_factor
+        integrand_mns = amplitude * Lambda_mns * det * energy_factor
 
         # score function required for extra loss term that ensures correct gradients
         y2 = p[..., 1, 1:].square().sum(dim=-1).clamp(min=0).sqrt()
@@ -183,16 +194,19 @@ class SingleParticle(Bath):
         differential = diff_y1 / logprob_y1.exp()
         return differential
 
-    def _get_matrix_element(self, p, cache: str = "default"):
-        # polarization summed matrix element
-        M2_LO = self.coupling**2 / 2  # symmetry factor for identical particles
+    def _get_amplitude(self, p, cache: str = "default"):
+        # polarization summed amplitude
+        amp_LO = self.coupling**2 / 2  # symmetry factor for identical particles
         if self.include_NLO:
             mu2 = self.particle.temperature**2
-            M2_NLO = get_M2_NLO(p, self.coupling, self.particle, mu2, cache)
+            couplings = {(0, 0): self.coupling**2}
+            amp_NLO = get_amp_NLO(
+                p, "self", couplings, [self.particle], 0, 0, mu2, cache, cfg_NLO=self.cfg_NLO
+            )
         else:
-            M2_NLO = 0.0
-        result = M2_LO + M2_NLO
-        return result
+            amp_NLO = 0.0
+        amp = amp_LO + amp_NLO
+        return amp
 
     @torch.no_grad()
     def get_fluid_violation(self, nsamples, cache="default"):

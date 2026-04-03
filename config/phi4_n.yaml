@@ -12,12 +12,13 @@ bath:
  _target_: experiments.phi4.bath_n.NParticles
  gamma_scale: false
  include_NLO: ${model.include_NLO}
+ cfg_NLO: ${model.cfg_NLO}
  coupling_mean: ${model.coupling_mean}
  coupling_std_rel: ${model.coupling_std_rel}
  mass0: ${model.mass0}
  mP: ${model.mP}
  coupling_seed: ${model.seed}
- processes: all
+ processes: ${model.processes}
  num_threads: 1
  num_streams: 1
 
@@ -30,6 +31,7 @@ boundary:
 
 model:
  num_particles: 2
+ processes: all
  coupling_mean: 1e0
  coupling_std_rel: 0.1
  mass: 0
@@ -40,6 +42,10 @@ model:
  dofs: 1
  seed: null
  include_NLO: false
+ cfg_NLO:
+  strategy: mc
+  mc_samples: 1
+  num_laggauss: 16
 
 training:
  batchsize: 50

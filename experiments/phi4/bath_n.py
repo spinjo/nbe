@@ -14,7 +14,7 @@ from beans.physics.kinematics import (
     trafo_to_z_axis,
 )
 from experiments.logger import LOGGER
-from experiments.phi4.matrix_element import get_M2_NLO
+from experiments.phi4.amplitude import get_amp_NLO
 
 
 class NParticles(Bath):
@@ -27,6 +27,7 @@ class NParticles(Bath):
         mP,
         mass0,
         include_NLO=False,
+        cfg_NLO=None,
         gamma_scale=False,
         processes="all",
         num_streams=10,
@@ -36,7 +37,6 @@ class NParticles(Bath):
         self.particles = particles
         self.mP = mP
         self.mass0 = mass0
-        self.include_NLO = include_NLO
         self.gamma_scale = gamma_scale
         assert processes in ["self", "elastic", "all"], f"processes={processes} not supported"
 
@@ -48,10 +48,10 @@ class NParticles(Bath):
                 self.couplings[(i, j)] = coupling
                 self.couplings[(j, i)] = coupling
 
-        if self.include_NLO:
+        if include_NLO:
             for ip, particle in enumerate(self.particles):
 
-                def thermal_mass(cache: str = "default", particle=particle, ip=ip):
+                def thermal_mass(cache: str = "default", ip=ip):
                     contributions = []
                     for j in range(len(self.particles)):
                         coupling = self.couplings[(ip, j)]
@@ -74,7 +74,8 @@ class NParticles(Bath):
             "nsamples": 1024,
             "particles": self.particles,
             "couplings": self.couplings,
-            "include_NLO": self.include_NLO,
+            "include_NLO": include_NLO,
+            "cfg_NLO": cfg_NLO,
         }
         for i in range(len(self.particles)):
             for j in range(len(self.particles)):
@@ -178,6 +179,7 @@ class NParticles(Bath):
         return df_dx
 
     def get_hubble_x(self, cache="default"):
+        # Note: mP is non-comoving and we compute the comoving hubble constant, so the factors of x are correct
         mP = self.mass0 * self.mP
         grav = 1 / mP**2
         rho_total = 0.0
@@ -231,13 +233,24 @@ class Task:
 
 
 class CollisionTerm(Task):
-    def __init__(self, idxs, nsamples, couplings, particles, include_NLO=False):
+    def __init__(self, idxs, nsamples, couplings, particles, include_NLO=False, cfg_NLO=None):
         super().__init__()
         self.particles = particles
         self.couplings = couplings
         self.nsamples = nsamples
         self.idxs = idxs
         self.include_NLO = include_NLO
+        self.cfg_NLO = cfg_NLO
+
+        idx1, idx2, idx3, idx4 = idxs
+        if idx1 == idx2 == idx3 == idx4:
+            self.amp_kwargs = {"process_type": "self", "idxa": idx1, "idxb": idx2}
+        elif idx1 == idx2 and idx3 == idx4:
+            self.amp_kwargs = {"process_type": "annihilation", "idxa": idx1, "idxb": idx3}
+        elif idx1 == idx3 and idx2 == idx4 or idx1 == idx4 and idx2 == idx3:
+            self.amp_kwargs = {"process_type": "scattering", "idxa": idx1, "idxb": idx2}
+        else:
+            raise ValueError(f"Invalid process with idxs={idxs}")
 
         self.mapping = TPropagatorMapping(integration_order=[0], invariant_power=0.7)
 
@@ -262,11 +275,11 @@ class CollisionTerm(Task):
         score = self.particles[self.idxs[1]].get_log_prob(y2, cache=cache)
 
         Lambda, Lambda_pls, Lambda_mns = self.get_Lambda(p, cache=cache)
-        matrix_element = self.get_matrix_element(p, cache=cache)
+        amplitude = self.get_amplitude(p, cache=cache)
         energy_factor = 1 / (2 * self.particles[self.idxs[0]].get_energy(y1, cache=cache))
-        integrand = matrix_element * Lambda * det * energy_factor
-        integrand_pls = matrix_element * Lambda_pls * det * energy_factor
-        integrand_mns = matrix_element * Lambda_mns * det * energy_factor
+        integrand = amplitude * Lambda * det * energy_factor
+        integrand_pls = amplitude * Lambda_pls * det * energy_factor
+        integrand_mns = amplitude * Lambda_mns * det * energy_factor
 
         self.results["integrand"] = integrand
         self.results["integrand_pls"] = integrand_pls
@@ -328,17 +341,30 @@ class CollisionTerm(Task):
         Lambda = Lambda_pls - Lambda_mns
         return Lambda, Lambda_pls, Lambda_mns
 
-    def get_matrix_element(self, p, cache="default"):
+    def get_amplitude(self, p, cache="default"):
         idx1, idx2, idx3, idx4 = self.idxs
+        idxa, idxb = self.amp_kwargs["idxa"], self.amp_kwargs["idxb"]
+        process_type = self.amp_kwargs["process_type"]
         symmetry_factor = 2 if idx3 == idx4 else 1
-        coupling = self.couplings[(idx1, idx2)]
-        me_LO = coupling**2 / symmetry_factor
+
+        coupling = self.couplings[(idxa, idxb)]
+        amp_LO = coupling**2 / symmetry_factor
         if self.include_NLO:
             mu2 = self.particles[idx1].temperature ** 2
-            me_NLO = get_M2_NLO(p, coupling, self.particles[idx1], mu2, cache)
+            amp_NLO = get_amp_NLO(
+                p,
+                process_type,
+                self.couplings,
+                self.particles,
+                idxa,
+                idxb,
+                mu2,
+                cache,
+                cfg_NLO=self.cfg_NLO,
+            )
         else:
-            me_NLO = 0.0
-        return me_LO + me_NLO
+            amp_NLO = 0.0
+        return amp_LO + amp_NLO
 
     def _madspace_map(self, inputs, device):
         on_cuda = device.type == "cuda"
