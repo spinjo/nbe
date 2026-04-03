@@ -33,7 +33,7 @@ model:
  coupling_mean: 1e0
  coupling_std_rel: 0.1
  mass: 0
- mP: 1e4
+ mP: 1e5
  mass0: 1
  temperature_mean: 1
  temperature_std_rel: 0.1
