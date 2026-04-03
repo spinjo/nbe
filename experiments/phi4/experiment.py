@@ -39,11 +39,7 @@ class Phi4SingleExeriment(BaseExperiment):
             gamma_scale=self.cfg.approach.gamma_scale,
         )
 
-        self.loss_fn = StudentTLossWithScoreFunction(
-            loss_type=self.cfg.approach.loss_type,
-            nu=self.cfg.approach.nu,
-            nu_factor=self.cfg.approach.nu_factor,
-        )
+        self.loss_fn = StudentTLossWithScoreFunction(nu=self.cfg.approach.nu)
 
         if self.cfg.approach.boundary == "minimal":
             num_lambdas = 2

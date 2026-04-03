@@ -3,11 +3,9 @@ exp_name: phi4_1_debug
 
 approach:
  boundary: minimal
- nu: 20
- nu_factor: null
  xsampler_s: 2
+ nu: 100
  gamma_scale: false
- loss_type: gaussian
 
 boundary:
  _target_: beans.utils.loss.BoundaryLoss

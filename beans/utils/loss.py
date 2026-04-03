@@ -10,20 +10,17 @@ class StudentTLossWithScoreFunction(nn.Module):
     - Add score loss term if score is given (for correct gradients when sampling from learned distribution)
     """
 
-    def __init__(self, loss_type, nu: float = 50, nu_factor: float | None = None):
+    def __init__(self, nu: float = 50):
         super().__init__()
-        assert loss_type in ["student-t", "gaussian"], f"loss_type={loss_type} not supported"
-        self.loss_type = loss_type
         self.nu = nu
-        self.nu_max = nu * nu_factor if nu_factor is not None else None
-        self.loss_min = math.log(torch.finfo(torch.float64).eps) if loss_type == "gaussian" else 0.0
+        self.loss_min = math.log(torch.finfo(torch.float64).eps)
 
     def forward(
         self,
         delta: torch.Tensor,
         score_inner: torch.Tensor | None = None,
         score_outer: torch.Tensor | None = None,
-        eps: float | None = 1e-10,
+        eps: float | None = None,
         no_reduce: bool = False,
     ):
         eps = torch.finfo(delta.dtype).eps if eps is None else eps
@@ -34,35 +31,23 @@ class StudentTLossWithScoreFunction(nn.Module):
         std = delta.std(dim=-1, keepdim=True) / math.sqrt(N)
         std = std.clamp(min=eps)
 
-        # loss_simple = - log prob_StudentT(Delta/std|nu)
+        # loss_simple = - log prob_StudentT(Delta|mu=0,std=std,nu)
         t_sq = (Delta / std) ** 2
-        if self.loss_type == "student-t":
-            loss_simple = (self.nu + 1) / 2 * torch.log1p(t_sq / self.nu)
-            if self.nu_max is not None:
-                slope = (self.nu + 1) / (2 * (self.nu + self.nu_max))
-                offset = (self.nu + 1) / 2 * math.log1p(self.nu_max / self.nu)
-                loss_large = slope * (t_sq - self.nu_max) + offset
-                loss_simple = torch.where(t_sq < self.nu_max, loss_simple, loss_large)
-        else:
-            loss_simple = t_sq / 2 + std.log()
-
-        loss_simple -= self.loss_min
+        loss_simple = (
+            (self.nu + 1) / 2 * torch.log1p(t_sq / self.nu) + torch.log(std) - self.loss_min
+        )
 
         if score_inner is not None:
             # extra loss term from score function in learned importance sampling (inner sampling)
-
-            if self.loss_type == "student-t":
-                w = (self.nu + 1) / (self.nu + t_sq)
-                if self.nu_max is not None:
-                    w = w.clamp(min=(self.nu + 1) / (self.nu + self.nu_max))
-                advantage = w * (
-                    Delta * delta / std**2 - Delta**2 / (2 * N * std**4) * (delta - Delta) ** 2
-                )
-            else:
-                advantage = (
-                    Delta * delta / std**2
-                    + (std**2 - Delta**2) / (2 * N * std**4) * (delta - Delta) ** 2
-                )
+            term1 = (self.nu + 1) / (self.nu + t_sq) * Delta * delta / std**2
+            term2 = (
+                self.nu
+                * (std**2 - Delta**2)
+                / (2 * N * std**4)
+                / (self.nu + t_sq)
+                * (delta - Delta) ** 2
+            )
+            advantage = term1 + term2
 
             # subtract constant baseline to minimize variance
             advantage = advantage - advantage.mean(dim=-1, keepdim=True)
@@ -76,12 +61,8 @@ class StudentTLossWithScoreFunction(nn.Module):
             advantage = loss_simple
 
             # leave-one-out baseline to avoid bias
-            B = advantage.shape[0]
-            if B > 1:
-                # leave-one-out baseline to avoid bias
-                batch_sum = advantage.detach().sum(dim=0, keepdim=True)
-                baseline_outer = (batch_sum - advantage.detach()) / (B - 1)
-                advantage = advantage - baseline_outer
+            batch_dims = tuple(range(advantage.ndim - 1))
+            advantage = advantage - advantage.mean(dim=batch_dims, keepdim=True)
 
             loss_score_outer = advantage.detach() * score_outer
         else:
