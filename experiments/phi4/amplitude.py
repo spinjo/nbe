@@ -137,7 +137,6 @@ def master_cut1_signed(
     mb = particle_b.get_mass(cache).unsqueeze(-1).unsqueeze(-1)
     alpha = P2 + ma**2 - mb**2
     small_P = Pabs < guard * P0.abs()
-    print(P0.shape, Pabs.shape)
 
     def integrand_real(k):
         omega = particle_a.get_energy(k.flatten(start_dim=1), cache).reshape(k.shape)
@@ -207,7 +206,6 @@ def master_cut1_signed(
 
     real = prefactor * integral_real
     imaginary = prefactor * integral_imaginary
-    print(real.shape, imaginary.shape)
     assert torch.isfinite(real).all()
     assert torch.isfinite(imaginary).all()
     return real, imaginary

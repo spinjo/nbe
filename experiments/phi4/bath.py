@@ -106,7 +106,7 @@ class SingleParticle(Bath):
 
     def get_hubble_x(self, cache="default"):
         # Note: mP is non-comoving and we compute the comoving hubble constant, so the factors of x are correct
-        mP = self.mass0 * self.mP
+        mP = self.mP / self.mass0  # comoving modulo factor of x
         grav = 1 / mP**2
         rho_total = self.particle.get_energy_density(cache).unsqueeze(-1)
         hubble = (8 * math.pi / 3 * grav * rho_total) ** 0.5
