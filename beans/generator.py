@@ -165,7 +165,7 @@ class GammaMixture(Module):
         rate: torch.Tensor,
         arg_shape: torch.Size | None = None,
         num_laggauss: int | None = None,
-        max: float = 50,
+        max: float = 500,
     ):
         # Evaluate <g(y)> using Gauss-Laguerre quadrature
         num_laggauss = self.num_laggauss if num_laggauss is None else num_laggauss
