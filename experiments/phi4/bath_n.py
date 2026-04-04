@@ -103,22 +103,22 @@ class NParticles(Bath):
     def get_boltzmann_violation(self, nsamples, cache="default", diagnostics=False):
         hubble_x = self.get_hubble_x(cache=cache).unsqueeze(-1)
 
-        scores_outer, df_dxs, differentials = [], [], []
+        logprobs_outer, df_dxs, importance_weights = [], [], []
         for ip, particle in enumerate(self.particles):
             y1, _ = particle.sample(nsamples=1, cache=cache)
-            score_outer = particle.get_log_prob(y1, cache=cache)
+            logprob_outer = particle.get_log_prob(y1, cache=cache)
             df_dx = self.get_df_dx(ip, y1, cache=cache)
-            differential = self._get_differential(ip, y1, cache=cache)
-            scores_outer.append(score_outer)
+            importance_weight = self._get_importance_weight(ip, y1, cache=cache)
+            logprobs_outer.append(logprob_outer)
             df_dxs.append(df_dx)
-            differentials.append(differential)
+            importance_weights.append(importance_weight)
 
             for proc in self.process_list:
                 if proc.idxs[0] == ip:
                     proc.set_kwargs(y1=y1, nsamples=nsamples, cache=cache)
-        scores_outer = torch.stack(scores_outer, dim=1)
+        logprobs_outer = torch.stack(logprobs_outer, dim=1)
         df_dxs = torch.stack(df_dxs, dim=1)
-        differentials = torch.stack(differentials, dim=1)
+        importance_weights = torch.stack(importance_weights, dim=1)
 
         self.pool.execute(self.process_list)
 
@@ -134,30 +134,36 @@ class NParticles(Bath):
             )
 
         violation = df_dxs - results["integrand"] / hubble_x
-        violation = violation * differentials
+        violation = violation * importance_weights
 
-        Gamma_scale = torch.mean(differentials * results["integrand_sum"], dim=-1, keepdim=True)
+        Gamma_scale = torch.mean(
+            importance_weights * results["integrand_sum"], dim=-1, keepdim=True
+        )
         Gamma_scale = 1 / Gamma_scale.clamp(min=1e-10)
         if self.gamma_scale:
             violation = violation * Gamma_scale
 
         diagnostics_dict = {}
         if diagnostics:
-            diagnostics_dict["df_dx"] = torch.mean(differentials * df_dxs, dim=-1, keepdim=True)
-            diagnostics_dict["1/H_x"] = torch.mean(differentials / hubble_x, dim=-1, keepdim=True)
+            diagnostics_dict["df_dx"] = torch.mean(
+                importance_weights * df_dxs, dim=-1, keepdim=True
+            )
+            diagnostics_dict["1/H_x"] = torch.mean(
+                importance_weights / hubble_x, dim=-1, keepdim=True
+            )
             diagnostics_dict["C"] = torch.mean(
-                differentials * results["integrand"], dim=-1, keepdim=True
+                importance_weights * results["integrand"], dim=-1, keepdim=True
             )
             diagnostics_dict["Gamma_pls"] = torch.mean(
-                differentials * results["integrand_pls"], dim=-1, keepdim=True
+                importance_weights * results["integrand_pls"], dim=-1, keepdim=True
             )
             diagnostics_dict["Gamma_mns"] = torch.mean(
-                differentials * results["integrand_mns"], dim=-1, keepdim=True
+                importance_weights * results["integrand_mns"], dim=-1, keepdim=True
             )
             diagnostics_dict["Gamma_scale"] = Gamma_scale
             diagnostics_dict["Delta"] = torch.mean(violation, dim=-1, keepdim=True)
 
-        return violation, results["score"], scores_outer, diagnostics_dict
+        return violation, results["logprob"], logprobs_outer, diagnostics_dict
 
     @torch.enable_grad()
     def get_df_dx(self, ip, y1, cache="default"):
@@ -188,12 +194,12 @@ class NParticles(Bath):
         hubble = (8 * math.pi / 3 * grav * rho_total) ** 0.5
         return hubble
 
-    def _get_differential(self, ip, y1, cache="default"):
+    def _get_importance_weight(self, ip, y1, cache="default"):
         # d3y1 differential
         diff_y1 = y1**2 / (2 * math.pi**2)
         logprob_y1 = self.particles[ip].get_log_prob(y1, cache=cache)
-        differential = diff_y1 / logprob_y1.exp().clamp(min=self.particles[ip].tiny)
-        return differential
+        importance_weight = diff_y1 / logprob_y1.exp().clamp(min=self.particles[ip].tiny)
+        return importance_weight
 
     def get_boundary_condition_naive(self, nsamples, cache="boundary"):
         penalties = []
@@ -272,7 +278,7 @@ class CollisionTerm(Task):
     def collision_contribution(self, y1, nsamples, cache: str = "default"):
         p, det = self.sample_phase_space(y1, nsamples, cache=cache)
         y2 = p[..., 1, 1:].square().sum(dim=-1).clamp(min=0).sqrt()
-        score = self.particles[self.idxs[1]].get_log_prob(y2, cache=cache)
+        logprob = self.particles[self.idxs[1]].get_log_prob(y2, cache=cache)
 
         Lambda, Lambda_pls, Lambda_mns = self.get_Lambda(p, cache=cache)
         amplitude = self.get_amplitude(p, cache=cache)
@@ -285,7 +291,7 @@ class CollisionTerm(Task):
         self.results["integrand_pls"] = integrand_pls
         self.results["integrand_mns"] = integrand_mns
         self.results["integrand_sum"] = integrand_pls + integrand_mns
-        self.results["score"] = score
+        self.results["logprob"] = logprob
 
     def sample_phase_space(self, y1, nsamples, cache="default"):
         i1, i2, i3, i4 = self.idxs

@@ -40,8 +40,8 @@ def plotter(cfg, plot_path, plot_dict):
                     labels=["train", "val"],
                     logy=key
                     in [
-                        "loss_main_simple",
-                        "loss_boundary_simple",
+                        "loss_nll",
+                        "loss_boundary_mse",
                         "Delta_abs",
                         "std",
                         "absdev_eta_density",

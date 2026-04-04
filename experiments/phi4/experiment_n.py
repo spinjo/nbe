@@ -8,7 +8,7 @@ import torch
 from hydra.utils import instantiate
 from omegaconf import OmegaConf
 
-from beans.utils.loss import StudentTLossWithScoreFunction
+from beans.utils.loss import REINFORCEStudentTLoss
 from beans.utils.xsampler import Deterministic, LogNormal
 from experiments.base_experiment import BaseExperiment
 from experiments.logger import LOGGER
@@ -36,7 +36,7 @@ class Phi4NExeriment(BaseExperiment):
         self.xsampler_boundary = Deterministic(x0=0.0, device=self.device)
 
         self.bath = instantiate(self.cfg.bath, particles=self.particles)
-        self.loss_fn = StudentTLossWithScoreFunction(nu=self.cfg.approach.nu)
+        self.loss_fn = REINFORCEStudentTLoss(nu=self.cfg.approach.nu)
 
         if self.cfg.approach.boundary == "minimal":
             num_lambdas = 2
@@ -67,36 +67,37 @@ class Phi4NExeriment(BaseExperiment):
         x_boundary = self.xsampler_boundary.sample((1,))
         self.bath.fill_cache(x_boundary, cache="boundary")
 
-        integrand, score_inner, score_outer, _ = self.bath.get_boltzmann_violation(
+        integrand, logprob_inner, logprob_outer, _ = self.bath.get_boltzmann_violation(
             nsamples=self.cfg.training.nsamples
         )
         loss_main, diagnostics = self.loss_fn(
-            integrand, score_inner=score_inner, score_outer=score_outer
+            integrand, logprob_inner=logprob_inner, logprob_outer=logprob_outer
         )
 
         if self.cfg.approach.boundary == "minimal":
             penalties = self.bath.get_boundary_condition_minimal(cache="boundary")
-            loss_boundary, loss_boundary_simple = self.boundary_fn(penalties)
+            loss_boundary, loss_boundary_mse = self.boundary_fn(penalties)
         elif self.cfg.approach.boundary == "naive":
             penalties = self.bath.get_boundary_condition_naive(
                 nsamples=self.cfg.training.nsamples, cache="boundary"
             )
-            loss_boundary, loss_boundary_simple = self.boundary_fn(penalties)
+            loss_boundary, loss_boundary_mse = self.boundary_fn(penalties)
         else:
             loss_boundary = torch.tensor(0.0, device=self.device, dtype=self.dtype)
-            loss_boundary_simple = loss_boundary
+            loss_boundary_mse = loss_boundary
 
-        # loss (good gradients, to be used in backprop) vs loss_simple (interpretable, nicely goes down)
+        # loss (good gradients, to be used in backprop) vs loss_nll (interpretable, nicely goes down)
         loss = loss_main + loss_boundary
-        loss_simple = diagnostics["loss_simple"] + loss_boundary_simple
+        loss_simple = diagnostics["loss_nll"] + loss_boundary_mse
 
         metrics = {
             "loss_main": loss_main,
-            "loss_main_simple": diagnostics["loss_simple"],
-            "loss_score_outer": diagnostics["loss_score_outer"],
-            "loss_score_inner": diagnostics["loss_score_inner"],
+            "loss_simple": loss_simple,
+            "loss_nll": diagnostics["loss_nll"],
+            "loss_reinforce_outer": diagnostics["loss_reinforce_outer"],
+            "loss_reinforce_inner": diagnostics["loss_reinforce_inner"],
             "loss_boundary": loss_boundary,
-            "loss_boundary_simple": loss_boundary_simple,
+            "loss_boundary_mse": loss_boundary_mse,
             "Delta": diagnostics["Delta"].mean(),
             "Delta_abs": diagnostics["Delta"].mean().abs(),
             "std": diagnostics["std"].mean(),
@@ -138,7 +139,7 @@ class Phi4NExeriment(BaseExperiment):
             self.bath.fill_cache(x)
 
             # loss evaluation
-            losses_main_simple, Delta, std, t_sq = [], [], [], []
+            loss_nll, Delta, std, t_sq = [], [], [], []
             diagnostics = {
                 "df_dx": [],
                 "1/H_x": [],
@@ -153,13 +154,13 @@ class Phi4NExeriment(BaseExperiment):
                     nsamples=self.cfg.training.nsamples, diagnostics=True
                 )
                 _, diagnostics2 = self.loss_fn(integrand, no_reduce=True)
-                losses_main_simple.append(diagnostics2["loss_simple"])
+                loss_nll.append(diagnostics2["loss_nll"])
                 Delta.append(diagnostics2["Delta"])
                 std.append(diagnostics2["std"])
                 t_sq.append(diagnostics2["t_sq"])
                 for key, val in diagnostic.items():
                     diagnostics[key].append(val)
-            losses_main_simple = torch.stack(losses_main_simple, dim=0).squeeze(dim=-1)
+            loss_nll = torch.stack(loss_nll, dim=0).squeeze(dim=-1)
             Delta = torch.stack(Delta, dim=0).squeeze(dim=-1)
             std = torch.stack(std, dim=0).squeeze(dim=-1)
             t_sq = torch.stack(t_sq, dim=0).squeeze(dim=-1)
@@ -221,7 +222,7 @@ class Phi4NExeriment(BaseExperiment):
                     * diagnostics["1/H_x"][..., 0],
                     "C/Gamma_pls": diagnostics["C"][..., ip] / diagnostics["Gamma_pls"][..., ip],
                     "C/Gamma_mns": diagnostics["C"][..., ip] / diagnostics["Gamma_mns"][..., ip],
-                    "loss_main_simple": losses_main_simple[..., ip],
+                    "loss_nll": loss_nll[..., ip],
                     "Delta": Delta[..., ip],
                     "Delta_abs": Delta[..., ip].abs(),
                     "std": std[..., ip],
@@ -260,11 +261,8 @@ class Phi4NExeriment(BaseExperiment):
                     for ip in range(len(self.particles))
                 ]
             ).sum(dim=0)
-            results_xdependence_all["loss_main_simple_total"] = torch.stack(
-                [
-                    results_xdependence_all["loss_main_simple"][ip]
-                    for ip in range(len(self.particles))
-                ]
+            results_xdependence_all["loss_nll_total"] = torch.stack(
+                [results_xdependence_all["loss_nll"][ip] for ip in range(len(self.particles))]
             ).sum(dim=0)
 
             if self.results_xdependence is None:
@@ -381,11 +379,12 @@ class Phi4NExeriment(BaseExperiment):
     def _init_metrics(self):
         metrics = {
             "loss_main": [],
-            "loss_main_simple": [],
-            "loss_score_outer": [],
-            "loss_score_inner": [],
+            "loss_simple": [],
+            "loss_nll": [],
+            "loss_reinforce_outer": [],
+            "loss_reinforce_inner": [],
             "loss_boundary": [],
-            "loss_boundary_simple": [],
+            "loss_boundary_mse": [],
             "Delta": [],
             "Delta_abs": [],
             "std": [],

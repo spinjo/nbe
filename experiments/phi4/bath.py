@@ -52,39 +52,41 @@ class SingleParticle(Bath):
 
     def get_boltzmann_violation(self, nsamples, cache="default", diagnostics=False):
         y1, _ = self.particle.sample(nsamples=1, cache=cache)
-        score_outer = self.particle.get_log_prob(y1, cache=cache)
+        logprob_outer = self.particle.get_log_prob(y1, cache=cache)
 
         df_dx = self.get_df_dx(y1, cache=cache)
-        integrand, score_inner, integrand_pls, integrand_mns = self.get_collision_operator(
+        integrand, logprob_inner, integrand_pls, integrand_mns = self.get_collision_operator(
             y1, nsamples, cache=cache
         )
         hubble_x = self.get_hubble_x(cache=cache)
         violation = df_dx - integrand / hubble_x
 
-        differential = self._get_differential(y1, cache=cache)
+        importance_weight = self._get_importance_weight(y1, cache=cache)
         Gamma_scale = 1 / torch.mean(
-            differential * (integrand_pls + integrand_mns), dim=-1, keepdim=True
+            importance_weight * (integrand_pls + integrand_mns), dim=-1, keepdim=True
         ).clamp(min=1e-10)
-        violation = violation * differential
+        violation = violation * importance_weight
         if self.gamma_scale:
             # maybe remove this later
             violation = violation * Gamma_scale
 
         diagnostics_dict = {}
         if diagnostics:
-            diagnostics_dict["df_dx"] = torch.mean(differential * df_dx, dim=-1, keepdim=True)
-            diagnostics_dict["1/H_x"] = torch.mean(differential / hubble_x, dim=-1, keepdim=True)
-            diagnostics_dict["C"] = torch.mean(differential * integrand, dim=-1, keepdim=True)
+            diagnostics_dict["df_dx"] = torch.mean(importance_weight * df_dx, dim=-1, keepdim=True)
+            diagnostics_dict["1/H_x"] = torch.mean(
+                importance_weight / hubble_x, dim=-1, keepdim=True
+            )
+            diagnostics_dict["C"] = torch.mean(importance_weight * integrand, dim=-1, keepdim=True)
             diagnostics_dict["Gamma_pls"] = torch.mean(
-                differential * integrand_pls, dim=-1, keepdim=True
+                importance_weight * integrand_pls, dim=-1, keepdim=True
             )
             diagnostics_dict["Gamma_mns"] = torch.mean(
-                differential * integrand_mns, dim=-1, keepdim=True
+                importance_weight * integrand_mns, dim=-1, keepdim=True
             )
             diagnostics_dict["Gamma_scale"] = Gamma_scale
             diagnostics_dict["Delta"] = torch.mean(violation, dim=-1, keepdim=True)
 
-        return violation, score_inner, score_outer, diagnostics_dict
+        return violation, logprob_inner, logprob_outer, diagnostics_dict
 
     @torch.enable_grad()
     def get_df_dx(self, y1, cache="default"):
@@ -188,12 +190,12 @@ class SingleParticle(Bath):
         Lambda = Lambda_pls - Lambda_mns
         return Lambda, Lambda_pls, Lambda_mns
 
-    def _get_differential(self, y1, cache="default"):
+    def _get_importance_weight(self, y1, cache="default"):
         # d3y1 differential
         diff_y1 = y1**2 / (2 * math.pi**2)
         logprob_y1 = self.particle.get_log_prob(y1, cache=cache)
-        differential = diff_y1 / logprob_y1.exp().clamp(min=self.particle.tiny)
-        return differential
+        importance_weight = diff_y1 / logprob_y1.exp().clamp(min=self.particle.tiny)
+        return importance_weight
 
     def _get_amplitude(self, p, cache: str = "default"):
         # polarization summed amplitude
@@ -230,9 +232,9 @@ class SingleParticle(Bath):
         y1, _ = self.particle.sample(nsamples=1, cache=cache)
         integrand, _, _, _ = self.get_collision_operator(y1, nsamples, cache=cache)
         hubble_x = self.get_hubble_x(cache=cache)
-        differential = self._get_differential(y1, cache=cache)
+        importance_weight = self._get_importance_weight(y1, cache=cache)
         moment = self.particle.get_energy(y1, cache=cache)
-        energy_transfer = differential * moment * integrand / hubble_x
+        energy_transfer = importance_weight * moment * integrand / hubble_x
         energy_transfer = energy_transfer.mean(dim=-1, keepdim=True)
         return fluid_violation, energy_transfer
 

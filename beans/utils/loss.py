@@ -4,7 +4,7 @@ import torch
 from torch import nn
 
 
-class StudentTLossWithScoreFunction(nn.Module):
+class REINFORCEStudentTLoss(nn.Module):
     """Boltzmann equation loss term
     - StudentT distribution to model the Boltzmann violation (gaussian for nu->infty and Cauchy for nu->1)
     - Add score loss term if score is given (for correct gradients when sampling from learned distribution)
@@ -18,8 +18,8 @@ class StudentTLossWithScoreFunction(nn.Module):
     def forward(
         self,
         delta: torch.Tensor,
-        score_inner: torch.Tensor | None = None,
-        score_outer: torch.Tensor | None = None,
+        logprob_inner: torch.Tensor | None = None,
+        logprob_outer: torch.Tensor | None = None,
         eps: float | None = None,
         no_reduce: bool = False,
     ):
@@ -31,13 +31,11 @@ class StudentTLossWithScoreFunction(nn.Module):
         std = delta.std(dim=-1, keepdim=True) / math.sqrt(N)
         std = std.clamp(min=eps)
 
-        # loss_simple = - log prob_StudentT(Delta|mu=0,std=std,nu)
+        # loss_nll = - log prob_StudentT(Delta|mu=0,std=std,nu)
         t_sq = (Delta / std) ** 2
-        loss_simple = (
-            (self.nu + 1) / 2 * torch.log1p(t_sq / self.nu) + torch.log(std) - self.loss_min
-        )
+        loss_nll = (self.nu + 1) / 2 * torch.log1p(t_sq / self.nu) + torch.log(std) - self.loss_min
 
-        if score_inner is not None:
+        if logprob_inner is not None:
             # extra loss term from score function in learned importance sampling (inner sampling)
             term1 = (self.nu + 1) / (self.nu + t_sq) * Delta * delta / std**2
             term2 = (
@@ -47,47 +45,51 @@ class StudentTLossWithScoreFunction(nn.Module):
                 / (self.nu + t_sq)
                 * (delta - Delta) ** 2
             )
-            advantage = term1 + term2
+            reinforce_weight = term1 + term2
 
             # subtract constant baseline to minimize variance
-            advantage = advantage - advantage.mean(dim=-1, keepdim=True)
+            reinforce_weight = reinforce_weight - reinforce_weight.mean(dim=-1, keepdim=True)
 
-            loss_score_inner = torch.mean(advantage.detach() * score_inner, dim=-1, keepdim=True)
+            reinforce_inner = torch.mean(
+                reinforce_weight.detach() * logprob_inner, dim=-1, keepdim=True
+            )
         else:
-            loss_score_inner = 0
+            reinforce_inner = 0
 
-        if score_outer is not None:
+        if logprob_outer is not None:
             # extra loss term from score function in learned importance sampling (outer sampling)
-            advantage = loss_simple
+            reinforce_weight = loss_nll
 
             # subtract constant baseline to minimize variance
-            batch_dims = tuple(range(advantage.ndim - 1))
-            advantage = advantage - advantage.mean(dim=batch_dims, keepdim=True)
+            batch_dims = tuple(range(reinforce_weight.ndim - 1))
+            reinforce_weight = reinforce_weight - reinforce_weight.mean(
+                dim=batch_dims, keepdim=True
+            )
 
-            loss_score_outer = advantage.detach() * score_outer
+            reinforce_outer = reinforce_weight.detach() * logprob_outer
         else:
-            loss_score_outer = 0
+            reinforce_outer = 0
 
-        loss_full = loss_simple + loss_score_inner + loss_score_outer
+        loss_full = loss_nll + reinforce_inner + reinforce_outer
         assert torch.isfinite(loss_full).all()
         if not no_reduce:
             loss_full = loss_full.mean()
-            loss_simple = loss_simple.mean()
-            loss_score_inner = (
-                loss_score_inner.mean()
-                if isinstance(loss_score_inner, torch.Tensor)
-                else loss_score_inner
+            loss_nll = loss_nll.mean()
+            reinforce_inner = (
+                reinforce_inner.mean()
+                if isinstance(reinforce_inner, torch.Tensor)
+                else reinforce_inner
             )
-            loss_score_outer = (
-                loss_score_outer.mean()
-                if isinstance(loss_score_outer, torch.Tensor)
-                else loss_score_outer
+            reinforce_outer = (
+                reinforce_outer.mean()
+                if isinstance(reinforce_outer, torch.Tensor)
+                else reinforce_outer
             )
 
         diagnostics = {
-            "loss_simple": loss_simple,
-            "loss_score_inner": loss_score_inner,
-            "loss_score_outer": loss_score_outer,
+            "loss_nll": loss_nll,
+            "loss_reinforce_inner": reinforce_inner,
+            "loss_reinforce_outer": reinforce_outer,
             "Delta": Delta,
             "std": std,
             "t_sq": t_sq,
