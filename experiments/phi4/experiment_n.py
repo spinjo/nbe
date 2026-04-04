@@ -146,7 +146,7 @@ class Phi4NExeriment(BaseExperiment):
                 "C": [],
                 "Gamma_pls": [],
                 "Gamma_mns": [],
-                "Gamma_scale": [],
+                "normalization": [],
                 "Delta": [],
             }
             for _ in range(self.cfg.evaluation.nbatches):
@@ -211,7 +211,7 @@ class Phi4NExeriment(BaseExperiment):
                     "C/Gamma_mns abs": (
                         diagnostics["C"][..., ip] / diagnostics["Gamma_mns"][..., ip]
                     ).abs(),
-                    "Gamma_scale": diagnostics["Gamma_scale"][..., ip],
+                    "normalization": diagnostics["normalization"][..., ip],
                     "C": diagnostics["C"][..., ip],
                     "Gamma_pls": diagnostics["Gamma_pls"][..., ip],
                     "Gamma_mns": diagnostics["Gamma_mns"][..., ip],

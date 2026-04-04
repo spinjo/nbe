@@ -28,7 +28,7 @@ class NParticles(Bath):
         mass0,
         include_NLO=False,
         cfg_NLO=None,
-        gamma_scale=False,
+        normalize=False,
         processes="all",
         num_streams=10,
         num_threads=10,
@@ -37,7 +37,7 @@ class NParticles(Bath):
         self.particles = particles
         self.mP = mP
         self.mass0 = mass0
-        self.gamma_scale = gamma_scale
+        self.normalize = normalize
         assert processes in ["self", "elastic", "all"], f"processes={processes} not supported"
 
         self.couplings = {}
@@ -136,12 +136,14 @@ class NParticles(Bath):
         violation = df_dxs - results["integrand"] / hubble_x
         violation = violation * importance_weights
 
-        Gamma_scale = torch.mean(
-            importance_weights * results["integrand_sum"], dim=-1, keepdim=True
-        )
-        Gamma_scale = 1 / Gamma_scale.clamp(min=1e-10)
-        if self.gamma_scale:
-            violation = violation * Gamma_scale
+        Gamma_mean = torch.mean(importance_weights * results["integrand_sum"], dim=-1, keepdim=True)
+        eta_mean = torch.stack(
+            [particle.get_eta_density(cache=cache).unsqueeze(-1) for particle in self.particles],
+            dim=1,
+        ).mean(dim=1, keepdim=True)
+        normalization = eta_mean / Gamma_mean.clamp(min=self.particles[0].tiny)
+        if self.normalize:
+            violation = violation * normalization
 
         diagnostics_dict = {}
         if diagnostics:
@@ -160,7 +162,7 @@ class NParticles(Bath):
             diagnostics_dict["Gamma_mns"] = torch.mean(
                 importance_weights * results["integrand_mns"], dim=-1, keepdim=True
             )
-            diagnostics_dict["Gamma_scale"] = Gamma_scale
+            diagnostics_dict["normalization"] = normalization
             diagnostics_dict["Delta"] = torch.mean(violation, dim=-1, keepdim=True)
 
         return violation, results["logprob"], logprobs_outer, diagnostics_dict

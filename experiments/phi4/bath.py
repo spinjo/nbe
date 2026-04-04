@@ -24,7 +24,7 @@ class SingleParticle(Bath):
         mass0,
         include_NLO=False,
         cfg_NLO=None,
-        gamma_scale=False,
+        normalize=False,
     ):
         super().__init__()
         self.particle = particle
@@ -33,7 +33,7 @@ class SingleParticle(Bath):
         self.mass0 = mass0
         self.include_NLO = include_NLO
         self.cfg_NLO = cfg_NLO
-        self.gamma_scale = gamma_scale
+        self.normalize = normalize
 
         self.mapping = TPropagatorMapping(integration_order=[0], invariant_power=0.7)
 
@@ -62,13 +62,14 @@ class SingleParticle(Bath):
         violation = df_dx - integrand / hubble_x
 
         importance_weight = self._get_importance_weight(y1, cache=cache)
-        Gamma_scale = 1 / torch.mean(
+        eta_mean = self.particle.get_eta_density(cache=cache).unsqueeze(-1)
+        Gamma_mean = torch.mean(
             importance_weight * (integrand_pls + integrand_mns), dim=-1, keepdim=True
-        ).clamp(min=1e-10)
+        ).clamp(min=self.particle.tiny)
+        normalization = eta_mean / Gamma_mean
         violation = violation * importance_weight
-        if self.gamma_scale:
-            # maybe remove this later
-            violation = violation * Gamma_scale
+        if self.normalize:
+            violation = violation * normalization
 
         diagnostics_dict = {}
         if diagnostics:
@@ -83,7 +84,7 @@ class SingleParticle(Bath):
             diagnostics_dict["Gamma_mns"] = torch.mean(
                 importance_weight * integrand_mns, dim=-1, keepdim=True
             )
-            diagnostics_dict["Gamma_scale"] = Gamma_scale
+            diagnostics_dict["normalization"] = normalization
             diagnostics_dict["Delta"] = torch.mean(violation, dim=-1, keepdim=True)
 
         return violation, logprob_inner, logprob_outer, diagnostics_dict
@@ -226,7 +227,7 @@ class SingleParticle(Bath):
             )[0]
         rho = self.particle.get_energy_density(cache=cache)
         pressure = self.particle.get_pressure_density(cache=cache)
-        fluid_violation = drho_dx - (rho - 3 * pressure) / x.clamp(min=1e-50)
+        fluid_violation = drho_dx - (rho - 3 * pressure) / x.clamp(min=self.particle.tiny)
 
         # RHS: energy density transfer
         y1, _ = self.particle.sample(nsamples=1, cache=cache)

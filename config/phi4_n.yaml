@@ -8,7 +8,7 @@ approach:
 
 bath:
  _target_: experiments.phi4.bath_n.NParticles
- gamma_scale: false
+ normalize: false
  include_NLO: ${model.include_NLO}
  cfg_NLO: ${model.cfg_NLO}
  coupling_mean: ${model.coupling_mean}

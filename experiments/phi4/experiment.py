@@ -36,7 +36,7 @@ class Phi4SingleExeriment(BaseExperiment):
             mP=self.cfg.model.mP,
             include_NLO=self.cfg.model.include_NLO,
             cfg_NLO=self.cfg.model.cfg_NLO,
-            gamma_scale=self.cfg.approach.gamma_scale,
+            normalize=self.cfg.approach.normalize,
         )
 
         self.loss_fn = REINFORCEStudentTLoss(nu=self.cfg.approach.nu)
@@ -248,7 +248,7 @@ class Phi4SingleExeriment(BaseExperiment):
                 "C": [],
                 "Gamma_pls": [],
                 "Gamma_mns": [],
-                "Gamma_scale": [],
+                "normalization": [],
                 "Delta": [],
             }
             for _ in range(self.cfg.evaluation.nbatches):
@@ -295,7 +295,7 @@ class Phi4SingleExeriment(BaseExperiment):
                 "C/H_x abs": (diagnostics["C"] * diagnostics["1/H_x"]).abs(),
                 "C/Gamma_pls abs": (diagnostics["C"] / diagnostics["Gamma_pls"]).abs(),
                 "C/Gamma_mns abs": (diagnostics["C"] / diagnostics["Gamma_mns"]).abs(),
-                "Gamma_scale": diagnostics["Gamma_scale"],
+                "normalization": diagnostics["normalization"],
                 "C": diagnostics["C"],
                 "Gamma_pls": diagnostics["Gamma_pls"],
                 "Gamma_mns": diagnostics["Gamma_mns"],
