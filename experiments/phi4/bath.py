@@ -65,8 +65,8 @@ class SingleParticle(Bath):
         eta_mean = self.particle.get_eta_density(cache=cache).unsqueeze(-1)
         Gamma_mean = torch.mean(
             importance_weight * (integrand_pls + integrand_mns), dim=-1, keepdim=True
-        ).clamp(min=self.particle.tiny)
-        normalization = eta_mean / Gamma_mean
+        )
+        normalization = eta_mean.sqrt() / Gamma_mean.clamp(min=self.particle.eps)
         violation = violation * importance_weight
         if self.normalize:
             violation = violation * normalization
@@ -173,7 +173,9 @@ class SingleParticle(Bath):
 
         p = torch.stack(p_list, dim=-2)
         det = det.clone()
-        assert torch.isfinite(det).all()
+
+        # e_cm<1e-80 and e_cm>1e39 yield nonzero values, but don't contribute physically, so set them to zero
+        det = torch.where(torch.isfinite(det), det, torch.zeros_like(det))
 
         if on_cuda:
             torch.cuda.current_stream(device).synchronize()

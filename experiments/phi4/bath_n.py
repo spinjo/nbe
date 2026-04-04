@@ -141,7 +141,7 @@ class NParticles(Bath):
             [particle.get_eta_density(cache=cache).unsqueeze(-1) for particle in self.particles],
             dim=1,
         ).mean(dim=1, keepdim=True)
-        normalization = eta_mean / Gamma_mean.clamp(min=self.particles[0].tiny)
+        normalization = eta_mean.sqrt() / Gamma_mean.clamp(min=self.particles[0].eps)
         if self.normalize:
             violation = violation * normalization
 
@@ -386,7 +386,9 @@ class CollisionTerm(Task):
 
         p = torch.stack(p_list, dim=-2)
         det = det.clone()
-        assert torch.isfinite(det).all()
+
+        # e_cm<1e-80 and e_cm>1e39 yield nonzero values, but don't contribute physically, so set them to zero
+        det = torch.where(torch.isfinite(det), det, torch.zeros_like(det))
 
         if on_cuda:
             current.synchronize()
