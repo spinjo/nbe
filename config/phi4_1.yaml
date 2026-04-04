@@ -28,8 +28,8 @@ model:
   num_laggauss: 16
 
 training:
- batchsize: 50
- nsamples: 1000
+ batchsize: 500
+ nsamples: 100
 
 particles:
  _target_: torch.nn.ModuleList

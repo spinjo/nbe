@@ -156,7 +156,7 @@ class SingleParticle(Bath):
         # collect determinant
         diff_in2 = y2**2 / ((2 * math.pi) ** 3 * 2 * E2)
         prob_in2 = log_prob_y2.exp() * prob_angles2
-        det = det_out * diff_in2 / prob_in2
+        det = det_out * diff_in2 / prob_in2.clamp(min=self.particle.tiny)
         return p_lab, det
 
     def _madspace_map(self, inputs, device):
@@ -170,6 +170,7 @@ class SingleParticle(Bath):
 
         p = torch.stack(p_list, dim=-2)
         det = det.clone()
+        assert torch.isfinite(det).all()
 
         if on_cuda:
             torch.cuda.current_stream(device).synchronize()
@@ -191,7 +192,7 @@ class SingleParticle(Bath):
         # d3y1 differential
         diff_y1 = y1**2 / (2 * math.pi**2)
         logprob_y1 = self.particle.get_log_prob(y1, cache=cache)
-        differential = diff_y1 / logprob_y1.exp()
+        differential = diff_y1 / logprob_y1.exp().clamp(min=self.particle.tiny)
         return differential
 
     def _get_amplitude(self, p, cache: str = "default"):
@@ -248,10 +249,10 @@ class SingleParticle(Bath):
         eta_ratio = self.particle.get_eta_density(cache=cache) / self.particle.eta_density_equi(
             cache=cache
         )
-        number_ratio = self.particle.get_number_density(
+        energy_ratio = self.particle.get_energy_density(
             cache=cache
-        ) / self.particle.number_density_equi(cache=cache)
+        ) / self.particle.energy_density_equi(cache=cache)
         eta_penalty = eta_ratio - 1
-        number_penalty = number_ratio - 1
-        penalties = [eta_penalty, number_penalty]
+        energy_penalty = energy_ratio - 1
+        penalties = [eta_penalty, energy_penalty]
         return penalties

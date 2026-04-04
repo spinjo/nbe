@@ -192,7 +192,7 @@ class NParticles(Bath):
         # d3y1 differential
         diff_y1 = y1**2 / (2 * math.pi**2)
         logprob_y1 = self.particles[ip].get_log_prob(y1, cache=cache)
-        differential = diff_y1 / logprob_y1.exp()
+        differential = diff_y1 / logprob_y1.exp().clamp(min=self.particles[ip].tiny)
         return differential
 
     def get_boundary_condition_naive(self, nsamples, cache="boundary"):
@@ -208,19 +208,19 @@ class NParticles(Bath):
         return penalties
 
     def get_boundary_condition_minimal(self, cache="boundary"):
-        eta_penalties, number_penalties = [], []
+        eta_penalties, energy_penalties = [], []
         for particle in self.particles:
             eta_ratio = particle.get_eta_density(cache=cache) / particle.eta_density_equi(
                 cache=cache
             )
-            number_ratio = particle.get_number_density(cache=cache) / particle.number_density_equi(
+            energy_ratio = particle.get_energy_density(cache=cache) / particle.energy_density_equi(
                 cache=cache
             )
             eta_penalty = eta_ratio - 1
-            number_penalty = number_ratio - 1
+            energy_penalty = energy_ratio - 1
             eta_penalties.append(eta_penalty)
-            number_penalties.append(number_penalty)
-        return eta_penalties + number_penalties
+            energy_penalties.append(energy_penalty)
+        return eta_penalties + energy_penalties
 
 
 class Task:
@@ -321,7 +321,7 @@ class CollisionTerm(Task):
         # collect determinant
         diff_in2 = y2**2 / ((2 * math.pi) ** 3 * 2 * E2)
         prob_in2 = log_prob_y2.exp() * prob_angles2
-        det = det_out * diff_in2 / prob_in2
+        det = det_out * diff_in2 / prob_in2.clamp(min=self.particles[i2].tiny)
         return p_lab, det
 
     def get_Lambda(self, p, cache="default"):
@@ -378,6 +378,7 @@ class CollisionTerm(Task):
 
         p = torch.stack(p_list, dim=-2)
         det = det.clone()
+        assert torch.isfinite(det).all()
 
         if on_cuda:
             current.synchronize()

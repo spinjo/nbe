@@ -308,7 +308,7 @@ class Particle(Module):
 
         def g_func(y):
             double_energy = 2 * self.get_energy(y, cache=cache)
-            f = self.get_f(y, cache=cache)
+            f = self.get_f(y, cache=cache).clamp(min=self.tiny)
             moment = -f.log() + self.sign * (1 + self.sign * f) / f * torch.log1p(self.sign * f)
             return moment * double_energy
 

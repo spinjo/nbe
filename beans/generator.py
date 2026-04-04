@@ -78,6 +78,7 @@ class GammaMixture(Module):
         arg = F.softplus(self.conc_std * params[..., 2].clamp(max=max))
         concentration = 1 + arg * (self.conc_mean - 1) / math.log(2)
         rate = params[..., 1].mul(self.rate_std).clamp(max=max).exp() * self.rate_mean
+        rate = rate.clamp(min=self.tiny**0.5)
 
         conc_lin = concentration[..., ~self.square_mask]
         if conc_lin_offset is not None:

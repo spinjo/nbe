@@ -24,8 +24,9 @@ def spherical_to_cartesian(r, phi, theta):
     return r * sin_theta * phi.cos(), r * sin_theta * phi.sin(), r * theta.cos()
 
 
-def restframe_boost(p, eps=1e-10):
+def restframe_boost(p, eps=None):
     """Construct boost to rest frame."""
+    eps = torch.finfo(p.dtype).tiny if eps is None else eps
     beta = p[..., 1:] / p[..., [0]]
     beta2 = (beta**2).sum(dim=-1, keepdim=True)
     gamma = torch.rsqrt(torch.clamp_min(1 - beta2, min=eps))
@@ -43,17 +44,17 @@ def restframe_boost(p, eps=1e-10):
     return trafo
 
 
-def trafo_to_z_axis(p1, p2, min=1e-10):
+def trafo_to_z_axis(p1, p2, eps=None):
     """Construct transformation to boost two momenta p1, p2 to the rest frame
     and align with +z and -z."""
-    boost = restframe_boost(p1 + p2)
+    eps = torch.finfo(p1.dtype).tiny if eps is None else eps
+    boost = restframe_boost(p1 + p2, eps=eps)
 
     p1_3 = torch.einsum("...ij,...j->...i", boost, p1)[..., 1:]
     kx, ky, kz = p1_3.unbind(dim=-1)
-    k = p1_3.norm(dim=-1)
-    kT = (kx**2 + ky**2).sqrt()
-    c = kz / k.clamp(min=min)
-    kT = kT.clamp(min=min)
+    k = p1_3.norm(dim=-1).clamp(min=eps)
+    kT = (kx**2 + ky**2).sqrt().clamp(min=eps)
+    c = kz / k
 
     zeros = torch.zeros_like(c)
     ones = torch.ones_like(c)

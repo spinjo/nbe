@@ -60,7 +60,7 @@ class StudentTLossWithScoreFunction(nn.Module):
             # extra loss term from score function in learned importance sampling (outer sampling)
             advantage = loss_simple
 
-            # leave-one-out baseline to avoid bias
+            # subtract constant baseline to minimize variance
             batch_dims = tuple(range(advantage.ndim - 1))
             advantage = advantage - advantage.mean(dim=batch_dims, keepdim=True)
 
