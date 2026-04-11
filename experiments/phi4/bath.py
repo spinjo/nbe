@@ -66,7 +66,7 @@ class SingleParticle(Bath):
         Gamma_mean = torch.mean(
             importance_weight * (integrand_pls + integrand_mns), dim=-1, keepdim=True
         )
-        normalization = eta_mean.sqrt() / Gamma_mean.clamp(min=self.particle.eps)
+        normalization = eta_mean.sqrt() / Gamma_mean.clamp(min=self.particle.tiny)
         violation = violation * importance_weight
         if self.normalize:
             violation = violation * normalization

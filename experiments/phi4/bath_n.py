@@ -141,7 +141,7 @@ class NParticles(Bath):
             [particle.get_eta_density(cache=cache).unsqueeze(-1) for particle in self.particles],
             dim=1,
         ).mean(dim=1, keepdim=True)
-        normalization = eta_mean.sqrt() / Gamma_mean.clamp(min=self.particles[0].eps)
+        normalization = eta_mean.sqrt() / Gamma_mean.clamp(min=self.particles[0].tiny)
         if self.normalize:
             violation = violation * normalization
 
