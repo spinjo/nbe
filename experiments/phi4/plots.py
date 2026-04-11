@@ -287,6 +287,8 @@ def plotter(cfg, plot_path, plot_dict):
             heights = counts / (counts.sum() * log_widths)
 
             for key, val in vals.items():
+                val = val.squeeze(dim=-1) if len(val.shape) == 3 else val
+
                 if key == "x":
                     continue
 

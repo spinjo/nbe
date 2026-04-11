@@ -11,7 +11,6 @@ from beans.loss import REINFORCEStudentTLoss
 from beans.xsampler import Deterministic, LogNormal
 from experiments.base_experiment import BaseExperiment
 from experiments.logger import LOGGER
-from experiments.phi4.bath import SingleParticle
 from experiments.phi4.plots import get_z_test, plotter
 from experiments.utils import least_squares_linear_fit
 
@@ -29,15 +28,7 @@ class Phi4SingleExeriment(BaseExperiment):
         )
         self.xsampler_boundary = Deterministic(x0=0.0, device=self.device)
 
-        self.bath = SingleParticle(
-            particle=self.particles[0],
-            coupling=self.cfg.model.coupling,
-            mass0=self.cfg.model.mass0,
-            mP=self.cfg.model.mP,
-            include_NLO=self.cfg.model.include_NLO,
-            cfg_NLO=self.cfg.model.cfg_NLO,
-            normalize=self.cfg.approach.normalize,
-        )
+        self.bath = instantiate(self.cfg.bath, particles=self.particles)
 
         self.loss_fn = REINFORCEStudentTLoss(nu=self.cfg.approach.nu)
 
@@ -69,7 +60,7 @@ class Phi4SingleExeriment(BaseExperiment):
         x_boundary = self.xsampler_boundary.sample((1,))
         self.bath.fill_cache(x_boundary, cache="boundary")
 
-        integrand, logprob_inner, logprob_outer, _ = self.bath.get_boltzmann_violation(
+        integrand, logprob_inner, logprob_outer, _, _ = self.bath.get_boltzmann_violation(
             nsamples=self.cfg.training.nsamples
         )
         loss_main, diagnostics = self.loss_fn(
@@ -167,7 +158,7 @@ class Phi4SingleExeriment(BaseExperiment):
         x = self.xsampler_boundary.sample((1,))
         self.bath.fill_cache(x)
 
-        integrand, logprob_inner, logprob_outer, _ = self.bath.get_boltzmann_violation(
+        integrand, logprob_inner, logprob_outer, _, _ = self.bath.get_boltzmann_violation(
             nsamples=self.cfg.evaluation.nsamples
         )
         _, diagnostics = self.loss_fn(
@@ -252,8 +243,8 @@ class Phi4SingleExeriment(BaseExperiment):
                 "Delta": [],
             }
             for _ in range(self.cfg.evaluation.nbatches):
-                integrand, _, _, diagnostic = self.bath.get_boltzmann_violation(
-                    nsamples=self.cfg.training.nsamples, diagnostics=True
+                integrand, _, _, diagnostic, _ = self.bath.get_boltzmann_violation(
+                    nsamples=self.cfg.training.nsamples
                 )
                 _, diagnostics2 = self.loss_fn(integrand, no_reduce=True)
                 fluid_LHS0, fluid_RHS0 = self.bath.get_fluid_violation(
@@ -267,6 +258,7 @@ class Phi4SingleExeriment(BaseExperiment):
                 fluid_RHS.append(fluid_RHS0)
                 for key, val in diagnostic.items():
                     diagnostics[key].append(val)
+                self.bath.clear_results()
             loss_nll = torch.stack(loss_nll, dim=0).squeeze(dim=-1)
             Delta = torch.stack(Delta, dim=0).squeeze(dim=-1)
             std = torch.stack(std, dim=0).squeeze(dim=-1)

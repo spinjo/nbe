@@ -5,7 +5,15 @@ approach:
  boundary: minimal
  xsampler_s: 2
  nu: 100
- normalize: false
+
+bath:
+ _target_: experiments.phi4.bath.SingleParticle
+ normalize: true
+ coupling: ${model.coupling}
+ include_NLO: ${model.include_NLO}
+ cfg_NLO: ${model.cfg_NLO}
+ mass0: ${model.mass0}
+ mP: ${model.mP}
 
 boundary:
  _target_: beans.loss.BoundaryLoss

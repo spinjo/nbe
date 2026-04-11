@@ -16,6 +16,11 @@ from experiments.logger import LOGGER
 
 class Bath:
     def __init__(self, particles, mP, mass0, normalize=True, num_threads=1, num_streams=1):
+        """
+        TODO in derived classes:
+        - set self.process_list and self.process_list_by_particle, including CollisionTerm instances
+        - call set_thermal_mass_func for each particle
+        """
         self.particles = particles
         self.mP = mP
         self.mass0 = mass0

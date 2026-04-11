@@ -7,8 +7,8 @@ approach:
  nu: 100
 
 bath:
- _target_: experiments.phi4.bath_n.NParticles
- normalize: false
+ _target_: experiments.phi4.bath.NParticles
+ normalize: true
  include_NLO: ${model.include_NLO}
  cfg_NLO: ${model.cfg_NLO}
  coupling_mean: ${model.coupling_mean}
