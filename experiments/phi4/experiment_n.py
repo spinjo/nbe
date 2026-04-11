@@ -8,8 +8,8 @@ import torch
 from hydra.utils import instantiate
 from omegaconf import OmegaConf
 
-from beans.utils.loss import REINFORCEStudentTLoss
-from beans.utils.xsampler import Deterministic, LogNormal
+from beans.loss import REINFORCEStudentTLoss
+from beans.xsampler import Deterministic, LogNormal
 from experiments.base_experiment import BaseExperiment
 from experiments.logger import LOGGER
 from experiments.phi4.plots_n import get_z_test, plotter
@@ -67,7 +67,7 @@ class Phi4NExeriment(BaseExperiment):
         x_boundary = self.xsampler_boundary.sample((1,))
         self.bath.fill_cache(x_boundary, cache="boundary")
 
-        integrand, logprob_inner, logprob_outer, _ = self.bath.get_boltzmann_violation(
+        integrand, logprob_inner, logprob_outer, _, _ = self.bath.get_boltzmann_violation(
             nsamples=self.cfg.training.nsamples
         )
         loss_main, diagnostics = self.loss_fn(
@@ -139,7 +139,7 @@ class Phi4NExeriment(BaseExperiment):
             self.bath.fill_cache(x)
 
             # loss evaluation
-            loss_nll, Delta, std, t_sq = [], [], [], []
+            loss_nll, Delta, std, t_sq, fluid_LHS, fluid_RHS = [], [], [], [], [], []
             diagnostics = {
                 "df_dx": [],
                 "1/H_x": [],
@@ -150,9 +150,14 @@ class Phi4NExeriment(BaseExperiment):
                 "Delta": [],
             }
             for _ in range(self.cfg.evaluation.nbatches):
-                integrand, _, _, diagnostic = self.bath.get_boltzmann_violation(
-                    nsamples=self.cfg.training.nsamples, diagnostics=True
+                integrand, _, _, diagnostic, _ = self.bath.get_boltzmann_violation(
+                    nsamples=self.cfg.training.nsamples,
                 )
+                fluid_LHS_batch, fluid_RHS_batch = self.bath.get_fluid_violation(
+                    nsamples=self.cfg.training.nsamples
+                )
+                fluid_LHS.append(fluid_LHS_batch)
+                fluid_RHS.append(fluid_RHS_batch)
                 _, diagnostics2 = self.loss_fn(integrand, no_reduce=True)
                 loss_nll.append(diagnostics2["loss_nll"])
                 Delta.append(diagnostics2["Delta"])
@@ -160,10 +165,13 @@ class Phi4NExeriment(BaseExperiment):
                 t_sq.append(diagnostics2["t_sq"])
                 for key, val in diagnostic.items():
                     diagnostics[key].append(val)
+                self.bath.clear_results()
             loss_nll = torch.stack(loss_nll, dim=0).squeeze(dim=-1)
             Delta = torch.stack(Delta, dim=0).squeeze(dim=-1)
             std = torch.stack(std, dim=0).squeeze(dim=-1)
             t_sq = torch.stack(t_sq, dim=0).squeeze(dim=-1)
+            fluid_LHS = torch.stack(fluid_LHS, dim=0).squeeze(dim=-1)
+            fluid_RHS = torch.stack(fluid_RHS, dim=0).squeeze(dim=-1)
             diagnostics = {
                 key: torch.stack(val, dim=0).squeeze(dim=-1) for key, val in diagnostics.items()
             }
@@ -240,6 +248,9 @@ class Phi4NExeriment(BaseExperiment):
                         results_xdependence_all[key][ip] = results_xdependence[key]
 
             results_xdependence_all["1/H_x"] = diagnostics["1/H_x"][..., 0].detach().cpu()
+            results_xdependence_all["fluid_LHS"] = fluid_LHS.detach().cpu()
+            results_xdependence_all["fluid_RHS"] = fluid_RHS.detach().cpu()
+
             results_xdependence_all["eta_density_total"] = torch.stack(
                 [results_xdependence_all["eta_density"][ip] for ip in range(len(self.particles))]
             ).sum(dim=0)

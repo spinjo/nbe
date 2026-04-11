@@ -7,8 +7,8 @@ import os
 import torch
 from hydra.utils import instantiate
 
-from beans.utils.loss import REINFORCEStudentTLoss
-from beans.utils.xsampler import Deterministic, LogNormal
+from beans.loss import REINFORCEStudentTLoss
+from beans.xsampler import Deterministic, LogNormal
 from experiments.base_experiment import BaseExperiment
 from experiments.logger import LOGGER
 from experiments.phi4.bath import SingleParticle

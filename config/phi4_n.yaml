@@ -21,7 +21,7 @@ bath:
  num_streams: 1
 
 boundary:
- _target_: beans.utils.loss.BoundaryLoss
+ _target_: beans.loss.BoundaryLoss
  mdmm: true
  damping: 1.0
  std: 1e-2

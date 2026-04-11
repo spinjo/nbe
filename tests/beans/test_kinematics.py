@@ -2,7 +2,7 @@ import pytest
 import torch
 from madspace import TPropagatorMapping
 
-from beans.physics.kinematics import restframe_boost, trafo_to_z_axis
+from beans.kinematics import restframe_boost, trafo_to_z_axis
 
 
 def sample_momenta(N, mass=None):

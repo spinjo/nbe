@@ -5,8 +5,7 @@ import math
 import torch
 from madspace import TPropagatorMapping
 
-from beans.bath import Bath
-from beans.physics.kinematics import (
+from beans.kinematics import (
     get_mass,
     sample_spherical_angles,
     spherical_to_cartesian,
@@ -15,7 +14,7 @@ from beans.physics.kinematics import (
 from experiments.phi4.amplitude import get_amp_NLO
 
 
-class SingleParticle(Bath):
+class SingleParticle:
     def __init__(
         self,
         particle,

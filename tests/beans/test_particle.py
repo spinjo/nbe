@@ -2,7 +2,7 @@ import pytest
 import torch
 from tqdm.auto import tqdm
 
-from beans.networks.mlp import MLP
+from beans.mlp import MLP
 from beans.particle import Particle
 
 

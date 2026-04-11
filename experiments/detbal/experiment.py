@@ -6,8 +6,8 @@ import os
 
 import torch
 
-from beans.utils.loss import BoundaryLoss, REINFORCEStudentTLoss
-from beans.utils.xsampler import Deterministic
+from beans.loss import BoundaryLoss, REINFORCEStudentTLoss
+from beans.xsampler import Deterministic
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.bath import SingleParticleBath
 from experiments.detbal.plots import get_z_test, plotter
@@ -32,7 +32,7 @@ class DetailedBalanceExperiment(BaseExperiment):
         self.boundary_fn = BoundaryLoss(
             mdmm=self.cfg.bath.boundary_mdmm,
             damping=self.cfg.bath.boundary_mdmm_damping,
-            scale=1 / (2 * self.cfg.bath.boundary_std**2),
+            std=self.cfg.bath.boundary_std,
             num_lambdas=num_lambdas,
         )
 
