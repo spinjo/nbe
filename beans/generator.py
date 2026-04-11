@@ -9,8 +9,8 @@ from numpy.polynomial.laguerre import laggauss
 from torch.nn import Module
 
 
-class GammaMixture(Module):
-    """Momentum generation with a mixture of Gamma distributions."""
+class GammaNakagamiMixture(Module):
+    """Momentum generation with a mixture of Gamma and Nakagami distributions."""
 
     def __init__(
         self,
@@ -33,7 +33,7 @@ class GammaMixture(Module):
         square_mask[int(square_fraction * n_dist) :] = False
         self.register_buffer("square_mask", square_mask)
 
-        assert conc_mean > 0
+        assert conc_mean >= 1
         assert conc_std > 0
         assert rate_mean > 0
         assert rate_std > 0
@@ -83,18 +83,15 @@ class GammaMixture(Module):
         conc_lin = concentration[..., ~self.square_mask]
         if conc_lin_offset is not None:
             # treshold to avoid 1/y poles in f
-            conc_lin += conc_lin_offset
+            conc_lin = conc_lin + conc_lin_offset
         rate_lin = rate[..., ~self.square_mask]
         conc_sq = concentration[..., self.square_mask]
         rate_sq = rate[..., self.square_mask]
-        rate_sq = rate_sq.square() / (
-            4 * conc_sq.detach()
-        )  # enforce same variance for linear and square components
         gamma = D.Gamma(conc_lin, rate_lin, validate_args=False)
-        gamma_square = SquaredGamma(conc_sq, rate_sq, validate_args=False)
+        nakagami = Nakagami(conc_sq, rate_sq, validate_args=False)
         mix = D.Categorical(probs=weights)
         distribution = MixtureDifferentFamily(
-            mix, components=[gamma_square, gamma], validate_args=False
+            mix, components=[nakagami, gamma], validate_args=False
         )
 
         self.cache[cache] = {
@@ -193,15 +190,18 @@ class GammaMixture(Module):
         return moment
 
 
-class EquilibriumGammaMixture(GammaMixture):
+class EquilibriumGammaMixture(GammaNakagamiMixture):
     """Hard-coded gamma mixture series representation.
     Include tiny learnable correction to avoid complaints from boilerplate code.
     NOTE: This was added for testing purposes, not actually used.
     """
 
-    def __init__(self, n_dist: int = 100, **kwargs):
-        super().__init__(n_dist=n_dist, **kwargs)
+    def __init__(self, *args, n_dist: int = 100, **kwargs):
+        super().__init__(*args, n_dist=n_dist, **kwargs)
         self.num_params = self.n_dist
+        assert self.square_mask.sum() == 0, (
+            "square_fraction must be 0 for equilibrium gamma mixture"
+        )
 
     def fill_cache(self, params: torch.Tensor, cache: str = "default"):
         # gamma mixture representation of Bose-Einstein distribution
@@ -271,7 +271,7 @@ class GeneratorTemperatureScaled(Module):
         return self.generator.general_moment(g_func_z, **kwargs)
 
 
-class SquaredGamma(D.TransformedDistribution):
+class Nakagami(D.TransformedDistribution):
     def __init__(self, concentration, rate, validate_args=None):
         gamma = D.Gamma(concentration, rate, validate_args=validate_args)
         super().__init__(

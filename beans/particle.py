@@ -6,7 +6,11 @@ import mpmath as mp
 import torch
 from torch.nn import Module
 
-from beans.generator import EquilibriumGammaMixture, GammaMixture, GeneratorTemperatureScaled
+from beans.generator import (
+    EquilibriumGammaMixture,
+    GammaNakagamiMixture,
+    GeneratorTemperatureScaled,
+)
 
 mp.mp.dps = 40
 
@@ -65,7 +69,7 @@ class Particle(Module):
         self._pressure_density_equi = self._energy_density_equi / 3
 
         if generator == "gamma":
-            generator = GammaMixture(**generator_kwargs)
+            generator = GammaNakagamiMixture(**generator_kwargs)
         elif generator == "gamma_equilibrium":
             assert is_boson, "Gamma mixture series representation only exists for bosons"
             generator = EquilibriumGammaMixture(**generator_kwargs)
