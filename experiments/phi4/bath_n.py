@@ -322,9 +322,11 @@ class CollisionTerm(Task):
 
         # boost from madspace 'z-aligned' frame back to lab frame
         _, trafo_inv = trafo_to_z_axis(p1, p2)
+        mask = (det_out < self.particles[i2].tiny).unsqueeze(-1).unsqueeze(-1).expand_as(p)
         p_lab = torch.einsum("...ij,...kj->...ki", trafo_inv, p)
         p_lab[..., 0, :] = p1  # overwrite initial states because madspace assumes mass=0
         p_lab[..., 1, :] = p2
+        p_lab[mask] = 0.0
 
         # collect determinant
         diff_in2 = y2**2 / ((2 * math.pi) ** 3 * 2 * E2)

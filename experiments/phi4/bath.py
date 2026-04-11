@@ -126,8 +126,8 @@ class SingleParticle(Bath):
 
         # score function required for extra loss term that ensures correct gradients
         y2 = p[..., 1, 1:].square().sum(dim=-1).clamp(min=0).sqrt()
-        score_inner = self.particle.get_log_prob(y2, cache=cache)
-        return integrand, score_inner, integrand_pls, integrand_mns
+        logprob = self.particle.get_log_prob(y2, cache=cache)
+        return integrand, logprob, integrand_pls, integrand_mns
 
     def _sample_phase_space(self, y1, nsamples, cache="default"):
         # generate initial state (in lab frame)
@@ -152,9 +152,11 @@ class SingleParticle(Bath):
 
         # boost from madspace 'z-aligned' frame back to lab frame
         _, trafo_inv = trafo_to_z_axis(p1, p2)
+        mask = (det_out < self.particle.tiny).unsqueeze(-1).unsqueeze(-1).expand_as(p)
         p_lab = torch.einsum("...ij,...kj->...ki", trafo_inv, p)
         p_lab[..., 0, :] = p1  # overwrite initial states because madspace assumes mass=0
         p_lab[..., 1, :] = p2
+        p_lab[mask] = 0.0
 
         # collect determinant
         diff_in2 = y2**2 / ((2 * math.pi) ** 3 * 2 * E2)
@@ -182,7 +184,8 @@ class SingleParticle(Bath):
         return p, det
 
     def _get_Lambda(self, p, cache="default"):
-        ys = p[..., 1:].square().sum(dim=-1).clamp(min=0).sqrt().unbind(dim=-1)
+        ys = p[..., 1:].square().sum(dim=-1).clamp(min=0).sqrt()
+        ys = ys.clamp(min=self.particle.y_min).unbind(dim=-1)
         fs = [self.particle.get_f(y, cache=cache) for y in ys]
         f1, f2, f3, f4 = fs
 

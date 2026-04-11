@@ -24,17 +24,17 @@ def spherical_to_cartesian(r, phi, theta):
     return r * sin_theta * phi.cos(), r * sin_theta * phi.sin(), r * theta.cos()
 
 
-def restframe_boost(p, eps=None):
+def restframe_boost(p, tiny=None):
     """Construct boost to rest frame."""
-    eps = torch.finfo(p.dtype).tiny if eps is None else eps
+    tiny = torch.finfo(p.dtype).tiny ** 0.2 if tiny is None else tiny
     beta = p[..., 1:] / p[..., [0]]
     beta2 = (beta**2).sum(dim=-1, keepdim=True)
-    gamma = torch.rsqrt(torch.clamp_min(1 - beta2, min=eps))
+    gamma = torch.rsqrt(torch.clamp_min(1 - beta2, min=tiny))
     boost = -gamma * beta
 
     eye3 = torch.eye(3, device=p.device, dtype=p.dtype)
     eye3 = eye3.reshape(*(1,) * len(p.shape[:-1]), 3, 3).expand(*p.shape[:-1], 3, 3)
-    scale = (gamma - 1) / torch.clamp_min(beta2, min=eps)
+    scale = (gamma - 1) / torch.clamp_min(beta2, min=tiny)
     outer = beta.unsqueeze(-1) * beta.unsqueeze(-2)
     rot = eye3 + scale.unsqueeze(-1) * outer
 
@@ -44,16 +44,16 @@ def restframe_boost(p, eps=None):
     return trafo
 
 
-def trafo_to_z_axis(p1, p2, eps=None):
+def trafo_to_z_axis(p1, p2, tiny=None):
     """Construct transformation to boost two momenta p1, p2 to the rest frame
     and align with +z and -z."""
-    eps = torch.finfo(p1.dtype).tiny if eps is None else eps
-    boost = restframe_boost(p1 + p2, eps=eps)
+    tiny = torch.finfo(p1.dtype).tiny ** 0.2 if tiny is None else tiny
+    boost = restframe_boost(p1 + p2, tiny=tiny)
 
     p1_3 = torch.einsum("...ij,...j->...i", boost, p1)[..., 1:]
     kx, ky, kz = p1_3.unbind(dim=-1)
-    k = p1_3.norm(dim=-1).clamp(min=eps)
-    kT = (kx**2 + ky**2).sqrt().clamp(min=eps)
+    k = p1_3.norm(dim=-1).clamp(min=tiny)
+    kT = (kx**2 + ky**2).sqrt().clamp(min=tiny)
     c = kz / k
 
     zeros = torch.zeros_like(c)

@@ -30,9 +30,6 @@ class Particle(Module):
         generator_kwargs={},
     ):
         super().__init__()
-        self.eps = torch.finfo(torch.get_default_dtype()).eps
-        self.tiny = torch.finfo(torch.get_default_dtype()).tiny
-        self.y_min = self.eps
 
         self._mass = mass
         self.mass0 = mass0
@@ -80,6 +77,9 @@ class Particle(Module):
         out_channels = (2 if two_networks else 1) * num_params
         self.net = net(out_channels=out_channels)
         self.cache = {}
+
+        self.eps, self.tiny = self.generator.generator.eps, self.generator.generator.tiny
+        self.y_min = self.eps
 
     @property
     def is_boson(self):

@@ -24,7 +24,7 @@ class GammaMixture(Module):
     ):
         super().__init__()
         self.eps = torch.finfo(torch.get_default_dtype()).eps
-        self.tiny = torch.finfo(torch.get_default_dtype()).tiny
+        self.tiny = torch.finfo(torch.get_default_dtype()).tiny ** 0.2  # stay away from overflow
         self.y_min = self.eps
 
         self.num_params = 3 * n_dist
@@ -78,7 +78,7 @@ class GammaMixture(Module):
         arg = F.softplus(self.conc_std * params[..., 2].clamp(max=max))
         concentration = 1 + arg * (self.conc_mean - 1) / math.log(2)
         rate = params[..., 1].mul(self.rate_std).clamp(max=max).exp() * self.rate_mean
-        rate = rate.clamp(min=self.tiny**0.5)
+        rate = rate.clamp(min=self.tiny)
 
         conc_lin = concentration[..., ~self.square_mask]
         if conc_lin_offset is not None:
@@ -166,7 +166,6 @@ class GammaMixture(Module):
         rate: torch.Tensor,
         arg_shape: torch.Size | None = None,
         num_laggauss: int | None = None,
-        max: float = 500,
     ):
         # Evaluate <g(y)> using Gauss-Laguerre quadrature
         num_laggauss = self.num_laggauss if num_laggauss is None else num_laggauss
@@ -189,7 +188,7 @@ class GammaMixture(Module):
         log_kernel = (conc - 1) * lg_nodes.clamp(min=self.tiny).log() - torch.lgamma(
             conc.clamp(min=self.tiny)
         )
-        term = weights * log_kernel.clamp(max=max).exp() * g_val
+        term = weights * log_kernel.clamp(max=-math.log(self.tiny)).exp() * g_val
         moment = (lg_weights * term).sum([-1, -2])
         return moment
 
