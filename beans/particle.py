@@ -151,7 +151,7 @@ class Particle(Module):
 
         self.generator.clear_cache(cache=cache)
 
-    def fill_cache(self, x: torch.Tensor, cache: str = "default", max=20):
+    def fill_cache(self, x: torch.Tensor, cache: str = "default", max=50):
         self.cache[cache] = {"x": x}
 
         inputs = self.embed_x(x)
@@ -177,8 +177,7 @@ class Particle(Module):
         self.cache[cache]["y_over_E"] = y_over_E
 
         if self.learn_eta:
-            alpha = max * torch.tanh(eta_params[..., 0] / max)
-            eta_correction = torch.exp(alpha)
+            eta_correction = eta_params[..., 0].clamp(min=-max, max=max).exp()
         else:
             eta_correction = torch.ones_like(eta_params[..., 0])
         eta_density = self.eta_density_equi(cache) * eta_correction
