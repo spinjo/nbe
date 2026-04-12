@@ -155,7 +155,7 @@ class DetailedBalanceExperiment(BaseExperiment):
                 "f_learned": f_learned,
                 "f_true": f_true,
             }
-            for key in ["weights_lin", "conc_lin", "rate_lin", "weights_sq", "conc_sq", "rate_sq"]:
+            for key in ["weights", "conc", "rate"]:
                 self.val_tracker[step][key] = (
                     self.particles[0].generator.cache["default"][key].squeeze().detach().cpu()
                 )

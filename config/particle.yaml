@@ -8,14 +8,9 @@ learn_eta: true
 temperature: 1
 fermion_sampling_factor: 2
 scale_embed: 2
-conc_offset: false
-two_networks: false
-
-generator: gamma
 
 generator_kwargs:
  n_dist: 50
- square_fraction: 0
  num_laggauss: 64
  conc_mean: 2
  conc_std: 5

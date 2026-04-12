@@ -168,25 +168,16 @@ def plotter(cfg, plot_path, plot_dict):
         filename = f"{plot_path}/mixture.pdf"
         with PdfPages(filename) as file:
             for step, vals in reversed(plot_dict["val_tracker"].items()):
-                weights_lin = cfg.particle0.generator_kwargs.n_dist * vals["weights_lin"]
-                weights_sq = cfg.particle0.generator_kwargs.n_dist * vals["weights_sq"]
+                weights = cfg.particle0.generator_kwargs.n_dist * vals["weights"]
 
                 fig, ax = plt.subplots(1, 1, figsize=(5, 4))
                 ax.scatter(
-                    vals["conc_lin"],
-                    vals["rate_lin"],
-                    s=weights_lin,
+                    vals["conc"],
+                    vals["rate"],
+                    s=weights,
                     c="r",
                     alpha=0.5,
                     label=r"$\gamma (z|\alpha, \lambda)$ terms",
-                )
-                ax.scatter(
-                    vals["conc_sq"],
-                    vals["rate_sq"],
-                    s=weights_sq,
-                    c="b",
-                    alpha=0.5,
-                    label=r"$\gamma (z^2|\alpha, \lambda)$ terms",
                 )
                 ax.set_xlabel(r"$\alpha$")
                 ax.set_ylabel(r"$\lambda$")

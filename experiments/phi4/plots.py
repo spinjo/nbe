@@ -164,10 +164,7 @@ def plotter(cfg, plot_path, plot_dict):
         with PdfPages(filename) as file:
             for key, vals in plot_dict["fixed_x"].items():
                 z = vals["z"]
-                weights_lin = cfg.particle0.generator_kwargs.n_dist * vals["weights_lin"]
-                weights_sq = cfg.particle0.generator_kwargs.n_dist * vals["weights_sq"]
-                lin_frac = vals["weights_lin"].sum()
-                sq_frac = vals["weights_sq"].sum()
+                weights = cfg.particle0.generator_kwargs.n_dist * vals["weights"]
 
                 fig, ax = plt.subplots(1, 1, figsize=(5, 4))
                 ax.set_xscale("log")
@@ -175,20 +172,12 @@ def plotter(cfg, plot_path, plot_dict):
                 ax.set_xlim(1e0, 1e3)
                 ax.set_ylim(1e-2, 1e2)
                 ax.scatter(
-                    vals["conc_lin"],
-                    vals["rate_lin"],
-                    s=weights_lin,
+                    vals["conc"],
+                    vals["rate"],
+                    s=weights,
                     c="r",
                     alpha=0.5,
-                    label=rf"$\gamma (z|\alpha,\lambda)$ terms ({lin_frac * 1e2:.1f}%)",
-                )
-                ax.scatter(
-                    vals["conc_sq"],
-                    vals["rate_sq"],
-                    s=weights_sq,
-                    c="b",
-                    alpha=0.5,
-                    label=rf"$\gamma (z^2|\alpha,\lambda)$ terms ({sq_frac * 1e2:.1f}%)",
+                    label=r"$\gamma (z|\alpha,\lambda)$ terms",
                 )
                 ax.set_xlabel(r"$\alpha$")
                 ax.set_ylabel(r"$\lambda$")

@@ -127,10 +127,10 @@ class SingleParticleBath:
         eta_ratio = self.particle.get_eta_density(cache=cache) / self.particle.eta_density_equi(
             cache=cache
         )
-        number_ratio = self.particle.get_number_density(
+        energy_ratio = self.particle.get_energy_density(
             cache=cache
-        ) / self.particle.number_density_equi(cache=cache)
+        ) / self.particle.energy_density_equi(cache=cache)
         eta_penalty = eta_ratio - 1
-        number_penalty = number_ratio - 1
-        penalties = [eta_penalty, number_penalty]
+        energy_penalty = energy_ratio - 1
+        penalties = [eta_penalty, energy_penalty]
         return penalties

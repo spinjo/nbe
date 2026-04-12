@@ -6,11 +6,7 @@ import mpmath as mp
 import torch
 from torch.nn import Module
 
-from beans.generator import (
-    EquilibriumGammaMixture,
-    GammaNakagamiMixture,
-    GeneratorTemperatureScaled,
-)
+from beans.generator import GammaMixture, RelativeKineticEnergyGenerator
 
 mp.mp.dps = 40
 
@@ -26,11 +22,8 @@ class Particle(Module):
         mass0: float = 1,
         chem_pot: float = 0,
         learn_eta: bool = True,
-        generator: str = "gamma",
         fermion_sampling_factor: float = 2,
         scale_embed: float = 1,
-        conc_offset: bool = False,
-        two_networks: bool = False,
         generator_kwargs={},
     ):
         super().__init__()
@@ -44,8 +37,6 @@ class Particle(Module):
         self._dofs = dofs
         self.learn_eta = learn_eta
         self.fermion_sampling_factor = fermion_sampling_factor
-        self.conc_offset = conc_offset
-        self.two_networks = two_networks
 
         def no_thermal_mass(cache):
             return 0.0
@@ -68,17 +59,12 @@ class Particle(Module):
         self._energy_density_equi = 3 / math.pi**2 * dofs * temperature**4 * _polylog(4)
         self._pressure_density_equi = self._energy_density_equi / 3
 
-        if generator == "gamma":
-            generator = GammaNakagamiMixture(**generator_kwargs)
-        elif generator == "gamma_equilibrium":
-            assert is_boson, "Gamma mixture series representation only exists for bosons"
-            generator = EquilibriumGammaMixture(**generator_kwargs)
-        else:
-            raise ValueError(f"Unknown generator type {generator}")
-        self.generator = GeneratorTemperatureScaled(generator, temperature)
+        generator = GammaMixture(**generator_kwargs)
+        self.generator = RelativeKineticEnergyGenerator(
+            generator, temperature, get_mass=self.get_mass
+        )
 
-        num_params = 1 + generator.num_params
-        out_channels = (2 if two_networks else 1) * num_params
+        out_channels = 1 + generator.num_params
         self.net = net(out_channels=out_channels)
         self.cache = {}
 
@@ -129,20 +115,6 @@ class Particle(Module):
             u = torch.tanh(logx / scale)
         return u.unsqueeze(-1)
 
-    def get_params(self, inputs, cache: str = "default"):
-        all_params = self.net(inputs).squeeze(-1)
-        assert torch.isfinite(all_params).all()
-
-        if self.two_networks:
-            params_rel = all_params[..., : all_params.shape[-1] // 2]
-            params_NR = all_params[..., all_params.shape[-1] // 2 :]
-            mass = self.get_mass(cache=cache, neglect_thermal=True).unsqueeze(-1)
-            w = mass / (mass + self.temperature)
-            params = (1 - w) * params_rel + w * params_NR
-        else:
-            params = all_params
-        return params
-
     def clear_cache(self, cache=None):
         if cache is None:
             self.cache = {}
@@ -155,24 +127,23 @@ class Particle(Module):
         self.cache[cache] = {"x": x}
 
         inputs = self.embed_x(x)
-        params = self.get_params(inputs, cache=cache)
+        params = self.net(inputs).squeeze(-1)
+        assert torch.isfinite(params).all()
         eta_params = params[..., :1]
         generator_params = params[..., 1:]
 
-        if self.conc_offset:
-            mass = self.get_mass(cache=cache, neglect_thermal=True).unsqueeze(-1)
-            conc_lin_offset = 2 * mass / (mass + self.temperature)
-        else:
-            conc_lin_offset = None
-        self.generator.fill_cache(generator_params, conc_lin_offset=conc_lin_offset, cache=cache)
+        self.generator.fill_cache(generator_params, cache=cache)
 
-        def g_func(y):
+        def g_func_E(y):
             energy = self.get_energy(y, cache=cache, neglect_thermal=True)
             return energy
 
+        def g_func_y(y):
+            return y
+
         # for fermions, y_over_E is determined based on the bare probability density
-        y_over_E_moment = self.generator.power_moment(1, cache=cache)
-        f_moment = self.generator.general_moment(g_func, cache=cache)
+        y_over_E_moment = self.generator.general_moment(g_func_y, cache=cache, neglect_thermal=True)
+        f_moment = self.generator.general_moment(g_func_E, cache=cache, neglect_thermal=True)
         y_over_E = y_over_E_moment / f_moment
         self.cache[cache]["y_over_E"] = y_over_E
 
@@ -200,20 +171,12 @@ class Particle(Module):
             cache_export_x["eta_density"] = self.cache[cache]["eta_density"][i_x].cpu().item()
 
             mixture_list = []
-            _, idx_lin = torch.sort(-self.generator.cache[cache]["weights_lin"][i_x])
-            for i_ev in range(len(self.generator.cache[cache]["weights_lin"][i_x])):
+            _, idx = torch.sort(-self.generator.cache[cache]["weights"][i_x])
+            for i_ev in range(len(self.generator.cache[cache]["weights"][i_x])):
                 mixture_list.append(
                     {
-                        k: self.generator.cache[cache][k][i_x][idx_lin[i_ev]].cpu().item()
-                        for k in ["weights_lin", "rate_lin", "conc_lin"]
-                    }
-                )
-            _, idx_sq = torch.sort(-self.generator.cache[cache]["weights_sq"][i_x])
-            for i_ev in range(len(self.generator.cache[cache]["weights_sq"][i_x])):
-                mixture_list.append(
-                    {
-                        k: self.generator.cache[cache][k][i_x][idx_sq[i_ev]].cpu().item()
-                        for k in ["weights_sq", "rate_sq", "conc_sq"]
+                        k: self.generator.cache[cache][k][i_x][idx[i_ev]].cpu().item()
+                        for k in ["weights", "rate", "conc"]
                     }
                 )
             cache_export_x["mixture"] = mixture_list
@@ -254,7 +217,7 @@ class Particle(Module):
 
         eta_density_bare = self._get_eta_density_bare(cache=cache)
         if self.is_boson:
-            y2_moment = self.generator.power_moment(2, cache=cache)
+            y2_moment = self.generator.square_moment(cache=cache)
             energy_moment = self.get_mass(cache=cache) ** 2 + y2_moment
         else:
 
@@ -275,7 +238,7 @@ class Particle(Module):
 
         eta_density_bare = self._get_eta_density_bare(cache=cache)
         if self.is_boson:
-            y2_moment = self.generator.power_moment(2, cache=cache)
+            y2_moment = self.generator.square_moment(cache=cache)
         else:
 
             def g_func(y):
