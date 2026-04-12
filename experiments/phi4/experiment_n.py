@@ -67,8 +67,8 @@ class Phi4NExeriment(BaseExperiment):
         x_boundary = self.xsampler_boundary.sample((1,))
         self.bath.fill_cache(x_boundary, cache="boundary")
 
-        integrand, logprob_inner, logprob_outer, _, _ = self.bath.get_boltzmann_violation(
-            nsamples=self.cfg.training.nsamples
+        integrand, logprob_inner, logprob_outer, _, _ = self.bath.get_violation(
+            mode="boltzmann", nsamples=self.cfg.training.nsamples
         )
         loss_main, diagnostics = self.loss_fn(
             integrand, logprob_inner=logprob_inner, logprob_outer=logprob_outer
@@ -150,11 +150,12 @@ class Phi4NExeriment(BaseExperiment):
                 "Delta": [],
             }
             for _ in range(self.cfg.evaluation.nbatches):
-                integrand, _, _, diagnostic, _ = self.bath.get_boltzmann_violation(
+                integrand, _, _, diagnostic, _ = self.bath.get_violation(
+                    mode="boltzmann",
                     nsamples=self.cfg.training.nsamples,
                 )
                 fluid_LHS_batch, fluid_RHS_batch = self.bath.get_fluid_violation(
-                    nsamples=self.cfg.training.nsamples
+                    mode="boltzmann", nsamples=self.cfg.training.nsamples
                 )
                 fluid_LHS.append(fluid_LHS_batch)
                 fluid_RHS.append(fluid_RHS_batch)

@@ -17,6 +17,9 @@ from experiments.utils import least_squares_linear_fit
 
 class Phi4SingleExeriment(BaseExperiment):
     def init_physics_pre(self):
+        assert self.cfg.approach.mode in ["boltzmann", "detbal", "detbal2"], (
+            f"Unknown mode: {self.cfg.approach.mode}"
+        )
         self.cfg.particles.modules[0].mass = self.cfg.model.mass
         self.cfg.particles.modules[0].mass0 = self.cfg.model.mass0
         self.cfg.particles.modules[0].dofs = self.cfg.model.dofs
@@ -57,11 +60,13 @@ class Phi4SingleExeriment(BaseExperiment):
         x = self.xsampler.sample((self.cfg.training.batchsize,))
         self.bath.fill_cache(x)
 
-        x_boundary = self.xsampler_boundary.sample((1,))
+        x_boundary = (
+            self.xsampler_boundary.sample((1,)) if self.cfg.approach.mode == "boltzmann" else x
+        )
         self.bath.fill_cache(x_boundary, cache="boundary")
 
-        integrand, logprob_inner, logprob_outer, _, _ = self.bath.get_boltzmann_violation(
-            nsamples=self.cfg.training.nsamples
+        integrand, logprob_inner, logprob_outer, _, _ = self.bath.get_violation(
+            mode=self.cfg.approach.mode, nsamples=self.cfg.training.nsamples
         )
         loss_main, diagnostics = self.loss_fn(
             integrand, logprob_inner=logprob_inner, logprob_outer=logprob_outer
@@ -145,8 +150,10 @@ class Phi4SingleExeriment(BaseExperiment):
 
         if self.cfg.evaluation.fixed_x:
             self.results_fixed_x = {}
-            x_boundary = self.xsampler_boundary.sample((1,))
-            self._eval_fixed_x("boundary", x_boundary)
+
+            if self.cfg.approach.mode == "boltzmann":
+                x_boundary = self.xsampler_boundary.sample((1,))
+                self._eval_fixed_x("boundary", x_boundary)
 
             x_shape = self.xsampler_boundary.sample((1,))
             for x in self.cfg.evaluation.x_points:
@@ -158,8 +165,8 @@ class Phi4SingleExeriment(BaseExperiment):
         x = self.xsampler_boundary.sample((1,))
         self.bath.fill_cache(x)
 
-        integrand, logprob_inner, logprob_outer, _, _ = self.bath.get_boltzmann_violation(
-            nsamples=self.cfg.evaluation.nsamples
+        integrand, logprob_inner, logprob_outer, _, _ = self.bath.get_violation(
+            mode=self.cfg.approach.mode, nsamples=self.cfg.evaluation.nsamples
         )
         _, diagnostics = self.loss_fn(
             integrand, logprob_inner=logprob_inner, logprob_outer=logprob_outer
@@ -177,7 +184,9 @@ class Phi4SingleExeriment(BaseExperiment):
                 f"Fermion acceptance rate: {self.particles[0].cache['default']['norm'].mean().item():.4f}"
             )
 
-        x_boundary = self.xsampler_boundary.sample((1,))
+        x_boundary = (
+            self.xsampler_boundary.sample((1,)) if self.cfg.approach.mode == "boltzmann" else x
+        )
         self.bath.fill_cache(x_boundary, cache="boundary")
         if self.cfg.approach.boundary == "minimal":
             penalties = self.bath.get_boundary_condition_minimal()
@@ -243,12 +252,12 @@ class Phi4SingleExeriment(BaseExperiment):
                 "Delta": [],
             }
             for _ in range(self.cfg.evaluation.nbatches):
-                integrand, _, _, diagnostic, _ = self.bath.get_boltzmann_violation(
-                    nsamples=self.cfg.training.nsamples
+                integrand, _, _, diagnostic, _ = self.bath.get_violation(
+                    mode=self.cfg.approach.mode, nsamples=self.cfg.training.nsamples
                 )
                 _, diagnostics2 = self.loss_fn(integrand, no_reduce=True)
                 fluid_LHS0, fluid_RHS0 = self.bath.get_fluid_violation(
-                    nsamples=self.cfg.training.nsamples
+                    mode=self.cfg.approach.mode, nsamples=self.cfg.training.nsamples
                 )
                 loss_nll.append(diagnostics2["loss_nll"])
                 Delta.append(diagnostics2["Delta"])

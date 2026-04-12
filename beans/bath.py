@@ -56,13 +56,26 @@ class Bath:
         for particle in self.particles:
             particle.fill_cache(x, cache=cache)
 
-    def get_boltzmann_violation(self, nsamples, cache="default"):
+    def get_violation(self, mode="boltzmann", *args, **kwargs):
+        if mode == "boltzmann":
+            # Boltzmann equation
+            return self.get_boltzmann_violation(*args, **kwargs)
+        elif mode == "detbal":
+            # Detailed balance, sampling y1 jointly with the other momenta
+            return self.get_detailed_balance_violation(*args, **kwargs)
+        elif mode == "detbal2":
+            # Detailed balance, fixing y1 like for the Boltzmann equation
+            return self.get_boltzmann_violation(*args, dfdx_zero=True, **kwargs)
+        else:
+            raise ValueError(f"Unknown violation kind: {mode}")
+
+    def get_boltzmann_violation(self, nsamples, cache="default", dfdx_zero=False):
         if self.results.get(cache):
             # return cached results if available
             return (
                 self.results[cache]["violation"],
                 self.results[cache]["logprob_inner"],
-                self.results[cache]["logprobs_outer"],
+                self.results[cache]["logprob_outer"],
                 self.results[cache]["diagnostics"],
                 self.results[cache]["diffs"],
             )
@@ -88,6 +101,9 @@ class Bath:
         df_dxs = torch.stack(df_dxs, dim=1)
         importance_weights = torch.stack(importance_weights, dim=1)
         energies = torch.stack(energies, dim=1)
+
+        if dfdx_zero:
+            df_dxs = torch.zeros_like(df_dxs)
 
         self.pool.execute(self.process_list)
 
@@ -138,14 +154,80 @@ class Bath:
         self.results[cache] = {
             "violation": violation,
             "logprob_inner": results["logprob"],
-            "logprobs_outer": logprobs_outer,
+            "logprob_outer": logprobs_outer,
             "diagnostics": diagnostics_dict,
             "diffs": diff_dict,
         }
         return violation, results["logprob"], logprobs_outer, diagnostics_dict, diff_dict
 
+    def get_detailed_balance_violation(self, nsamples, cache="default"):
+        # effectively hard-code df/dx=0
+
+        if self.results.get(cache):
+            # return cached results if available
+            return (
+                self.results[cache]["violation"],
+                self.results[cache]["logprob_inner"],
+                self.results[cache]["logprob_outer"],
+                self.results[cache]["diagnostics"],
+                self.results[cache]["diffs"],
+            )
+
+        hubble_x = self.get_hubble_x(cache=cache).unsqueeze(-1)
+
+        for ip, _ in enumerate(self.particles):
+            for proc in self.process_list:
+                if proc.idxs_in[0] == ip:
+                    proc.set_kwargs(nsamples=nsamples, cache=cache)
+
+        self.pool.execute(self.process_list)
+
+        results = {}
+        for key in self.process_list[0].results[cache].keys():
+            terms = [[] for _ in self.particles]
+            for ip in range(len(self.particles)):
+                for proc in self.process_list_by_particle[ip]:
+                    terms[ip].append(proc.results[cache][key])
+            results[key] = torch.stack(
+                [torch.stack(terms[ip], dim=-1).sum(dim=-1) for ip in range(len(self.particles))],
+                dim=1,
+            )
+
+        violation = -results["integrand"] / hubble_x
+
+        Gamma_mean = torch.mean(results["integrand_sum"], dim=-1, keepdim=True)
+        eta_mean = torch.stack(
+            [particle.get_eta_density(cache=cache).unsqueeze(-1) for particle in self.particles],
+            dim=1,
+        ).mean(dim=1, keepdim=True)
+        normalization = eta_mean.sqrt() / Gamma_mean.clamp(min=self.particles[0].tiny)
+        if self.normalize:
+            violation = violation * normalization
+
+        logprob_outer = torch.zeros_like(normalization)
+
+        diagnostics_dict = {}
+        diagnostics_dict["df_dx"] = torch.zeros_like(normalization)
+        diagnostics_dict["1/H_x"] = 1 / hubble_x
+        diagnostics_dict["C"] = torch.mean(results["integrand"], dim=-1, keepdim=True)
+        diagnostics_dict["Gamma_pls"] = torch.mean(results["integrand_pls"], dim=-1, keepdim=True)
+        diagnostics_dict["Gamma_mns"] = torch.mean(results["integrand_mns"], dim=-1, keepdim=True)
+        diagnostics_dict["normalization"] = normalization
+        diagnostics_dict["Delta"] = torch.mean(violation, dim=-1, keepdim=True)
+
+        diff_dict = {}
+
+        self.results[cache] = {
+            "violation": violation,
+            "logprob_inner": results["logprob"],
+            "logprob_outer": logprob_outer,
+            "diagnostics": diagnostics_dict,
+            "diffs": diff_dict,
+        }
+        return violation, results["logprob"], logprob_outer, diagnostics_dict, diff_dict
+
     @torch.no_grad()
-    def get_fluid_violation(self, nsamples, cache="default"):
+    def get_fluid_violation(self, nsamples, cache="default", mode="boltzmann"):
         # LHS: standard 'fluid' equation (moments of distribution function
         x = self.particles[0].cache[cache]["x"]
         LHS_terms = []
@@ -159,7 +241,12 @@ class Bath:
         LHS_violation = LHS_terms.sum(dim=1)
 
         # RHS: energy density transfer
-        _, _, _, _, ddict = self.get_boltzmann_violation(nsamples, cache=cache)
+        if mode == "boltzmann":
+            _, _, _, _, ddict = self.get_boltzmann_violation(nsamples, cache=cache)
+        elif mode in ["detbal", "detbal2"]:
+            if mode == "detbal":
+                self.clear_results(cache=cache)  # avoid caching conflict
+            _, _, _, _, ddict = self.get_boltzmann_violation(nsamples, cache=cache, dfdx_zero=True)
         energy_transfer = ddict["importance_weights"] * ddict["integrand"] / ddict["hubble_x"] / 2
         RHS_violation = energy_transfer.sum(dim=1)
         RHS_violation = RHS_violation.mean(dim=-1)  # MC estimate
@@ -284,7 +371,7 @@ class CollisionTerm(Task):
         self.kwargs = kwargs
 
     def _execute(self):
-        y1 = self.kwargs["y1"]
+        y1 = self.kwargs.get("y1", None)
         nsamples = self.kwargs["nsamples"]
         cache = self.kwargs.get("cache", "default")
         return self.collision_contribution(nsamples, y1=y1, cache=cache)

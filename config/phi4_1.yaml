@@ -5,6 +5,7 @@ approach:
  boundary: minimal
  xsampler_s: 2
  nu: 100
+ mode: boltzmann
 
 bath:
  _target_: experiments.phi4.bath.SingleParticle
