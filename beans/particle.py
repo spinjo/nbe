@@ -279,15 +279,19 @@ class LearnedParticle(AbstractParticle):
         if "entropy_density" in self.cache[cache]:
             return self.cache[cache]["entropy_density"]
 
+        eta_density_bare = self._get_eta_density_bare(cache=cache)
+
         def g_func(y):
             double_energy = 2 * self.get_energy(y, cache=cache)
             f = self.get_f(y, cache=cache).clamp(min=self.tiny)
             moment = -f.log() + self.sign * (1 + self.sign * f) / f * torch.log1p(self.sign * f)
+            if not self.is_boson:
+                f_bare = self._get_f_bare(y, cache=cache)
+                moment *= 1 / (1 + f_bare)
             return moment * double_energy
 
         entropy_moment = self.generator.general_moment(g_func, cache=cache)
-        eta_density = self.get_eta_density(cache=cache)
-        entropy_density = eta_density * entropy_moment
+        entropy_density = eta_density_bare * entropy_moment
         self.cache[cache]["entropy_density"] = entropy_density
         return entropy_density
 
@@ -331,6 +335,8 @@ class LearnedParticle(AbstractParticle):
         log_prob = self.get_log_prob(y, cache=cache)
         log_C_eta = self.get_log_C_eta(y, cache=cache)
         f = eta_density * (log_prob + log_C_eta).clamp(max=max).exp()
+        if not self.is_boson:
+            assert (f <= 1).all()
         return f
 
     def _get_eta_density_bare(self, cache: str = "default"):
@@ -429,13 +435,13 @@ class EquilibriumParticle(AbstractParticle):
         eta_density = temperature**2 * common / (2 * self.k**2) * zk1
         number_density = temperature**3 * common / self.k**3 * z2k2
         pressure_density = temperature**4 * common / self.k**4 * z2k2
-        eta_density = eta_density.sum(dim=1, keepdim=True)
-        number_density = number_density.sum(dim=1, keepdim=True)
-        pressure_density = pressure_density.sum(dim=1, keepdim=True)
+        eta_density = eta_density.sum(dim=-1, keepdim=True)
+        number_density = number_density.sum(dim=-1, keepdim=True)
+        pressure_density = pressure_density.sum(dim=-1, keepdim=True)
         energy_density = 3 * pressure_density + 2 * (mass_T * temperature) ** 2 * eta_density
 
         weights_tilde = torch.exp(self.k * mu_T) / self.k**2 * zk1
-        weights = weights_tilde / weights_tilde.sum(dim=1, keepdim=True).clamp(min=self.tiny)
+        weights = weights_tilde / weights_tilde.sum(dim=-1, keepdim=True).clamp(min=self.tiny)
         mix = D.Categorical(weights, validate_args=False)
 
         self.cache[cache]["eta_density"] = eta_density.squeeze(-1)

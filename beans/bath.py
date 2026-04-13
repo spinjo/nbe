@@ -122,7 +122,7 @@ class Bath:
         violation = violation * importance_weights
 
         Gamma_mean = torch.mean(importance_weights * results["integrand_sum"], dim=-1, keepdim=True)
-        normalization = 1 / Gamma_mean.clamp(min=self.particles[0].tiny)
+        normalization = 1 / Gamma_mean.clamp(min=self.particles[0].eps)
         if self.normalize:
             violation = violation * normalization
 
@@ -192,7 +192,7 @@ class Bath:
         violation = -results["integrand"] / hubble_x
 
         Gamma_mean = torch.mean(results["integrand_sum"], dim=-1, keepdim=True)
-        normalization = 1 / Gamma_mean.clamp(min=self.particles[0].tiny)
+        normalization = 1 / Gamma_mean.clamp(min=self.particles[0].eps)
         if self.normalize:
             violation = violation * normalization
 
