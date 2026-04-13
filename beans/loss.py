@@ -25,6 +25,10 @@ class REINFORCEStudentTLoss(nn.Module):
     ):
         eps = torch.finfo(delta.dtype).eps if eps is None else eps
         assert torch.isfinite(delta).all()
+        if logprob_inner is not None:
+            assert torch.isfinite(logprob_inner).all()
+        if logprob_outer is not None:
+            assert torch.isfinite(logprob_outer).all()
 
         N = delta.shape[-1]
         Delta = delta.mean(dim=-1, keepdim=True)

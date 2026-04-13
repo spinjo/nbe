@@ -47,7 +47,7 @@ class GammaMixture(Module):
         if cache is None:
             self.cache = {}
         else:
-            del self.cache[cache]
+            self.cache.pop(cache, None)
 
     def fill_cache(
         self,
@@ -83,7 +83,7 @@ class GammaMixture(Module):
         y = y.transpose(0, 1).clamp(min=self.y_min)
         logprob = distribution.log_prob(y)
         logprob = logprob.to(dtype=y.dtype, device=y.device)
-        logprob = logprob.transpose(0, 1)
+        logprob = logprob.transpose(0, 1).clamp(min=math.log(self.tiny))
         return logprob
 
     def sample(self, nsamples: int, cache: str = "default"):
@@ -181,7 +181,7 @@ class RelativeKineticEnergyGenerator(Module):
         if cache is None:
             self.local_cache = {}
         else:
-            del self.local_cache[cache]
+            self.local_cache.pop(cache, None)
 
         self.generator.clear_cache(cache=cache)
 

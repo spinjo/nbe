@@ -2,32 +2,27 @@
 
 import math
 
-import mpmath as mp
 import torch
+import torch.distributions as D
 from torch.nn import Module
 
+from beans.bessel import bessel_z2k2, bessel_zk1
 from beans.generator import GammaMixture, RelativeKineticEnergyGenerator
+from beans.laggauss import get_nodes_weights
 
-mp.mp.dps = 40
 
-
-class Particle(Module):
+class AbstractParticle(Module):
     def __init__(
         self,
-        net: Module,
         mass: float,
         is_boson: bool,
         temperature: float,
         dofs: int = 1,
-        mass0: float = 1,
-        chem_pot: float = 0,
-        learn_eta: bool = True,
-        fermion_sampling_factor: float = 2,
+        mass0: float = 1.0,
+        chem_pot: float = 0.0,
         scale_embed: float = 1,
-        generator_kwargs={},
     ):
         super().__init__()
-
         self._mass = mass
         self.mass0 = mass0
         self._temperature = temperature
@@ -35,13 +30,6 @@ class Particle(Module):
         self._is_boson = is_boson
         self.sign = 1 if is_boson else -1
         self._dofs = dofs
-        self.learn_eta = learn_eta
-        self.fermion_sampling_factor = fermion_sampling_factor
-
-        def no_thermal_mass(cache):
-            return 0.0
-
-        self._thermal_mass_func = no_thermal_mass
 
         self.use_scale_embed = scale_embed is not None
         if scale_embed is not None:
@@ -49,27 +37,18 @@ class Particle(Module):
                 "log_scale", torch.nn.Parameter(torch.tensor(math.log(scale_embed)))
             )
 
-        def _polylog(order):
-            arg = math.exp(chem_pot / temperature)
-            return polylog(order, arg) if is_boson else -polylog(order, -arg)
-
-        # equilibrium moments at x=0, using mass=0
-        self._number_density_equi = 1 / math.pi**2 * dofs * temperature**3 * _polylog(3)
-        self._eta_density_equi = 1 / (4 * math.pi**2) * dofs * temperature**2 * _polylog(2)
-        self._energy_density_equi = 3 / math.pi**2 * dofs * temperature**4 * _polylog(4)
-        self._pressure_density_equi = self._energy_density_equi / 3
-
-        generator = GammaMixture(**generator_kwargs)
-        self.generator = RelativeKineticEnergyGenerator(
-            generator, temperature, get_mass=self.get_mass
-        )
-
-        out_channels = 1 + generator.num_params
-        self.net = net(out_channels=out_channels)
-        self.cache = {}
-
-        self.eps, self.tiny = self.generator.generator.eps, self.generator.generator.tiny
+        self.eps = torch.finfo(torch.float64).eps
+        self.tiny = torch.finfo(torch.float64).tiny ** 0.2  # stay away from overflow
         self.y_min = self.eps
+
+        def no_thermal_mass(cache: str = "default"):
+            return 0.0
+
+        self._thermal_mass_func = no_thermal_mass
+
+    def __repr__(self):
+        stat = "Boson" if self.is_boson else "Fermion"
+        return f"{stat}(mphys={self._mass},dofs={self.dofs},T0={self.temperature:.2e})"
 
     @property
     def is_boson(self):
@@ -83,27 +62,20 @@ class Particle(Module):
     def temperature(self):
         return self._temperature
 
+    def get_temperature(self, cache: str = "default"):
+        return self.temperature * torch.ones_like(self.cache[cache]["x"])
+
+    def get_chemical_potential(self, cache: str = "default"):
+        return self.chem_pot * torch.ones_like(self.cache[cache]["x"])
+
+    def clear_cache(self, cache=None):
+        if cache is None:
+            self.cache = {}
+        else:
+            self.cache.pop(cache, None)
+
     def set_thermal_mass_func(self, func):
         self._thermal_mass_func = func
-
-    def number_density_equi(self, cache: str = "default"):
-        return self._number_density_equi
-
-    def eta_density_equi(self, cache: str = "default"):
-        y_over_E = self.cache[cache]["y_over_E"]
-        return self._eta_density_equi * y_over_E
-
-    def energy_density_equi(self, cache: str = "default"):
-        y_over_E = self.cache[cache]["y_over_E"]
-        return self._energy_density_equi / y_over_E
-
-    def pressure_density_equi(self, cache: str = "default"):
-        y_over_E = self.cache[cache]["y_over_E"]
-        return self._pressure_density_equi * y_over_E
-
-    def __repr__(self):
-        stat = "Boson" if self.is_boson else "Fermion"
-        return f"{stat}(mphys={self._mass},dofs={self.dofs},T0={self.temperature:.2e})"
 
     def embed_x(self, x, max=20):
         logx = x.clamp(min=math.exp(-max), max=math.exp(max)).log()
@@ -115,15 +87,87 @@ class Particle(Module):
             u = torch.tanh(logx / scale)
         return u.unsqueeze(-1)
 
-    def clear_cache(self, cache=None):
-        if cache is None:
-            self.cache = {}
-        else:
-            del self.cache[cache]
+    def get_mass(self, cache: str = "default", neglect_thermal=False):
+        assert self._thermal_mass_func is not None, "Thermal mass function not set"
+        x = self.cache[cache]["x"]
+        vacuum_mass = x * self._mass / self.mass0
+        thermal_mass = 0.0 if neglect_thermal else self._thermal_mass_func(cache=cache)
+        effective_mass = (vacuum_mass**2 + thermal_mass**2).clamp(min=self.tiny).sqrt()
+        return effective_mass
 
+    def get_energy(self, y: torch.Tensor, cache: str = "default", neglect_thermal=False):
+        mass = self.get_mass(cache=cache, neglect_thermal=neglect_thermal).unsqueeze(-1)
+        energy = (y**2 + mass**2).clamp(min=self.tiny).sqrt()
+        return energy
+
+    def get_log_C_eta(self, y: torch.Tensor, cache: str = "default"):
+        y = y.clamp(min=self.y_min)
+        energy = self.get_energy(y, cache=cache)
+        prefactor = math.log(4 * math.pi**2 / self.dofs)
+        log_C_eta = prefactor + energy.log() - 2 * y.log()
+        return log_C_eta
+
+    def get_Phi(self, y: torch.Tensor, cache: str = "default"):
+        f = self.get_f(y, cache=cache)
+        return torch.log1p(self.sign * f) - torch.log(f)
+
+
+class LearnedParticle(AbstractParticle):
+    def __init__(
+        self,
+        net: Module,
+        *args,
+        fermion_sampling_factor: float = 2,
+        generator_kwargs={},
+        **kwargs,
+    ):
+        super().__init__(*args, **kwargs)
+        self.equilibrium_partner = EquilibriumParticle(
+            mass=0,
+            is_boson=self.is_boson,
+            temperature=self.temperature,
+            dofs=self.dofs,
+            mass0=self.mass0,
+            chem_pot=self.chem_pot,
+            scale_embed=None,
+        )
+        if not self.is_boson:
+            self.fermion_sampling_factor = fermion_sampling_factor
+
+        inner_generator = GammaMixture(**generator_kwargs)
+        self.generator = RelativeKineticEnergyGenerator(
+            inner_generator, self.temperature, get_mass=self.get_mass
+        )
+
+        out_channels = 1 + inner_generator.num_params
+        self.net = net(out_channels=out_channels)
+        self.cache = {}
+
+    def number_density_equi(self, cache: str = "default"):
+        return self.equilibrium_partner.get_number_density(cache=cache)
+
+    def eta_density_equi(self, cache: str = "default"):
+        eta_density_equi = self.equilibrium_partner.get_eta_density(cache=cache)
+        mass_T = self.get_mass(cache=cache, neglect_thermal=True) / self.temperature
+        return eta_density_equi / (1 + mass_T)
+
+    def energy_density_equi(self, cache: str = "default"):
+        energy_density_equi = self.equilibrium_partner.get_energy_density(cache=cache)
+        mass_T = self.get_mass(cache=cache, neglect_thermal=True) / self.temperature
+        return energy_density_equi * (1 + mass_T)
+
+    def pressure_density_equi(self, cache: str = "default"):
+        pressure_density_equi = self.equilibrium_partner.get_pressure_density(cache=cache)
+        mass_T = self.get_mass(cache=cache, neglect_thermal=True) / self.temperature
+        return pressure_density_equi / (1 + mass_T)
+
+    def clear_cache(self, cache=None):
+        super().clear_cache(cache=cache)
+        self.equilibrium_partner.clear_cache(cache=cache)
         self.generator.clear_cache(cache=cache)
 
-    def fill_cache(self, x: torch.Tensor, cache: str = "default", max=50):
+    def fill_cache(self, x: torch.Tensor, cache: str = "default", max=20):
+        self.equilibrium_partner.fill_cache(x, cache=cache)
         self.cache[cache] = {"x": x}
 
         inputs = self.embed_x(x)
@@ -134,25 +178,8 @@ class Particle(Module):
 
         self.generator.fill_cache(generator_params, cache=cache)
 
-        def g_func_E(y):
-            energy = self.get_energy(y, cache=cache, neglect_thermal=True)
-            return energy
-
-        def g_func_y(y):
-            return y
-
-        # for fermions, y_over_E is determined based on the bare probability density
-        y_over_E_moment = self.generator.general_moment(g_func_y, cache=cache, neglect_thermal=True)
-        f_moment = self.generator.general_moment(g_func_E, cache=cache, neglect_thermal=True)
-        y_over_E = y_over_E_moment / f_moment
-        self.cache[cache]["y_over_E"] = y_over_E
-
-        if self.learn_eta:
-            eta_correction = eta_params[..., 0].clamp(min=-max, max=max).exp()
-        else:
-            eta_correction = torch.ones_like(eta_params[..., 0])
+        eta_correction = eta_params[..., 0].clamp(min=-max, max=max).exp()
         eta_density = self.eta_density_equi(cache) * eta_correction
-
         self.cache[cache]["eta_density"] = eta_density
 
         if not self.is_boson:
@@ -183,26 +210,6 @@ class Particle(Module):
             cache_export[f"x={x}"] = cache_export_x
 
         return cache_export
-
-    def get_mass(self, cache: str = "default", neglect_thermal=False):
-        assert self._thermal_mass_func is not None, "Thermal mass function not set"
-        x = self.cache[cache]["x"]
-        vacuum_mass = x * self._mass / self.mass0
-        thermal_mass = 0.0 if neglect_thermal else self._thermal_mass_func(cache=cache)
-        effective_mass = (vacuum_mass**2 + thermal_mass**2).clamp(min=self.tiny).sqrt()
-        return effective_mass
-
-    def get_energy(self, y: torch.Tensor, cache: str = "default", neglect_thermal=False):
-        mass = self.get_mass(cache=cache, neglect_thermal=neglect_thermal).unsqueeze(-1)
-        energy = (y**2 + mass**2).clamp(min=self.tiny).sqrt()
-        return energy
-
-    def get_log_C_eta(self, y: torch.Tensor, cache: str = "default"):
-        y = y.clamp(min=self.y_min)
-        energy = self.get_energy(y, cache=cache)
-        prefactor = math.log(4 * math.pi**2 / self.dofs)
-        log_C_eta = prefactor + energy.log() - 2 * y.log()
-        return log_C_eta
 
     def get_eta_density(self, cache: str = "default"):
         eta_density_bare = self._get_eta_density_bare(cache=cache)
@@ -326,10 +333,6 @@ class Particle(Module):
         f = eta_density * (log_prob + log_C_eta).clamp(max=max).exp()
         return f
 
-    def get_Phi(self, y: torch.Tensor, cache: str = "default"):
-        f = self.get_f(y, cache=cache)
-        return torch.log1p(self.sign * f) - torch.log(f)
-
     def _get_eta_density_bare(self, cache: str = "default"):
         # bare quantities directly correspond to mixture model properties
         # bare and 'full' quantities are equal for bosons, but not for fermions
@@ -350,7 +353,252 @@ class Particle(Module):
         return f_bare
 
 
-def polylog(order, z):
-    z = mp.mpf(z)
-    res = mp.polylog(order, z)
-    return float(res)
+class EquilibriumParticle(AbstractParticle):
+    def __init__(
+        self,
+        *args,
+        net: Module | None = None,
+        learn_temperature: bool = False,
+        learn_chemical_potential: bool = False,
+        n_dist: int = 100,
+        num_laggauss: int = 64,
+        fermion_sampling_factor: float = 2,
+        rejection_sampling_factor: float = 2,
+        **kwargs,
+    ):
+        super().__init__(*args, **kwargs)
+        if self.is_boson:
+            assert self.chem_pot <= 0.0, "For chem_pot>=0 the moment series diverges"
+
+        self.num_laggauss = num_laggauss
+        self.rejection_sampling_factor = rejection_sampling_factor
+        self.learn_temperature = True if learn_chemical_potential else learn_temperature
+        self.learn_chemical_potential = learn_chemical_potential
+
+        if self.is_boson:
+            k = torch.arange(1, n_dist + 1).double().unsqueeze(0)
+            self.register_buffer("k", k)
+        else:
+            self.fermion_sampling_factor = fermion_sampling_factor
+
+        if learn_temperature or learn_chemical_potential:
+            assert net is not None
+            out_channels = 2 if learn_chemical_potential else 1
+            self.net = net(out_channels=out_channels)
+
+        self.cache = {}
+
+    def fill_cache(self, x: torch.Tensor, cache: str = "default", max=50):
+        self.cache[cache] = {"x": x}
+
+        if self.learn_temperature or self.learn_chemical_potential:
+            inputs = self.embed_x(x)
+            params = self.net(inputs).squeeze(-1)
+            assert torch.isfinite(params).all()
+            temperature = self.temperature * params[..., 0].clamp(min=-max, max=max).exp()
+            self.cache[cache]["temperature"] = temperature
+            if self.learn_chemical_potential:
+                chem_pot = self.temperature * params[..., 1]
+                self.cache[cache]["chem_pot"] = chem_pot
+
+        temperature = self.get_temperature(cache=cache)
+        chem_pot = self.get_chemical_potential(cache=cache)
+        mass = self.get_mass(cache=cache, neglect_thermal=True)
+        mass_T = mass / temperature
+
+        self.cache[cache]["mass_T"] = mass_T
+
+        if self.is_boson:
+            self.fill_cache_boson(cache=cache)
+        else:
+            self.fill_cache_fermion(cache=cache)
+
+    def fill_cache_boson(self, cache: str = "default"):
+        mass_T = self.cache[cache]["mass_T"].unsqueeze(-1)
+        temperature = self.get_temperature(cache=cache).unsqueeze(-1)
+        mu_T = self.get_chemical_potential(cache=cache).unsqueeze(-1) / temperature
+
+        arg = self.k * mass_T
+        common = self.dofs * torch.exp(self.k * mu_T) / (2 * math.pi**2)
+
+        # Use scaled Bessel products zk1 = z*K_1(z) and z2k2 = z^2*K_2(z)
+        # to avoid overflow in K_n for small z (= k * mass/T).
+        zk1 = bessel_zk1(arg)
+        z2k2 = bessel_z2k2(arg)
+
+        eta_density = temperature**2 * common / (2 * self.k**2) * zk1
+        number_density = temperature**3 * common / self.k**3 * z2k2
+        pressure_density = temperature**4 * common / self.k**4 * z2k2
+        eta_density = eta_density.sum(dim=1, keepdim=True)
+        number_density = number_density.sum(dim=1, keepdim=True)
+        pressure_density = pressure_density.sum(dim=1, keepdim=True)
+        energy_density = 3 * pressure_density + 2 * (mass_T * temperature) ** 2 * eta_density
+
+        weights_tilde = torch.exp(self.k * mu_T) / self.k**2 * zk1
+        weights = weights_tilde / weights_tilde.sum(dim=1, keepdim=True).clamp(min=self.tiny)
+        mix = D.Categorical(weights, validate_args=False)
+
+        self.cache[cache]["eta_density"] = eta_density.squeeze(-1)
+        self.cache[cache]["number_density"] = number_density.squeeze(-1)
+        self.cache[cache]["energy_density"] = energy_density.squeeze(-1)
+        self.cache[cache]["pressure_density"] = pressure_density.squeeze(-1)
+        self.cache[cache]["mix"] = mix
+
+    def fill_cache_fermion(self, cache: str = "default"):
+        mass_T = self.cache[cache]["mass_T"].unsqueeze(-1)
+        temperature = self.get_temperature(cache=cache).unsqueeze(-1)
+        mu_T = self.get_chemical_potential(cache=cache).unsqueeze(-1) / temperature
+
+        nodes, weights = get_nodes_weights(
+            self.num_laggauss, dtype=mass_T.dtype, device=mass_T.device
+        )
+        zeta = nodes.unsqueeze(0)
+        weights = weights.unsqueeze(0)
+
+        sqrt = (zeta * (zeta + 2 * mass_T)).sqrt()
+        pauli = torch.sigmoid(zeta + mass_T - mu_T)
+        common = self.dofs / (2 * math.pi**2) * torch.exp(mu_T - mass_T)
+
+        eta_density = (weights * sqrt * pauli).sum(dim=-1, keepdim=True)
+        eta_density *= common * temperature**2 / 2
+        number_density = (weights * (zeta + mass_T) * sqrt * pauli).sum(dim=-1, keepdim=True)
+        number_density *= common * temperature**3
+        pressure_density = (weights * sqrt * zeta * (zeta + 2 * mass_T) * pauli).sum(
+            dim=-1, keepdim=True
+        )
+        pressure_density *= common * temperature**4 / 3
+        energy_density = 3 * pressure_density + 2 * (mass_T * temperature) ** 2 * eta_density
+
+        eta_density_bare = common * temperature**2 / 2 * torch.exp(mass_T) * bessel_zk1(mass_T)
+        self.cache[cache]["norm"] = (eta_density / eta_density_bare.clamp(min=self.tiny)).squeeze(
+            -1
+        )
+        self.cache[cache]["eta_density"] = eta_density.squeeze(-1)
+        self.cache[cache]["number_density"] = number_density.squeeze(-1)
+        self.cache[cache]["energy_density"] = energy_density.squeeze(-1)
+        self.cache[cache]["pressure_density"] = pressure_density.squeeze(-1)
+
+    def get_temperature(self, cache: str = "default"):
+        if self.learn_temperature:
+            return self.cache[cache]["temperature"]
+        else:
+            return self.temperature * torch.ones_like(self.cache[cache]["x"])
+
+    def get_chemical_potential(self, cache: str = "default"):
+        if self.learn_chemical_potential:
+            return self.cache[cache]["chem_pot"]
+        else:
+            return self.chem_pot * torch.ones_like(self.cache[cache]["x"])
+
+    def get_eta_density(self, cache: str = "default"):
+        return self.cache[cache]["eta_density"]
+
+    def get_number_density(self, cache: str = "default"):
+        return self.cache[cache]["number_density"]
+
+    def get_energy_density(self, cache: str = "default"):
+        return self.cache[cache]["energy_density"]
+
+    def get_pressure_density(self, cache: str = "default"):
+        return self.cache[cache]["pressure_density"]
+
+    def number_density_equi(self, cache: str = "default"):
+        return self.get_number_density(cache=cache)
+
+    def eta_density_equi(self, cache: str = "default"):
+        return self.get_eta_density(cache=cache)
+
+    def energy_density_equi(self, cache: str = "default"):
+        return self.get_energy_density(cache=cache)
+
+    def pressure_density_equi(self, cache: str = "default"):
+        return self.get_pressure_density(cache=cache)
+
+    def get_entropy_density(self, cache: str = "default"):
+        rho = self.get_energy_density(cache=cache)
+        P = self.get_pressure_density(cache=cache)
+        mu = self.get_chemical_potential(cache=cache)
+        n = self.get_number_density(cache=cache)
+        T = self.get_temperature(cache=cache)
+
+        # Euler relation s = (rho + P - mu*n) / T is exact in equilibrium
+        entropy_density = (rho + P - mu * n) / T
+        return entropy_density
+
+    def sample(self, nsamples: int, cache: str = "default"):
+        mass_T = self.cache[cache]["mass_T"].unsqueeze(-1)
+        temperature = self.get_temperature(cache=cache).unsqueeze(-1)
+        mu_T = self.get_chemical_potential(cache=cache).unsqueeze(-1) / temperature
+
+        batchsize = self.cache[cache]["x"].shape[0]
+        device = self.cache[cache]["x"].device
+        dtype = self.cache[cache]["x"].dtype
+
+        buffer_samples = [[] for _ in range(batchsize)]
+        while min([sum([s.shape[0] for s in xs]) for xs in buffer_samples]) < nsamples:
+            n_try = self.rejection_sampling_factor * nsamples
+            n_try = n_try * self.fermion_sampling_factor if not self.is_boson else n_try
+
+            # choose series index k
+            if self.is_boson:
+                mix = self.cache[cache]["mix"]
+                k_idx = mix.sample((n_try,)).transpose(0, 1)
+                k_val = (k_idx + 1).to(dtype=dtype)
+            else:
+                k_val = torch.ones(batchsize, n_try, device=device, dtype=dtype)
+            arg = k_val * mass_T
+
+            # sample zeta from envelope
+            sqrt_piarg2 = (math.pi * arg / 2).clamp(min=0).sqrt()
+            sigma = sqrt_piarg2 / (1 + sqrt_piarg2)
+            use_32 = torch.rand(batchsize, n_try, device=device) < sigma
+            gamma_2 = D.Gamma(
+                torch.tensor(2.0, device=device, dtype=dtype),
+                torch.tensor(1.0, device=device, dtype=dtype),
+            )
+            gamma_32 = D.Gamma(
+                torch.tensor(1.5, device=device, dtype=dtype),
+                torch.tensor(1.0, device=device, dtype=dtype),
+            )
+            zeta = torch.where(
+                use_32, gamma_32.sample((batchsize, n_try)), gamma_2.sample((batchsize, n_try))
+            )
+
+            # rejection steps: envelope for both; extra pauli step for fermions
+            zeta, arg = zeta.clamp(min=self.eps), arg.clamp(min=self.eps)
+            A = (zeta + 2 * arg).sqrt() / (zeta.sqrt() + (2 * arg).sqrt())
+            accept = torch.rand_like(A) < A
+            if not self.is_boson:
+                pauli = torch.sigmoid(zeta + mass_T - mu_T)
+                accept = accept & (torch.rand_like(pauli) < pauli)
+
+            # convert zeta to y
+            kin_T = zeta / k_val
+            y = temperature * (kin_T * (kin_T + 2 * mass_T)).sqrt()
+            for i in range(batchsize):
+                buffer_samples[i].append(y[i][accept[i]])
+
+        samples = torch.stack([torch.cat(xs, dim=0)[:nsamples] for xs in buffer_samples], dim=0)
+        log_probs = self.get_log_prob(samples, cache=cache)
+        return samples, log_probs
+
+    def get_log_prob(self, y: torch.Tensor, cache: str = "default"):
+        y = y.clamp(min=self.y_min)
+        f = self.get_f(y, cache=cache)
+        eta_density = self.get_eta_density(cache=cache).unsqueeze(-1)
+        log_C_eta = self.get_log_C_eta(y, cache=cache)
+        log_prob = f.clamp(min=self.tiny).log() - log_C_eta - eta_density.clamp(min=self.tiny).log()
+        return log_prob
+
+    def get_f(self, y: torch.Tensor, cache: str = "default"):
+        energy = self.get_energy(y, cache=cache)
+        temperature = self.get_temperature(cache=cache).unsqueeze(-1)
+        chem_pot = self.get_chemical_potential(cache=cache).unsqueeze(-1)
+        arg = (energy - chem_pot) / temperature
+        if self.is_boson:
+            terms = torch.exp(-self.k.unsqueeze(2) * arg.unsqueeze(1))
+            f = terms.sum(dim=1)
+        else:
+            f_bare = torch.exp(-arg).clamp(min=self.tiny)
+            f = f_bare / (1 + f_bare)
+        return f

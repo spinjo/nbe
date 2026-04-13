@@ -1,10 +1,9 @@
-_target_: beans.particle.Particle
+_target_: beans.particle.LearnedParticle
 
 is_boson: true
 mass: 0.0
 mass0: 1.0
 dofs: 1
-learn_eta: true
 temperature: 1
 fermion_sampling_factor: 2
 scale_embed: 2

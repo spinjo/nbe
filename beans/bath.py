@@ -304,7 +304,7 @@ class Bath:
             y, _ = particle.sample(nsamples=nsamples, cache=cache)
             Phi = particle.get_Phi(y, cache=cache)
             energy = particle.get_energy(y, cache=cache)
-            Phi_expected = (energy - particle.chem_pot) / particle.temperature
+            Phi_expected = (energy - particle.chem_pot) / particle.get_temperature(cache=cache)
             violation = Phi / Phi_expected - 1
             penalty = violation.mean(dim=-1)
             penalties.append(penalty)
@@ -415,7 +415,7 @@ class CollisionTerm(Task):
         ]
         r1, r2 = torch.rand((*e_cm.shape, 2), device=y1.device).unbind(dim=-1)
         inputs = [r1, r2, e_cm, *masses]
-        inputs = [x.reshape(-1) for x in inputs]
+        inputs = [x.reshape(-1).detach() for x in inputs]
         p, det_out = self._madspace_map(inputs, y1.device)
         p = p.view(y1.shape[0], nsamples, 4, 4)
         det_out = det_out.view(p.shape[0], nsamples)
@@ -449,7 +449,7 @@ class CollisionTerm(Task):
         idxs = self.idxs_in + self.idxs_out
 
         ys = p[..., 1:].square().sum(dim=-1).clamp(min=0).sqrt()
-        ys = ys.clamp(min=self.particles[i1].generator.generator.eps).unbind(dim=-1)
+        ys = ys.clamp(min=self.particles[i1].eps).unbind(dim=-1)
         fs = [self.particles[idxs[i]].get_f(y, cache=cache) for i, y in enumerate(ys)]
         f1, f2, f3, f4 = fs
 

@@ -1,0 +1,26 @@
+_target_: beans.particle.EquilibriumParticle
+
+is_boson: true
+mass: 0.0
+mass0: 1.0
+dofs: 1
+temperature: 1
+
+learn_temperature: false
+learn_chemical_potential: false
+scale_embed: 2
+
+fermion_sampling_factor: 2
+rejection_sampling_factor: 2
+n_dist: 100
+num_laggauss: 64
+
+net:
+ _target_: beans.mlp.MLP
+ _partial_: true
+ in_channels: 1
+ out_channels: null
+
+ hidden_channels: 128
+ hidden_layers: 5
+ dropout_prob: null

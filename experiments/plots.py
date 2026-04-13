@@ -19,6 +19,7 @@ def plot_training_metric(
             its = np.arange(1, len(metric) + 1) * frac
         else:
             continue
+        metric = np.where(np.isfinite(metric), metric, np.nan)
         ax.plot(its, metric, label=label)
 
     if logy:
@@ -26,7 +27,9 @@ def plot_training_metric(
     if rightmetric is not None:
         axright = ax.twinx()
         iterations = range(1, len(rightmetric) + 1)
-        axright.plot(iterations, rightmetric, color="crimson")
+        axright.plot(
+            iterations, np.where(np.isfinite(rightmetric), rightmetric, np.nan), color="crimson"
+        )
         axright.set_ylabel(rightlabel)
     ax.set_ylabel(metric_label)
     ax.set_xlabel("Number of iterations")
