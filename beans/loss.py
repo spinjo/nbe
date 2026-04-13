@@ -58,7 +58,7 @@ class REINFORCEStudentTLoss(nn.Module):
                 reinforce_weight.detach() * logprob_inner, dim=-1, keepdim=True
             )
         else:
-            reinforce_inner = 0
+            reinforce_inner = torch.zeros_like(loss_nll)
 
         if logprob_outer is not None:
             # extra loss term from score function in learned importance sampling (outer sampling)
@@ -72,23 +72,15 @@ class REINFORCEStudentTLoss(nn.Module):
 
             reinforce_outer = reinforce_weight.detach() * logprob_outer
         else:
-            reinforce_outer = 0
+            reinforce_outer = torch.zeros_like(loss_nll)
 
         loss_full = loss_nll + reinforce_inner + reinforce_outer
         assert torch.isfinite(loss_full).all()
         if not no_reduce:
             loss_full = loss_full.mean()
             loss_nll = loss_nll.mean()
-            reinforce_inner = (
-                reinforce_inner.mean()
-                if isinstance(reinforce_inner, torch.Tensor)
-                else reinforce_inner
-            )
-            reinforce_outer = (
-                reinforce_outer.mean()
-                if isinstance(reinforce_outer, torch.Tensor)
-                else reinforce_outer
-            )
+            reinforce_inner = reinforce_inner.mean()
+            reinforce_outer = reinforce_outer.mean()
 
         diagnostics = {
             "loss_nll": loss_nll,

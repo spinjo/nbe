@@ -268,14 +268,15 @@ class Phi4SingleExeriment(BaseExperiment):
                 for key, val in diagnostic.items():
                     diagnostics[key].append(val)
                 self.bath.clear_results()
-            loss_nll = torch.stack(loss_nll, dim=0).squeeze(dim=-1)
-            Delta = torch.stack(Delta, dim=0).squeeze(dim=-1)
-            std = torch.stack(std, dim=0).squeeze(dim=-1)
-            t_sq = torch.stack(t_sq, dim=0).squeeze(dim=-1)
+            loss_nll = torch.stack(loss_nll, dim=0).squeeze(dim=-1)[..., 0]
+            Delta = torch.stack(Delta, dim=0).squeeze(dim=-1)[..., 0]
+            std = torch.stack(std, dim=0).squeeze(dim=-1)[..., 0]
+            t_sq = torch.stack(t_sq, dim=0).squeeze(dim=-1)[..., 0]
             fluid_LHS = torch.stack(fluid_LHS, dim=0).squeeze(dim=-1)
             fluid_RHS = torch.stack(fluid_RHS, dim=0).squeeze(dim=-1)
             diagnostics = {
-                key: torch.stack(val, dim=0).squeeze(dim=-1) for key, val in diagnostics.items()
+                key: torch.stack(val, dim=0).squeeze(dim=-1)[..., 0]
+                for key, val in diagnostics.items()
             }
 
             results_xdependence = {

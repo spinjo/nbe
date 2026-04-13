@@ -15,7 +15,16 @@ from experiments.logger import LOGGER
 
 
 class Bath:
-    def __init__(self, particles, mP, mass0, normalize=True, num_threads=1, num_streams=1):
+    def __init__(
+        self,
+        particles,
+        mP,
+        mass0,
+        normalize=True,
+        reinforce_outer=True,
+        num_threads=1,
+        num_streams=1,
+    ):
         """
         TODO in derived classes:
         - set self.process_list and self.process_list_by_particle, including CollisionTerm instances
@@ -25,6 +34,7 @@ class Bath:
         self.mP = mP
         self.mass0 = mass0
         self.normalize = normalize
+        self.reinforce_outer = reinforce_outer
 
         self.pool = (
             CUDAStreamPool(num_streams=num_streams)
@@ -101,6 +111,8 @@ class Bath:
         df_dxs = torch.stack(df_dxs, dim=1)
         importance_weights = torch.stack(importance_weights, dim=1)
         energies = torch.stack(energies, dim=1)
+        if self.reinforce_outer:
+            logprobs_outer = None
 
         if dfdx_zero:
             df_dxs = torch.zeros_like(df_dxs)
@@ -311,19 +323,19 @@ class Bath:
         return penalties
 
     def get_boundary_condition_minimal(self, cache="boundary"):
-        eta_penalties, energy_penalties = [], []
+        eta_penalties, number_penalties = [], []
         for particle in self.particles:
             eta_ratio = particle.get_eta_density(cache=cache) / particle.eta_density_equi(
                 cache=cache
             )
-            energy_ratio = particle.get_energy_density(cache=cache) / particle.energy_density_equi(
+            number_ratio = particle.get_number_density(cache=cache) / particle.number_density_equi(
                 cache=cache
             )
             eta_penalty = eta_ratio - 1
-            energy_penalty = energy_ratio - 1
+            number_penalty = number_ratio - 1
             eta_penalties.append(eta_penalty)
-            energy_penalties.append(energy_penalty)
-        return eta_penalties + energy_penalties
+            number_penalties.append(number_penalty)
+        return eta_penalties + number_penalties
 
 
 class Task:

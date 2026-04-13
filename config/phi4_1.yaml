@@ -3,13 +3,14 @@ exp_name: phi4_1_debug
 
 approach:
  boundary: minimal
- xsampler_s: 2
+ xsampler_s: 1
  nu: 100
  mode: boltzmann
 
 bath:
  _target_: experiments.phi4.bath.SingleParticle
- normalize: true
+ normalize: false
+ reinforce_outer: true
  coupling: ${model.coupling}
  include_NLO: ${model.include_NLO}
  cfg_NLO: ${model.cfg_NLO}
@@ -37,8 +38,8 @@ model:
   num_laggauss: 16
 
 training:
- batchsize: 500
- nsamples: 100
+ batchsize: 100
+ nsamples: 2000
 
 particles:
  _target_: torch.nn.ModuleList
