@@ -2,7 +2,13 @@ import pytest
 import torch
 from madspace import TPropagatorMapping
 
-from beans.kinematics import restframe_boost, trafo_to_z_axis
+from beans.kinematics import (
+    get_mass,
+    restframe_boost,
+    sample_spherical_angles,
+    spherical_to_cartesian,
+    trafo_to_z_axis,
+)
 
 
 def sample_momenta(N, mass=None):
@@ -57,7 +63,7 @@ def test_trafo_to_z_axis(N=1000):
 
 
 @pytest.mark.parametrize("mass_zero", [True])
-def test_madevent7_agreement(mass_zero, N=1000):
+def test_madspace_agreement(mass_zero, N=1000):
     torch.set_default_dtype(torch.float64)
     mass = torch.zeros(N) if mass_zero else None
     p1 = sample_momenta(N, mass=mass)[0]
@@ -85,3 +91,59 @@ def test_madevent7_agreement(mass_zero, N=1000):
     # check that madevent7 transformed back to global frame agrees with our inverse transform
     p_madevent_prime = torch.einsum("...ij,...kj->...ki", trafo_inv, p_madevent)
     torch.testing.assert_close(praw, p_madevent_prime[..., :2, :], atol=1e-6, rtol=1e-6)
+
+
+def test_get_mass():
+    """Known mass from E and p; massless case returns exactly 0."""
+    torch.set_default_dtype(torch.float64)
+
+    # E=5, px=3, py=0, pz=0 -> mass = sqrt(25-9) = 4
+    p = torch.tensor([[5.0, 3.0, 0.0, 0.0]])
+    torch.testing.assert_close(get_mass(p), torch.tensor([4.0]), atol=1e-10, rtol=0)
+
+    # lightlike: E = |p|, mass = 0
+    p = torch.tensor([[3.0, 1.0, 2.0, 2.0]])  # E^2 = 9, |p|^2 = 1+4+4 = 9
+    torch.testing.assert_close(get_mass(p), torch.zeros(1), atol=1e-10, rtol=0)
+
+
+def test_sample_spherical_angles(N=100000):
+    """Shape, range, uniform cos(theta), and correct probability density."""
+    torch.set_default_dtype(torch.float64)
+    phi, theta, prob = sample_spherical_angles((N,))
+
+    assert phi.shape == (N,) and theta.shape == (N,)  # prob is a scalar float
+
+    # phi in [0, 2pi), theta in [0, pi]
+    assert (phi >= 0).all() and (phi < 2 * torch.pi).all()
+    assert (theta >= 0).all() and (theta <= torch.pi).all()
+
+    # cos(theta) uniform on [-1, 1]: mean should be ~0
+    torch.testing.assert_close(theta.cos().mean(), torch.tensor(0.0), atol=0.02, rtol=0)
+
+    # probability density in (phi, cos(theta)) space: 1/(2pi) * 1/2 = 1/(4pi)
+    assert abs(prob - 1.0 / (4 * torch.pi)) < 1e-12
+
+
+def test_spherical_to_cartesian(N=1000):
+    """Norm is preserved and known-direction cases are correct."""
+    torch.set_default_dtype(torch.float64)
+
+    # random inputs: x^2 + y^2 + z^2 = r^2
+    r = torch.rand(N) + 0.1
+    phi = 2 * torch.pi * torch.rand(N)
+    theta = torch.pi * torch.rand(N)
+    x, y, z = spherical_to_cartesian(r, phi, theta)
+    torch.testing.assert_close(x**2 + y**2 + z**2, r**2, atol=1e-12, rtol=1e-12)
+
+    # theta=0: points along +z axis
+    r0 = torch.tensor([2.0])
+    x0, y0, z0 = spherical_to_cartesian(r0, torch.zeros(1), torch.zeros(1))
+    torch.testing.assert_close(x0, torch.zeros(1), atol=1e-12, rtol=0)
+    torch.testing.assert_close(y0, torch.zeros(1), atol=1e-12, rtol=0)
+    torch.testing.assert_close(z0, r0, atol=1e-12, rtol=0)
+
+    # theta=pi/2, phi=0: points along +x axis
+    x1, y1, z1 = spherical_to_cartesian(r0, torch.zeros(1), torch.full((1,), torch.pi / 2))
+    torch.testing.assert_close(x1, r0, atol=1e-12, rtol=0)
+    torch.testing.assert_close(y1, torch.zeros(1), atol=1e-12, rtol=0)
+    torch.testing.assert_close(z1, torch.zeros(1), atol=1e-6, rtol=0)
