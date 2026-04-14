@@ -34,7 +34,7 @@ model:
  include_NLO: false
  cfg_NLO:
   strategy: mc
-  mc_samples: 1
+  mc_samples: 4
   num_laggauss: 16
 
 training:

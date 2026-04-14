@@ -418,13 +418,13 @@ class CollisionTerm(Task):
     def collision_contribution(self, nsamples, y1=None, cache: str = "default"):
         p, det = self.sample_phase_space(nsamples, y1=y1, cache=cache)
         y2 = p[..., 1, 1:].square().sum(dim=-1).clamp(min=0).sqrt()
-        logprob = self.particles[self.idxs_in[1]].get_log_prob(y2, cache=cache)
+        logprob_ys = self.particles[self.idxs_in[1]].get_log_prob(y2, cache=cache)
         if y1 is None:
             y1 = p[..., 0, 1:].square().sum(dim=-1).clamp(min=0).sqrt()
-            logprob += self.particles[self.idxs_in[0]].get_log_prob(y1, cache=cache)
+            logprob_ys += self.particles[self.idxs_in[0]].get_log_prob(y1, cache=cache)
 
         Lambda, Lambda_pls, Lambda_mns = self.get_Lambda(p, cache=cache)
-        amplitude = self.get_amplitude(p, cache=cache)
+        amplitude, logprob_amp = self.get_amplitude(p, cache=cache)
         integrand = amplitude * Lambda * det
         integrand_pls = amplitude * Lambda_pls * det
         integrand_mns = amplitude * Lambda_mns * det
@@ -434,7 +434,7 @@ class CollisionTerm(Task):
         self.results[cache]["integrand_pls"] = integrand_pls
         self.results[cache]["integrand_mns"] = integrand_mns
         self.results[cache]["integrand_sum"] = integrand_pls + integrand_mns
-        self.results[cache]["logprob"] = logprob
+        self.results[cache]["logprob"] = logprob_ys + logprob_amp
 
     def sample_phase_space(self, nsamples, y1=None, cache="default"):
         i1, i2 = self.idxs_in

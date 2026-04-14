@@ -132,7 +132,7 @@ class Phi4CollisionTerm(CollisionTerm):
         amp_LO = coupling**2 / symmetry_factor
         if self.include_NLO:
             mu2 = self.particles[i1].temperature ** 2
-            amp_NLO = get_amp_NLO(
+            amp_NLO, log_prob = get_amp_NLO(
                 p,
                 process_type,
                 self.couplings,
@@ -145,4 +145,5 @@ class Phi4CollisionTerm(CollisionTerm):
             )
         else:
             amp_NLO = 0.0
-        return amp_LO + amp_NLO
+            log_prob = 0.0
+        return amp_LO + amp_NLO, log_prob
