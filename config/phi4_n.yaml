@@ -8,7 +8,7 @@ approach:
 
 bath:
  _target_: experiments.phi4.bath.NParticles
- normalize: false
+ normalize: true
  reinforce_outer: true
  include_NLO: ${model.include_NLO}
  cfg_NLO: ${model.cfg_NLO}

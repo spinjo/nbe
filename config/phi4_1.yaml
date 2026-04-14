@@ -9,7 +9,7 @@ approach:
 
 bath:
  _target_: experiments.phi4.bath.SingleParticle
- normalize: false
+ normalize: true
  reinforce_outer: true
  coupling: ${model.coupling}
  include_NLO: ${model.include_NLO}
