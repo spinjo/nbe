@@ -20,6 +20,12 @@ class Phi4SingleExeriment(BaseExperiment):
         assert self.cfg.approach.mode in ["boltzmann", "detbal", "detbal2"], (
             f"Unknown mode: {self.cfg.approach.mode}"
         )
+
+        if self.cfg.model.equilibrium:
+            self.cfg.particle1.learn_temperature = True
+            self.cfg.particle1.learn_chemical_potential = True
+            self.cfg.particles.modules[0] = self.cfg.particle1
+
         self.cfg.particles.modules[0].mass = self.cfg.model.mass
         self.cfg.particles.modules[0].mass0 = self.cfg.model.mass0
         self.cfg.particles.modules[0].dofs = self.cfg.model.dofs
@@ -200,7 +206,7 @@ class Phi4SingleExeriment(BaseExperiment):
         boundary_absdev = (loss_boundary_mse * 2 * self.cfg.boundary.std**2) ** 0.5
         LOGGER.info(f"Boundary absdev = {boundary_absdev:.2e}")
 
-        if self.cfg.save:
+        if self.cfg.save and not self.cfg.model.equilibrium:
             cache_path = os.path.join(self.cfg.run_dir, "states", "cache.json")
             with open(cache_path, "w") as f:
                 json.dump(self.particles[0].export_cache("default"), f, indent=2)
@@ -361,10 +367,11 @@ class Phi4SingleExeriment(BaseExperiment):
             "f_true": f_true,
             "m_over_T": m_over_T,
         }
-        for key in ["weights", "conc", "rate"]:
-            self.results_fixed_x[label][key] = (
-                particle.generator.cache["default"][key].squeeze().detach().cpu()
-            )
+        if not self.cfg.model.equilibrium:
+            for key in ["weights", "conc", "rate"]:
+                self.results_fixed_x[label][key] = (
+                    particle.generator.cache["default"][key].squeeze().detach().cpu()
+                )
 
         # fit preparations
         temperature = particle.temperature

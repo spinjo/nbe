@@ -63,6 +63,6 @@ evaluation:
  nbatches: 100
 
 defaults:
- - particle@particle0
+ - learnedparticle@particle0
  - default
  - _self_

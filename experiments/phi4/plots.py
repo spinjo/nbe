@@ -161,38 +161,39 @@ def plotter(cfg, plot_path, plot_dict):
                 plt.close()
 
         filename = f"{plot_path}/mixture.pdf"
-        with PdfPages(filename) as file:
-            for key, vals in plot_dict["fixed_x"].items():
-                z = vals["z"]
-                weights = cfg.particle0.generator_kwargs.n_dist * vals["weights"]
+        if not cfg.model.equilibrium:
+            with PdfPages(filename) as file:
+                for key, vals in plot_dict["fixed_x"].items():
+                    z = vals["z"]
+                    weights = cfg.particle0.generator_kwargs.n_dist * vals["weights"]
 
-                fig, ax = plt.subplots(1, 1, figsize=(5, 4))
-                ax.set_xscale("log")
-                ax.set_yscale("log")
-                ax.set_xlim(1e0, 1e3)
-                ax.set_ylim(1e-2, 1e2)
-                ax.scatter(
-                    vals["conc"],
-                    vals["rate"],
-                    s=weights,
-                    c="r",
-                    alpha=0.5,
-                    label=r"$\gamma (z|\alpha,\lambda)$ terms",
-                )
-                ax.set_xlabel(r"$\alpha$")
-                ax.set_ylabel(r"$\lambda$")
-                ax.legend(frameon=False, loc=2)
-                ax.grid()
-                ax.text(
-                    0.95,
-                    0.95,
-                    key,
-                    transform=ax.transAxes,
-                    ha="right",
-                    va="top",
-                )
-                plt.savefig(file, format="pdf")
-                plt.close()
+                    fig, ax = plt.subplots(1, 1, figsize=(5, 4))
+                    ax.set_xscale("log")
+                    ax.set_yscale("log")
+                    ax.set_xlim(1e0, 1e3)
+                    ax.set_ylim(1e-2, 1e2)
+                    ax.scatter(
+                        vals["conc"],
+                        vals["rate"],
+                        s=weights,
+                        c="r",
+                        alpha=0.5,
+                        label=r"$\gamma (z|\alpha,\lambda)$ terms",
+                    )
+                    ax.set_xlabel(r"$\alpha$")
+                    ax.set_ylabel(r"$\lambda$")
+                    ax.legend(frameon=False, loc=2)
+                    ax.grid()
+                    ax.text(
+                        0.95,
+                        0.95,
+                        key,
+                        transform=ax.transAxes,
+                        ha="right",
+                        va="top",
+                    )
+                    plt.savefig(file, format="pdf")
+                    plt.close()
 
         filename = f"{plot_path}/phi_fit.pdf"
         with PdfPages(filename) as file:

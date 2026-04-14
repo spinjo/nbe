@@ -32,6 +32,7 @@ model:
  temperature: 1
  dofs: 1
  include_NLO: false
+ equilibrium: false
  cfg_NLO:
   strategy: mc
   mc_samples: 4
@@ -55,6 +56,7 @@ evaluation:
  nbatches: 100
 
 defaults:
- - particle@particle0
+ - learnedparticle@particle0
+ - equiparticle@particle1
  - default
  - _self_

@@ -25,6 +25,6 @@ plotting:
  gifs: false
 
 defaults:
- - particle@particle0
+ - learnedparticle@particle0
  - default
  - _self_
