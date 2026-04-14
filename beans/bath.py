@@ -111,7 +111,7 @@ class Bath:
         df_dxs = torch.stack(df_dxs, dim=1)
         importance_weights = torch.stack(importance_weights, dim=1)
         energies = torch.stack(energies, dim=1)
-        if self.reinforce_outer:
+        if not self.reinforce_outer:
             logprobs_outer = None
 
         if dfdx_zero:
@@ -316,14 +316,16 @@ class Bath:
             y, _ = particle.sample(nsamples=nsamples, cache=cache)
             Phi = particle.get_Phi(y, cache=cache)
             energy = particle.get_energy(y, cache=cache)
-            Phi_expected = (energy - particle.chem_pot) / particle.get_temperature(cache=cache)
+            temperature = particle.get_temperature(cache=cache)
+            chem_pot = particle.get_chemical_potential(cache=cache)
+            Phi_expected = (energy - chem_pot) / temperature
             violation = Phi / Phi_expected - 1
             penalty = violation.mean(dim=-1)
             penalties.append(penalty)
         return penalties
 
     def get_boundary_condition_minimal(self, cache="boundary"):
-        eta_penalties, number_penalties = [], []
+        eta_penalties, number_penalties, pressure_penalties = [], [], []
         for particle in self.particles:
             eta_ratio = particle.get_eta_density(cache=cache) / particle.eta_density_equi(
                 cache=cache
@@ -331,11 +333,16 @@ class Bath:
             number_ratio = particle.get_number_density(cache=cache) / particle.number_density_equi(
                 cache=cache
             )
+            pressure_ratio = particle.get_pressure_density(
+                cache=cache
+            ) / particle.pressure_density_equi(cache=cache)
             eta_penalty = eta_ratio - 1
             number_penalty = number_ratio - 1
+            pressure_penalty = pressure_ratio - 1
             eta_penalties.append(eta_penalty)
             number_penalties.append(number_penalty)
-        return eta_penalties + number_penalties
+            pressure_penalties.append(pressure_penalty)
+        return eta_penalties + number_penalties + pressure_penalties
 
 
 class Task:

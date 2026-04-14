@@ -36,7 +36,7 @@ class Phi4SingleExeriment(BaseExperiment):
         self.loss_fn = REINFORCEStudentTLoss(nu=self.cfg.approach.nu)
 
         if self.cfg.approach.boundary == "minimal":
-            num_lambdas = 2
+            num_lambdas = 3
         elif self.cfg.approach.boundary == "naive":
             num_lambdas = 1
         else:
