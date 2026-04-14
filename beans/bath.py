@@ -92,15 +92,17 @@ class Bath:
 
         hubble_x = self.get_hubble_x(cache=cache).unsqueeze(-1)
 
-        logprobs_outer, df_dxs, importance_weights, energies = [], [], [], []
+        logprobs_outer, df_dxs, fs, importance_weights, energies = [], [], [], [], []
         for ip, particle in enumerate(self.particles):
             y1, _ = particle.sample(nsamples=1, cache=cache)
             energy = particle.get_energy(y1, cache=cache)
             logprob_outer = particle.get_log_prob(y1, cache=cache)
             df_dx = self.get_df_dx(ip, y1, cache=cache)
+            f = particle.get_f(y1, cache=cache)
             importance_weight = self.get_importance_weight(ip, y1, cache=cache)
             logprobs_outer.append(logprob_outer)
             df_dxs.append(df_dx)
+            fs.append(f)
             importance_weights.append(importance_weight)
             energies.append(energy)
 
@@ -109,6 +111,7 @@ class Bath:
                     proc.set_kwargs(y1=y1, nsamples=nsamples, cache=cache)
         logprobs_outer = torch.stack(logprobs_outer, dim=1)
         df_dxs = torch.stack(df_dxs, dim=1)
+        fs = torch.stack(fs, dim=1)
         importance_weights = torch.stack(importance_weights, dim=1)
         energies = torch.stack(energies, dim=1)
         if not self.reinforce_outer:
@@ -139,16 +142,31 @@ class Bath:
             violation = violation * normalization
 
         diagnostics_dict = {}
-        diagnostics_dict["df_dx"] = torch.mean(importance_weights * df_dxs, dim=-1, keepdim=True)
-        diagnostics_dict["1/H_x"] = torch.mean(importance_weights / hubble_x, dim=-1, keepdim=True)
-        diagnostics_dict["C"] = torch.mean(
-            importance_weights * results["integrand"], dim=-1, keepdim=True
+        number_densities = torch.stack(
+            [p.get_number_density(cache=cache) / p.dofs for p in self.particles], dim=1
         )
-        diagnostics_dict["Gamma_pls"] = torch.mean(
-            importance_weights * results["integrand_pls"], dim=-1, keepdim=True
+        number_densities = number_densities.unsqueeze(-1).clamp(min=self.particles[0].eps)
+        diagnostics_dict["df_dx"] = (
+            torch.mean(importance_weights * fs * df_dxs, dim=-1, keepdim=True) / number_densities
         )
-        diagnostics_dict["Gamma_mns"] = torch.mean(
-            importance_weights * results["integrand_mns"], dim=-1, keepdim=True
+        diagnostics_dict["1/H_x"] = 1.0 / hubble_x
+        diagnostics_dict["C"] = (
+            torch.mean(
+                importance_weights * results["integrand"] / (2 * energies), dim=-1, keepdim=True
+            )
+            / number_densities
+        )
+        diagnostics_dict["Gamma_pls"] = (
+            torch.mean(
+                importance_weights * results["integrand_pls"] / (2 * energies), dim=-1, keepdim=True
+            )
+            / number_densities
+        )
+        diagnostics_dict["Gamma_mns"] = (
+            torch.mean(
+                importance_weights * results["integrand_mns"] / (2 * energies), dim=-1, keepdim=True
+            )
+            / number_densities
         )
         diagnostics_dict["normalization"] = normalization
         diagnostics_dict["Delta"] = torch.mean(violation, dim=-1, keepdim=True)
@@ -211,11 +229,21 @@ class Bath:
         logprob_outer = torch.zeros_like(normalization)
 
         diagnostics_dict = {}
+        number_densities = torch.stack(
+            [p.get_number_density(cache=cache) for p in self.particles], dim=1
+        )
+        number_densities = number_densities.unsqueeze(-1).clamp(min=self.particles[0].eps)
         diagnostics_dict["df_dx"] = torch.zeros_like(normalization)
         diagnostics_dict["1/H_x"] = 1 / hubble_x
-        diagnostics_dict["C"] = torch.mean(results["integrand"], dim=-1, keepdim=True)
-        diagnostics_dict["Gamma_pls"] = torch.mean(results["integrand_pls"], dim=-1, keepdim=True)
-        diagnostics_dict["Gamma_mns"] = torch.mean(results["integrand_mns"], dim=-1, keepdim=True)
+        diagnostics_dict["C"] = (
+            torch.mean(results["integrand"], dim=-1, keepdim=True) / number_densities
+        )
+        diagnostics_dict["Gamma_pls"] = (
+            torch.mean(results["integrand_pls"], dim=-1, keepdim=True) / number_densities
+        )
+        diagnostics_dict["Gamma_mns"] = (
+            torch.mean(results["integrand_mns"], dim=-1, keepdim=True) / number_densities
+        )
         diagnostics_dict["normalization"] = normalization
         diagnostics_dict["Delta"] = torch.mean(violation, dim=-1, keepdim=True)
 
