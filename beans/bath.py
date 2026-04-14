@@ -128,16 +128,21 @@ class Bath:
             for ip in range(len(self.particles)):
                 for proc in self.process_list_by_particle[ip]:
                     terms[ip].append(proc.results[cache][key])
+                terms[ip] = torch.stack(terms[ip], dim=-1)
             results[key] = torch.stack(
-                [torch.stack(terms[ip], dim=-1).sum(dim=-1) for ip in range(len(self.particles))],
-                dim=1,
+                [terms[ip].sum(dim=-1) for ip in range(len(self.particles))], dim=1
             )
+            if key == "integrand_sum":
+                per_particle = []
+                for ip in range(len(self.particles)):
+                    iw = importance_weights[:, ip, :].unsqueeze(-1)
+                    Gamma_per_proc = (iw * terms[ip]).mean(dim=-2).clamp(min=self.particles[ip].eps)
+                    inv_sum = (1 / Gamma_per_proc).sum(dim=-1, keepdim=True)
+                    per_particle.append(inv_sum)
+                normalization = 1 / torch.stack(per_particle, dim=1)
 
         violation = df_dxs - results["integrand"] / hubble_x / (2 * energies)
         violation = violation * importance_weights
-
-        Gamma_mean = torch.mean(importance_weights * results["integrand_sum"], dim=-1, keepdim=True)
-        normalization = 1 / Gamma_mean.clamp(min=self.particles[0].eps)
         if self.normalize:
             violation = violation * normalization
 
@@ -214,15 +219,19 @@ class Bath:
             for ip in range(len(self.particles)):
                 for proc in self.process_list_by_particle[ip]:
                     terms[ip].append(proc.results[cache][key])
+                terms[ip] = torch.stack(terms[ip], dim=-1)
             results[key] = torch.stack(
-                [torch.stack(terms[ip], dim=-1).sum(dim=-1) for ip in range(len(self.particles))],
-                dim=1,
+                [terms[ip].sum(dim=-1) for ip in range(len(self.particles))], dim=1
             )
+            if key == "integrand_sum":
+                per_particle = []
+                for ip in range(len(self.particles)):
+                    Gamma_per_proc = terms[ip].mean(dim=-2).clamp(min=self.particles[ip].eps)
+                    inv_sum = (1 / Gamma_per_proc).sum(dim=-1, keepdim=True)
+                    per_particle.append(inv_sum)
+                normalization = 1 / torch.stack(per_particle, dim=1)
 
         violation = -results["integrand"] / hubble_x
-
-        Gamma_mean = torch.mean(results["integrand_sum"], dim=-1, keepdim=True)
-        normalization = 1 / Gamma_mean.clamp(min=self.particles[0].eps)
         if self.normalize:
             violation = violation * normalization
 
