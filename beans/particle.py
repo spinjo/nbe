@@ -4,6 +4,7 @@ import math
 
 import torch
 import torch.distributions as D
+import torch.nn.functional as F
 from torch.nn import Module
 
 from beans.bessel import bessel_z2k2, bessel_zk1
@@ -396,6 +397,7 @@ class EquilibriumParticle(AbstractParticle):
 
     def fill_cache(self, x: torch.Tensor, cache: str = "default", max=50):
         self.cache[cache] = {"x": x}
+        mass = self.get_mass(cache=cache, neglect_thermal=True)
 
         if self.learn_temperature or self.learn_chemical_potential:
             inputs = self.embed_x(x)
@@ -405,13 +407,14 @@ class EquilibriumParticle(AbstractParticle):
             self.cache[cache]["temperature"] = temperature
             if self.learn_chemical_potential:
                 chem_pot = self.temperature * params[..., 1]
+                if self.is_boson:
+                    # require mu<mass for bosons to avoid Bose-Einstein condensate
+                    chem_pot = mass - F.softplus(mass - chem_pot)
                 self.cache[cache]["chem_pot"] = chem_pot
 
         temperature = self.get_temperature(cache=cache)
         chem_pot = self.get_chemical_potential(cache=cache)
-        mass = self.get_mass(cache=cache, neglect_thermal=True)
         mass_T = mass / temperature
-
         self.cache[cache]["mass_T"] = mass_T
 
         if self.is_boson:
@@ -475,10 +478,9 @@ class EquilibriumParticle(AbstractParticle):
         pressure_density *= common * temperature**4 / 3
         energy_density = 3 * pressure_density + 2 * (mass_T * temperature) ** 2 * eta_density
 
-        eta_density_bare = common * temperature**2 / 2 * torch.exp(mass_T) * bessel_zk1(mass_T)
-        self.cache[cache]["norm"] = (eta_density / eta_density_bare.clamp(min=self.tiny)).squeeze(
-            -1
-        )
+        norm_term = (weights * sqrt * pauli).sum(dim=-1, keepdim=True)
+        norm = norm_term * torch.exp(-mass_T) / bessel_zk1(mass_T).clamp(min=self.tiny)
+        self.cache[cache]["norm"] = norm.squeeze(-1)
         self.cache[cache]["eta_density"] = eta_density.squeeze(-1)
         self.cache[cache]["number_density"] = number_density.squeeze(-1)
         self.cache[cache]["energy_density"] = energy_density.squeeze(-1)
@@ -605,6 +607,6 @@ class EquilibriumParticle(AbstractParticle):
             terms = torch.exp(-self.k.unsqueeze(2) * arg.unsqueeze(1))
             f = terms.sum(dim=1)
         else:
-            f_bare = torch.exp(-arg).clamp(min=self.tiny)
-            f = f_bare / (1 + f_bare)
+            # use f_bare=exp(-arg) for fermions
+            f = torch.sigmoid(-arg)
         return f

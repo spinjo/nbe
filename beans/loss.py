@@ -15,15 +15,15 @@ class REINFORCEStudentTLoss(nn.Module):
         self.nu = nu
         self.loss_min = math.log(torch.finfo(torch.float64).eps)
 
+        self.eps = torch.finfo(torch.float64).eps
+
     def forward(
         self,
         delta: torch.Tensor,
         logprob_inner: torch.Tensor | None = None,
         logprob_outer: torch.Tensor | None = None,
-        eps: float | None = None,
         no_reduce: bool = False,
     ):
-        eps = torch.finfo(delta.dtype).eps if eps is None else eps
         assert torch.isfinite(delta).all()
         if logprob_inner is not None:
             assert torch.isfinite(logprob_inner).all()
@@ -33,7 +33,7 @@ class REINFORCEStudentTLoss(nn.Module):
         N = delta.shape[-1]
         Delta = delta.mean(dim=-1, keepdim=True)
         std = delta.std(dim=-1, keepdim=True) / math.sqrt(N)
-        std = std.clamp(min=eps)
+        std = std.clamp(min=self.eps)
 
         # loss_nll = - log prob_StudentT(Delta|mu=0,std=std,nu)
         t_sq = (Delta / std) ** 2
@@ -45,8 +45,7 @@ class REINFORCEStudentTLoss(nn.Module):
             term2 = (
                 self.nu
                 * (std**2 - Delta**2)
-                / (2 * N * std**4)
-                / (self.nu + t_sq)
+                / (2 * N * std**2 * (self.nu * std**2 + Delta**2))
                 * (delta - Delta) ** 2
             )
             reinforce_weight = term1 + term2
