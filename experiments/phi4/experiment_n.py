@@ -187,17 +187,17 @@ class Phi4NExeriment(BaseExperiment):
                 number_density = particle.get_number_density()
                 entropy_density = particle.get_entropy_density()
                 eta_density_rel = (
-                    eta_density - particle.eta_density_equi()
-                ) / particle.eta_density_equi()
+                    eta_density - particle.eta_density_boundary()
+                ) / particle.eta_density_boundary()
                 energy_density_rel = (
-                    energy_density - particle.energy_density_equi()
-                ) / particle.energy_density_equi()
+                    energy_density - particle.energy_density_boundary()
+                ) / particle.energy_density_boundary()
                 pressure_density_rel = (
-                    pressure_density - particle.pressure_density_equi()
-                ) / particle.pressure_density_equi()
+                    pressure_density - particle.pressure_density_boundary()
+                ) / particle.pressure_density_boundary()
                 number_density_rel = (
-                    number_density - particle.number_density_equi()
-                ) / particle.number_density_equi()
+                    number_density - particle.number_density_boundary()
+                ) / particle.number_density_boundary()
 
                 results_xdependence = {
                     "x": x,
@@ -312,7 +312,7 @@ class Phi4NExeriment(BaseExperiment):
 
             E_over_T = particle.get_energy(y).squeeze(0) / particle.temperature
             f_true = 1 / (E_over_T.exp() - particle.sign * 1)
-            eta_true = particle.eta_density_equi()
+            eta_true = particle.eta_density_boundary()
             C_eta = particle.get_log_C_eta(y.unsqueeze(0)).squeeze(0).exp()
             prob_true = f_true / (C_eta * eta_true)
 

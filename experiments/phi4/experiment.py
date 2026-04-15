@@ -96,21 +96,21 @@ class Phi4SingleExeriment(BaseExperiment):
 
         particle = self.particles[0]
         eta_density = (
-            particle.get_eta_density(cache="boundary") - particle.eta_density_equi(cache="boundary")
-        ) / particle.eta_density_equi(cache="boundary")
+            particle.get_eta_density(cache="boundary")
+            - particle.eta_density_boundary(cache="boundary")
+        ) / particle.eta_density_boundary(cache="boundary")
         energy_density = (
             particle.get_energy_density(cache="boundary")
-            - particle.energy_density_equi(cache="boundary")
-        ) / particle.energy_density_equi(cache="boundary")
+            - particle.energy_density_boundary(cache="boundary")
+        ) / particle.energy_density_boundary(cache="boundary")
         pressure_density = (
             particle.get_pressure_density(cache="boundary")
-            - particle.pressure_density_equi(cache="boundary")
-        ) / particle.pressure_density_equi(cache="boundary")
+            - particle.pressure_density_boundary(cache="boundary")
+        ) / particle.pressure_density_boundary(cache="boundary")
         number_density = (
             particle.get_number_density(cache="boundary")
-            - particle.number_density_equi(cache="boundary")
-        ) / particle.number_density_equi(cache="boundary")
-
+            - particle.number_density_boundary(cache="boundary")
+        ) / particle.number_density_boundary(cache="boundary")
         metrics = {
             "absdev_eta_density": eta_density.abs().mean(),
             "absdev_energy_density": energy_density.abs().mean(),
@@ -234,17 +234,17 @@ class Phi4SingleExeriment(BaseExperiment):
             number_density = particle.get_number_density()
             entropy_density = particle.get_entropy_density()
             eta_density_rel = (
-                eta_density - particle.eta_density_equi()
-            ) / particle.eta_density_equi()
+                eta_density - particle.eta_density_boundary()
+            ) / particle.eta_density_boundary()
             energy_density_rel = (
-                energy_density - particle.energy_density_equi()
-            ) / particle.energy_density_equi()
+                energy_density - particle.energy_density_boundary()
+            ) / particle.energy_density_boundary()
             pressure_density_rel = (
-                pressure_density - particle.pressure_density_equi()
-            ) / particle.pressure_density_equi()
+                pressure_density - particle.pressure_density_boundary()
+            ) / particle.pressure_density_boundary()
             number_density_rel = (
-                number_density - particle.number_density_equi()
-            ) / particle.number_density_equi()
+                number_density - particle.number_density_boundary()
+            ) / particle.number_density_boundary()
 
             # loss evaluation
             loss_nll, Delta, std, t_sq, fluid_LHS, fluid_RHS = [], [], [], [], [], []
@@ -348,7 +348,7 @@ class Phi4SingleExeriment(BaseExperiment):
 
         E_over_T = particle.get_energy(y).squeeze(0) / particle.temperature
         f_true = 1 / (E_over_T.exp() - particle.sign * 1)
-        eta_true = particle.eta_density_equi()
+        eta_true = particle.eta_density_boundary()
         C_eta = particle.get_log_C_eta(y.unsqueeze(0)).squeeze(0).exp()
         prob_true = f_true / (C_eta * eta_true)
 

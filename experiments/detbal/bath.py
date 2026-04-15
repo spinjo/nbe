@@ -124,12 +124,12 @@ class SingleParticleBath:
         return penalties
 
     def get_boundary_condition_minimal(self, cache="default"):
-        eta_ratio = self.particle.get_eta_density(cache=cache) / self.particle.eta_density_equi(
+        eta_ratio = self.particle.get_eta_density(cache=cache) / self.particle.eta_density_boundary(
             cache=cache
         )
         energy_ratio = self.particle.get_energy_density(
             cache=cache
-        ) / self.particle.energy_density_equi(cache=cache)
+        ) / self.particle.energy_density_boundary(cache=cache)
         eta_penalty = eta_ratio - 1
         energy_penalty = energy_ratio - 1
         penalties = [eta_penalty, energy_penalty]

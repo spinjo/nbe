@@ -364,15 +364,15 @@ class Bath:
     def get_boundary_condition_minimal(self, cache="boundary"):
         eta_penalties, number_penalties, pressure_penalties = [], [], []
         for particle in self.particles:
-            eta_ratio = particle.get_eta_density(cache=cache) / particle.eta_density_equi(
+            eta_ratio = particle.get_eta_density(cache=cache) / particle.eta_density_boundary(
                 cache=cache
             )
-            number_ratio = particle.get_number_density(cache=cache) / particle.number_density_equi(
+            number_ratio = particle.get_number_density(
                 cache=cache
-            )
+            ) / particle.number_density_boundary(cache=cache)
             pressure_ratio = particle.get_pressure_density(
                 cache=cache
-            ) / particle.pressure_density_equi(cache=cache)
+            ) / particle.pressure_density_boundary(cache=cache)
             eta_penalty = eta_ratio - 1
             number_penalty = number_ratio - 1
             pressure_penalty = pressure_ratio - 1

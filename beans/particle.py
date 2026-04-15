@@ -124,7 +124,7 @@ class LearnedParticle(AbstractParticle):
     ):
         super().__init__(*args, **kwargs)
         self.equilibrium_partner = EquilibriumParticle(
-            mass=0,
+            mass=self._mass,
             is_boson=self.is_boson,
             temperature=self.temperature,
             dofs=self.dofs,
@@ -144,23 +144,17 @@ class LearnedParticle(AbstractParticle):
         self.net = net(out_channels=out_channels)
         self.cache = {}
 
-    def number_density_equi(self, cache: str = "default"):
-        return self.equilibrium_partner.get_number_density(cache=cache)
+    def number_density_boundary(self, cache: str = "default"):
+        return self.equilibrium_partner.number_density_boundary(cache=cache)
 
-    def eta_density_equi(self, cache: str = "default"):
-        eta_density_equi = self.equilibrium_partner.get_eta_density(cache=cache)
-        mass_T = self.get_mass(cache=cache, neglect_thermal=True) / self.temperature
-        return eta_density_equi / (1 + mass_T)
+    def eta_density_boundary(self, cache: str = "default"):
+        return self.equilibrium_partner.eta_density_boundary(cache=cache)
 
-    def energy_density_equi(self, cache: str = "default"):
-        energy_density_equi = self.equilibrium_partner.get_energy_density(cache=cache)
-        mass_T = self.get_mass(cache=cache, neglect_thermal=True) / self.temperature
-        return energy_density_equi * (1 + mass_T)
+    def energy_density_boundary(self, cache: str = "default"):
+        return self.equilibrium_partner.energy_density_boundary(cache=cache)
 
-    def pressure_density_equi(self, cache: str = "default"):
-        pressure_density_equi = self.equilibrium_partner.get_pressure_density(cache=cache)
-        mass_T = self.get_mass(cache=cache, neglect_thermal=True) / self.temperature
-        return pressure_density_equi / (1 + mass_T)
+    def pressure_density_boundary(self, cache: str = "default"):
+        return self.equilibrium_partner.pressure_density_boundary(cache=cache)
 
     def clear_cache(self, cache=None):
         super().clear_cache(cache=cache)
@@ -180,7 +174,8 @@ class LearnedParticle(AbstractParticle):
         self.generator.fill_cache(generator_params, cache=cache)
 
         eta_correction = eta_params[..., 0].clamp(min=-max, max=max).exp()
-        eta_density = self.eta_density_equi(cache) * eta_correction
+        eta_equi = self.eta_density_boundary(cache=cache)
+        eta_density = eta_equi * eta_correction
         self.cache[cache]["eta_density"] = eta_density
 
         if not self.is_boson:
@@ -412,79 +407,98 @@ class EquilibriumParticle(AbstractParticle):
                     chem_pot = mass - F.softplus(mass - chem_pot)
                 self.cache[cache]["chem_pot"] = chem_pot
 
-        temperature = self.get_temperature(cache=cache)
-        chem_pot = self.get_chemical_potential(cache=cache)
+        mass = mass.unsqueeze(-1)
+        temperature = self.get_temperature(cache=cache).unsqueeze(-1)
+        chem_pot = self.get_chemical_potential(cache=cache).unsqueeze(-1)
         mass_T = mass / temperature
-        self.cache[cache]["mass_T"] = mass_T
+        mu_T = chem_pot / temperature
+
+        eta_density, number_density, energy_density, pressure_density = self.get_equi_moments(
+            temperature=temperature, chemical_potential=chem_pot, mass=mass
+        )
+        self.cache[cache]["eta_density"] = eta_density
+        self.cache[cache]["number_density"] = number_density
+        self.cache[cache]["energy_density"] = energy_density
+        self.cache[cache]["pressure_density"] = pressure_density
 
         if self.is_boson:
-            self.fill_cache_boson(cache=cache)
+            zk1 = bessel_zk1(self.k * mass / temperature)
+            weights_tilde = torch.exp(self.k * mu_T) / self.k**2 * zk1
+            weights = weights_tilde / weights_tilde.sum(dim=-1, keepdim=True).clamp(min=self.tiny)
+            mix = D.Categorical(weights, validate_args=False)
+            self.cache[cache]["mix"] = mix
         else:
-            self.fill_cache_fermion(cache=cache)
+            nodes, weights = get_nodes_weights(
+                self.num_laggauss, dtype=mass_T.dtype, device=mass_T.device
+            )
+            zeta = nodes.unsqueeze(0)
+            weights = weights.unsqueeze(0)
 
-    def fill_cache_boson(self, cache: str = "default"):
-        mass_T = self.cache[cache]["mass_T"].unsqueeze(-1)
-        temperature = self.get_temperature(cache=cache).unsqueeze(-1)
-        mu_T = self.get_chemical_potential(cache=cache).unsqueeze(-1) / temperature
+            sqrt = (zeta * (zeta + 2 * mass_T)).sqrt()
+            pauli = torch.sigmoid(zeta + mass_T - mu_T)
+            norm_term = (weights * sqrt * pauli).sum(dim=-1, keepdim=True)
+            norm = norm_term * torch.exp(-mass_T) / bessel_zk1(mass_T).clamp(min=self.tiny)
+            self.cache[cache]["norm"] = norm.squeeze(-1)
 
-        arg = self.k * mass_T
-        common = self.dofs * torch.exp(self.k * mu_T) / (2 * math.pi**2)
+        self.fill_cache_boundary(cache=cache)
 
-        # Use scaled Bessel products zk1 = z*K_1(z) and z2k2 = z^2*K_2(z)
-        # to avoid overflow in K_n for small z (= k * mass/T).
-        zk1 = bessel_zk1(arg)
-        z2k2 = bessel_z2k2(arg)
+    def fill_cache_boundary(self, cache: str = "default"):
+        temperature = self.temperature * torch.ones_like(self.cache[cache]["x"]).unsqueeze(-1)
+        chem_pot = self.chem_pot * torch.ones_like(self.cache[cache]["x"]).unsqueeze(-1)
+        mass = self.get_mass(cache=cache, neglect_thermal=True).unsqueeze(-1)
 
-        eta_density = temperature**2 * common / (2 * self.k**2) * zk1
-        number_density = temperature**3 * common / self.k**3 * z2k2
-        pressure_density = temperature**4 * common / self.k**4 * z2k2
-        eta_density = eta_density.sum(dim=-1, keepdim=True)
-        number_density = number_density.sum(dim=-1, keepdim=True)
-        pressure_density = pressure_density.sum(dim=-1, keepdim=True)
-        energy_density = 3 * pressure_density + 2 * (mass_T * temperature) ** 2 * eta_density
-
-        weights_tilde = torch.exp(self.k * mu_T) / self.k**2 * zk1
-        weights = weights_tilde / weights_tilde.sum(dim=-1, keepdim=True).clamp(min=self.tiny)
-        mix = D.Categorical(weights, validate_args=False)
-
-        self.cache[cache]["eta_density"] = eta_density.squeeze(-1)
-        self.cache[cache]["number_density"] = number_density.squeeze(-1)
-        self.cache[cache]["energy_density"] = energy_density.squeeze(-1)
-        self.cache[cache]["pressure_density"] = pressure_density.squeeze(-1)
-        self.cache[cache]["mix"] = mix
-
-    def fill_cache_fermion(self, cache: str = "default"):
-        mass_T = self.cache[cache]["mass_T"].unsqueeze(-1)
-        temperature = self.get_temperature(cache=cache).unsqueeze(-1)
-        mu_T = self.get_chemical_potential(cache=cache).unsqueeze(-1) / temperature
-
-        nodes, weights = get_nodes_weights(
-            self.num_laggauss, dtype=mass_T.dtype, device=mass_T.device
+        eta_density, number_density, energy_density, pressure_density = self.get_equi_moments(
+            temperature=temperature, chemical_potential=chem_pot, mass=mass
         )
-        zeta = nodes.unsqueeze(0)
-        weights = weights.unsqueeze(0)
+        self.cache[cache]["eta_density_boundary"] = eta_density
+        self.cache[cache]["number_density_boundary"] = number_density
+        self.cache[cache]["energy_density_boundary"] = energy_density
+        self.cache[cache]["pressure_density_boundary"] = pressure_density
 
-        sqrt = (zeta * (zeta + 2 * mass_T)).sqrt()
-        pauli = torch.sigmoid(zeta + mass_T - mu_T)
-        common = self.dofs / (2 * math.pi**2) * torch.exp(mu_T - mass_T)
+    def get_equi_moments(self, temperature, chemical_potential, mass):
+        mass_T = mass / temperature
+        mu_T = chemical_potential / temperature
 
-        eta_density = (weights * sqrt * pauli).sum(dim=-1, keepdim=True)
-        eta_density *= common * temperature**2 / 2
-        number_density = (weights * (zeta + mass_T) * sqrt * pauli).sum(dim=-1, keepdim=True)
-        number_density *= common * temperature**3
-        pressure_density = (weights * sqrt * zeta * (zeta + 2 * mass_T) * pauli).sum(
-            dim=-1, keepdim=True
-        )
-        pressure_density *= common * temperature**4 / 3
-        energy_density = 3 * pressure_density + 2 * (mass_T * temperature) ** 2 * eta_density
+        if self.is_boson:
+            arg = self.k * mass_T
+            common = self.dofs * torch.exp(self.k * mu_T) / (2 * math.pi**2)
 
-        norm_term = (weights * sqrt * pauli).sum(dim=-1, keepdim=True)
-        norm = norm_term * torch.exp(-mass_T) / bessel_zk1(mass_T).clamp(min=self.tiny)
-        self.cache[cache]["norm"] = norm.squeeze(-1)
-        self.cache[cache]["eta_density"] = eta_density.squeeze(-1)
-        self.cache[cache]["number_density"] = number_density.squeeze(-1)
-        self.cache[cache]["energy_density"] = energy_density.squeeze(-1)
-        self.cache[cache]["pressure_density"] = pressure_density.squeeze(-1)
+            zk1 = bessel_zk1(arg)
+            z2k2 = bessel_z2k2(arg)
+
+            eta_density = temperature**2 * common / (2 * self.k**2) * zk1
+            number_density = temperature**3 * common / self.k**3 * z2k2
+            pressure_density = temperature**4 * common / self.k**4 * z2k2
+            eta_density = eta_density.sum(dim=-1, keepdim=True)
+            number_density = number_density.sum(dim=-1, keepdim=True)
+            pressure_density = pressure_density.sum(dim=-1, keepdim=True)
+            energy_density = 3 * pressure_density + 2 * (mass_T * temperature) ** 2 * eta_density
+        else:
+            nodes, weights = get_nodes_weights(
+                self.num_laggauss, dtype=mass_T.dtype, device=mass_T.device
+            )
+            zeta = nodes.unsqueeze(0)
+            weights = weights.unsqueeze(0)
+
+            sqrt = (zeta * (zeta + 2 * mass_T)).sqrt()
+            pauli = torch.sigmoid(zeta + mass_T - mu_T)
+            common = self.dofs / (2 * math.pi**2) * torch.exp(mu_T - mass_T)
+
+            eta_density = (weights * sqrt * pauli).sum(dim=-1, keepdim=True)
+            eta_density *= common * temperature**2 / 2
+            number_density = (weights * (zeta + mass_T) * sqrt * pauli).sum(dim=-1, keepdim=True)
+            number_density *= common * temperature**3
+            pressure_density = (weights * sqrt * zeta * (zeta + 2 * mass_T) * pauli).sum(
+                dim=-1, keepdim=True
+            )
+            pressure_density *= common * temperature**4 / 3
+            energy_density = 3 * pressure_density + 2 * (mass_T * temperature) ** 2 * eta_density
+
+        eta_density = eta_density.squeeze(-1)
+        number_density = number_density.squeeze(-1)
+        energy_density = energy_density.squeeze(-1)
+        pressure_density = pressure_density.squeeze(-1)
+        return eta_density, number_density, energy_density, pressure_density
 
     def get_temperature(self, cache: str = "default"):
         if self.learn_temperature:
@@ -510,17 +524,17 @@ class EquilibriumParticle(AbstractParticle):
     def get_pressure_density(self, cache: str = "default"):
         return self.cache[cache]["pressure_density"]
 
-    def number_density_equi(self, cache: str = "default"):
-        return self.get_number_density(cache=cache)
+    def number_density_boundary(self, cache: str = "default"):
+        return self.cache[cache]["number_density_boundary"]
 
-    def eta_density_equi(self, cache: str = "default"):
-        return self.get_eta_density(cache=cache)
+    def eta_density_boundary(self, cache: str = "default"):
+        return self.cache[cache]["eta_density_boundary"]
 
-    def energy_density_equi(self, cache: str = "default"):
-        return self.get_energy_density(cache=cache)
+    def energy_density_boundary(self, cache: str = "default"):
+        return self.cache[cache]["energy_density_boundary"]
 
-    def pressure_density_equi(self, cache: str = "default"):
-        return self.get_pressure_density(cache=cache)
+    def pressure_density_boundary(self, cache: str = "default"):
+        return self.cache[cache]["pressure_density_boundary"]
 
     def get_entropy_density(self, cache: str = "default"):
         rho = self.get_energy_density(cache=cache)
@@ -534,8 +548,9 @@ class EquilibriumParticle(AbstractParticle):
         return entropy_density
 
     def sample(self, nsamples: int, cache: str = "default"):
-        mass_T = self.cache[cache]["mass_T"].unsqueeze(-1)
+        mass = self.get_mass(cache=cache).unsqueeze(-1)
         temperature = self.get_temperature(cache=cache).unsqueeze(-1)
+        mass_T = mass / temperature
         mu_T = self.get_chemical_potential(cache=cache).unsqueeze(-1) / temperature
 
         batchsize = self.cache[cache]["x"].shape[0]
