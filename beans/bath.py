@@ -141,7 +141,7 @@ class Bath:
                     per_particle.append(inv_sum)
                 normalization = 1 / torch.stack(per_particle, dim=1)
 
-        violation = df_dxs - results["integrand"] / hubble_x / (2 * energies)
+        violation = hubble_x * df_dxs - results["integrand"] / (2 * energies)
         violation = violation * importance_weights
         if self.normalize:
             violation = violation * normalization
@@ -231,7 +231,7 @@ class Bath:
                     per_particle.append(inv_sum)
                 normalization = 1 / torch.stack(per_particle, dim=1)
 
-        violation = -results["integrand"] / hubble_x
+        violation = -results["integrand"]
         if self.normalize:
             violation = violation * normalization
 
