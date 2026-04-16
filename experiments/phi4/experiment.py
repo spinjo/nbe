@@ -26,6 +26,7 @@ class Phi4SingleExeriment(BaseExperiment):
             self.cfg.particle1.learn_chemical_potential = True
             self.cfg.particles.modules[0] = self.cfg.particle1
 
+        self.cfg.particles.modules[0].scale_embed = self.cfg.approach.xsampler_s
         self.cfg.particles.modules[0].mass = self.cfg.model.mass
         self.cfg.particles.modules[0].mass0 = self.cfg.model.mass0
         self.cfg.particles.modules[0].dofs = self.cfg.model.dofs
@@ -130,9 +131,6 @@ class Phi4SingleExeriment(BaseExperiment):
             "Delta": diagnostics["Delta"].mean(),
             "Delta_abs": diagnostics["Delta"].mean().abs(),
             "t_sq": diagnostics["t_sq"].mean(),
-            "scale": particle.log_scale.exp()
-            if hasattr(particle, "log_scale")
-            else torch.tensor(1.0, device=self.device),
         }
         if not self.particles[0].is_boson:
             metrics["efficiency"] = particle.cache["default"]["norm"].mean()
@@ -442,7 +440,6 @@ class Phi4SingleExeriment(BaseExperiment):
             "Delta_abs": [],
             "std": [],
             "t_sq": [],
-            "scale": [],
         }
         if not self.particles[0].is_boson:
             metrics["efficiency"] = []

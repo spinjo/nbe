@@ -26,6 +26,7 @@ class Phi4NExeriment(BaseExperiment):
             p["mass0"] = self.cfg.model.mass0
             T = self.cfg.model.temperature_mean
             p["temperature"] = max(0, rng.gauss(T, T * self.cfg.model.temperature_std_rel))
+            p["scale_embed"] = self.cfg.approach.xsampler_s
             self.cfg.particles.modules.append(OmegaConf.create(p))
             LOGGER.info(f"Generated particle {ip} with temperature={p['temperature']:.4e}")
 

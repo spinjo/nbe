@@ -32,11 +32,8 @@ class AbstractParticle(Module):
         self.sign = 1 if is_boson else -1
         self._dofs = dofs
 
-        self.use_scale_embed = scale_embed is not None
-        if scale_embed is not None:
-            self.register_parameter(
-                "log_scale", torch.nn.Parameter(torch.tensor(math.log(scale_embed)))
-            )
+        assert scale_embed >= 0
+        self.scale = scale_embed
 
         self.eps = torch.finfo(torch.float64).eps
         self.tiny = torch.finfo(torch.float64).tiny ** 0.2  # stay away from overflow
@@ -79,13 +76,8 @@ class AbstractParticle(Module):
         self._thermal_mass_func = func
 
     def embed_x(self, x, max=20):
-        logx = x.clamp(min=math.exp(-max), max=math.exp(max)).log()
-        if not self.use_scale_embed:
-            u = logx
-        else:
-            # log-tanh compactification h(x) with dh(x)=0 at x=0/x=infty
-            scale = self.log_scale.clamp(min=-max, max=max).exp()
-            u = torch.tanh(logx / scale)
+        log10x = x.clamp(min=math.exp(-max), max=math.exp(max)).log10()
+        u = torch.erf(log10x / (2**0.5 * self.scale))
         return u.unsqueeze(-1)
 
     def get_mass(self, cache: str = "default", neglect_thermal=False):
@@ -130,7 +122,7 @@ class LearnedParticle(AbstractParticle):
             dofs=self.dofs,
             mass0=self.mass0,
             chem_pot=self.chem_pot,
-            scale_embed=None,
+            scale_embed=self.scale,
         )
         if not self.is_boson:
             self.fermion_sampling_factor = fermion_sampling_factor
