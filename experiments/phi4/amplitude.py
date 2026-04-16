@@ -57,8 +57,8 @@ def get_amp_NLO(
 
 
 def master_NLO(particle_a, particle_b, P, mu2, cache: str = "default", cfg_NLO=None):
-    ma = particle_a.get_mass(cache).unsqueeze(-1)
-    mb = particle_b.get_mass(cache).unsqueeze(-1)
+    ma = particle_a.get_mass(cache).reshape(-1, *([1] * (P.ndim - 2)))
+    mb = particle_b.get_mass(cache).reshape(-1, *([1] * (P.ndim - 2)))
     P0 = P[..., 0]
     Pabs = P[..., 1:].norm(dim=-1)
     P2 = P0**2 - Pabs**2
@@ -140,8 +140,8 @@ def master_cut1_signed(
     prefactor = 1 / (16 * torch.pi**2 * Pabs.clamp(min=eps))
     P0, Pabs = P0.unsqueeze(-1), Pabs.unsqueeze(-1)
     P2 = P0**2 - Pabs**2
-    ma = particle_a.get_mass(cache).unsqueeze(-1).unsqueeze(-1)
-    mb = particle_b.get_mass(cache).unsqueeze(-1).unsqueeze(-1)
+    ma = particle_a.get_mass(cache).reshape(-1, *([1] * P0.ndim))
+    mb = particle_b.get_mass(cache).reshape(-1, *([1] * P0.ndim))
     alpha = P2 + ma**2 - mb**2
     small_P = Pabs < guard * P0.abs()
 

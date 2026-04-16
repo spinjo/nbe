@@ -224,7 +224,8 @@ class RelativeKineticEnergyGenerator(Module):
         mass_T = self.get_mass_T(cache=cache, neglect_thermal=neglect_thermal)
 
         def g_func_kin_T(kin_T):
-            y = (kin_T * (kin_T + 2 * mass_T)).sqrt() * self.temperature
+            m = mass_T.reshape(mass_T.shape[0], *([1] * (kin_T.ndim - 1)))
+            y = (kin_T * (kin_T + 2 * m)).sqrt() * self.temperature
             return g_func_y(y)
 
         return self.generator.general_moment(g_func_kin_T, cache=cache, **kwargs)
