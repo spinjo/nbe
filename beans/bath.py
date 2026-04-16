@@ -36,6 +36,9 @@ class Bath:
         self.normalize = normalize
         self.reinforce_outer = reinforce_outer
 
+        self.tiny = self.particles[0].tiny
+        self.eps = self.particles[0].eps
+
         self.pool = (
             CUDAStreamPool(num_streams=num_streams)
             if torch.cuda.is_available()
@@ -139,7 +142,7 @@ class Bath:
                 per_particle = []
                 for ip in range(len(self.particles)):
                     iw = importance_weights[:, ip].unsqueeze(-1)
-                    Gamma_per_proc = (iw * terms[ip]).mean(dim=-2).clamp(min=self.particles[ip].eps)
+                    Gamma_per_proc = (iw * terms[ip]).mean(dim=-2).clamp(min=self.eps)
                     inv_sum = (1 / Gamma_per_proc).sum(dim=-1, keepdim=True)
                     per_particle.append(inv_sum)
                 normalization = 1 / torch.stack(per_particle, dim=1)
@@ -153,9 +156,7 @@ class Bath:
         number_densities = torch.stack(
             [p.get_number_density(cache=cache) / p.dofs for p in self.particles], dim=1
         )
-        number_densities = (
-            number_densities.unsqueeze(-1).unsqueeze(-1).clamp(min=self.particles[0].eps)
-        )
+        number_densities = number_densities.unsqueeze(-1).unsqueeze(-1).clamp(min=self.eps)
         diagnostics_dict["df_dx"] = (
             torch.mean(importance_weights * fs * df_dxs, dim=-1, keepdim=True) / number_densities
         )
@@ -233,7 +234,7 @@ class Bath:
             if key == "integrand_sum":
                 per_particle = []
                 for ip in range(len(self.particles)):
-                    Gamma_per_proc = terms[ip].mean(dim=-2).clamp(min=self.particles[ip].eps)
+                    Gamma_per_proc = terms[ip].mean(dim=-2).clamp(min=self.eps)
                     inv_sum = (1 / Gamma_per_proc).sum(dim=-1, keepdim=True)
                     per_particle.append(inv_sum)
                 normalization = 1 / torch.stack(per_particle, dim=1).unsqueeze(-2)
@@ -248,9 +249,7 @@ class Bath:
         number_densities = torch.stack(
             [p.get_number_density(cache=cache) for p in self.particles], dim=1
         )
-        number_densities = (
-            number_densities.unsqueeze(-1).unsqueeze(-1).clamp(min=self.particles[0].eps)
-        )
+        number_densities = number_densities.unsqueeze(-1).unsqueeze(-1).clamp(min=self.eps)
         diagnostics_dict["df_dx"] = torch.zeros_like(normalization)
         diagnostics_dict["1/H_x"] = 1 / hubble_x.unsqueeze(-1)
         diagnostics_dict["C"] = (
@@ -287,7 +286,7 @@ class Bath:
             drho_dx = self.get_drho_dx(ip, cache=cache)
             rho = particle.get_energy_density(cache=cache)
             pressure = particle.get_pressure_density(cache=cache)
-            LHS_term = drho_dx - (rho - 3 * pressure) / x.clamp(min=self.particles[ip].tiny)
+            LHS_term = drho_dx - (rho - 3 * pressure) / x.clamp(min=self.tiny)
             LHS_terms.append(LHS_term)
         LHS_terms = torch.stack(LHS_terms, dim=1)
         LHS_violation = LHS_terms.sum(dim=1)
@@ -308,7 +307,7 @@ class Bath:
         # d3y1 differential
         diff_y1 = y1**2 / (2 * math.pi**2)
         logprob_y1 = self.particles[ip].get_log_prob(y1, cache=cache)
-        importance_weight = diff_y1 / logprob_y1.exp().clamp(min=self.particles[ip].tiny)
+        importance_weight = diff_y1 / logprob_y1.exp().clamp(min=self.tiny)
         return importance_weight
 
     @torch.enable_grad()
@@ -416,6 +415,9 @@ class CollisionTerm(Task):
         self.idxs_in = idxs_in
         self.idxs_out = idxs_out
 
+        self.tiny = self.particles[0].tiny
+        self.eps = self.particles[0].eps
+
         self.mapping = TPropagatorMapping(integration_order=[0], invariant_power=0.7)
 
         self.results = {}
@@ -442,10 +444,10 @@ class CollisionTerm(Task):
 
     def collision_contribution(self, nsamples, y1=None, cache: str = "default"):
         p, det = self.sample_phase_space(nsamples, y1=y1, cache=cache)
-        y2 = p[..., 1, 1:].square().sum(dim=-1).clamp(min=0).sqrt()
+        y2 = p[..., 1, 1:].square().sum(dim=-1).clamp(min=self.tiny).sqrt()
         logprob_ys = self.particles[self.idxs_in[1]].get_log_prob(y2, cache=cache)
         if y1 is None:
-            y1 = p[..., 0, 1:].square().sum(dim=-1).clamp(min=0).sqrt()
+            y1 = p[..., 0, 1:].square().sum(dim=-1).clamp(min=self.tiny).sqrt()
             logprob_ys += self.particles[self.idxs_in[0]].get_log_prob(y1, cache=cache)
 
         Lambda, Lambda_pls, Lambda_mns = self.get_Lambda(p, cache=cache)
@@ -505,7 +507,7 @@ class CollisionTerm(Task):
         # boost from madspace 'z-aligned' frame back to lab frame
         p1_bcast = p1.expand_as(p2) if not sampled_y1 else p1
         _, trafo_inv = trafo_to_z_axis(p1_bcast, p2)
-        mask = (det_out < self.particles[i2].tiny).unsqueeze(-1).unsqueeze(-1).expand_as(p)
+        mask = (det_out < self.tiny).unsqueeze(-1).unsqueeze(-1).expand_as(p)
         p_lab = torch.einsum("...ij,...kj->...ki", trafo_inv, p)
         p_lab[..., 0, :] = p1_bcast  # overwrite initial states because madspace assumes mass=0
         p_lab[..., 1, :] = p2
@@ -514,11 +516,11 @@ class CollisionTerm(Task):
         # collect determinant
         diff_in2 = y2**2 / ((2 * math.pi) ** 3 * 2 * E2)
         prob_in2 = log_prob_y2.exp() * prob_angles2
-        factor_in2 = diff_in2 / prob_in2.clamp(min=self.particles[i2].tiny)
+        factor_in2 = diff_in2 / prob_in2.clamp(min=self.tiny)
         if sampled_y1:
             diff_in1 = y1**2 / ((2 * math.pi) ** 3 * 2 * E1)
             prob_in1 = log_prob_y1.exp() * prob_angles1
-            factor_in1 = diff_in1 / prob_in1.clamp(min=self.particles[i1].tiny)
+            factor_in1 = diff_in1 / prob_in1.clamp(min=self.tiny)
             factor_in = factor_in1 * factor_in2
         else:
             factor_in = factor_in2
@@ -530,8 +532,8 @@ class CollisionTerm(Task):
         i3, i4 = self.idxs_out
         idxs = self.idxs_in + self.idxs_out
 
-        ys = p[..., 1:].square().sum(dim=-1).clamp(min=0).sqrt()
-        ys = ys.clamp(min=self.particles[i1].eps).unbind(dim=-1)
+        ys = p[..., 1:].square().sum(dim=-1).clamp(min=self.tiny).sqrt()
+        ys = ys.clamp(min=self.eps).unbind(dim=-1)
         fs = [self.particles[idxs[i]].get_f(y, cache=cache) for i, y in enumerate(ys)]
         f1, f2, f3, f4 = fs
 

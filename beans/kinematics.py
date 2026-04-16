@@ -1,9 +1,11 @@
 import torch
 
 
-def get_mass(p):
+def get_mass(p, tiny=None):
+    tiny = torch.finfo(p.dtype).tiny ** 0.2 if tiny is None else tiny
+
     mass2 = p[..., 0].square() - p[..., 1:].square().sum(dim=-1)
-    mass = mass2.clamp(min=0).sqrt()
+    mass = mass2.clamp(min=tiny).sqrt()
     return mass
 
 
