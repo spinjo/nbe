@@ -323,6 +323,7 @@ class LearnedParticle(AbstractParticle):
 
             samples = torch.stack([torch.cat(xs, dim=0)[:nsamples] for xs in buffer_samples], dim=0)
 
+        samples = samples.detach()
         log_probs = self.get_log_prob(samples, cache=cache)
         return samples, log_probs
 
@@ -442,6 +443,8 @@ class EquilibriumParticle(AbstractParticle):
             zk1 = bessel_zk1(self.k * mass / temperature)
             weights_tilde = torch.exp(self.k * mu_T) / self.k**2 * zk1
             weights = weights_tilde / weights_tilde.sum(dim=-1, keepdim=True).clamp(min=self.tiny)
+            weights = weights.clamp(min=self.tiny)
+            weights = weights / weights.sum(dim=-1, keepdim=True)
             mix = D.Categorical(weights, validate_args=False)
             self.cache[cache]["mix"] = mix
         else:
@@ -582,6 +585,14 @@ class EquilibriumParticle(AbstractParticle):
         batchsize = self.cache[cache]["x"].shape[0]
         device = self.cache[cache]["x"].device
         dtype = self.cache[cache]["x"].dtype
+        gamma_2 = D.Gamma(
+            torch.tensor(2.0, device=device, dtype=dtype),
+            torch.tensor(1.0, device=device, dtype=dtype),
+        )
+        gamma_32 = D.Gamma(
+            torch.tensor(1.5, device=device, dtype=dtype),
+            torch.tensor(1.0, device=device, dtype=dtype),
+        )
 
         buffer_samples = [[] for _ in range(batchsize)]
         while min([sum([s.shape[0] for s in xs]) for xs in buffer_samples]) < nsamples:
@@ -601,14 +612,6 @@ class EquilibriumParticle(AbstractParticle):
             sqrt_piarg2 = (math.pi * arg / 2).clamp(min=0).sqrt()
             sigma = sqrt_piarg2 / (1 + sqrt_piarg2)
             use_32 = torch.rand(batchsize, n_try, device=device) < sigma
-            gamma_2 = D.Gamma(
-                torch.tensor(2.0, device=device, dtype=dtype),
-                torch.tensor(1.0, device=device, dtype=dtype),
-            )
-            gamma_32 = D.Gamma(
-                torch.tensor(1.5, device=device, dtype=dtype),
-                torch.tensor(1.0, device=device, dtype=dtype),
-            )
             zeta = torch.where(
                 use_32, gamma_32.sample((batchsize, n_try)), gamma_2.sample((batchsize, n_try))
             )
@@ -628,6 +631,7 @@ class EquilibriumParticle(AbstractParticle):
                 buffer_samples[i].append(y[i][accept[i]])
 
         samples = torch.stack([torch.cat(xs, dim=0)[:nsamples] for xs in buffer_samples], dim=0)
+        samples = samples.detach()
         log_probs = self.get_log_prob(samples, cache=cache)
         return samples, log_probs
 

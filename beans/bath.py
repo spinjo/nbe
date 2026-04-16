@@ -324,17 +324,21 @@ class Bath:
         self.fill_cache(x, cache=f"df/dx_{ip}")
 
         f = particle.get_f(y1, cache=f"df/dx_{ip}")
+
         n_y1 = y1.shape[-1]
         grad_outputs = torch.eye(n_y1, dtype=f.dtype, device=f.device)
         grad_outputs = grad_outputs[:, None, :].expand(n_y1, *f.shape)
-        df_dx = torch.autograd.grad(
-            outputs=f,
-            inputs=x,
-            grad_outputs=grad_outputs,
-            is_grads_batched=True,
-            create_graph=True,
-            retain_graph=True,
-        )[0]
+
+        def vjp_fn(go):
+            return torch.autograd.grad(
+                outputs=f,
+                inputs=x,
+                grad_outputs=go,
+                create_graph=True,
+                retain_graph=True,
+            )[0]
+
+        df_dx = torch.vmap(vjp_fn)(grad_outputs)
         df_dx = df_dx.transpose(0, 1)
         return df_dx
 

@@ -1,25 +1,71 @@
 import torch
 
-# Identities used below:
-#   K_1'(z) = -K_0(z) - (1/z) K_1(z)   =>  d/dz [z K_1(z)] = -z K_0(z)
-#   K_2(z)  = K_0(z) + (2/z) K_1(z)     =>  z^2 K_2(z) = z^2 K_0(z) + 2 z K_1(z)
-#                                         =>  d/dz [z^2 K_2(z)] = -z^2 K_1(z)
+# torch.special.modified_bessel_k{0,1} are non_differentiable upstream, so we
+# wrap them in autograd.Functions. Backwards call the autograd-tracked wrappers
+# below (not the raw ops) so higher-order derivatives compose. generate_vmap_rule
+# enables compatibility with vmap / is_grads_batched=True.
+#
+# Identities:
+#   K_0'(z) = -K_1(z)
+#   K_1'(z) = -K_0(z) - (1/z) K_1(z)
+#   d/dz [z K_1(z)] = -z K_0(z)
+#   d/dz [z^2 K_2(z)] = -z^2 K_1(z),  with z^2 K_2(z) = z^2 K_0(z) + 2 z K_1(z)
+
+
+class BesselK0(torch.autograd.Function):
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(z):
+        return torch.special.modified_bessel_k0(z)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        (z,) = inputs
+        ctx.save_for_backward(z)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (z,) = ctx.saved_tensors
+        return -grad_output * bessel_k1(z)
+
+
+class BesselK1(torch.autograd.Function):
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(z):
+        return torch.special.modified_bessel_k1(z)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        (z,) = inputs
+        ctx.save_for_backward(z)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (z,) = ctx.saved_tensors
+        return -grad_output * (bessel_k0(z) + bessel_k1(z) / z)
 
 
 class BesselZK1(torch.autograd.Function):
     """z * K_1(z) — numerically stable as z -> 0 (approaches 1)."""
 
+    generate_vmap_rule = True
+
     @staticmethod
-    def forward(ctx, z):
-        k0 = torch.special.modified_bessel_k0(z)
-        k1 = torch.special.modified_bessel_k1(z)
-        ctx.save_for_backward(z, k0)
-        return z * k1
+    def forward(z):
+        return z * torch.special.modified_bessel_k1(z)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        (z,) = inputs
+        ctx.save_for_backward(z)
 
     @staticmethod
     def backward(ctx, grad_output):
-        z, k0 = ctx.saved_tensors
-        return -grad_output * z * k0
+        (z,) = ctx.saved_tensors
+        return -grad_output * z * bessel_k0(z)
 
 
 class BesselZ2K2(torch.autograd.Function):
@@ -29,18 +75,33 @@ class BesselZ2K2(torch.autograd.Function):
     which overflows for small z.
     """
 
+    generate_vmap_rule = True
+
     @staticmethod
-    def forward(ctx, z):
+    def forward(z):
         k0 = torch.special.modified_bessel_k0(z)
         k1 = torch.special.modified_bessel_k1(z)
-        zk1 = z * k1
-        ctx.save_for_backward(z, zk1)
-        return z * z * k0 + 2 * zk1
+        return z * z * k0 + 2 * z * k1
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        (z,) = inputs
+        ctx.save_for_backward(z)
 
     @staticmethod
     def backward(ctx, grad_output):
-        z, zk1 = ctx.saved_tensors
-        return -grad_output * z * zk1
+        (z,) = ctx.saved_tensors
+        return -grad_output * z * bessel_zk1(z)
+
+
+def bessel_k0(z):
+    """K_0(z) with autograd support."""
+    return BesselK0.apply(z)
+
+
+def bessel_k1(z):
+    """K_1(z) with autograd support."""
+    return BesselK1.apply(z)
 
 
 def bessel_zk1(z):
