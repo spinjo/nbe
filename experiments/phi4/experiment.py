@@ -15,7 +15,7 @@ from experiments.phi4.plots import get_z_test, plotter
 from experiments.utils import least_squares_linear_fit
 
 
-class Phi4SingleExeriment(BaseExperiment):
+class Phi4SingleExperiment(BaseExperiment):
     def init_physics_pre(self):
         assert self.cfg.approach.mode in ["boltzmann", "detbal", "detbal2"], (
             f"Unknown mode: {self.cfg.approach.mode}"
@@ -26,7 +26,7 @@ class Phi4SingleExeriment(BaseExperiment):
             self.cfg.particle1.learn_chemical_potential = True
             self.cfg.particles.modules[0] = self.cfg.particle1
 
-        self.cfg.particles.modules[0].scale_embed = self.cfg.approach.xsampler_s
+        self.cfg.particles.modules[0].scale = self.cfg.approach.scale
         self.cfg.particles.modules[0].mass = self.cfg.model.mass
         self.cfg.particles.modules[0].mass0 = self.cfg.model.mass0
         self.cfg.particles.modules[0].dofs = self.cfg.model.dofs
@@ -34,7 +34,7 @@ class Phi4SingleExeriment(BaseExperiment):
 
     def init_physics_post(self):
         self.xsampler = LogNormal(
-            x0=self.cfg.model.mass0, s=self.cfg.approach.xsampler_s, device=self.device
+            x0=self.cfg.model.mass0, s=self.cfg.approach.scale, device=self.device
         )
         self.xsampler_boundary = Deterministic(x0=0.0, device=self.device)
 
@@ -161,9 +161,8 @@ class Phi4SingleExeriment(BaseExperiment):
                 x_boundary = self.xsampler_boundary.sample((1,))
                 self._eval_fixed_x("boundary", x_boundary)
 
-            x_shape = self.xsampler_boundary.sample((1,))
             for x in self.cfg.evaluation.x_points:
-                x_tensor = x * torch.ones_like(x_shape)
+                x_tensor = torch.full((1,), x)
                 self._eval_fixed_x(f"x={x}", x_tensor)
 
     def _eval_print(self):

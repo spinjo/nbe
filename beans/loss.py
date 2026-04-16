@@ -13,9 +13,9 @@ class REINFORCEStudentTLoss(nn.Module):
     def __init__(self, nu: float = 50):
         super().__init__()
         self.nu = nu
-        self.loss_min = math.log(torch.finfo(torch.float64).eps)
+        self.loss_min = math.log(torch.finfo(torch.get_default_dtype()).eps)
 
-        self.eps = torch.finfo(torch.float64).eps
+        self.eps = torch.finfo(torch.get_default_dtype()).eps
 
     def forward(
         self,

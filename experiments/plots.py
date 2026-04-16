@@ -10,15 +10,12 @@ def plot_training_metric(
     labels = [None for _ in range(len(metrics))] if labels is None else labels
     assert len(metrics) == len(labels)
     fig, ax = plt.subplots()
+    max_len = max((len(m) for m in metrics if len(m) > 0), default=0)
     for metric, label in zip(metrics, labels, strict=True):
-        iterations = range(1, len(metrics) + 1)
-        if len(metric) == len(iterations):
-            its = iterations
-        elif len(metric) > 0:
-            frac = max(len(m) for m in metrics) / len(metric)
-            its = np.arange(1, len(metric) + 1) * frac
-        else:
+        if len(metric) == 0:
             continue
+        frac = max_len / len(metric)
+        its = np.arange(1, len(metric) + 1) * frac
         metric = np.where(np.isfinite(metric), metric, np.nan)
         ax.plot(its, metric, label=label)
 

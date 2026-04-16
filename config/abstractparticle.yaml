@@ -3,7 +3,7 @@ mass: 0.0
 mass0: 1.0
 dofs: 1
 temperature: 1
-scale_embed: 2
+scale: 1
 
 net:
  _target_: beans.mlp.MLP

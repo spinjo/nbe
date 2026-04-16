@@ -16,7 +16,7 @@ from experiments.phi4.plots_n import get_z_test, plotter
 from experiments.utils import least_squares_linear_fit
 
 
-class Phi4NExeriment(BaseExperiment):
+class Phi4NExperiment(BaseExperiment):
     def init_physics_pre(self):
         rng = random.Random(self.cfg.model.seed)
         for ip in range(self.cfg.model.num_particles):
@@ -26,13 +26,13 @@ class Phi4NExeriment(BaseExperiment):
             p["mass0"] = self.cfg.model.mass0
             T = self.cfg.model.temperature_mean
             p["temperature"] = max(0, rng.gauss(T, T * self.cfg.model.temperature_std_rel))
-            p["scale_embed"] = self.cfg.approach.xsampler_s
+            p["scale"] = self.cfg.approach.scale
             self.cfg.particles.modules.append(OmegaConf.create(p))
             LOGGER.info(f"Generated particle {ip} with temperature={p['temperature']:.4e}")
 
     def init_physics_post(self):
         self.xsampler = LogNormal(
-            x0=self.cfg.model.mass0, s=self.cfg.approach.xsampler_s, device=self.device
+            x0=self.cfg.model.mass0, s=self.cfg.approach.scale, device=self.device
         )
         self.xsampler_boundary = Deterministic(x0=0.0, device=self.device)
 
@@ -123,9 +123,8 @@ class Phi4NExeriment(BaseExperiment):
             x_boundary = self.xsampler_boundary.sample((1,))
             self._eval_fixed_x("boundary", x_boundary)
 
-            x_shape = self.xsampler_boundary.sample((1,))
             for x in self.cfg.evaluation.x_points:
-                x_tensor = x * torch.ones_like(x_shape)
+                x_tensor = torch.full((1,), x)
                 self._eval_fixed_x(f"x={x}", x_tensor)
 
     def _eval_xdependence(self):

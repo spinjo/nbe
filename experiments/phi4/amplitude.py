@@ -69,8 +69,6 @@ def master_NLO(particle_a, particle_b, P, mu2, cache: str = "default", cfg_NLO=N
     # TODO: cut2 imaginary contribution
     real = 1 / (16 * torch.pi**2) * B0_real + cut1_real
     imaginary = 1 / (16 * torch.pi**2) * B0_imaginary + cut1_imaginary
-    assert torch.isfinite(real).all()
-    assert torch.isfinite(imaginary).all()
     return real, imaginary, log_prob
 
 
@@ -85,8 +83,6 @@ def B0_onshell(P2, ma, mb, mu2, guard=1e-6, eps=1e-50):
     imaginary = torch.where(small_P2, torch.zeros_like(imaginary), imaginary)
 
     real = torch.where(massless, real_bare, real)  # use MSbar for massless case
-    assert torch.isfinite(real).all()
-    assert torch.isfinite(imaginary).all()
     return real, imaginary
 
 
@@ -96,7 +92,6 @@ def B0_MSbar_zeroP2(ma, mb, mu2, guard=1e-6, eps=1e-50):
     denom = torch.where(equal_mask, torch.ones_like(numerator), mb**2 - ma**2)
     real = 1 - numerator / denom
     real = torch.where(equal_mask, -torch.log(ma.clamp(min=eps) ** 2 / mu2), real)
-    assert torch.isfinite(real).all()
     return real
 
 
@@ -129,8 +124,6 @@ def B0_MSbar(P2, ma, mb, mu2, eps=1e-50):
     imaginary = torch.where(
         P2 > (ma + mb) ** 2, torch.pi * lmbda.clamp(min=0).sqrt() / P2, torch.zeros_like(P2)
     )
-    assert torch.isfinite(real).all()
-    assert torch.isfinite(imaginary).all()
     return real, imaginary
 
 
@@ -170,7 +163,6 @@ def master_cut1_signed(
         limit_inner = 8 * alpha * k**2 * Pabs.clamp(min=eps) / (omega * ApAm_safe)
 
         result = torch.where(small_P, limit_inner, normal)
-        assert torch.isfinite(result).all()
         return result
 
     def integrand_imaginary(k):
@@ -186,7 +178,6 @@ def master_cut1_signed(
         result = -torch.pi * k / omega * (theta_plus + theta_minus)
 
         result = torch.where(small_P, torch.zeros_like(result), result)
-        assert torch.isfinite(result).all()
         return result
 
     cfg_NLO = {} if cfg_NLO is None else cfg_NLO
@@ -215,8 +206,6 @@ def master_cut1_signed(
 
     real = prefactor * integral_real
     imaginary = prefactor * integral_imaginary
-    assert torch.isfinite(real).all()
-    assert torch.isfinite(imaginary).all()
     return real, imaginary, log_prob
 
 

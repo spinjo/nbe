@@ -167,15 +167,13 @@ class RelativeKineticEnergyGenerator(Module):
     def fill_cache(self, *args, cache: str = "default", **kwargs):
         self.generator.fill_cache(*args, cache=cache, **kwargs)
 
-    def get_mass_T(self, cache: str = "default", neglect_thermal: bool = False):
+    def get_mass_T(self, cache: str = "default"):
         if not self.local_cache.get(cache):
-            mass = self.get_mass(cache=cache, neglect_thermal=neglect_thermal)
+            mass = self.get_mass(cache=cache)
             mass_T = mass.unsqueeze(-1) / self.temperature
-            if not neglect_thermal:
-                self.local_cache[cache] = {"mass_T": mass_T}
-        else:
-            mass_T = self.local_cache[cache]["mass_T"]
-        return mass_T
+            self.local_cache[cache] = {"mass_T": mass_T}
+
+        return self.local_cache[cache]["mass_T"]
 
     def clear_cache(self, cache: str | None = None):
         if cache is None:
@@ -185,10 +183,8 @@ class RelativeKineticEnergyGenerator(Module):
 
         self.generator.clear_cache(cache=cache)
 
-    def log_prob(
-        self, y: torch.Tensor, cache: str = "default", neglect_thermal: bool = False, **kwargs
-    ):
-        mass_T = self.get_mass_T(cache=cache, neglect_thermal=neglect_thermal)
+    def log_prob(self, y: torch.Tensor, cache: str = "default", **kwargs):
+        mass_T = self.get_mass_T(cache=cache)
         mass_T = mass_T.reshape(mass_T.shape[0], *([1] * (y.ndim - 1)))
 
         y = y.clamp(min=self.generator.y_min)
@@ -200,28 +196,24 @@ class RelativeKineticEnergyGenerator(Module):
         log_prob_y = log_prob_y_T - math.log(self.temperature)
         return log_prob_y
 
-    def sample(
-        self, nsamples: int, cache: str = "default", neglect_thermal: bool = False, **kwargs
-    ):
-        mass_T = self.get_mass_T(cache=cache, neglect_thermal=neglect_thermal)
+    def sample(self, nsamples: int, cache: str = "default", **kwargs):
+        mass_T = self.get_mass_T(cache=cache)
 
         kin_T = self.generator.sample(nsamples, cache=cache, **kwargs)
         y_T = (kin_T * (kin_T + 2 * mass_T)).sqrt()
         y = y_T * self.temperature
         return y
 
-    def square_moment(self, cache: str = "default", neglect_thermal: bool = False, **kwargs):
-        mass_T = self.get_mass_T(cache=cache, neglect_thermal=neglect_thermal)
+    def square_moment(self, cache: str = "default", **kwargs):
+        mass_T = self.get_mass_T(cache=cache)
 
         term1 = self.generator.power_moment(2, cache=cache, **kwargs)
         term2 = 2 * mass_T.squeeze(dim=-1) * self.generator.power_moment(1, cache=cache, **kwargs)
         moment = self.temperature**2 * (term1 + term2)
         return moment
 
-    def general_moment(
-        self, g_func_y: callable, cache: str = "default", neglect_thermal: bool = False, **kwargs
-    ):
-        mass_T = self.get_mass_T(cache=cache, neglect_thermal=neglect_thermal)
+    def general_moment(self, g_func_y: callable, cache: str = "default", **kwargs):
+        mass_T = self.get_mass_T(cache=cache)
 
         def g_func_kin_T(kin_T):
             m = mass_T.reshape(mass_T.shape[0], *([1] * (kin_T.ndim - 1)))

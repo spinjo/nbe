@@ -2,7 +2,6 @@ _target_: beans.particle.EquilibriumParticle
 
 learn_temperature: false
 learn_chemical_potential: false
-scale_embed: 2
 
 fermion_sampling_factor: 2
 rejection_sampling_factor: 2

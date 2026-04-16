@@ -21,7 +21,7 @@ class AbstractParticle(Module):
         dofs: int = 1,
         mass0: float = 1.0,
         chem_pot: float = 0.0,
-        scale_embed: float = 1,
+        scale: float = 1,
     ):
         super().__init__()
         self._mass = mass
@@ -32,11 +32,11 @@ class AbstractParticle(Module):
         self.sign = 1 if is_boson else -1
         self._dofs = dofs
 
-        assert scale_embed >= 0
-        self.scale = scale_embed
+        assert scale >= 0
+        self.scale = scale
 
-        self.eps = torch.finfo(torch.float64).eps
-        self.tiny = torch.finfo(torch.float64).tiny ** 0.2  # stay away from overflow
+        self.eps = torch.finfo(torch.get_default_dtype()).eps
+        self.tiny = torch.finfo(torch.get_default_dtype()).tiny ** 0.2  # stay away from overflow
         self.y_min = self.eps
 
         def no_thermal_mass(cache: str = "default"):
@@ -88,8 +88,8 @@ class AbstractParticle(Module):
         effective_mass = (vacuum_mass**2 + thermal_mass**2).clamp(min=self.tiny).sqrt()
         return effective_mass
 
-    def get_energy(self, y: torch.Tensor, cache: str = "default", neglect_thermal=False):
-        mass = self.get_mass(cache=cache, neglect_thermal=neglect_thermal)
+    def get_energy(self, y: torch.Tensor, cache: str = "default"):
+        mass = self.get_mass(cache=cache)
         mass = mass.reshape(mass.shape[0], *([1] * (y.ndim - 1)))
         energy = (y**2 + mass**2).clamp(min=self.tiny).sqrt()
         return energy
@@ -123,7 +123,7 @@ class LearnedParticle(AbstractParticle):
             dofs=self.dofs,
             mass0=self.mass0,
             chem_pot=self.chem_pot,
-            scale_embed=self.scale,
+            scale=self.scale,
         )
         if not self.is_boson:
             self.fermion_sampling_factor = fermion_sampling_factor
@@ -394,6 +394,11 @@ class EquilibriumParticle(AbstractParticle):
         self.learn_temperature = True if learn_chemical_potential else learn_temperature
         self.learn_chemical_potential = learn_chemical_potential
 
+        self.register_buffer("_gamma_2_conc", torch.tensor(2.0))
+        self.register_buffer("_gamma_2_rate", torch.tensor(1.0))
+        self.register_buffer("_gamma_32_conc", torch.tensor(1.5))
+        self.register_buffer("_gamma_32_rate", torch.tensor(1.0))
+
         if self.is_boson:
             k = torch.arange(1, n_dist + 1).double().unsqueeze(0)
             self.register_buffer("k", k)
@@ -585,14 +590,9 @@ class EquilibriumParticle(AbstractParticle):
         batchsize = self.cache[cache]["x"].shape[0]
         device = self.cache[cache]["x"].device
         dtype = self.cache[cache]["x"].dtype
-        gamma_2 = D.Gamma(
-            torch.tensor(2.0, device=device, dtype=dtype),
-            torch.tensor(1.0, device=device, dtype=dtype),
-        )
-        gamma_32 = D.Gamma(
-            torch.tensor(1.5, device=device, dtype=dtype),
-            torch.tensor(1.0, device=device, dtype=dtype),
-        )
+
+        gamma_2 = D.Gamma(self._gamma_2_conc, self._gamma_2_rate)
+        gamma_32 = D.Gamma(self._gamma_32_conc, self._gamma_32_rate)
 
         buffer_samples = [[] for _ in range(batchsize)]
         while min([sum([s.shape[0] for s in xs]) for xs in buffer_samples]) < nsamples:
@@ -613,7 +613,9 @@ class EquilibriumParticle(AbstractParticle):
             sigma = sqrt_piarg2 / (1 + sqrt_piarg2)
             use_32 = torch.rand(batchsize, n_try, device=device) < sigma
             zeta = torch.where(
-                use_32, gamma_32.sample((batchsize, n_try)), gamma_2.sample((batchsize, n_try))
+                use_32,
+                gamma_32.sample((batchsize, n_try)),
+                gamma_2.sample((batchsize, n_try)),
             )
 
             # rejection steps: envelope for both; extra pauli step for fermions

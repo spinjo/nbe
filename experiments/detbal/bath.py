@@ -51,7 +51,7 @@ class SingleParticleBath:
         p1 = torch.stack([E1, *spherical_to_cartesian(y1, phi1, theta1)], dim=-1)
         p2 = torch.stack([E2, *spherical_to_cartesian(y2, phi2, theta2)], dim=-1)
 
-        # generate final state (in madevent7 'z-aligned' frame)
+        # generate final state (in madspace 'z-aligned' frame)
         e_cm = get_mass(p1 + p2)
         masses = [self.particle.get_mass().unsqueeze(-1).expand(*e_cm.shape)] * 2
         r1, r2 = torch.rand((*e_cm.shape, 2), device=y1.device).unbind(dim=-1)
@@ -60,12 +60,12 @@ class SingleParticleBath:
         p, det_out = self._madspace_map(inputs, y1.device)
         p = p.view(y1.shape[0], nsamples, 4, 4)
         det_out = det_out.view(p.shape[0], nsamples)
-        det_out *= (2 * math.pi) ** -2  # madevent7 convention
+        det_out *= (2 * math.pi) ** -2  # madspace convention
 
-        # boost from madevent7 'z-aligned' frame back to lab frame
+        # boost from madspace 'z-aligned' frame back to lab frame
         _, trafo_inv = trafo_to_z_axis(p1, p2)
         p_lab = torch.einsum("...ij,...kj->...ki", trafo_inv, p)
-        p_lab[..., 0, :] = p1  # overwrite initial states because madevent7 assumes mass=0
+        p_lab[..., 0, :] = p1  # overwrite initial states because madspace assumes mass=0
         p_lab[..., 1, :] = p2
 
         # collect determinant

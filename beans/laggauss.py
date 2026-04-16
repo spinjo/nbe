@@ -5,7 +5,8 @@ _CACHE = {}
 
 
 def get_nodes_weights(num: int, dtype=torch.float64, device=None):
-    if num not in _CACHE:
+    key = (num, dtype, torch.device(device) if device is not None else None)
+    if key not in _CACHE:
         assert num <= 186, f"num_laggauss={num}>186 not supported"
         nodes, weights = _np_laggauss(num)
         nodes = torch.tensor(nodes)
@@ -17,9 +18,6 @@ def get_nodes_weights(num: int, dtype=torch.float64, device=None):
         assert torch.isfinite(nodes).all() and torch.isfinite(weights).all(), (
             f"Gauss-Laguerre nodes+weights are non-finite for num_laggauss={num}"
         )
-        _CACHE[num] = (nodes, weights)
-    nodes, weights = _CACHE[num]
-    if device is not None or dtype is not None:
-        nodes = nodes.to(dtype=dtype, device=device)
-        weights = weights.to(dtype=dtype, device=device)
+        _CACHE[key] = (nodes, weights)
+    nodes, weights = _CACHE[key]
     return nodes, weights
