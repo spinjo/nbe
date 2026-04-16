@@ -79,6 +79,7 @@ class REINFORCEStudentTLoss(nn.Module):
         else:
             reinforce_outer = torch.zeros_like(loss_nll)
 
+        ncrit = estimate_ncrit(loss_nll)["ncrit"]
         loss_full = loss_nll + reinforce_inner + reinforce_outer
         assert torch.isfinite(loss_full).all()
         if not no_reduce:
@@ -94,8 +95,33 @@ class REINFORCEStudentTLoss(nn.Module):
             "Delta": Delta,
             "std": std,
             "t_sq": t_sq,
+            "ncrit": ncrit,
         }
         return loss_full, diagnostics
+
+
+def estimate_ncrit(loss_nll: torch.Tensor):
+    """Critical N_y1 above which the LOO baseline beats the batch baseline
+    for the outer REINFORCE term, at fixed total outer-sample budget."""
+    L = loss_nll.squeeze(-1)
+    N_y1 = L.shape[-1]
+    if N_y1 == 1:
+        return {
+            "sigma2": torch.tensor(float("nan")),
+            "omega2": torch.tensor(float("nan")),
+            "ncrit": torch.tensor(float("nan")),
+        }
+
+    sigma2 = L.var(dim=-1, correction=1).mean(dim=0)
+
+    group_means = L.mean(dim=-1)
+    omega2_raw = group_means.var(dim=0, correction=1)
+    omega2 = (omega2_raw - sigma2 / N_y1).clamp(min=0.0)
+
+    eps = torch.finfo(L.dtype).eps
+    ncrit = 1.0 + sigma2 / omega2.clamp(min=eps)
+
+    return {"sigma2": sigma2, "omega2": omega2, "ncrit": ncrit}
 
 
 class BoundaryLoss(nn.MSELoss):

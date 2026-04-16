@@ -49,6 +49,7 @@ model:
 training:
  batchsize: 100
  nsamples: 2000
+ nsamples_y1: 1
 
 particles:
  _target_: torch.nn.ModuleList

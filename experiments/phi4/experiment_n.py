@@ -106,6 +106,9 @@ class Phi4NExperiment(BaseExperiment):
             "std": diagnostics["std"].mean(),
             "t_sq": diagnostics["t_sq"].mean(),
         }
+        if self.cfg.training.nsamples_y1 > 1:
+            metrics["n_y1sampling-wins_min"] = diagnostics["ncrit"].min()
+            metrics["n_y1sampling-wins_max"] = diagnostics["ncrit"].max()
         self.bath.clear_cache()
         return loss, loss_simple, metrics
 
@@ -405,4 +408,7 @@ class Phi4NExperiment(BaseExperiment):
             "std": [],
             "t_sq": [],
         }
+        if self.cfg.training.nsamples_y1 > 1:
+            metrics["n_y1sampling-wins_min"] = []
+            metrics["n_y1sampling-wins_max"] = []
         return metrics

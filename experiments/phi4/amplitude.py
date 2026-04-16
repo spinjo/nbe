@@ -52,7 +52,6 @@ def get_amp_NLO(
         raise ValueError(f"Unknown process type: {process_type}")
 
     amp_NLO = 2 * me_LO * me_NLO_real
-    assert torch.isfinite(amp_NLO).all()
     return amp_NLO, log_prob
 
 

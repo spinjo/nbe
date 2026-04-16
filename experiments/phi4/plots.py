@@ -49,6 +49,8 @@ def plotter(cfg, plot_path, plot_dict):
                         "absdev_pressure_density",
                         "absdev_energy_density",
                         "t_sq",
+                        "n_y1sampling-wins_min",
+                        "n_y1sampling-wins_max",
                     ],
                 )
 

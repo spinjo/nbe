@@ -45,6 +45,8 @@ def plotter(cfg, plot_path, plot_dict):
                         "Delta_abs",
                         "std",
                         "t_sq",
+                        "n_y1sampling-wins_min",
+                        "n_y1sampling-wins_max",
                     ],
                 )
 

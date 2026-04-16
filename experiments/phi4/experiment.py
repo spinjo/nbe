@@ -136,6 +136,9 @@ class Phi4SingleExperiment(BaseExperiment):
         }
         if not self.particles[0].is_boson:
             metrics["efficiency"] = particle.cache["default"]["norm"].mean()
+        if self.cfg.training.nsamples_y1 > 1:
+            metrics["n_y1sampling-wins_min"] = diagnostics["ncrit"].min()
+            metrics["n_y1sampling-wins_max"] = diagnostics["ncrit"].max()
         for i in range(len(self.boundary_fn.lambdas)):
             metrics[f"lambda_{i}"] = self.boundary_fn.lambdas[i]
         std = diagnostics["std"]
@@ -450,4 +453,7 @@ class Phi4SingleExperiment(BaseExperiment):
             metrics["efficiency"] = []
         for i in range(len(self.boundary_fn.lambdas)):
             metrics[f"lambda_{i}"] = []
+        if self.cfg.training.nsamples_y1 > 1:
+            metrics["n_y1sampling-wins_min"] = []
+            metrics["n_y1sampling-wins_max"] = []
         return metrics
