@@ -10,6 +10,7 @@ net:
  _partial_: true
  in_channels: 1
  out_channels: null
+ activation: tanh
 
  hidden_channels: 128
  hidden_layers: 5
