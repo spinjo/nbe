@@ -264,6 +264,26 @@ class LearnedParticle(AbstractParticle):
         self.cache[cache]["number_density"] = number_density
         return number_density
 
+    def get_Fdeg(self, cache: str = "default"):
+        if "Fdeg" in self.cache[cache]:
+            return self.cache[cache]["Fdeg"]
+
+        def g_func(y):
+            moment = 2 * self.get_energy(y, cache=cache)
+            stat_factor = 1 + self.sign * self.get_f(y, cache=cache)
+            moment *= stat_factor
+            if not self.is_boson:
+                f_bare = self._get_f_bare(y, cache=cache)
+                moment *= 1 / (1 + f_bare)
+            return moment
+
+        eta_density_bare = self._get_eta_density_bare(cache=cache)
+        number_density = self.get_number_density(cache=cache)
+        Fdeg_moment = self.generator.general_moment(g_func, cache=cache)
+        Fdeg = Fdeg_moment * eta_density_bare / number_density.clamp(min=self.tiny)
+        self.cache[cache]["Fdeg"] = Fdeg
+        return Fdeg
+
     def get_entropy_density(self, cache: str = "default"):
         if "entropy_density" in self.cache[cache]:
             return self.cache[cache]["entropy_density"]
@@ -409,13 +429,14 @@ class EquilibriumParticle(AbstractParticle):
         mass_T = mass / temperature
         mu_T = chem_pot / temperature
 
-        eta_density, number_density, energy_density, pressure_density = self.get_equi_moments(
-            temperature=temperature, chemical_potential=chem_pot, mass=mass
+        eta_density, number_density, energy_density, pressure_density, f2_moment = (
+            self.get_equi_moments(temperature=temperature, chemical_potential=chem_pot, mass=mass)
         )
         self.cache[cache]["eta_density"] = eta_density
         self.cache[cache]["number_density"] = number_density
         self.cache[cache]["energy_density"] = energy_density
         self.cache[cache]["pressure_density"] = pressure_density
+        self.cache[cache]["Fdeg"] = 1 + self.sign * f2_moment / number_density.clamp(min=self.tiny)
 
         if self.is_boson:
             zk1 = bessel_zk1(self.k * mass / temperature)
@@ -443,7 +464,7 @@ class EquilibriumParticle(AbstractParticle):
         chem_pot = self.chem_pot * torch.ones_like(self.cache[cache]["x"]).unsqueeze(-1)
         mass = self.get_mass(cache=cache, neglect_thermal=True).unsqueeze(-1)
 
-        eta_density, number_density, energy_density, pressure_density = self.get_equi_moments(
+        eta_density, number_density, energy_density, pressure_density, _ = self.get_equi_moments(
             temperature=temperature, chemical_potential=chem_pot, mass=mass
         )
         self.cache[cache]["eta_density_boundary"] = eta_density
@@ -466,6 +487,7 @@ class EquilibriumParticle(AbstractParticle):
             number_density = temperature**3 * common / self.k**3 * z2k2
             pressure_density = temperature**4 * common / self.k**4 * z2k2
             eta_density = eta_density.sum(dim=-1, keepdim=True)
+            f2_moment = (number_density * (self.k - 1)).sum(dim=-1, keepdim=True)
             number_density = number_density.sum(dim=-1, keepdim=True)
             pressure_density = pressure_density.sum(dim=-1, keepdim=True)
             energy_density = 3 * pressure_density + 2 * (mass_T * temperature) ** 2 * eta_density
@@ -489,12 +511,17 @@ class EquilibriumParticle(AbstractParticle):
             )
             pressure_density *= common * temperature**4 / 3
             energy_density = 3 * pressure_density + 2 * (mass_T * temperature) ** 2 * eta_density
+            f2_moment = (weights * (zeta + mass_T) * sqrt * pauli**2 * torch.exp(-zeta)).sum(
+                dim=-1, keepdim=True
+            )
+            f2_moment *= common * torch.exp(mu_T - mass_T) * temperature**3
 
         eta_density = eta_density.squeeze(-1)
         number_density = number_density.squeeze(-1)
         energy_density = energy_density.squeeze(-1)
         pressure_density = pressure_density.squeeze(-1)
-        return eta_density, number_density, energy_density, pressure_density
+        f2_moment = f2_moment.squeeze(-1)
+        return eta_density, number_density, energy_density, pressure_density, f2_moment
 
     def get_temperature(self, cache: str = "default"):
         if self.learn_temperature:
@@ -519,6 +546,9 @@ class EquilibriumParticle(AbstractParticle):
 
     def get_pressure_density(self, cache: str = "default"):
         return self.cache[cache]["pressure_density"]
+
+    def get_Fdeg(self, cache: str = "default"):
+        return self.cache[cache]["Fdeg"]
 
     def number_density_boundary(self, cache: str = "default"):
         return self.cache[cache]["number_density_boundary"]

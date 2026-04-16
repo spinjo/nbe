@@ -129,23 +129,24 @@ class Bath:
 
         results = {}
         for key in self.process_list[0].results[cache].keys():
-            terms = [[] for _ in self.particles]
-            for ip in range(len(self.particles)):
-                for proc in self.process_list_by_particle[ip]:
-                    terms[ip].append(proc.results[cache][key])
-                terms[ip] = torch.stack(terms[ip], dim=-1)
-            results[key] = torch.stack(
-                [terms[ip].sum(dim=-1) for ip in range(len(self.particles))], dim=1
-            )
-            if key == "integrand_sum":
-                # MC-average only over N, keeping per-y1 normalization
+            if key == "normalization":
                 per_particle = []
                 for ip in range(len(self.particles)):
-                    iw = importance_weights[:, ip].unsqueeze(-1)
-                    Gamma_per_proc = (iw * terms[ip]).mean(dim=-2).clamp(min=self.eps)
-                    inv_sum = (1 / Gamma_per_proc).sum(dim=-1, keepdim=True)
-                    per_particle.append(inv_sum)
-                normalization = 1 / torch.stack(per_particle, dim=1)
+                    inv_sum = 0.0
+                    for proc in self.process_list_by_particle[ip]:
+                        norm_per_proc = proc.results[cache][key]
+                        inv_sum += 1 / norm_per_proc.clamp(min=self.eps)
+                    per_particle.append(1 / inv_sum)
+                normalization = torch.stack(per_particle, dim=1).unsqueeze(-1).unsqueeze(-1)
+            else:
+                terms = [[] for _ in self.particles]
+                for ip in range(len(self.particles)):
+                    for proc in self.process_list_by_particle[ip]:
+                        terms[ip].append(proc.results[cache][key])
+                    terms[ip] = torch.stack(terms[ip], dim=-1)
+                results[key] = torch.stack(
+                    [terms[ip].sum(dim=-1) for ip in range(len(self.particles))], dim=1
+                )
 
         violation = hubble_x * df_dxs - results["integrand"] / (2 * energies)
         violation = violation * importance_weights
@@ -223,21 +224,24 @@ class Bath:
 
         results = {}
         for key in self.process_list[0].results[cache].keys():
-            terms = [[] for _ in self.particles]
-            for ip in range(len(self.particles)):
-                for proc in self.process_list_by_particle[ip]:
-                    terms[ip].append(proc.results[cache][key])
-                terms[ip] = torch.stack(terms[ip], dim=-1)
-            results[key] = torch.stack(
-                [terms[ip].sum(dim=-1) for ip in range(len(self.particles))], dim=1
-            ).unsqueeze(-2)
-            if key == "integrand_sum":
+            if key == "normalization":
                 per_particle = []
                 for ip in range(len(self.particles)):
-                    Gamma_per_proc = terms[ip].mean(dim=-2).clamp(min=self.eps)
-                    inv_sum = (1 / Gamma_per_proc).sum(dim=-1, keepdim=True)
-                    per_particle.append(inv_sum)
-                normalization = 1 / torch.stack(per_particle, dim=1).unsqueeze(-2)
+                    inv_sum = 0.0
+                    for proc in self.process_list_by_particle[ip]:
+                        norm_per_proc = proc.results[cache][key]
+                        inv_sum += 1 / norm_per_proc.clamp(min=self.eps)
+                    per_particle.append(1 / inv_sum)
+                normalization = torch.stack(per_particle, dim=1).unsqueeze(-1).unsqueeze(-1)
+            else:
+                terms = [[] for _ in self.particles]
+                for ip in range(len(self.particles)):
+                    for proc in self.process_list_by_particle[ip]:
+                        terms[ip].append(proc.results[cache][key])
+                    terms[ip] = torch.stack(terms[ip], dim=-1)
+                results[key] = torch.stack(
+                    [terms[ip].sum(dim=-1) for ip in range(len(self.particles))], dim=1
+                ).unsqueeze(-2)
 
         violation = -results["integrand"]
         if self.normalize:
@@ -456,11 +460,26 @@ class CollisionTerm(Task):
         integrand_pls = amplitude * Lambda_pls * det
         integrand_mns = amplitude * Lambda_mns * det
 
+        pt1, pt2, pt3, pt4 = [self.particles[i] for i in self.idxs_in + self.idxs_out]
+        norm_pls = (
+            pt1.get_number_density(cache)
+            * pt2.get_number_density(cache)
+            * pt3.get_Fdeg(cache)
+            * pt4.get_Fdeg(cache)
+        )
+        norm_mns = (
+            pt3.get_number_density(cache)
+            * pt4.get_number_density(cache)
+            * pt1.get_Fdeg(cache)
+            * pt2.get_Fdeg(cache)
+        )
+        normalization = norm_pls + norm_mns
+
         self.results[cache] = {}
         self.results[cache]["integrand"] = integrand
         self.results[cache]["integrand_pls"] = integrand_pls
         self.results[cache]["integrand_mns"] = integrand_mns
-        self.results[cache]["integrand_sum"] = integrand_pls + integrand_mns
+        self.results[cache]["normalization"] = normalization
         self.results[cache]["logprob"] = logprob_ys + logprob_amp
 
     def sample_phase_space(self, nsamples, y1=None, cache="default"):
