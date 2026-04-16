@@ -148,7 +148,8 @@ class Bath:
                     [terms[ip].sum(dim=-1) for ip in range(len(self.particles))], dim=1
                 )
 
-        violation = hubble_x * df_dxs - results["integrand"] / (2 * energies)
+        violation = df_dxs - results["integrand"] / (2 * energies * hubble_x)
+        normalization = normalization * hubble_x
         violation = violation * importance_weights
         if self.normalize:
             violation = violation * normalization
@@ -244,6 +245,7 @@ class Bath:
                 ).unsqueeze(-2)
 
         violation = -results["integrand"]
+        normalization = normalization * hubble_x
         if self.normalize:
             violation = violation * normalization
 
