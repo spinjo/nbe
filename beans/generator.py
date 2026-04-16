@@ -80,10 +80,10 @@ class GammaMixture(Module):
     def log_prob(self, y: torch.Tensor, cache: str = "default"):
         distribution = self.cache[cache]["distribution"]
 
-        y = y.transpose(0, 1).clamp(min=self.y_min)
+        y = y.movedim(0, -1).clamp(min=self.y_min)
         logprob = distribution.log_prob(y)
         logprob = logprob.to(dtype=y.dtype, device=y.device)
-        logprob = logprob.transpose(0, 1).clamp(min=math.log(self.tiny))
+        logprob = logprob.movedim(-1, 0).clamp(min=math.log(self.tiny))
         return logprob
 
     def sample(self, nsamples: int, cache: str = "default"):
@@ -91,7 +91,7 @@ class GammaMixture(Module):
         device, dtype = self.cache[cache]["device"], self.cache[cache]["dtype"]
 
         y = distribution.sample((nsamples,)).clamp(min=self.y_min)
-        y = y.transpose(0, 1).to(dtype=dtype, device=device)
+        y = y.movedim(-1, 0).to(dtype=dtype, device=device)
         return y
 
     def power_moment(self, power: float, cache: str = "default"):
@@ -189,6 +189,7 @@ class RelativeKineticEnergyGenerator(Module):
         self, y: torch.Tensor, cache: str = "default", neglect_thermal: bool = False, **kwargs
     ):
         mass_T = self.get_mass_T(cache=cache, neglect_thermal=neglect_thermal)
+        mass_T = mass_T.reshape(mass_T.shape[0], *([1] * (y.ndim - 1)))
 
         y = y.clamp(min=self.generator.y_min)
         y_T = y / self.temperature

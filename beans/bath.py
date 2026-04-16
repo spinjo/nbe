@@ -72,6 +72,8 @@ class Bath:
             return self.get_boltzmann_violation(*args, **kwargs)
         elif mode == "detbal":
             # Detailed balance, sampling y1 jointly with the other momenta
+            nsamples_y1 = kwargs.pop("nsamples_y1", 1)
+            assert nsamples_y1 == 1, "mode='detbal' does not support nsamples_y1 > 1"
             return self.get_detailed_balance_violation(*args, **kwargs)
         elif mode == "detbal2":
             # Detailed balance, fixing y1 like for the Boltzmann equation
@@ -79,7 +81,7 @@ class Bath:
         else:
             raise ValueError(f"Unknown violation kind: {mode}")
 
-    def get_boltzmann_violation(self, nsamples, cache="default", dfdx_zero=False):
+    def get_boltzmann_violation(self, nsamples, cache="default", dfdx_zero=False, nsamples_y1=1):
         if self.results.get(cache):
             # return cached results if available
             return (
@@ -90,11 +92,11 @@ class Bath:
                 self.results[cache]["diffs"],
             )
 
-        hubble_x = self.get_hubble_x(cache=cache).unsqueeze(-1)
+        hubble_x = self.get_hubble_x(cache=cache).unsqueeze(-1).unsqueeze(-1)
 
         logprobs_outer, df_dxs, fs, importance_weights, energies = [], [], [], [], []
         for ip, particle in enumerate(self.particles):
-            y1, _ = particle.sample(nsamples=1, cache=cache)
+            y1, _ = particle.sample(nsamples=nsamples_y1, cache=cache)
             energy = particle.get_energy(y1, cache=cache)
             logprob_outer = particle.get_log_prob(y1, cache=cache)
             df_dx = self.get_df_dx(ip, y1, cache=cache)
@@ -109,11 +111,11 @@ class Bath:
             for proc in self.process_list:
                 if proc.idxs_in[0] == ip:
                     proc.set_kwargs(y1=y1, nsamples=nsamples, cache=cache)
-        logprobs_outer = torch.stack(logprobs_outer, dim=1)
-        df_dxs = torch.stack(df_dxs, dim=1)
-        fs = torch.stack(fs, dim=1)
-        importance_weights = torch.stack(importance_weights, dim=1)
-        energies = torch.stack(energies, dim=1)
+        logprobs_outer = torch.stack(logprobs_outer, dim=1).unsqueeze(-1)
+        df_dxs = torch.stack(df_dxs, dim=1).unsqueeze(-1)
+        fs = torch.stack(fs, dim=1).unsqueeze(-1)
+        importance_weights = torch.stack(importance_weights, dim=1).unsqueeze(-1)
+        energies = torch.stack(energies, dim=1).unsqueeze(-1)
         if not self.reinforce_outer:
             logprobs_outer = None
 
@@ -133,9 +135,10 @@ class Bath:
                 [terms[ip].sum(dim=-1) for ip in range(len(self.particles))], dim=1
             )
             if key == "integrand_sum":
+                # MC-average only over N, keeping per-y1 normalization
                 per_particle = []
                 for ip in range(len(self.particles)):
-                    iw = importance_weights[:, ip, :].unsqueeze(-1)
+                    iw = importance_weights[:, ip].unsqueeze(-1)
                     Gamma_per_proc = (iw * terms[ip]).mean(dim=-2).clamp(min=self.particles[ip].eps)
                     inv_sum = (1 / Gamma_per_proc).sum(dim=-1, keepdim=True)
                     per_particle.append(inv_sum)
@@ -150,7 +153,9 @@ class Bath:
         number_densities = torch.stack(
             [p.get_number_density(cache=cache) / p.dofs for p in self.particles], dim=1
         )
-        number_densities = number_densities.unsqueeze(-1).clamp(min=self.particles[0].eps)
+        number_densities = (
+            number_densities.unsqueeze(-1).unsqueeze(-1).clamp(min=self.particles[0].eps)
+        )
         diagnostics_dict["df_dx"] = (
             torch.mean(importance_weights * fs * df_dxs, dim=-1, keepdim=True) / number_densities
         )
@@ -175,6 +180,8 @@ class Bath:
         )
         diagnostics_dict["normalization"] = normalization
         diagnostics_dict["Delta"] = torch.mean(violation, dim=-1, keepdim=True)
+        # average over y1: diagnostics are scalar expectation values per (x, particle)
+        diagnostics_dict = {k: v.mean(dim=-2) for k, v in diagnostics_dict.items()}
 
         diff_dict = {}
         diff_dict["hubble_x"] = hubble_x
@@ -222,14 +229,14 @@ class Bath:
                 terms[ip] = torch.stack(terms[ip], dim=-1)
             results[key] = torch.stack(
                 [terms[ip].sum(dim=-1) for ip in range(len(self.particles))], dim=1
-            )
+            ).unsqueeze(-2)
             if key == "integrand_sum":
                 per_particle = []
                 for ip in range(len(self.particles)):
                     Gamma_per_proc = terms[ip].mean(dim=-2).clamp(min=self.particles[ip].eps)
                     inv_sum = (1 / Gamma_per_proc).sum(dim=-1, keepdim=True)
                     per_particle.append(inv_sum)
-                normalization = 1 / torch.stack(per_particle, dim=1)
+                normalization = 1 / torch.stack(per_particle, dim=1).unsqueeze(-2)
 
         violation = -results["integrand"]
         if self.normalize:
@@ -241,9 +248,11 @@ class Bath:
         number_densities = torch.stack(
             [p.get_number_density(cache=cache) for p in self.particles], dim=1
         )
-        number_densities = number_densities.unsqueeze(-1).clamp(min=self.particles[0].eps)
+        number_densities = (
+            number_densities.unsqueeze(-1).unsqueeze(-1).clamp(min=self.particles[0].eps)
+        )
         diagnostics_dict["df_dx"] = torch.zeros_like(normalization)
-        diagnostics_dict["1/H_x"] = 1 / hubble_x
+        diagnostics_dict["1/H_x"] = 1 / hubble_x.unsqueeze(-1)
         diagnostics_dict["C"] = (
             torch.mean(results["integrand"], dim=-1, keepdim=True) / number_densities
         )
@@ -255,6 +264,8 @@ class Bath:
         )
         diagnostics_dict["normalization"] = normalization
         diagnostics_dict["Delta"] = torch.mean(violation, dim=-1, keepdim=True)
+        # average over y1: diagnostics are scalar expectation values per (x, particle)
+        diagnostics_dict = {k: v.mean(dim=-2) for k, v in diagnostics_dict.items()}
 
         diff_dict = {}
 
@@ -290,7 +301,7 @@ class Bath:
             _, _, _, _, ddict = self.get_boltzmann_violation(nsamples, cache=cache, dfdx_zero=True)
         energy_transfer = ddict["importance_weights"] * ddict["integrand"] / ddict["hubble_x"] / 2
         RHS_violation = energy_transfer.sum(dim=1)
-        RHS_violation = RHS_violation.mean(dim=-1)  # MC estimate
+        RHS_violation = RHS_violation.mean(dim=(-2, -1))  # MC estimate over y1 and N
         return LHS_violation, RHS_violation
 
     def get_importance_weight(self, ip, y1, cache="default"):
@@ -302,21 +313,26 @@ class Bath:
 
     @torch.enable_grad()
     def get_df_dx(self, ip, y1, cache="default"):
+        # x is shared across y1 samples, so batch the vector-Jacobian product with one-hot
+        # grad_outputs to get one gradient per y1 sample in parallel (rather than in a loop)
         particle = self.particles[ip]
         x = particle.cache[cache]["x"].clone()
         x.requires_grad_()
         self.fill_cache(x, cache=f"df/dx_{ip}")
-        f = particle.get_f(y1, cache=f"df/dx_{ip}")
-        f = f.squeeze(dim=-1)
 
+        f = particle.get_f(y1, cache=f"df/dx_{ip}")
+        n_y1 = y1.shape[-1]
+        grad_outputs = torch.eye(n_y1, dtype=f.dtype, device=f.device)
+        grad_outputs = grad_outputs[:, None, :].expand(n_y1, *f.shape)
         df_dx = torch.autograd.grad(
             outputs=f,
             inputs=x,
-            grad_outputs=torch.ones_like(f),
+            grad_outputs=grad_outputs,
+            is_grads_batched=True,
             create_graph=True,
             retain_graph=True,
         )[0]
-        df_dx = df_dx.unsqueeze(-1)
+        df_dx = df_dx.transpose(0, 1)
         return df_dx
 
     @torch.enable_grad()
@@ -446,17 +462,25 @@ class CollisionTerm(Task):
         self.results[cache]["logprob"] = logprob_ys + logprob_amp
 
     def sample_phase_space(self, nsamples, y1=None, cache="default"):
+        # y1 supplied: p_lab shape (B, n_y1, N, 4, 4); y1 sampled: p_lab shape (B, N, 4, 4)
         i1, i2 = self.idxs_in
         i3, i4 = self.idxs_out
 
         if y1 is None:
             y1, log_prob_y1 = self.particles[i1].sample(nsamples=nsamples, cache=cache)
             sampled_y1 = True
+            n_y2 = nsamples
         else:
             sampled_y1 = False
+            n_y2 = y1.shape[-1] * nsamples
+
+        y2, log_prob_y2 = self.particles[i2].sample(nsamples=n_y2, cache=cache)
+        if not sampled_y1:
+            y2 = y2.view(*y1.shape, nsamples)
+            log_prob_y2 = log_prob_y2.view(*y1.shape, nsamples)
+            y1 = y1.unsqueeze(-1)  # broadcast across inner N
 
         # generate initial state (in lab frame)
-        y2, log_prob_y2 = self.particles[i2].sample(nsamples=nsamples, cache=cache)
         phi1, theta1, prob_angles1 = sample_spherical_angles(y1.shape, y1.device, y1.dtype)
         phi2, theta2, prob_angles2 = sample_spherical_angles(y2.shape, y2.device, y2.dtype)
         E1 = self.particles[i1].get_energy(y1, cache=cache)
@@ -467,21 +491,23 @@ class CollisionTerm(Task):
         # generate final state (in madspace 'z-aligned' frame)
         e_cm = get_mass(p1 + p2)
         masses = [
-            self.particles[i].get_mass(cache).unsqueeze(-1).expand(*e_cm.shape) for i in [i3, i4]
+            self.particles[i].get_mass(cache).view(-1, *([1] * (e_cm.ndim - 1))).expand(*e_cm.shape)
+            for i in [i3, i4]
         ]
         r1, r2 = torch.rand((*e_cm.shape, 2), device=y1.device).unbind(dim=-1)
         inputs = [r1, r2, e_cm, *masses]
         inputs = [x.reshape(-1).detach() for x in inputs]
         p, det_out = self._madspace_map(inputs, y1.device)
-        p = p.view(y1.shape[0], nsamples, 4, 4)
-        det_out = det_out.view(p.shape[0], nsamples)
+        p = p.view(*e_cm.shape, 4, 4)
+        det_out = det_out.view(*e_cm.shape)
         det_out *= (2 * math.pi) ** -2  # madspace convention
 
         # boost from madspace 'z-aligned' frame back to lab frame
-        _, trafo_inv = trafo_to_z_axis(p1, p2)
+        p1_bcast = p1.expand_as(p2) if not sampled_y1 else p1
+        _, trafo_inv = trafo_to_z_axis(p1_bcast, p2)
         mask = (det_out < self.particles[i2].tiny).unsqueeze(-1).unsqueeze(-1).expand_as(p)
         p_lab = torch.einsum("...ij,...kj->...ki", trafo_inv, p)
-        p_lab[..., 0, :] = p1  # overwrite initial states because madspace assumes mass=0
+        p_lab[..., 0, :] = p1_bcast  # overwrite initial states because madspace assumes mass=0
         p_lab[..., 1, :] = p2
         p_lab[mask] = 0.0
 

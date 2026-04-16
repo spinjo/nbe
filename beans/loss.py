@@ -50,8 +50,10 @@ class REINFORCEStudentTLoss(nn.Module):
             )
             reinforce_weight = term1 + term2
 
-            # subtract constant baseline to minimize variance
-            reinforce_weight = reinforce_weight - reinforce_weight.mean(dim=-1, keepdim=True)
+            # subtract leave-one-out baseline over inner samples to minimize variance
+            sum_w = reinforce_weight.sum(dim=-1, keepdim=True)
+            baseline_loo = (sum_w - reinforce_weight) / (N - 1)
+            reinforce_weight = reinforce_weight - baseline_loo
 
             reinforce_inner = torch.mean(
                 reinforce_weight.detach() * logprob_inner, dim=-1, keepdim=True
@@ -63,11 +65,15 @@ class REINFORCEStudentTLoss(nn.Module):
             # extra loss term from score function in learned importance sampling (outer sampling)
             reinforce_weight = loss_nll
 
-            # subtract constant baseline to minimize variance
-            batch_dims = tuple(range(reinforce_weight.ndim - 1))
-            reinforce_weight = reinforce_weight - reinforce_weight.mean(
-                dim=batch_dims, keepdim=True
-            )
+            N_y1 = reinforce_weight.shape[-2]
+            if N_y1 == 1:
+                # fall back to batch-averaged baseline (single outer sample per (x, particle))
+                reinforce_weight = reinforce_weight - reinforce_weight.mean(dim=0, keepdim=True)
+            else:
+                # leave-one-out baseline along the nsamples_y1 axis
+                sum_w = reinforce_weight.sum(dim=-2, keepdim=True)
+                baseline_loo = (sum_w - reinforce_weight) / (N_y1 - 1)
+                reinforce_weight = reinforce_weight - baseline_loo
 
             reinforce_outer = reinforce_weight.detach() * logprob_outer
         else:

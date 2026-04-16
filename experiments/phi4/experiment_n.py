@@ -69,7 +69,9 @@ class Phi4NExeriment(BaseExperiment):
         self.bath.fill_cache(x_boundary, cache="boundary")
 
         integrand, logprob_inner, logprob_outer, _, _ = self.bath.get_violation(
-            mode="boltzmann", nsamples=self.cfg.training.nsamples
+            mode="boltzmann",
+            nsamples=self.cfg.training.nsamples,
+            nsamples_y1=self.cfg.training.nsamples_y1,
         )
         loss_main, diagnostics = self.loss_fn(
             integrand, logprob_inner=logprob_inner, logprob_outer=logprob_outer
@@ -154,6 +156,7 @@ class Phi4NExeriment(BaseExperiment):
                 integrand, _, _, diagnostic, _ = self.bath.get_violation(
                     mode="boltzmann",
                     nsamples=self.cfg.training.nsamples,
+                    nsamples_y1=self.cfg.training.nsamples_y1,
                 )
                 fluid_LHS_batch, fluid_RHS_batch = self.bath.get_fluid_violation(
                     mode="boltzmann", nsamples=self.cfg.training.nsamples
@@ -168,10 +171,10 @@ class Phi4NExeriment(BaseExperiment):
                 for key, val in diagnostic.items():
                     diagnostics[key].append(val)
                 self.bath.clear_results()
-            loss_nll = torch.stack(loss_nll, dim=0).squeeze(dim=-1)
-            Delta = torch.stack(Delta, dim=0).squeeze(dim=-1)
-            std = torch.stack(std, dim=0).squeeze(dim=-1)
-            t_sq = torch.stack(t_sq, dim=0).squeeze(dim=-1)
+            loss_nll = torch.stack(loss_nll, dim=0).mean(dim=-2).squeeze(dim=-1)
+            Delta = torch.stack(Delta, dim=0).mean(dim=-2).squeeze(dim=-1)
+            std = torch.stack(std, dim=0).mean(dim=-2).squeeze(dim=-1)
+            t_sq = torch.stack(t_sq, dim=0).mean(dim=-2).squeeze(dim=-1)
             fluid_LHS = torch.stack(fluid_LHS, dim=0).squeeze(dim=-1)
             fluid_RHS = torch.stack(fluid_RHS, dim=0).squeeze(dim=-1)
             diagnostics = {

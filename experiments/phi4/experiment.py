@@ -73,7 +73,9 @@ class Phi4SingleExeriment(BaseExperiment):
         self.bath.fill_cache(x_boundary, cache="boundary")
 
         integrand, logprob_inner, logprob_outer, _, _ = self.bath.get_violation(
-            mode=self.cfg.approach.mode, nsamples=self.cfg.training.nsamples
+            mode=self.cfg.approach.mode,
+            nsamples=self.cfg.training.nsamples,
+            nsamples_y1=self.cfg.training.nsamples_y1,
         )
         loss_main, diagnostics = self.loss_fn(
             integrand, logprob_inner=logprob_inner, logprob_outer=logprob_outer
@@ -170,7 +172,9 @@ class Phi4SingleExeriment(BaseExperiment):
         self.bath.fill_cache(x)
 
         integrand, logprob_inner, logprob_outer, _, _ = self.bath.get_violation(
-            mode=self.cfg.approach.mode, nsamples=self.cfg.evaluation.nsamples
+            mode=self.cfg.approach.mode,
+            nsamples=self.cfg.evaluation.nsamples,
+            nsamples_y1=self.cfg.training.nsamples_y1,
         )
         _, diagnostics = self.loss_fn(
             integrand, logprob_inner=logprob_inner, logprob_outer=logprob_outer
@@ -257,7 +261,9 @@ class Phi4SingleExeriment(BaseExperiment):
             }
             for _ in range(self.cfg.evaluation.nbatches):
                 integrand, _, _, diagnostic, _ = self.bath.get_violation(
-                    mode=self.cfg.approach.mode, nsamples=self.cfg.training.nsamples
+                    mode=self.cfg.approach.mode,
+                    nsamples=self.cfg.training.nsamples,
+                    nsamples_y1=self.cfg.training.nsamples_y1,
                 )
                 _, diagnostics2 = self.loss_fn(integrand, no_reduce=True)
                 fluid_LHS0, fluid_RHS0 = self.bath.get_fluid_violation(
@@ -272,10 +278,10 @@ class Phi4SingleExeriment(BaseExperiment):
                 for key, val in diagnostic.items():
                     diagnostics[key].append(val)
                 self.bath.clear_results()
-            loss_nll = torch.stack(loss_nll, dim=0).squeeze(dim=-1)[..., 0]
-            Delta = torch.stack(Delta, dim=0).squeeze(dim=-1)[..., 0]
-            std = torch.stack(std, dim=0).squeeze(dim=-1)[..., 0]
-            t_sq = torch.stack(t_sq, dim=0).squeeze(dim=-1)[..., 0]
+            loss_nll = torch.stack(loss_nll, dim=0).mean(dim=-2).squeeze(dim=-1)[..., 0]
+            Delta = torch.stack(Delta, dim=0).mean(dim=-2).squeeze(dim=-1)[..., 0]
+            std = torch.stack(std, dim=0).mean(dim=-2).squeeze(dim=-1)[..., 0]
+            t_sq = torch.stack(t_sq, dim=0).mean(dim=-2).squeeze(dim=-1)[..., 0]
             fluid_LHS = torch.stack(fluid_LHS, dim=0).squeeze(dim=-1)
             fluid_RHS = torch.stack(fluid_RHS, dim=0).squeeze(dim=-1)
             diagnostics = {

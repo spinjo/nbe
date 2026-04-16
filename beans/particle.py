@@ -89,7 +89,8 @@ class AbstractParticle(Module):
         return effective_mass
 
     def get_energy(self, y: torch.Tensor, cache: str = "default", neglect_thermal=False):
-        mass = self.get_mass(cache=cache, neglect_thermal=neglect_thermal).unsqueeze(-1)
+        mass = self.get_mass(cache=cache, neglect_thermal=neglect_thermal)
+        mass = mass.reshape(mass.shape[0], *([1] * (y.ndim - 1)))
         energy = (y**2 + mass**2).clamp(min=self.tiny).sqrt()
         return energy
 
@@ -314,12 +315,14 @@ class LearnedParticle(AbstractParticle):
         else:
             f_bare = self._get_f_bare(y, cache=cache)
             norm = self.cache[cache]["norm"].clamp(min=self.tiny)
-            log_prob_full = log_prob - torch.log(1 + f_bare) - norm.log().unsqueeze(-1)
+            norm = norm.reshape(norm.shape[0], *([1] * (y.ndim - 1)))
+            log_prob_full = log_prob - torch.log(1 + f_bare) - norm.log()
             return log_prob_full
 
     def get_f(self, y: torch.Tensor, cache: str = "default", max=100):
         y = y.clamp(min=self.y_min)
-        eta_density = self.get_eta_density(cache=cache).unsqueeze(-1)
+        eta_density = self.get_eta_density(cache=cache)
+        eta_density = eta_density.reshape(eta_density.shape[0], *([1] * (y.ndim - 1)))
         log_prob = self.get_log_prob(y, cache=cache)
         log_C_eta = self.get_log_C_eta(y, cache=cache)
         f = eta_density * (log_prob + log_C_eta).clamp(max=max).exp()
@@ -340,7 +343,8 @@ class LearnedParticle(AbstractParticle):
         # bare quantities directly correspond to mixture model properties
         # bare and 'full' quantities are equal for bosons, but not for fermions
         y = y.clamp(min=self.y_min)
-        eta_density = self._get_eta_density_bare(cache=cache).unsqueeze(-1)
+        eta_density = self._get_eta_density_bare(cache=cache)
+        eta_density = eta_density.reshape(eta_density.shape[0], *([1] * (y.ndim - 1)))
         log_prob = self._get_log_prob_bare(y, cache=cache)
         log_C_eta = self.get_log_C_eta(y, cache=cache)
         f_bare = eta_density * (log_prob + log_C_eta).clamp(max=max).exp()
@@ -600,18 +604,22 @@ class EquilibriumParticle(AbstractParticle):
     def get_log_prob(self, y: torch.Tensor, cache: str = "default"):
         y = y.clamp(min=self.y_min)
         f = self.get_f(y, cache=cache)
-        eta_density = self.get_eta_density(cache=cache).unsqueeze(-1)
+        eta_density = self.get_eta_density(cache=cache)
+        eta_density = eta_density.reshape(eta_density.shape[0], *([1] * (y.ndim - 1)))
         log_C_eta = self.get_log_C_eta(y, cache=cache)
         log_prob = f.clamp(min=self.tiny).log() - log_C_eta - eta_density.clamp(min=self.tiny).log()
         return log_prob
 
     def get_f(self, y: torch.Tensor, cache: str = "default"):
         energy = self.get_energy(y, cache=cache)
-        temperature = self.get_temperature(cache=cache).unsqueeze(-1)
-        chem_pot = self.get_chemical_potential(cache=cache).unsqueeze(-1)
+        temperature = self.get_temperature(cache=cache)
+        chem_pot = self.get_chemical_potential(cache=cache)
+        temperature = temperature.reshape(temperature.shape[0], *([1] * (y.ndim - 1)))
+        chem_pot = chem_pot.reshape(chem_pot.shape[0], *([1] * (y.ndim - 1)))
         arg = (energy - chem_pot) / temperature
         if self.is_boson:
-            terms = torch.exp(-self.k.unsqueeze(2) * arg.unsqueeze(1))
+            k = self.k.reshape(1, self.k.shape[-1], *([1] * (arg.ndim - 1)))
+            terms = torch.exp(-k * arg.unsqueeze(1))
             f = terms.sum(dim=1)
         else:
             # use f_bare=exp(-arg) for fermions

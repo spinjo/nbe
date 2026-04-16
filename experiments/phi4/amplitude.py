@@ -1,3 +1,5 @@
+import math
+
 import torch
 
 
@@ -198,7 +200,7 @@ def master_cut1_signed(
         log_prob = 0.0
     elif strategy == "mc":
         mc_samples = cfg_NLO.get("mc_samples", 1)
-        num_samples = mc_samples * P0.shape[1]
+        num_samples = mc_samples * int(math.prod(P0.shape[1:-1]))
         samples, log_prob = particle_a.sample(num_samples, cache=cache)
         samples = samples.reshape(*P0.shape[:-1], mc_samples)
         log_prob = log_prob.reshape(*P0.shape[:-1], mc_samples)
