@@ -432,11 +432,9 @@ class EquilibriumParticle(AbstractParticle):
         mass = mass.unsqueeze(-1)
         temperature = self.get_temperature(cache=cache).unsqueeze(-1)
         chem_pot = self.get_chemical_potential(cache=cache).unsqueeze(-1)
-        mass_T = mass / temperature
-        mu_T = chem_pot / temperature
 
         eta_density, number_density, energy_density, pressure_density, f2_moment = (
-            self.get_equi_moments(temperature=temperature, chemical_potential=chem_pot, mass=mass)
+            self._get_equi_moments(temperature=temperature, chemical_potential=chem_pot, mass=mass)
         )
         self.cache[cache]["eta_density"] = eta_density
         self.cache[cache]["number_density"] = number_density
@@ -445,34 +443,19 @@ class EquilibriumParticle(AbstractParticle):
         self.cache[cache]["Fdeg"] = 1 + self.sign * f2_moment / number_density.clamp(min=self.tiny)
 
         if self.is_boson:
+            mass = self.get_mass(cache=cache).unsqueeze(-1)
+            mu_T = chem_pot / temperature
             zk1 = bessel_zk1(self.k * mass / temperature)
-            weights_tilde = torch.exp(self.k * mu_T) / self.k**2 * zk1
-            weights = weights_tilde / weights_tilde.sum(dim=-1, keepdim=True).clamp(min=self.tiny)
-            weights = weights.clamp(min=self.tiny)
-            weights = weights / weights.sum(dim=-1, keepdim=True)
-            mix = D.Categorical(weights, validate_args=False)
+            log_weights = self.k * mu_T + zk1.clamp(min=self.tiny).log() - 2 * self.k.log()
+            mix = D.Categorical(logits=log_weights, validate_args=False)
             self.cache[cache]["mix"] = mix
-        else:
-            nodes, weights = get_nodes_weights(
-                self.num_laggauss, dtype=mass_T.dtype, device=mass_T.device
-            )
-            zeta = nodes.unsqueeze(0)
-            weights = weights.unsqueeze(0)
 
-            sqrt = (zeta * (zeta + 2 * mass_T)).sqrt()
-            pauli = torch.sigmoid(zeta + mass_T - mu_T)
-            norm_term = (weights * sqrt * pauli).sum(dim=-1, keepdim=True)
-            norm = norm_term * torch.exp(-mass_T) / bessel_zk1(mass_T).clamp(min=self.tiny)
-            self.cache[cache]["norm"] = norm.squeeze(-1)
-
-        self.fill_cache_boundary(cache=cache)
-
-    def fill_cache_boundary(self, cache: str = "default"):
+        # quantities for boundary conditions
         temperature = self.temperature * torch.ones_like(self.cache[cache]["x"]).unsqueeze(-1)
         chem_pot = self.chem_pot * torch.ones_like(self.cache[cache]["x"]).unsqueeze(-1)
         mass = self.get_mass(cache=cache, neglect_thermal=True).unsqueeze(-1)
 
-        eta_density, number_density, energy_density, pressure_density, _ = self.get_equi_moments(
+        eta_density, number_density, energy_density, pressure_density, _ = self._get_equi_moments(
             temperature=temperature, chemical_potential=chem_pot, mass=mass
         )
         self.cache[cache]["eta_density_boundary"] = eta_density
@@ -480,7 +463,7 @@ class EquilibriumParticle(AbstractParticle):
         self.cache[cache]["energy_density_boundary"] = energy_density
         self.cache[cache]["pressure_density_boundary"] = pressure_density
 
-    def get_equi_moments(self, temperature, chemical_potential, mass):
+    def _get_equi_moments(self, temperature, chemical_potential, mass):
         mass_T = mass / temperature
         mu_T = chemical_potential / temperature
 
@@ -498,31 +481,30 @@ class EquilibriumParticle(AbstractParticle):
             f2_moment = (number_density * (self.k - 1)).sum(dim=-1, keepdim=True)
             number_density = number_density.sum(dim=-1, keepdim=True)
             pressure_density = pressure_density.sum(dim=-1, keepdim=True)
-            energy_density = 3 * pressure_density + 2 * (mass_T * temperature) ** 2 * eta_density
         else:
-            nodes, weights = get_nodes_weights(
+            lg_nodes, lg_weights = get_nodes_weights(
                 self.num_laggauss, dtype=mass_T.dtype, device=mass_T.device
             )
-            zeta = nodes.unsqueeze(0)
-            weights = weights.unsqueeze(0)
+            zeta = lg_nodes.unsqueeze(0)
+            lg_weights = lg_weights.unsqueeze(0)
 
             sqrt = (zeta * (zeta + 2 * mass_T)).sqrt()
             pauli = torch.sigmoid(zeta + mass_T - mu_T)
             common = self.dofs / (2 * math.pi**2) * torch.exp(mu_T - mass_T)
 
-            eta_density = (weights * sqrt * pauli).sum(dim=-1, keepdim=True)
+            eta_density = (lg_weights * sqrt * pauli).sum(dim=-1, keepdim=True)
             eta_density *= common * temperature**2 / 2
-            number_density = (weights * (zeta + mass_T) * sqrt * pauli).sum(dim=-1, keepdim=True)
+            number_density = (lg_weights * (zeta + mass_T) * sqrt * pauli).sum(dim=-1, keepdim=True)
             number_density *= common * temperature**3
-            pressure_density = (weights * sqrt * zeta * (zeta + 2 * mass_T) * pauli).sum(
+            pressure_density = (lg_weights * sqrt * zeta * (zeta + 2 * mass_T) * pauli).sum(
                 dim=-1, keepdim=True
             )
             pressure_density *= common * temperature**4 / 3
-            energy_density = 3 * pressure_density + 2 * (mass_T * temperature) ** 2 * eta_density
-            f2_moment = (weights * (zeta + mass_T) * sqrt * pauli**2 * torch.exp(-zeta)).sum(
+            f2_moment = (lg_weights * (zeta + mass_T) * sqrt * pauli**2 * torch.exp(-zeta)).sum(
                 dim=-1, keepdim=True
             )
             f2_moment *= common * torch.exp(mu_T - mass_T) * temperature**3
+        energy_density = 3 * pressure_density + 2 * mass**2 * eta_density
 
         eta_density = eta_density.squeeze(-1)
         number_density = number_density.squeeze(-1)
