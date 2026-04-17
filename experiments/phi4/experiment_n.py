@@ -154,6 +154,12 @@ class Phi4NExperiment(BaseExperiment):
                 "normalization": [],
                 "Delta": [],
             }
+            contributions_batches = {}
+            for ip in range(len(self.particles)):
+                contributions_batches[ip] = {}
+                for proc in self.bath.process_list_by_particle[ip]:
+                    for symbol in ["+", "-"]:
+                        contributions_batches[ip][f"{proc} ({symbol})"] = []
             for _ in range(self.cfg.evaluation.nbatches):
                 integrand, _, _, diagnostic, _ = self.bath.get_violation(
                     mode="boltzmann",
@@ -172,6 +178,12 @@ class Phi4NExperiment(BaseExperiment):
                 t_sq.append(diagnostics2["t_sq"])
                 for key, val in diagnostic.items():
                     diagnostics[key].append(val)
+                for ip in range(len(self.particles)):
+                    for proc in self.bath.process_list_by_particle[ip]:
+                        for sign, symbol in [("pls", "+"), ("mns", "-")]:
+                            val = proc.results["default"][f"integrand_{sign}"]
+                            val = val.mean(dim=-1).mean(dim=-1)
+                            contributions_batches[ip][f"{proc} ({symbol})"].append(val)
                 self.bath.clear_results()
             loss_nll = torch.stack(loss_nll, dim=0).mean(dim=-2).squeeze(dim=-1)
             Delta = torch.stack(Delta, dim=0).mean(dim=-2).squeeze(dim=-1)
@@ -182,6 +194,11 @@ class Phi4NExperiment(BaseExperiment):
             diagnostics = {
                 key: torch.stack(val, dim=0).squeeze(dim=-1) for key, val in diagnostics.items()
             }
+            contributions_stacked = {}
+            for ip in range(len(self.particles)):
+                contributions_stacked[ip] = {}
+                for label, vals in contributions_batches[ip].items():
+                    contributions_stacked[ip][label] = torch.stack(vals, dim=0)
             results_xdependence_all = None
 
             for ip, particle in enumerate(self.particles):
@@ -258,6 +275,12 @@ class Phi4NExperiment(BaseExperiment):
             results_xdependence_all["fluid_LHS"] = fluid_LHS.detach().cpu()
             results_xdependence_all["fluid_RHS"] = fluid_RHS.detach().cpu()
 
+            results_xdependence_all["contributions"] = {}
+            for ip in range(len(self.particles)):
+                results_xdependence_all["contributions"][ip] = {}
+                for label, v in contributions_stacked[ip].items():
+                    results_xdependence_all["contributions"][ip][label] = v.detach().cpu()
+
             results_xdependence_all["eta_density_total"] = torch.stack(
                 [results_xdependence_all["eta_density"][ip] for ip in range(len(self.particles))]
             ).sum(dim=0)
@@ -287,7 +310,17 @@ class Phi4NExperiment(BaseExperiment):
                 self.results_xdependence = results_xdependence_all
             else:
                 for key in self.results_xdependence.keys():
-                    if isinstance(self.results_xdependence[key], dict):
+                    if key == "contributions":
+                        for ip in range(len(self.particles)):
+                            for label in self.results_xdependence[key][ip]:
+                                self.results_xdependence[key][ip][label] = torch.cat(
+                                    [
+                                        self.results_xdependence[key][ip][label],
+                                        results_xdependence_all[key][ip][label],
+                                    ],
+                                    dim=-1,
+                                )
+                    elif isinstance(self.results_xdependence[key], dict):
                         for ip in range(len(self.particles)):
                             self.results_xdependence[key][ip] = torch.cat(
                                 [

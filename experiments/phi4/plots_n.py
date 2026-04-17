@@ -246,8 +246,21 @@ def plotter(cfg, plot_path, plot_dict):
             log_widths = np.diff(np.log(edges))
             heights = counts / (counts.sum() * log_widths)
 
+            def plot_func(y, ax, label=None):
+                if len(y.shape) == 1:
+                    ax.plot(x, y, label=label)
+                else:
+                    lower, mid, upper = torch.quantile(
+                        y, torch.tensor([0.1, 0.5, 0.9]).cpu(), dim=0
+                    )
+                    ax.plot(x, mid, label=label)
+                    color = ax.lines[-1].get_color()
+                    ax.plot(x, lower, "r-", alpha=0.3, color=color)
+                    ax.plot(x, upper, "r-", alpha=0.3, color=color)
+                    ax.fill_between(x, lower, upper, alpha=0.2, color=color)
+
             for key, val in vals.items():
-                if key == "x":
+                if key in ("x", "contributions"):
                     continue
 
                 fig, ax = plt.subplots()
@@ -272,26 +285,32 @@ def plotter(cfg, plot_path, plot_dict):
                 if key in ["C/H_x abs", "Gamma_pls/H_x", "Gamma_mns/H_x", "Delta_abs"]:
                     ax.plot(x, x * 0 + 1, "k--")
 
-                def plot_func(y, label=None, x=x, ax=ax):
-                    if len(y.shape) == 1:
-                        ax.plot(x, y, label=label)
-                    else:
-                        lower, mid, upper = torch.quantile(
-                            y, torch.tensor([0.1, 0.5, 0.9]).cpu(), dim=0
-                        )
-                        ax.plot(x, mid, label=label)
-                        color = ax.lines[-1].get_color()
-                        ax.plot(x, lower, "r-", alpha=0.3, color=color)
-                        ax.plot(x, upper, "r-", alpha=0.3, color=color)
-                        ax.fill_between(x, lower, upper, alpha=0.2, color=color)
-
                 if isinstance(val, dict):
                     for ip in range(len(val)):
-                        plot_func(val[ip], f"particle {ip}")
+                        plot_func(val[ip], ax, f"particle {ip}")
                 else:
-                    plot_func(val)
+                    plot_func(val, ax)
                 ax.set_xlabel(r"$x$")
                 ax.set_ylabel(key)
+                ax.set_xlim(cfg.evaluation.xrange[:2])
+                ax.legend(frameon=False, loc=1)
+                fig.savefig(file, format="pdf", bbox_inches="tight")
+                plt.close()
+
+            for ip in range(len(vals["contributions"])):
+                fig, ax = plt.subplots()
+                ax.set_xscale("log")
+                ax.set_yscale("log")
+
+                axr = ax.twinx()
+                axr.bar(
+                    edges[:-1], heights, width=np.diff(edges), align="edge", alpha=0.2, color="r"
+                )
+
+                for label, y in vals["contributions"][ip].items():
+                    plot_func(y.abs(), ax, label)
+                ax.set_xlabel(r"$x$")
+                ax.set_ylabel(f"C contributions from particle {ip}")
                 ax.set_xlim(cfg.evaluation.xrange[:2])
                 ax.legend(frameon=False, loc=1)
                 fig.savefig(file, format="pdf", bbox_inches="tight")
