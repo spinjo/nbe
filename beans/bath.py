@@ -372,7 +372,7 @@ class Bath:
         rho_total = 0.0
         for particle in self.particles:
             rho_total += particle.get_energy_density(cache).view(-1, 1, 1, 1)
-        hubble = (8 * math.pi / 3 * grav * rho_total) ** 0.5
+        hubble = (8 * math.pi / 3 * grav * rho_total).clamp(min=self.tiny).sqrt()
         return hubble, x
 
     def get_boundary_condition_naive(self, nsamples, cache="boundary"):
