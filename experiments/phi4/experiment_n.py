@@ -155,11 +155,14 @@ class Phi4NExperiment(BaseExperiment):
                 "Delta": [],
             }
             contributions_batches = {}
+            contributions_diff_batches = {}
             for ip in range(len(self.particles)):
                 contributions_batches[ip] = {}
+                contributions_diff_batches[ip] = {}
                 for proc in self.bath.process_list_by_particle[ip]:
                     for symbol in ["+", "-"]:
                         contributions_batches[ip][f"{proc} ({symbol})"] = []
+                    contributions_diff_batches[ip][f"{proc}"] = []
             for _ in range(self.cfg.evaluation.nbatches):
                 integrand, _, _, diagnostic, _ = self.bath.get_violation(
                     mode="boltzmann",
@@ -180,10 +183,15 @@ class Phi4NExperiment(BaseExperiment):
                     diagnostics[key].append(val)
                 for ip in range(len(self.particles)):
                     for proc in self.bath.process_list_by_particle[ip]:
+                        vals_by_sign = {}
                         for sign, symbol in [("pls", "+"), ("mns", "-")]:
                             val = proc.results["default"][f"integrand_{sign}"]
                             val = val.mean(dim=-1).mean(dim=-1)
                             contributions_batches[ip][f"{proc} ({symbol})"].append(val)
+                            vals_by_sign[sign] = val
+                        contributions_diff_batches[ip][f"{proc}"].append(
+                            (vals_by_sign["pls"] - vals_by_sign["mns"]).abs()
+                        )
                 self.bath.clear_results()
             loss_nll = torch.stack(loss_nll, dim=0).mean(dim=-2).squeeze(dim=-1)
             Delta = torch.stack(Delta, dim=0).mean(dim=-2).squeeze(dim=-1)
@@ -195,10 +203,14 @@ class Phi4NExperiment(BaseExperiment):
                 key: torch.stack(val, dim=0).squeeze(dim=-1) for key, val in diagnostics.items()
             }
             contributions_stacked = {}
+            contributions_diff_stacked = {}
             for ip in range(len(self.particles)):
                 contributions_stacked[ip] = {}
+                contributions_diff_stacked[ip] = {}
                 for label, vals in contributions_batches[ip].items():
                     contributions_stacked[ip][label] = torch.stack(vals, dim=0)
+                for label, vals in contributions_diff_batches[ip].items():
+                    contributions_diff_stacked[ip][label] = torch.stack(vals, dim=0)
             results_xdependence_all = None
 
             for ip, particle in enumerate(self.particles):
@@ -274,10 +286,14 @@ class Phi4NExperiment(BaseExperiment):
             results_xdependence_all["fluid_RHS"] = fluid_RHS.detach().cpu()
 
             results_xdependence_all["contributions"] = {}
+            results_xdependence_all["contributions_diff"] = {}
             for ip in range(len(self.particles)):
                 results_xdependence_all["contributions"][ip] = {}
+                results_xdependence_all["contributions_diff"][ip] = {}
                 for label, v in contributions_stacked[ip].items():
                     results_xdependence_all["contributions"][ip][label] = v.detach().cpu()
+                for label, v in contributions_diff_stacked[ip].items():
+                    results_xdependence_all["contributions_diff"][ip][label] = v.detach().cpu()
 
             results_xdependence_all["eta_density_total"] = torch.stack(
                 [results_xdependence_all["eta_density"][ip] for ip in range(len(self.particles))]
@@ -308,7 +324,7 @@ class Phi4NExperiment(BaseExperiment):
                 self.results_xdependence = results_xdependence_all
             else:
                 for key in self.results_xdependence.keys():
-                    if key == "contributions":
+                    if key in ("contributions", "contributions_diff"):
                         for ip in range(len(self.particles)):
                             for label in self.results_xdependence[key][ip]:
                                 self.results_xdependence[key][ip][label] = torch.cat(

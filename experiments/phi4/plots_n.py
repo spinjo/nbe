@@ -260,7 +260,7 @@ def plotter(cfg, plot_path, plot_dict):
                     ax.fill_between(x, lower, upper, alpha=0.2, color=color)
 
             for key, val in vals.items():
-                if key in ("x", "contributions"):
+                if key in ("x", "contributions", "contributions_diff"):
                     continue
 
                 fig, ax = plt.subplots()
@@ -308,6 +308,25 @@ def plotter(cfg, plot_path, plot_dict):
                 )
 
                 for label, y in vals["contributions"][ip].items():
+                    plot_func(y.abs(), ax, label)
+                ax.set_xlabel(r"$x$")
+                ax.set_ylabel(f"C contributions from particle {ip}")
+                ax.set_xlim(cfg.evaluation.xrange[:2])
+                ax.legend(frameon=False, loc=1)
+                fig.savefig(file, format="pdf", bbox_inches="tight")
+                plt.close()
+
+            for ip in range(len(vals["contributions_diff"])):
+                fig, ax = plt.subplots()
+                ax.set_xscale("log")
+                ax.set_yscale("log")
+
+                axr = ax.twinx()
+                axr.bar(
+                    edges[:-1], heights, width=np.diff(edges), align="edge", alpha=0.2, color="r"
+                )
+
+                for label, y in vals["contributions_diff"][ip].items():
                     plot_func(y.abs(), ax, label)
                 ax.set_xlabel(r"$x$")
                 ax.set_ylabel(f"C contributions from particle {ip}")
