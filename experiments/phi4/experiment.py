@@ -23,7 +23,6 @@ class Phi4SingleExperiment(BaseExperiment):
 
         if self.cfg.model.equilibrium:
             self.cfg.particle1.learn_temperature = True
-            self.cfg.particle1.learn_chemical_potential = True
             self.cfg.particles.modules[0] = self.cfg.particle1
 
         self.cfg.particles.modules[0].scale = self.cfg.approach.scale

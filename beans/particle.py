@@ -159,7 +159,7 @@ class LearnedParticle(AbstractParticle):
         self.cache[cache] = {"x": x}
 
         inputs = self.embed_x(x)
-        params = self.net(inputs).squeeze(-1)
+        params = self.net(inputs)
         assert torch.isfinite(params).all()
         eta_params = params[..., :1]
         generator_params = params[..., 1:]
@@ -418,7 +418,7 @@ class EquilibriumParticle(AbstractParticle):
 
         if self.learn_temperature or self.learn_chemical_potential:
             inputs = self.embed_x(x)
-            params = self.net(inputs).squeeze(-1)
+            params = self.net(inputs)
             assert torch.isfinite(params).all()
             temperature = self.temperature * params[..., 0].clamp(min=-max, max=max).exp()
             self.cache[cache]["temperature"] = temperature
