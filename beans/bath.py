@@ -80,11 +80,13 @@ class Bath:
             return self.get_detailed_balance_violation(*args, **kwargs)
         elif mode == "detbal2":
             # Detailed balance, fixing y1 like for the Boltzmann equation
-            return self.get_boltzmann_violation(*args, dfdx_zero=True, **kwargs)
+            return self.get_boltzmann_violation(*args, df_dlogx_zero=True, **kwargs)
         else:
             raise ValueError(f"Unknown violation kind: {mode}")
 
-    def get_boltzmann_violation(self, nsamples, cache="default", dfdx_zero=False, nsamples_y1=1):
+    def get_boltzmann_violation(
+        self, nsamples, cache="default", df_dlogx_zero=False, nsamples_y1=1
+    ):
         if self.results.get(cache):
             # return cached results if available
             return (
@@ -95,18 +97,18 @@ class Bath:
                 self.results[cache]["diffs"],
             )
 
-        hubble_x = self.get_hubble_x(cache=cache).unsqueeze(-1).unsqueeze(-1)
+        hubble, x = self.get_hubble_x(cache=cache)
 
-        logprobs_outer, df_dxs, fs, importance_weights, energies = [], [], [], [], []
+        logprobs_outer, df_dlogxs, fs, importance_weights, energies = [], [], [], [], []
         for ip, particle in enumerate(self.particles):
             y1, _ = particle.sample(nsamples=nsamples_y1, cache=cache)
             energy = particle.get_energy(y1, cache=cache)
             logprob_outer = particle.get_log_prob(y1, cache=cache)
-            df_dx = self.get_df_dx(ip, y1, cache=cache)
+            df_dlogx = self.get_df_dlogx(ip, y1, cache=cache)
             f = particle.get_f(y1, cache=cache)
             importance_weight = self.get_importance_weight(ip, y1, cache=cache)
             logprobs_outer.append(logprob_outer)
-            df_dxs.append(df_dx)
+            df_dlogxs.append(df_dlogx)
             fs.append(f)
             importance_weights.append(importance_weight)
             energies.append(energy)
@@ -115,15 +117,15 @@ class Bath:
                 if proc.idxs_in[0] == ip:
                     proc.set_kwargs(y1=y1, nsamples=nsamples, cache=cache)
         logprobs_outer = torch.stack(logprobs_outer, dim=1).unsqueeze(-1)
-        df_dxs = torch.stack(df_dxs, dim=1).unsqueeze(-1)
+        df_dlogxs = torch.stack(df_dlogxs, dim=1).unsqueeze(-1)
         fs = torch.stack(fs, dim=1).unsqueeze(-1)
         importance_weights = torch.stack(importance_weights, dim=1).unsqueeze(-1)
         energies = torch.stack(energies, dim=1).unsqueeze(-1)
         if not self.reinforce_outer:
             logprobs_outer = None
 
-        if dfdx_zero:
-            df_dxs = torch.zeros_like(df_dxs)
+        if df_dlogx_zero:
+            df_dlogxs = torch.zeros_like(df_dlogxs)
 
         self.pool.execute(self.process_list)
 
@@ -148,8 +150,8 @@ class Bath:
                     [terms[ip].sum(dim=-1) for ip in range(len(self.particles))], dim=1
                 )
 
-        violation = df_dxs - results["integrand"] / (2 * energies * hubble_x)
-        normalization = normalization * hubble_x
+        violation = df_dlogxs - results["integrand"] / (2 * energies * hubble)
+        normalization = normalization * hubble
         violation = violation * importance_weights
         if self.normalize:
             violation = violation * normalization
@@ -159,10 +161,10 @@ class Bath:
             [p.get_number_density(cache=cache) / p.dofs for p in self.particles], dim=1
         )
         number_densities = number_densities.unsqueeze(-1).unsqueeze(-1).clamp(min=self.eps)
-        diagnostics_dict["df_dx"] = (
-            torch.mean(importance_weights * fs * df_dxs, dim=-1, keepdim=True) / number_densities
+        diagnostics_dict["df_dlogx"] = (
+            torch.mean(importance_weights * fs * df_dlogxs, dim=-1, keepdim=True) / number_densities
         )
-        diagnostics_dict["1/H_x"] = 1.0 / hubble_x
+        diagnostics_dict["H"] = hubble
         diagnostics_dict["C"] = (
             torch.mean(
                 importance_weights * results["integrand"] / (2 * energies), dim=-1, keepdim=True
@@ -187,7 +189,8 @@ class Bath:
         diagnostics_dict = {k: v.mean(dim=-2) for k, v in diagnostics_dict.items()}
 
         diff_dict = {}
-        diff_dict["hubble_x"] = hubble_x
+        diff_dict["hubble"] = hubble
+        diff_dict["x"] = x
         diff_dict["importance_weights"] = importance_weights
         diff_dict["energies"] = energies
         diff_dict["integrand"] = results["integrand"]
@@ -214,7 +217,7 @@ class Bath:
                 self.results[cache]["diffs"],
             )
 
-        hubble_x = self.get_hubble_x(cache=cache).unsqueeze(-1)
+        hubble, x = self.get_hubble_x(cache=cache)
 
         for ip, _ in enumerate(self.particles):
             for proc in self.process_list:
@@ -245,7 +248,7 @@ class Bath:
                 ).unsqueeze(-2)
 
         violation = -results["integrand"]
-        normalization = normalization * hubble_x
+        normalization = normalization * hubble
         if self.normalize:
             violation = violation * normalization
 
@@ -256,8 +259,8 @@ class Bath:
             [p.get_number_density(cache=cache) for p in self.particles], dim=1
         )
         number_densities = number_densities.unsqueeze(-1).unsqueeze(-1).clamp(min=self.eps)
-        diagnostics_dict["df_dx"] = torch.zeros_like(normalization)
-        diagnostics_dict["1/H_x"] = 1 / hubble_x.unsqueeze(-1)
+        diagnostics_dict["df_dlogx"] = torch.zeros_like(normalization)
+        diagnostics_dict["H"] = hubble
         diagnostics_dict["C"] = (
             torch.mean(results["integrand"], dim=-1, keepdim=True) / number_densities
         )
@@ -286,13 +289,12 @@ class Bath:
     @torch.no_grad()
     def get_fluid_violation(self, nsamples, cache="default", mode="boltzmann"):
         # LHS: standard 'fluid' equation (moments of distribution function
-        x = self.particles[0].cache[cache]["x"]
         LHS_terms = []
         for ip, particle in enumerate(self.particles):
-            drho_dx = self.get_drho_dx(ip, cache=cache)
+            drho_dlogx = self.get_drho_dlogx(ip, cache=cache)
             rho = particle.get_energy_density(cache=cache)
             pressure = particle.get_pressure_density(cache=cache)
-            LHS_term = drho_dx - (rho - 3 * pressure) / x.clamp(min=self.tiny)
+            LHS_term = drho_dlogx - (rho - 3 * pressure)
             LHS_terms.append(LHS_term)
         LHS_terms = torch.stack(LHS_terms, dim=1)
         LHS_violation = LHS_terms.sum(dim=1)
@@ -303,8 +305,10 @@ class Bath:
         elif mode in ["detbal", "detbal2"]:
             if mode == "detbal":
                 self.clear_results(cache=cache)  # avoid caching conflict
-            _, _, _, _, ddict = self.get_boltzmann_violation(nsamples, cache=cache, dfdx_zero=True)
-        energy_transfer = ddict["importance_weights"] * ddict["integrand"] / ddict["hubble_x"] / 2
+            _, _, _, _, ddict = self.get_boltzmann_violation(
+                nsamples, cache=cache, df_dlogx_zero=True
+            )
+        energy_transfer = ddict["importance_weights"] * ddict["integrand"] / ddict["hubble"] / 2
         RHS_violation = energy_transfer.sum(dim=1)
         RHS_violation = RHS_violation.mean(dim=(-2, -1))  # MC estimate over y1 and N
         return LHS_violation, RHS_violation
@@ -317,15 +321,14 @@ class Bath:
         return importance_weight
 
     @torch.enable_grad()
-    def get_df_dx(self, ip, y1, cache="default"):
+    def get_df_dlogx(self, ip, y1, cache="default"):
         # x is shared across y1 samples, so batch the vector-Jacobian product with one-hot
         # grad_outputs to get one gradient per y1 sample in parallel (rather than in a loop)
         particle = self.particles[ip]
-        x = particle.cache[cache]["x"].clone()
-        x.requires_grad_()
-        self.fill_cache(x, cache=f"df/dx_{ip}")
+        logx = particle.cache[cache]["x"].log().detach().clone().requires_grad_()
+        self.fill_cache(logx.exp(), cache=f"df/dlogx_{ip}")
 
-        f = particle.get_f(y1, cache=f"df/dx_{ip}")
+        f = particle.get_f(y1, cache=f"df/dlogx_{ip}")
 
         n_y1 = y1.shape[-1]
         grad_outputs = torch.eye(n_y1, dtype=f.dtype, device=f.device)
@@ -334,43 +337,43 @@ class Bath:
         def vjp_fn(go):
             return torch.autograd.grad(
                 outputs=f,
-                inputs=x,
+                inputs=logx,
                 grad_outputs=go,
                 create_graph=True,
                 retain_graph=True,
             )[0]
 
-        df_dx = torch.vmap(vjp_fn)(grad_outputs)
-        df_dx = df_dx.transpose(0, 1)
-        return df_dx
+        df_dlogx = torch.vmap(vjp_fn)(grad_outputs)
+        df_dlogx = df_dlogx.transpose(0, 1)
+        return df_dlogx
 
     @torch.enable_grad()
-    def get_drho_dx(self, ip, cache="default"):
+    def get_drho_dlogx(self, ip, cache="default"):
         particle = self.particles[ip]
-        x = particle.cache[cache]["x"].clone()
-        x.requires_grad_()
-        self.fill_cache(x, cache=f"drho/dx_{ip}")
-        energy_density = particle.get_energy_density(cache=f"drho/dx_{ip}")
+        logx = particle.cache[cache]["x"].log().detach().clone().requires_grad_()
+        self.fill_cache(logx.exp(), cache=f"drho/dlogx_{ip}")
+        energy_density = particle.get_energy_density(cache=f"drho/dlogx_{ip}")
         energy_density = energy_density.squeeze(dim=-1)
 
-        drho_dx = torch.autograd.grad(
+        drho_dlogx = torch.autograd.grad(
             outputs=energy_density,
-            inputs=x,
+            inputs=logx,
             grad_outputs=torch.ones_like(energy_density),
             create_graph=True,
             retain_graph=True,
         )[0]
-        return drho_dx
+        return drho_dlogx
 
     def get_hubble_x(self, cache="default"):
         # Note: mP is non-comoving and we compute the comoving hubble constant, so the factors of x are correct
-        mP = self.mP / self.mass0  # comoving modulo factor of x
+        x = self.particles[0].cache[cache]["x"].view(-1, 1, 1, 1)
+        mP = self.mP * x / self.mass0
         grav = 1 / mP**2
         rho_total = 0.0
         for particle in self.particles:
-            rho_total += particle.get_energy_density(cache).unsqueeze(-1)
+            rho_total += particle.get_energy_density(cache).view(-1, 1, 1, 1)
         hubble = (8 * math.pi / 3 * grav * rho_total) ** 0.5
-        return hubble
+        return hubble, x
 
     def get_boundary_condition_naive(self, nsamples, cache="boundary"):
         penalties = []

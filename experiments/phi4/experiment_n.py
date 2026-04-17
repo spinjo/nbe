@@ -146,8 +146,8 @@ class Phi4NExperiment(BaseExperiment):
             # loss evaluation
             loss_nll, Delta, std, t_sq, fluid_LHS, fluid_RHS = [], [], [], [], [], []
             diagnostics = {
-                "df_dx": [],
-                "1/H_x": [],
+                "df_dlogx": [],
+                "H": [],
                 "C": [],
                 "Gamma_pls": [],
                 "Gamma_mns": [],
@@ -233,10 +233,10 @@ class Phi4NExperiment(BaseExperiment):
                     "energy_density_rel": energy_density_rel.abs(),
                     "pressure_density_rel": pressure_density_rel.abs(),
                     "number_density_rel": number_density_rel.abs(),
-                    "df_dx": diagnostics["df_dx"][..., ip],
-                    "df_dx_abs": diagnostics["df_dx"][..., ip].abs(),
+                    "df_dlogx": diagnostics["df_dlogx"][..., ip],
+                    "df_dlogx abs": diagnostics["df_dlogx"][..., ip].abs(),
                     "C_abs": diagnostics["C"][..., ip].abs(),
-                    "C/H_x abs": (diagnostics["C"][..., ip] * diagnostics["1/H_x"][..., 0]).abs(),
+                    "C/H abs": (diagnostics["C"][..., ip] / diagnostics["H"][..., 0]).abs(),
                     "C/Gamma_pls abs": (
                         diagnostics["C"][..., ip] / diagnostics["Gamma_pls"][..., ip]
                     ).abs(),
@@ -247,11 +247,9 @@ class Phi4NExperiment(BaseExperiment):
                     "C": diagnostics["C"][..., ip],
                     "Gamma_pls": diagnostics["Gamma_pls"][..., ip],
                     "Gamma_mns": diagnostics["Gamma_mns"][..., ip],
-                    "C/H_x": diagnostics["C"][..., ip] * diagnostics["1/H_x"][..., 0],
-                    "Gamma_pls/H_x": diagnostics["Gamma_pls"][..., ip]
-                    * diagnostics["1/H_x"][..., 0],
-                    "Gamma_mns/H_x": diagnostics["Gamma_mns"][..., ip]
-                    * diagnostics["1/H_x"][..., 0],
+                    "C/H": diagnostics["C"][..., ip] / diagnostics["H"][..., 0],
+                    "Gamma_pls/H": diagnostics["Gamma_pls"][..., ip] / diagnostics["H"][..., 0],
+                    "Gamma_mns/H": diagnostics["Gamma_mns"][..., ip] / diagnostics["H"][..., 0],
                     "C/Gamma_pls": diagnostics["C"][..., ip] / diagnostics["Gamma_pls"][..., ip],
                     "C/Gamma_mns": diagnostics["C"][..., ip] / diagnostics["Gamma_mns"][..., ip],
                     "loss_nll": loss_nll[..., ip],
@@ -271,7 +269,7 @@ class Phi4NExperiment(BaseExperiment):
                     else:
                         results_xdependence_all[key][ip] = results_xdependence[key]
 
-            results_xdependence_all["1/H_x"] = diagnostics["1/H_x"][..., 0].detach().cpu()
+            results_xdependence_all["H"] = diagnostics["H"][..., 0].detach().cpu()
             results_xdependence_all["fluid_LHS"] = fluid_LHS.detach().cpu()
             results_xdependence_all["fluid_RHS"] = fluid_RHS.detach().cpu()
 
