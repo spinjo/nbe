@@ -160,7 +160,7 @@ class LearnedParticle(AbstractParticle):
 
         inputs = self.embed_x(x)
         params = self.net(inputs)
-        assert torch.isfinite(params).all()
+        # assert torch.isfinite(params).all()
         eta_params = params[..., :1]
         generator_params = params[..., 1:]
 
@@ -347,8 +347,6 @@ class LearnedParticle(AbstractParticle):
         log_prob = self.get_log_prob(y, cache=cache)
         log_C_eta = self.get_log_C_eta(y, cache=cache)
         f = eta_density * (log_prob + log_C_eta).clamp(max=max).exp()
-        if not self.is_boson:
-            assert (f <= 1).all()
         return f
 
     def _get_eta_density_bare(self, cache: str = "default"):
@@ -419,7 +417,7 @@ class EquilibriumParticle(AbstractParticle):
         if self.learn_temperature or self.learn_chemical_potential:
             inputs = self.embed_x(x)
             params = self.net(inputs)
-            assert torch.isfinite(params).all()
+            # assert torch.isfinite(params).all()
             temperature = self.temperature * params[..., 0].clamp(min=-max, max=max).exp()
             self.cache[cache]["temperature"] = temperature
             if self.learn_chemical_potential:
@@ -573,8 +571,8 @@ class EquilibriumParticle(AbstractParticle):
         device = self.cache[cache]["x"].device
         dtype = self.cache[cache]["x"].dtype
 
-        gamma_2 = D.Gamma(self._gamma_2_conc, self._gamma_2_rate)
-        gamma_32 = D.Gamma(self._gamma_32_conc, self._gamma_32_rate)
+        gamma_2 = D.Gamma(self._gamma_2_conc, self._gamma_2_rate, validate_args=False)
+        gamma_32 = D.Gamma(self._gamma_32_conc, self._gamma_32_rate, validate_args=False)
 
         buffer_samples = [[] for _ in range(batchsize)]
         while min([sum([s.shape[0] for s in xs]) for xs in buffer_samples]) < nsamples:

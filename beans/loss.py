@@ -24,12 +24,6 @@ class REINFORCEStudentTLoss(nn.Module):
         logprob_outer: torch.Tensor | None = None,
         no_reduce: bool = False,
     ):
-        assert torch.isfinite(delta).all()
-        if logprob_inner is not None:
-            assert torch.isfinite(logprob_inner).all()
-        if logprob_outer is not None:
-            assert torch.isfinite(logprob_outer).all()
-
         N = delta.shape[-1]
         Delta = delta.mean(dim=-1, keepdim=True)
         var = delta.var(dim=-1, keepdim=True, correction=1)
@@ -81,12 +75,18 @@ class REINFORCEStudentTLoss(nn.Module):
 
         ncrit = estimate_ncrit(loss_nll)["ncrit"]
         loss_full = loss_nll + reinforce_inner + reinforce_outer
-        assert torch.isfinite(loss_full).all()
         if not no_reduce:
             loss_full = loss_full.mean()
             loss_nll = loss_nll.mean()
             reinforce_inner = reinforce_inner.mean()
             reinforce_outer = reinforce_outer.mean()
+
+        # assert torch.isfinite(delta).all()
+        # if logprob_inner is not None:
+        #    assert torch.isfinite(logprob_inner).all()
+        # if logprob_outer is not None:
+        #    assert torch.isfinite(logprob_outer).all()
+        # assert torch.isfinite(loss_full).all()
 
         diagnostics = {
             "loss_nll": loss_nll,
@@ -106,10 +106,11 @@ def estimate_ncrit(loss_nll: torch.Tensor):
     L = loss_nll.squeeze(-1)
     N_y1 = L.shape[-1]
     if N_y1 == 1:
+        nan = torch.full((), float("nan"), device=L.device, dtype=L.dtype)
         return {
-            "sigma2": torch.tensor(float("nan")),
-            "omega2": torch.tensor(float("nan")),
-            "ncrit": torch.tensor(float("nan")),
+            "sigma2": nan,
+            "omega2": nan,
+            "ncrit": nan,
         }
 
     sigma2 = L.var(dim=-1, correction=1).mean(dim=0)

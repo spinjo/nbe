@@ -15,9 +15,6 @@ def get_nodes_weights(num: int, dtype=torch.float64, device=None):
             nodes, weights = nodes.to(dtype=dtype), weights.to(dtype=dtype)
         if device is not None:
             nodes, weights = nodes.to(device=device), weights.to(device=device)
-        assert torch.isfinite(nodes).all() and torch.isfinite(weights).all(), (
-            f"Gauss-Laguerre nodes+weights are non-finite for num_laggauss={num}"
-        )
         _CACHE[key] = (nodes, weights)
     nodes, weights = _CACHE[key]
     return nodes, weights

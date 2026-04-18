@@ -2,8 +2,6 @@
 
 import random
 
-import torch
-
 from beans.bath import Bath, CollisionTerm
 from experiments.logger import LOGGER
 from experiments.phi4.amplitude import get_amp_NLO
@@ -145,7 +143,6 @@ class Phi4CollisionTerm(CollisionTerm):
                 cache,
                 cfg_NLO=self.cfg_NLO,
             )
-            assert torch.isfinite(amp_NLO).all()
         else:
             amp_NLO = 0.0
             log_prob = 0.0

@@ -1,5 +1,25 @@
 import torch
 
+_CONST_CACHE = {}
+
+
+def _get_eye3(device, dtype):
+    key = ("eye3", device, dtype)
+    t = _CONST_CACHE.get(key)
+    if t is None:
+        t = torch.eye(3, device=device, dtype=dtype)
+        _CONST_CACHE[key] = t
+    return t
+
+
+def _get_minkowski(device, dtype):
+    key = ("g", device, dtype)
+    t = _CONST_CACHE.get(key)
+    if t is None:
+        t = torch.diag(torch.tensor([1, -1, -1, -1], device=device, dtype=dtype))
+        _CONST_CACHE[key] = t
+    return t
+
 
 def get_mass(p, tiny=None):
     tiny = torch.finfo(p.dtype).tiny ** 0.2 if tiny is None else tiny
@@ -29,12 +49,12 @@ def spherical_to_cartesian(r, phi, theta):
 def restframe_boost(p, tiny=None):
     """Construct boost to rest frame."""
     tiny = torch.finfo(p.dtype).tiny ** 0.2 if tiny is None else tiny
-    beta = p[..., 1:] / p[..., [0]]
+    beta = p[..., 1:] / p[..., :1]
     beta2 = (beta**2).sum(dim=-1, keepdim=True)
     gamma = torch.rsqrt(torch.clamp_min(1 - beta2, min=tiny))
     boost = -gamma * beta
 
-    eye3 = torch.eye(3, device=p.device, dtype=p.dtype)
+    eye3 = _get_eye3(p.device, p.dtype)
     eye3 = eye3.reshape(*(1,) * len(p.shape[:-1]), 3, 3).expand(*p.shape[:-1], 3, 3)
     scale = (gamma - 1) / torch.clamp_min(beta2, min=tiny)
     outer = beta.unsqueeze(-1) * beta.unsqueeze(-2)
@@ -76,8 +96,7 @@ def trafo_to_z_axis(p1, p2, tiny=None):
 
     trafo = torch.einsum("...ij,...jk->...ik", rotation, boost)
 
-    signature = torch.tensor([1, -1, -1, -1], device=p1.device, dtype=p1.dtype)
-    g = torch.diag(signature).view(1, 4, 4)
+    g = _get_minkowski(p1.device, p1.dtype)
     trafo_inv = g @ trafo.transpose(-1, -2) @ g
 
     return trafo, trafo_inv
