@@ -133,8 +133,6 @@ class Phi4SingleExperiment(BaseExperiment):
             "Delta_abs": diagnostics["Delta"].mean().abs(),
             "t_sq": diagnostics["t_sq"].mean(),
         }
-        if not self.particles[0].is_boson:
-            metrics["efficiency"] = particle.cache["default"]["norm"].mean()
         if self.cfg.training.nsamples_y1 > 1:
             metrics["n_y1sampling-wins_min"] = diagnostics["ncrit"].min()
             metrics["n_y1sampling-wins_max"] = diagnostics["ncrit"].max()
@@ -187,11 +185,6 @@ class Phi4SingleExperiment(BaseExperiment):
         else:
             std = 0
         LOGGER.info(f"Collision integral = {Delta:.2e} +/- {std:.2e}")
-
-        if not self.particles[0].is_boson:
-            LOGGER.info(
-                f"Fermion acceptance rate: {self.particles[0].cache['default']['norm'].mean().item():.4f}"
-            )
 
         x_boundary = (
             self.xsampler_boundary.sample((1,)) if self.cfg.approach.mode == "boltzmann" else x
