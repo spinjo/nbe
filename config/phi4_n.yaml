@@ -33,7 +33,7 @@ model:
  coupling_mean: 1e0
  coupling_std_rel: 0.1
  mass: 0
- mP: 1e5
+ mP: 1e4
  mass0: 1
  temperature_mean: 1
  temperature_std_rel: 0.1
@@ -46,6 +46,7 @@ model:
   num_laggauss: 8
 
 training:
+ iterations: 50000
  batchsize: 100
  nsamples: 2000
  nsamples_y1: 1
