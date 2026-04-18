@@ -3,11 +3,13 @@ from numpy.polynomial.laguerre import laggauss as _np_laggauss
 
 _CACHE = {}
 
+NUM_MAX = {torch.float64: 186, torch.float32: 30}
+
 
 def get_nodes_weights(num: int, dtype=torch.float64, device=None):
     key = (num, dtype, torch.device(device) if device is not None else None)
     if key not in _CACHE:
-        assert num <= 186, f"num_laggauss={num}>186 not supported"
+        num = min(num, NUM_MAX[dtype])
         nodes, weights = _np_laggauss(num)
         nodes = torch.tensor(nodes)
         weights = torch.tensor(weights)

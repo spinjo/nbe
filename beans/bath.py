@@ -22,6 +22,7 @@ class Bath:
         mass0,
         normalize=True,
         reinforce_outer=True,
+        use_gpu=True,
         num_threads=1,
         num_streams=1,
     ):
@@ -41,7 +42,7 @@ class Bath:
 
         self.pool = (
             CUDAStreamPool(num_streams=num_streams)
-            if torch.cuda.is_available()
+            if use_gpu and torch.cuda.is_available()
             else CPUThreadPool(num_workers=num_threads)
         )
         LOGGER.info(f"Initialized {self.pool}")
@@ -254,7 +255,7 @@ class Bath:
 
         diagnostics_dict = {}
         number_densities = torch.stack(
-            [p.get_number_density(cache=cache) for p in self.particles], dim=1
+            [p.get_number_density(cache=cache) / p.dofs for p in self.particles], dim=1
         )
         number_densities = number_densities.unsqueeze(-1).unsqueeze(-1).clamp(min=self.eps)
         diagnostics_dict["df_dlogx"] = torch.zeros_like(normalization)
@@ -284,7 +285,6 @@ class Bath:
         }
         return violation, results["logprob"], logprob_outer, diagnostics_dict, diff_dict
 
-    @torch.no_grad()
     def get_fluid_violation(self, nsamples, cache="default", mode="boltzmann"):
         # LHS: standard 'fluid' equation (moments of distribution function
         LHS_terms = []
@@ -365,7 +365,7 @@ class Bath:
     def get_hubble_x(self, cache="default"):
         # Note: mP is non-comoving and we compute the comoving hubble constant, so the factors of x are correct
         x = self.particles[0].cache[cache]["x"].view(-1, 1, 1, 1)
-        mP = self.mP * x / self.mass0
+        mP = (self.mP * x / self.mass0).clamp(min=self.tiny)
         grav = 1 / mP**2
         rho_total = 0.0
         for particle in self.particles:
@@ -480,7 +480,7 @@ class CollisionTerm(Task):
             * pt1.get_Fdeg(cache)
             * pt2.get_Fdeg(cache)
         )
-        normalization = norm_pls + norm_mns
+        normalization = norm_pls * norm_mns / (norm_pls + norm_mns).clamp(min=self.eps)
 
         self.results[cache] = {}
         self.results[cache]["integrand"] = integrand

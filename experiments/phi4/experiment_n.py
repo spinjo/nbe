@@ -36,7 +36,7 @@ class Phi4NExperiment(BaseExperiment):
         )
         self.xsampler_boundary = Deterministic(x0=0.0, device=self.device)
 
-        self.bath = instantiate(self.cfg.bath, particles=self.particles)
+        self.bath = instantiate(self.cfg.bath, particles=self.particles, use_gpu=self.cfg.gpus != 0)
         self.loss_fn = REINFORCEStudentTLoss(nu=self.cfg.approach.nu)
 
         if self.cfg.approach.boundary == "minimal":
