@@ -1,16 +1,31 @@
 exp_type: phi4_1
 exp_name: phi4_1_debug
 
-bath:
- heteroscedastic: true
+approach:
  boundary: minimal
- boundary_std: 1e-2
- boundary_mdmm: true
- boundary_mdmm_damping: 1.0
- xsampler_s: 1
- gamma_scale: false
+ scale: 2
+ nu: 100
+ mode: boltzmann
+
+bath:
+ _target_: experiments.phi4.bath.SingleParticle
+ normalize: true
+ reinforce_outer: true
+ coupling: ${model.coupling}
+ include_NLO: ${model.include_NLO}
+ cfg_NLO: ${model.cfg_NLO}
+ mass0: ${model.mass0}
+ mP: ${model.mP}
+
+boundary:
+ _target_: beans.loss.BoundaryLoss
+ mdmm: true
+ damping: 1.0
+ std: 1e-2
+ num_lambdas: null
 
 model:
+ is_boson: true
  coupling: 1e0
  mass: 0
  mP: 1e4
@@ -18,10 +33,17 @@ model:
  temperature: 1
  dofs: 1
  include_NLO: false
+ equilibrium: false
+ cfg_NLO:
+  strategy: mc
+  mc_samples: 4
+  num_laggauss: 8
 
 training:
- batchsize: 50
- nsamples: 1000
+ iterations: 10000
+ batchsize: 100
+ nsamples: 2000
+ nsamples_y1: 1
 
 particles:
  _target_: torch.nn.ModuleList
@@ -37,6 +59,7 @@ evaluation:
  nbatches: 100
 
 defaults:
- - particle@particle0
+ - learnedparticle@particle0
+ - equiparticle@particle1
  - default
  - _self_

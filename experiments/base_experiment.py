@@ -3,6 +3,7 @@
 import logging
 import os
 import resource
+import subprocess
 import time
 import zipfile
 from pathlib import Path
@@ -32,7 +33,12 @@ class BaseExperiment:
         # pass all exceptions to the logger
         try:
             run_name = self._init()
-            git_hash = os.popen("git rev-parse HEAD").read().strip()[:7]
+            try:
+                git_hash = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()[
+                    :7
+                ]
+            except (subprocess.CalledProcessError, FileNotFoundError):
+                git_hash = "unknown"
             LOGGER.info(
                 f"### Starting experiment {self.cfg.exp_name}/{run_name} (git_hash={git_hash}, jobid={self.cfg.jobid}) ###"
             )
@@ -171,7 +177,9 @@ class BaseExperiment:
         # create experiment directory
         run_dir = Path(self.cfg.run_dir).resolve()
         if run_dir.exists() and not self.warm_start:
-            raise ValueError(f"Experiment in directory {self.cfg.run_dir} alredy exists. Aborting.")
+            raise ValueError(
+                f"Experiment in directory {self.cfg.run_dir} already exists. Aborting."
+            )
         os.makedirs(run_dir, exist_ok=True)
         os.makedirs(os.path.join(run_dir, "states"), exist_ok=True)
 
@@ -524,7 +532,10 @@ class BaseExperiment:
             state_path,
         )
 
-    def init_physics():
+    def init_physics_pre(self):
+        pass
+
+    def init_physics_post(self):
         pass
 
     @torch.no_grad()

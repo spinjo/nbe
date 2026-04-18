@@ -8,7 +8,6 @@ tqdm
 numpy
 matplotlib
 scipy
-mpmath
 
 # deep learning
 torch>=2.0.0

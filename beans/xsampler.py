@@ -5,9 +5,11 @@ import torch.distributions as D
 
 
 class Deterministic(D.Distribution):
+    arg_constraints = {"value": D.constraints.nonnegative}
+
     def __init__(self, x0, device):
-        super().__init__()
         self.value = torch.tensor(x0, device=device)
+        super().__init__()
 
     def sample(self, sample_shape):
         return self.value.expand(sample_shape)

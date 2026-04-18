@@ -2,8 +2,8 @@ import pytest
 import torch
 from tqdm.auto import tqdm
 
-from beans.networks.mlp import MLP
-from beans.particle import Particle
+from beans.mlp import MLP
+from beans.particle import LearnedParticle
 
 
 @pytest.mark.parametrize("mass", [0.0, 1.0])
@@ -17,7 +17,7 @@ def test_shapes(mass, is_boson, dofs, temperature, batchsize=16, nsamples=100):
     def net(out_channels):
         return MLP(in_channels=1, out_channels=out_channels, hidden_channels=32, hidden_layers=2)
 
-    particle = Particle(
+    particle = LearnedParticle(
         net=net,
         mass=mass,
         temperature=temperature,
@@ -57,12 +57,11 @@ def test_fermion_f_le_1(mass, temperature=1, iterations=100):
     def net(out_channels):
         return MLP(in_channels=1, out_channels=out_channels, hidden_channels=32, hidden_layers=2)
 
-    particle = Particle(
+    particle = LearnedParticle(
         net=net,
         mass=mass,
         temperature=temperature,
         is_boson=False,
-        learn_eta=False,
     )
     u = torch.zeros(1)
 

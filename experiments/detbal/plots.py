@@ -7,7 +7,7 @@ from pdf2image import convert_from_path
 
 from experiments.logger import LOGGER
 from experiments.plots import plot_training_metric
-from experiments.utils import least_squares_linear_fit
+from experiments.utils import least_squares_linear_fit, trapezoidal_weights
 
 
 def plotter(cfg, plot_path, plot_dict):
@@ -21,7 +21,6 @@ def plotter(cfg, plot_path, plot_dict):
                 labels=["train", "val"],
                 rightmetric=plot_dict["train_lr"],
                 rightlabel="Learning rate",
-                logy=not cfg.bath.heteroscedastic,
             )
             plot_training_metric(
                 file=file,
@@ -36,7 +35,6 @@ def plotter(cfg, plot_path, plot_dict):
                 labels=["train"],
                 rightmetric=plot_dict["train_lr"],
                 rightlabel="Learning rate",
-                logy=not cfg.bath.heteroscedastic,
             )
             for key in plot_dict["train_metrics"].keys():
                 plot_training_metric(
@@ -46,11 +44,11 @@ def plotter(cfg, plot_path, plot_dict):
                     labels=["train", "val"],
                     logy=key
                     in [
-                        "loss_main_simple",
+                        "loss_nll",
                         "mse",
                         "mean_abs",
                         "std",
-                        "loss_boundary_simple",
+                        "loss_boundary_mse",
                         "absdev_eta_density",
                         "absdev_number_density",
                         "absdev_pressure_density",
@@ -170,25 +168,16 @@ def plotter(cfg, plot_path, plot_dict):
         filename = f"{plot_path}/mixture.pdf"
         with PdfPages(filename) as file:
             for step, vals in reversed(plot_dict["val_tracker"].items()):
-                weights_lin = cfg.particle0.generator_kwargs.n_dist * vals["weights_lin"]
-                weights_sq = cfg.particle0.generator_kwargs.n_dist * vals["weights_sq"]
+                weights = cfg.particle0.generator_kwargs.n_dist * vals["weights"]
 
                 fig, ax = plt.subplots(1, 1, figsize=(5, 4))
                 ax.scatter(
-                    vals["conc_lin"],
-                    vals["rate_lin"],
-                    s=weights_lin,
+                    vals["conc"],
+                    vals["rate"],
+                    s=weights,
                     c="r",
                     alpha=0.5,
                     label=r"$\gamma (z|\alpha, \lambda)$ terms",
-                )
-                ax.scatter(
-                    vals["conc_sq"],
-                    vals["rate_sq"],
-                    s=weights_sq,
-                    c="b",
-                    alpha=0.5,
-                    label=r"$\gamma (z^2|\alpha, \lambda)$ terms",
                 )
                 ax.set_xlabel(r"$\alpha$")
                 ax.set_ylabel(r"$\lambda$")
@@ -217,7 +206,8 @@ def plotter(cfg, plot_path, plot_dict):
                 Phi_learned = torch.log((1 + sign * f_learned) / f_learned)
                 energy = (y**2 + (0 * cfg.particle0.mass) ** 2).sqrt()  # x = 0
                 energy_rel = energy / cfg.particle0.temperature
-                slope, intercept, wrmse = least_squares_linear_fit(energy, Phi_learned)
+                w = f_learned * trapezoidal_weights(energy)
+                slope, intercept, wrmse = least_squares_linear_fit(energy, Phi_learned, w)
                 Phi_fit = slope * energy + intercept
                 temperature = 1 / slope
                 chem_potential = intercept * temperature
@@ -299,7 +289,8 @@ def plotter(cfg, plot_path, plot_dict):
                 Phi_learned = -torch.log(f_learned / (1 + sign * f_learned))
                 energy = (y**2 + (1 * cfg.particle0.mass) ** 2).sqrt()  # x = 1
                 energy_rel = energy / cfg.particle0.temperature
-                slope, intercept, wrmse = least_squares_linear_fit(energy, Phi_learned)
+                w = f_learned * trapezoidal_weights(energy)
+                slope, intercept, wrmse = least_squares_linear_fit(energy, Phi_learned, w)
                 Phi_fit = slope * energy + intercept
                 temperature = 1 / slope
                 chem_potential = intercept * temperature

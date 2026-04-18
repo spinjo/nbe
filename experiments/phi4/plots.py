@@ -17,7 +17,6 @@ def plotter(cfg, plot_path, plot_dict):
                 labels=["train", "val"],
                 rightmetric=plot_dict["train_lr"],
                 rightlabel="Learning rate",
-                logy=not cfg.bath.heteroscedastic,
             )
             plot_training_metric(
                 file=file,
@@ -32,7 +31,6 @@ def plotter(cfg, plot_path, plot_dict):
                 labels=["train"],
                 rightmetric=plot_dict["train_lr"],
                 rightlabel="Learning rate",
-                logy=not cfg.bath.heteroscedastic,
             )
             for key in plot_dict["train_metrics"].keys():
                 plot_training_metric(
@@ -42,15 +40,17 @@ def plotter(cfg, plot_path, plot_dict):
                     labels=["train", "val"],
                     logy=key
                     in [
-                        "loss_main_simple",
-                        "loss_boundary_simple",
-                        "mse",
-                        "mean_abs",
+                        "loss_nll",
+                        "loss_boundary_mse",
+                        "Delta_abs",
                         "std",
                         "absdev_eta_density",
                         "absdev_number_density",
                         "absdev_pressure_density",
                         "absdev_energy_density",
+                        "t_sq",
+                        "n_y1sampling-wins_min",
+                        "n_y1sampling-wins_max",
                     ],
                 )
 
@@ -163,46 +163,39 @@ def plotter(cfg, plot_path, plot_dict):
                 plt.close()
 
         filename = f"{plot_path}/mixture.pdf"
-        with PdfPages(filename) as file:
-            for key, vals in plot_dict["fixed_x"].items():
-                weights_lin = cfg.particle0.generator_kwargs.n_dist * vals["weights_lin"]
-                weights_sq = cfg.particle0.generator_kwargs.n_dist * vals["weights_sq"]
-                lin_frac = vals["weights_lin"].sum()
-                sq_frac = vals["weights_sq"].sum()
+        if not cfg.model.equilibrium:
+            with PdfPages(filename) as file:
+                for key, vals in plot_dict["fixed_x"].items():
+                    z = vals["z"]
+                    weights = cfg.particle0.generator_kwargs.n_dist * vals["weights"]
 
-                fig, ax = plt.subplots(1, 1, figsize=(5, 4))
-                ax.scatter(
-                    vals["conc_lin"],
-                    vals["rate_lin"],
-                    s=weights_lin,
-                    c="r",
-                    alpha=0.5,
-                    label=rf"$\gamma (z|\alpha,\lambda)$ terms ({lin_frac * 1e2:.1f}%)",
-                )
-                ax.scatter(
-                    vals["conc_sq"],
-                    vals["rate_sq"],
-                    s=weights_sq,
-                    c="b",
-                    alpha=0.5,
-                    label=rf"$\gamma (z^2|\alpha,\lambda)$ terms ({sq_frac * 1e2:.1f}%)",
-                )
-                ax.set_xlabel(r"$\alpha$")
-                ax.set_ylabel(r"$\lambda$")
-                ax.set_xlim(0, 5)
-                ax.set_ylim(0, 5)
-                ax.legend(frameon=False, loc=2)
-                ax.grid()
-                ax.text(
-                    0.95,
-                    0.95,
-                    key,
-                    transform=ax.transAxes,
-                    ha="right",
-                    va="top",
-                )
-                plt.savefig(file, format="pdf")
-                plt.close()
+                    fig, ax = plt.subplots(1, 1, figsize=(5, 4))
+                    ax.set_xscale("log")
+                    ax.set_yscale("log")
+                    ax.set_xlim(1e0, 1e3)
+                    ax.set_ylim(1e-2, 1e2)
+                    ax.scatter(
+                        vals["conc"],
+                        vals["rate"],
+                        s=weights,
+                        c="r",
+                        alpha=0.5,
+                        label=r"$\gamma (z|\alpha,\lambda)$ terms",
+                    )
+                    ax.set_xlabel(r"$\alpha$")
+                    ax.set_ylabel(r"$\lambda$")
+                    ax.legend(frameon=False, loc=2)
+                    ax.grid()
+                    ax.text(
+                        0.95,
+                        0.95,
+                        key,
+                        transform=ax.transAxes,
+                        ha="right",
+                        va="top",
+                    )
+                    plt.savefig(file, format="pdf")
+                    plt.close()
 
         filename = f"{plot_path}/phi_fit.pdf"
         with PdfPages(filename) as file:
@@ -213,6 +206,8 @@ def plotter(cfg, plot_path, plot_dict):
                 temperature = vals["fit"]["temperature"]
                 chem_potential = vals["fit"]["chem_potential"]
                 wrmse = vals["fit"]["wrmse"]
+                m_over_T = vals["m_over_T"]
+                energy_rel -= m_over_T
 
                 fig, axs = plt.subplots(
                     3,
@@ -251,7 +246,6 @@ def plotter(cfg, plot_path, plot_dict):
                 ax2.set_yscale("log")
                 ax2.plot(energy_rel, diff.abs(), "r-")
                 ax2.set_ylabel(r"$|\Phi_\mathrm{NN}-\Phi_\mathrm{fit}|$")
-                ax2.set_xlabel(r"$E$")
                 yvals = [1e0, 1e-2, 1e-4, 1e-6]
                 ax2.set_yticks(yvals)
                 for yval in yvals:
@@ -262,13 +256,13 @@ def plotter(cfg, plot_path, plot_dict):
                 ax3.set_yscale("log")
                 ax3.plot(energy_rel, ratio.abs(), "r-")
                 ax3.set_ylabel(r"$\frac{|\Phi_\mathrm{NN}-\Phi_\mathrm{fit}|}{|\Phi_\mathrm{NN}|}$")
-                ax3.set_xlabel(r"$E/T_0$")
+                ax3.set_xlabel(r"$(E-m)/T_0$")
                 yvals = [1e0, 1e-2, 1e-4, 1e-6]
                 ax3.set_yticks(yvals)
                 for yval in yvals:
                     ax3.plot(energy_rel, energy_rel * 0 + yval, "k--", lw=0.5)
                 ax3.set_ylim(1e-7, 1e1)
-                ax3.set_xlim(z.min(), z.max())
+                ax3.set_xlim(energy_rel.min(), energy_rel.max())
 
                 fig.savefig(file, format="pdf")
                 plt.close()
@@ -285,21 +279,22 @@ def plotter(cfg, plot_path, plot_dict):
             heights = counts / (counts.sum() * log_widths)
 
             for key, val in vals.items():
+                val = val.squeeze(dim=-1) if len(val.shape) == 3 else val
+
                 if key == "x":
                     continue
 
                 fig, ax = plt.subplots()
                 ax.set_xscale("log")
                 if key not in [
-                    "dev",
                     "Delta",
                     "C",
-                    "C/H_x",
+                    "C/H",
                     "fluid_LHS",
                     "fluid_RHS",
                     "C/Gamma_pls",
                     "C/Gamma_mns",
-                    "df_dx",
+                    "df_dlogx",
                 ]:
                     ax.set_yscale("log")
 
@@ -308,7 +303,7 @@ def plotter(cfg, plot_path, plot_dict):
                     edges[:-1], heights, width=np.diff(edges), align="edge", alpha=0.2, color="r"
                 )
 
-                if key in ["C/H_x abs", "Gamma_pls/H_x", "Gamma_mns/H_x", "Delta_abs"]:
+                if key in ["C/H abs", "Gamma_pls/H", "Gamma_mns/H", "Delta_abs"]:
                     ax.plot(x, x * 0 + 1, "k--")
 
                 if len(val.shape) == 1:
@@ -327,5 +322,6 @@ def plotter(cfg, plot_path, plot_dict):
                 plt.close()
 
 
-def get_z_test():
-    return torch.linspace(1e-5, 10, 10000)
+def get_z_test(m_over_T, zmin=1e-5, zmax=10):
+    zmax = (2 * zmax * m_over_T + zmax**2) ** 0.5
+    return torch.linspace(zmin, zmax, 10000)

@@ -5,60 +5,55 @@ import math
 import os
 
 import torch
+from hydra.utils import instantiate
 
-from beans.utils.loss import HeteroscedasticLossWithScoreFunction, MDMMMSELoss
-from beans.utils.xsampler import Deterministic, LogNormal
+from beans.loss import REINFORCEStudentTLoss
+from beans.xsampler import Deterministic, LogNormal
 from experiments.base_experiment import BaseExperiment
 from experiments.logger import LOGGER
-from experiments.phi4.bath import SingleParticle
 from experiments.phi4.plots import get_z_test, plotter
-from experiments.utils import least_squares_linear_fit
+from experiments.utils import least_squares_linear_fit, trapezoidal_weights
 
 
-class Phi4SingleExeriment(BaseExperiment):
+class Phi4SingleExperiment(BaseExperiment):
     def init_physics_pre(self):
+        assert self.cfg.approach.mode in ["boltzmann", "detbal", "detbal2"], (
+            f"Unknown mode: {self.cfg.approach.mode}"
+        )
+
+        if self.cfg.model.equilibrium:
+            self.cfg.particle1.learn_temperature = True
+            self.cfg.particles.modules[0] = self.cfg.particle1
+
+        self.cfg.particles.modules[0].scale = self.cfg.approach.scale
         self.cfg.particles.modules[0].mass = self.cfg.model.mass
         self.cfg.particles.modules[0].mass0 = self.cfg.model.mass0
         self.cfg.particles.modules[0].dofs = self.cfg.model.dofs
         self.cfg.particles.modules[0].temperature = self.cfg.model.temperature
+        self.cfg.particles.modules[0].is_boson = self.cfg.model.is_boson
 
     def init_physics_post(self):
         self.xsampler = LogNormal(
-            x0=self.cfg.model.mass0, s=self.cfg.bath.xsampler_s, device=self.device
+            x0=self.cfg.model.mass0, s=self.cfg.approach.scale, device=self.device
         )
         self.xsampler_boundary = Deterministic(x0=0.0, device=self.device)
 
-        self.bath = SingleParticle(
-            particle=self.particles[0],
-            coupling=self.cfg.model.coupling,
-            mass0=self.cfg.model.mass0,
-            mP=self.cfg.model.mP,
-            include_NLO=self.cfg.model.include_NLO,
-            gamma_scale=self.cfg.bath.gamma_scale,
-        )
+        self.bath = instantiate(self.cfg.bath, particles=self.particles, use_gpu=self.cfg.gpus != 0)
 
-        self.loss_fn = HeteroscedasticLossWithScoreFunction(
-            dtype=self.dtype,
-            heteroscedastic=self.cfg.bath.heteroscedastic,
-        )
+        self.loss_fn = REINFORCEStudentTLoss(nu=self.cfg.approach.nu)
 
-        if self.cfg.bath.boundary == "minimal":
-            num_lambdas = 2
-        elif self.cfg.bath.boundary == "naive":
+        if self.cfg.approach.boundary == "minimal":
+            num_lambdas = 3
+        elif self.cfg.approach.boundary == "naive":
             num_lambdas = 1
         else:
             num_lambdas = 0
-        self.boundary_fn = MDMMMSELoss(
-            mdmm=self.cfg.bath.boundary_mdmm,
-            damping=self.cfg.bath.boundary_mdmm_damping,
-            scale=1 / (2 * self.cfg.bath.boundary_std**2),
-            num_lambdas=num_lambdas,
-        )
+        self.boundary_fn = instantiate(self.cfg.boundary, num_lambdas=num_lambdas)
 
     def _init_optimizer(self, param_groups=None):
         param_groups = [{"params": self.particles.parameters(), "lr": self.cfg.training.lr}]
 
-        if self.cfg.bath.boundary_mdmm:
+        if self.cfg.boundary.mdmm:
             param_groups.append(
                 {
                     "params": [self.boundary_fn.lambdas],
@@ -72,49 +67,53 @@ class Phi4SingleExeriment(BaseExperiment):
         x = self.xsampler.sample((self.cfg.training.batchsize,))
         self.bath.fill_cache(x)
 
-        x_boundary = self.xsampler_boundary.sample((1,))
+        x_boundary = (
+            self.xsampler_boundary.sample((1,)) if self.cfg.approach.mode == "boltzmann" else x
+        )
         self.bath.fill_cache(x_boundary, cache="boundary")
 
-        integrand, score_inner, score_outer, _ = self.bath.get_boltzmann_violation(
-            nsamples=self.cfg.training.nsamples
+        integrand, logprob_inner, logprob_outer, _, _ = self.bath.get_violation(
+            mode=self.cfg.approach.mode,
+            nsamples=self.cfg.training.nsamples,
+            nsamples_y1=self.cfg.training.nsamples_y1,
         )
         loss_main, diagnostics = self.loss_fn(
-            integrand, score_inner=score_inner, score_outer=score_outer
+            integrand, logprob_inner=logprob_inner, logprob_outer=logprob_outer
         )
 
-        if self.cfg.bath.boundary == "minimal":
+        if self.cfg.approach.boundary == "minimal":
             penalties = self.bath.get_boundary_condition_minimal(cache="boundary")
-            loss_boundary, loss_boundary_simple = self.boundary_fn(penalties)
-        elif self.cfg.bath.boundary == "naive":
+            loss_boundary, loss_boundary_mse = self.boundary_fn(penalties)
+        elif self.cfg.approach.boundary == "naive":
             penalties = self.bath.get_boundary_condition_naive(
                 nsamples=self.cfg.training.nsamples, cache="boundary"
             )
-            loss_boundary, loss_boundary_simple = self.boundary_fn(penalties)
+            loss_boundary, loss_boundary_mse = self.boundary_fn(penalties)
         else:
             loss_boundary = torch.tensor(0.0, device=self.device, dtype=self.dtype)
-            loss_boundary_simple = loss_boundary
+            loss_boundary_mse = loss_boundary
 
-        # loss (good gradients, to be used in backprop) vs loss_simple (interpretable, nicely goes down)
+        # loss (good gradients, to be used in backprop) vs loss_nll (interpretable, nicely goes down)
         loss = loss_main + loss_boundary
-        loss_simple = diagnostics["loss_simple"] + loss_boundary_simple
+        loss_simple = diagnostics["loss_nll"] + loss_boundary_mse
 
         particle = self.particles[0]
         eta_density = (
-            particle.get_eta_density(cache="boundary") - particle.eta_density_equi(cache="boundary")
-        ) / particle.eta_density_equi(cache="boundary")
+            particle.get_eta_density(cache="boundary")
+            - particle.eta_density_boundary(cache="boundary")
+        ) / particle.eta_density_boundary(cache="boundary")
         energy_density = (
             particle.get_energy_density(cache="boundary")
-            - particle.energy_density_equi(cache="boundary")
-        ) / particle.energy_density_equi(cache="boundary")
+            - particle.energy_density_boundary(cache="boundary")
+        ) / particle.energy_density_boundary(cache="boundary")
         pressure_density = (
             particle.get_pressure_density(cache="boundary")
-            - particle.pressure_density_equi(cache="boundary")
-        ) / particle.pressure_density_equi(cache="boundary")
+            - particle.pressure_density_boundary(cache="boundary")
+        ) / particle.pressure_density_boundary(cache="boundary")
         number_density = (
             particle.get_number_density(cache="boundary")
-            - particle.number_density_equi(cache="boundary")
-        ) / particle.number_density_equi(cache="boundary")
-
+            - particle.number_density_boundary(cache="boundary")
+        ) / particle.number_density_boundary(cache="boundary")
         metrics = {
             "absdev_eta_density": eta_density.abs().mean(),
             "absdev_energy_density": energy_density.abs().mean(),
@@ -125,20 +124,19 @@ class Phi4SingleExeriment(BaseExperiment):
             "pressure_density": particle.get_pressure_density(cache="boundary").mean(),
             "number_density": particle.get_number_density(cache="boundary").mean(),
             "loss_main": loss_main,
-            "loss_main_simple": diagnostics["loss_simple"],
-            "loss_score_outer": diagnostics["loss_score_outer"],
-            "loss_score_inner": diagnostics["loss_score_inner"],
+            "loss_simple": loss_simple,
+            "loss_nll": diagnostics["loss_nll"],
+            "loss_reinforce_outer": diagnostics["loss_reinforce_outer"],
+            "loss_reinforce_inner": diagnostics["loss_reinforce_inner"],
             "loss_boundary": loss_boundary,
-            "loss_boundary_simple": loss_boundary_simple,
-            "mse": diagnostics["Delta"].square().mean(),
-            "mean": diagnostics["Delta"].mean(),
-            "mean_abs": diagnostics["Delta"].mean().abs(),
-            "scale": particle.log_scale.exp()
-            if hasattr(particle, "log_scale")
-            else torch.tensor(1.0, device=self.device),
+            "loss_boundary_mse": loss_boundary_mse,
+            "Delta": diagnostics["Delta"].mean(),
+            "Delta_abs": diagnostics["Delta"].mean().abs(),
+            "t_sq": diagnostics["t_sq"].mean(),
         }
-        if not self.particles[0].is_boson:
-            metrics["efficiency"] = particle.cache["default"]["norm"].mean()
+        if self.cfg.training.nsamples_y1 > 1:
+            metrics["n_y1sampling-wins_min"] = diagnostics["ncrit"].min()
+            metrics["n_y1sampling-wins_max"] = diagnostics["ncrit"].max()
         for i in range(len(self.boundary_fn.lambdas)):
             metrics[f"lambda_{i}"] = self.boundary_fn.lambdas[i]
         std = diagnostics["std"]
@@ -159,12 +157,13 @@ class Phi4SingleExeriment(BaseExperiment):
 
         if self.cfg.evaluation.fixed_x:
             self.results_fixed_x = {}
-            x_boundary = self.xsampler_boundary.sample((1,))
-            self._eval_fixed_x("boundary", x_boundary)
 
-            x_shape = self.xsampler_boundary.sample((1,))
+            if self.cfg.approach.mode == "boltzmann":
+                x_boundary = self.xsampler_boundary.sample((1,))
+                self._eval_fixed_x("boundary", x_boundary)
+
             for x in self.cfg.evaluation.x_points:
-                x_tensor = x * torch.ones_like(x_shape)
+                x_tensor = torch.full((1,), x)
                 self._eval_fixed_x(f"x={x}", x_tensor)
 
     def _eval_print(self):
@@ -172,38 +171,39 @@ class Phi4SingleExeriment(BaseExperiment):
         x = self.xsampler_boundary.sample((1,))
         self.bath.fill_cache(x)
 
-        integrand, score_inner, score_outer, _ = self.bath.get_boltzmann_violation(
-            nsamples=self.cfg.evaluation.nsamples
+        integrand, logprob_inner, logprob_outer, _, _ = self.bath.get_violation(
+            mode=self.cfg.approach.mode,
+            nsamples=self.cfg.evaluation.nsamples,
+            nsamples_y1=self.cfg.training.nsamples_y1,
         )
-        _, diagnostics = self.loss_fn(integrand, score_inner=score_inner, score_outer=score_outer)
-        dev, std = diagnostics["Delta"], diagnostics["std"]
-        dev = dev.squeeze(0).cpu().mean().item()
+        _, diagnostics = self.loss_fn(
+            integrand, logprob_inner=logprob_inner, logprob_outer=logprob_outer
+        )
+        Delta, std = diagnostics["Delta"], diagnostics["std"]
+        Delta = Delta.squeeze(0).cpu().mean().item()
         if std is not None:
             std = std.squeeze(0).cpu().mean().item()
         else:
             std = 0
-        LOGGER.info(f"Collision integral = {dev:.2e} +/- {std:.2e}")
+        LOGGER.info(f"Collision integral = {Delta:.2e} +/- {std:.2e}")
 
-        if not self.particles[0].is_boson:
-            LOGGER.info(
-                f"Fermion acceptance rate: {self.particles[0].cache['default']['norm'].mean().item():.4f}"
-            )
-
-        x_boundary = self.xsampler_boundary.sample((1,))
+        x_boundary = (
+            self.xsampler_boundary.sample((1,)) if self.cfg.approach.mode == "boltzmann" else x
+        )
         self.bath.fill_cache(x_boundary, cache="boundary")
-        if self.cfg.bath.boundary == "minimal":
+        if self.cfg.approach.boundary == "minimal":
             penalties = self.bath.get_boundary_condition_minimal()
-            loss_boundary, loss_boundary_simple = self.boundary_fn(penalties)
-        elif self.cfg.bath.boundary == "naive":
+            loss_boundary, loss_boundary_mse = self.boundary_fn(penalties)
+        elif self.cfg.approach.boundary == "naive":
             penalties = self.bath.get_boundary_condition_naive(nsamples=self.cfg.training.nsamples)
-            loss_boundary, loss_boundary_simple = self.boundary_fn(penalties)
+            loss_boundary, loss_boundary_mse = self.boundary_fn(penalties)
         else:
             loss_boundary = torch.tensor(0.0, device=self.device, dtype=self.dtype)
-            loss_boundary_simple = loss_boundary
-        boundary_absdev = (loss_boundary_simple * 2 * self.cfg.bath.boundary_std**2) ** 0.5
+            loss_boundary_mse = loss_boundary
+        boundary_absdev = (loss_boundary_mse * 2 * self.cfg.boundary.std**2) ** 0.5
         LOGGER.info(f"Boundary absdev = {boundary_absdev:.2e}")
 
-        if self.cfg.save:
+        if self.cfg.save and not self.cfg.model.equilibrium:
             cache_path = os.path.join(self.cfg.run_dir, "states", "cache.json")
             with open(cache_path, "w") as f:
                 json.dump(self.particles[0].export_cache("default"), f, indent=2)
@@ -231,51 +231,57 @@ class Phi4SingleExeriment(BaseExperiment):
             number_density = particle.get_number_density()
             entropy_density = particle.get_entropy_density()
             eta_density_rel = (
-                eta_density - particle.eta_density_equi()
-            ) / particle.eta_density_equi()
+                eta_density - particle.eta_density_boundary()
+            ) / particle.eta_density_boundary()
             energy_density_rel = (
-                energy_density - particle.energy_density_equi()
-            ) / particle.energy_density_equi()
+                energy_density - particle.energy_density_boundary()
+            ) / particle.energy_density_boundary()
             pressure_density_rel = (
-                pressure_density - particle.pressure_density_equi()
-            ) / particle.pressure_density_equi()
+                pressure_density - particle.pressure_density_boundary()
+            ) / particle.pressure_density_boundary()
             number_density_rel = (
-                number_density - particle.number_density_equi()
-            ) / particle.number_density_equi()
+                number_density - particle.number_density_boundary()
+            ) / particle.number_density_boundary()
 
             # loss evaluation
-            losses_main_simple, dev, std, fluid_LHS, fluid_RHS = [], [], [], [], []
+            loss_nll, Delta, std, t_sq, fluid_LHS, fluid_RHS = [], [], [], [], [], []
             diagnostics = {
-                "df_dx": [],
-                "1/H_x": [],
+                "df_dlogx": [],
+                "H": [],
                 "C": [],
                 "Gamma_pls": [],
                 "Gamma_mns": [],
-                "Gamma_scale": [],
+                "normalization": [],
                 "Delta": [],
             }
             for _ in range(self.cfg.evaluation.nbatches):
-                integrand, _, _, diagnostic = self.bath.get_boltzmann_violation(
-                    nsamples=self.cfg.training.nsamples, diagnostics=True
+                integrand, _, _, diagnostic, _ = self.bath.get_violation(
+                    mode=self.cfg.approach.mode,
+                    nsamples=self.cfg.training.nsamples,
+                    nsamples_y1=self.cfg.training.nsamples_y1,
                 )
                 _, diagnostics2 = self.loss_fn(integrand, no_reduce=True)
                 fluid_LHS0, fluid_RHS0 = self.bath.get_fluid_violation(
-                    nsamples=self.cfg.training.nsamples
+                    mode=self.cfg.approach.mode, nsamples=self.cfg.training.nsamples
                 )
-                losses_main_simple.append(diagnostics2["loss_simple"])
-                dev.append(diagnostics2["Delta"])
+                loss_nll.append(diagnostics2["loss_nll"])
+                Delta.append(diagnostics2["Delta"])
                 std.append(diagnostics2["std"])
+                t_sq.append(diagnostics2["t_sq"])
                 fluid_LHS.append(fluid_LHS0)
                 fluid_RHS.append(fluid_RHS0)
                 for key, val in diagnostic.items():
                     diagnostics[key].append(val)
-            losses_main_simple = torch.stack(losses_main_simple, dim=0).squeeze(dim=-1)
-            dev = torch.stack(dev, dim=0).squeeze(dim=-1)
-            std = torch.stack(std, dim=0).squeeze(dim=-1)
+                self.bath.clear_results()
+            loss_nll = torch.stack(loss_nll, dim=0).mean(dim=-2).squeeze(dim=-1)[..., 0]
+            Delta = torch.stack(Delta, dim=0).mean(dim=-2).squeeze(dim=-1)[..., 0]
+            std = torch.stack(std, dim=0).mean(dim=-2).squeeze(dim=-1)[..., 0]
+            t_sq = torch.stack(t_sq, dim=0).mean(dim=-2).squeeze(dim=-1)[..., 0]
             fluid_LHS = torch.stack(fluid_LHS, dim=0).squeeze(dim=-1)
             fluid_RHS = torch.stack(fluid_RHS, dim=0).squeeze(dim=-1)
             diagnostics = {
-                key: torch.stack(val, dim=0).squeeze(dim=-1) for key, val in diagnostics.items()
+                key: torch.stack(val, dim=0).squeeze(dim=-1)[..., 0]
+                for key, val in diagnostics.items()
             }
 
             results_xdependence = {
@@ -289,32 +295,31 @@ class Phi4SingleExeriment(BaseExperiment):
                 "energy_density_rel": energy_density_rel.abs(),
                 "pressure_density_rel": pressure_density_rel.abs(),
                 "number_density_rel": number_density_rel.abs(),
-                "Delta": diagnostics["Delta"],
-                "Delta_abs": diagnostics["Delta"].abs(),
-                "df_dx": diagnostics["df_dx"],
-                "df_dx_abs": diagnostics["df_dx"].abs(),
-                "1/H_x": diagnostics["1/H_x"],
+                "df_dlogx": diagnostics["df_dlogx"],
+                "df_dlogx abs": diagnostics["df_dlogx"].abs(),
+                "H": diagnostics["H"],
                 "C_abs": diagnostics["C"].abs(),
-                "C/H_x abs": (diagnostics["C"] * diagnostics["1/H_x"]).abs(),
+                "C/H abs": (diagnostics["C"] / diagnostics["H"]).abs(),
                 "C/Gamma_pls abs": (diagnostics["C"] / diagnostics["Gamma_pls"]).abs(),
                 "C/Gamma_mns abs": (diagnostics["C"] / diagnostics["Gamma_mns"]).abs(),
-                "Gamma_scale": diagnostics["Gamma_scale"],
+                "normalization": diagnostics["normalization"],
                 "C": diagnostics["C"],
                 "Gamma_pls": diagnostics["Gamma_pls"],
                 "Gamma_mns": diagnostics["Gamma_mns"],
-                "C/H_x": diagnostics["C"] * diagnostics["1/H_x"],
-                "Gamma_pls/H_x": diagnostics["Gamma_pls"] * diagnostics["1/H_x"],
-                "Gamma_mns/H_x": diagnostics["Gamma_mns"] * diagnostics["1/H_x"],
+                "C/H": diagnostics["C"] / diagnostics["H"],
+                "Gamma_pls/H": diagnostics["Gamma_pls"] / diagnostics["H"],
+                "Gamma_mns/H": diagnostics["Gamma_mns"] / diagnostics["H"],
                 "C/Gamma_pls": diagnostics["C"] / diagnostics["Gamma_pls"],
                 "C/Gamma_mns": diagnostics["C"] / diagnostics["Gamma_mns"],
                 "fluid_LHS": fluid_LHS,
                 "fluid_RHS": fluid_RHS,
                 "fluid_LHS abs": fluid_LHS.abs(),
                 "fluid_RHS abs": fluid_RHS.abs(),
-                "loss_main_simple": losses_main_simple,
-                "dev": dev,
-                "absdev": dev.abs(),
+                "loss_nll": loss_nll,
+                "Delta": Delta,
+                "Delta_abs": Delta.abs(),
                 "std": std,
+                "t_sq": t_sq.abs(),
             }
             for key, val in results_xdependence.items():
                 results_xdependence[key] = val.detach().cpu()
@@ -333,7 +338,8 @@ class Phi4SingleExeriment(BaseExperiment):
         self.bath.fill_cache(x)
         particle = self.particles[0]
 
-        z = get_z_test().to(self.device)
+        m_over_T = particle.get_mass().item() / particle.temperature
+        z = get_z_test(m_over_T).to(self.device)
         y = z.unsqueeze(0) * particle.temperature
         prob_learned = particle.get_log_prob(y).exp()
         f_learned = particle.get_f(y).squeeze(0)
@@ -341,8 +347,8 @@ class Phi4SingleExeriment(BaseExperiment):
 
         E_over_T = particle.get_energy(y).squeeze(0) / particle.temperature
         f_true = 1 / (E_over_T.exp() - particle.sign * 1)
-        eta_true = particle.eta_density_equi()
-        C_eta = particle.get_C_eta(y.unsqueeze(0)).squeeze(0)
+        eta_true = particle.eta_density_boundary()
+        C_eta = particle.get_log_C_eta(y.unsqueeze(0)).squeeze(0).exp()
         prob_true = f_true / (C_eta * eta_true)
 
         z = z.cpu()
@@ -358,25 +364,24 @@ class Phi4SingleExeriment(BaseExperiment):
             "prob_true": prob_true,
             "f_learned": f_learned,
             "f_true": f_true,
+            "m_over_T": m_over_T,
         }
-        for key in ["weights_lin", "conc_lin", "rate_lin", "weights_sq", "conc_sq", "rate_sq"]:
-            self.results_fixed_x[label][key] = (
-                particle.generator.cache["default"][key].squeeze().detach().cpu()
-            )
+        if not self.cfg.model.equilibrium:
+            for key in ["weights", "conc", "rate"]:
+                self.results_fixed_x[label][key] = (
+                    particle.generator.cache["default"][key].squeeze().detach().cpu()
+                )
 
         # fit preparations
         temperature = particle.temperature
-        z = get_z_test()
         y = z * temperature
-        energy = particle.get_energy(y).squeeze()
+        energy = particle.get_energy(y.to(self.device)).squeeze().cpu()
         energy_rel = energy / temperature
         Phi_learned = torch.log((1 + particle.sign * f_learned) / f_learned)
-        z = z.cpu()
-        energy = energy.cpu()
-        energy_rel = energy_rel.cpu()
 
         # fit
-        slope, intercept, wrmse = least_squares_linear_fit(energy, Phi_learned)
+        w = f_learned * trapezoidal_weights(energy)
+        slope, intercept, wrmse = least_squares_linear_fit(energy, Phi_learned, w)
         Phi_fit = slope * energy + intercept
         temperature_fit = 1 / slope
         chem_potential_fit = intercept * temperature
@@ -419,11 +424,12 @@ class Phi4SingleExeriment(BaseExperiment):
     def _init_metrics(self):
         metrics = {
             "loss_main": [],
-            "loss_main_simple": [],
-            "loss_score_outer": [],
-            "loss_score_inner": [],
+            "loss_simple": [],
+            "loss_nll": [],
+            "loss_reinforce_outer": [],
+            "loss_reinforce_inner": [],
             "loss_boundary": [],
-            "loss_boundary_simple": [],
+            "loss_boundary_mse": [],
             "absdev_eta_density": [],
             "absdev_energy_density": [],
             "absdev_pressure_density": [],
@@ -432,14 +438,16 @@ class Phi4SingleExeriment(BaseExperiment):
             "energy_density": [],
             "pressure_density": [],
             "number_density": [],
-            "mse": [],
-            "mean": [],
-            "mean_abs": [],
+            "Delta": [],
+            "Delta_abs": [],
             "std": [],
-            "scale": [],
+            "t_sq": [],
         }
         if not self.particles[0].is_boson:
             metrics["efficiency"] = []
         for i in range(len(self.boundary_fn.lambdas)):
             metrics[f"lambda_{i}"] = []
+        if self.cfg.training.nsamples_y1 > 1:
+            metrics["n_y1sampling-wins_min"] = []
+            metrics["n_y1sampling-wins_max"] = []
         return metrics

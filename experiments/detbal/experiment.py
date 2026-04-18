@@ -6,8 +6,8 @@ import os
 
 import torch
 
-from beans.utils.loss import HeteroscedasticLossWithScoreFunction, MDMMMSELoss
-from beans.utils.xsampler import Deterministic
+from beans.loss import BoundaryLoss, REINFORCEStudentTLoss
+from beans.xsampler import Deterministic
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.bath import SingleParticleBath
 from experiments.detbal.plots import get_z_test, plotter
@@ -22,20 +22,17 @@ class DetailedBalanceExperiment(BaseExperiment):
         self.bath = SingleParticleBath(particle=self.particles[0])
         self.xsampler = Deterministic(x0=0.0, device=self.device)
 
-        self.loss_fn = HeteroscedasticLossWithScoreFunction(
-            dtype=self.dtype,
-            heteroscedastic=self.cfg.bath.heteroscedastic,
-        )
+        self.loss_fn = REINFORCEStudentTLoss(nu=self.cfg.bath.nu)
         if self.cfg.bath.boundary == "minimal":
             num_lambdas = 2
         elif self.cfg.bath.boundary == "naive":
             num_lambdas = 1
         else:
             num_lambdas = 0
-        self.boundary_fn = MDMMMSELoss(
+        self.boundary_fn = BoundaryLoss(
             mdmm=self.cfg.bath.boundary_mdmm,
             damping=self.cfg.bath.boundary_mdmm_damping,
-            scale=1 / (2 * self.cfg.bath.boundary_std**2),
+            std=self.cfg.bath.boundary_std,
             num_lambdas=num_lambdas,
         )
 
@@ -59,42 +56,42 @@ class DetailedBalanceExperiment(BaseExperiment):
         self.bath.fill_cache(x)
 
         if not self.cfg.bath.boundary_only:
-            integrand, score = self.bath.get_collision_operator(nsamples=self.cfg.training.nsamples)
-            loss_main, diagnostics = self.loss_fn(integrand, score_inner=score)
-            loss_main_simple = diagnostics["loss_simple"]
+            integrand, logprob = self.bath.get_collision_operator(
+                nsamples=self.cfg.training.nsamples
+            )
+            loss_main, diagnostics = self.loss_fn(integrand, logprob_inner=logprob)
+            loss_nll = diagnostics["loss_nll"]
             dev, std = diagnostics["Delta"], diagnostics["std"]
         else:
             loss_main = torch.tensor(0.0, device=self.device, dtype=self.dtype)
-            loss_main_simple, dev, std = loss_main.clone(), loss_main.clone(), loss_main.clone()
-
+            loss_nll, dev, std = loss_main.clone(), loss_main.clone(), loss_main.clone()
         if self.cfg.bath.boundary == "minimal":
             penalties = self.bath.get_boundary_condition_minimal()
-            loss_boundary, loss_boundary_simple = self.boundary_fn(penalties)
+            loss_boundary, loss_boundary_mse = self.boundary_fn(penalties)
         elif self.cfg.bath.boundary == "naive":
             penalties = self.bath.get_boundary_condition_naive(nsamples=self.cfg.training.nsamples)
-            loss_boundary, loss_boundary_simple = self.boundary_fn(penalties)
+            loss_boundary, loss_boundary_mse = self.boundary_fn(penalties)
         else:
             loss_boundary = torch.tensor(0.0, device=self.device, dtype=self.dtype)
-            loss_boundary_simple = loss_boundary
+            loss_boundary_mse = loss_boundary
 
-        # loss (good gradients, to be used in backprop) vs loss_simple (interpretable, nicely goes down)
+        # loss (good gradients, to be used in backprop) vs loss_nll (interpretable, nicely goes down)
         loss = loss_main + loss_boundary
-        loss_simple = loss_main_simple + loss_boundary_simple
+        loss_simple = loss_nll + loss_boundary_mse
 
         particle = self.particles[0]
         eta_density = (
-            particle.get_eta_density() - particle.eta_density_equi()
-        ) / particle.eta_density_equi()
+            particle.get_eta_density() - particle.eta_density_boundary()
+        ) / particle.eta_density_boundary()
         energy_density = (
-            particle.get_energy_density() - particle.energy_density_equi()
-        ) / particle.energy_density_equi()
+            particle.get_energy_density() - particle.energy_density_boundary()
+        ) / particle.energy_density_boundary()
         pressure_density = (
-            particle.get_pressure_density() - particle.pressure_density_equi()
-        ) / particle.pressure_density_equi()
+            particle.get_pressure_density() - particle.pressure_density_boundary()
+        ) / particle.pressure_density_boundary()
         number_density = (
-            particle.get_number_density() - particle.number_density_equi()
-        ) / particle.number_density_equi()
-
+            particle.get_number_density() - particle.number_density_boundary()
+        ) / particle.number_density_boundary()
         metrics = {
             "absdev_eta_density": eta_density.abs().mean(),
             "absdev_energy_density": energy_density.abs().mean(),
@@ -105,9 +102,10 @@ class DetailedBalanceExperiment(BaseExperiment):
             "pressure_density": particle.get_pressure_density().mean(),
             "number_density": particle.get_number_density().mean(),
             "loss_main": loss_main,
-            "loss_main_simple": loss_main_simple,
+            "loss_nll": loss_nll,
             "loss_boundary": loss_boundary,
-            "loss_boundary_simple": loss_boundary_simple,
+            "loss_boundary_mse": loss_boundary_mse,
+            "loss_simple": loss_simple,
             "mse": dev.square().mean(),
             "mean": dev.mean(),
             "mean_abs": dev.mean().abs(),
@@ -136,7 +134,7 @@ class DetailedBalanceExperiment(BaseExperiment):
 
             z = y / self.particles[0].temperature
             f_true = 1 / (z.exp() - self.particles[0].sign * 1)
-            eta_true = self.particles[0].eta_density_equi()
+            eta_true = self.particles[0].eta_density_boundary()
             prob_true = (
                 self.particles[0].dofs
                 * y**2
@@ -156,7 +154,7 @@ class DetailedBalanceExperiment(BaseExperiment):
                 "f_learned": f_learned,
                 "f_true": f_true,
             }
-            for key in ["weights_lin", "conc_lin", "rate_lin", "weights_sq", "conc_sq", "rate_sq"]:
+            for key in ["weights", "conc", "rate"]:
                 self.val_tracker[step][key] = (
                     self.particles[0].generator.cache["default"][key].squeeze().detach().cpu()
                 )
@@ -172,8 +170,8 @@ class DetailedBalanceExperiment(BaseExperiment):
         x = self.xsampler.sample((1,))
         self.bath.fill_cache(x)
 
-        integrand, score = self.bath.get_collision_operator(nsamples=self.cfg.evaluation.nsamples)
-        _, diagnostics = self.loss_fn(integrand, score_inner=score)
+        integrand, logprob = self.bath.get_collision_operator(nsamples=self.cfg.evaluation.nsamples)
+        _, diagnostics = self.loss_fn(integrand, logprob_inner=logprob)
         dev = diagnostics["Delta"].squeeze(0).cpu().mean().item()
         if diagnostics["std"] is not None:
             std = diagnostics["std"].squeeze(0).cpu().mean().item()
@@ -188,14 +186,14 @@ class DetailedBalanceExperiment(BaseExperiment):
 
         if self.cfg.bath.boundary == "minimal":
             penalties = self.bath.get_boundary_condition_minimal()
-            loss_boundary, loss_boundary_simple = self.boundary_fn(penalties)
+            loss_boundary, loss_boundary_mse = self.boundary_fn(penalties)
         elif self.cfg.bath.boundary == "naive":
             penalties = self.bath.get_boundary_condition_naive(nsamples=self.cfg.training.nsamples)
-            loss_boundary, loss_boundary_simple = self.boundary_fn(penalties)
+            loss_boundary, loss_boundary_mse = self.boundary_fn(penalties)
         else:
             loss_boundary = torch.tensor(0.0, device=self.device, dtype=self.dtype)
-            loss_boundary_simple = loss_boundary
-        boundary_absdev = (loss_boundary_simple * 2 * self.cfg.bath.boundary_std**2) ** 0.5
+            loss_boundary_mse = loss_boundary
+        boundary_absdev = (loss_boundary_mse * 2 * self.cfg.bath.boundary_std**2) ** 0.5
         LOGGER.info(f"Boundary absdev = {boundary_absdev:.2e}")
 
         if self.cfg.save:
@@ -225,9 +223,10 @@ class DetailedBalanceExperiment(BaseExperiment):
     def _init_metrics(self):
         metrics = {
             "loss_main": [],
-            "loss_main_simple": [],
+            "loss_simple": [],
+            "loss_nll": [],
             "loss_boundary": [],
-            "loss_boundary_simple": [],
+            "loss_boundary_mse": [],
             "absdev_eta_density": [],
             "absdev_energy_density": [],
             "absdev_pressure_density": [],

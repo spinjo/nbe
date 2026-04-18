@@ -1,10 +1,15 @@
 import torch
 
 
-def least_squares_linear_fit(x, y):
-    # closed-form solution for linear fit, using log-weights in x-space
-    diff = x.diff(dim=-1) / 2
-    w = 1 / torch.cat([diff, diff[..., [-1]]], dim=-1)
+def trapezoidal_weights(x):
+    dx = torch.zeros_like(x)
+    dx[..., 1:-1] = (x[..., 2:] - x[..., :-2]) / 2
+    dx[..., 0] = (x[..., 1] - x[..., 0]) / 2
+    dx[..., -1] = (x[..., -1] - x[..., -2]) / 2
+    return dx
+
+
+def least_squares_linear_fit(x, y, w):
     W = w.sum(dim=-1)
     Sx = (w * x).sum(dim=-1)
     Sy = (w * y).sum(dim=-1)

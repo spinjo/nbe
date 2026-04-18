@@ -2,7 +2,7 @@ exp_type: detbal
 exp_name: detbal_debug
 
 bath:
- heteroscedastic: true
+ nu: 50
  boundary: minimal
  boundary_std: 1e-2
  boundary_only: false
@@ -25,6 +25,6 @@ plotting:
  gifs: false
 
 defaults:
- - particle@particle0
+ - learnedparticle@particle0
  - default
  - _self_
