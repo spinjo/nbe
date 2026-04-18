@@ -58,40 +58,52 @@ class GammaMixture(Module):
         params = params.view(*params.shape[:-1], self.n_dist, 3)
 
         # initialize to Gamma(conc_mean+/-conc_std, rate_mean+/-rate_std)
-        weights = F.softmax(params[..., 0].clamp(max=max), dim=-1)
+        raw_logits = params[..., 0].clamp(max=max)
+        log_weights = F.log_softmax(raw_logits, dim=-1)
+        weights = log_weights.exp()
         arg = F.softplus(self.conc_std * params[..., 2].clamp(max=max))
         concentration = 1 + arg * (self.conc_mean - 1) / math.log(2)
         rate = params[..., 1].mul(self.rate_std).clamp(max=max).exp() * self.rate_mean
         rate = rate.clamp(min=self.tiny)
 
+        # No D.MixtureSameFamily because that causes issues with torch.compile
         gamma = D.Gamma(concentration, rate, validate_args=False)
-        mix = D.Categorical(probs=weights, validate_args=False)
-        distribution = D.MixtureSameFamily(mix, gamma, validate_args=False)
+        mix = D.Categorical(logits=raw_logits, validate_args=False)
 
         self.cache[cache] = {
             "device": params.device,
             "dtype": params.dtype,
             "weights": weights,
+            "log_weights": log_weights,
             "conc": concentration,
             "rate": rate,
-            "distribution": distribution,
+            "gamma": gamma,
+            "mix": mix,
         }
 
     def log_prob(self, y: torch.Tensor, cache: str = "default"):
-        distribution = self.cache[cache]["distribution"]
+        gamma, log_weights = self.cache[cache]["gamma"], self.cache[cache]["log_weights"]
 
         y = y.movedim(0, -1).clamp(min=self.y_min)
-        logprob = distribution.log_prob(y)
-        logprob = logprob.to(dtype=y.dtype, device=y.device)
-        logprob = logprob.movedim(-1, 0).clamp(min=math.log(self.tiny))
-        return logprob
+        lp_comp = gamma.log_prob(y.unsqueeze(-1))
+        lp = torch.logsumexp(log_weights + lp_comp, dim=-1)
+        lp = lp.movedim(-1, 0).clamp(min=math.log(self.tiny))
+        return lp
 
     def sample(self, nsamples: int, cache: str = "default"):
-        distribution = self.cache[cache]["distribution"]
+        categorical, conc, rate = (
+            self.cache[cache]["mix"],
+            self.cache[cache]["conc"],
+            self.cache[cache]["rate"],
+        )
         device, dtype = self.cache[cache]["device"], self.cache[cache]["dtype"]
 
-        y = distribution.sample((nsamples,)).clamp(min=self.y_min)
-        y = y.movedim(-1, 0).to(dtype=dtype, device=device)
+        idx = categorical.sample((nsamples,)).transpose(0, 1)
+        conc = conc.gather(-1, idx)
+        rate = rate.gather(-1, idx)
+        y = torch._standard_gamma(conc) / rate
+
+        y = y.clamp(min=self.y_min).to(dtype=dtype, device=device)
         return y
 
     def power_moment(self, power: float, cache: str = "default"):
