@@ -1,6 +1,7 @@
 """Abstract base class for thermal bath."""
 
 import math
+from concurrent.futures import ThreadPoolExecutor
 
 import torch
 from madspace import TPropagatorMapping
@@ -23,7 +24,6 @@ class Bath:
         normalize=True,
         reinforce_outer=True,
         use_gpu=True,
-        num_threads=1,
         num_streams=1,
     ):
         """
@@ -41,9 +41,11 @@ class Bath:
         self.eps = self.particles[0].eps
 
         self.pool = (
-            CUDAStreamPool(num_streams=num_streams)
-            if use_gpu and torch.cuda.is_available()
-            else CPUThreadPool(num_workers=num_threads)
+            CPUThreadPool(num_streams)
+            if not use_gpu or not torch.cuda.is_available()
+            else CUDAStreamThreadPool(num_streams)
+            if num_streams > 1
+            else CUDAStreamPool(num_streams)
         )
         LOGGER.info(f"Initialized {self.pool}")
 
@@ -588,8 +590,6 @@ class CollisionTerm(Task):
             current = torch.cuda.current_stream(device)
             current.synchronize()
         p_list, det = self.mapping.map_forward(inputs)
-        if on_cuda:
-            current.synchronize()
 
         p = torch.stack(p_list, dim=-2)
         det = det.clone()
@@ -603,18 +603,17 @@ class CollisionTerm(Task):
 
 
 class CPUThreadPool:
+    # Breaks reproducibility for num_workers>1 because of deterministic thread launching
     def __init__(self, num_workers: int):
-        from concurrent.futures import ThreadPoolExecutor
-
         self.num_workers = num_workers
         self.threads_per_worker = max(1, torch.get_num_threads() // num_workers)
         self.executor = ThreadPoolExecutor(max_workers=num_workers, initializer=self._init_worker)
 
-    def _init_worker(self):
-        torch.set_num_threads(self.threads_per_worker)
-
     def __repr__(self):
         return f"CPUThreadPool(num_workers={self.executor._max_workers}, threads_per_worker={self.threads_per_worker})"
+
+    def _init_worker(self):
+        torch.set_num_threads(self.threads_per_worker)
 
     def execute(self, processes: list):
         futures = [self.executor.submit(proc.execute) for proc in processes]
@@ -640,4 +639,28 @@ class CUDAStreamPool:
                 used.append(stream)
             proc.execute(stream=stream)
         for stream in used:
+            caller.wait_stream(stream)
+
+
+class CUDAStreamThreadPool:
+    # Breaks reproducibility for num_workers>1 because of deterministic thread launching
+    def __init__(self, num_workers: int, device: torch.device = None):
+        self.device = device or torch.device("cuda")
+        self.streams = [torch.cuda.Stream(device=self.device) for _ in range(num_workers)]
+        self.executor = ThreadPoolExecutor(max_workers=num_workers)
+
+    def __repr__(self):
+        return f"CUDAStreamThreadPool(num_streams={len(self.streams)}, device={self.device})"
+
+    def execute(self, processes: list):
+        caller = torch.cuda.current_stream(self.device)
+        for stream in self.streams:
+            stream.wait_stream(caller)
+        futures = [
+            self.executor.submit(proc.execute, stream=self.streams[i % len(self.streams)])
+            for i, proc in enumerate(processes)
+        ]
+        for f in futures:
+            f.result()
+        for stream in self.streams:
             caller.wait_stream(stream)

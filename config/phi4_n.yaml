@@ -18,7 +18,6 @@ bath:
  mP: ${model.mP}
  coupling_seed: ${model.seed}
  processes: ${model.processes}
- num_threads: 1
  num_streams: 1
 
 boundary:
