@@ -12,6 +12,28 @@ from beans.generator import GammaMixture, RelativeKineticEnergyGenerator
 from beans.laggauss import get_nodes_weights
 
 
+def _rejection_sample(nsamples, propose):
+    """Collect `nsamples` accepts per row from repeated `propose() -> (samples, accept)` calls."""
+    samples, accept = propose()
+    batchsize = samples.shape[0]
+    device, dtype = samples.device, samples.dtype
+    result = torch.empty(batchsize, nsamples + 1, device=device, dtype=dtype)
+    counts = torch.zeros(batchsize, dtype=torch.long, device=device)
+
+    while True:
+        cumcount = accept.long().cumsum(dim=-1) - 1
+        abs_pos = counts.unsqueeze(-1) + cumcount
+        valid = accept & (abs_pos < nsamples)
+        idx = torch.where(valid, abs_pos, torch.full_like(abs_pos, nsamples))
+        result.scatter_(-1, idx, samples)
+        counts = counts + valid.sum(dim=-1)
+        if counts.min().item() >= nsamples:
+            break
+        samples, accept = propose()
+
+    return result[:, :nsamples]
+
+
 class AbstractParticle(Module):
     def __init__(
         self,
@@ -308,20 +330,16 @@ class LearnedParticle(AbstractParticle):
         if self.is_boson:
             samples = self.generator.sample(nsamples=nsamples, cache=cache)
         else:
-            batchsize = self.cache[cache]["x"].shape[0]
-            buffer_samples = [[] for _ in range(batchsize)]
-            while min([sum([x.shape[0] for x in xs]) for xs in buffer_samples]) < nsamples:
+
+            def propose():
                 samples_bare = self.generator.sample(
                     nsamples=self.fermion_sampling_factor * nsamples, cache=cache
                 )
-
                 unweighting_factor = 1 / (1 + self._get_f_bare(samples_bare, cache=cache))
                 accept = unweighting_factor > torch.rand_like(unweighting_factor)
+                return samples_bare, accept
 
-                for i in range(batchsize):
-                    buffer_samples[i].append(samples_bare[i][accept[i]])
-
-            samples = torch.stack([torch.cat(xs, dim=0)[:nsamples] for xs in buffer_samples], dim=0)
+            samples = _rejection_sample(nsamples, propose)
 
         samples = samples.detach()
         log_probs = self.get_log_prob(samples, cache=cache)
@@ -574,8 +592,7 @@ class EquilibriumParticle(AbstractParticle):
         gamma_2 = D.Gamma(self._gamma_2_conc, self._gamma_2_rate, validate_args=False)
         gamma_32 = D.Gamma(self._gamma_32_conc, self._gamma_32_rate, validate_args=False)
 
-        buffer_samples = [[] for _ in range(batchsize)]
-        while min([sum([s.shape[0] for s in xs]) for xs in buffer_samples]) < nsamples:
+        def propose():
             n_try = self.rejection_sampling_factor * nsamples
             n_try = n_try * self.fermion_sampling_factor if not self.is_boson else n_try
 
@@ -609,10 +626,9 @@ class EquilibriumParticle(AbstractParticle):
             # convert zeta to y
             kin_T = zeta / k_val
             y = temperature * (kin_T * (kin_T + 2 * mass_T)).sqrt()
-            for i in range(batchsize):
-                buffer_samples[i].append(y[i][accept[i]])
+            return y, accept
 
-        samples = torch.stack([torch.cat(xs, dim=0)[:nsamples] for xs in buffer_samples], dim=0)
+        samples = _rejection_sample(nsamples, propose)
         samples = samples.detach()
         log_probs = self.get_log_prob(samples, cache=cache)
         return samples, log_probs

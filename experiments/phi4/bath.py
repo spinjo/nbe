@@ -52,7 +52,7 @@ class NParticles(Bath):
         processes="all",
         **kwargs,
     ):
-        super().__init__(*args, **kwargs)
+        super().__init__(*args, recompute_all_df_dlogx=include_NLO, **kwargs)
         assert processes in ["self", "elastic", "all"], f"processes={processes} not supported"
 
         self.couplings = {}

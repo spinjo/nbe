@@ -25,6 +25,7 @@ class Bath:
         reinforce_outer=True,
         use_gpu=True,
         num_streams=1,
+        recompute_all_df_dlogx=False,
     ):
         """
         TODO in derived classes:
@@ -36,6 +37,7 @@ class Bath:
         self.mass0 = mass0
         self.normalize = normalize
         self.reinforce_outer = reinforce_outer
+        self.recompute_all_df_dlogx = recompute_all_df_dlogx
 
         self.tiny = self.particles[0].tiny
         self.eps = self.particles[0].eps
@@ -325,48 +327,38 @@ class Bath:
         importance_weight = diff_y1 / logprob_y1.exp().clamp(min=self.tiny)
         return importance_weight
 
-    @torch.enable_grad()
     def get_df_dlogx(self, ip, y1, cache="default"):
-        # x is shared across y1 samples, so batch the vector-Jacobian product with one-hot
-        # grad_outputs to get one gradient per y1 sample in parallel (rather than in a loop)
         particle = self.particles[ip]
-        logx = particle.cache[cache]["x"].log().detach().clone().requires_grad_()
-        self.fill_cache(logx.exp(), cache=f"df/dlogx_{ip}")
+        perturb_cache = f"df/dlogx_{ip}"
+        logx0 = particle.cache[cache]["x"].log().detach()
 
-        f = particle.get_f(y1, cache=f"df/dlogx_{ip}")
+        def fwd(logx):
+            if self.recompute_all_df_dlogx:
+                # careful approach: recompute all particles (eg for thermal mass feedback)
+                self.fill_cache(logx.exp(), cache=perturb_cache)
+            else:
+                # fast track: only one particle
+                particle.fill_cache(logx.exp(), cache=perturb_cache)
+            return particle.get_f(y1, cache=perturb_cache)
 
-        n_y1 = y1.shape[-1]
-        grad_outputs = torch.eye(n_y1, dtype=f.dtype, device=f.device)
-        grad_outputs = grad_outputs[:, None, :].expand(n_y1, *f.shape)
-
-        def vjp_fn(go):
-            return torch.autograd.grad(
-                outputs=f,
-                inputs=logx,
-                grad_outputs=go,
-                create_graph=True,
-                retain_graph=True,
-            )[0]
-
-        df_dlogx = torch.vmap(vjp_fn)(grad_outputs)
-        df_dlogx = df_dlogx.transpose(0, 1)
+        _, df_dlogx = torch.func.jvp(fwd, (logx0,), (torch.ones_like(logx0),))
+        if self.recompute_all_df_dlogx:
+            self.clear_cache(cache=perturb_cache)
+        else:
+            particle.clear_cache(cache=perturb_cache)
         return df_dlogx
 
-    @torch.enable_grad()
     def get_drho_dlogx(self, ip, cache="default"):
         particle = self.particles[ip]
-        logx = particle.cache[cache]["x"].log().detach().clone().requires_grad_()
-        self.fill_cache(logx.exp(), cache=f"drho/dlogx_{ip}")
-        energy_density = particle.get_energy_density(cache=f"drho/dlogx_{ip}")
-        energy_density = energy_density.squeeze(dim=-1)
+        perturb_cache = f"drho/dlogx_{ip}"
+        logx0 = particle.cache[cache]["x"].log().detach()
 
-        drho_dlogx = torch.autograd.grad(
-            outputs=energy_density,
-            inputs=logx,
-            grad_outputs=torch.ones_like(energy_density),
-            create_graph=True,
-            retain_graph=True,
-        )[0]
+        def fwd(logx):
+            self.fill_cache(logx.exp(), cache=perturb_cache)
+            return particle.get_energy_density(cache=perturb_cache).squeeze(dim=-1)
+
+        _, drho_dlogx = torch.func.jvp(fwd, (logx0,), (torch.ones_like(logx0),))
+        self.clear_cache(cache=perturb_cache)
         return drho_dlogx
 
     def get_hubble_x(self, cache="default"):
@@ -540,11 +532,11 @@ class CollisionTerm(Task):
         # boost from madspace 'z-aligned' frame back to lab frame
         p1_bcast = p1.expand_as(p2) if not sampled_y1 else p1
         _, trafo_inv = trafo_to_z_axis(p1_bcast, p2)
-        mask = (det_out < self.tiny).unsqueeze(-1).unsqueeze(-1).expand_as(p)
-        p_lab = torch.einsum("...ij,...kj->...ki", trafo_inv, p)
-        p_lab[..., 0, :] = p1_bcast  # overwrite initial states because madspace assumes mass=0
-        p_lab[..., 1, :] = p2
-        p_lab[mask] = 0.0
+        p_final = p[..., 2:, :] @ trafo_inv.transpose(-1, -2)
+        p_initial = torch.stack([p1_bcast, p2], dim=-2)
+        p_lab = torch.cat([p_initial, p_final], dim=-2)
+        valid = (det_out >= self.tiny).unsqueeze(-1).unsqueeze(-1)
+        p_lab = torch.where(valid, p_lab, 0.0)
 
         # collect determinant
         diff_in2 = y2**2 / ((2 * math.pi) ** 3 * 2 * E2)
