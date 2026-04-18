@@ -7,7 +7,7 @@ from pdf2image import convert_from_path
 
 from experiments.logger import LOGGER
 from experiments.plots import plot_training_metric
-from experiments.utils import least_squares_linear_fit
+from experiments.utils import least_squares_linear_fit, trapezoidal_weights
 
 
 def plotter(cfg, plot_path, plot_dict):
@@ -206,7 +206,8 @@ def plotter(cfg, plot_path, plot_dict):
                 Phi_learned = torch.log((1 + sign * f_learned) / f_learned)
                 energy = (y**2 + (0 * cfg.particle0.mass) ** 2).sqrt()  # x = 0
                 energy_rel = energy / cfg.particle0.temperature
-                slope, intercept, wrmse = least_squares_linear_fit(energy, Phi_learned)
+                w = f_learned * trapezoidal_weights(energy)
+                slope, intercept, wrmse = least_squares_linear_fit(energy, Phi_learned, w)
                 Phi_fit = slope * energy + intercept
                 temperature = 1 / slope
                 chem_potential = intercept * temperature
@@ -288,7 +289,8 @@ def plotter(cfg, plot_path, plot_dict):
                 Phi_learned = -torch.log(f_learned / (1 + sign * f_learned))
                 energy = (y**2 + (1 * cfg.particle0.mass) ** 2).sqrt()  # x = 1
                 energy_rel = energy / cfg.particle0.temperature
-                slope, intercept, wrmse = least_squares_linear_fit(energy, Phi_learned)
+                w = f_learned * trapezoidal_weights(energy)
+                slope, intercept, wrmse = least_squares_linear_fit(energy, Phi_learned, w)
                 Phi_fit = slope * energy + intercept
                 temperature = 1 / slope
                 chem_potential = intercept * temperature

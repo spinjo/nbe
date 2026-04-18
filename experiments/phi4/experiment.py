@@ -12,7 +12,7 @@ from beans.xsampler import Deterministic, LogNormal
 from experiments.base_experiment import BaseExperiment
 from experiments.logger import LOGGER
 from experiments.phi4.plots import get_z_test, plotter
-from experiments.utils import least_squares_linear_fit
+from experiments.utils import least_squares_linear_fit, trapezoidal_weights
 
 
 class Phi4SingleExperiment(BaseExperiment):
@@ -380,7 +380,8 @@ class Phi4SingleExperiment(BaseExperiment):
         Phi_learned = torch.log((1 + particle.sign * f_learned) / f_learned)
 
         # fit
-        slope, intercept, wrmse = least_squares_linear_fit(energy, Phi_learned)
+        w = f_learned * trapezoidal_weights(energy)
+        slope, intercept, wrmse = least_squares_linear_fit(energy, Phi_learned, w)
         Phi_fit = slope * energy + intercept
         temperature_fit = 1 / slope
         chem_potential_fit = intercept * temperature

@@ -13,7 +13,7 @@ from beans.xsampler import Deterministic, LogNormal
 from experiments.base_experiment import BaseExperiment
 from experiments.logger import LOGGER
 from experiments.phi4.plots_n import get_z_test, plotter
-from experiments.utils import least_squares_linear_fit
+from experiments.utils import least_squares_linear_fit, trapezoidal_weights
 
 
 class Phi4NExperiment(BaseExperiment):
@@ -400,7 +400,8 @@ class Phi4NExperiment(BaseExperiment):
             energy_rel = energy_rel.cpu()
 
             # fit
-            slope, intercept, wrmse = least_squares_linear_fit(energy, Phi_learned)
+            w = f_learned * trapezoidal_weights(energy)
+            slope, intercept, wrmse = least_squares_linear_fit(energy, Phi_learned, w)
             Phi_fit = slope * energy + intercept
             temperature_fit = 1 / slope
             chem_potential_fit = intercept * temperature
