@@ -6,7 +6,7 @@ learn_chemical_potential: false
 fermion_sampling_factor: 2
 rejection_sampling_factor: 2
 n_dist: 100
-num_laggauss: 64
+num_laggauss: 32
 
 defaults:
  - abstractparticle

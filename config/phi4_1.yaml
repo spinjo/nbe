@@ -37,7 +37,7 @@ model:
  cfg_NLO:
   strategy: mc
   mc_samples: 4
-  num_laggauss: 16
+  num_laggauss: 8
 
 training:
  batchsize: 100
