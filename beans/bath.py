@@ -581,10 +581,10 @@ class CollisionTerm(Task):
         if on_cuda:
             current = torch.cuda.current_stream(device)
             current.synchronize()
-        p_list, det = self.mapping.map_forward(inputs)
+        p_list, det_madspace = self.mapping.map_forward(inputs)
 
         p = torch.stack(p_list, dim=-2)
-        det = det.clone()
+        det = det_madspace.clone()
 
         # e_cm<1e-80 and e_cm>1e39 yield nonzero values, but don't contribute physically, so set them to zero
         det = torch.where(torch.isfinite(det), det, torch.zeros_like(det))
