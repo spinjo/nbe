@@ -70,6 +70,11 @@ class Bath:
         for particle in self.particles:
             particle.fill_cache(x, cache=cache)
 
+            # force populate to avoid races
+            particle.get_number_density(cache=cache)
+            particle.get_energy_density(cache=cache)
+            particle.get_Fdeg(cache=cache)
+
     def get_violation(self, mode="boltzmann", *args, **kwargs):
         if mode == "boltzmann":
             # Boltzmann equation
@@ -410,11 +415,11 @@ class Bath:
 
 class Task:
     def execute(self, stream: torch.cuda.Stream | None = None, **kwargs):
-        if stream is not None:
+        if stream is None:
+            return self._execute(**kwargs)
+        else:
             with torch.cuda.stream(stream):
                 self._execute(**kwargs)
-        else:
-            self._execute(**kwargs)
 
 
 class CollisionTerm(Task):
@@ -626,7 +631,13 @@ class CUDAStreamPool:
         return f"CUDAStreamPool(num_streams={len(self.streams)}, device={self.device})"
 
     def execute(self, processes: list):
+        caller = torch.cuda.current_stream(self.device)
+        used = []
         for i, proc in enumerate(processes):
             stream = self.streams[i % len(self.streams)]
+            if stream not in used:
+                stream.wait_stream(caller)
+                used.append(stream)
             proc.execute(stream=stream)
-        torch.cuda.synchronize(self.device)
+        for stream in used:
+            caller.wait_stream(stream)
