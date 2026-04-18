@@ -25,6 +25,7 @@ boundary:
  num_lambdas: null
 
 model:
+ is_boson: true
  coupling: 1e0
  mass: 0
  mP: 1e5

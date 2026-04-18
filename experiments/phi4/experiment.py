@@ -30,6 +30,7 @@ class Phi4SingleExperiment(BaseExperiment):
         self.cfg.particles.modules[0].mass0 = self.cfg.model.mass0
         self.cfg.particles.modules[0].dofs = self.cfg.model.dofs
         self.cfg.particles.modules[0].temperature = self.cfg.model.temperature
+        self.cfg.particles.modules[0].is_boson = self.cfg.model.is_boson
 
     def init_physics_post(self):
         self.xsampler = LogNormal(

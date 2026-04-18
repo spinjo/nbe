@@ -151,10 +151,9 @@ class Bath:
                 )
 
         violation = hubble * df_dlogxs - results["integrand"] / (2 * energies)
-        normalization = normalization
         violation = violation * importance_weights
         if self.normalize:
-            violation = violation * normalization
+            violation = violation / normalization
 
         diagnostics_dict = {}
         number_densities = torch.stack(
@@ -248,9 +247,8 @@ class Bath:
                 ).unsqueeze(-2)
 
         violation = -results["integrand"]
-        normalization = normalization * hubble
         if self.normalize:
-            violation = violation * normalization
+            violation = violation / normalization
 
         logprob_outer = torch.zeros_like(normalization)
 
