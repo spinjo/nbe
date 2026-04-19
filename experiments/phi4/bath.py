@@ -120,7 +120,7 @@ class Phi4CollisionTerm(CollisionTerm):
                 f"Invalid process with idxs_in={self.idxs_in}, idxs_out={self.idxs_out}"
             )
 
-    def get_amplitude(self, p, cache="default"):
+    def get_amplitude(self, p, cache: str = "default"):
         i1, i2 = self.idxs_in
         i3, i4 = self.idxs_out
 

@@ -79,7 +79,7 @@ class Bath:
             particle.get_energy_density(cache=cache)
             particle.get_Fdeg(cache=cache)
 
-    def get_violation(self, mode="boltzmann", *args, **kwargs):
+    def get_violation(self, *args, mode="boltzmann", **kwargs):
         if mode == "boltzmann":
             # Boltzmann equation
             return self.get_boltzmann_violation(*args, **kwargs)
@@ -95,7 +95,12 @@ class Bath:
             raise ValueError(f"Unknown violation kind: {mode}")
 
     def get_boltzmann_violation(
-        self, nsamples, cache="default", df_dlogx_zero=False, nsamples_y1=1
+        self,
+        nsamples,
+        cache="default",
+        df_dlogx_zero=False,
+        nsamples_y1=1,
+        idxs=None,
     ):
         if self.results.get(cache):
             # return cached results if available
@@ -107,10 +112,21 @@ class Bath:
                 self.results[cache]["diffs"],
             )
 
+        idxs = list(range(len(self.particles))) if idxs is None else idxs
         hubble, x = self.get_hubble_x(cache=cache)
 
         logprobs_outer, df_dlogxs, fs, importance_weights, energies = [], [], [], [], []
         for ip, particle in enumerate(self.particles):
+            if ip not in idxs:
+                zeros = torch.zeros(x.shape[0], nsamples_y1, device=x.device, dtype=x.dtype)
+                ones = torch.ones_like(zeros)
+                logprobs_outer.append(zeros)
+                df_dlogxs.append(zeros)
+                fs.append(ones)
+                importance_weights.append(ones)
+                energies.append(zeros)
+                continue
+
             y1, _ = particle.sample(nsamples=nsamples_y1, cache=cache)
             energy = particle.get_energy(y1, cache=cache)
             logprob_outer = particle.get_log_prob(y1, cache=cache)
@@ -123,9 +139,8 @@ class Bath:
             importance_weights.append(importance_weight)
             energies.append(energy)
 
-            for proc in self.process_list:
-                if proc.idxs_in[0] == ip:
-                    proc.set_kwargs(y1=y1, nsamples=nsamples, cache=cache)
+            for proc in self.process_list_by_particle[ip]:
+                proc.set_kwargs(y1=y1, nsamples=nsamples, cache=cache)
         logprobs_outer = torch.stack(logprobs_outer, dim=1).unsqueeze(-1)
         df_dlogxs = torch.stack(df_dlogxs, dim=1).unsqueeze(-1)
         fs = torch.stack(fs, dim=1).unsqueeze(-1)
@@ -213,7 +228,7 @@ class Bath:
         }
         return violation, results["logprob"], logprobs_outer, diagnostics_dict, diff_dict
 
-    def get_detailed_balance_violation(self, nsamples, cache="default"):
+    def get_detailed_balance_violation(self, nsamples, cache="default", idxs=None):
         # effectively hard-code df/dx=0
 
         if self.results.get(cache):
@@ -226,12 +241,14 @@ class Bath:
                 self.results[cache]["diffs"],
             )
 
+        idxs = list(range(len(self.particles))) if idxs is None else idxs
         hubble, x = self.get_hubble_x(cache=cache)
 
         for ip, _ in enumerate(self.particles):
-            for proc in self.process_list:
-                if proc.idxs_in[0] == ip:
-                    proc.set_kwargs(nsamples=nsamples, cache=cache)
+            if ip not in idxs:
+                continue
+            for proc in self.process_list_by_particle[ip]:
+                proc.set_kwargs(nsamples=nsamples, cache=cache)
 
         self.pool.execute(self.process_list)
 
@@ -294,10 +311,15 @@ class Bath:
         }
         return violation, results["logprob"], logprob_outer, diagnostics_dict, diff_dict
 
-    def get_fluid_violation(self, nsamples, cache="default", mode="boltzmann"):
+    def get_fluid_violation(self, nsamples, cache="default", mode="boltzmann", idxs=None):
+        idxs = list(range(len(self.particles))) if idxs is None else idxs
+
         # LHS: standard 'fluid' equation (moments of distribution function
         LHS_terms = []
         for ip, particle in enumerate(self.particles):
+            if ip not in idxs:
+                continue
+
             drho_dlogx = self.get_drho_dlogx(ip, cache=cache)
             rho = particle.get_energy_density(cache=cache)
             pressure = particle.get_pressure_density(cache=cache)

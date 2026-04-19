@@ -29,6 +29,11 @@ def get_mass(p, tiny=None):
     return mass
 
 
+def minkowksi_inner(p1, p2):
+    inner = p1[..., 0] * p2[..., 0] - (p1[..., 1:] * p2[..., 1:]).sum(dim=-1)
+    return inner
+
+
 def sample_spherical_angles(shape, device=None, dtype=None):
     phi = 2 * torch.pi * torch.rand(shape, device=device, dtype=dtype)
     prob_phi = 1 / (2 * torch.pi)
