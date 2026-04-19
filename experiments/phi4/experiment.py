@@ -12,7 +12,11 @@ from beans.xsampler import Deterministic, LogNormal
 from experiments.base_experiment import BaseExperiment
 from experiments.logger import LOGGER
 from experiments.phi4.plots import get_z_test, plotter
-from experiments.utils import least_squares_linear_fit, trapezoidal_weights
+from experiments.utils import (
+    fit_temperature_chem_potential,
+    least_squares_linear_fit,
+    trapezoidal_weights,
+)
 
 
 class Phi4SingleExperiment(BaseExperiment):
@@ -243,6 +247,10 @@ class Phi4SingleExperiment(BaseExperiment):
                 number_density - particle.number_density_boundary()
             ) / particle.number_density_boundary()
 
+            temperature_fit, chem_potential_fit, _ = fit_temperature_chem_potential(
+                particle, steps=self.cfg.training.nsamples
+            )
+
             # loss evaluation
             loss_nll, Delta, std, t_sq, fluid_LHS, fluid_RHS = [], [], [], [], [], []
             diagnostics = {
@@ -295,6 +303,8 @@ class Phi4SingleExperiment(BaseExperiment):
                 "energy_density_rel": energy_density_rel.abs(),
                 "pressure_density_rel": pressure_density_rel.abs(),
                 "number_density_rel": number_density_rel.abs(),
+                "temperature": temperature_fit,
+                "chem_potential": chem_potential_fit,
                 "df_dlogx": diagnostics["df_dlogx"],
                 "df_dlogx abs": diagnostics["df_dlogx"].abs(),
                 "H": diagnostics["H"],
