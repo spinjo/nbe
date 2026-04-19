@@ -16,6 +16,7 @@ class REINFORCEStudentTLoss(nn.Module):
         self.loss_min = math.log(torch.finfo(torch.get_default_dtype()).eps)
 
         self.eps = torch.finfo(torch.get_default_dtype()).eps
+        self.tiny = torch.finfo(torch.get_default_dtype()).tiny ** 0.2
 
     def forward(
         self,
@@ -27,7 +28,7 @@ class REINFORCEStudentTLoss(nn.Module):
         N = delta.shape[-1]
         Delta = delta.mean(dim=-1, keepdim=True)
         var = delta.var(dim=-1, keepdim=True, correction=1)
-        std = (var.clamp(min=self.eps**2) / N).sqrt()
+        std = (var.clamp(min=self.tiny) / N).sqrt().clamp(min=self.tiny)
 
         # loss_nll = - log prob_StudentT(Delta|mu=0,std=std,nu)
         t_sq = (Delta / std) ** 2
