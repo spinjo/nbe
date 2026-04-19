@@ -19,8 +19,12 @@ from experiments.utils import least_squares_linear_fit, trapezoidal_weights
 class Phi4NExperiment(BaseExperiment):
     def init_physics_pre(self):
         rng = random.Random(self.cfg.model.seed)
+        if self.cfg.model.equilibrium:
+            self.cfg.particle1.learn_temperature = True
+        cfg_particle = self.cfg.particle1 if self.cfg.model.equilibrium else self.cfg.particle0
+
         for ip in range(self.cfg.model.num_particles):
-            p = OmegaConf.to_container(self.cfg.particle0, resolve=True)
+            p = OmegaConf.to_container(cfg_particle, resolve=True)
             p["mass"] = self.cfg.model.mass
             p["dofs"] = self.cfg.model.dofs
             p["mass0"] = self.cfg.model.mass0

@@ -40,6 +40,7 @@ model:
  dofs: 1
  seed: null
  include_NLO: false
+ equilibrium: false
  cfg_NLO:
   strategy: mc
   mc_samples: 4
