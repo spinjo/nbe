@@ -7,7 +7,6 @@ import os
 import torch
 from hydra.utils import instantiate
 
-from beans.loss import REINFORCEStudentTLoss
 from beans.xsampler import Deterministic, LogNormal
 from experiments.base_experiment import BaseExperiment
 from experiments.logger import LOGGER
@@ -36,7 +35,7 @@ class NeffNoMixingExperiment(BaseExperiment):
 
         self.bath = instantiate(self.cfg.bath, particles=self.particles, use_gpu=self.cfg.gpus != 0)
 
-        self.loss_fn = REINFORCEStudentTLoss(nu=self.cfg.approach.nu)
+        self.loss_fn = instantiate(self.cfg.loss)
 
         if self.cfg.approach.boundary == "minimal":
             num_lambdas = 3

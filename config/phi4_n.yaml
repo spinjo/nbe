@@ -4,7 +4,11 @@ exp_name: phi4_n_debug
 approach:
  boundary: minimal
  scale: 2
+
+loss:
+ _target_: beans.loss.REINFORCEStudentTLoss
  nu: 100
+ clamp: null
 
 bath:
  _target_: experiments.phi4.bath.NParticles
