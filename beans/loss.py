@@ -34,7 +34,7 @@ class REINFORCEStudentTLoss(nn.Module):
         N = delta.shape[-1]
         Delta = delta.mean(dim=-1, keepdim=True)
         var = delta.var(dim=-1, keepdim=True, correction=1)
-        std = (var.clamp(min=self.tiny) / N).sqrt().clamp(min=self.tiny)
+        std = (var.clamp(min=self.tiny) / N).sqrt().clamp(min=self.eps)
 
         # loss_nll = - log prob_StudentT(Delta|mu=0,std=std,nu)
         t_sq = (Delta / std) ** 2
