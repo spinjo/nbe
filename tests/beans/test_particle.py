@@ -10,12 +10,18 @@ from beans.particle import LearnedParticle
 @pytest.mark.parametrize("is_boson", [True, False])
 @pytest.mark.parametrize("dofs", [1, 3])
 @pytest.mark.parametrize("temperature", [1e0, 1e-2, 1e2])
-def test_shapes(mass, is_boson, dofs, temperature, batchsize=16, nsamples=100):
+@pytest.mark.parametrize("const_shape", [False, True])
+def test_shapes(mass, is_boson, dofs, temperature, const_shape, batchsize=16, nsamples=100):
     """Call basic functions and check that shapes match"""
     torch.set_default_dtype(torch.float64)
 
-    def net(out_channels):
-        return MLP(in_channels=1, out_channels=out_channels, hidden_channels=32, hidden_layers=2)
+    def net(in_channels, out_channels):
+        return MLP(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            hidden_channels=32,
+            hidden_layers=2,
+        )
 
     particle = LearnedParticle(
         net=net,
@@ -23,6 +29,7 @@ def test_shapes(mass, is_boson, dofs, temperature, batchsize=16, nsamples=100):
         temperature=temperature,
         is_boson=is_boson,
         dofs=dofs,
+        const_shape=const_shape,
     )
     u = torch.rand(batchsize)
     particle.fill_cache(u)
@@ -54,8 +61,13 @@ def test_fermion_f_le_1(mass, temperature=1, iterations=100):
     """Check that a trained network can not break f<=1 for fermions"""
     torch.set_default_dtype(torch.float64)
 
-    def net(out_channels):
-        return MLP(in_channels=1, out_channels=out_channels, hidden_channels=32, hidden_layers=2)
+    def net(in_channels, out_channels):
+        return MLP(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            hidden_channels=32,
+            hidden_layers=2,
+        )
 
     particle = LearnedParticle(
         net=net,

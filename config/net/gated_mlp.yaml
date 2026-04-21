@@ -1,0 +1,9 @@
+_target_: beans.mlp.GatedMLP
+_partial_: true
+in_channels: null
+out_channels: null
+activation: tanh
+
+hidden_channels: 128
+hidden_layers: 5
+dropout_prob: null

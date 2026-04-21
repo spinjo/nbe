@@ -135,6 +135,7 @@ class LearnedParticle(AbstractParticle):
         *args,
         fermion_sampling_factor: float = 2,
         generator_kwargs={},
+        const_shape: bool = False,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -155,8 +156,15 @@ class LearnedParticle(AbstractParticle):
             inner_generator, self.temperature, get_mass=self.get_mass
         )
 
-        out_channels = 1 + inner_generator.num_params
-        self.net = net(out_channels=out_channels)
+        self.n_dist = inner_generator.n_dist
+        self.const_shape = const_shape
+        if const_shape:
+            self.net = net(in_channels=1, out_channels=1 + self.n_dist)
+            self.shape_net = net(in_channels=1, out_channels=2 * self.n_dist)
+            self.register_buffer("_shape_dummy_input", torch.zeros(1, 1))
+        else:
+            self.net = net(in_channels=1, out_channels=1 + inner_generator.num_params)
+            self.shape_net = None
         self.cache = {}
 
     def number_density_boundary(self, cache: str = "default"):
@@ -184,7 +192,18 @@ class LearnedParticle(AbstractParticle):
         params = self.net(inputs)
         # assert torch.isfinite(params).all()
         eta_params = params[..., :1]
-        generator_params = params[..., 1:]
+
+        if self.shape_net is not None:
+            weight_params = params[..., 1:]
+            shape_params = self.shape_net(self._shape_dummy_input.to(inputs.dtype))
+            shape_params = shape_params.view(1, self.n_dist, 2)
+            rate_params = shape_params[..., 0].expand_as(weight_params)
+            conc_params = shape_params[..., 1].expand_as(weight_params)
+            generator_params = torch.stack(
+                [weight_params, rate_params, conc_params], dim=-1
+            ).flatten(start_dim=-2)
+        else:
+            generator_params = params[..., 1:]
 
         self.generator.fill_cache(generator_params, cache=cache)
 
@@ -424,7 +443,7 @@ class EquilibriumParticle(AbstractParticle):
         if learn_temperature or learn_chemical_potential:
             assert net is not None
             out_channels = 2 if learn_chemical_potential else 1
-            self.net = net(out_channels=out_channels)
+            self.net = net(in_channels=1, out_channels=out_channels)
 
         self.cache = {}
 
