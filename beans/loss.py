@@ -10,10 +10,12 @@ class REINFORCEStudentTLoss(nn.Module):
     - Add score loss term if score is given (for correct gradients when sampling from learned distribution)
     """
 
-    def __init__(self, nu: float = 50, clamp: float | None = None):
+    def __init__(self, nu: float = 50, clamp: float | None = None, detach_std: bool = False):
         super().__init__()
         self.nu = nu
         self.clamp = clamp
+        self.detach_std = detach_std
+
         self.loss_min = math.log(torch.finfo(torch.get_default_dtype()).eps)
 
         self.eps = torch.finfo(torch.get_default_dtype()).eps
@@ -35,6 +37,8 @@ class REINFORCEStudentTLoss(nn.Module):
         Delta = delta.mean(dim=-1, keepdim=True)
         var = delta.var(dim=-1, keepdim=True, correction=1)
         std = (var.clamp(min=self.tiny) / N).sqrt().clamp(min=self.eps)
+        if self.detach_std:
+            std = std.detach()
 
         # loss_nll = - log prob_StudentT(Delta|mu=0,std=std,nu)
         t_sq = (Delta / std) ** 2
