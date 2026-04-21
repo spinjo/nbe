@@ -308,13 +308,15 @@ class BaseExperiment:
         if self.cfg.training.scheduler is None:
             self.scheduler = None  # constant lr
         elif self.cfg.training.scheduler == "OneCycleLR":
+            max_lrs = [g["lr"] for g in self.optimizer.param_groups]
             self.scheduler = torch.optim.lr_scheduler.OneCycleLR(
                 self.optimizer,
-                max_lr=self.cfg.training.lr,
+                max_lr=max_lrs,
                 pct_start=self.cfg.training.onecycle_pct_start,
                 div_factor=self.cfg.training.onecycle_div_factor,
                 final_div_factor=self.cfg.training.onecycle_final_div_factor,
                 total_steps=int(self.cfg.training.iterations * self.cfg.training.scheduler_scale),
+                cycle_momentum=False,
             )
         elif self.cfg.training.scheduler == "CosineAnnealingLR":
             self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -464,7 +466,7 @@ class BaseExperiment:
 
         self.optimizer.step()
 
-        if self.cfg.training.scheduler in ["CosineAnnealingLR"]:
+        if self.cfg.training.scheduler in ["CosineAnnealingLR", "OneCycleLR"]:
             self.scheduler.step()
 
         # track metrics
