@@ -4,6 +4,7 @@ exp_name: phi4_n_debug
 approach:
  boundary: minimal
  scale: 2
+ sampling_factor: 2
 
 loss:
  _target_: beans.loss.REINFORCEStudentTLoss

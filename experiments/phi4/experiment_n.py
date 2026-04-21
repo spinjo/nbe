@@ -39,7 +39,9 @@ class Phi4NExperiment(BaseExperiment):
 
     def init_physics_post(self):
         self.xsampler = LogNormal(
-            x0=self.cfg.model.mass0, s=self.cfg.approach.scale, device=self.device
+            x0=self.cfg.model.mass0,
+            s=self.cfg.approach.scale * self.cfg.approach.sampling_factor,
+            device=self.device,
         )
         self.xsampler_boundary = Deterministic(x0=0.0, device=self.device)
 
