@@ -114,6 +114,8 @@ class Bath:
 
         idxs = list(range(len(self.particles))) if idxs is None else idxs
         hubble, x = self.get_hubble_x(cache=cache)
+        ns = [p.get_number_density(cache=cache) for p in self.particles]
+        norm_LHS = hubble * torch.stack(ns, dim=1).unsqueeze(-1).unsqueeze(-1)
 
         logprobs_outer, df_dlogxs, fs, importance_weights, energies = [], [], [], [], []
         for ip, particle in enumerate(self.particles):
@@ -164,7 +166,7 @@ class Bath:
                         norm_per_proc = proc.results[cache][key]
                         inv_sum += 1 / norm_per_proc.clamp(min=self.eps)
                     per_particle.append(1 / inv_sum)
-                normalization = torch.stack(per_particle, dim=1).unsqueeze(-1).unsqueeze(-1)
+                norm_RHS = torch.stack(per_particle, dim=1).unsqueeze(-1).unsqueeze(-1)
             else:
                 terms = [[] for _ in self.particles]
                 for ip in range(len(self.particles)):
@@ -177,7 +179,9 @@ class Bath:
 
         violation = hubble * df_dlogxs - results["integrand"] / (2 * energies)
         violation = violation * importance_weights
+        normalization = norm_LHS * norm_RHS / (norm_LHS + norm_RHS).clamp(min=self.eps)
         if self.normalize:
+            # control eta scaling
             violation = violation / normalization
 
         diagnostics_dict = {}
