@@ -29,7 +29,7 @@ def get_mass(p, tiny=None):
     return mass
 
 
-def minkowksi_inner(p1, p2):
+def minkowski_inner(p1, p2):
     inner = p1[..., 0] * p2[..., 0] - (p1[..., 1:] * p2[..., 1:]).sum(dim=-1)
     return inner
 

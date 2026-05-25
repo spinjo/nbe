@@ -9,7 +9,6 @@ approach:
 loss:
  _target_: beans.loss.REINFORCEStudentTLoss
  nu: 100
- clamp: null
  detach_std: false
 
 bath:

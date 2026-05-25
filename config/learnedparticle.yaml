@@ -1,7 +1,6 @@
 _target_: beans.particle.LearnedParticle
 
 fermion_sampling_factor: 2
-const_shape: false
 
 generator_kwargs:
  n_dist: 50

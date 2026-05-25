@@ -5,7 +5,7 @@ import math
 import torch
 
 from beans.bath import Bath, CollisionTerm
-from beans.kinematics import minkowksi_inner
+from beans.kinematics import minkowski_inner
 from experiments.logger import LOGGER
 
 
@@ -107,11 +107,11 @@ class NeutrinoElectronScattering(NeffCollisionTerm):
 
     def get_amplitude(self, p, cache: str = "default"):
         p1, p2, p3, p4 = p.unbind(dim=-2)
-        p1_p2 = minkowksi_inner(p1, p2)
-        p1_p3 = minkowksi_inner(p1, p3)
-        p1_p4 = minkowksi_inner(p1, p4)
-        p2_p3 = minkowksi_inner(p2, p3)
-        p3_p4 = minkowksi_inner(p3, p4)
+        p1_p2 = minkowski_inner(p1, p2)
+        p1_p3 = minkowski_inner(p1, p3)
+        p1_p4 = minkowski_inner(p1, p4)
+        p2_p3 = minkowski_inner(p2, p3)
+        p3_p4 = minkowski_inner(p3, p4)
 
         amplitude = 8 * self.GF**2 * (p1_p4 * p2_p3 + p1_p2 * p3_p4 - self.me**2 * p1_p3)
         return amplitude, 0.0
@@ -127,11 +127,11 @@ class NeutrinoElectronAnnihilation(NeffCollisionTerm):
 
     def get_amplitude(self, p, cache: str = "default"):
         p1, p2, p3, p4 = p.unbind(dim=-2)
-        p1_p2 = minkowksi_inner(p1, p2)
-        p1_p3 = minkowksi_inner(p1, p3)
-        p1_p4 = minkowksi_inner(p1, p4)
-        p2_p3 = minkowksi_inner(p2, p3)
-        p2_p4 = minkowksi_inner(p2, p4)
+        p1_p2 = minkowski_inner(p1, p2)
+        p1_p3 = minkowski_inner(p1, p3)
+        p1_p4 = minkowski_inner(p1, p4)
+        p2_p3 = minkowski_inner(p2, p3)
+        p2_p4 = minkowski_inner(p2, p4)
 
         amplitude = 8 * self.GF**2 * (p1_p4 * p2_p3 + p1_p3 * p2_p4 + self.me**2 * p1_p2)
         return amplitude, 0.0
@@ -147,8 +147,8 @@ class NeutrinoSelfInteraction(NeffCollisionTerm):
 
     def get_amplitude(self, p, cache: str = "default"):
         p1, p2, p3, p4 = p.unbind(dim=-2)
-        p1_p2 = minkowksi_inner(p1, p2)
-        p3_p4 = minkowksi_inner(p3, p4)
+        p1_p2 = minkowski_inner(p1, p2)
+        p3_p4 = minkowski_inner(p3, p4)
 
         amplitude = 32 * self.GF**2 * p1_p2 * p3_p4
         return amplitude, 0.0
