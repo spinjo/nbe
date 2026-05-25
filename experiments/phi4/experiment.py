@@ -7,12 +7,15 @@ import os
 import torch
 from hydra.utils import instantiate
 
-from beans.loss import REINFORCEStudentTLoss
 from beans.xsampler import Deterministic, LogNormal
 from experiments.base_experiment import BaseExperiment
 from experiments.logger import LOGGER
 from experiments.phi4.plots import get_z_test, plotter
-from experiments.utils import least_squares_linear_fit, trapezoidal_weights
+from experiments.utils import (
+    fit_temperature_chem_potential,
+    least_squares_linear_fit,
+    trapezoidal_weights,
+)
 
 
 class Phi4SingleExperiment(BaseExperiment):
@@ -34,13 +37,15 @@ class Phi4SingleExperiment(BaseExperiment):
 
     def init_physics_post(self):
         self.xsampler = LogNormal(
-            x0=self.cfg.model.mass0, s=self.cfg.approach.scale, device=self.device
+            x0=self.cfg.model.mass0,
+            s=self.cfg.approach.scale * self.cfg.approach.sampling_factor,
+            device=self.device,
         )
         self.xsampler_boundary = Deterministic(x0=0.0, device=self.device)
 
         self.bath = instantiate(self.cfg.bath, particles=self.particles, use_gpu=self.cfg.gpus != 0)
 
-        self.loss_fn = REINFORCEStudentTLoss(nu=self.cfg.approach.nu)
+        self.loss_fn = instantiate(self.cfg.loss)
 
         if self.cfg.approach.boundary == "minimal":
             num_lambdas = 3
@@ -243,6 +248,10 @@ class Phi4SingleExperiment(BaseExperiment):
                 number_density - particle.number_density_boundary()
             ) / particle.number_density_boundary()
 
+            temperature_fit, chem_potential_fit, _ = fit_temperature_chem_potential(
+                particle, steps=self.cfg.training.nsamples
+            )
+
             # loss evaluation
             loss_nll, Delta, std, t_sq, fluid_LHS, fluid_RHS = [], [], [], [], [], []
             diagnostics = {
@@ -295,6 +304,8 @@ class Phi4SingleExperiment(BaseExperiment):
                 "energy_density_rel": energy_density_rel.abs(),
                 "pressure_density_rel": pressure_density_rel.abs(),
                 "number_density_rel": number_density_rel.abs(),
+                "temperature": temperature_fit,
+                "chem_potential": chem_potential_fit,
                 "df_dlogx": diagnostics["df_dlogx"],
                 "df_dlogx abs": diagnostics["df_dlogx"].abs(),
                 "H": diagnostics["H"],

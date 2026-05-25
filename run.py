@@ -9,6 +9,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from experiments.detbal.experiment import DetailedBalanceExperiment
+from experiments.neff.experiment import NeffNoMixingExperiment
 from experiments.phi4.experiment import Phi4SingleExperiment
 from experiments.phi4.experiment_n import Phi4NExperiment
 
@@ -59,6 +60,8 @@ def ddp_worker(rank, cfg):
         constructor = Phi4SingleExperiment
     elif cfg.exp_type == "phi4_n":
         constructor = Phi4NExperiment
+    elif cfg.exp_type == "neff":
+        constructor = NeffNoMixingExperiment
     else:
         raise ValueError(f"exp_type {cfg.exp_type} not implemented")
 

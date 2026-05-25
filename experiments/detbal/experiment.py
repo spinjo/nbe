@@ -5,8 +5,9 @@ import math
 import os
 
 import torch
+from hydra.utils import instantiate
 
-from beans.loss import BoundaryLoss, REINFORCEStudentTLoss
+from beans.loss import BoundaryLoss
 from beans.xsampler import Deterministic
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.bath import SingleParticleBath
@@ -22,7 +23,7 @@ class DetailedBalanceExperiment(BaseExperiment):
         self.bath = SingleParticleBath(particle=self.particles[0])
         self.xsampler = Deterministic(x0=0.0, device=self.device)
 
-        self.loss_fn = REINFORCEStudentTLoss(nu=self.cfg.bath.nu)
+        self.loss_fn = instantiate(self.cfg.loss)
         if self.cfg.bath.boundary == "minimal":
             num_lambdas = 2
         elif self.cfg.bath.boundary == "naive":

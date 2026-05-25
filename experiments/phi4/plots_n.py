@@ -274,6 +274,7 @@ def plotter(cfg, plot_path, plot_dict):
                     "C/Gamma_pls",
                     "C/Gamma_mns",
                     "df_dlogx",
+                    "chem_potential",
                 ]:
                     ax.set_yscale("log")
 

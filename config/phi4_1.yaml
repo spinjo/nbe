@@ -4,8 +4,13 @@ exp_name: phi4_1_debug
 approach:
  boundary: minimal
  scale: 2
- nu: 100
  mode: boltzmann
+ sampling_factor: 2
+
+loss:
+ _target_: beans.loss.REINFORCEStudentTLoss
+ nu: 100
+ detach_std: false
 
 bath:
  _target_: experiments.phi4.bath.SingleParticle

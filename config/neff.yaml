@@ -1,0 +1,65 @@
+exp_type: neff
+exp_name: neff_debug
+
+approach:
+ boundary: minimal
+ scale: 2
+ sampling_factor: 2
+
+loss:
+ _target_: beans.loss.REINFORCEStudentTLoss
+ nu: 100
+ detach_std: false
+
+bath:
+ _target_: experiments.neff.bath.NeffNoMixing
+ normalize: true
+ reinforce_outer: true
+ mass0: ${bath.me}
+ me: 0.5110
+ mP: 1.221e22
+ GF: 1.1664e-11
+ sin2thetaW: 0.22305
+ processes: self
+ num_streams: 1
+
+boundary:
+ _target_: beans.loss.BoundaryLoss
+ mdmm: true
+ damping: 1.0
+ std: 1e-2
+ num_lambdas: null
+
+neutrino:
+ mass: 0.0
+ mass0: ${bath.mass0}
+ is_boson: false
+ dofs: 2
+
+electron:
+ mass: ${bath.mass0}
+ mass0: ${bath.mass0}
+ dofs: 4
+
+training:
+ iterations: 50000
+ batchsize: 100
+ nsamples: 2000
+ nsamples_y1: 1
+
+particles:
+ _target_: torch.nn.ModuleList
+ modules: []
+
+evaluation:
+ fixed_x: true
+ xdependence: true
+ x_points: [1e-2, 1e-1, 0.5, 1, 2, 1e1, 1e2]
+ xrange: [1e-6, 1e6, 200]
+ nbatches: 100
+
+defaults:
+ - learnedparticle@neutrino
+ - equiparticle@electron
+ - default
+ - _self_

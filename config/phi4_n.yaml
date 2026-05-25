@@ -4,7 +4,12 @@ exp_name: phi4_n_debug
 approach:
  boundary: minimal
  scale: 2
+ sampling_factor: 2
+
+loss:
+ _target_: beans.loss.REINFORCEStudentTLoss
  nu: 100
+ detach_std: false
 
 bath:
  _target_: experiments.phi4.bath.NParticles
@@ -40,6 +45,7 @@ model:
  dofs: 1
  seed: null
  include_NLO: false
+ equilibrium: false
  cfg_NLO:
   strategy: mc
   mc_samples: 4
@@ -64,5 +70,6 @@ evaluation:
 
 defaults:
  - learnedparticle@particle0
+ - equiparticle@particle1
  - default
  - _self_
