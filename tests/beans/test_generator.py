@@ -23,7 +23,7 @@ def test_shapes(
     )
 
     params = torch.randn(batchsize, generator.num_params)
-    generator.fill_cache(params)
+    generator.prepare(params)
 
     y = generator.sample(nsamples)
     log_prob_original = generator.log_prob(y)
@@ -72,7 +72,7 @@ def test_moments_agreement(
     )
 
     params = torch.randn(batchsize, generator.num_params)
-    generator.fill_cache(params)
+    generator.prepare(params)
 
     def g_func(y):
         return y**power

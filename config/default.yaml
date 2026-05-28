@@ -15,8 +15,6 @@ warm_start_idx: null
 
 train: true
 evaluate: true
-evaluation:
- batchsize: ${training.batchsize}
 
 plot: true
 plotting:

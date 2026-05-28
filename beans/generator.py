@@ -1,9 +1,8 @@
-"""Tools for the momentum distribution."""
-
 import math
 
 import torch
 import torch.distributions as D
+import torch.func
 import torch.nn.functional as F
 from torch.nn import Module
 
@@ -11,8 +10,6 @@ from .laggauss import get_nodes_weights
 
 
 class GammaMixture(Module):
-    """Momentum generation with a mixture of Gamma distributions."""
-
     def __init__(
         self,
         n_dist: int = 50,
@@ -41,74 +38,70 @@ class GammaMixture(Module):
 
         self.num_laggauss = num_laggauss
 
-        self.cache = {}
+        # buffer so functional_call can substitute params for natgrad; non-persistent (prepare() changes its shape)
+        self.register_buffer("params", torch.zeros(self.num_params), persistent=False)
 
-    def clear_cache(self, cache: str | None = None):
-        if cache is None:
-            self.cache = {}
-        else:
-            self.cache.pop(cache, None)
+    def prepare(self, params: torch.Tensor):
+        self.params = params
 
-    def fill_cache(
-        self,
-        params: torch.Tensor,
-        cache: str = "default",
-        max: float = 20,
-    ):
-        params = params.view(*params.shape[:-1], self.n_dist, 3)
-
-        # initialize to Gamma(conc_mean+/-conc_std, rate_mean+/-rate_std)
-        raw_logits = params[..., 0].clamp(max=max)
-        log_weights = F.log_softmax(raw_logits, dim=-1)
-        weights = log_weights.exp()
+    def _unpack_params(self, params: torch.Tensor, max: float = 20):
+        # reshape (not view): vmap-safe; channels 0/1/2 = logits/rate/conc
+        params = params.reshape(*params.shape[:-1], self.n_dist, 3)
+        log_weights = F.log_softmax(params[..., 0].clamp(max=max), dim=-1)
         arg = F.softplus(self.conc_std * params[..., 2].clamp(max=max))
         concentration = 1 + arg * (self.conc_mean - 1) / math.log(2)
         rate = params[..., 1].mul(self.rate_std).clamp(max=max).exp() * self.rate_mean
         rate = rate.clamp(min=self.tiny)
+        return log_weights, concentration, rate
 
-        # No D.MixtureSameFamily because that causes issues with torch.compile
-        gamma = D.Gamma(concentration, rate, validate_args=False)
-        mix = D.Categorical(logits=raw_logits, validate_args=False)
+    @staticmethod
+    def _gamma_log_prob(z: torch.Tensor, conc: torch.Tensor, rate: torch.Tensor):
+        # written out to stay torch.func-pure (no D.*)
+        return conc * rate.log() - torch.lgamma(conc) + (conc - 1) * z.log() - rate * z
 
-        self.cache[cache] = {
-            "device": params.device,
-            "dtype": params.dtype,
-            "weights": weights,
-            "log_weights": log_weights,
-            "conc": concentration,
-            "rate": rate,
-            "gamma": gamma,
-            "mix": mix,
-        }
-
-    def log_prob(self, y: torch.Tensor, cache: str = "default"):
-        gamma, log_weights = self.cache[cache]["gamma"], self.cache[cache]["log_weights"]
-
-        y = y.movedim(0, -1).clamp(min=self.y_min)
-        lp_comp = gamma.log_prob(y.unsqueeze(-1))
+    def _mixture_log_prob(
+        self, z: torch.Tensor, log_weights: torch.Tensor, conc: torch.Tensor, rate: torch.Tensor
+    ):
+        # z: (..., 1) broadcasts over n_dist
+        lp_comp = self._gamma_log_prob(z, conc, rate)
         lp = torch.logsumexp(log_weights + lp_comp, dim=-1)
-        lp = lp.movedim(-1, 0).clamp(min=math.log(self.tiny))
-        return lp
+        return lp.clamp(min=math.log(self.tiny))
 
-    def sample(self, nsamples: int, cache: str = "default"):
-        categorical, conc, rate = (
-            self.cache[cache]["mix"],
-            self.cache[cache]["conc"],
-            self.cache[cache]["rate"],
-        )
-        device, dtype = self.cache[cache]["device"], self.cache[cache]["dtype"]
+    def _broadcast_unpacked(self, y: torch.Tensor):
+        # pad unpacked (*batch, n_dist) with singletons to (*batch, *[1]*extras, n_dist) so it
+        # broadcasts with z = y.unsqueeze(-1)
+        log_weights, conc, rate = self._unpack_params(self.params)
+        n_batch = log_weights.ndim - 1
+        n_extras = max(0, y.ndim - n_batch)
+        target = (*log_weights.shape[:-1], *([1] * n_extras), log_weights.shape[-1])
+        return log_weights.view(target), conc.view(target), rate.view(target)
 
-        idx = categorical.sample((nsamples,)).transpose(0, 1)
+    def forward(self, y: torch.Tensor):
+        # used by torch.func.functional_call (substitutes self.params for natgrad)
+        return self.log_prob(y)
+
+    def log_prob(self, y: torch.Tensor):
+        log_weights, conc, rate = self._broadcast_unpacked(y)
+        z = y.clamp(min=self.y_min).unsqueeze(-1)
+        return self._mixture_log_prob(z, log_weights, conc, rate)
+
+    def _sample(self, log_weights, conc, rate, nsamples: int):
+        # Categorical built on the fly so the module stores no D.* object
+        mix = D.Categorical(logits=log_weights, validate_args=False)
+        idx = mix.sample((nsamples,)).transpose(0, 1)
         conc = conc.gather(-1, idx)
         rate = rate.gather(-1, idx)
         y = torch._standard_gamma(conc) / rate
+        return y.clamp(min=self.y_min)
 
-        y = y.clamp(min=self.y_min).to(dtype=dtype, device=device)
-        return y
+    def sample(self, nsamples: int):
+        log_weights, conc, rate = self._unpack_params(self.params)
+        y = self._sample(log_weights, conc, rate, nsamples)
+        return y.to(dtype=self.params.dtype, device=self.params.device)
 
-    def power_moment(self, power: float, cache: str = "default"):
-        kwargs = [self.cache[cache][k] for k in ["weights", "conc", "rate"]]
-        return self._power_moment(power, *kwargs)
+    def power_moment(self, power: float):
+        log_weights, conc, rate = self._unpack_params(self.params)
+        return self._power_moment(power, log_weights.exp(), conc, rate)
 
     def _power_moment(
         self,
@@ -117,15 +110,14 @@ class GammaMixture(Module):
         conc: torch.Tensor,
         rate: torch.Tensor,
     ):
-        # Evaluate <y^r> with a positive real number r
-        # See https://en.wikipedia.org/wiki/Gamma_distribution#Properties
+        # https://en.wikipedia.org/wiki/Gamma_distribution#Properties
         moment = weights * rate**-power * (torch.lgamma(conc + power) - torch.lgamma(conc)).exp()
         moment = moment.sum(dim=-1)
         return moment
 
-    def general_moment(self, g_func: callable, cache="default", **kwargs):
-        args = [self.cache[cache][k] for k in ["weights", "conc", "rate"]]
-        return self._general_moment(g_func, *args, **kwargs)
+    def general_moment(self, g_func: callable, **kwargs):
+        log_weights, conc, rate = self._unpack_params(self.params)
+        return self._general_moment(g_func, log_weights.exp(), conc, rate, **kwargs)
 
     def _general_moment(
         self,
@@ -136,7 +128,6 @@ class GammaMixture(Module):
         arg_shape: torch.Size | None = None,
         num_laggauss: int | None = None,
     ):
-        # Evaluate <g(y)> using Gauss-Laguerre quadrature
         num_laggauss = self.num_laggauss if num_laggauss is None else num_laggauss
         lg_nodes, lg_weights = get_nodes_weights(num_laggauss, dtype=rate.dtype, device=rate.device)
 
@@ -160,76 +151,94 @@ class GammaMixture(Module):
 
 
 class RelativeKineticEnergyGenerator(Module):
-    """Wrapper around any generator class that transforms comoving momentum to relative kinetic energy.
-    Concretely, perform variable transformation from y to kin_T = (y_T**2 + mass_T**2)**0.5 - mass_T, mass_T=m/T, y_T=y/T.
-    Note: Could handle this with D.TransformedDistribution, but then the moments would not work."""
+    # kinematic transform around a GammaMixture; mass_T is θ-independent (set by particle.prepare)
 
-    def __init__(self, generator, temperature, get_mass):
+    def __init__(self, generator: GammaMixture, temperature: float):
         super().__init__()
         self.generator = generator
         self.temperature = temperature
-        self.get_mass = get_mass
+        # buffer so functional_call can substitute it (DensityHead pins mass_T=0); non-persistent (shape changes after prepare)
+        self.register_buffer("mass_T", torch.zeros(()), persistent=False)
 
-        self.local_cache = {}
+    def prepare(self, params: torch.Tensor, mass_T: torch.Tensor):
+        self.generator.prepare(params)
+        self.mass_T = mass_T
 
-    @property
-    def cache(self):
-        return self.generator.cache
+    def _broadcast_mass_T(self, y: torch.Tensor):
+        # pad mass_T to y.ndim, as in GammaMixture._broadcast_unpacked. scalar mass_T (the
+        # functional_call substitution) broadcasts everywhere unchanged.
+        mass_T = self.mass_T
+        if mass_T.ndim == 0:
+            return mass_T
+        n_batch = mass_T.ndim - 1  # mass_T is (*batch, 1)
+        n_extras = max(0, y.ndim - n_batch)
+        return mass_T.reshape(*mass_T.shape[:-1], *([1] * n_extras))
 
-    def fill_cache(self, *args, cache: str = "default", **kwargs):
-        self.generator.fill_cache(*args, cache=cache, **kwargs)
+    def forward(self, y: torch.Tensor):
+        # used by torch.func.functional_call
+        return self.log_prob(y)
 
-    def get_mass_T(self, cache: str = "default"):
-        if not self.local_cache.get(cache):
-            mass = self.get_mass(cache=cache)
-            mass_T = mass.unsqueeze(-1) / self.temperature
-            self.local_cache[cache] = {"mass_T": mass_T}
-
-        return self.local_cache[cache]["mass_T"]
-
-    def clear_cache(self, cache: str | None = None):
-        if cache is None:
-            self.local_cache = {}
-        else:
-            self.local_cache.pop(cache, None)
-
-        self.generator.clear_cache(cache=cache)
-
-    def log_prob(self, y: torch.Tensor, cache: str = "default", **kwargs):
-        mass_T = self.get_mass_T(cache=cache)
-        mass_T = mass_T.reshape(mass_T.shape[0], *([1] * (y.ndim - 1)))
-
+    def log_prob(self, y: torch.Tensor):
+        mass_T = self._broadcast_mass_T(y)
         y = y.clamp(min=self.generator.y_min)
         y_T = y / self.temperature
         energy_T = (y_T**2 + mass_T**2).sqrt()
         kin_T = y_T**2 / (energy_T + mass_T)
-        log_prob_kin_T = self.generator.log_prob(kin_T, cache=cache, **kwargs)
+        log_prob_kin_T = self.generator.log_prob(kin_T)
         log_prob_y_T = log_prob_kin_T + y_T.log() - energy_T.log()
-        log_prob_y = log_prob_y_T - math.log(self.temperature)
-        return log_prob_y
+        return log_prob_y_T - math.log(self.temperature)
 
-    def sample(self, nsamples: int, cache: str = "default", **kwargs):
-        mass_T = self.get_mass_T(cache=cache)
-
-        kin_T = self.generator.sample(nsamples, cache=cache, **kwargs)
+    def sample(self, nsamples: int):
+        kin_T = self.generator.sample(nsamples)
+        mass_T = self.mass_T
+        if mass_T.ndim > 0:
+            # mirror general_moment: pad to kin_T.ndim so (B, 1) stays (B, 1) and broadcasts with (B, Ns)
+            mass_T = mass_T.reshape(*mass_T.shape, *([1] * (kin_T.ndim - mass_T.ndim)))
         y_T = (kin_T * (kin_T + 2 * mass_T)).sqrt()
-        y = y_T * self.temperature
-        return y
+        return y_T * self.temperature
 
-    def square_moment(self, cache: str = "default", **kwargs):
-        mass_T = self.get_mass_T(cache=cache)
+    def square_moment(self):
+        # power_moment returns (B,); mass_T is (B, 1) or scalar, squeeze to (B,) to match.
+        mass_T = self.mass_T.squeeze(-1) if self.mass_T.ndim > 0 else self.mass_T
+        return self.temperature**2 * (
+            self.generator.power_moment(2) + 2 * mass_T * self.generator.power_moment(1)
+        )
 
-        term1 = self.generator.power_moment(2, cache=cache, **kwargs)
-        term2 = 2 * mass_T.squeeze(dim=-1) * self.generator.power_moment(1, cache=cache, **kwargs)
-        moment = self.temperature**2 * (term1 + term2)
-        return moment
-
-    def general_moment(self, g_func_y: callable, cache: str = "default", **kwargs):
-        mass_T = self.get_mass_T(cache=cache)
+    def general_moment(self, g_func_y: callable, **kwargs):
+        mass_T = self.mass_T
 
         def g_func_kin_T(kin_T):
-            m = mass_T.reshape(mass_T.shape[0], *([1] * (kin_T.ndim - 1)))
+            m = (
+                mass_T.reshape(*mass_T.shape, *[1] * (kin_T.ndim - mass_T.ndim))
+                if mass_T.ndim > 0
+                else mass_T
+            )
             y = (kin_T * (kin_T + 2 * m)).sqrt() * self.temperature
             return g_func_y(y)
 
-        return self.generator.general_moment(g_func_kin_T, cache=cache, **kwargs)
+        return self.generator.general_moment(g_func_kin_T, **kwargs)
+
+
+class DensityHead:
+    # massless boson only: pins mass_T=0 so the kinematic transform's Jacobian terms cancel analytically
+
+    def __init__(self, generator: RelativeKineticEnergyGenerator):
+        self.generator = generator
+
+    def prob(self, params: torch.Tensor, y: torch.Tensor):  # (Ns,Na),(Ns,)->(Ns,)  or  (Na,),()->()
+        # functional_call substitutes generator.params (per-sample for vmap) and mass_T (pinned to 0)
+        return torch.func.functional_call(
+            self.generator,
+            {
+                "generator.params": params,
+                "mass_T": torch.zeros((), dtype=params.dtype, device=params.device),
+            },
+            (y,),
+        ).exp()
+
+    def prob_and_jac_alpha(
+        self, params: torch.Tensor, y: torch.Tensor
+    ):  # -> p_hat (Ns,), J_alpha (Ns,Na)
+        grad_and_val = torch.func.grad_and_value(self.prob, argnums=0)
+        J_alpha, p_hat = torch.func.vmap(grad_and_val)(params, y)
+        return p_hat, J_alpha

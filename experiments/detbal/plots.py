@@ -21,13 +21,15 @@ def plotter(cfg, plot_path, plot_dict):
                 labels=["train", "val"],
                 rightmetric=plot_dict["train_lr"],
                 rightlabel="Learning rate",
+                logy=True,  # loss >= 0
             )
-            plot_training_metric(
-                file=file,
-                metrics=[plot_dict["grad_norm"]],
-                metric_label="Gradient norm",
-                logy=True,
-            )
+            if plot_dict["grad_norm"] is not None:  # empty for natgrad (no grad clip step)
+                plot_training_metric(
+                    file=file,
+                    metrics=[plot_dict["grad_norm"]],
+                    metric_label="Gradient norm",
+                    logy=True,
+                )
             plot_training_metric(
                 file=file,
                 metrics=[plot_dict["train_loss_grad"]],
@@ -35,32 +37,45 @@ def plotter(cfg, plot_path, plot_dict):
                 labels=["train"],
                 rightmetric=plot_dict["train_lr"],
                 rightlabel="Learning rate",
+                logy=True,
             )
-            for key in plot_dict["train_metrics"].keys():
+            logy_keys = {
+                "absdev_eta_density",
+                "absdev_energy_density",
+                "absdev_pressure_density",
+                "absdev_number_density",
+                "collision_std",
+                "sigma_min",  # natgrad singular values
+                "sigma_max",
+                "sigma_alpha_min",
+            }
+            train_metrics, val_metrics = plot_dict["train_metrics"], plot_dict["val_metrics"]
+            keys = list(train_metrics) + [
+                k for k in val_metrics if k != "step" and k not in train_metrics
+            ]
+            for key in keys:
+                metrics, labels = [], []
+                if train_metrics.get(key):
+                    metrics.append(train_metrics[key])
+                    labels.append("train")
+                if val_metrics.get(key):
+                    metrics.append(val_metrics[key])
+                    labels.append("val")
+                if not metrics:
+                    continue
                 plot_training_metric(
                     file=file,
-                    metrics=[plot_dict["train_metrics"][key], plot_dict["val_metrics"][key]],
+                    metrics=metrics,
                     metric_label=key,
-                    labels=["train", "val"],
-                    logy=key
-                    in [
-                        "loss_nll",
-                        "mse",
-                        "mean_abs",
-                        "std",
-                        "loss_boundary_mse",
-                        "absdev_eta_density",
-                        "absdev_number_density",
-                        "absdev_pressure_density",
-                        "absdev_energy_density",
-                    ],
+                    labels=labels,
+                    logy=key in logy_keys,
                 )
 
     if cfg.evaluation.track_prob and cfg.train:
         filename = f"{plot_path}/distribution.pdf"
         with PdfPages(filename) as file:
             for step, vals in reversed(plot_dict["val_tracker"].items()):
-                z = get_z_test().cpu()
+                z = vals["z"]
                 f_learned, f_true = vals["f_learned"], vals["f_true"]
 
                 fig, axs = plt.subplots(
@@ -114,7 +129,7 @@ def plotter(cfg, plot_path, plot_dict):
         filename = f"{plot_path}/density.pdf"
         with PdfPages(filename) as file:
             for step, vals in reversed(plot_dict["val_tracker"].items()):
-                z = get_z_test().cpu()
+                z = vals["z"]
                 prob_learned, prob_true = vals["prob_learned"], vals["prob_true"]
 
                 fig, axs = plt.subplots(
@@ -199,7 +214,7 @@ def plotter(cfg, plot_path, plot_dict):
         filename = f"{plot_path}/phi_check_log.pdf"
         with PdfPages(filename) as file:
             for step, vals in reversed(plot_dict["val_tracker"].items()):
-                y = get_z_test().cpu() * cfg.particle0.temperature
+                y = vals["z"] * cfg.particle0.temperature
                 f_learned = vals["f_learned"]
 
                 sign = 1 if cfg.particle0.is_boson else -1
@@ -278,7 +293,7 @@ def plotter(cfg, plot_path, plot_dict):
         filename = f"{plot_path}/phi_check_linear.pdf"
         with PdfPages(filename) as file:
             for step, vals in reversed(plot_dict["val_tracker"].items()):
-                z = get_z_test().cpu()
+                z = vals["z"]
                 y = z * cfg.particle0.temperature
                 zrange = [0, 10]
                 mask = z < zrange[1]
@@ -369,5 +384,5 @@ def plotter(cfg, plot_path, plot_dict):
                     writer.append_data(np.asarray(im.convert("RGB")))
 
 
-def get_z_test():
-    return 10 ** torch.linspace(-2, 2, 100000)
+def get_z_test(n=1000):
+    return 10 ** torch.linspace(-2, 2, n)

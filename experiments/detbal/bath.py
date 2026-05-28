@@ -20,11 +20,11 @@ class SingleParticleBath:
 
         self.mapping = TPropagatorMapping(integration_order=[0], invariant_power=0.7)
 
-    def clear_cache(self, cache=None):
-        self.particle.clear_cache(cache=cache)
+    def prepare(self, rho):
+        self.particle.prepare(rho)
 
-    def fill_cache(self, x, cache="default"):
-        self.particle.fill_cache(x, cache=cache)
+    def reset(self):
+        pass
 
     def get_collision_operator(self, nsamples):
         p, det = self._sample_phase_space(nsamples)
@@ -53,7 +53,7 @@ class SingleParticleBath:
 
         # generate final state (in madspace 'z-aligned' frame)
         e_cm = get_mass(p1 + p2)
-        masses = [self.particle.get_mass().unsqueeze(-1).expand(*e_cm.shape)] * 2
+        masses = [self.particle.mass.unsqueeze(-1).expand(*e_cm.shape)] * 2
         r1, r2 = torch.rand((*e_cm.shape, 2), device=y1.device).unbind(dim=-1)
         inputs = [r1, r2, e_cm, *masses]
         inputs = [x.reshape(-1) for x in inputs]
@@ -113,24 +113,3 @@ class SingleParticleBath:
     def _get_matrix_element(self, p):
         # polarization summed matrix element
         return 1
-
-    def get_boundary_condition_naive(self, nsamples, cache="default"):
-        y, _ = self.particle.sample(nsamples=nsamples, cache=cache)
-        Phi = self.particle.get_Phi(y, cache=cache)
-        energy = self.particle.get_energy(y, cache=cache)
-        Phi_expected = (energy - self.particle.chem_pot) / self.particle.temperature
-        violation = Phi / Phi_expected - 1
-        penalties = [violation.mean(dim=-1)]
-        return penalties
-
-    def get_boundary_condition_minimal(self, cache="default"):
-        eta_ratio = self.particle.get_eta_density(cache=cache) / self.particle.eta_density_boundary(
-            cache=cache
-        )
-        energy_ratio = self.particle.get_energy_density(
-            cache=cache
-        ) / self.particle.energy_density_boundary(cache=cache)
-        eta_penalty = eta_ratio - 1
-        energy_penalty = energy_ratio - 1
-        penalties = [eta_penalty, energy_penalty]
-        return penalties

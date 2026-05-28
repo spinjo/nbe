@@ -1,0 +1,30 @@
+mode: natgrad                # gd | natgrad  (selects the GD wrapper vs the natural-gradient optimizer)
+
+lr: 1.0                      # full Gauss-Newton step
+line_search: backtracking    # null | backtracking -- the primary stabilizer for fresh-MC support
+
+iterations: 50               # natgrad converges in ~10-20 steps
+batchsize: 1000              # Ns: MC y-support points sampled from the learned particle each step
+nsamples: 1000               # per-validate() collision-diagnostic budget (no collision integral in training)
+
+validate_interval: 10        # validation ~ one training pass (L2); ~6 validations over 50 iters
+es_patience: 10
+
+weight_decay: 0
+clip_grad_norm: null
+
+scheduler: null              # null | ReduceLROnPlateau | CosineAnnealingLR; off: lr=1.0 is the full GN step + line search moderates; rarely needed
+scheduler_scale: 1.0         # cosine: T_max = iterations * scale
+cosanneal_eta_min: 0         # cosine: floor lr
+plateau_factor: 0.5          # plateau: lr *= factor on a stalled val_loss
+plateau_patience: 5          # plateau: validations (validate_interval units) without val_loss improvement
+
+natgrad:
+  method: factored           # gd | factored  (NOT the same knob as mode)
+  solver:
+    name: naive              # gram=GPU eigh on K=JJᵀ (Ns×Ns); naive=GPU eigh on S=JᵀJ (Np×Np, cheap when Np<<Ns); assembled=GPU SVD on J (no kappa² squaring)
+    rcond: 1e-12             # eigenvalue (sigma²) space across all solvers: drop directions below rcond*max
+    rtol_smooth: null        # off is correct with line_search; the fallback if fresh-MC oscillates
+    diag_shift: null         # Tikhonov/LM damping, RELATIVE to top eigenvalue (λ=diag_shift·emax); typical 1e-6..1e-3; primary SR regularizer, composes with rcond
+  chunk_size: null           # caps the assemble() vmap tape; raise if Ns is large
+  track_sigma_alpha: false   # off by default: the only extra-cost info metric (extra svdvals(J_alpha)/step)

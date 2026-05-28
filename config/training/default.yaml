@@ -1,25 +1,23 @@
+mode: gd                     # gd | natgrad  (selects the GD wrapper vs the natural-gradient optimizer)
+
 iterations: 10000
-batchsize: 1
-nsamples: 10000
+batchsize: 10000             # MC y-support points per step
+nsamples: 10000             # per-validate() collision-diagnostic budget
 nsamples_y1: 1
-target_loss: 0
 
 optimizer: AdamW
 lr: 3e-4
-mdmm_lr_multiplier: 1.0
 betas: [.9, .999]
 eps: 1e-8
 weight_decay: 0
 
-scheduler: OneCycleLR
-scheduler_scale: 1
-cosanneal_eta_min: 0
-onecycle_div_factor: 25
-onecycle_final_div_factor: 1e4
-onecycle_pct_start: 0.1
-
 validate_interval: 1000
-validation_batches: 10
 
 es_patience: 100000000
 clip_grad_norm: null
+
+scheduler: CosineAnnealingLR   # null | ReduceLROnPlateau | CosineAnnealingLR; anneal AdamW lr 3e-4 -> eta_min over iterations*scale steps
+scheduler_scale: 1.0           # cosine: T_max = iterations * scale
+cosanneal_eta_min: 0           # cosine: floor lr
+plateau_factor: 0.5            # plateau: lr *= factor on a stalled val_loss
+plateau_patience: 5            # plateau: validations (validate_interval units) without val_loss improvement

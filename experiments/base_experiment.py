@@ -1,5 +1,3 @@
-"""Base experiment class with boilerplate code."""
-
 import logging
 import os
 import resource
@@ -10,12 +8,17 @@ from pathlib import Path
 
 import numpy as np
 import torch
-import torch.distributed as dist
 from hydra.utils import instantiate
 from omegaconf import OmegaConf, errors, open_dict
 from tqdm.auto import tqdm
 
 import experiments.logger as logger_module
+from beans.natgrad import (
+    AssembledSVDSolver,
+    GramEighSolver,
+    NaiveEighSolver,
+    NaturalGradientOptimizer,
+)
 from experiments.logger import FORMATTER, LOGGER, MEMORY_HANDLER, RankFilter
 
 # set to 'True' to debug autograd issues (slows down code)
@@ -256,39 +259,47 @@ class BaseExperiment:
         torch.set_float32_matmul_precision(self.cfg.float32_matmul_precision)
         LOGGER.debug(f"Using float32_matmul_precision {self.cfg.float32_matmul_precision}")
 
-    def _init_optimizer(self, param_groups=None):
-        if param_groups is None:
-            param_groups = [
-                {
-                    "params": self.particles.parameters(),
-                    "lr": self.cfg.training.lr,
-                    "weight_decay": self.cfg.training.weight_decay,
-                }
-            ]
+    _OPTIM_CLASSES = {
+        "Adam": torch.optim.Adam,
+        "AdamW": torch.optim.AdamW,
+        "RAdam": torch.optim.RAdam,
+    }
+    _SOLVER_CLASSES = {
+        "gram": GramEighSolver,
+        "assembled": AssembledSVDSolver,
+        "naive": NaiveEighSolver,
+    }
 
-        if self.cfg.training.optimizer == "Adam":
-            self.optimizer = torch.optim.Adam(
-                param_groups,
-                betas=self.cfg.training.betas,
+    def _init_optimizer(self):
+        mode = self.cfg.training.mode
+        if mode == "gd":
+            self.optimizer = self._OPTIM_CLASSES[self.cfg.training.optimizer](
+                [p for m in self.models for p in m.parameters()],
+                lr=self.cfg.training.lr,
+                betas=tuple(self.cfg.training.betas),
                 eps=self.cfg.training.eps,
+                weight_decay=self.cfg.training.weight_decay,
             )
-        elif self.cfg.training.optimizer == "AdamW":
-            self.optimizer = torch.optim.AdamW(
-                param_groups,
-                betas=self.cfg.training.betas,
-                eps=self.cfg.training.eps,
+        elif mode == "natgrad":
+            solver_cfg = self.cfg.training.natgrad.solver
+            solver = self._SOLVER_CLASSES[solver_cfg.name](
+                rcond=solver_cfg.rcond,
+                rtol_smooth=solver_cfg.rtol_smooth,
+                diag_shift=solver_cfg.diag_shift,
             )
-        elif self.cfg.training.optimizer == "RAdam":
-            self.optimizer = torch.optim.RAdam(
-                param_groups,
-                betas=self.cfg.training.betas,
-                eps=self.cfg.training.eps,
+            self.optimizer = NaturalGradientOptimizer(
+                self.models,
+                self.heads,
+                method=self.cfg.training.natgrad.method,
+                solver=solver,
+                lr=self.cfg.training.lr,
+                line_search=self.cfg.training.line_search,
+                chunk_size=self.cfg.training.natgrad.chunk_size,
+                track_sigma_alpha=self.cfg.training.natgrad.track_sigma_alpha,
             )
         else:
-            raise ValueError(f"Optimizer {self.cfg.training.optimizer} not implemented")
-        LOGGER.debug(
-            f"Using optimizer {self.cfg.training.optimizer} with lr={self.cfg.training.lr}"
-        )
+            raise ValueError(f"training.mode {mode!r} not implemented; expected 'gd' or 'natgrad'")
+        LOGGER.debug(f"Using {mode} optimizer with lr={self.cfg.training.lr}")
 
         # load existing optimizer if specified
         if self.warm_start:
@@ -305,27 +316,28 @@ class BaseExperiment:
                 raise ValueError(f"Cannot load optimizer from {state_path}") from err
 
     def _init_scheduler(self):
-        if self.cfg.training.scheduler is None:
+        name = self.cfg.training.scheduler
+        if name is None:
             self.scheduler = None  # constant lr
-        elif self.cfg.training.scheduler == "OneCycleLR":
-            max_lrs = [g["lr"] for g in self.optimizer.param_groups]
-            self.scheduler = torch.optim.lr_scheduler.OneCycleLR(
+        elif name == "ReduceLROnPlateau":
+            self.scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
                 self.optimizer,
-                max_lr=max_lrs,
-                pct_start=self.cfg.training.onecycle_pct_start,
-                div_factor=self.cfg.training.onecycle_div_factor,
-                final_div_factor=self.cfg.training.onecycle_final_div_factor,
-                total_steps=int(self.cfg.training.iterations * self.cfg.training.scheduler_scale),
-                cycle_momentum=False,
+                mode="min",
+                factor=self.cfg.training.plateau_factor,
+                patience=self.cfg.training.plateau_patience,
             )
-        elif self.cfg.training.scheduler == "CosineAnnealingLR":
+        elif name == "CosineAnnealingLR":
             self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
                 self.optimizer,
                 T_max=int(self.cfg.training.iterations * self.cfg.training.scheduler_scale),
                 eta_min=self.cfg.training.cosanneal_eta_min,
             )
-
-        LOGGER.debug(f"Using learning rate scheduler {self.cfg.training.scheduler}")
+        else:
+            raise ValueError(
+                f"training.scheduler {name!r} not implemented; "
+                f"expected null, 'ReduceLROnPlateau', or 'CosineAnnealingLR'"
+            )
+        LOGGER.debug(f"Using learning rate scheduler {name}")
 
         # load existing scheduler if specified
         if self.warm_start and self.scheduler is not None:
@@ -394,6 +406,8 @@ class BaseExperiment:
             if step == 0 or (step + 1) % self.cfg.training.validate_interval == 0:
                 t0 = time.time()
                 val_loss = self.validate(step)
+                if isinstance(self.scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
+                    self.scheduler.step(val_loss)
                 val_time += time.time() - t0
                 if val_loss < smallest_val_loss:
                     smallest_val_loss = val_loss
@@ -405,13 +419,6 @@ class BaseExperiment:
                             f"Early stopping in iteration {step} after {patience} val checks without improvement"
                         )
                         break  # early stopping
-
-            # early stopping because reached target loss
-            if self.cfg.training.target_loss is not None and loss < self.cfg.training.target_loss:
-                LOGGER.info(
-                    f"Early stopping in iteration {step} because loss={loss} beats target_loss={self.cfg.training.target_loss}"
-                )
-                break  # early stopping
 
             # output
             if step == 0:
@@ -438,75 +445,48 @@ class BaseExperiment:
         )
 
     def _step(self, step):
-        self.optimizer.zero_grad()
-        loss_grad, loss, metrics = self.batch_loss()
-
-        if not torch.isfinite(loss_grad):
-            LOGGER.warning(f"Loss is nonfinite (loss={loss_grad}) at iteration {step}")
-        loss_grad.backward()
-
-        grad_norm = (
-            torch.nn.utils.clip_grad_norm_(
-                self.particles.parameters(),
-                float("inf"),
-            )
-            .detach()
-            .to(self.device)
-        )
-
-        if self.cfg.training.clip_grad_norm is not None:
-            grad_norm = (
-                torch.nn.utils.clip_grad_norm_(
-                    self.particles.parameters(),
-                    self.cfg.training.clip_grad_norm,
-                )
-                .detach()
-                .to(self.device)
-            )
-
-        self.optimizer.step()
-
-        if self.cfg.training.scheduler in ["CosineAnnealingLR", "OneCycleLR"]:
+        closure = self.make_closure()
+        if self.cfg.training.mode == "natgrad":
+            info = self.optimizer.step(closure)
+        else:
+            batch = closure()
+            self.optimizer.zero_grad()
+            losses = []
+            for (rho, y, target, weights), model, head in zip(
+                batch, self.models, self.heads, strict=True
+            ):
+                r = head.prob(model(rho), y) - target
+                wr = r if weights is None else weights * r
+                losses.append(0.5 * (wr * r).sum())
+            sum(losses).backward()
+            params = self.optimizer.param_groups[0]["params"]
+            grad_norm = torch.nn.utils.clip_grad_norm_(params, float("inf"))  # measure, never clips
+            if self.cfg.training.clip_grad_norm is not None:
+                torch.nn.utils.clip_grad_norm_(params, self.cfg.training.clip_grad_norm)
+            self.optimizer.step()
+            info = {"loss": [loss_i.item() for loss_i in losses], "grad_norm": float(grad_norm)}
+        if isinstance(self.scheduler, torch.optim.lr_scheduler.CosineAnnealingLR):
             self.scheduler.step()
+        return self._record(info, step)
 
-        # track metrics
-        if self.world_size > 1:
-            dist.all_reduce(loss_grad, op=dist.ReduceOp.SUM)
-            dist.all_reduce(loss, op=dist.ReduceOp.SUM)
-            loss_grad /= self.world_size
-            loss /= self.world_size
-        self.train_loss.append(loss.detach().item())
-        self.train_loss_grad.append(loss_grad.detach().item())
-        self.train_lr.append(self.optimizer.param_groups[0]["lr"])
-        self.grad_norm_train.append(grad_norm)
-        for key, value in metrics.items():
-            self.train_metrics[key].append(value.cpu().item())
-
-        return loss.detach().item()
+    def _record(self, info, step):
+        loss = float(sum(info["loss"]))
+        self.train_loss.append(loss)
+        self.train_loss_grad.append(loss)
+        self.train_lr.append(float(self.optimizer.param_groups[0]["lr"]))
+        if info.get("grad_norm") is not None:
+            self.grad_norm_train.append(torch.as_tensor(info["grad_norm"], device=self.device))
+        for key in self.train_metrics:
+            if key in info:
+                value = info[key]
+                value = value[0] if isinstance(value, (list, tuple)) else value
+                if value is not None:
+                    self.train_metrics[key].append(float(value))
+        return loss
 
     @torch.no_grad()
     def validate(self, step):
-        losses = []
-        metrics = self._init_metrics()
-
-        self.particles.eval()
-        for _ in range(self.cfg.training.validation_batches):
-            _, loss, metric = self.batch_loss()
-
-            if self.world_size > 1:
-                dist.all_reduce(loss, op=dist.ReduceOp.SUM)
-                loss /= self.world_size
-            losses.append(loss.cpu().item())
-            for key, value in metric.items():
-                metrics[key].append(value.cpu().item())
-        val_loss = np.mean(losses)
-        self.val_loss.append(val_loss)
-
-        for key, values in metrics.items():
-            self.val_metrics[key].append(np.mean(values))
-        self.val_metrics["step"].append(step)
-
-        return val_loss
+        raise NotImplementedError()
 
     def _save_config(self, filename):
         if not self.cfg.save:
@@ -547,8 +527,9 @@ class BaseExperiment:
     def plot(self):
         raise NotImplementedError()
 
-    def batch_loss(self):
+    def make_closure(self):
+        """Zero-arg closure -> per-particle list of (rho, y, target[, weights]) for optimizer.step."""
         raise NotImplementedError()
 
-    def init_metrics(self):
+    def _init_metrics(self):
         raise NotImplementedError()

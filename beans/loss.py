@@ -5,11 +5,6 @@ from torch import nn
 
 
 class REINFORCEStudentTLoss(nn.Module):
-    """Boltzmann equation loss term
-    - StudentT distribution to model the Boltzmann violation (gaussian for nu->infty and Cauchy for nu->1)
-    - Add score loss term if score is given (for correct gradients when sampling from learned distribution)
-    """
-
     def __init__(self, nu: float = 50, detach_std: bool = False):
         super().__init__()
         self.nu = nu
@@ -39,7 +34,7 @@ class REINFORCEStudentTLoss(nn.Module):
         loss_nll = (self.nu + 1) / 2 * torch.log1p(t_sq / self.nu) + torch.log(std) - self.loss_min
 
         if logprob_inner is not None:
-            # extra loss term from score function in learned importance sampling (inner sampling)
+            # REINFORCE score correction for learned importance sampling
             term1 = (self.nu + 1) / (self.nu + t_sq) * Delta * delta / std**2
             term2 = (
                 self.nu
@@ -61,37 +56,18 @@ class REINFORCEStudentTLoss(nn.Module):
             reinforce_inner = torch.zeros_like(loss_nll)
 
         if logprob_outer is not None:
-            # extra loss term from score function in learned importance sampling (outer sampling)
-            reinforce_weight = loss_nll
+            raise NotImplementedError(
+                "logprob_outer (outer REINFORCE) was tied to the dropped nsamples_y1 axis; "
+                "restore it with the phi4/neff migration -- REWRITE decision 7"
+            )
+        reinforce_outer = torch.zeros_like(loss_nll)
 
-            N_y1 = reinforce_weight.shape[-2]
-            if N_y1 == 1:
-                # fall back to batch-averaged baseline (single outer sample per (x, particle))
-                reinforce_weight = reinforce_weight - reinforce_weight.mean(dim=0, keepdim=True)
-            else:
-                # leave-one-out baseline along the nsamples_y1 axis
-                sum_w = reinforce_weight.sum(dim=-2, keepdim=True)
-                baseline_loo = (sum_w - reinforce_weight) / (N_y1 - 1)
-                reinforce_weight = reinforce_weight - baseline_loo
-
-            reinforce_outer = reinforce_weight.detach() * logprob_outer
-        else:
-            reinforce_outer = torch.zeros_like(loss_nll)
-
-        ncrit = estimate_ncrit(loss_nll)["ncrit"]
         loss_full = loss_nll + reinforce_inner + reinforce_outer
         if not no_reduce:
             loss_full = loss_full.mean()
             loss_nll = loss_nll.mean()
             reinforce_inner = reinforce_inner.mean()
             reinforce_outer = reinforce_outer.mean()
-
-        # assert torch.isfinite(delta).all()
-        # if logprob_inner is not None:
-        #    assert torch.isfinite(logprob_inner).all()
-        # if logprob_outer is not None:
-        #    assert torch.isfinite(logprob_outer).all()
-        # assert torch.isfinite(loss_full).all()
 
         diagnostics = {
             "loss_nll": loss_nll,
@@ -100,67 +76,5 @@ class REINFORCEStudentTLoss(nn.Module):
             "Delta": Delta,
             "std": std,
             "t_sq": t_sq,
-            "ncrit": ncrit,
         }
         return loss_full, diagnostics
-
-
-def estimate_ncrit(loss_nll: torch.Tensor):
-    """Critical N_y1 above which the LOO baseline beats the batch baseline
-    for the outer REINFORCE term, at fixed total outer-sample budget."""
-    L = loss_nll.squeeze(-1)
-    N_y1 = L.shape[-1]
-    if N_y1 == 1:
-        nan = torch.full((), float("nan"), device=L.device, dtype=L.dtype)
-        return {
-            "sigma2": nan,
-            "omega2": nan,
-            "ncrit": nan,
-        }
-
-    sigma2 = L.var(dim=-1, correction=1).mean(dim=0)
-
-    group_means = L.mean(dim=-1)
-    omega2_raw = group_means.var(dim=0, correction=1)
-    omega2 = (omega2_raw - sigma2 / N_y1).clamp(min=0.0)
-
-    eps = torch.finfo(L.dtype).eps
-    ncrit = 1.0 + sigma2 / omega2.clamp(min=eps)
-
-    return {"sigma2": sigma2, "omega2": omega2, "ncrit": ncrit}
-
-
-class BoundaryLoss(nn.MSELoss):
-    """Boundary condition loss term
-    - Option to use MDMM instead of simple MSE loss
-    """
-
-    def __init__(
-        self, mdmm: bool = True, num_lambdas: int = 1, std: float = 1e-2, damping: float = 1.0
-    ):
-        super().__init__()
-        self.mdmm = mdmm
-        self.damping = float(damping)
-        self.scale = 1 / (2.0 * std**2)
-
-        # seperate MDMM learnable lambda for each penalty
-        if not mdmm:
-            num_lambdas = 0
-        # NOTE: have to add self.lambdas manually to the optimizer, with negative lr
-        self.lambdas = nn.Parameter(torch.zeros(num_lambdas))
-
-    def forward(self, penalties: list[torch.Tensor]):
-        mse_sum = 0.0
-        for penalty in penalties:
-            target = torch.zeros_like(penalty)
-            mse = super().forward(penalty, target)
-            mse_sum += self.scale * mse
-
-        if not self.mdmm:
-            return mse_sum, mse_sum
-
-        penalty_sum = 0.0
-        for i, penalty in enumerate(penalties):
-            infeas = penalty.mean()
-            penalty_sum += self.scale * (self.lambdas[i] * infeas + 0.5 * self.damping * infeas**2)
-        return penalty_sum, mse_sum

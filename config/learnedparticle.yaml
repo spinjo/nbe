@@ -1,5 +1,7 @@
 _target_: beans.particle.LearnedParticle
 
+num_rho: 0   # 0 -> direct nn.Parameter, no MLP (detbal, natgrad-efficient); >0 -> rho-dependent MLP head
+force_mlp: false   # at num_rho=0, build an MLP on a fixed input anyway (exercises the net-VJP path)
 fermion_sampling_factor: 2
 
 generator_kwargs:
