@@ -104,6 +104,60 @@ def test_rkeg_massless_cancellation():
     torch.testing.assert_close(lhs, rhs)
 
 
+@pytest.mark.parametrize("n_dist", [1, 8])
+def test_log_prob_params_matches_log_prob(n_dist):
+    """log_prob_params (sample-aligned pure twin) matches the cached log_prob, batched and per-sample under vmap."""
+    gm = _gamma(n_dist)
+    Ns = 16
+    params_ps = 0.3 * torch.randn(Ns, gm.num_params)
+    y = torch.linspace(0.1, 5.0, Ns)
+
+    lp = gm.log_prob_params(params_ps, y)
+    expected = torch.func.functional_call(gm, {"params": params_ps}, (y,))
+    assert lp.shape == (Ns,)
+    torch.testing.assert_close(lp, expected, rtol=0, atol=0)
+
+    lp_vmap = torch.func.vmap(gm.log_prob_params)(params_ps, y)
+    torch.testing.assert_close(lp_vmap, expected)
+
+
+@pytest.mark.parametrize("mass_T_val", [0.0, 0.7])
+def test_rkeg_log_prob_params_matches_log_prob(mass_T_val):
+    """RKEG.log_prob_params (explicit params + mass_T) matches the prepared stateful log_prob, incl. mass_T != 0."""
+    gm = _gamma(8)
+    rkeg = RelativeKineticEnergyGenerator(gm, temperature=1.3)
+    Ns = 16
+    params = torch.randn(gm.num_params)
+    rkeg.prepare(params, torch.tensor(mass_T_val))
+
+    y = torch.linspace(0.05, 6.0, Ns)
+    expected = rkeg.log_prob(y)
+
+    mass_T = torch.full((Ns,), mass_T_val)
+    lp = rkeg.log_prob_params(params.expand(Ns, -1), y, mass_T)
+    torch.testing.assert_close(lp, expected)
+
+    lp_vmap = torch.func.vmap(rkeg.log_prob_params)(params.expand(Ns, -1), y, mass_T)
+    torch.testing.assert_close(lp_vmap, expected)
+
+
+def test_rkeg_log_prob_params_grad_finite():
+    """vmap(grad) of exp(log_prob_params) wrt params is finite (the natgrad J row primitive)."""
+    gm = _gamma(4)
+    rkeg = RelativeKineticEnergyGenerator(gm, temperature=1.3)
+    Ns, Na = 10, gm.num_params
+    params_ps = 0.3 * torch.randn(Ns, Na)
+    y = torch.linspace(0.1, 5.0, Ns)
+    mass_T = torch.zeros(Ns)
+
+    def prob(p, yy, m):
+        return rkeg.log_prob_params(p, yy, m).exp()
+
+    J, p_hat = torch.func.vmap(torch.func.grad_and_value(prob, argnums=0))(params_ps, y, mass_T)
+    assert J.shape == (Ns, Na)
+    assert torch.isfinite(J).all() and torch.isfinite(p_hat).all()
+
+
 def test_sample_uses_self_params():
     """sample() draws from self.params; the same params -> same RNG -> same draws."""
     gm = _gamma(8)

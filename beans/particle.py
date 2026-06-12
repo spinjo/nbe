@@ -2,11 +2,12 @@ import math
 
 import torch
 import torch.distributions as D
+import torch.func
 import torch.nn.functional as F
 from torch.nn import Module, Parameter
 
 from beans.bessel import bessel_z2k2, bessel_zk1
-from beans.generator import DensityHead, GammaMixture, RelativeKineticEnergyGenerator
+from beans.generator import GammaMixture, RelativeKineticEnergyGenerator
 from beans.laggauss import get_nodes_weights
 
 
@@ -179,13 +180,6 @@ class LearnedParticle(AbstractParticle):
         else:
             self.net = net(in_channels=num_rho, out_channels=out_channels)
 
-        # head lives at the particle level; None when the closed-form prob isn't applicable
-        # (fermion: params-dependent norm; massive: mass_T != 0). Useful idiom: `if p.head: ...`.
-        if self.is_boson and self._mass == 0:
-            self.head = DensityHead(self.generator)
-        else:
-            self.head = None
-
         # eager state set by prepare()
         self.eta_density = None
         if not self.is_boson:
@@ -228,6 +222,42 @@ class LearnedParticle(AbstractParticle):
                 return 1 / (1 + f)
 
             self.norm = self.generator.general_moment(g_func)
+
+    def forward(
+        self, rho: torch.Tensor, y: torch.Tensor, mass_T: torch.Tensor, eta_equi: torch.Tensor
+    ):
+        """Pure per-sample density p(y;θ) for natgrad: rho (num_rho,), y/mass_T/eta_equi scalars -> scalar.
+        θ enters only via module params (functional_call substitutes them); no cache/buffer reads,
+        no data-dependent control flow; batched = vmap. The net must stay per-sample-safe
+        (no BatchNorm / dim-0 reductions). eta_equi is unused by the boson density but kept so the
+        signature is stable for the fermion branch (PLAN_v2 Future zone B2b)."""
+        params = self.net(rho.unsqueeze(0)).squeeze(0)
+        # split mirrors prepare(); the boson density ignores eta, so its θ-directions land in ker J
+        gen_params = params if self.freeze_eta else params[1:]
+        log_prob = self.generator.log_prob_params(gen_params, y.clamp(min=self.y_min), mass_T)
+        if not self.is_boson:
+            raise NotImplementedError(
+                "fermion density needs the norm quadrature on the tape (PLAN_v2 B2b)"
+            )
+        return log_prob.exp()
+
+    def natgrad_constants(self, rho: torch.Tensor):
+        """θ-independent per-sample constants for forward, from the prepared (B=1) cache; detached:
+        data, not graph."""
+        assert self.is_boson and self._mass == 0, (
+            "natgrad density is massless-boson only (PLAN_v2 Future zone B2)"
+        )
+        assert self.mass is not None and self.mass.shape[0] == 1, (
+            "natgrad_constants needs prepare() at one control point"
+        )
+        n = rho.shape[0]
+        mass_T = (self.mass / self.temperature).expand(n).detach()
+        eta_equi = self.equilibrium_partner.eta_density.expand(n).detach()
+        return mass_T, eta_equi
+
+    def density(self, rho: torch.Tensor, y: torch.Tensor):
+        # batched convenience over forward: (Ns, num_rho), (Ns,) -> (Ns,); GD baseline + validation
+        return torch.func.vmap(self)(rho, y, *self.natgrad_constants(rho))
 
     def export_state(self):
         out = {}
@@ -379,15 +409,6 @@ class LearnedParticle(AbstractParticle):
         log_prob = self._get_log_prob_bare(y)
         log_C_eta = self.get_log_C_eta(y)
         return eta_density * (log_prob + log_C_eta).clamp(max=max).exp()
-
-    def density_head(self) -> DensityHead:
-        """Guarded accessor for self.head: asserts the (massless boson) preconditions explicitly.
-        Callers who already know the precondition holds can read self.head directly."""
-        assert self.is_boson, (
-            "density head is pure only for bosons (fermion norm is params-dependent)"
-        )
-        assert self._mass == 0, "massless head pins mass_T=0; massive boson not supported"
-        return self.head
 
 
 class EquilibriumParticle(AbstractParticle):

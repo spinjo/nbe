@@ -18,8 +18,6 @@ class DetailedBalanceExperiment(BaseExperiment):
         self.bath = SingleParticleBath(particle=self.particles[0])
         # fake fixed rho0: one control point, same network input each iteration
         self.rho0 = torch.zeros(1, self.particles[0].num_rho, device=self.device)
-        self.models = [p.net for p in self.particles]
-        self.heads = [p.head for p in self.particles]
 
         # collision-residual diagnostic used only in evaluate()/validate()
         self.loss_fn = instantiate(self.cfg.loss)
@@ -62,11 +60,11 @@ class DetailedBalanceExperiment(BaseExperiment):
         rho_cp = self.rho0
 
         val_loss = 0.0
-        for p, model, head in zip(self.particles, self.models, self.heads, strict=True):
+        for p in self.particles:
             p.prepare(rho_cp)
             y = get_z_test().to(self.device) * p.temperature  # (G,)
             rho = self.rho0.expand(y.shape[0], -1)
-            p_hat = head.prob(model(rho), y)
+            p_hat = p.density(rho, y)
             val_loss += 0.5 * ((p_hat - p.equilibrium_density(y)) ** 2).sum().item()
 
         self.val_loss.append(val_loss)
@@ -158,7 +156,6 @@ class DetailedBalanceExperiment(BaseExperiment):
             train_keys = [
                 "step_scale",
                 "sigma_min",
-                "sigma_alpha_min",
                 "rank",
                 "n_truncated",
                 "sigma_max",

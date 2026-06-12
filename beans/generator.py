@@ -38,7 +38,7 @@ class GammaMixture(Module):
 
         self.num_laggauss = num_laggauss
 
-        # buffer so functional_call can substitute params for natgrad; non-persistent (prepare() changes its shape)
+        # buffer holding the prepared params for the cached path; non-persistent (prepare() changes its shape)
         self.register_buffer("params", torch.zeros(self.num_params), persistent=False)
 
     def prepare(self, params: torch.Tensor):
@@ -82,6 +82,14 @@ class GammaMixture(Module):
 
     def log_prob(self, y: torch.Tensor):
         log_weights, conc, rate = self._broadcast_unpacked(y)
+        z = y.clamp(min=self.y_min).unsqueeze(-1)
+        return self._mixture_log_prob(z, log_weights, conc, rate)
+
+    def log_prob_params(self, params: torch.Tensor, y: torch.Tensor):
+        # sample-aligned pure twin of log_prob: params (..., Na) leading dims align with y (...) --
+        # per-sample ((Na,), ()) under vmap or batched ((Ns, Na), (Ns,)). log_prob keeps the
+        # one-paramset-many-y broadcast for the cached path.
+        log_weights, conc, rate = self._unpack_params(params)
         z = y.clamp(min=self.y_min).unsqueeze(-1)
         return self._mixture_log_prob(z, log_weights, conc, rate)
 
@@ -157,7 +165,7 @@ class RelativeKineticEnergyGenerator(Module):
         super().__init__()
         self.generator = generator
         self.temperature = temperature
-        # buffer so functional_call can substitute it (DensityHead pins mass_T=0); non-persistent (shape changes after prepare)
+        # buffer holding the prepared mass_T for the cached path; non-persistent (shape changes after prepare)
         self.register_buffer("mass_T", torch.zeros(()), persistent=False)
 
     def prepare(self, params: torch.Tensor, mass_T: torch.Tensor):
@@ -188,6 +196,15 @@ class RelativeKineticEnergyGenerator(Module):
         log_prob_y_T = log_prob_kin_T + y_T.log() - energy_T.log()
         return log_prob_y_T - math.log(self.temperature)
 
+    def log_prob_params(self, params: torch.Tensor, y: torch.Tensor, mass_T: torch.Tensor):
+        # explicit-args twin of log_prob, sample-aligned like GammaMixture.log_prob_params;
+        # general mass form (mass_T~0 cancels numerically)
+        y_T = y.clamp(min=self.generator.y_min) / self.temperature
+        energy_T = (y_T**2 + mass_T**2).sqrt()
+        kin_T = y_T**2 / (energy_T + mass_T)
+        log_prob_kin_T = self.generator.log_prob_params(params, kin_T)
+        return log_prob_kin_T + y_T.log() - energy_T.log() - math.log(self.temperature)
+
     def sample(self, nsamples: int):
         kin_T = self.generator.sample(nsamples)
         mass_T = self.mass_T
@@ -217,28 +234,3 @@ class RelativeKineticEnergyGenerator(Module):
             return g_func_y(y)
 
         return self.generator.general_moment(g_func_kin_T, **kwargs)
-
-
-class DensityHead:
-    # massless boson only: pins mass_T=0 so the kinematic transform's Jacobian terms cancel analytically
-
-    def __init__(self, generator: RelativeKineticEnergyGenerator):
-        self.generator = generator
-
-    def prob(self, params: torch.Tensor, y: torch.Tensor):  # (Ns,Na),(Ns,)->(Ns,)  or  (Na,),()->()
-        # functional_call substitutes generator.params (per-sample for vmap) and mass_T (pinned to 0)
-        return torch.func.functional_call(
-            self.generator,
-            {
-                "generator.params": params,
-                "mass_T": torch.zeros((), dtype=params.dtype, device=params.device),
-            },
-            (y,),
-        ).exp()
-
-    def prob_and_jac_alpha(
-        self, params: torch.Tensor, y: torch.Tensor
-    ):  # -> p_hat (Ns,), J_alpha (Ns,Na)
-        grad_and_val = torch.func.grad_and_value(self.prob, argnums=0)
-        J_alpha, p_hat = torch.func.vmap(grad_and_val)(params, y)
-        return p_hat, J_alpha

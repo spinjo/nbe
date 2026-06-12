@@ -4,46 +4,49 @@ import torch
 import torch.func
 
 
-class FunctionSpaceJacobian:
-    def __init__(self, model, params, rho_batch, J_alpha, flatten, unflatten):
-        self.model = model
-        self.params = params  # dict(named_parameters()): live theta views
-        self.rho = rho_batch  # (Ns, num_rho)
-        self.J_alpha = J_alpha  # (Ns, Na)
+class PerSampleJacobian:
+    """J[s, :] = d fn(theta; args_s) / d theta for a pure per-sample scalar fn.
+
+    fn(theta_dict, *args_s) -> scalar; args are (Ns, ...) tensors vmapped over dim 0; theta is
+    shared (in_dims=None), so the old factored J_alpha @ J_theta chain rule happens inside grad.
+    fn must be torch.func-pure: no BatchNorm / dim-0 reductions, no data-dependent control flow.
+    value_and_jac is the future torch.compile boundary (PLAN_v2).
+    """
+
+    def __init__(self, fn, theta, args, flatten, unflatten):
+        self.fn = fn
+        self.theta = theta  # dict: live theta views (optimizer-owned order)
+        self.args = args  # tuple of (Ns, ...) tensors
         self.flatten = flatten  # theta-pytree -> R^Np (optimizer-owned order)
         self.unflatten = unflatten  # R^Np -> theta-pytree
+        self._in_dims = (None,) + (0,) * len(args)
+        self._cache = None  # (values, J) at construction-time theta
 
-    def _alpha_of(self, rho_s):
-        # requires no BatchNorm / dim-0 reductions (per-sample unsqueeze/squeeze would be wrong)
-        def fn(p):
-            return torch.func.functional_call(self.model, p, (rho_s.unsqueeze(0),)).squeeze(0)
+    def _batched(self, theta):  # -> (Ns,)
+        return torch.func.vmap(self.fn, in_dims=self._in_dims)(theta, *self.args)
 
-        return fn
+    def values(self):
+        """(Ns,) at the LIVE theta -- line search re-evaluates after in-place writes."""
+        return self._batched(self.theta)
 
-    def matvec(self, v):
-        def jvp_one(rho_s, Ja_s):
-            _, jt_v = torch.func.jvp(self._alpha_of(rho_s), (self.params,), (v,))
-            return (Ja_s * jt_v).sum()  # J_alpha_s @ (Jtheta_s v)
-
-        return torch.func.vmap(jvp_one, in_dims=(0, 0))(self.rho, self.J_alpha)
-
-    def rmatvec(self, u):
-        """J^T @ u (theta-pytree). Seed u_s * J_alpha_s^T, then sum over samples."""
-
-        def vjp_one(rho_s, Ja_s, u_s):
-            _, vjp_fn = torch.func.vjp(self._alpha_of(rho_s), self.params)  # rebuilt per rho_s
-            (grad_p,) = vjp_fn(u_s * Ja_s)
-            return grad_p
-
-        per_sample = torch.func.vmap(vjp_one, in_dims=(0, 0, 0))(self.rho, self.J_alpha, u)
-        return {k: per_sample[k].sum(0) for k in per_sample}
+    def value_and_jac(self, chunk_size=None):
+        """values (Ns,), J (Ns, Np); cached (the op is rebuilt each step, consumed before theta writes)."""
+        if self._cache is None:
+            rows = torch.func.vmap(
+                torch.func.grad_and_value(self.fn), in_dims=self._in_dims, chunk_size=chunk_size
+            )
+            grads, values = rows(self.theta, *self.args)
+            # column order = theta key order == flatten's name order
+            J = torch.cat([grads[n].reshape(values.shape[0], -1) for n in self.theta], dim=-1)
+            self._cache = (values, J)
+        return self._cache
 
     def assemble(self, chunk_size=None):
-        """Dense J (Ns, Np): J_alpha_s^T rows, stacked (not summed). chunk_size caps the vmap tape."""
+        return self.value_and_jac(chunk_size)[1]
 
-        def row(rho_s, Ja_s):
-            _, vjp_fn = torch.func.vjp(self._alpha_of(rho_s), self.params)
-            (grad_p,) = vjp_fn(Ja_s)  # one row of J
-            return self.flatten(grad_p)
+    def matvec(self, v):  # theta-pytree -> (Ns,): J @ v in one jvp
+        return torch.func.jvp(self._batched, (self.theta,), (v,))[1]
 
-        return torch.func.vmap(row, in_dims=(0, 0), chunk_size=chunk_size)(self.rho, self.J_alpha)
+    def rmatvec(self, u):  # (Ns,) -> theta-pytree: J^T @ u; the sample sum is the vjp itself
+        _, vjp_fn = torch.func.vjp(self._batched, self.theta)
+        return vjp_fn(u)[0]

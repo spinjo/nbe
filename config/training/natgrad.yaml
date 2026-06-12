@@ -31,7 +31,6 @@ natgrad:
     k: null                  # truncated only: rank cap; must cover the effective rank above rcond
     power_iterations: 2      # truncated only: randomized-SVD power iterations
   chunk_size: null           # caps the assemble() vmap tape; raise if Ns is large
-  track_sigma_alpha: false   # off by default: the only extra-cost info metric (extra svdvals(J_alpha)/step)
   use_momentum: false        # SPRING history reuse; requires step_control norm_constraint or none (incompatible with line_search)
   momentum_mode: fixed       # fixed (constant mu) | prime_sr (tuning-free adaptive mu from the kernel spectrum)
   momentum_mu: 0.9           # fixed mode: mu in [0, 1)

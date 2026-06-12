@@ -62,10 +62,3 @@ def test_force_mlp_override_builds_net_at_num_rho0():
     assert isinstance(particle.net, MLP)
     assert particle.net._in_channels == 0
     assert not hasattr(particle, "generator_params")
-
-
-def test_track_sigma_alpha_present_and_default_false():
-    """track_sigma_alpha exists in the composed natgrad training config and defaults off"""
-    cfg = _compose("detbal", overrides=["training=natgrad"])
-    assert "track_sigma_alpha" in cfg.training.natgrad
-    assert cfg.training.natgrad.track_sigma_alpha is False

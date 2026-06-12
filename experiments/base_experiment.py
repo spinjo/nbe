@@ -276,7 +276,7 @@ class BaseExperiment:
         mode = self.cfg.training.mode
         if mode == "gd":
             self.optimizer = self._OPTIM_CLASSES[self.cfg.training.optimizer](
-                [p for m in self.models for p in m.parameters()],
+                [p for part in self.particles for p in part.parameters() if p.requires_grad],
                 lr=self.cfg.training.lr,
                 betas=tuple(self.cfg.training.betas),
                 eps=self.cfg.training.eps,
@@ -294,13 +294,11 @@ class BaseExperiment:
                 power_iterations=solver_cfg.power_iterations,
             )
             self.optimizer = NaturalGradientOptimizer(
-                self.models,
-                self.heads,
+                self.particles,
                 method=natgrad_cfg.method,
                 solver=solver,
                 lr=self.cfg.training.lr,
                 chunk_size=natgrad_cfg.chunk_size,
-                track_sigma_alpha=natgrad_cfg.track_sigma_alpha,
                 step_control=self.cfg.training.step_control,
                 norm_constraint_C=self.cfg.training.norm_constraint_C,
                 use_momentum=natgrad_cfg.use_momentum,
@@ -464,10 +462,8 @@ class BaseExperiment:
             batch = closure()
             self.optimizer.zero_grad()
             losses = []
-            for (rho, y, target, weights), model, head in zip(
-                batch, self.models, self.heads, strict=True
-            ):
-                r = head.prob(model(rho), y) - target
+            for (rho, y, target, weights), particle in zip(batch, self.particles, strict=True):
+                r = particle.density(rho, y) - target
                 wr = r if weights is None else weights * r
                 losses.append(0.5 * (wr * r).sum())
             sum(losses).backward()

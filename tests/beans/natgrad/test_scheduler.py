@@ -4,7 +4,7 @@ from beans.natgrad import NaturalGradientOptimizer
 
 
 def _natgrad(case, lr=1.0):
-    return NaturalGradientOptimizer([case["model"]], [case["head"]], lr=lr)
+    return NaturalGradientOptimizer([case["particle"]], lr=lr)
 
 
 def _step_once(opt, case):

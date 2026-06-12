@@ -1,13 +1,23 @@
 import pytest
 import torch
+from torch.nn import Parameter
 
 from beans.natgrad import AssembledSVDSolver, NaturalGradientOptimizer
 
 
+def _toy_density(alpha, y):  # alpha (Na,) or (Ns, Na), y (Ns,) -> (Ns,): the ToyParticle density
+    k = torch.arange(alpha.shape[-1], dtype=y.dtype)
+    return torch.exp((alpha * torch.exp(-k * y[:, None])).sum(-1))
+
+
 def _target(case, shift=0.1):
-    """A fixed (detached) target slightly off the current head output."""
+    """A fixed (detached) target slightly off the current particle output."""
     with torch.no_grad():
-        return case["head"].prob(case["model"](case["rho"]), case["y"]) + shift
+        return case["particle"].density(case["rho"], case["y"]) + shift
+
+
+def _final_loss(case, ft):
+    return 0.5 * ((case["particle"].density(case["rho"], case["y"]) - ft) ** 2).sum().item()
 
 
 # ---- closure contract -------------------------------------------------------------------------
@@ -16,8 +26,7 @@ def _target(case, shift=0.1):
 def test_closure_called_exactly_once(make_const_case):
     case = make_const_case()
     opt = NaturalGradientOptimizer(
-        [case["model"]],
-        [case["head"]],
+        [case["particle"]],
         method="factored",
         solver=AssembledSVDSolver(),
         lr=1.0,
@@ -31,7 +40,7 @@ def test_closure_called_exactly_once(make_const_case):
         return [(case["rho"], case["y"], ft, None)]
 
     opt.step(closure)
-    assert calls["n"] == 1  # line search re-runs loss(), not the closure
+    assert calls["n"] == 1  # line search re-evaluates op.values(), not the closure
 
 
 # ---- gd == -lr * grad -------------------------------------------------------------------------
@@ -39,43 +48,46 @@ def test_closure_called_exactly_once(make_const_case):
 
 def test_grad_equiv(make_const_case):
     case = make_const_case(Na=4, Ns=10)
-    model, head, param = case["model"], case["head"], case["param"]
+    particle, param = case["particle"], case["param"]
     rho, y = case["rho"], case["y"]
     target = torch.rand(case["Ns"]) + 0.5
 
-    model.zero_grad(set_to_none=True)  # reference: plain-autograd grad of 0.5*sum r^2
-    r = head.prob(model(rho), y) - target
+    particle.zero_grad(set_to_none=True)  # reference: plain-autograd grad of 0.5*sum r^2
+    r = particle.density(rho, y) - target  # backward through vmap guards the GD baseline too
     (0.5 * (r**2).sum()).backward()
     grad = param.grad.detach().clone()
 
     lr = 0.05
-    opt = NaturalGradientOptimizer([model], [head], method="gd", lr=lr)
+    opt = NaturalGradientOptimizer([particle], method="gd", lr=lr)
     before = param.detach().clone()
     info = opt.step(lambda: [(rho, y, target, None)])
     delta = param.detach() - before
     torch.testing.assert_close(delta, -lr * grad)
     assert info["sigma_min"][0] is None and info["rank"][0] is None  # gd: no solver diagnostics
-    assert info["sigma_alpha_min"][0] is None  # gated off by default (L9a)
 
 
-def test_sigma_alpha_min_gated(make_const_case):
-    """sigma_alpha_min (extra svdvals(J_alpha)): None by default, finite positive only with track_sigma_alpha=True"""
+# ---- requires_grad filter ----------------------------------------------------------------------
+
+
+def test_frozen_param_excluded_and_not_stepped(make_const_case):
+    """requires_grad=False params are constants: no global-group entry, no J column, never stepped."""
     case = make_const_case(Na=4, Ns=10)
-    ft = _target(case)
-    off = NaturalGradientOptimizer(
-        [case["model"]], [case["head"]], method="factored", solver=AssembledSVDSolver()
-    )
-    assert off.step(lambda: [(case["rho"], case["y"], ft, None)])["sigma_alpha_min"][0] is None
+    particle = case["particle"]
+    particle.frozen = Parameter(torch.randn(3), requires_grad=False)
+    frozen_before = particle.frozen.detach().clone()
 
-    on = NaturalGradientOptimizer(
-        [case["model"]],
-        [case["head"]],
-        method="factored",
-        solver=AssembledSVDSolver(),
-        track_sigma_alpha=True,
+    opt = NaturalGradientOptimizer(
+        [particle], method="factored", solver=AssembledSVDSolver(), step_control="line_search"
     )
-    val = on.step(lambda: [(case["rho"], case["y"], ft, None)])["sigma_alpha_min"][0]
-    assert isinstance(val, float) and val > 0
+    assert len(opt.param_groups[0]["params"]) == 1  # only the live (Na,) param
+    assert list(opt._params[0]) == ["net.generator_params"]
+
+    ft = _target(case)
+    for _ in range(3):
+        opt.step(lambda: [(case["rho"], case["y"], ft, None)])
+    op = opt._build_op(0, case["rho"], case["y"])
+    assert op.assemble().shape == (case["Ns"], case["Na"])  # Np == Na: no frozen column
+    torch.testing.assert_close(particle.frozen.detach(), frozen_before, rtol=0, atol=0)
 
 
 # ---- multi-particle ---------------------------------------------------------------------------
@@ -87,14 +99,11 @@ def test_multiparticle_independent_converges(make_const_case):
     g = torch.Generator().manual_seed(99)
     teach0 = 0.2 * torch.randn(c0["Na"], generator=g)
     teach1 = 0.2 * torch.randn(c1["Na"], generator=g)
-    ft0 = (
-        c0["head"].prob(teach0.expand(c0["Ns"], -1), c0["y"]).detach()
-    )  # exactly realizable targets
-    ft1 = c1["head"].prob(teach1.expand(c1["Ns"], -1), c1["y"]).detach()
+    ft0 = _toy_density(teach0, c0["y"]).detach()  # exactly realizable targets
+    ft1 = _toy_density(teach1, c1["y"]).detach()
 
     opt = NaturalGradientOptimizer(
-        [c0["model"], c1["model"]],
-        [c0["head"], c1["head"]],
+        [c0["particle"], c1["particle"]],
         method="factored",
         solver=AssembledSVDSolver(),
         lr=1.0,
@@ -108,28 +117,23 @@ def test_multiparticle_independent_converges(make_const_case):
         info = opt.step(closure)
 
     assert all(len(info[k]) == 2 for k in info)  # struct-of-arrays, one entry per particle
-    final0 = 0.5 * ((c0["head"].prob(c0["model"](c0["rho"]), c0["y"]) - ft0) ** 2).sum().item()
-    final1 = 0.5 * ((c1["head"].prob(c1["model"](c1["rho"]), c1["y"]) - ft1) ** 2).sum().item()
-    assert final0 < 1e-8 and final1 < 1e-8
+    assert _final_loss(c0, ft0) < 1e-8 and _final_loss(c1, ft1) < 1e-8
 
 
 def test_default_gram_solver_converges(make_const_case):
-    """The default solver (GramEighSolver) drives loss to the floor through the real FunctionSpaceJacobian.assemble() path"""
+    """The default solver (GramEighSolver) drives loss to the floor through the real PerSampleJacobian.assemble() path"""
     case = make_const_case(Na=4, Ns=12, seed=7)
     g = torch.Generator().manual_seed(5)
     teach = 0.2 * torch.randn(case["Na"], generator=g)
-    ft = case["head"].prob(teach.expand(case["Ns"], -1), case["y"]).detach()
+    ft = _toy_density(teach, case["y"]).detach()
 
     opt = NaturalGradientOptimizer(
-        [case["model"]], [case["head"]], method="factored", lr=1.0, step_control="line_search"
+        [case["particle"]], method="factored", lr=1.0, step_control="line_search"
     )  # default = gram
     assert type(opt.solver).__name__ == "GramEighSolver"
     for _ in range(25):
         info = opt.step(lambda: [(case["rho"], case["y"], ft, None)])
-    final = (
-        0.5 * ((case["head"].prob(case["model"](case["rho"]), case["y"]) - ft) ** 2).sum().item()
-    )
-    assert final < 1e-8
+    assert _final_loss(case, ft) < 1e-8
     assert (
         info["rank"][0] is not None and info["sigma_min"][0] is not None
     )  # solver diagnostics set
@@ -141,13 +145,13 @@ def test_default_gram_solver_converges(make_const_case):
 def test_one_global_param_group_and_state_dict(make_const_case):
     c0 = make_const_case(Na=4, seed=0)
     c1 = make_const_case(Na=5, seed=1)
-    opt = NaturalGradientOptimizer([c0["model"], c1["model"]], [c0["head"], c1["head"]], lr=0.7)
+    opt = NaturalGradientOptimizer([c0["particle"], c1["particle"]], lr=0.7)
     assert len(opt.param_groups) == 1  # one global group
     assert len(opt.param_groups[0]["params"]) == 2  # one (Na,) param per particle
     assert opt.lr == 0.7
 
     sd = opt.state_dict()
-    opt2 = NaturalGradientOptimizer([c0["model"], c1["model"]], [c0["head"], c1["head"]], lr=0.01)
+    opt2 = NaturalGradientOptimizer([c0["particle"], c1["particle"]], lr=0.01)
     opt2.load_state_dict(sd)
     assert opt2.lr == 0.7 and opt2.param_groups[0]["lr"] == 0.7  # lr round-trips via the group
 
@@ -157,7 +161,7 @@ def test_one_global_param_group_and_state_dict(make_const_case):
 
 def test_constructor_validation(make_const_case):
     case = make_const_case()
-    args = ([case["model"]], [case["head"]])
+    args = ([case["particle"]],)
     with pytest.raises(ValueError):
         NaturalGradientOptimizer(*args, step_control="bogus")
     with pytest.raises(ValueError):  # SPRING assumes a fixed step
@@ -176,8 +180,7 @@ def test_norm_constraint_caps_applied_metric_norm(make_const_case):
     case = make_const_case()
     C = 1e-4
     opt = NaturalGradientOptimizer(
-        [case["model"]],
-        [case["head"]],
+        [case["particle"]],
         method="factored",
         solver=AssembledSVDSolver(),
         lr=1.0,
@@ -186,11 +189,11 @@ def test_norm_constraint_caps_applied_metric_norm(make_const_case):
     )
     ft = _target(case, shift=1.0)  # large residual -> raw GN step over budget
     with torch.no_grad():
-        _, J_alpha = case["head"].prob_and_jac_alpha(case["model"](case["rho"]), case["y"])
+        J = opt._build_op(0, case["rho"], case["y"]).assemble()  # _DirectParams: J == J_alpha
     before = case["param"].detach().clone()
     info = opt.step(lambda: [(case["rho"], case["y"], ft, None)])
-    dtheta = case["param"].detach() - before  # _DirectParams: Jtheta = I, so J = J_alpha
-    assert float(((J_alpha @ dtheta) ** 2).sum()) <= C * (1 + 1e-9)
+    dtheta = case["param"].detach() - before
+    assert float(((J @ dtheta) ** 2).sum()) <= C * (1 + 1e-9)
     assert info["cap_active"][0] is True and info["scale"][0] < 1.0
     assert info["metric_norm_sq"][0] > C  # reported norm is the pre-cap one
 
@@ -199,8 +202,7 @@ def test_norm_constraint_inactive_matches_plain_step(make_const_case):
     ca, cb = make_const_case(seed=2), make_const_case(seed=2)
     ft = _target(ca, shift=1e-4)  # tiny residual -> well under budget
     nc = NaturalGradientOptimizer(
-        [ca["model"]],
-        [ca["head"]],
+        [ca["particle"]],
         method="factored",
         solver=AssembledSVDSolver(),
         lr=1.0,
@@ -208,8 +210,7 @@ def test_norm_constraint_inactive_matches_plain_step(make_const_case):
         norm_constraint_C=1.0,
     )
     plain = NaturalGradientOptimizer(
-        [cb["model"]],
-        [cb["head"]],
+        [cb["particle"]],
         method="factored",
         solver=AssembledSVDSolver(),
         lr=1.0,
@@ -229,8 +230,7 @@ def test_momentum_mu_zero_matches_memoryless(make_const_case):
     ca, cb = make_const_case(seed=3), make_const_case(seed=3)
     ft = _target(ca, shift=0.1)
     mom = NaturalGradientOptimizer(
-        [ca["model"]],
-        [ca["head"]],
+        [ca["particle"]],
         method="factored",
         solver=AssembledSVDSolver(),
         lr=0.5,
@@ -239,8 +239,7 @@ def test_momentum_mu_zero_matches_memoryless(make_const_case):
         momentum_mu=0.0,
     )
     plain = NaturalGradientOptimizer(
-        [cb["model"]],
-        [cb["head"]],
+        [cb["particle"]],
         method="factored",
         solver=AssembledSVDSolver(),
         lr=0.5,
@@ -260,8 +259,7 @@ def test_state_dict_roundtrip_preserves_phi(make_const_case):
 
     def make(case):
         return NaturalGradientOptimizer(
-            [case["model"]],
-            [case["head"]],
+            [case["particle"]],
             method="factored",
             solver=AssembledSVDSolver(),
             lr=0.5,
@@ -291,8 +289,7 @@ def test_state_dict_roundtrip_preserves_phi(make_const_case):
 def test_prime_sr_mu_bounded_and_resets(make_const_case):
     case = make_const_case(Na=4, Ns=10)
     opt = NaturalGradientOptimizer(
-        [case["model"]],
-        [case["head"]],
+        [case["particle"]],
         method="factored",
         solver=AssembledSVDSolver(),
         lr=0.5,
@@ -312,7 +309,7 @@ def test_prime_sr_mu_bounded_and_resets(make_const_case):
     y2 = torch.linspace(0.2, 2.0, Ns2)  # incomparable across sample spaces -> mu=0
     rho2 = torch.empty(Ns2, 0)
     with torch.no_grad():
-        ft2 = case["head"].prob(case["model"](rho2), y2) + 0.1
+        ft2 = case["particle"].density(rho2, y2) + 0.1
     info = opt.step(lambda: [(rho2, y2, ft2, None)])
     assert info["mu"][0] == 0.0
 
@@ -323,8 +320,7 @@ def test_state_dict_roundtrip_prime_sr(make_const_case):
 
     def make(case):
         return NaturalGradientOptimizer(
-            [case["model"]],
-            [case["head"]],
+            [case["particle"]],
             method="factored",
             solver=AssembledSVDSolver(),
             lr=0.5,

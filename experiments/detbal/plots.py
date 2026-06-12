@@ -47,7 +47,6 @@ def plotter(cfg, plot_path, plot_dict):
                 "collision_std",
                 "sigma_min",  # natgrad singular values
                 "sigma_max",
-                "sigma_alpha_min",
             }
             train_metrics, val_metrics = plot_dict["train_metrics"], plot_dict["val_metrics"]
             keys = list(train_metrics) + [

@@ -4,8 +4,9 @@ import math
 from functools import partial
 
 import torch
+import torch.func
 
-from .jacobian import FunctionSpaceJacobian
+from .jacobian import PerSampleJacobian
 from .solvers import GramEighSolver
 
 
@@ -69,15 +70,16 @@ class _PrimeSR:
 
 
 class NaturalGradientOptimizer(torch.optim.Optimizer):
-    """Factored natural-gradient (Gauss-Newton) optimizer.
+    """Natural-gradient (Gauss-Newton) optimizer differentiating directly through the particles.
 
-    Solves the per-step least-squares update via a pluggable spectral `solver` and applies it to the
-    live model parameters. Options:
+    Each particle satisfies the PLAN_v2 contract: a pure per-sample `forward(rho_s, y_s, *consts_s)`
+    plus `natgrad_constants(rho)`; theta is its requires_grad `named_parameters()`. Solves the
+    per-step least-squares update via a pluggable spectral `solver` and applies it to the live
+    parameters. Options:
       method            "factored" (Gauss-Newton via solver) or "gd" (plain summed-grad baseline).
       solver            _SpectralSolver instance (gram/naive/assembled); carries the regularization.
       lr                step size multiplier; the Gauss-Newton step is full at lr=1.0.
       chunk_size        caps the vmap tape when assembling the Jacobian; None = no chunking.
-      track_sigma_alpha log the smallest singular value of J_alpha each step (cheap conditioning probe).
       step_control      "norm_constraint" caps the metric norm ||J.dtheta||^2 at norm_constraint_C;
                         "line_search" backtracks on the loss; "none" takes the raw lr*dtheta step.
       norm_constraint_C trust-region budget on ||J.dtheta||^2 (used when step_control=norm_constraint).
@@ -92,15 +94,13 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
 
     def __init__(
         self,
-        models,
-        heads,
+        particles,
         *,
         method="factored",
         solver=None,
         lr=1.0,
         chunk_size=None,
         max_backtracks=30,
-        track_sigma_alpha=False,
         step_control="none",
         norm_constraint_C=1.0e-3,
         use_momentum=False,
@@ -109,11 +109,15 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         prime_sr_eps_r_factor=1.0,
         prime_sr_mu_max=0.999,
     ):
-        self._models = list(models)
-        self._heads = list(heads)
-        all_params = [p for m in self._models for p in m.parameters()]
+        self._particles = list(particles)
+        # live theta views; requires_grad filtering IS the freezing mechanism (functional_call
+        # treats non-substituted params as constants)
+        self._params = [
+            {n: p for n, p in part.named_parameters() if p.requires_grad}
+            for part in self._particles
+        ]
+        all_params = [p for d in self._params for p in d.values()]
         super().__init__(all_params, defaults=dict(lr=lr))
-        self._params = [dict(m.named_parameters()) for m in self._models]  # live theta views
         self._names = [list(p.keys()) for p in self._params]
         self._shapes = [
             [p[n].shape for n in names] for p, names in zip(self._params, self._names, strict=True)
@@ -125,7 +129,6 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         self.chunk_size = chunk_size
         self.max_backtracks = max_backtracks
         self.solver = solver or GramEighSolver()
-        self.track_sigma_alpha = track_sigma_alpha
 
         if step_control not in ("line_search", "norm_constraint", "none"):
             raise ValueError(f"unknown step_control {step_control!r}")
@@ -142,13 +145,15 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
             ):  # SPRING assumes a fixed step; backtracking breaks it
                 raise ValueError("momentum is not supported with step_control='line_search'")
             if self.momentum_mode == "prime_sr":
-                self._prime_sr = _PrimeSR(len(self._models), prime_sr_eps_r_factor, prime_sr_mu_max)
+                self._prime_sr = _PrimeSR(
+                    len(self._particles), prime_sr_eps_r_factor, prime_sr_mu_max
+                )
             elif self.momentum_mode == "fixed":
                 if self.mu >= 1.0:  # mu=1 diverges along the kernel of S
                     raise ValueError(f"momentum_mu must be < 1, got {self.mu}")
             else:
                 raise ValueError(f"unknown momentum_mode {self.momentum_mode!r}")
-        self._phi = [None] * len(self._models)  # SPRING state per particle
+        self._phi = [None] * len(self._particles)  # SPRING state per particle
 
     @property
     def lr(self):
@@ -170,28 +175,22 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         for n in self._names[i]:
             self._params[i][n].add_(dtheta[n], alpha=self.lr)
 
-    def _forward(self, i, rho, y):
-        with torch.no_grad():
-            params = self._models[i](rho)  # (Ns, Na); values only
-        p_hat, J_alpha = self._heads[i].prob_and_jac_alpha(params, y)
-        return params, p_hat, J_alpha
-
     @staticmethod
     def _half_weighted_sq(r, weights):
         wr = r if weights is None else weights * r
         return 0.5 * (wr * r).sum()
 
-    @torch.no_grad()
-    def loss(self, i, rho, y, target, weights=None):
-        r = self._heads[i].prob(self._models[i](rho), y) - target
-        return self._half_weighted_sq(r, weights).item()
+    def _build_op(self, i, rho, y):
+        particle = self._particles[i]
+        args = (rho, y, *particle.natgrad_constants(rho))
 
-    def _build_op(self, i, rho, J_alpha):
-        return FunctionSpaceJacobian(
-            self._models[i],
+        def fn(theta, *args_s):  # pure per-sample density; theta enters only via functional_call
+            return torch.func.functional_call(particle, theta, args_s)
+
+        return PerSampleJacobian(
+            fn,
             self._params[i],
-            rho,
-            J_alpha,
+            args,
             partial(self.flatten, i),
             partial(self.unflatten, i),
         )
@@ -257,7 +256,6 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
             "loss",
             "step_scale",
             "sigma_min",
-            "sigma_alpha_min",
             "rank",
             "n_truncated",
             "sigma_max",
@@ -271,22 +269,19 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         )
         info = {k: [] for k in keys}
         for i, (rho, y, target, weights) in enumerate(batch):
-            _, p_hat, J_alpha = self._forward(i, rho, y)
+            op = self._build_op(i, rho, y)
+            p_hat = op.values() if self.method == "gd" else op.value_and_jac(self.chunk_size)[0]
             r = p_hat - target
-            op = self._build_op(i, rho, J_alpha)
             pre = self._half_weighted_sq(r, weights).item()  # pre-update loss
             dtheta, extra = self._direction(i, op, r, weights)
             if self.step_control == "line_search":
-                step_scale = self._line_search(i, rho, y, target, weights, dtheta, pre)
+                step_scale = self._line_search(i, op, target, weights, dtheta, pre)
             else:  # norm_constraint / none: take the (already-constrained) step scaled by lr
                 self._apply(i, dtheta)
                 step_scale = self.lr
             info["loss"].append(pre)
             info["step_scale"].append(step_scale)
             info["sigma_min"].append(getattr(self.solver, "sigma_min", None))
-            info["sigma_alpha_min"].append(
-                self._sigma_alpha_min(J_alpha) if self.track_sigma_alpha else None
-            )
             info["rank"].append(getattr(self.solver, "rank", None))
             info["n_truncated"].append(getattr(self.solver, "n_truncated", None))
             info["sigma_max"].append(getattr(self.solver, "sigma_max", None))
@@ -303,25 +298,21 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         return info
 
     @torch.no_grad()
-    def _line_search(self, i, rho, y, target, weights, dtheta, pre):
-        # writes theta in place (not via _apply, which would double-scale with lr)
+    def _line_search(self, i, op, target, weights, dtheta, pre):
+        # writes theta in place (not via _apply, which would double-scale with lr); op.values()
+        # re-evaluates at the live theta
         snap = {n: self._params[i][n].detach().clone() for n in self._names[i]}
         scale = self.lr
         for _ in range(self.max_backtracks):
             for n in self._names[i]:
                 self._params[i][n].copy_(snap[n]).add_(dtheta[n], alpha=scale)
-            post = self.loss(i, rho, y, target, weights)
+            post = self._half_weighted_sq(op.values() - target, weights).item()
             if math.isfinite(post) and post <= pre:
                 return scale
             scale *= 0.5
         for n in self._names[i]:  # no acceptable step: restore theta
             self._params[i][n].copy_(snap[n])
         return 0.0
-
-    @staticmethod
-    def _sigma_alpha_min(J_alpha):
-        """Smallest singular value of J_alpha -- a cheap conditioning probe."""
-        return float(torch.linalg.svdvals(J_alpha).min())
 
     def state_dict(self):
         sd = super().state_dict()
