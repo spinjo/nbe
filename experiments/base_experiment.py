@@ -18,6 +18,7 @@ from beans.natgrad import (
     GramEighSolver,
     NaiveEighSolver,
     NaturalGradientOptimizer,
+    TruncatedSVDSolver,
 )
 from experiments.logger import FORMATTER, LOGGER, MEMORY_HANDLER, RankFilter
 
@@ -268,6 +269,7 @@ class BaseExperiment:
         "gram": GramEighSolver,
         "assembled": AssembledSVDSolver,
         "naive": NaiveEighSolver,
+        "truncated": TruncatedSVDSolver,
     }
 
     def _init_optimizer(self):
@@ -281,21 +283,31 @@ class BaseExperiment:
                 weight_decay=self.cfg.training.weight_decay,
             )
         elif mode == "natgrad":
-            solver_cfg = self.cfg.training.natgrad.solver
+            natgrad_cfg = self.cfg.training.natgrad
+            solver_cfg = natgrad_cfg.solver
             solver = self._SOLVER_CLASSES[solver_cfg.name](
                 rcond=solver_cfg.rcond,
                 rtol_smooth=solver_cfg.rtol_smooth,
                 diag_shift=solver_cfg.diag_shift,
+                eps1=solver_cfg.eps1,
+                k=solver_cfg.k,
+                power_iterations=solver_cfg.power_iterations,
             )
             self.optimizer = NaturalGradientOptimizer(
                 self.models,
                 self.heads,
-                method=self.cfg.training.natgrad.method,
+                method=natgrad_cfg.method,
                 solver=solver,
                 lr=self.cfg.training.lr,
-                line_search=self.cfg.training.line_search,
-                chunk_size=self.cfg.training.natgrad.chunk_size,
-                track_sigma_alpha=self.cfg.training.natgrad.track_sigma_alpha,
+                chunk_size=natgrad_cfg.chunk_size,
+                track_sigma_alpha=natgrad_cfg.track_sigma_alpha,
+                step_control=self.cfg.training.step_control,
+                norm_constraint_C=self.cfg.training.norm_constraint_C,
+                use_momentum=natgrad_cfg.use_momentum,
+                momentum_mode=natgrad_cfg.momentum_mode,
+                momentum_mu=natgrad_cfg.momentum_mu,
+                prime_sr_eps_r_factor=natgrad_cfg.prime_sr_eps_r_factor,
+                prime_sr_mu_max=natgrad_cfg.prime_sr_mu_max,
             )
         else:
             raise ValueError(f"training.mode {mode!r} not implemented; expected 'gd' or 'natgrad'")

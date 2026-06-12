@@ -30,10 +30,9 @@ def test_plateau_reduces_on_stall(make_const_case):
     case = make_const_case()
     opt = _natgrad(case)
     lr0 = opt.param_groups[0]["lr"]
-    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="min",
-                                                       factor=0.5, patience=2)
+    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="min", factor=0.5, patience=2)
     _step_once(opt, case)
-    sched.step(1.0)                                  # first val sets the best
-    for _ in range(4):                               # stalled: no improvement -> reduce after patience
+    sched.step(1.0)  # first val sets the best
+    for _ in range(4):  # stalled: no improvement -> reduce after patience
         sched.step(1.0)
     assert opt.param_groups[0]["lr"] < lr0

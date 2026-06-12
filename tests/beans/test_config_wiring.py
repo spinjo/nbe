@@ -30,6 +30,7 @@ def test_num_rho_present_in_composed_config():
 def test_detbal_default_is_direct_parameter():
     """Wired num_rho=0 (force_mlp=False) -> _DirectParams wrapper (the detbal natgrad-efficient head)."""
     from beans.particle import _DirectParams
+
     cfg = _compose("detbal")
     particle = instantiate(cfg.particle0)
     assert particle.num_rho == 0
@@ -54,6 +55,7 @@ def test_force_mlp_present_and_default_false():
 def test_force_mlp_override_builds_net_at_num_rho0():
     """force_mlp=true is config-reachable: an MLP head is built at num_rho=0 with in_channels=0"""
     from beans.mlp import MLP
+
     cfg = _compose("detbal", overrides=["particle0.force_mlp=true"])
     particle = instantiate(cfg.particle0)
     assert particle.num_rho == 0 and particle.force_mlp is True

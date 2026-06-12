@@ -12,18 +12,18 @@ class ToyHead:
     def __init__(self, Na: int):
         self.Na = Na
 
-    def _features(self, y):                              # y (...): -> (..., Na)
+    def _features(self, y):  # y (...): -> (..., Na)
         k = torch.arange(self.Na, dtype=y.dtype, device=y.device)
         return torch.exp(-k * y[..., None])
 
-    def _prob_scalar(self, params, y):                      # params (Na,), y scalar -> scalar
+    def _prob_scalar(self, params, y):  # params (Na,), y scalar -> scalar
         k = torch.arange(self.Na, dtype=params.dtype, device=params.device)
         return torch.exp((params * torch.exp(-k * y)).sum())
 
-    def prob(self, params, y):                           # params (Ns, Na), y (Ns,) -> (Ns,)
+    def prob(self, params, y):  # params (Ns, Na), y (Ns,) -> (Ns,)
         return torch.exp((params * self._features(y)).sum(-1))
 
-    def prob_and_jac_alpha(self, params, y):             # -> p_hat (Ns,), J_alpha (Ns, Na)
+    def prob_and_jac_alpha(self, params, y):  # -> p_hat (Ns,), J_alpha (Ns, Na)
         grad_and_val = torch.func.grad_and_value(self._prob_scalar, argnums=0)
         J_alpha, p_hat = torch.func.vmap(grad_and_val)(params, y)
         return p_hat, J_alpha
@@ -36,7 +36,7 @@ class TinyMLP(nn.Module):
         super().__init__()
         self.lin = nn.Linear(num_rho, Na)
 
-    def forward(self, rho):                              # (Ns, num_rho) -> (Ns, Na)
+    def forward(self, rho):  # (Ns, num_rho) -> (Ns, Na)
         return self.lin(rho)
 
 
@@ -73,9 +73,9 @@ def flat_funcs(model):
 
     def unflatten(vec):
         out, off = {}, 0
-        for n, sh in zip(names, shapes):
+        for n, sh in zip(names, shapes, strict=True):
             ne = sh.numel()
-            out[n] = vec[off:off + ne].reshape(sh)
+            out[n] = vec[off : off + ne].reshape(sh)
             off += ne
         return out
 
@@ -104,6 +104,7 @@ def get_flat_funcs():
 @pytest.fixture
 def make_const_case():
     """Factory: a _DirectParams model + ToyHead + rho=(Ns,0) + y, with small-random params."""
+
     def _make(Na=4, Ns=8, seed=0, scale=0.1):
         torch.manual_seed(seed)
         model = _DirectParams(num_params=Na, init_scale=scale)
@@ -112,12 +113,14 @@ def make_const_case():
         rho = torch.empty(Ns, 0)
         y = torch.linspace(0.2, 2.0, Ns)
         return dict(model=model, head=head, param=param, rho=rho, y=y, Na=Na, Ns=Ns)
+
     return _make
 
 
 @pytest.fixture
 def make_mlp_case():
     """Factory: a TinyMLP (num_rho>0) model + ToyHead + rho + y."""
+
     def _make(num_rho=2, Na=4, Ns=8, seed=0):
         torch.manual_seed(seed)
         model = TinyMLP(num_rho, Na)
@@ -125,18 +128,22 @@ def make_mlp_case():
         rho = 0.3 * torch.randn(Ns, num_rho)
         y = torch.linspace(0.2, 2.0, Ns)
         return dict(model=model, head=head, rho=rho, y=y, Na=Na, Ns=Ns)
+
     return _make
 
 
 @pytest.fixture
 def make_const_input_mlp_case():
     """Factory: a force_mlp MLP (in_channels=0, bias-only first layer); Jtheta != I, exercises assemble() == J_alpha @ Jtheta"""
+
     def _make(Na=4, Ns=8, seed=0):
         torch.manual_seed(seed)
-        model = MLP(in_channels=0, out_channels=Na, hidden_channels=8, hidden_layers=2,
-                    activation="tanh")
+        model = MLP(
+            in_channels=0, out_channels=Na, hidden_channels=8, hidden_layers=2, activation="tanh"
+        )
         head = ToyHead(Na)
         rho = torch.empty(Ns, 0)
         y = torch.linspace(0.2, 2.0, Ns)
         return dict(model=model, head=head, rho=rho, y=y, Na=Na, Ns=Ns)
+
     return _make

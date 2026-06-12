@@ -29,9 +29,7 @@ def test_log_prob_matches_manual_unpack(n_dist):
 
     log_w, conc, rate = gm._unpack_params(params)
     z = y.unsqueeze(-1)
-    expected = gm._mixture_log_prob(
-        z, log_w.unsqueeze(1), conc.unsqueeze(1), rate.unsqueeze(1)
-    )
+    expected = gm._mixture_log_prob(z, log_w.unsqueeze(1), conc.unsqueeze(1), rate.unsqueeze(1))
     assert lp.shape == (4, 64)
     torch.testing.assert_close(lp, expected)
 

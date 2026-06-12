@@ -18,8 +18,8 @@ def test_constant_wrapper_assemble_equals_j_alpha(make_const_case, get_flat_func
     op, J_alpha, _ = _build_op(case, get_flat_funcs)
 
     J = op.assemble()
-    assert J.shape == (case["Ns"], case["Na"])           # Np == Na
-    torch.testing.assert_close(J, J_alpha, rtol=0, atol=0)   # bit-exact: identity network VJP
+    assert J.shape == (case["Ns"], case["Na"])  # Np == Na
+    torch.testing.assert_close(J, J_alpha, rtol=0, atol=0)  # bit-exact: identity network VJP
 
 
 def test_constant_wrapper_aliases_live_param(make_const_case, get_flat_funcs):
@@ -40,8 +40,9 @@ def _get_case(name, request, **kwargs):
     return request.getfixturevalue(name)(**kwargs)
 
 
-@pytest.mark.parametrize("case_name", ["make_const_case", "make_mlp_case",
-                                       "make_const_input_mlp_case"])
+@pytest.mark.parametrize(
+    "case_name", ["make_const_case", "make_mlp_case", "make_const_input_mlp_case"]
+)
 def test_adjoint_identity(case_name, request, get_flat_funcs):
     """<J v, u> == <v, J^T u> across the three case factories (one adjoint check per Jtheta shape)"""
     case = _get_case(case_name, request, Na=4, Ns=7)
@@ -63,9 +64,9 @@ def test_assemble_matches_jacrev(case_name, request, get_flat_funcs):
     params, flatten, _ = get_flat_funcs(case["model"])
 
     def F(p):
-        alpha = torch.func.functional_call(case["model"], p, (case["rho"],))   # (Ns, Na)
-        return case["head"].prob(alpha, case["y"])                             # (Ns,)
+        alpha = torch.func.functional_call(case["model"], p, (case["rho"],))  # (Ns, Na)
+        return case["head"].prob(alpha, case["y"])  # (Ns,)
 
-    jac = torch.func.jacrev(F)(params)                   # pytree of (Ns, *param_shape)
+    jac = torch.func.jacrev(F)(params)  # pytree of (Ns, *param_shape)
     ref = torch.stack([flatten({n: jac[n][s] for n in jac}) for s in range(case["Ns"])])
     torch.testing.assert_close(op.assemble(), ref)

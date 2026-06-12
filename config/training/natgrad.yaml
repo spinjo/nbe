@@ -1,7 +1,8 @@
 mode: natgrad                # gd | natgrad  (selects the GD wrapper vs the natural-gradient optimizer)
 
 lr: 1.0                      # full Gauss-Newton step
-line_search: backtracking    # null | backtracking -- the primary stabilizer for fresh-MC support
+step_control: line_search    # none | line_search | norm_constraint -- line_search is the primary stabilizer for fresh-MC support
+norm_constraint_C: 1.0e-3    # norm_constraint only: trust-region budget on the metric norm ||J.dtheta||^2
 
 iterations: 50               # natgrad converges in ~10-20 steps
 batchsize: 1000              # Ns: MC y-support points sampled from the learned particle each step
@@ -22,9 +23,17 @@ plateau_patience: 5          # plateau: validations (validate_interval units) wi
 natgrad:
   method: factored           # gd | factored  (NOT the same knob as mode)
   solver:
-    name: naive              # gram=GPU eigh on K=JJᵀ (Ns×Ns); naive=GPU eigh on S=JᵀJ (Np×Np, cheap when Np<<Ns); assembled=GPU SVD on J (no kappa² squaring)
+    name: naive              # gram=GPU eigh on K=JJᵀ (Ns×Ns); naive=GPU eigh on S=JᵀJ (Np×Np, cheap when Np<<Ns); assembled=GPU SVD on J (no kappa² squaring); truncated=randomized top-k SVD (cheap for large Ns·Np)
     rcond: 1e-12             # eigenvalue (sigma²) space across all solvers: drop directions below rcond*max
-    rtol_smooth: null        # off is correct with line_search; the fallback if fresh-MC oscillates
+    rtol_smooth: null        # off is correct with step_control=line_search; the fallback if fresh-MC oscillates
     diag_shift: null         # Tikhonov/LM damping, RELATIVE to top eigenvalue (λ=diag_shift·emax); typical 1e-6..1e-3; primary SR regularizer, composes with rcond
+    eps1: 0.0                # naive only: scale-invariant shift S += diag(eps1·diag(S))
+    k: null                  # truncated only: rank cap; must cover the effective rank above rcond
+    power_iterations: 2      # truncated only: randomized-SVD power iterations
   chunk_size: null           # caps the assemble() vmap tape; raise if Ns is large
   track_sigma_alpha: false   # off by default: the only extra-cost info metric (extra svdvals(J_alpha)/step)
+  use_momentum: false        # SPRING history reuse; requires step_control norm_constraint or none (incompatible with line_search)
+  momentum_mode: fixed       # fixed (constant mu) | prime_sr (tuning-free adaptive mu from the kernel spectrum)
+  momentum_mu: 0.9           # fixed mode: mu in [0, 1)
+  prime_sr_eps_r_factor: 1.0 # prime_sr: numerical-rank tolerance eps_r = factor*Ns*machine_eps
+  prime_sr_mu_max: 0.999     # prime_sr: hard cap on mu_k (< 1)

@@ -15,8 +15,15 @@ def _fp64():
 
 def _particle(n_dist=5, mass=0.0, is_boson=True, temperature=1.0, **kwargs):
     """A detbal-like massless boson with the direct-params (num_rho=0) head."""
-    return LearnedParticle(num_rho=0, mass=mass, is_boson=is_boson, temperature=temperature, dofs=1,
-                           generator_kwargs=dict(n_dist=n_dist, **GEN_KWARGS), **kwargs)
+    return LearnedParticle(
+        num_rho=0,
+        mass=mass,
+        is_boson=is_boson,
+        temperature=temperature,
+        dofs=1,
+        generator_kwargs=dict(n_dist=n_dist, **GEN_KWARGS),
+        **kwargs,
+    )
 
 
 def test_matches_detbal_inline_formula():
@@ -45,9 +52,9 @@ def test_is_normalized_density():
 
     integral = torch.trapezoid(particle.equilibrium_density(y), y)
     eta_true = particle.equilibrium_partner.eta_density.squeeze()
-    expected = particle.dofs * T**2 / 24 / eta_true          # analytic continuum integral / eta_true
+    expected = particle.dofs * T**2 / 24 / eta_true  # analytic continuum integral / eta_true
     torch.testing.assert_close(integral, expected, rtol=0, atol=1e-4)
-    assert abs(integral.item() - 1.0) < 0.01                 # ~normalized; 0.6% off from k<=100 truncation
+    assert abs(integral.item() - 1.0) < 0.01  # ~normalized; 0.6% off from k<=100 truncation
 
 
 def test_analytic_massless_shape():
@@ -79,12 +86,12 @@ def test_not_partner_truncated_series_at_small_y():
     particle = _particle(n_dist=50, temperature=1.0)
     particle.prepare(torch.zeros(1, 0))
 
-    y_small = torch.tensor([1e-2])                       # z=0.01: deep in the truncation regime
+    y_small = torch.tensor([1e-2])  # z=0.01: deep in the truncation regime
     exact = particle.equilibrium_density(y_small)
     partner = particle.equilibrium_partner.get_log_prob(y_small.unsqueeze(0)).exp().squeeze(0)
     assert ((exact - partner).abs() / exact).item() > 0.1
 
-    y_tail = torch.tensor([3.0])                         # where the series is well converged
+    y_tail = torch.tensor([3.0])  # where the series is well converged
     exact_tail = particle.equilibrium_density(y_tail)
     partner_tail = particle.equilibrium_partner.get_log_prob(y_tail.unsqueeze(0)).exp().squeeze(0)
     torch.testing.assert_close(exact_tail, partner_tail, rtol=1e-6, atol=0)

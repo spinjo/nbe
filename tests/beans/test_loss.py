@@ -32,8 +32,14 @@ def test_nll_only_matches_formula():
     torch.testing.assert_close(diag["loss_nll"], _studentt_nll(delta, nu=50).mean())
     assert diag["loss_reinforce_inner"] == 0.0
     assert diag["loss_reinforce_outer"] == 0.0
-    assert set(diag) == {"loss_nll", "loss_reinforce_inner", "loss_reinforce_outer",
-                         "Delta", "std", "t_sq"}
+    assert set(diag) == {
+        "loss_nll",
+        "loss_reinforce_inner",
+        "loss_reinforce_outer",
+        "Delta",
+        "std",
+        "t_sq",
+    }
 
 
 def test_inner_reinforce_finite():

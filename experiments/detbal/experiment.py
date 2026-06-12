@@ -162,6 +162,14 @@ class DetailedBalanceExperiment(BaseExperiment):
                 "rank",
                 "n_truncated",
                 "sigma_max",
+                # step-control / momentum diagnostics; empty unless the feature is on
+                "metric_norm_sq",
+                "scale",
+                "cap_active",
+                "mu",
+                "prime_alpha",
+                "prime_rank",
+                "prime_beta",
             ]
         else:
             train_keys = []

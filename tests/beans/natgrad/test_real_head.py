@@ -42,7 +42,7 @@ def test_head_prob_matches_particle_density():
     """The head agrees with the particle's own stateful boson density exp(get_log_prob(y)) (mass_T gap ~1e-30)"""
     particle = _particle(n_dist=8)
     head = particle.density_head()
-    particle.prepare(torch.zeros(1, 0))      # particle.params <- generator_params.expand(1, -1)
+    particle.prepare(torch.zeros(1, 0))  # particle.params <- generator_params.expand(1, -1)
 
     Ns = 32
     y = torch.linspace(0.05, 6.0, Ns)
@@ -76,9 +76,9 @@ def test_prob_and_jac_alpha_shapes_and_dual_mode():
 def test_density_head_guards_fermion_and_massive():
     """The head is pure only for the massless boson; the accessor rejects the fermion and massive cases."""
     with pytest.raises(AssertionError):
-        _particle(is_boson=False).density_head()         # fermion: params-dependent norm, not pure
+        _particle(is_boson=False).density_head()  # fermion: params-dependent norm, not pure
     with pytest.raises(AssertionError):
-        _particle(mass=1.0).density_head()                # massive: mass_T != 0, transform active
+        _particle(mass=1.0).density_head()  # massive: mass_T != 0, transform active
 
 
 def _build_op(particle, head, Ns, get_flat_funcs):
@@ -114,8 +114,8 @@ def test_real_head_assemble_matches_jacrev(get_flat_funcs):
     params = dict(model.named_parameters())
 
     def F(p):
-        alpha = torch.func.functional_call(model, p, (rho,))     # (Ns, Na)
-        return head.prob(alpha, y)                                  # (Ns,)
+        alpha = torch.func.functional_call(model, p, (rho,))  # (Ns, Na)
+        return head.prob(alpha, y)  # (Ns,)
 
     jac = torch.func.jacrev(F)(params)
     ref = torch.stack([flatten({n: jac[n][s] for n in jac}) for s in range(Ns)])

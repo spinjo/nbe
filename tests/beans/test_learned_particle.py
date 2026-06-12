@@ -8,8 +8,13 @@ GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_laggauss
 
 def _mlp_net(in_channels, out_channels):
     """The production net factory (beans.mlp.MLP, records _in_channels)"""
-    return MLP(in_channels=in_channels, out_channels=out_channels, hidden_channels=8, hidden_layers=2,
-               activation="tanh")
+    return MLP(
+        in_channels=in_channels,
+        out_channels=out_channels,
+        hidden_channels=8,
+        hidden_layers=2,
+        activation="tanh",
+    )
 
 
 def _particle(n_dist=8, **kwargs):
@@ -36,7 +41,7 @@ def test_num_rho0_builds_direct_parameter():
     assert isinstance(p, torch.nn.Parameter)
     assert p.shape == (3 * n_dist,)
     assert "net.generator_params" in dict(particle.named_parameters())
-    assert not torch.allclose(p, p[0].expand_as(p))      # not all components identical
+    assert not torch.allclose(p, p[0].expand_as(p))  # not all components identical
 
 
 def test_prepare_direct_params_with_frozen_eta():
@@ -46,11 +51,16 @@ def test_prepare_direct_params_with_frozen_eta():
     rho = torch.zeros(1, 0)
 
     particle.prepare(rho)
-    torch.testing.assert_close(particle.eta_density, particle.equilibrium_partner.eta_density, rtol=0, atol=0)
+    torch.testing.assert_close(
+        particle.eta_density, particle.equilibrium_partner.eta_density, rtol=0, atol=0
+    )
     # the generator's params buffer holds the expanded generator_params
     assert isinstance(particle.generator.generator.params, torch.Tensor)
     torch.testing.assert_close(
-        particle.generator.generator.params, particle.net.generator_params.expand(1, -1), rtol=0, atol=0
+        particle.generator.generator.params,
+        particle.net.generator_params.expand(1, -1),
+        rtol=0,
+        atol=0,
     )
 
 
@@ -107,13 +117,15 @@ def test_force_mlp_builds_net_at_num_rho0():
 
     assert particle.force_mlp is True
     assert isinstance(particle.net, MLP)
-    assert particle.net._in_channels == 0                # bias-only first layer
+    assert particle.net._in_channels == 0  # bias-only first layer
     assert not hasattr(particle, "generator_params")
     assert not hasattr(particle, "mlp_const")
 
     rho = torch.zeros(1, 0)
     particle.prepare(rho)
-    torch.testing.assert_close(particle.eta_density, particle.equilibrium_partner.eta_density, rtol=0, atol=0)
+    torch.testing.assert_close(
+        particle.eta_density, particle.equilibrium_partner.eta_density, rtol=0, atol=0
+    )
     assert particle.generator.generator.params.shape == (1, 3 * n_dist)
 
     # net weights are the live params; skip the (H, 0) numel=0 first-layer weight, mutate first non-empty param
