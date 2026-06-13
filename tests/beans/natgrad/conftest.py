@@ -23,13 +23,7 @@ class ToyParticle(nn.Module):
     def natgrad_constants(self, rho):
         return ()
 
-    def natgrad_forward_kwargs(self):  # fit forward directly (the toy density)
-        return {}
-
-    def natgrad_shared(self, rho):  # no shared divisor (the boson case)
-        return None
-
-    def density(self, rho, y):  # batched convenience, mirrors LearnedParticle.density
+    def density(self, rho, y):  # batched convenience (the GD-baseline residual in test_optimizer)
         return torch.func.vmap(self)(rho, y)
 
 

@@ -82,9 +82,8 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
     """Natural-gradient (Gauss-Newton) optimizer differentiating directly through the particles.
 
     Each particle exposes a pure per-sample ``forward(rho_s, y_s, *consts_s)``
-    plus ``natgrad_constants(rho)`` (and an optional ``natgrad_shared(rho)`` divisor); theta is its
-    requires_grad ``named_parameters()``. Each step builds a ``PerSampleJacobian``, forms the update
-    direction, and applies it to the live parameters.
+    plus ``natgrad_constants(rho)``; theta is its requires_grad ``named_parameters()``. Each step
+    builds a ``PerSampleJacobian``, forms the update direction, and applies it to the live parameters.
 
     Parameters
     ----------
@@ -224,10 +223,8 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         particle = self._particles[i]
         args = (rho, y, *particle.natgrad_constants(rho))
 
-        kwargs = particle.natgrad_forward_kwargs()
-
-        def fn(theta, *args_s):  # pure per-sample scalar (log f); theta enters via functional_call
-            return torch.func.functional_call(particle, theta, args_s, kwargs)
+        def fn(theta, *args_s):  # pure per-sample scalar; theta enters via functional_call
+            return torch.func.functional_call(particle, theta, args_s)
 
         return PerSampleJacobian(
             fn,
@@ -235,7 +232,6 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
             args,
             partial(self.flatten, i),
             partial(self.unflatten, i),
-            shared=particle.natgrad_shared(rho),
         )
 
     def _zeros_phi(self, i):

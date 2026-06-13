@@ -21,6 +21,6 @@ plotting:
  loss: true
 
 defaults:
- - training: default
+ - training: natgrad
  - hydra
  - _self_

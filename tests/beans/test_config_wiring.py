@@ -52,6 +52,18 @@ def test_force_mlp_present_and_default_false():
     assert cfg.particle0.force_mlp is False
 
 
+def test_direct_params_has_eta_channel():
+    """The detbal _DirectParams param carries a leading eta-correction channel (3*n_dist + 1): the fit
+    targets y^2*f and trains eta."""
+    from beans.particle import _DirectParams
+
+    cfg = _compose("detbal")
+    particle = instantiate(cfg.particle0)
+    assert isinstance(particle.net, _DirectParams)
+    n_dist = cfg.particle0.generator_kwargs.n_dist
+    assert particle.net.generator_params.shape == (3 * n_dist + 1,)
+
+
 def test_force_mlp_override_builds_net_at_num_rho0():
     """force_mlp=true is config-reachable: an MLP head is built at num_rho=0 with in_channels=0"""
     from beans.mlp import MLP

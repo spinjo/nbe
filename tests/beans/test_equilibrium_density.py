@@ -104,6 +104,36 @@ def test_requires_prepared_state():
         particle.equilibrium_density(torch.linspace(0.1, 5.0, 8))
 
 
+def test_exact_eta_normalizes_massless_boson():
+    """exact_eta swaps the truncated partner eta for the analytic dofs*T^2/24, so the massless-boson
+    density integrates to 1 (the default truncated k<=100 series leaves it ~0.6% high)."""
+    T = 1.0
+    particle = _particle(temperature=T)
+    particle.prepare(torch.zeros(1, 0))
+    y = torch.linspace(1e-6, 60.0, 1_000_000)
+
+    default = torch.trapezoid(particle.equilibrium_density(y), y).item()
+    exact = torch.trapezoid(particle.equilibrium_density(y, exact_eta=True), y).item()
+    assert abs(default - 1.0) > 5e-3  # truncated Bose series ~0.6% off
+    assert abs(exact - 1.0) < 1e-4  # analytic eta -> normalized to trapz precision
+    eta = particle._equilibrium_eta(exact_eta=True)
+    assert eta.item() == pytest.approx(particle.dofs * T**2 / 24)  # the analytic continuum value
+
+
+@pytest.mark.parametrize("mass,is_boson", [(2.0, True), (0.0, False), (2.0, False)])
+def test_exact_eta_is_noop_except_massless_boson(mass, is_boson):
+    """exact_eta only touches the massless boson; massive bosons (geometric series) and fermions
+    (Laguerre) keep the already-exact partner eta."""
+    particle = _particle(mass=mass, is_boson=is_boson)
+    particle.prepare(torch.zeros(1, 0))
+    torch.testing.assert_close(
+        particle._equilibrium_eta(exact_eta=True),
+        particle._equilibrium_eta(exact_eta=False),
+        rtol=0,
+        atol=0,
+    )
+
+
 @pytest.mark.parametrize("is_boson", [True, False])
 def test_massive_is_normalized_density(is_boson):
     """For mass>0 the occupancy must be f(E), not f(y): p*(y) integrates to ~1."""

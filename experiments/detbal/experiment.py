@@ -39,7 +39,7 @@ class DetailedBalanceExperiment(BaseExperiment):
                 y, _ = p.sample(self.cfg.training.batchsize)  # (1, Ns); drop log_probs
                 y = y.squeeze(0).detach()  # flat (Ns,)
                 rho = self.rho0.expand(y.shape[0], -1)
-                batch.append((rho, y, p.equilibrium_density(y), None))
+                batch.append((rho, y, p.equilibrium_y2f(y), None))
             return batch
 
         return closure
@@ -64,9 +64,9 @@ class DetailedBalanceExperiment(BaseExperiment):
         for p in self.particles:
             p.prepare(rho_cp)
             y = get_z_test().to(self.device) * p.temperature  # (G,)
-            rho = self.rho0.expand(y.shape[0], -1)
-            p_hat = p.density(rho, y)
-            val_loss += 0.5 * ((p_hat - p.equilibrium_density(y)) ** 2).sum().item()
+            # the y^2*f quantity the natgrad loss fits
+            pred = y**2 * p.get_f(y.unsqueeze(0)).squeeze(0)
+            val_loss += 0.5 * ((pred - p.equilibrium_y2f(y)) ** 2).sum().item()
 
         self.val_loss.append(val_loss)
         self.val_metrics["step"].append(step)
@@ -96,7 +96,7 @@ class DetailedBalanceExperiment(BaseExperiment):
             y = z.to(self.device) * particle.temperature  # flat (G,)
             prob_learned = particle.get_log_prob(y.unsqueeze(0)).exp().squeeze(0)
             f_learned = particle.get_f(y.unsqueeze(0)).squeeze(0)
-            prob_true = particle.equilibrium_density(y)
+            prob_true = particle.equilibrium_density(y, exact_eta=True)  # eval-only analytic eta
             f_true = particle._equilibrium_f(y)
 
             self.val_tracker[step] = {
@@ -105,6 +105,8 @@ class DetailedBalanceExperiment(BaseExperiment):
                 "prob_true": prob_true.detach().cpu(),
                 "f_learned": f_learned.detach().cpu(),
                 "f_true": f_true.detach().cpu(),
+                "y2f_learned": (y**2 * f_learned).detach().cpu(),  # the fitted quantity (y2f mode)
+                "y2f_true": (y**2 * f_true).detach().cpu(),
             }
             gen = particle.generator.generator
             log_weights, conc, rate = gen._unpack_params(particle._state.gen_params)

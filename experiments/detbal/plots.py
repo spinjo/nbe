@@ -179,6 +179,59 @@ def plotter(cfg, plot_path, plot_dict):
                 fig.savefig(file, format="pdf")
                 plt.close()
 
+        if "y2f_learned" in next(iter(plot_dict["val_tracker"].values())):
+            filename = f"{plot_path}/y2f.pdf"
+            with PdfPages(filename) as file:
+                for step, vals in reversed(plot_dict["val_tracker"].items()):
+                    z = vals["z"]
+                    y2f_learned, y2f_true = vals["y2f_learned"], vals["y2f_true"]
+
+                    fig, axs = plt.subplots(
+                        3,
+                        1,
+                        figsize=(5, 5),
+                        sharex=True,
+                        gridspec_kw={"height_ratios": [3, 1, 1], "hspace": 0.00},
+                    )
+                    ax1, ax2, ax3 = axs
+                    ax1.plot(z, y2f_learned, "r-", label="learned")
+                    ax1.plot(z, y2f_true, "k--", label="true")
+                    ax1.set_ylabel(r"$y^2 f(y)$")
+                    ax1.set_ylim(-0.05, y2f_true.max() * 1.1)
+                    ax1.legend(frameon=False, loc=3)
+                    ax1.text(
+                        0.95,
+                        0.95,
+                        f"iteration {step}",
+                        transform=ax1.transAxes,
+                        ha="right",
+                        va="top",
+                    )
+
+                    diff = (y2f_learned - y2f_true).abs()
+                    ax2.set_yscale("log")
+                    ax2.plot(z, diff, "r-")
+                    ax2.set_ylabel(r"$|(y^2 f)_\mathrm{NN} - (y^2 f)_\mathrm{equi}|$")
+                    yvals = [1e0, 1e-2, 1e-4, 1e-6]
+                    ax2.set_yticks(yvals)
+                    for yval in yvals:
+                        ax2.plot(z, z * 0 + yval, "k--", lw=0.5)
+                    ax2.set_ylim(1e-7, 1e1)
+
+                    ratio = y2f_learned / y2f_true
+                    ax3.set_yscale("log")
+                    ax3.plot(z, torch.abs(ratio - 1), "r-")
+                    ax3.set_ylabel(r"$|(y^2 f)_\mathrm{NN}/(y^2 f)_\mathrm{equi}-1|$")
+                    ax3.set_yticks(yvals)
+                    for yval in yvals:
+                        ax3.plot(z, z * 0 + yval, "k--", lw=0.5)
+                    ax3.set_ylim(1e-7, 1e1)
+
+                    ax3.set_xscale("log")
+                    ax3.set_xlabel(r"$z = y/T_0$")
+                    fig.savefig(file, format="pdf")
+                    plt.close()
+
         filename = f"{plot_path}/mixture.pdf"
         with PdfPages(filename) as file:
             for step, vals in reversed(plot_dict["val_tracker"].items()):
@@ -371,7 +424,14 @@ def plotter(cfg, plot_path, plot_dict):
                 plt.close()
 
     if cfg.evaluation.track_prob and cfg.plotting.gifs and cfg.train:
-        for file in ["distribution", "density", "mixture", "phi_check_log", "phi_check_linear"]:
+        for file in [
+            "distribution",
+            "density",
+            "y2f",
+            "mixture",
+            "phi_check_log",
+            "phi_check_linear",
+        ]:
             pdf_path = f"{cfg.run_dir}/plots_{cfg.run_idx}/{file}.pdf"
             mp4_path = f"{cfg.run_dir}/plots_{cfg.run_idx}/{file}.mp4"
 

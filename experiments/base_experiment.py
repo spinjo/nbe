@@ -464,7 +464,7 @@ class BaseExperiment:
             self.optimizer.zero_grad()
             losses = []
             for (rho, y, target, weights), particle in zip(batch, self.particles, strict=True):
-                r = particle.density(rho, y) - target
+                r = particle.fit_quantity(rho, y) - target
                 wr = r if weights is None else weights * r
                 losses.append(0.5 * (wr * r).sum())
             sum(losses).backward()

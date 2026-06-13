@@ -5,7 +5,7 @@ import torch.func
 
 
 class PerSampleJacobian:
-    """Per-sample Jacobian of a pure scalar density, ``J[s, :] = d[fn / shared] / dtheta``.
+    """Per-sample Jacobian of a pure scalar function, ``J[s, :] = d fn / dtheta``.
 
     ``args`` are ``(Ns, ...)`` tensors vmapped over dim 0; ``theta`` is shared (``in_dims=None``),
     so the chain rule through the net runs inside ``grad``. ``fn`` must be ``torch.func``-pure: no
@@ -21,26 +21,19 @@ class PerSampleJacobian:
         Per-sample ``(Ns, ...)`` constants, vmapped over dim 0.
     flatten, unflatten : callable
         Maps between the theta pytree and ``R^Np`` in the optimizer-owned order.
-    shared : callable, optional
-        ``shared(theta) -> scalar`` divisor (the fermion norm), applied once per evaluation with a
-        rank-1 product-rule correction in ``value_and_jac``. ``None`` leaves the density undivided.
     """
 
-    def __init__(self, fn, theta, args, flatten, unflatten, shared=None):
+    def __init__(self, fn, theta, args, flatten, unflatten):
         self.fn = fn
         self.theta = theta
         self.args = args
         self.flatten = flatten
         self.unflatten = unflatten
-        self.shared = shared
         self._in_dims = (None,) + (0,) * len(args)
         self._cache = None  # (values, J) at the construction-time theta
 
     def _batched(self, theta):  # -> (Ns,)
-        values = torch.func.vmap(self.fn, in_dims=self._in_dims)(theta, *self.args)
-        if self.shared is not None:
-            values = values / self.shared(theta)
-        return values
+        return torch.func.vmap(self.fn, in_dims=self._in_dims)(theta, *self.args)
 
     def values(self):
         """(Ns,) at the LIVE theta -- line search re-evaluates after in-place writes."""
@@ -55,12 +48,6 @@ class PerSampleJacobian:
             grads, values = rows(self.theta, *self.args)
             # column order = theta key order == flatten's name order
             J = torch.cat([grads[n].reshape(values.shape[0], -1) for n in self.theta], dim=-1)
-            if self.shared is not None:
-                # d(q/n)/dtheta = J_q/n - q grad(n) / n^2
-                grad_n, n = torch.func.grad_and_value(self.shared)(self.theta)
-                g = torch.cat([grad_n[k].reshape(-1) for k in self.theta])
-                J = J / n - values.unsqueeze(-1) * g.unsqueeze(0) / n**2
-                values = values / n
             self._cache = (values, J)
         return self._cache
 
