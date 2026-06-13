@@ -285,6 +285,7 @@ class BaseExperiment:
         elif mode == "natgrad":
             natgrad_cfg = self.cfg.training.natgrad
             solver_cfg = natgrad_cfg.solver
+            momentum_cfg = natgrad_cfg.momentum
             solver = self._SOLVER_CLASSES[solver_cfg.name](
                 rcond=solver_cfg.rcond,
                 rtol_smooth=solver_cfg.rtol_smooth,
@@ -295,17 +296,17 @@ class BaseExperiment:
             )
             self.optimizer = NaturalGradientOptimizer(
                 self.particles,
-                method=natgrad_cfg.method,
+                direction=natgrad_cfg.direction,
                 solver=solver,
                 lr=self.cfg.training.lr,
                 chunk_size=natgrad_cfg.chunk_size,
-                step_control=self.cfg.training.step_control,
-                norm_constraint_C=self.cfg.training.norm_constraint_C,
-                use_momentum=natgrad_cfg.use_momentum,
-                momentum_mode=natgrad_cfg.momentum_mode,
-                momentum_mu=natgrad_cfg.momentum_mu,
-                prime_sr_eps_r_factor=natgrad_cfg.prime_sr_eps_r_factor,
-                prime_sr_mu_max=natgrad_cfg.prime_sr_mu_max,
+                step_control=natgrad_cfg.step_control,
+                norm_constraint_C=natgrad_cfg.norm_constraint_C,
+                use_momentum=momentum_cfg.enabled,
+                momentum_mode=momentum_cfg.mode,
+                momentum_mu=momentum_cfg.mu,
+                prime_sr_eps_r_factor=momentum_cfg.prime_sr_eps_r_factor,
+                prime_sr_mu_max=momentum_cfg.prime_sr_mu_max,
             )
         else:
             raise ValueError(f"training.mode {mode!r} not implemented; expected 'gd' or 'natgrad'")

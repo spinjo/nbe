@@ -50,7 +50,7 @@ def test_constant_wrapper_aliases_live_param(make_const_case, get_flat_funcs):
 
 
 def test_values_track_live_theta(make_const_case, get_flat_funcs):
-    """values() re-evaluates at the live theta (the line-search contract); value_and_jac is cached."""
+    """values() re-evaluates at the live theta (what the line search needs); value_and_jac is cached."""
     case = make_const_case(Na=4, Ns=6)
     op = _build_op(case, get_flat_funcs)
     v0, J0 = op.value_and_jac()

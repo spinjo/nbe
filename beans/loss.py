@@ -58,7 +58,7 @@ class REINFORCEStudentTLoss(nn.Module):
         if logprob_outer is not None:
             raise NotImplementedError(
                 "logprob_outer (outer REINFORCE) was tied to the dropped nsamples_y1 axis; "
-                "restore it with the phi4/neff migration -- REWRITE decision 7"
+                "restore it when that axis returns"
             )
         reinforce_outer = torch.zeros_like(loss_nll)
 

@@ -8,7 +8,7 @@ from beans.particle import _DirectParams
 
 
 class ToyParticle(nn.Module):
-    """Protocol double for the natgrad contract: a pure per-sample forward
+    """Stand-in for the natgrad per-sample interface: a pure per-sample forward
     p(y; theta) = exp(sum_k alpha_k * exp(-k*y)) with alpha = net(rho), and empty constants."""
 
     def __init__(self, net):
@@ -22,6 +22,12 @@ class ToyParticle(nn.Module):
 
     def natgrad_constants(self, rho):
         return ()
+
+    def natgrad_forward_kwargs(self):  # fit forward directly (the toy density)
+        return {}
+
+    def natgrad_shared(self, rho):  # no shared divisor (the boson case)
+        return None
 
     def density(self, rho, y):  # batched convenience, mirrors LearnedParticle.density
         return torch.func.vmap(self)(rho, y)

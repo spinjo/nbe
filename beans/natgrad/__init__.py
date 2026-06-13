@@ -1,4 +1,4 @@
-"""Factored natural-gradient (Gauss-Newton) optimizer for beans."""
+"""Natural-gradient (Gauss-Newton) optimizer for beans."""
 
 from .jacobian import PerSampleJacobian
 from .optimizer import NaturalGradientOptimizer

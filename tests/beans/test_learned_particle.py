@@ -31,7 +31,8 @@ def _particle(n_dist=8, **kwargs):
 
 
 def test_num_rho0_builds_direct_parameter():
-    """num_rho=0 (force_mlp=False) -> _DirectParams wrapping one (3*n_dist,) nn.Parameter"""
+    """num_rho=0 default (freeze_eta=True) -> _DirectParams wrapping one (3*n_dist,) nn.Parameter,
+    no eta channel (the eta amplitude is dynamic, set in prepare())."""
     torch.set_default_dtype(torch.float64)
     n_dist = 8
     particle = _particle(n_dist=n_dist)
@@ -45,7 +46,7 @@ def test_num_rho0_builds_direct_parameter():
 
 
 def test_prepare_direct_params_with_frozen_eta():
-    """prepare runs through _DirectParams; frozen eta_correction=1 -> eta_density == partner's eta_density."""
+    """prepare runs through _DirectParams; boson eta_density == partner's eta_density (norm == 1)."""
     torch.set_default_dtype(torch.float64)
     particle = _particle()
     rho = torch.zeros(1, 0)
@@ -54,10 +55,10 @@ def test_prepare_direct_params_with_frozen_eta():
     torch.testing.assert_close(
         particle.eta_density, particle.equilibrium_partner.eta_density, rtol=0, atol=0
     )
-    # the generator's params buffer holds the expanded generator_params
-    assert isinstance(particle.generator.generator.params, torch.Tensor)
+    # the prepared state holds the expanded generator_params
+    assert isinstance(particle._state.gen_params, torch.Tensor)
     torch.testing.assert_close(
-        particle.generator.generator.params,
+        particle._state.gen_params,
         particle.net.generator_params.expand(1, -1),
         rtol=0,
         atol=0,
@@ -67,30 +68,30 @@ def test_prepare_direct_params_with_frozen_eta():
 def test_prepare_reads_live_param():
     """prepare reflects the current net.generator_params, so an in-place mutation is seen on the next prepare"""
     torch.set_default_dtype(torch.float64)
-    particle = _particle()
+    particle = _particle(freeze_eta=True)
     rho = torch.zeros(1, 0)
 
     particle.prepare(rho)
     torch.testing.assert_close(
-        particle.generator.generator.params,
+        particle._state.gen_params,
         particle.net.generator_params.expand(1, -1),
         rtol=0,
         atol=0,
     )
     # rate changes under the shift (unlike the shift-invariant softmax weights): witnesses the mutation
-    _, _, rate0 = particle.generator.generator._unpack_params(particle.generator.generator.params)
+    _, _, rate0 = particle.generator.generator._unpack_params(particle._state.gen_params)
     rate0 = rate0.clone()
 
     with torch.no_grad():
         particle.net.generator_params.add_(0.5)
     particle.prepare(rho)
     torch.testing.assert_close(
-        particle.generator.generator.params,
+        particle._state.gen_params,
         particle.net.generator_params.expand(1, -1),
         rtol=0,
         atol=0,
     )
-    _, _, rate1 = particle.generator.generator._unpack_params(particle.generator.generator.params)
+    _, _, rate1 = particle.generator.generator._unpack_params(particle._state.gen_params)
     assert not torch.allclose(rate0, rate1)
 
 
@@ -113,7 +114,7 @@ def test_force_mlp_builds_net_at_num_rho0():
     """force_mlp at num_rho=0: bias-only MLP head (in_channels=0), no direct param, frozen eta, live params from net weights"""
     torch.set_default_dtype(torch.float64)
     n_dist = 8
-    particle = _particle(n_dist=n_dist, force_mlp=True, net=_mlp_net)
+    particle = _particle(n_dist=n_dist, force_mlp=True, freeze_eta=True, net=_mlp_net)
 
     assert particle.force_mlp is True
     assert isinstance(particle.net, MLP)
@@ -126,16 +127,16 @@ def test_force_mlp_builds_net_at_num_rho0():
     torch.testing.assert_close(
         particle.eta_density, particle.equilibrium_partner.eta_density, rtol=0, atol=0
     )
-    assert particle.generator.generator.params.shape == (1, 3 * n_dist)
+    assert particle._state.gen_params.shape == (1, 3 * n_dist)
 
     # net weights are the live params; skip the (H, 0) numel=0 first-layer weight, mutate first non-empty param
-    _, _, rate0 = particle.generator.generator._unpack_params(particle.generator.generator.params)
+    _, _, rate0 = particle.generator.generator._unpack_params(particle._state.gen_params)
     rate0 = rate0.clone()
     live_param = next(p for p in particle.net.parameters() if p.numel() > 0)
     with torch.no_grad():
         live_param.add_(0.5)
     particle.prepare(rho)
-    _, _, rate1 = particle.generator.generator._unpack_params(particle.generator.generator.params)
+    _, _, rate1 = particle.generator.generator._unpack_params(particle._state.gen_params)
     assert not torch.allclose(rate0, rate1)
 
 

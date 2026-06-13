@@ -20,14 +20,14 @@ def _final_loss(case, ft):
     return 0.5 * ((case["particle"].density(case["rho"], case["y"]) - ft) ** 2).sum().item()
 
 
-# ---- closure contract -------------------------------------------------------------------------
+# ---- closure protocol -------------------------------------------------------------------------
 
 
 def test_closure_called_exactly_once(make_const_case):
     case = make_const_case()
     opt = NaturalGradientOptimizer(
         [case["particle"]],
-        method="factored",
+        direction="gauss_newton",
         solver=AssembledSVDSolver(),
         lr=1.0,
         step_control="line_search",
@@ -58,7 +58,7 @@ def test_grad_equiv(make_const_case):
     grad = param.grad.detach().clone()
 
     lr = 0.05
-    opt = NaturalGradientOptimizer([particle], method="gd", lr=lr)
+    opt = NaturalGradientOptimizer([particle], direction="gradient", lr=lr)
     before = param.detach().clone()
     info = opt.step(lambda: [(rho, y, target, None)])
     delta = param.detach() - before
@@ -77,7 +77,10 @@ def test_frozen_param_excluded_and_not_stepped(make_const_case):
     frozen_before = particle.frozen.detach().clone()
 
     opt = NaturalGradientOptimizer(
-        [particle], method="factored", solver=AssembledSVDSolver(), step_control="line_search"
+        [particle],
+        direction="gauss_newton",
+        solver=AssembledSVDSolver(),
+        step_control="line_search",
     )
     assert len(opt.param_groups[0]["params"]) == 1  # only the live (Na,) param
     assert list(opt._params[0]) == ["net.generator_params"]
@@ -104,7 +107,7 @@ def test_multiparticle_independent_converges(make_const_case):
 
     opt = NaturalGradientOptimizer(
         [c0["particle"], c1["particle"]],
-        method="factored",
+        direction="gauss_newton",
         solver=AssembledSVDSolver(),
         lr=1.0,
         step_control="line_search",
@@ -128,7 +131,7 @@ def test_default_gram_solver_converges(make_const_case):
     ft = _toy_density(teach, case["y"]).detach()
 
     opt = NaturalGradientOptimizer(
-        [case["particle"]], method="factored", lr=1.0, step_control="line_search"
+        [case["particle"]], direction="gauss_newton", lr=1.0, step_control="line_search"
     )  # default = gram
     assert type(opt.solver).__name__ == "GramEighSolver"
     for _ in range(25):
@@ -139,7 +142,7 @@ def test_default_gram_solver_converges(make_const_case):
     )  # solver diagnostics set
 
 
-# ---- torch.optim contract ---------------------------------------------------------------------
+# ---- torch.optim API --------------------------------------------------------------------------
 
 
 def test_one_global_param_group_and_state_dict(make_const_case):
@@ -181,7 +184,7 @@ def test_norm_constraint_caps_applied_metric_norm(make_const_case):
     C = 1e-4
     opt = NaturalGradientOptimizer(
         [case["particle"]],
-        method="factored",
+        direction="gauss_newton",
         solver=AssembledSVDSolver(),
         lr=1.0,
         step_control="norm_constraint",
@@ -203,7 +206,7 @@ def test_norm_constraint_inactive_matches_plain_step(make_const_case):
     ft = _target(ca, shift=1e-4)  # tiny residual -> well under budget
     nc = NaturalGradientOptimizer(
         [ca["particle"]],
-        method="factored",
+        direction="gauss_newton",
         solver=AssembledSVDSolver(),
         lr=1.0,
         step_control="norm_constraint",
@@ -211,7 +214,7 @@ def test_norm_constraint_inactive_matches_plain_step(make_const_case):
     )
     plain = NaturalGradientOptimizer(
         [cb["particle"]],
-        method="factored",
+        direction="gauss_newton",
         solver=AssembledSVDSolver(),
         lr=1.0,
         step_control="none",
@@ -231,7 +234,7 @@ def test_momentum_mu_zero_matches_memoryless(make_const_case):
     ft = _target(ca, shift=0.1)
     mom = NaturalGradientOptimizer(
         [ca["particle"]],
-        method="factored",
+        direction="gauss_newton",
         solver=AssembledSVDSolver(),
         lr=0.5,
         step_control="none",
@@ -240,7 +243,7 @@ def test_momentum_mu_zero_matches_memoryless(make_const_case):
     )
     plain = NaturalGradientOptimizer(
         [cb["particle"]],
-        method="factored",
+        direction="gauss_newton",
         solver=AssembledSVDSolver(),
         lr=0.5,
         step_control="none",
@@ -253,14 +256,14 @@ def test_momentum_mu_zero_matches_memoryless(make_const_case):
 
 
 def test_state_dict_roundtrip_preserves_phi(make_const_case):
-    """Warm-start contract: phi survives a state_dict round-trip, so the next step matches a twin."""
+    """Warm start: phi survives a state_dict round-trip, so the next step matches a twin."""
     ca, cb = make_const_case(seed=4), make_const_case(seed=4)
     ft = _target(ca, shift=0.2)
 
     def make(case):
         return NaturalGradientOptimizer(
             [case["particle"]],
-            method="factored",
+            direction="gauss_newton",
             solver=AssembledSVDSolver(),
             lr=0.5,
             step_control="none",
@@ -290,7 +293,7 @@ def test_prime_sr_mu_bounded_and_resets(make_const_case):
     case = make_const_case(Na=4, Ns=10)
     opt = NaturalGradientOptimizer(
         [case["particle"]],
-        method="factored",
+        direction="gauss_newton",
         solver=AssembledSVDSolver(),
         lr=0.5,
         step_control="none",
@@ -321,7 +324,7 @@ def test_state_dict_roundtrip_prime_sr(make_const_case):
     def make(case):
         return NaturalGradientOptimizer(
             [case["particle"]],
-            method="factored",
+            direction="gauss_newton",
             solver=AssembledSVDSolver(),
             lr=0.5,
             step_control="none",

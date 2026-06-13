@@ -4,6 +4,7 @@ import os
 import torch
 from hydra.utils import instantiate
 
+from beans.natgrad import NaturalGradientOptimizer
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.bath import SingleParticleBath
 from experiments.detbal.plots import get_z_test, plotter
@@ -96,7 +97,7 @@ class DetailedBalanceExperiment(BaseExperiment):
             prob_learned = particle.get_log_prob(y.unsqueeze(0)).exp().squeeze(0)
             f_learned = particle.get_f(y.unsqueeze(0)).squeeze(0)
             prob_true = particle.equilibrium_density(y)
-            f_true = 1 / ((y / particle.temperature).exp() - particle.sign)
+            f_true = particle._equilibrium_f(y)
 
             self.val_tracker[step] = {
                 "z": z.detach().cpu(),
@@ -106,7 +107,7 @@ class DetailedBalanceExperiment(BaseExperiment):
                 "f_true": f_true.detach().cpu(),
             }
             gen = particle.generator.generator
-            log_weights, conc, rate = gen._unpack_params(gen.params)
+            log_weights, conc, rate = gen._unpack_params(particle._state.gen_params)
             self.val_tracker[step]["weights"] = log_weights.exp().squeeze().detach().cpu()
             self.val_tracker[step]["conc"] = conc.squeeze().detach().cpu()
             self.val_tracker[step]["rate"] = rate.squeeze().detach().cpu()
@@ -153,21 +154,8 @@ class DetailedBalanceExperiment(BaseExperiment):
 
     def _init_metrics(self):
         if self.cfg.training.mode == "natgrad":
-            train_keys = [
-                "step_scale",
-                "sigma_min",
-                "rank",
-                "n_truncated",
-                "sigma_max",
-                # step-control / momentum diagnostics; empty unless the feature is on
-                "metric_norm_sq",
-                "scale",
-                "cap_active",
-                "mu",
-                "prime_alpha",
-                "prime_rank",
-                "prime_beta",
-            ]
+            # solver spectrum + step-control/momentum diagnostics (empty unless the feature is on)
+            train_keys = ["step_scale", *NaturalGradientOptimizer.DIAGNOSTIC_KEYS]
         else:
             train_keys = []
         val_keys = [

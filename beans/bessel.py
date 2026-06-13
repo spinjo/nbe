@@ -61,7 +61,7 @@ class BesselK1(torch.autograd.Function):
 
 
 class BesselZK1(torch.autograd.Function):
-    """z * K_1(z) — numerically stable as z -> 0 (approaches 1)."""
+    """z * K_1(z) -- numerically stable as z -> 0 (approaches 1)."""
 
     generate_vmap_rule = True
 
@@ -87,7 +87,7 @@ class BesselZK1(torch.autograd.Function):
 
 
 class BesselZ2K2(torch.autograd.Function):
-    """z^2 * K_2(z) — numerically stable as z -> 0 (approaches 2).
+    """z^2 * K_2(z) -- numerically stable as z -> 0 (approaches 2).
 
     Uses z^2 K_2 = z^2 K_0 + 2 z K_1 to avoid computing K_2 directly,
     which overflows for small z.

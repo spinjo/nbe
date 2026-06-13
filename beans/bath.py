@@ -121,7 +121,7 @@ class Bath:
         if not self.reinforce_outer:
             logprobs_outer = None
 
-        # df/dlogx ≡ 0 here (time-dependence is Future zone; the network is rho-only now)
+        # df/dlogx == 0 here: the network is rho-only, with no explicit time dependence
         df_dlogxs = torch.zeros_like(energies)
 
         self.pool.execute(self.process_list)

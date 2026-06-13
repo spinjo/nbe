@@ -46,7 +46,7 @@ def test_num_rho_override_builds_mlp():
 
 
 def test_force_mlp_present_and_default_false():
-    """force_mlp exists in the composed detbal particle config and defaults off (L3)."""
+    """force_mlp exists in the composed detbal particle config and defaults off."""
     cfg = _compose("detbal")
     assert "force_mlp" in cfg.particle0
     assert cfg.particle0.force_mlp is False

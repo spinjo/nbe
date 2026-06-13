@@ -23,24 +23,23 @@ def test_shapes(
     )
 
     params = torch.randn(batchsize, generator.num_params)
-    generator.prepare(params)
 
-    y = generator.sample(nsamples)
-    log_prob_original = generator.log_prob(y)
+    y = generator.sample(params, nsamples)
+    log_prob_original = generator.log_prob(params, y)
     assert y.shape == (batchsize, nsamples)
 
-    log_prob = generator.log_prob(y)
+    log_prob = generator.log_prob(params, y)
     assert log_prob.shape == (batchsize, nsamples)
     torch.testing.assert_close(log_prob, log_prob_original)
 
-    moment = generator.power_moment(0.123)
-    moment = generator.power_moment(42)
+    moment = generator.power_moment(params, 0.123)
+    moment = generator.power_moment(params, 42)
     assert moment.shape == (batchsize,)
 
     def g_func(y):
-        return generator.log_prob(y) ** 3
+        return generator.log_prob(params, y) ** 3
 
-    moment = generator.general_moment(g_func)
+    moment = generator.general_moment(params, g_func)
     assert moment.shape == (batchsize,)
 
 
@@ -72,11 +71,10 @@ def test_moments_agreement(
     )
 
     params = torch.randn(batchsize, generator.num_params)
-    generator.prepare(params)
 
     def g_func(y):
         return y**power
 
-    moment_analytical = generator.power_moment(power)
-    moment_laggauss = generator.general_moment(g_func)
+    moment_analytical = generator.power_moment(params, power)
+    moment_laggauss = generator.general_moment(params, g_func)
     torch.testing.assert_close(moment_analytical, moment_laggauss, atol=1e-3, rtol=1e-5)

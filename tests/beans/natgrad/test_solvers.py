@@ -71,7 +71,7 @@ def test_solution_solves_normal_equations(solver, dense_op):
 
 
 def test_assembled_gram_naive_agree(dense_op):
-    """factored × {assembled, gram, naive} give the same step on a well-conditioned problem."""
+    """factored x {assembled, gram, naive} give the same step on a well-conditioned problem."""
     torch.manual_seed(1)
     J = torch.randn(12, 5)
     r = torch.randn(12)
@@ -131,7 +131,7 @@ def _damped_solvers(rcond, diag_shift):
 
 @pytest.mark.parametrize("solver", _damped_solvers(rcond=0.0, diag_shift=1e-3))
 def test_diag_shift_damped_normal_equations(solver, dense_op):
-    """Tikhonov damping lambda=diag_shift*sigma_max^2: every solver realises (JᵀJ + lambda I) dtheta = -Jᵀr"""
+    """Tikhonov damping lambda=diag_shift*sigma_max^2: every solver realises (J^T J + lambda I) dtheta = -J^T r"""
     torch.manual_seed(0)
     J = torch.randn(10, 4)
     r = torch.randn(10)
@@ -142,7 +142,7 @@ def test_diag_shift_damped_normal_equations(solver, dense_op):
 
 
 def test_solver_consistency_under_diag_shift(dense_op):
-    """factored × {assembled, gram, naive} give the same step for the same (rcond, diag_shift)"""
+    """factored x {assembled, gram, naive} give the same step for the same (rcond, diag_shift)"""
     torch.manual_seed(1)
     J = torch.randn(12, 5)
     r = torch.randn(12)
@@ -186,7 +186,7 @@ def test_truncated_default_full_rank_matches_assembled(dense_op):
 
 
 def test_naive_eps1_damped_normal_equations(dense_op):
-    """eps1 is a scale-invariant LM shift: (JᵀJ + eps1*diag(JᵀJ)) dtheta = -Jᵀr"""
+    """eps1 is a scale-invariant LM shift: (J^T J + eps1*diag(J^T J)) dtheta = -J^T r"""
     torch.manual_seed(0)
     J = torch.randn(10, 4)
     r = torch.randn(10)
@@ -199,7 +199,7 @@ def test_naive_eps1_damped_normal_equations(dense_op):
 
 @pytest.mark.parametrize("solver", _solvers())
 def test_factorize_jvp_and_kernel_eigh(solver, dense_op):
-    """The factored interface: jvp multiplies by the cached J; kernel_eigh resolves the JJᵀ spectrum."""
+    """The factored interface: jvp multiplies by the cached J; kernel_eigh resolves the J J^T spectrum."""
     torch.manual_seed(2)
     J = torch.randn(9, 4)
     r = torch.randn(9)
@@ -209,7 +209,7 @@ def test_factorize_jvp_and_kernel_eigh(solver, dense_op):
     torch.testing.assert_close(solver.jvp(v), J @ v)
     s2, _ = solver.kernel_eigh()  # descending, clamped at 0
     torch.testing.assert_close(s2[:4], torch.linalg.svdvals(J) ** 2, atol=1e-9, rtol=1e-7)
-    assert float(s2[4:].max()) < 1e-9  # structural nullspace of JJᵀ
+    assert float(s2[4:].max()) < 1e-9  # structural nullspace of J J^T
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

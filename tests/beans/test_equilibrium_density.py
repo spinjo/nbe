@@ -102,3 +102,14 @@ def test_requires_prepared_state():
     particle = _particle()
     with pytest.raises(AttributeError):
         particle.equilibrium_density(torch.linspace(0.1, 5.0, 8))
+
+
+@pytest.mark.parametrize("is_boson", [True, False])
+def test_massive_is_normalized_density(is_boson):
+    """For mass>0 the occupancy must be f(E), not f(y): p*(y) integrates to ~1."""
+    particle = _particle(mass=1.5, is_boson=is_boson)
+    particle.prepare(torch.zeros(1, 0))
+    y = torch.linspace(1e-6, 60.0, 200_000)
+
+    integral = torch.trapezoid(particle.equilibrium_density(y), y)
+    assert abs(integral.item() - 1.0) < 0.01
