@@ -1,75 +1,72 @@
 exp_type: phi4_n
 exp_name: phi4_n_debug
 
-approach:
- boundary: minimal
- scale: 2
- sampling_factor: 2
-
-loss:
- _target_: beans.loss.REINFORCEStudentTLoss
- nu: 100
- detach_std: false
+model:
+ is_boson: true
+ num_particles: 2
+ processes: all            # self | elastic | all
+ coupling_mean: 1e0
+ coupling_std_rel: 0.1
+ mass: 0.0
+ mass0: 1.0
+ mP: 1e4
+ temperature_mean: 1.0
+ temperature_std_rel: 0.0  # 0 = all species share T
+ dofs: 1
+ seed: 0                   # seeds the per-species temperature + coupling draws
 
 bath:
  _target_: experiments.phi4.bath.NParticles
- normalize: true
- reinforce_outer: true
- include_NLO: ${model.include_NLO}
- cfg_NLO: ${model.cfg_NLO}
  coupling_mean: ${model.coupling_mean}
  coupling_std_rel: ${model.coupling_std_rel}
- mass0: ${model.mass0}
- mP: ${model.mP}
  coupling_seed: ${model.seed}
  processes: ${model.processes}
+ mP: ${model.mP}
+ mass0: ${model.mass0}
+ include_NLO: false
+ cfg_NLO: null
  num_streams: 1
 
-boundary:
- _target_: beans.loss.BoundaryLoss
- mdmm: true
- damping: 1.0
- std: 1e-2
- num_lambdas: null
+evolution:
+ logx0: -2.0
+ logx_max: 0.0
+ dlogx: 0.2
+ integrator: euler
+ step_control: fixed
+ dlogx_min: 0.02
+ dlogx_max: 0.5
+ shrink: 0.5
+ grow: 1.3
+ max_retries: 4
 
-model:
- num_particles: 2
- processes: all
- coupling_mean: 1e0
- coupling_std_rel: 0.1
- mass: 0
- mP: 1e4
- mass0: 1
- temperature_mean: 1
- temperature_std_rel: 0.1
- dofs: 1
- seed: null
- include_NLO: false
- equilibrium: false
- cfg_NLO:
-  strategy: mc
-  mc_samples: 4
-  num_laggauss: 8
+picard:
+ max_iters: 30
+ patience: 3
+ tol: 0.0
+ chi2_tol: 2.0
 
-training:
- iterations: 50000
- batchsize: 100
- nsamples: 2000
- nsamples_y1: 1
+collision:
+ nsamples: 1000
+ weighting: true
+ weight_rel_floor: 1e-3
+
+pretrain:
+ gate_tol: 0.02
+ gate_strict: true
 
 particles:
  _target_: torch.nn.ModuleList
- modules: []
+ modules: []               # filled by init_physics_pre (num_particles clones of particle0)
 
 evaluation:
- fixed_x: true
- xdependence: true
- x_points: [1e-2, 1e-1, 0.5, 1, 2, 1e1, 1e2]
- xrange: [1e-6, 1e6, 200]
- nbatches: 100
+ grid_size: 1000
+ nsamples: 500
+ x_points: null
+ setpoints: null
+ setpoints_from_training: false
+ interpolate: false
 
 defaults:
  - learnedparticle@particle0
- - equiparticle@particle1
  - default
  - _self_

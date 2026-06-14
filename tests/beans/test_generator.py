@@ -10,7 +10,7 @@ from beans.generator import GammaMixture
 def test_shapes(
     n_dist, conc_mean, conc_std, rate_mean, rate_std, num_laggauss, batchsize=16, nsamples=100
 ):
-    """Call basic functions and check that shapes match"""
+    """Shapes of the basic generator functions."""
     torch.set_default_dtype(torch.float64)
 
     generator = GammaMixture(
@@ -58,11 +58,9 @@ def test_moments_agreement(
     batchsize=16,
     nsamples=100,
 ):
-    """Call basic functions and check that shapes match"""
+    """Analytic power_moment matches the laggauss general_moment."""
     torch.set_default_dtype(torch.float64)
-    torch.manual_seed(
-        0
-    )  # deterministic params: num_laggauss=16 is borderline vs the 1e-3 tolerance
+    torch.manual_seed(0)  # num_laggauss=16 is borderline vs the 1e-3 tolerance
 
     generator = GammaMixture(
         n_dist=n_dist,
@@ -81,3 +79,23 @@ def test_moments_agreement(
     moment_analytical = generator.power_moment(params, power)
     moment_laggauss = generator.general_moment(params, g_func)
     torch.testing.assert_close(moment_analytical, moment_laggauss, atol=1e-3, rtol=1e-5)
+
+
+def test_general_moment_extra_dims(batchsize=5, N=7, n_dist=8, num_laggauss=32):
+    """extra_dims=1: column j of the (B,N) moment equals the plain (B,) moment restricted to column j."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    generator = GammaMixture(
+        n_dist=n_dist, conc_mean=2, conc_std=1, rate_mean=1, rate_std=1, num_laggauss=num_laggauss
+    )
+    params = torch.randn(batchsize, generator.num_params)
+    ext = torch.rand(batchsize, N, 1) + 0.5  # external arg-grid, distinct per (B, N)
+
+    full = generator.general_moment(params, lambda z: ext * z**2, extra_dims=1)
+    assert full.shape == (batchsize, N)
+    assert torch.isfinite(full).all()
+
+    for j in range(N):
+        col = generator.general_moment(params, lambda z, j=j: ext[:, j, :] * z**2, extra_dims=0)
+        assert col.shape == (batchsize,)
+        torch.testing.assert_close(full[:, j], col, atol=1e-13, rtol=1e-13)

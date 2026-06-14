@@ -11,22 +11,9 @@ from .solvers import GramEighSolver
 
 
 class _PrimeSR:
-    """Tuning-free adaptive SPRING momentum: an add-on that only *sets* mu, not a new scheme.
-
-    Per step it derives mu_k from the spectrum of the small Ns x Ns kernel T = J J^T; the optimizer
-    then runs the same SPRING update with mu = mu_k. Per-particle state (the leading kernel
-    eigenvectors U_prev and participation-ratio size m_prev of the previous step) is carried across
-    steps and checkpointed.
-
-    Parameters
-    ----------
-    n_particles : int
-        Number of particles to track state for.
-    eps_r_factor : float, optional
-        Numerical-rank tolerance, eps_r = eps_r_factor * Ns * machine_eps.
-    mu_max : float, optional
-        Caps mu_k (< 1; mu=1 diverges along ker S).
-    """
+    """Tuning-free adaptive SPRING momentum: derives mu_k from the spectrum of the Ns x Ns kernel
+    T = J J^T. Per-particle state (leading kernel eigenvectors, participation size) carried across
+    steps and checkpointed. mu_max < 1 (mu=1 diverges along ker S)."""
 
     def __init__(self, n_particles, eps_r_factor=1.0, mu_max=0.999):
         if mu_max >= 1.0:
@@ -37,7 +24,7 @@ class _PrimeSR:
         self._m_prev = [0] * n_particles  # ceil(alpha) of the previous step
 
     def mu(self, i, solver):
-        """Adaptive mu_k for particle ``i``, with its ``(mu, {alpha, rank, beta})`` diagnostics."""
+        """Adaptive mu_k for particle ``i`` and its ``(mu, {alpha, rank, beta})`` diagnostics."""
         s2, U = solver.kernel_eigh()  # eigenvalues descending, eigenvectors as columns
         ns = s2.shape[0]
         tiny = torch.finfo(s2.dtype).tiny
@@ -51,8 +38,7 @@ class _PrimeSR:
         U_lead = U[:, :m]
 
         U_prev, m_prev = self._U_prev[i], self._m_prev[i]
-        # U lives in sample space (R^Ns); it is incomparable across a changed batch size (e.g. the
-        # partial last batch), so reset to mu=0 there, as on the first step.
+        # U lives in R^Ns: incomparable across a changed batch size, so reset to mu=0 there
         if U_prev is None or U_prev.shape[0] != ns:
             mu, beta = 0.0, None
         else:
@@ -81,48 +67,16 @@ class _PrimeSR:
 class NaturalGradientOptimizer(torch.optim.Optimizer):
     """Natural-gradient (Gauss-Newton) optimizer differentiating directly through the particles.
 
-    Each particle exposes a pure per-sample ``forward(rho_s, y_s, *consts_s)``
-    plus ``natgrad_constants(rho)``; theta is its requires_grad ``named_parameters()``. Each step
-    builds a ``PerSampleJacobian``, forms the update direction, and applies it to the live parameters.
+    Each particle exposes a pure per-sample ``forward(rho_s, y_s, *consts_s)`` plus
+    ``natgrad_constants(rho)``; theta is its requires_grad ``named_parameters()``. Each step builds a
+    ``PerSampleJacobian``, forms the update direction, and applies it to the live parameters.
 
-    Parameters
-    ----------
-    particles : iterable of nn.Module
-        Trainable particles; theta is the requires_grad subset of each one's ``named_parameters()``.
-    direction : {"gauss_newton", "gradient"}, optional
-        "gauss_newton" takes the curvature-corrected step via the spectral ``solver``; "gradient"
-        takes the plain summed-gradient direction through the same operator -- a baseline that still
-        gets line search / step control, unlike the Adam-family ``mode=gd``.
-    solver : _SpectralSolver, optional
-        Carries the regularization; defaults to ``GramEighSolver``. Unused by direction="gradient".
-    lr : float, optional
-        Step-size multiplier; the Gauss-Newton step is full at lr=1.0.
-    chunk_size : int, optional
-        Caps the vmap tape when assembling the Jacobian; None = no chunking.
-    max_backtracks : int, optional
-        Halvings tried by the line search before giving up.
-    step_control : {"none", "line_search", "norm_constraint"}, optional
-        "line_search" backtracks on the loss (the primary stabilizer for fresh-MC support);
-        "norm_constraint" caps the metric norm ||J.dtheta||^2 at ``norm_constraint_C``; "none" takes
-        the raw lr*dtheta step.
-    norm_constraint_C : float, optional
-        Trust-region budget on ||J.dtheta||^2 (step_control="norm_constraint" only).
-    use_momentum : bool, optional
-        Enable SPRING momentum (history reuse); mu=0 reproduces the memoryless update. Requires
-        step_control "norm_constraint" or "none" -- SPRING assumes a fixed step, so it is
-        incompatible with line_search backtracking.
-    momentum_mode : {"fixed", "prime_sr"}, optional
-        "fixed" uses constant ``momentum_mu``; "prime_sr" derives a tuning-free adaptive mu_k from
-        the kernel spectrum.
-    momentum_mu : float, optional
-        SPRING momentum in [0, 1) for fixed mode; must be < 1 (mu=1 diverges on ker S).
-    prime_sr_eps_r_factor : float, optional
-        PRIME-SR numerical-rank tolerance factor (eps_r = factor*Ns*machine_eps).
-    prime_sr_mu_max : float, optional
-        PRIME-SR hard cap on mu_k (< 1).
+    direction "gauss_newton"|"gradient"; step_control "none"|"line_search"|"norm_constraint" (caps
+    ||J.dtheta||^2 at norm_constraint_C). SPRING momentum (momentum_mu in [0,1), or adaptive
+    momentum_mode="prime_sr") requires step_control != "line_search" (fixed step).
     """
 
-    # diagnostics surfaced per step (see step()); experiments build their metric set from these.
+    # diagnostics surfaced per step; experiments build their metric set from these.
     _SOLVER_DIAG_KEYS = ("sigma_min", "rank", "n_truncated", "sigma_max")
     _STEP_CONTROL_KEYS = ("metric_norm_sq", "scale", "cap_active")
     _MOMENTUM_KEYS = ("mu", "prime_alpha", "prime_rank", "prime_beta")
@@ -146,8 +100,7 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         prime_sr_mu_max=0.999,
     ):
         self._particles = list(particles)
-        # live theta views; requires_grad filtering IS the freezing mechanism (functional_call
-        # treats non-substituted params as constants)
+        # live theta views; requires_grad filtering is the freezing mechanism
         self._params = [
             {n: p for n, p in part.named_parameters() if p.requires_grad}
             for part in self._particles
@@ -178,16 +131,14 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         self.mu = float(momentum_mu)
         self._prime_sr = None
         if self.use_momentum:
-            if (
-                self.step_control == "line_search"
-            ):  # SPRING assumes a fixed step; backtracking breaks it
+            if self.step_control == "line_search":  # SPRING needs a fixed step
                 raise ValueError("momentum is not supported with step_control='line_search'")
             if self.momentum_mode == "prime_sr":
                 self._prime_sr = _PrimeSR(
                     len(self._particles), prime_sr_eps_r_factor, prime_sr_mu_max
                 )
             elif self.momentum_mode == "fixed":
-                if self.mu >= 1.0:  # mu=1 diverges along the kernel of S
+                if self.mu >= 1.0:  # mu=1 diverges along ker S
                     raise ValueError(f"momentum_mu must be < 1, got {self.mu}")
             else:
                 raise ValueError(f"unknown momentum_mode {self.momentum_mode!r}")
@@ -240,7 +191,7 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
 
     @torch.no_grad()
     def _direction(self, i, op, r, weights):
-        """Update direction (theta-pytree) plus step-control / momentum diagnostics."""
+        """Update direction (theta-pytree) plus step-control/momentum diagnostics."""
         extra = dict.fromkeys(self._STEP_CONTROL_KEYS + self._MOMENTUM_KEYS)
         if self.direction == "gradient":
             wr = r if weights is None else weights * r
@@ -250,7 +201,7 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         eps_bar = self.solver.rhs
 
         if self.use_momentum:  # SPRING: phi <- mu*phi + pinv(eps_bar - mu*(J @ phi))
-            if self._prime_sr is not None:  # adaptive mu_k from the kernel spectrum
+            if self._prime_sr is not None:
                 mu, pdiag = self._prime_sr.mu(i, self.solver)
                 extra.update(
                     prime_alpha=pdiag["alpha"], prime_rank=pdiag["rank"], prime_beta=pdiag["beta"]
@@ -269,26 +220,19 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
             delta_flat = delta_flat * scale
             extra.update(metric_norm_sq=metric_norm_sq, scale=scale, cap_active=scale < 1.0)
 
-        if self.use_momentum:  # store the applied increment so SPRING reuse matches the trajectory
+        if self.use_momentum:  # store the applied increment for SPRING reuse
             self._phi[i] = delta_flat
 
         return self.solver.unflatten(delta_flat), extra
 
     @torch.no_grad()
-    def step(self, closure):
-        """Take one optimization step over all particles.
+    def step(self, closure, apply=True):
+        """One optimization step over all particles.
 
-        Parameters
-        ----------
-        closure : callable
-            Zero-arg; returns a per-particle list of ``(rho, y, target, weights)``. Called once;
-            the line search re-evaluates only the loss.
-
-        Returns
-        -------
-        dict of list
-            Per-particle lists keyed by ``"loss"``, ``"step_scale"``, and ``DIAGNOSTIC_KEYS``
-            (solver spectrum, step control, momentum); entries are None when a feature is off.
+        closure: zero-arg, returns a per-particle list of ``(rho, y, target, weights)``; called once,
+        the line search re-evaluates only the loss. apply=False reports diagnostics (loss, solver
+        spectrum) without moving theta or momentum state (step_scale is None). Returns per-particle
+        lists keyed by "loss", "step_scale", and DIAGNOSTIC_KEYS (None when a feature is off).
         """
         batch = closure()
         info = {k: [] for k in ("loss", "step_scale", *self.DIAGNOSTIC_KEYS)}
@@ -301,15 +245,19 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
             )
             r = p_hat - target
             pre = self._half_weighted_sq(r, weights).item()  # pre-update loss
+            phi_snap = None if self._phi[i] is None else self._phi[i].clone()
             dtheta, extra = self._direction(i, op, r, weights)
-            if self.step_control == "line_search":
+            if not apply:  # diagnostics-only: leave theta & momentum as-is
+                self._phi[i] = phi_snap
+                step_scale = None
+            elif self.step_control == "line_search":
                 step_scale = self._line_search(i, op, target, weights, dtheta, pre)
-            else:  # norm_constraint / none: take the (already-constrained) step scaled by lr
+            else:
                 self._apply(i, dtheta)
                 step_scale = self.lr
             info["loss"].append(pre)
             info["step_scale"].append(step_scale)
-            diag = {**self.solver.diagnostics(), **extra}  # solver spectrum + step-control/momentum
+            diag = {**self.solver.diagnostics(), **extra}
             for k in self.DIAGNOSTIC_KEYS:
                 info[k].append(diag[k])
         return info
@@ -317,10 +265,7 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
     @torch.no_grad()
     def _line_search(self, i, op, target, weights, dtheta, pre):
         """Halve the step until the weighted loss does not increase; return that scale, or 0.0.
-
-        Writes theta in place (not via _apply, which would double-scale with lr); op.values()
-        re-evaluates at the live theta.
-        """
+        Writes theta in place (not via _apply, which would double-scale with lr)."""
         snap = {n: self._params[i][n].detach().clone() for n in self._names[i]}
         scale = self.lr
         for _ in range(self.max_backtracks):

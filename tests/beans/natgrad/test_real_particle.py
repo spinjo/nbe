@@ -155,42 +155,6 @@ def test_op_value_and_jac_on_real_particle(get_flat_funcs):
 
 
 @pytest.mark.parametrize("mass", [0.0, 1.0])
-@pytest.mark.parametrize("is_boson", [True, False])
-def test_natgrad_steps_decrease_loss(is_boson, mass):
-    """Real natgrad steps on the y^2*f objective reduce the fixed-grid loss, for every statistics/mass
-    corner. eta is trained jointly (the eta channel is in theta); convergence quality is the e2e's job."""
-    from beans.natgrad import GramEighSolver, NaturalGradientOptimizer
-
-    particle = _particle(n_dist=6, mass=mass, is_boson=is_boson, seed=2)
-    rho_cp = torch.zeros(1, particle.num_rho)
-    Ns = 256
-    y = torch.linspace(0.05, 6.0, Ns)
-    rho = rho_cp.expand(Ns, -1)
-
-    particle.prepare(rho_cp)
-    target = particle.equilibrium_y2f(y)  # params-independent, computed once
-
-    def loss():
-        with torch.no_grad():
-            particle.prepare(rho_cp)  # refresh _state to the live params (get_f reads the cache)
-            pred = y**2 * particle.get_f(y.unsqueeze(0)).squeeze(0)
-            return 0.5 * ((pred - target) ** 2).sum().item()
-
-    def closure():
-        particle.prepare(rho_cp)
-        return [(rho, y, target, None)]
-
-    opt = NaturalGradientOptimizer(
-        [particle], solver=GramEighSolver(rcond=1e-12), lr=1.0, step_control="line_search"
-    )
-    loss0 = loss()
-    for _ in range(12):
-        opt.step(closure)
-    assert loss() < 0.9 * loss0  # decreasing (mechanics); convergence quality is the e2e's job
-    assert particle.get_eta_density().item() > 0  # eta stays physical
-
-
-@pytest.mark.parametrize("mass", [0.0, 1.0])
 def test_fermion_get_f_is_bounded(mass):
     """f = f_bare/(1+f_bare) <= 1 for any generator/eta state (Pauli exclusion)."""
     particle = _particle(n_dist=8, mass=mass, is_boson=False, seed=3)

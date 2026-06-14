@@ -1,13 +1,6 @@
 exp_type: detbal
 exp_name: detbal_debug
 
-bath:
- nu: 50
-
-loss:
- _target_: beans.loss.REINFORCEStudentTLoss
- nu: ${bath.nu}
-
 particles:
  _target_: torch.nn.ModuleList
  modules:

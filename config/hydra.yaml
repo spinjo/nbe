@@ -1,5 +1,4 @@
-# The settings below keep hydra from creating new directories, changing the working directory, or hijacking the configuration of the logger
-# See https://stackoverflow.com/questions/65104134/disable-file-output-of-hydra and https://github.com/facebookresearch/hydra/pull/1130
+# Keep hydra from creating dirs, changing the cwd, or hijacking logging.
 hydra:
   output_subdir: null
   run:

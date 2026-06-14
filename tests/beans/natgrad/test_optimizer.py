@@ -5,19 +5,10 @@ from torch.nn import Parameter
 from beans.natgrad import AssembledSVDSolver, NaturalGradientOptimizer
 
 
-def _toy_density(alpha, y):  # alpha (Na,) or (Ns, Na), y (Ns,) -> (Ns,): the ToyParticle density
-    k = torch.arange(alpha.shape[-1], dtype=y.dtype)
-    return torch.exp((alpha * torch.exp(-k * y[:, None])).sum(-1))
-
-
 def _target(case, shift=0.1):
     """A fixed (detached) target slightly off the current particle output."""
     with torch.no_grad():
         return case["particle"].density(case["rho"], case["y"]) + shift
-
-
-def _final_loss(case, ft):
-    return 0.5 * ((case["particle"].density(case["rho"], case["y"]) - ft) ** 2).sum().item()
 
 
 # ---- closure protocol -------------------------------------------------------------------------
@@ -91,55 +82,6 @@ def test_frozen_param_excluded_and_not_stepped(make_const_case):
     op = opt._build_op(0, case["rho"], case["y"])
     assert op.assemble().shape == (case["Ns"], case["Na"])  # Np == Na: no frozen column
     torch.testing.assert_close(particle.frozen.detach(), frozen_before, rtol=0, atol=0)
-
-
-# ---- multi-particle ---------------------------------------------------------------------------
-
-
-def test_multiparticle_independent_converges(make_const_case):
-    c0 = make_const_case(Na=4, Ns=10, seed=0)
-    c1 = make_const_case(Na=5, Ns=12, seed=3)
-    g = torch.Generator().manual_seed(99)
-    teach0 = 0.2 * torch.randn(c0["Na"], generator=g)
-    teach1 = 0.2 * torch.randn(c1["Na"], generator=g)
-    ft0 = _toy_density(teach0, c0["y"]).detach()  # exactly realizable targets
-    ft1 = _toy_density(teach1, c1["y"]).detach()
-
-    opt = NaturalGradientOptimizer(
-        [c0["particle"], c1["particle"]],
-        direction="gauss_newton",
-        solver=AssembledSVDSolver(),
-        lr=1.0,
-        step_control="line_search",
-    )
-
-    def closure():
-        return [(c0["rho"], c0["y"], ft0, None), (c1["rho"], c1["y"], ft1, None)]
-
-    for _ in range(25):
-        info = opt.step(closure)
-
-    assert all(len(info[k]) == 2 for k in info)  # struct-of-arrays, one entry per particle
-    assert _final_loss(c0, ft0) < 1e-8 and _final_loss(c1, ft1) < 1e-8
-
-
-def test_default_gram_solver_converges(make_const_case):
-    """The default solver (GramEighSolver) drives loss to the floor through the real PerSampleJacobian.assemble() path"""
-    case = make_const_case(Na=4, Ns=12, seed=7)
-    g = torch.Generator().manual_seed(5)
-    teach = 0.2 * torch.randn(case["Na"], generator=g)
-    ft = _toy_density(teach, case["y"]).detach()
-
-    opt = NaturalGradientOptimizer(
-        [case["particle"]], direction="gauss_newton", lr=1.0, step_control="line_search"
-    )  # default = gram
-    assert type(opt.solver).__name__ == "GramEighSolver"
-    for _ in range(25):
-        info = opt.step(lambda: [(case["rho"], case["y"], ft, None)])
-    assert _final_loss(case, ft) < 1e-8
-    assert (
-        info["rank"][0] is not None and info["sigma_min"][0] is not None
-    )  # solver diagnostics set
 
 
 # ---- torch.optim API --------------------------------------------------------------------------

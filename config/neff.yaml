@@ -1,65 +1,71 @@
 exp_type: neff
 exp_name: neff_debug
 
-approach:
- boundary: minimal
- scale: 2
- sampling_factor: 2
-
-loss:
- _target_: beans.loss.REINFORCEStudentTLoss
- nu: 100
- detach_std: false
+model:
+ neutrino:
+  is_boson: false
+  mass: 0.0
+  mass0: ${model.me}
+  dofs: 2
+  temperature: 1.0
+ electron:
+  is_boson: false
+  mass: ${model.me}
+  mass0: ${model.me}
+  dofs: 4
+  temperature: 1.0
+ me: 0.5110                 # electron mass (also mass0, the x-clock reference scale)
+ GF: 1.1664e-11             # Fermi constant
+ mP: 1.221e22              # Planck mass
+ processes: self
 
 bath:
  _target_: experiments.neff.bath.NeffNoMixing
- normalize: true
- reinforce_outer: true
- mass0: ${bath.me}
- me: 0.5110
- mP: 1.221e22
- GF: 1.1664e-11
- sin2thetaW: 0.22305
- processes: self
- num_streams: 1
+ me: ${model.me}
+ GF: ${model.GF}
+ mP: ${model.mP}
+ mass0: ${model.me}
+ processes: ${model.processes}
 
-boundary:
- _target_: beans.loss.BoundaryLoss
- mdmm: true
- damping: 1.0
- std: 1e-2
- num_lambdas: null
+evolution:
+ logx0: -2.0
+ logx_max: 0.0
+ dlogx: 0.2
+ integrator: euler
+ step_control: fixed
+ dlogx_min: 0.02
+ dlogx_max: 0.5
+ shrink: 0.5
+ grow: 1.3
+ max_retries: 4
 
-neutrino:
- mass: 0.0
- mass0: ${bath.mass0}
- is_boson: false
- dofs: 2
+picard:
+ max_iters: 30
+ patience: 3
+ tol: 0.0
+ chi2_tol: 2.0
 
-electron:
- mass: ${bath.mass0}
- mass0: ${bath.mass0}
- dofs: 4
+collision:
+ nsamples: 1000
+ weighting: true
+ weight_rel_floor: 1e-3
 
-training:
- iterations: 50000
- batchsize: 100
- nsamples: 2000
- nsamples_y1: 1
+pretrain:
+ gate_tol: 0.02
+ gate_strict: true
 
 particles:
  _target_: torch.nn.ModuleList
- modules: []
+ modules:
+  - ${particle0}           # the neutrino, the only trained/marched species
 
 evaluation:
- fixed_x: true
- xdependence: true
- x_points: [1e-2, 1e-1, 0.5, 1, 2, 1e1, 1e2]
- xrange: [1e-6, 1e6, 200]
- nbatches: 100
+ grid_size: 1000
+ nsamples: 2000
+ x_points: null
 
 defaults:
- - learnedparticle@neutrino
- - equiparticle@electron
+ - learnedparticle@particle0        # the neutrino template
+ - equiparticle@electron_particle   # the electron equilibrium node (instantiated separately, not trained)
  - default
  - _self_

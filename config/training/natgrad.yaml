@@ -1,23 +1,23 @@
 mode: natgrad                # gd | natgrad
 
 lr: 1.0                      # full Gauss-Newton step at 1.0
-iterations: 1500            # natgrad needs ~1000 to reach the massless-boson floor (~7e-5); massive/fermion hit ~1e-11 by ~500. ~30-45s on a laptop GPU
-batchsize: 1000              # Ns: MC y-support points sampled from the learned particle each step
+iterations: 1500
+batchsize: 1000              # Ns: MC y-support points sampled each step
 nsamples: 1000               # per-validate() collision-diagnostic budget
 
 validate_interval: 100
 es_patience: 10
+es_min_delta: 0.0            # min relative val improvement to reset ES patience
 
 weight_decay: 0
 clip_grad_norm: null
 
-scheduler: null              # null | ReduceLROnPlateau | CosineAnnealingLR; off by default (lr=1.0 + line search)
+scheduler: null              # null | ReduceLROnPlateau | CosineAnnealingLR
 scheduler_scale: 1.0         # cosine: T_max = iterations * scale
 cosanneal_eta_min: 0         # cosine: floor lr
 plateau_factor: 0.5          # plateau: lr *= factor on a stalled val_loss
 plateau_patience: 5          # plateau: validations without val_loss improvement
 
-# NaturalGradientOptimizer knobs; see beans/natgrad/ docstrings for the full semantics.
 natgrad:
   direction: gauss_newton    # gauss_newton | gradient
   chunk_size: null           # caps the assemble() vmap tape; raise if Ns is large

@@ -1,328 +1,340 @@
+"""phi4 freeze-out plots. x = exp(logx) is the freeze-out clock; z = y/T_0."""
+
+import math
+
 import matplotlib.pyplot as plt
 import numpy as np
-import torch
 from matplotlib.backends.backend_pdf import PdfPages
+from matplotlib.colors import LogNorm
 
 from experiments.plots import plot_training_metric
 
+_YREF = [1e0, 1e-2, 1e-4, 1e-6]  # grid lines on the log error panels
+_FEATURE_LABELS = {
+    "gain_over_h": r"$\langle \Gamma_+ / H \rangle$ (gain)",
+    "loss_over_h": r"$\langle \Gamma_- / H \rangle$ (loss)",
+    "coll_over_h": r"$\langle |C / H| \rangle$ (net)",
+    "n": r"$n$ (learned)",
+    "n_eq": r"$n_\mathrm{eq}$",
+    "n_over_n_eq": r"$n / n_\mathrm{eq}$",
+    "eta_density": r"$\eta$ density",
+    "energy_density": r"energy density",
+    "pressure_density": r"pressure density",
+    "m_over_T": r"$m_\mathrm{eff} / T$",
+    "temperature": r"$T_\mathrm{fit}$",
+    "chem_potential": r"$\mu_\mathrm{fit}$",
+    "hubble": r"$H$ (Hubble)",
+}
+_LOGY_FEATURES = {
+    "gain_over_h",
+    "loss_over_h",
+    "coll_over_h",
+    "n",
+    "n_eq",
+    "eta_density",
+    "energy_density",
+    "pressure_density",
+    "hubble",
+}
+
 
 def plotter(cfg, plot_path, plot_dict):
-    if cfg.train:
-        filename = f"{plot_path}/training.pdf"
-        with PdfPages(filename) as file:
-            plot_training_metric(
-                file=file,
-                metrics=[plot_dict["train_loss"], plot_dict["val_loss"]],
-                metric_label="Loss",
-                labels=["train", "val"],
-                rightmetric=plot_dict["train_lr"],
-                rightlabel="Learning rate",
-            )
-            plot_training_metric(
-                file=file,
-                metrics=[plot_dict["grad_norm"]],
-                metric_label="Gradient norm",
-                logy=True,
-            )
-            plot_training_metric(
-                file=file,
-                metrics=[plot_dict["train_loss_grad"]],
-                metric_label="Loss_grad",
-                labels=["train"],
-                rightmetric=plot_dict["train_lr"],
-                rightlabel="Learning rate",
-            )
-            for key in plot_dict["train_metrics"].keys():
-                plot_training_metric(
-                    file=file,
-                    metrics=[plot_dict["train_metrics"][key], plot_dict["val_metrics"][key]],
-                    metric_label=key,
-                    labels=["train", "val"],
-                    logy=key
-                    in [
-                        "loss_nll",
-                        "loss_boundary_mse",
-                        "Delta_abs",
-                        "std",
-                        "absdev_eta_density",
-                        "absdev_number_density",
-                        "absdev_pressure_density",
-                        "absdev_energy_density",
-                        "t_sq",
-                        "n_y1sampling-wins_min",
-                        "n_y1sampling-wins_max",
-                    ],
-                )
+    if cfg.train and plot_dict.get("train_loss"):
+        _plot_pretraining(plot_path, plot_dict)
+    if any(plot_dict.get("march_history") or []):
+        _plot_stepping(plot_path, plot_dict)
+    if plot_dict.get("setpoints"):
+        _plot_setpoints(plot_path, plot_dict)
+    if plot_dict.get("eval_x"):
+        _plot_xdependence(plot_path, plot_dict)
 
-    if cfg.evaluate and cfg.evaluation.fixed_x:
-        filename = f"{plot_path}/distribution.pdf"
-        with PdfPages(filename) as file:
-            for key, vals in plot_dict["fixed_x"].items():
-                z, f_learned, f_true = vals["z"], vals["f_learned"], vals["f_true"]
 
-                fig, axs = plt.subplots(
-                    3,
-                    1,
-                    figsize=(5, 5),
-                    sharex=True,
-                    gridspec_kw={"height_ratios": [3, 1, 1], "hspace": 0.00},
-                )
-                ax1, ax2, ax3 = axs
-                ax1.plot(z, f_learned, "r-", label="learned")
-                ax1.plot(z, f_true, "k--", label="true")
-                ax1.set_ylabel(r"$f(y)$")
+def _plot_pretraining(plot_path, plot_dict):
+    with PdfPages(f"{plot_path}/pretraining.pdf") as file:
+        plot_training_metric(
+            file=file,
+            metrics=[plot_dict["train_loss"], plot_dict["val_loss"]],
+            metric_label="Pretrain loss",
+            labels=["train", "val"],
+            rightmetric=plot_dict["train_lr"],
+            rightlabel="Learning rate",
+            logy=True,
+        )
+        for key, vals in plot_dict.get("train_metrics", {}).items():
+            if len(vals):
+                plot_training_metric(file=file, metrics=[vals], metric_label=key, labels=[key])
+
+
+# --- stepping: per-ODE-step Picard convergence -----------------------------------------------------
+
+# (key, ylabel, log-y, optional horizontal reference); redchi2 is the stop criterion
+_STEP_METRICS = [
+    ("redchi2", r"reduced $\chi^2$", True, 1.0),
+    ("loss", "fit loss", True, None),
+    ("grad_norm", "natgrad step length", True, None),
+    ("step_scale", "line-search step scale", False, None),
+    ("sigma_min", r"$\sigma_\mathrm{min}$", True, None),
+    ("sigma_max", r"$\sigma_\mathrm{max}$", True, None),
+    ("rank", "solver rank", False, None),
+]
+
+
+def _plot_stepping(plot_path, plot_dict):
+    # one page per metric, one line per committed x-step (x-axis = Picard iteration), colored by x
+    steps = [
+        (math.exp(lx), h)
+        for lx, h in zip(plot_dict["march_logx"], plot_dict["march_history"], strict=True)
+        if h
+    ]
+    if not steps:
+        return
+    xs = [x for x, _ in steps]
+    norm = LogNorm(vmin=min(xs), vmax=max(xs)) if max(xs) > min(xs) > 0 else None
+    cmap = plt.get_cmap("viridis")
+
+    def color(x):
+        return cmap(norm(x)) if norm else cmap(0.5)
+
+    with PdfPages(f"{plot_path}/stepping.pdf") as file:
+        for key, label, logy, hline in _STEP_METRICS:
+            series = [
+                (x, [(e["iter"], e[key]) for e in h if e.get(key) is not None]) for x, h in steps
+            ]
+            series = [(x, pts) for x, pts in series if pts]
+            if not series:
+                continue
+            fig, ax = plt.subplots()
+            if logy:
+                ax.set_yscale("log")
+            for x, pts in series:
+                ax.plot([i for i, _ in pts], [v for _, v in pts], "-o", ms=3, color=color(x))
+            if hline is not None:
+                ax.axhline(hline, color="k", ls="--", lw=0.5)
+            ax.set_xlabel("Picard iteration")
+            ax.set_ylabel(label)
+            if norm:
+                sm = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
+                sm.set_array([])
+                fig.colorbar(sm, ax=ax, label=r"$x$ (freeze-out clock)")
+            fig.savefig(file, format="pdf", bbox_inches="tight")
+            plt.close()
+
+
+# --- setpoint distributions ------------------------------------------------------------------------
+
+
+def _iter_setpoints(plot_dict):
+    # yields (x, ip, vals); ip is None for the single-species case
+    sp = plot_dict["setpoints"]
+    if plot_dict.get("multi"):
+        for x, per_species in sorted(sp.items()):
+            for ip, vals in sorted(per_species.items()):
+                yield x, ip, vals
+    else:
+        for x, vals in sorted(sp.items()):
+            yield x, None, vals
+
+
+def _label(x, ip):
+    return f"x = {x:.2e}" if ip is None else f"x = {x:.2e}, $p_{ip}$"
+
+
+def _plot_setpoints(plot_path, plot_dict):
+    multi = plot_dict.get("multi", False)
+    _plot_three_panel(plot_path, plot_dict, "distribution", "f_learned", "f_true", _F_LABELS)
+    _plot_three_panel(plot_path, plot_dict, "density", "prob_learned", "prob_true", _P_LABELS)
+    if multi:
+        _plot_phi(plot_path, plot_dict, form="log", filename="phi_fit")
+    else:
+        _plot_mixture(plot_path, plot_dict)
+        _plot_phi(plot_path, plot_dict, form="linear", filename="phi_check_linear")
+        _plot_phi(plot_path, plot_dict, form="log", filename="phi_check_log")
+
+
+_F_LABELS = (
+    r"$f(y)$",
+    r"$|f_\mathrm{NN} - f_\mathrm{equi}|$",
+    r"$|f_\mathrm{NN}/f_\mathrm{equi}-1|$",
+)
+_P_LABELS = (
+    r"$p(y)$",
+    r"$|p_\mathrm{NN} - p_\mathrm{equi}|$",
+    r"$|p_\mathrm{NN}/p_\mathrm{equi}-1|$",
+)
+
+
+def _plot_three_panel(plot_path, plot_dict, name, learned_key, true_key, labels):
+    # learned vs true (top), |diff| and |ratio-1| on log axes (bottom two)
+    ylabel, diff_label, ratio_label = labels
+    fix_ylim = name == "density"  # p(y) is O(1); f(y) spans decades
+    with PdfPages(f"{plot_path}/{name}.pdf") as file:
+        for x, ip, vals in _iter_setpoints(plot_dict):
+            z = np.asarray(vals["z"])
+            learned, true = np.asarray(vals[learned_key]), np.asarray(vals[true_key])
+            fig, axs = plt.subplots(
+                3,
+                1,
+                figsize=(5, 5),
+                sharex=True,
+                gridspec_kw={"height_ratios": [3, 1, 1], "hspace": 0.0},
+            )
+            ax1, ax2, ax3 = axs
+            ax1.plot(z, learned, "r-", label="learned")
+            ax1.plot(z, true, "k--", label="true")
+            ax1.set_ylabel(ylabel)
+            if fix_ylim:
+                ax1.set_ylim(-0.05, float(true.max()) * 1.1)
+            ax1.legend(frameon=False, loc=3)
+            ax1.text(0.95, 0.95, _label(x, ip), transform=ax1.transAxes, ha="right", va="top")
+
+            with np.errstate(divide="ignore", invalid="ignore"):
+                diff = np.abs(learned - true)
+                ratio = np.abs(learned / true - 1)
+            for ax, vy, lab in [(ax2, diff, diff_label), (ax3, ratio, ratio_label)]:
+                ax.set_yscale("log")
+                ax.plot(z, vy, "r-")
+                ax.set_ylabel(lab)
+                ax.set_yticks(_YREF)
+                for yv in _YREF:
+                    ax.axhline(yv, color="k", ls="--", lw=0.5)
+                ax.set_ylim(1e-7, 1e1)
+            ax3.set_xscale("log")
+            ax3.set_xlabel(r"$z = y/T_0$")
+            fig.savefig(file, format="pdf")
+            plt.close()
+
+
+def _plot_mixture(plot_path, plot_dict):
+    # gamma-mixture components in (alpha, lambda) space, marker area ~ mixture weight
+    with PdfPages(f"{plot_path}/mixture.pdf") as file:
+        for x, ip, vals in _iter_setpoints(plot_dict):
+            sizes = vals["n_dist"] * np.asarray(vals["weights"])
+            fig, ax = plt.subplots(1, 1, figsize=(5, 4))
+            ax.scatter(
+                np.asarray(vals["conc"]),
+                np.asarray(vals["rate"]),
+                s=sizes,
+                c="r",
+                alpha=0.5,
+                label=r"$\gamma(z|\alpha, \lambda)$ terms",
+            )
+            ax.set_xlabel(r"$\alpha$")
+            ax.set_ylabel(r"$\lambda$")
+            ax.set_xlim(0, 5)
+            ax.set_ylim(0, 5)
+            ax.grid()
+            ax.legend(frameon=False, loc=2)
+            ax.text(0.95, 0.95, _label(x, ip), transform=ax.transAxes, ha="right", va="top")
+            fig.savefig(file, format="pdf")
+            plt.close()
+
+
+def _plot_phi(plot_path, plot_dict, *, form, filename):
+    # Phi = (E+mu)/T vs E with the recovered straight-line fit
+    key = f"{form}_fit"
+    with PdfPages(f"{plot_path}/{filename}.pdf") as file:
+        for x, ip, vals in _iter_setpoints(plot_dict):
+            fit = vals[key]
+            E = np.asarray(fit["energy_rel"])
+            Phi, Phi_fit = np.asarray(fit["Phi_learned"]), np.asarray(fit["Phi_fit"])
+            fig, axs = plt.subplots(
+                3,
+                1,
+                figsize=(5, 5),
+                sharex=True,
+                gridspec_kw={"height_ratios": [3, 1, 1], "hspace": 0.0},
+            )
+            ax1, ax2, ax3 = axs
+            if form == "log":
+                ax1.set_xscale("log")
                 ax1.set_yscale("log")
-                ax1.legend(frameon=False, loc=3)
-                ax1.text(
-                    0.95,
-                    0.95,
-                    key,
-                    transform=ax1.transAxes,
-                    ha="right",
-                    va="top",
-                )
+                ax1.plot(E, np.abs(Phi), "r-", label="learned")
+                ax1.plot(E, np.abs(Phi_fit), "k--", label="fit")
+            else:
+                ax1.plot(E, Phi, "r-", label="learned")
+                ax1.plot(E, Phi_fit, "k--", label="fit")
+            ax1.set_ylabel(r"$\Phi = -\log \frac{f}{1\pm f} = \frac{E + \mu}{T}$")
+            ax1.legend(frameon=False, loc=4)
+            ax1.text(0.95, 0.95, _label(x, ip), transform=ax1.transAxes, ha="right", va="top")
+            ax1.text(
+                0.05,
+                0.95,
+                rf"$T$ = {fit['temperature']:>10.4e}"
+                "\n"
+                rf"$\mu$ = {fit['chem_potential']:>10.4e}"
+                "\n"
+                rf"$\Delta_\Phi$ = {fit['wrmse']:>10.4e}",
+                transform=ax1.transAxes,
+                ha="left",
+                va="top",
+            )
 
-                diff = (f_learned - f_true).abs()
-                ax2.set_yscale("log")
-                ax2.plot(z, diff, "r-")
-                ax2.plot(z, z * 0, "k--")
-                ax2.set_ylabel(r"$|f_\mathrm{NN} - f_\mathrm{equi}|$")
-                yvals = [1e0, 1e-2, 1e-4, 1e-6]
-                ax2.set_yticks(yvals)
-                for yval in yvals:
-                    ax2.plot(z, z * 0 + yval, "k--", lw=0.5)
-                ax2.set_ylim(1e-7, 1e1)
+            diff = np.abs(Phi - Phi_fit)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                rel = np.abs(diff / Phi)
+            for ax, vy, lab in [
+                (ax2, diff, r"$|\Phi_\mathrm{NN}-\Phi_\mathrm{fit}|$"),
+                (ax3, rel, r"$\frac{|\Phi_\mathrm{NN}-\Phi_\mathrm{fit}|}{|\Phi_\mathrm{NN}|}$"),
+            ]:
+                ax.set_yscale("log")
+                ax.plot(E, vy, "r-")
+                ax.set_ylabel(lab)
+                ax.set_yticks(_YREF)
+                for yv in _YREF:
+                    ax.axhline(yv, color="k", ls="--", lw=0.5)
+                ax.set_ylim(1e-7, 1e1)
+            if form == "log":
+                ax3.set_xscale("log")
+            ax3.set_xlabel(r"$E/T_0$")
+            fig.savefig(file, format="pdf")
+            plt.close()
 
-                ratio = f_learned / f_true
-                ax3.set_yscale("log")
-                ax3.plot(z, torch.abs(ratio - 1), "r-")
-                ax3.set_ylabel(r"$|f_\mathrm{NN}/f_\mathrm{equi}-1|$")
-                yvals = [1e0, 1e-2, 1e-4, 1e-6]
-                ax3.set_yticks(yvals)
-                for yval in yvals:
-                    ax3.plot(z, z * 0 + yval, "k--", lw=0.5)
-                ax3.set_ylim(1e-7, 1e1)
-                ax3.set_xlim(z.min(), z.max())
 
-                ax3.set_xlabel(r"$z = y/T_0$")
-                fig.savefig(file, format="pdf")
-                plt.close()
+# --- xdependence: feature-vs-x evolution -----------------------------------------------------------
 
-        filename = f"{plot_path}/density.pdf"
-        with PdfPages(filename) as file:
-            for key, vals in plot_dict["fixed_x"].items():
-                z, prob_learned, prob_true = vals["z"], vals["prob_learned"], vals["prob_true"]
 
-                fig, axs = plt.subplots(
-                    3,
-                    1,
-                    figsize=(5, 5),
-                    sharex=True,
-                    gridspec_kw={"height_ratios": [3, 1, 1], "hspace": 0.00},
-                )
-                ax1, ax2, ax3 = axs
-                ax1.plot(z, prob_learned, "r-", label="learned")
-                ax1.plot(z, prob_true, "k--", label="true")
-                ax1.set_ylabel(r"$p(y)$")
-                ax1.set_ylim(-0.05, prob_true.max() * 1.1)
-                ax1.legend(frameon=False, loc=3)
-                ax1.text(
-                    0.95,
-                    0.95,
-                    key,
-                    transform=ax1.transAxes,
-                    ha="right",
-                    va="top",
-                )
-                ax1.set_ylim(0, ax1.get_ylim()[1])
-
-                diff = (prob_learned - prob_true).abs()
-                ax2.set_yscale("log")
-                ax2.plot(z, diff, "r-")
-                ax2.plot(z, z * 0, "k--")
-                ax2.set_ylabel(r"$|p_\mathrm{NN} - p_\mathrm{equi}|$")
-                yvals = [1e0, 1e-2, 1e-4, 1e-6]
-                ax2.set_yticks(yvals)
-                for yval in yvals:
-                    ax2.plot(z, z * 0 + yval, "k--", lw=0.5)
-                ax2.set_ylim(1e-7, 1e1)
-
-                ratio = prob_learned / prob_true
-                ax3.set_yscale("log")
-                ax3.plot(z, torch.abs(ratio - 1), "r-")
-                ax3.set_ylabel(r"$|p_\mathrm{NN}/p_\mathrm{equi}-1|$")
-                yvals = [1e0, 1e-2, 1e-4, 1e-6]
-                ax3.set_yticks(yvals)
-                for yval in yvals:
-                    ax3.plot(z, z * 0 + yval, "k--", lw=0.5)
-                ax3.set_ylim(1e-7, 1e1)
-                ax3.set_xlim(z.min(), z.max())
-
-                ax3.set_xlabel(r"$z = y/T_0$")
-                fig.savefig(file, format="pdf")
-                plt.close()
-
-        filename = f"{plot_path}/mixture.pdf"
-        if not cfg.model.equilibrium:
-            with PdfPages(filename) as file:
-                for key, vals in plot_dict["fixed_x"].items():
-                    z = vals["z"]
-                    weights = cfg.particle0.generator_kwargs.n_dist * vals["weights"]
-
-                    fig, ax = plt.subplots(1, 1, figsize=(5, 4))
-                    ax.set_xscale("log")
-                    ax.set_yscale("log")
-                    ax.set_xlim(1e0, 1e3)
-                    ax.set_ylim(1e-2, 1e2)
-                    ax.scatter(
-                        vals["conc"],
-                        vals["rate"],
-                        s=weights,
-                        c="r",
-                        alpha=0.5,
-                        label=r"$\gamma (z|\alpha,\lambda)$ terms",
-                    )
-                    ax.set_xlabel(r"$\alpha$")
-                    ax.set_ylabel(r"$\lambda$")
-                    ax.legend(frameon=False, loc=2)
-                    ax.grid()
-                    ax.text(
-                        0.95,
-                        0.95,
-                        key,
-                        transform=ax.transAxes,
-                        ha="right",
-                        va="top",
-                    )
-                    plt.savefig(file, format="pdf")
-                    plt.close()
-
-        filename = f"{plot_path}/phi_fit.pdf"
-        with PdfPages(filename) as file:
-            for key, vals in plot_dict["fixed_x"].items():
-                energy_rel = vals["fit"]["energy_rel"]
-                Phi_fit = vals["fit"]["Phi_fit"]
-                Phi_learned = vals["fit"]["Phi_learned"]
-                temperature = vals["fit"]["temperature"]
-                chem_potential = vals["fit"]["chem_potential"]
-                wrmse = vals["fit"]["wrmse"]
-                m_over_T = vals["m_over_T"]
-                energy_rel -= m_over_T
-
-                fig, axs = plt.subplots(
-                    3,
-                    1,
-                    figsize=(5, 5),
-                    sharex=True,
-                    gridspec_kw={"height_ratios": [3, 1, 1], "hspace": 0.00},
-                )
-                ax1, ax2, ax3 = axs
-                ax1.plot(energy_rel, Phi_learned, "r-", label="learned")
-                ax1.plot(energy_rel, Phi_fit, "k--", label="fit")
-                ax1.set_ylabel(r"$\Phi = -\log \frac{f}{1\pm f} = \frac{E + \mu}{T}$")
-                ax1.legend(frameon=False, loc=4)
-                ax1.text(
-                    0.95,
-                    0.95,
-                    key,
-                    transform=ax1.transAxes,
-                    ha="right",
-                    va="top",
-                )
-                ax1.text(
-                    0.05,
-                    0.95,
-                    rf"$T$ = {temperature:>10.4e}"
-                    "\n"
-                    rf"$\mu$ = {chem_potential:>10.4e}"
-                    "\n"
-                    rf"$\Delta_\Phi$ = {wrmse:>10.4e}",
-                    transform=ax1.transAxes,
-                    ha="left",
-                    va="top",
-                )
-
-                diff = Phi_learned - Phi_fit
-                ax2.set_yscale("log")
-                ax2.plot(energy_rel, diff.abs(), "r-")
-                ax2.set_ylabel(r"$|\Phi_\mathrm{NN}-\Phi_\mathrm{fit}|$")
-                yvals = [1e0, 1e-2, 1e-4, 1e-6]
-                ax2.set_yticks(yvals)
-                for yval in yvals:
-                    ax2.plot(energy_rel, energy_rel * 0 + yval, "k--", lw=0.5)
-                ax2.set_ylim(1e-7, 1e1)
-
-                ratio = diff / Phi_learned
-                ax3.set_yscale("log")
-                ax3.plot(energy_rel, ratio.abs(), "r-")
-                ax3.set_ylabel(r"$\frac{|\Phi_\mathrm{NN}-\Phi_\mathrm{fit}|}{|\Phi_\mathrm{NN}|}$")
-                ax3.set_xlabel(r"$(E-m)/T_0$")
-                yvals = [1e0, 1e-2, 1e-4, 1e-6]
-                ax3.set_yticks(yvals)
-                for yval in yvals:
-                    ax3.plot(energy_rel, energy_rel * 0 + yval, "k--", lw=0.5)
-                ax3.set_ylim(1e-7, 1e1)
-                ax3.set_xlim(energy_rel.min(), energy_rel.max())
-
-                fig.savefig(file, format="pdf")
-                plt.close()
-
-    if cfg.evaluate and cfg.evaluation.xdependence:
-        filename = f"{plot_path}/xdependence.pdf"
-        with PdfPages(filename) as file:
-            vals = plot_dict["xdependence"]
-            x = vals["x"]
-            xvals = plot_dict["x_many"]
-            bins = np.geomspace(cfg.evaluation.xrange[0], cfg.evaluation.xrange[1], 50)
-            counts, edges = np.histogram(xvals, bins=bins)
-            log_widths = np.diff(np.log(edges))
-            heights = counts / (counts.sum() * log_widths)
-
-            for key, val in vals.items():
-                val = val.squeeze(dim=-1) if len(val.shape) == 3 else val
-
-                if key == "x":
+def _plot_xdependence(plot_path, plot_dict):
+    # one page per feature vs x; a "std" entry draws a +/- std band, phi4_n one line per species
+    x = plot_dict["eval_x"]
+    xd = plot_dict.get("xdependence")
+    if not x or not xd:
+        return
+    multi = plot_dict.get("multi", False)
+    series = xd if multi else [xd]
+    names = [n for n in _FEATURE_LABELS if any(n in feats for feats in series)]
+    cmap = plt.get_cmap("tab10")
+    xa = np.asarray(x)
+    with PdfPages(f"{plot_path}/xdependence.pdf") as file:
+        for name in names:
+            fig, ax = plt.subplots()
+            ax.set_xscale("log")
+            logy = name in _LOGY_FEATURES
+            if logy:
+                ax.set_yscale("log")
+            bands = []  # deferred so the mean lines alone drive the autoscale
+            for ip, feats in enumerate(series):
+                feat = feats.get(name)
+                if not feat:
                     continue
-
-                fig, ax = plt.subplots()
-                ax.set_xscale("log")
-                if key not in [
-                    "Delta",
-                    "C",
-                    "C/H",
-                    "fluid_LHS",
-                    "fluid_RHS",
-                    "C/Gamma_pls",
-                    "C/Gamma_mns",
-                    "df_dlogx",
-                    "chem_potential",
-                ]:
-                    ax.set_yscale("log")
-
-                axr = ax.twinx()
-                axr.bar(
-                    edges[:-1], heights, width=np.diff(edges), align="edge", alpha=0.2, color="r"
-                )
-
-                if key in ["C/H abs", "Gamma_pls/H", "Gamma_mns/H", "Delta_abs"]:
-                    ax.plot(x, x * 0 + 1, "k--")
-
-                if len(val.shape) == 1:
-                    ax.plot(x, val)
-                else:
-                    lower, mid, upper = torch.quantile(
-                        val, torch.tensor([0.1, 0.5, 0.9]).cpu(), dim=0
-                    )
-                    ax.plot(x, mid)
-                    ax.fill_between(x, lower, upper, alpha=0.2)
-
-                ax.set_xlabel(r"$x$")
-                ax.set_ylabel(key)
-                ax.set_xlim(cfg.evaluation.xrange[:2])
-                fig.savefig(file, format="pdf", bbox_inches="tight")
-                plt.close()
-
-
-def get_z_test(m_over_T, zmin=1e-5, zmax=10):
-    zmax = (2 * zmax * m_over_T + zmax**2) ** 0.5
-    return torch.linspace(zmin, zmax, 10000)
+                color = cmap(ip) if multi else cmap(0)
+                label = rf"$p_{ip}$" if multi else None
+                mean = np.asarray(feat["mean"], dtype=float)
+                ax.plot(xa, mean, "-", color=color, label=label)
+                std = feat.get("std")
+                if std is not None:
+                    lower = mean - np.asarray(std, dtype=float)
+                    if logy:  # mean-std can dip <= 0 near equilibrium
+                        lower = np.maximum(lower, np.finfo(float).tiny)
+                    bands.append((lower, mean + np.asarray(std, dtype=float), color))
+            ylim = ax.get_ylim()  # lock to the mean lines, not the wide MC band
+            for lower, upper, color in bands:
+                ax.fill_between(xa, lower, upper, color=color, alpha=0.2, lw=0)
+            ax.set_ylim(ylim)
+            if name == "n_over_n_eq":
+                ax.axhline(1.0, color="k", ls="--", lw=0.5)
+            ax.set_xlabel(r"$x$ (freeze-out clock)")
+            ax.set_ylabel(_FEATURE_LABELS[name])
+            if multi:
+                ax.legend(frameon=False, fontsize=7)
+            fig.savefig(file, format="pdf", bbox_inches="tight")
+            plt.close()

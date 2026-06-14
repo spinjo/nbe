@@ -1,464 +1,282 @@
-"""Experiment without time evolution."""
+"""phi4 freeze-out experiment: pretrain equilibrium y^2*f at x0, then march in logx via ODEStepper."""
 
-import json
 import math
 import os
 
 import torch
 from hydra.utils import instantiate
 
-from beans.xsampler import Deterministic, LogNormal
+from beans.ode import AdaptiveStep, EulerTarget, FixedStep, ODEStepper, ParameterTrajectory
+from beans.pretrain import equilibrium_pretrain_closure
 from experiments.base_experiment import BaseExperiment
+from experiments.detbal.plots import get_z_test
 from experiments.logger import LOGGER
-from experiments.phi4.plots import get_z_test, plotter
-from experiments.utils import (
-    fit_temperature_chem_potential,
-    least_squares_linear_fit,
-    trapezoidal_weights,
+from experiments.phi4.eval_utils import (
+    collision_breakdown_features,
+    record_feature,
+    restore_fn,
+    setpoint_logxs,
+    setpoint_vals,
+    xdependence_point,
 )
+from experiments.phi4.plots import plotter
 
 
 class Phi4SingleExperiment(BaseExperiment):
     def init_physics_pre(self):
-        assert self.cfg.approach.mode in ["boltzmann", "detbal", "detbal2"], (
-            f"Unknown mode: {self.cfg.approach.mode}"
-        )
-
-        if self.cfg.model.equilibrium:
-            self.cfg.particle1.learn_temperature = True
-            self.cfg.particles.modules[0] = self.cfg.particle1
-
-        self.cfg.particles.modules[0].scale = self.cfg.approach.scale
-        self.cfg.particles.modules[0].mass = self.cfg.model.mass
-        self.cfg.particles.modules[0].mass0 = self.cfg.model.mass0
-        self.cfg.particles.modules[0].dofs = self.cfg.model.dofs
-        self.cfg.particles.modules[0].temperature = self.cfg.model.temperature
-        self.cfg.particles.modules[0].is_boson = self.cfg.model.is_boson
+        m = self.cfg.model
+        p0 = self.cfg.particles.modules[0]
+        p0.is_boson = m.is_boson
+        p0.mass = m.mass
+        p0.mass0 = m.mass0
+        p0.dofs = m.dofs
+        p0.temperature = m.temperature
 
     def init_physics_post(self):
-        self.xsampler = LogNormal(
-            x0=self.cfg.model.mass0,
-            s=self.cfg.approach.scale * self.cfg.approach.sampling_factor,
-            device=self.device,
-        )
-        self.xsampler_boundary = Deterministic(x0=0.0, device=self.device)
-
-        self.bath = instantiate(self.cfg.bath, particles=self.particles, use_gpu=self.cfg.gpus != 0)
-
-        self.loss_fn = instantiate(self.cfg.loss)
-
-        if self.cfg.approach.boundary == "minimal":
-            num_lambdas = 3
-        elif self.cfg.approach.boundary == "naive":
-            num_lambdas = 1
-        else:
-            num_lambdas = 0
-        self.boundary_fn = instantiate(self.cfg.boundary, num_lambdas=num_lambdas)
-
-    def _init_optimizer(self, param_groups=None):
-        param_groups = [{"params": self.particles.parameters(), "lr": self.cfg.training.lr}]
-
-        if self.cfg.boundary.mdmm:
-            param_groups.append(
-                {
-                    "params": [self.boundary_fn.lambdas],
-                    "lr": -self.cfg.training.lr * self.cfg.training.mdmm_lr_multiplier,
-                }
-            )
-
-        super()._init_optimizer(param_groups)
-
-    def batch_loss(self):
-        x = self.xsampler.sample((self.cfg.training.batchsize,))
-        self.bath.fill_cache(x)
-
-        x_boundary = (
-            self.xsampler_boundary.sample((1,)) if self.cfg.approach.mode == "boltzmann" else x
-        )
-        self.bath.fill_cache(x_boundary, cache="boundary")
-
-        integrand, logprob_inner, logprob_outer, _, _ = self.bath.get_violation(
-            mode=self.cfg.approach.mode,
-            nsamples=self.cfg.training.nsamples,
-            nsamples_y1=self.cfg.training.nsamples_y1,
-        )
-        loss_main, diagnostics = self.loss_fn(
-            integrand, logprob_inner=logprob_inner, logprob_outer=logprob_outer
-        )
-
-        if self.cfg.approach.boundary == "minimal":
-            penalties = self.bath.get_boundary_condition_minimal(cache="boundary")
-            loss_boundary, loss_boundary_mse = self.boundary_fn(penalties)
-        elif self.cfg.approach.boundary == "naive":
-            penalties = self.bath.get_boundary_condition_naive(
-                nsamples=self.cfg.training.nsamples, cache="boundary"
-            )
-            loss_boundary, loss_boundary_mse = self.boundary_fn(penalties)
-        else:
-            loss_boundary = torch.tensor(0.0, device=self.device, dtype=self.dtype)
-            loss_boundary_mse = loss_boundary
-
-        # loss (good gradients, to be used in backprop) vs loss_nll (interpretable, nicely goes down)
-        loss = loss_main + loss_boundary
-        loss_simple = diagnostics["loss_nll"] + loss_boundary_mse
-
         particle = self.particles[0]
-        eta_density = (
-            particle.get_eta_density(cache="boundary")
-            - particle.eta_density_boundary(cache="boundary")
-        ) / particle.eta_density_boundary(cache="boundary")
-        energy_density = (
-            particle.get_energy_density(cache="boundary")
-            - particle.energy_density_boundary(cache="boundary")
-        ) / particle.energy_density_boundary(cache="boundary")
-        pressure_density = (
-            particle.get_pressure_density(cache="boundary")
-            - particle.pressure_density_boundary(cache="boundary")
-        ) / particle.pressure_density_boundary(cache="boundary")
-        number_density = (
-            particle.get_number_density(cache="boundary")
-            - particle.number_density_boundary(cache="boundary")
-        ) / particle.number_density_boundary(cache="boundary")
-        metrics = {
-            "absdev_eta_density": eta_density.abs().mean(),
-            "absdev_energy_density": energy_density.abs().mean(),
-            "absdev_pressure_density": pressure_density.abs().mean(),
-            "absdev_number_density": number_density.abs().mean(),
-            "eta_density": particle.get_eta_density(cache="boundary").mean(),
-            "energy_density": particle.get_energy_density(cache="boundary").mean(),
-            "pressure_density": particle.get_pressure_density(cache="boundary").mean(),
-            "number_density": particle.get_number_density(cache="boundary").mean(),
-            "loss_main": loss_main,
-            "loss_simple": loss_simple,
-            "loss_nll": diagnostics["loss_nll"],
-            "loss_reinforce_outer": diagnostics["loss_reinforce_outer"],
-            "loss_reinforce_inner": diagnostics["loss_reinforce_inner"],
-            "loss_boundary": loss_boundary,
-            "loss_boundary_mse": loss_boundary_mse,
-            "Delta": diagnostics["Delta"].mean(),
-            "Delta_abs": diagnostics["Delta"].mean().abs(),
-            "t_sq": diagnostics["t_sq"].mean(),
-        }
-        if self.cfg.training.nsamples_y1 > 1:
-            metrics["n_y1sampling-wins_min"] = diagnostics["ncrit"].min()
-            metrics["n_y1sampling-wins_max"] = diagnostics["ncrit"].max()
-        for i in range(len(self.boundary_fn.lambdas)):
-            metrics[f"lambda_{i}"] = self.boundary_fn.lambdas[i]
-        std = diagnostics["std"]
-        if std is not None:
-            metrics["std"] = std.mean()
-        self.bath.clear_cache()
-        return loss, loss_simple, metrics
+        self.bath = instantiate(self.cfg.bath, particles=self.particles, use_gpu=self.cfg.gpus != 0)
+        self.rho0 = torch.zeros(1, particle.num_rho, device=self.device)
 
+        # ODEStepper needs self.optimizer, so it is built in _march()
+        self.trajectory = ParameterTrajectory(particle)
+        self.target_builder = self._make_target_builder()
+        self.controller = self._make_controller()
+        T = particle.temperature
+        self.val_grid = get_z_test(self.cfg.evaluation.grid_size).to(self.device) * T
+        self.logx0 = self._resolve_logx0()
+        self.logx_max = float(self.cfg.evolution.logx_max)
+
+        self.march_logx, self.march_val, self.march_iters = [], [], []
+        self.march_converged, self.march_n, self.march_n_eq = [], [], []
+        self.march_history = []
+        self.eval_x, self.xdependence = [], {}
+
+    def _resolve_logx0(self):
+        # Pick logx0 so the boundary relativisticness m(x0)/T = exp(logx0)*mass/(mass0*T) <= mT0_target.
+        # Massless (m/T=0) or null target -> literal logx0.
+        ev, m = self.cfg.evolution, self.cfg.model
+        mT0 = ev.get("mT0_target", None)
+        if mT0 is None or float(m.mass) == 0.0:
+            return float(ev.logx0)
+        logx0 = math.log(float(mT0) * float(m.mass0) * float(m.temperature) / float(m.mass))
+        LOGGER.info(
+            f"Resolved logx0={logx0:.3f} from mT0_target={float(mT0):.1e} "
+            f"(mass={float(m.mass)}, mass0={float(m.mass0)}, T={float(m.temperature)})"
+        )
+        return logx0
+
+    def _make_target_builder(self):
+        integrator = self.cfg.evolution.integrator
+        if integrator == "euler":
+            return EulerTarget()
+        raise NotImplementedError(f"integrator {integrator!r} not implemented (Euler only)")
+
+    def _make_controller(self):
+        ev = self.cfg.evolution
+        if ev.step_control == "fixed":
+            return FixedStep(ev.dlogx)
+        if ev.step_control == "adaptive":
+            return AdaptiveStep(
+                ev.dlogx,
+                dlogx_min=ev.dlogx_min,
+                dlogx_max=ev.dlogx_max,
+                shrink=ev.shrink,
+                grow=ev.grow,
+                grow_below=self.cfg.picard.max_iters // 2,
+            )
+        raise NotImplementedError(f"step_control {ev.step_control!r} not implemented")
+
+    def make_closure(self):
+        return equilibrium_pretrain_closure(self.particles, self.rho0, self.cfg.training.batchsize)
+
+    @torch.no_grad()
     def validate(self, step):
-        val_loss = super().validate(step)
+        self.particles.eval()
+        particle = self.particles[0]
+        particle.set_logx(self.logx0)
+        particle.prepare(self.rho0)
+        y = self.val_grid
+        pred = y**2 * particle.get_f(y.unsqueeze(0)).squeeze(0)
+        val_loss = 0.5 * ((pred - particle.equilibrium_y2f(y)) ** 2).sum().item()
+        self.val_loss.append(val_loss)
+        self.val_metrics["step"].append(step)
         return val_loss
+
+    def train(self):
+        particle = self.particles[0]
+        particle.set_logx(self.logx0)
+        super().train()  # equilibrium fit at x0 (the boundary condition)
+        self.trajectory.snapshot(self.logx0)
+        self._check_pretrain_gate()
+        self._march()
+
+    def _check_pretrain_gate(self):
+        # The march preserves the x0 boundary condition, so refuse to march a pretrain that missed
+        # equilibrium. Gate on |n/n_eq - 1| at x0.
+        particle = self.particles[0]
+        particle.set_logx(self.logx0)
+        particle.prepare(self.rho0)
+        n = particle.get_number_density().mean().item()
+        n_eq = particle.equilibrium_partner.get_number_density().mean().item()
+        rel = abs(n / n_eq - 1.0)
+        self.pretrain_gate_rel = rel
+        self.pretrain_gate_passed = rel < float(self.cfg.pretrain.gate_tol)
+        msg = (
+            f"Pretrain gate at x0: n/n_eq={n / n_eq:.4f} (|rel|={rel:.2%}, "
+            f"tol={float(self.cfg.pretrain.gate_tol):.2%}) -> "
+            f"{'PASS' if self.pretrain_gate_passed else 'FAIL'}"
+        )
+        if self.pretrain_gate_passed:
+            LOGGER.info(msg)
+        elif self.cfg.pretrain.gate_strict:
+            raise RuntimeError(
+                msg + " -- boundary condition did not reach equilibrium; refusing to march a bad "
+                "initial condition (set pretrain.gate_strict=false to march anyway)."
+            )
+        else:
+            LOGGER.warning(msg + " -- marching anyway (pretrain.gate_strict=false)")
+
+    def _march(self):
+        particle = self.particles[0]
+        self.stepper = ODEStepper(
+            particle,
+            self.bath,
+            self.optimizer,
+            self.target_builder,
+            rho0=self.rho0,
+            batchsize=self.cfg.training.batchsize,
+            nsamples=self.cfg.collision.nsamples,
+            max_iters=self.cfg.picard.max_iters,
+            patience=self.cfg.picard.patience,
+            tol=self.cfg.picard.tol,
+            weighting=self.cfg.collision.weighting,
+            weight_rel_floor=self.cfg.collision.weight_rel_floor,
+            chi2_tol=self.cfg.picard.chi2_tol,
+            ip=0,
+        )
+
+        LOGGER.info(
+            f"Marching logx: {self.logx0:.3f} -> {self.logx_max:.3f} "
+            f"(dlogx={self.cfg.evolution.dlogx}, step_control={self.cfg.evolution.step_control})"
+        )
+        # adaptive: a non-converged step is rolled back and re-run at a shrunk dlogx (fixed always commits)
+        ev = self.cfg.evolution
+        retry = ev.step_control == "adaptive"
+        max_retries, dlogx_min = (int(ev.max_retries), float(ev.dlogx_min)) if retry else (0, 0.0)
+
+        logx, last = self.logx0, None
+        while logx < self.logx_max - 1e-12:
+            dlogx = self.controller.next_dlogx(last)
+            attempt = 0
+            while True:
+                logx_new = min(logx + dlogx, self.logx_max)
+                last = self.stepper.run_step(logx, logx_new)
+                if last["converged"] or attempt >= max_retries or dlogx <= dlogx_min * (1 + 1e-9):
+                    break
+                self.trajectory.restore_nearest(logx, self.rho0)
+                dlogx = max(dlogx * float(ev.shrink), dlogx_min)
+                self.controller.dlogx = dlogx
+                attempt += 1
+                LOGGER.info(
+                    f"  retry {attempt}/{max_retries} at dlogx={dlogx:.3g} (Picard did not converge)"
+                )
+            self.trajectory.snapshot(logx_new)
+
+            # evolution curve at the committed step (re-prepare at B=1; run_step left B=G)
+            particle.set_logx(logx_new)
+            particle.prepare(self.rho0)
+            n = particle.get_number_density().mean().item()
+            n_eq = particle.equilibrium_partner.get_number_density().mean().item()
+            self.march_logx.append(logx_new)
+            self.march_val.append(last["val"])
+            self.march_iters.append(last["iters"])
+            self.march_converged.append(last["converged"])
+            self.march_history.append(last.get("history", []))
+            self.march_n.append(n)
+            self.march_n_eq.append(n_eq)
+            msg = (
+                f"logx={logx_new:.3f} (x={math.exp(logx_new):.3e}): {last['iters']} Picard iters, "
+                f"redchi2={last['val']:.2f}, n={n:.3e} (n_eq={n_eq:.3e})"
+            )
+            if last["converged"]:
+                LOGGER.info(msg)
+            else:
+                LOGGER.warning(msg + " -- Picard did NOT converge (dlogx too large?)")
+            logx = logx_new
+        LOGGER.info(f"Finished marching {len(self.march_logx)} steps")
+
+    def _init_metrics(self):
+        from beans.natgrad import NaturalGradientOptimizer
+
+        if self.cfg.training.mode == "natgrad":
+            train_keys = ["step_scale", *NaturalGradientOptimizer.DIAGNOSTIC_KEYS]
+        else:
+            train_keys = []
+        return {k: [] for k in train_keys}
 
     @torch.no_grad()
     def evaluate(self):
-        self._eval_print()
-        if self.cfg.evaluation.xdependence:
-            self._eval_xdependence()
-
-        if self.cfg.evaluation.fixed_x:
-            self.results_fixed_x = {}
-
-            if self.cfg.approach.mode == "boltzmann":
-                x_boundary = self.xsampler_boundary.sample((1,))
-                self._eval_fixed_x("boundary", x_boundary)
-
-            for x in self.cfg.evaluation.x_points:
-                x_tensor = torch.full((1,), x)
-                self._eval_fixed_x(f"x={x}", x_tensor)
-
-    def _eval_print(self):
-        LOGGER.info("Evaluating printable quantities...")
-        x = self.xsampler_boundary.sample((1,))
-        self.bath.fill_cache(x)
-
-        integrand, logprob_inner, logprob_outer, _, _ = self.bath.get_violation(
-            mode=self.cfg.approach.mode,
-            nsamples=self.cfg.evaluation.nsamples,
-            nsamples_y1=self.cfg.training.nsamples_y1,
-        )
-        _, diagnostics = self.loss_fn(
-            integrand, logprob_inner=logprob_inner, logprob_outer=logprob_outer
-        )
-        Delta, std = diagnostics["Delta"], diagnostics["std"]
-        Delta = Delta.squeeze(0).cpu().mean().item()
-        if std is not None:
-            std = std.squeeze(0).cpu().mean().item()
-        else:
-            std = 0
-        LOGGER.info(f"Collision integral = {Delta:.2e} +/- {std:.2e}")
-
-        x_boundary = (
-            self.xsampler_boundary.sample((1,)) if self.cfg.approach.mode == "boltzmann" else x
-        )
-        self.bath.fill_cache(x_boundary, cache="boundary")
-        if self.cfg.approach.boundary == "minimal":
-            penalties = self.bath.get_boundary_condition_minimal()
-            loss_boundary, loss_boundary_mse = self.boundary_fn(penalties)
-        elif self.cfg.approach.boundary == "naive":
-            penalties = self.bath.get_boundary_condition_naive(nsamples=self.cfg.training.nsamples)
-            loss_boundary, loss_boundary_mse = self.boundary_fn(penalties)
-        else:
-            loss_boundary = torch.tensor(0.0, device=self.device, dtype=self.dtype)
-            loss_boundary_mse = loss_boundary
-        boundary_absdev = (loss_boundary_mse * 2 * self.cfg.boundary.std**2) ** 0.5
-        LOGGER.info(f"Boundary absdev = {boundary_absdev:.2e}")
-
-        if self.cfg.save and not self.cfg.model.equilibrium:
-            cache_path = os.path.join(self.cfg.run_dir, "states", "cache.json")
-            with open(cache_path, "w") as f:
-                json.dump(self.particles[0].export_cache("default"), f, indent=2)
-
-        self.bath.clear_cache()
-
-    def _eval_xdependence(self):
-        LOGGER.info("Evaluating x-dependence...")
-        x = torch.linspace(
-            math.log(self.cfg.evaluation.xrange[0]),
-            math.log(self.cfg.evaluation.xrange[1]),
-            self.cfg.evaluation.xrange[2],
-        ).exp()
-
-        xs = x.split(self.cfg.training.batchsize)
-        self.results_xdependence = None
-        for x in xs:
-            self.bath.fill_cache(x)
-
-            # evaluate moments
-            particle = self.particles[0]
-            eta_density = particle.get_eta_density()
-            energy_density = particle.get_energy_density()
-            pressure_density = particle.get_pressure_density()
-            number_density = particle.get_number_density()
-            entropy_density = particle.get_entropy_density()
-            eta_density_rel = (
-                eta_density - particle.eta_density_boundary()
-            ) / particle.eta_density_boundary()
-            energy_density_rel = (
-                energy_density - particle.energy_density_boundary()
-            ) / particle.energy_density_boundary()
-            pressure_density_rel = (
-                pressure_density - particle.pressure_density_boundary()
-            ) / particle.pressure_density_boundary()
-            number_density_rel = (
-                number_density - particle.number_density_boundary()
-            ) / particle.number_density_boundary()
-
-            temperature_fit, chem_potential_fit, _ = fit_temperature_chem_potential(
-                particle, steps=self.cfg.training.nsamples
-            )
-
-            # loss evaluation
-            loss_nll, Delta, std, t_sq, fluid_LHS, fluid_RHS = [], [], [], [], [], []
-            diagnostics = {
-                "df_dlogx": [],
-                "H": [],
-                "C": [],
-                "Gamma_pls": [],
-                "Gamma_mns": [],
-                "normalization": [],
-                "Delta": [],
-            }
-            for _ in range(self.cfg.evaluation.nbatches):
-                integrand, _, _, diagnostic, _ = self.bath.get_violation(
-                    mode=self.cfg.approach.mode,
-                    nsamples=self.cfg.training.nsamples,
-                    nsamples_y1=self.cfg.training.nsamples_y1,
-                )
-                _, diagnostics2 = self.loss_fn(integrand, no_reduce=True)
-                fluid_LHS0, fluid_RHS0 = self.bath.get_fluid_violation(
-                    mode=self.cfg.approach.mode, nsamples=self.cfg.training.nsamples
-                )
-                loss_nll.append(diagnostics2["loss_nll"])
-                Delta.append(diagnostics2["Delta"])
-                std.append(diagnostics2["std"])
-                t_sq.append(diagnostics2["t_sq"])
-                fluid_LHS.append(fluid_LHS0)
-                fluid_RHS.append(fluid_RHS0)
-                for key, val in diagnostic.items():
-                    diagnostics[key].append(val)
-                self.bath.clear_results()
-            loss_nll = torch.stack(loss_nll, dim=0).mean(dim=-2).squeeze(dim=-1)[..., 0]
-            Delta = torch.stack(Delta, dim=0).mean(dim=-2).squeeze(dim=-1)[..., 0]
-            std = torch.stack(std, dim=0).mean(dim=-2).squeeze(dim=-1)[..., 0]
-            t_sq = torch.stack(t_sq, dim=0).mean(dim=-2).squeeze(dim=-1)[..., 0]
-            fluid_LHS = torch.stack(fluid_LHS, dim=0).squeeze(dim=-1)
-            fluid_RHS = torch.stack(fluid_RHS, dim=0).squeeze(dim=-1)
-            diagnostics = {
-                key: torch.stack(val, dim=0).squeeze(dim=-1)[..., 0]
-                for key, val in diagnostics.items()
-            }
-
-            results_xdependence = {
-                "x": x,
-                "eta_density": eta_density,
-                "energy_density": energy_density,
-                "pressure_density": pressure_density,
-                "number_density": number_density,
-                "entropy_density": entropy_density,
-                "eta_density_rel": eta_density_rel.abs(),
-                "energy_density_rel": energy_density_rel.abs(),
-                "pressure_density_rel": pressure_density_rel.abs(),
-                "number_density_rel": number_density_rel.abs(),
-                "temperature": temperature_fit,
-                "chem_potential": chem_potential_fit,
-                "df_dlogx": diagnostics["df_dlogx"],
-                "df_dlogx abs": diagnostics["df_dlogx"].abs(),
-                "H": diagnostics["H"],
-                "C_abs": diagnostics["C"].abs(),
-                "C/H abs": (diagnostics["C"] / diagnostics["H"]).abs(),
-                "C/Gamma_pls abs": (diagnostics["C"] / diagnostics["Gamma_pls"]).abs(),
-                "C/Gamma_mns abs": (diagnostics["C"] / diagnostics["Gamma_mns"]).abs(),
-                "normalization": diagnostics["normalization"],
-                "C": diagnostics["C"],
-                "Gamma_pls": diagnostics["Gamma_pls"],
-                "Gamma_mns": diagnostics["Gamma_mns"],
-                "C/H": diagnostics["C"] / diagnostics["H"],
-                "Gamma_pls/H": diagnostics["Gamma_pls"] / diagnostics["H"],
-                "Gamma_mns/H": diagnostics["Gamma_mns"] / diagnostics["H"],
-                "C/Gamma_pls": diagnostics["C"] / diagnostics["Gamma_pls"],
-                "C/Gamma_mns": diagnostics["C"] / diagnostics["Gamma_mns"],
-                "fluid_LHS": fluid_LHS,
-                "fluid_RHS": fluid_RHS,
-                "fluid_LHS abs": fluid_LHS.abs(),
-                "fluid_RHS abs": fluid_RHS.abs(),
-                "loss_nll": loss_nll,
-                "Delta": Delta,
-                "Delta_abs": Delta.abs(),
-                "std": std,
-                "t_sq": t_sq.abs(),
-            }
-            for key, val in results_xdependence.items():
-                results_xdependence[key] = val.detach().cpu()
-            if self.results_xdependence is None:
-                self.results_xdependence = results_xdependence
-            else:
-                for key in self.results_xdependence.keys():
-                    self.results_xdependence[key] = torch.cat(
-                        [self.results_xdependence[key], results_xdependence[key]], dim=-1
-                    )
-
-            self.bath.clear_cache()
-
-    def _eval_fixed_x(self, label, x):
-        LOGGER.info("Evaluating at fixed x...")
-        self.bath.fill_cache(x)
+        # walk x and build the xdependence feature curves (moments, (T,mu) fit, MC collision breakdown)
+        if not getattr(self, "trajectory", None) or not self.trajectory.logxs:
+            LOGGER.info("No trajectory recorded (training disabled?); nothing to evaluate")
+            return
         particle = self.particles[0]
+        restore = restore_fn(self.cfg, self.trajectory)
+        x_points = self.cfg.evaluation.x_points
+        logxs = sorted(math.log(float(x)) for x in x_points) if x_points else self.trajectory.logxs
+        Ns, nsamples = self.cfg.training.batchsize, self.cfg.evaluation.nsamples
 
-        m_over_T = particle.get_mass().item() / particle.temperature
-        z = get_z_test(m_over_T).to(self.device)
-        y = z.unsqueeze(0) * particle.temperature
-        prob_learned = particle.get_log_prob(y).exp()
-        f_learned = particle.get_f(y).squeeze(0)
-        y, prob_learned = y.squeeze(0), prob_learned.squeeze(0)
+        self.eval_x = []
+        feats = {}
+        LOGGER.info("Evaluation walk (x, n, n_eq, n/n_eq, gain/H, loss/H, |C/H|):")
+        for logx in logxs:
+            restore(logx, self.rho0)
+            x = math.exp(logx)
+            point = xdependence_point(particle, self.val_grid)
+            # re-prepare at B=Ns for the collision (set_logx persists from restore)
+            particle.prepare(self.rho0.expand(Ns, -1))
+            y_s = particle.sample(1)[0].reshape(-1).detach()
+            bd = self.bath.get_collision_breakdown(y_s, nsamples, ip=0)
+            self.eval_x.append(x)
+            for k, v in point.items():
+                record_feature(feats, k, v)
+            collision_breakdown_features(feats, bd)
+            LOGGER.info(
+                f"  x={x:.3e}  n={point['n']:.4e}  n_eq={point['n_eq']:.4e}  "
+                f"n/n_eq={point['n_over_n_eq']:6.3f}  gain/H={bd.gain.mean().item():.2e}  "
+                f"loss/H={bd.loss.mean().item():.2e}  |C/H|={bd.net.abs().mean().item():.2e}"
+            )
+        self.xdependence = feats
 
-        E_over_T = particle.get_energy(y).squeeze(0) / particle.temperature
-        f_true = 1 / (E_over_T.exp() - particle.sign * 1)
-        eta_true = particle.eta_density_boundary()
-        C_eta = particle.get_log_C_eta(y.unsqueeze(0)).squeeze(0).exp()
-        prob_true = f_true / (C_eta * eta_true)
-
-        z = z.cpu()
-        y = y.cpu()
-        prob_learned = prob_learned.cpu()
-        prob_true = prob_true.cpu()
-        f_learned = f_learned.cpu()
-        f_true = f_true.cpu()
-
-        self.results_fixed_x[label] = {
-            "z": z,
-            "prob_learned": prob_learned,
-            "prob_true": prob_true,
-            "f_learned": f_learned,
-            "f_true": f_true,
-            "m_over_T": m_over_T,
-        }
-        if not self.cfg.model.equilibrium:
-            for key in ["weights", "conc", "rate"]:
-                self.results_fixed_x[label][key] = (
-                    particle.generator.cache["default"][key].squeeze().detach().cpu()
-                )
-
-        # fit preparations
-        temperature = particle.temperature
-        y = z * temperature
-        energy = particle.get_energy(y.to(self.device)).squeeze().cpu()
-        energy_rel = energy / temperature
-        Phi_learned = torch.log((1 + particle.sign * f_learned) / f_learned)
-
-        # fit
-        w = f_learned * trapezoidal_weights(energy)
-        slope, intercept, wrmse = least_squares_linear_fit(energy, Phi_learned, w)
-        Phi_fit = slope * energy + intercept
-        temperature_fit = 1 / slope
-        chem_potential_fit = intercept * temperature
-        LOGGER.info(
-            f"Fit ({label}): T={temperature_fit:.4e}, mu={chem_potential_fit:.4e}, wrmse={wrmse:.4e}"
-        )
-        self.results_fixed_x[label]["fit"] = {
-            "energy_rel": energy_rel,
-            "Phi_fit": Phi_fit,
-            "Phi_learned": Phi_learned,
-            "temperature": temperature_fit,
-            "chem_potential": chem_potential_fit,
-            "wrmse": wrmse,
-        }
-
-        self.bath.clear_cache()
+    @torch.no_grad()
+    def _eval_setpoints(self):
+        # learned-vs-equilibrium distribution (+ Phi fits) at each x setpoint, keyed by x
+        if not getattr(self, "trajectory", None) or not self.trajectory.logxs:
+            return {}
+        restore = restore_fn(self.cfg, self.trajectory)
+        z = get_z_test(self.cfg.evaluation.grid_size).to(self.device)
+        particle = self.particles[0]
+        out = {}
+        for logx in setpoint_logxs(self.cfg, self.trajectory):
+            restore(logx, self.rho0)
+            out[math.exp(logx)] = setpoint_vals(particle, z)
+        restore(self.logx0, self.rho0)  # leave the particle at the boundary
+        return out
 
     def plot(self):
         plot_path = os.path.join(self.cfg.run_dir, f"plots_{self.cfg.run_idx}")
         os.makedirs(plot_path, exist_ok=True)
         LOGGER.info(f"Creating plots in {plot_path}")
-
-        plot_dict = dict()
-        if self.cfg.train:
-            plot_dict["train_loss_grad"] = self.train_loss_grad
-            plot_dict["train_loss"] = self.train_loss
-            plot_dict["val_loss"] = self.val_loss
-            plot_dict["train_lr"] = self.train_lr
-            plot_dict["grad_norm"] = torch.stack(self.grad_norm_train).cpu()
-            plot_dict["train_metrics"] = self.train_metrics
-            plot_dict["val_metrics"] = self.val_metrics
-        if self.cfg.evaluate:
-            if self.cfg.evaluation.fixed_x:
-                plot_dict["fixed_x"] = self.results_fixed_x
-            if self.cfg.evaluation.xdependence:
-                plot_dict["xdependence"] = self.results_xdependence
-                plot_dict["x_many"] = self.xsampler.sample((1000000,)).detach().cpu()
+        plot_dict = dict(
+            train_loss=self.train_loss,
+            val_loss=self.val_loss,
+            train_lr=self.train_lr,
+            train_metrics=self.train_metrics,
+            march_logx=self.march_logx,
+            march_history=self.march_history,
+            setpoints=self._eval_setpoints(),
+            eval_x=self.eval_x,
+            xdependence=self.xdependence,
+            multi=False,
+        )
         plotter(self.cfg, plot_path, plot_dict)
-
-    def _init_metrics(self):
-        metrics = {
-            "loss_main": [],
-            "loss_simple": [],
-            "loss_nll": [],
-            "loss_reinforce_outer": [],
-            "loss_reinforce_inner": [],
-            "loss_boundary": [],
-            "loss_boundary_mse": [],
-            "absdev_eta_density": [],
-            "absdev_energy_density": [],
-            "absdev_pressure_density": [],
-            "absdev_number_density": [],
-            "eta_density": [],
-            "energy_density": [],
-            "pressure_density": [],
-            "number_density": [],
-            "Delta": [],
-            "Delta_abs": [],
-            "std": [],
-            "t_sq": [],
-        }
-        if not self.particles[0].is_boson:
-            metrics["efficiency"] = []
-        for i in range(len(self.boundary_fn.lambdas)):
-            metrics[f"lambda_{i}"] = []
-        if self.cfg.training.nsamples_y1 > 1:
-            metrics["n_y1sampling-wins_min"] = []
-            metrics["n_y1sampling-wins_max"] = []
-        return metrics

@@ -22,7 +22,7 @@ from beans.natgrad import (
 )
 from experiments.logger import FORMATTER, LOGGER, MEMORY_HANDLER, RankFilter
 
-# set to 'True' to debug autograd issues (slows down code)
+# True to debug autograd issues (slow)
 torch.autograd.set_detect_anomaly(False)
 
 
@@ -34,7 +34,6 @@ class BaseExperiment:
         self.is_master = rank == 0
 
     def __call__(self):
-        # pass all exceptions to the logger
         try:
             run_name = self._init()
             try:
@@ -54,7 +53,7 @@ class BaseExperiment:
             LOGGER.exception("Exiting with error")
             raise e
 
-        # print buffered logger messages if failed
+        # flush buffered logger messages if init failed
         if not logger_module.LOGGING_INITIALIZED:
             stream_handler = logging.StreamHandler()
             stream_handler.setLevel(logging.DEBUG)
@@ -68,7 +67,6 @@ class BaseExperiment:
         self.init_particles()
         self.init_physics_post()
 
-        # save config
         self._save_config("config.yaml")
         self._save_config(f"config_{self.cfg.run_idx}.yaml")
 
@@ -97,12 +95,10 @@ class BaseExperiment:
         )
 
     def init_particles(self):
-        # initialize particles
         self.particles = instantiate(self.cfg.particles)
         num_parameters = sum(p.numel() for p in self.particles.parameters() if p.requires_grad)
         LOGGER.info(f"Instantiated particle list with {num_parameters} learnable parameters")
 
-        # load existing particles if specified
         if self.warm_start:
             state_path = os.path.join(
                 self.cfg.run_dir, "states", f"state_run{self.cfg.warm_start_idx}.pt"
@@ -123,14 +119,13 @@ class BaseExperiment:
                 device_ids=[self.rank],
                 output_device=self.rank,
                 broadcast_buffers=False,
-                find_unused_parameters=False,  # might have to turn this on for some models
+                find_unused_parameters=False,
             )
 
     def _init(self):
         run_name = self._init_experiment()
         self._init_directory()
 
-        # initialize environment
         self._init_logger()
         self._init_backend()
 
@@ -165,7 +160,6 @@ class BaseExperiment:
                 self.cfg.run_name = run_name
                 self.cfg.run_dir = run_dir
 
-        # set seed
         if self.cfg.seed is not None:
             LOGGER.info(f"Using seed {self.cfg.seed}")
             torch.random.manual_seed(self.cfg.seed)
@@ -178,7 +172,6 @@ class BaseExperiment:
             LOGGER.info("Running with save=False, i.e. no outputs will be saved")
             return
 
-        # create experiment directory
         run_dir = Path(self.cfg.run_dir).resolve()
         if run_dir.exists() and not self.warm_start:
             raise ValueError(
@@ -187,7 +180,6 @@ class BaseExperiment:
         os.makedirs(run_dir, exist_ok=True)
         os.makedirs(os.path.join(run_dir, "states"), exist_ok=True)
 
-        # save source
         if self.cfg.save_source:
             zip_name = os.path.join(self.cfg.run_dir, "source.zip")
             LOGGER.debug(f"Saving source to {zip_name}")
@@ -202,8 +194,7 @@ class BaseExperiment:
             zipf.close()
 
     def _init_logger(self):
-        # silence other loggers
-        # (every app has a logger, eg hydra, torch, matplotlib, fontTools...)
+        # silence third-party loggers (hydra, torch, matplotlib, fontTools, ...)
         for name, other_logger in logging.root.manager.loggerDict.items():
             if "main" not in name:
                 other_logger.level = logging.WARNING
@@ -212,7 +203,6 @@ class BaseExperiment:
             LOGGER.info("Logger already initialized")
             return
 
-        # init file_handler
         if self.cfg.save:
             file_handler = logging.FileHandler(
                 Path(self.cfg.run_dir) / f"out_{self.cfg.run_idx}.log"
@@ -221,21 +211,16 @@ class BaseExperiment:
             file_handler.setLevel(logging.DEBUG)
             LOGGER.addHandler(file_handler)
 
-        # init stream_handler
         stream_handler = logging.StreamHandler()
         stream_handler.setLevel(LOGGER.level)
         stream_handler.setFormatter(FORMATTER)
         LOGGER.addHandler(stream_handler)
 
-        # flush memory to stream_handler
-        # this allows to catch logs that were created before the logger was initialized
-        MEMORY_HANDLER.setTarget(
-            stream_handler
-        )  # can only flush to one handler, choose stream_handler
+        # flush pre-init buffered logs to the stream handler
+        MEMORY_HANDLER.setTarget(stream_handler)
         MEMORY_HANDLER.close()
         LOGGER.removeHandler(MEMORY_HANDLER)
 
-        # add new handlers to logger
         LOGGER.propagate = False  # avoid duplicate log outputs
 
         rank_filter = RankFilter(self.is_master)
@@ -312,7 +297,6 @@ class BaseExperiment:
             raise ValueError(f"training.mode {mode!r} not implemented; expected 'gd' or 'natgrad'")
         LOGGER.debug(f"Using {mode} optimizer with lr={self.cfg.training.lr}")
 
-        # load existing optimizer if specified
         if self.warm_start:
             state_path = os.path.join(
                 self.cfg.run_dir, "states", f"state_run{self.cfg.warm_start_idx}.pt"
@@ -350,7 +334,6 @@ class BaseExperiment:
             )
         LOGGER.debug(f"Using learning rate scheduler {name}")
 
-        # load existing scheduler if specified
         if self.warm_start and self.scheduler is not None:
             state_path = os.path.join(
                 self.cfg.run_dir, "states", f"state_run{self.cfg.warm_start_idx}.pt"
@@ -365,7 +348,6 @@ class BaseExperiment:
                 raise ValueError(f"Cannot load scheduler from {state_path}") from err
 
     def train(self):
-        # performance metrics
         (
             self.train_lr,
             self.train_loss_grad,
@@ -383,11 +365,11 @@ class BaseExperiment:
         self.val_metrics = self._init_metrics()
         self.val_metrics["step"] = []
 
-        # early stopping
+        # early stopping: progress (resets patience) requires improving the best by > es_min_delta RELATIVE
         smallest_val_loss = 1e10
         patience = 0
+        es_min_delta = float(self.cfg.training.get("es_min_delta", 0.0))
 
-        # main train loop
         LOGGER.info(
             f"Starting to train for {self.cfg.training.iterations} iterations "
             f"using early stopping with patience {self.cfg.training.es_patience} "
@@ -413,25 +395,25 @@ class BaseExperiment:
             pbar.set_description(f"Loss = {loss:>10.2e}")
             train_time += time.time() - t0
 
-            # validation (and early stopping)
             if step == 0 or (step + 1) % self.cfg.training.validate_interval == 0:
                 t0 = time.time()
                 val_loss = self.validate(step)
                 if isinstance(self.scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
                     self.scheduler.step(val_loss)
                 val_time += time.time() - t0
-                if val_loss < smallest_val_loss:
-                    smallest_val_loss = val_loss
+                improved = val_loss < smallest_val_loss * (1.0 - es_min_delta)
+                smallest_val_loss = min(smallest_val_loss, val_loss)  # always track the true best
+                if improved:
                     patience = 0
                 else:
                     patience += 1
                     if patience > self.cfg.training.es_patience:
                         LOGGER.info(
-                            f"Early stopping in iteration {step} after {patience} val checks without improvement"
+                            f"Early stopping in iteration {step} after {patience} val checks "
+                            f"without > {es_min_delta:.1%} relative improvement"
                         )
-                        break  # early stopping
+                        break
 
-            # output
             if step == 0:
                 self.training_start_time_corrected = time.time()
             dt = time.time() - self.training_start_time
@@ -469,7 +451,7 @@ class BaseExperiment:
                 losses.append(0.5 * (wr * r).sum())
             sum(losses).backward()
             params = self.optimizer.param_groups[0]["params"]
-            grad_norm = torch.nn.utils.clip_grad_norm_(params, float("inf"))  # measure, never clips
+            grad_norm = torch.nn.utils.clip_grad_norm_(params, float("inf"))  # measure only
             if self.cfg.training.clip_grad_norm is not None:
                 torch.nn.utils.clip_grad_norm_(params, self.cfg.training.clip_grad_norm)
             self.optimizer.step()

@@ -33,23 +33,3 @@ def plot_training_metric(
     ax.legend(frameon=False, loc="upper right")
     fig.savefig(file, format="pdf", bbox_inches="tight")
     plt.close()
-
-
-def plot_2d(
-    file, xs, ys, xlabel=None, ylabel=None, labels=None, title=None, logx=False, logy=False
-):
-    assert len(xs) == len(ys)
-    labels = [None for _ in range(len(xs))] if labels is None else labels
-    fig, ax = plt.subplots()
-    if logx:
-        ax.set_xscale("log")
-    if logy:
-        ax.set_yscale("log")
-    for x, y, label in zip(xs, ys, labels, strict=True):
-        ax.plot(x, y, label=label)
-    ax.text(0.95, 0.95, title, transform=ax.transAxes, ha="right", va="top")
-    ax.set_xlabel(xlabel)
-    ax.set_ylabel(ylabel)
-    ax.legend(frameon=False, loc=2)
-    fig.savefig(file, format="pdf")
-    plt.close()

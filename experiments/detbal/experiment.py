@@ -2,9 +2,9 @@ import json
 import os
 
 import torch
-from hydra.utils import instantiate
 
 from beans.natgrad import NaturalGradientOptimizer
+from beans.pretrain import equilibrium_pretrain_closure
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.bath import SingleParticleBath
 from experiments.detbal.plots import get_z_test, plotter
@@ -17,43 +17,24 @@ class DetailedBalanceExperiment(BaseExperiment):
 
     def init_physics_post(self):
         self.bath = SingleParticleBath(particle=self.particles[0])
-        # fake fixed rho0: one control point, same network input each iteration
+        # fixed one-point control rho0 (same network input each iteration)
         self.rho0 = torch.zeros(1, self.particles[0].num_rho, device=self.device)
-
-        # collision-residual diagnostic used only in evaluate()/validate()
-        self.loss_fn = instantiate(self.cfg.loss)
 
         self.val_tracker = {}
 
-    def refresh_cache(self):
-        rho = self.rho0
-        for p in self.particles:
-            p.prepare(rho)
-        return rho
-
     def make_closure(self):
-        def closure():
-            self.refresh_cache()
-            batch = []
-            for p in self.particles:
-                y, _ = p.sample(self.cfg.training.batchsize)  # (1, Ns); drop log_probs
-                y = y.squeeze(0).detach()  # flat (Ns,)
-                rho = self.rho0.expand(y.shape[0], -1)
-                batch.append((rho, y, p.equilibrium_y2f(y), None))
-            return batch
-
-        return closure
+        return equilibrium_pretrain_closure(self.particles, self.rho0, self.cfg.training.batchsize)
 
     def _collision_residual(self, nsamples):
-        integrand, logprob = self.bath.get_collision_operator(nsamples=nsamples)
-        _, diagnostics = self.loss_fn(integrand, logprob_inner=logprob)
-        dev = diagnostics["Delta"].squeeze(0).cpu().mean().item()
-        std = (
-            diagnostics["std"].squeeze(0).cpu().mean().item()
-            if diagnostics["std"] is not None
-            else 0.0
-        )
-        return dev, std
+        integrand, _ = self.bath.get_collision_operator(nsamples=nsamples)
+        # inner-MC mean Delta and its standard error
+        N = integrand.shape[-1]
+        Delta = integrand.mean(dim=-1, keepdim=True)
+        var = integrand.var(dim=-1, keepdim=True, correction=1)
+        tiny = torch.finfo(integrand.dtype).tiny ** 0.2
+        eps = torch.finfo(integrand.dtype).eps
+        std = (var.clamp(min=tiny) / N).sqrt().clamp(min=eps)
+        return Delta.squeeze(0).cpu().mean().item(), std.squeeze(0).cpu().mean().item()
 
     @torch.no_grad()
     def validate(self, step):
@@ -64,7 +45,6 @@ class DetailedBalanceExperiment(BaseExperiment):
         for p in self.particles:
             p.prepare(rho_cp)
             y = get_z_test().to(self.device) * p.temperature  # (G,)
-            # the y^2*f quantity the natgrad loss fits
             pred = y**2 * p.get_f(y.unsqueeze(0)).squeeze(0)
             val_loss += 0.5 * ((pred - p.equilibrium_y2f(y)) ** 2).sum().item()
 
@@ -76,15 +56,13 @@ class DetailedBalanceExperiment(BaseExperiment):
 
         for name in ["eta", "energy", "pressure", "number"]:
             learned = getattr(particle, f"get_{name}_density")()
-            # for fixed T/mu the partner's live density equals the old eta_density_boundary etc.
             partner = getattr(particle.equilibrium_partner, f"get_{name}_density")()
             self.val_metrics[f"absdev_{name}_density"].append(
                 ((learned - partner) / partner).abs().mean().cpu().item()
             )
             self.val_metrics[f"{name}_density"].append(learned.mean().cpu().item())
 
-        # physics residual tracked over training (evaluate() does the precise final). Forked RNG so the
-        # diagnostic's sampling never perturbs the optimization trajectory.
+        # forked RNG so the diagnostic's sampling never perturbs the optimization trajectory
         fork_devices = [self.device] if self.device.type == "cuda" else []
         with torch.random.fork_rng(devices=fork_devices):
             dev, std = self._collision_residual(self.cfg.training.nsamples)
@@ -96,7 +74,7 @@ class DetailedBalanceExperiment(BaseExperiment):
             y = z.to(self.device) * particle.temperature  # flat (G,)
             prob_learned = particle.get_log_prob(y.unsqueeze(0)).exp().squeeze(0)
             f_learned = particle.get_f(y.unsqueeze(0)).squeeze(0)
-            prob_true = particle.equilibrium_density(y, exact_eta=True)  # eval-only analytic eta
+            prob_true = particle.equilibrium_density(y, exact_eta=True)
             f_true = particle._equilibrium_f(y)
 
             self.val_tracker[step] = {
@@ -105,7 +83,7 @@ class DetailedBalanceExperiment(BaseExperiment):
                 "prob_true": prob_true.detach().cpu(),
                 "f_learned": f_learned.detach().cpu(),
                 "f_true": f_true.detach().cpu(),
-                "y2f_learned": (y**2 * f_learned).detach().cpu(),  # the fitted quantity (y2f mode)
+                "y2f_learned": (y**2 * f_learned).detach().cpu(),  # the fitted quantity
                 "y2f_true": (y**2 * f_true).detach().cpu(),
             }
             gen = particle.generator.generator
@@ -145,7 +123,7 @@ class DetailedBalanceExperiment(BaseExperiment):
             plot_dict["train_loss"] = self.train_loss
             plot_dict["val_loss"] = self.val_loss
             plot_dict["train_lr"] = self.train_lr
-            # grad_norm_train is empty for natgrad (no gradient clip step) -> skip the plot
+            # grad_norm_train is empty for natgrad -> skip the plot
             plot_dict["grad_norm"] = (
                 torch.stack(self.grad_norm_train).cpu() if self.grad_norm_train else None
             )
@@ -156,7 +134,6 @@ class DetailedBalanceExperiment(BaseExperiment):
 
     def _init_metrics(self):
         if self.cfg.training.mode == "natgrad":
-            # solver spectrum + step-control/momentum diagnostics (empty unless the feature is on)
             train_keys = ["step_scale", *NaturalGradientOptimizer.DIAGNOSTIC_KEYS]
         else:
             train_keys = []

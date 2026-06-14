@@ -7,6 +7,21 @@ from experiments.logger import LOGGER
 from experiments.phi4.amplitude import get_amp_NLO
 
 
+def _lagged_self_energy_eta(particle, rho):
+    """Source eta for the NLO thermal self-energy Pi = coupling * eta, lagged by one prepare.
+
+    Reads the previous Picard iterate's eta (lag vanishes at convergence); falls back to the
+    equilibrium partner's eta when no usable state exists. Detached: no fit gradient on the mass.
+    """
+    state = particle._state
+    if state is not None and state.eta_bare.shape[0] == rho.shape[0]:
+        return particle.get_eta_density().detach()
+    partner = particle.equilibrium_partner
+    if partner.eta_density is None or partner.eta_density.shape[0] != rho.shape[0]:
+        partner.prepare(rho)
+    return partner.eta_density.detach()
+
+
 class SingleParticle(Bath):
     def __init__(
         self,
@@ -20,11 +35,8 @@ class SingleParticle(Bath):
         assert len(self.particles) == 1
 
         if include_NLO:
-
-            def thermal_mass(cache: str = "default"):
-                return coupling * self.particles[0].get_eta_density(cache=cache).detach()
-
-            self.particles[0].set_thermal_mass_func(thermal_mass)
+            p0 = self.particles[0]
+            p0.set_self_energy_func(lambda: coupling * _lagged_self_energy_eta(p0, p0.rho))
 
         self.process_list = []
         self.process_list_by_particle = {0: []}
@@ -52,7 +64,7 @@ class NParticles(Bath):
         processes="all",
         **kwargs,
     ):
-        super().__init__(*args, recompute_all_df_dlogx=include_NLO, **kwargs)
+        super().__init__(*args, **kwargs)
         assert processes in ["self", "elastic", "all"], f"processes={processes} not supported"
 
         self.couplings = {}
@@ -64,21 +76,22 @@ class NParticles(Bath):
                 self.couplings[(j, i)] = coupling
 
         if include_NLO:
-            for ip, particle in enumerate(self.particles):
+            # Pi_i = sum_j coupling_ij * eta_j (in-medium tadpole, summed over the bath)
+            for ip in range(len(self.particles)):
 
-                def thermal_mass(cache: str = "default", ip=ip):
-                    contributions = []
-                    for j in range(len(self.particles)):
-                        coupling = self.couplings[(ip, j)]
-                        eta = self.particles[j].get_eta_density(cache=cache).detach()
-                        contributions.append(coupling * eta)
-                    return sum(contributions)
+                def self_energy(ip=ip):
+                    rho = self.particles[ip].rho
+                    return sum(
+                        self.couplings[(ip, j)] * _lagged_self_energy_eta(pj, rho)
+                        for j, pj in enumerate(self.particles)
+                    )
 
-                particle.set_thermal_mass_func(thermal_mass)
+                self.particles[ip].set_self_energy_func(self_energy)
 
+        # "self": (i,i)<->(i,i); "elastic": all (i,j)<->(i,j); "all": elastic + (i,i)<->(j,j)
         self.process_list = []
         self.process_list_by_particle = {i: [] for i in range(len(self.particles))}
-        kwargs = {
+        proc_kwargs = {
             "particles": self.particles,
             "couplings": self.couplings,
             "include_NLO": include_NLO,
@@ -88,13 +101,11 @@ class NParticles(Bath):
             for j in range(len(self.particles)):
                 if processes == "self" and i != j:
                     continue
-                idxs_in, idxs_out = (i, j), (i, j)
-                proc = Phi4CollisionTerm(idxs_in=idxs_in, idxs_out=idxs_out, **kwargs)
+                proc = Phi4CollisionTerm(idxs_in=(i, j), idxs_out=(i, j), **proc_kwargs)
                 self.process_list.append(proc)
                 self.process_list_by_particle[i].append(proc)
                 if processes == "all" and i != j:
-                    idxs_in, idxs_out = (i, i), (j, j)
-                    proc = Phi4CollisionTerm(idxs_in=idxs_in, idxs_out=idxs_out, **kwargs)
+                    proc = Phi4CollisionTerm(idxs_in=(i, i), idxs_out=(j, j), **proc_kwargs)
                     self.process_list.append(proc)
                     self.process_list_by_particle[i].append(proc)
         LOGGER.info(f"Initialized {len(self.process_list)} processes: {self.process_list}")
@@ -120,7 +131,7 @@ class Phi4CollisionTerm(CollisionTerm):
                 f"Invalid process with idxs_in={self.idxs_in}, idxs_out={self.idxs_out}"
             )
 
-    def get_amplitude(self, p, cache: str = "default"):
+    def get_amplitude(self, p):
         i1, i2 = self.idxs_in
         i3, i4 = self.idxs_out
 
@@ -140,7 +151,6 @@ class Phi4CollisionTerm(CollisionTerm):
                 idxa,
                 idxb,
                 mu2,
-                cache,
                 cfg_NLO=self.cfg_NLO,
             )
         else:
