@@ -53,6 +53,37 @@ class MockBath:
         return Step(step_term=float(c) * o, std=self._std * o, c_over_h=float(c) * o)
 
 
+class LinearBath:
+    """dg/dlogx = lambda*g: the step term is lambda*theta read at the live iterate (so the implicit
+    solve is the analytic recurrence for g'=lambda*g). Tiny std -> the inner solve is always tight."""
+
+    def __init__(self, particles, lam, std: float = 1e-9):
+        self.particles = list(particles) if isinstance(particles, (list, tuple)) else [particles]
+        self.lam = float(lam)
+        self._std = float(std)
+
+    def get_collision_step_term(self, y, nsamples, ip=0):
+        g = self.particles[ip].theta[0]
+        o = torch.ones_like(y)
+        st = self.lam * g * o
+        return Step(step_term=st, std=self._std * o, c_over_h=st)
+
+
+class SplitBath:
+    """Per-sample step term alternating +a/-a across the batch: a constant model cannot fit it, so the
+    reduced chi^2 plateaus above the floor -> the Picard loop stalls (rejects)."""
+
+    def __init__(self, a: float = 1.0, std: float = 1e-2):
+        self.a = float(a)
+        self._std = float(std)
+
+    def get_collision_step_term(self, y, nsamples, ip=0):
+        n = y.reshape(-1).shape[0]
+        sign = torch.where(torch.arange(n, device=y.device) % 2 == 0, 1.0, -1.0).to(y)
+        st = self.a * sign
+        return Step(step_term=st, std=self._std * torch.ones_like(st), c_over_h=st)
+
+
 @pytest.fixture(autouse=True)
 def _fp64():
     prev = torch.get_default_dtype()

@@ -1,0 +1,99 @@
+exp_type: phi4_1
+exp_name: phi4_1_nlo_debug
+
+# NLO: a thermal self-energy shifts the effective mass (m^2 = m_vac^2 + coupling*eta) and a 1-loop
+# amplitude correction is added. The thermal mass is solved self-consistently and decoupled from the
+# network during pretrain (Fix A); rate_floor (below) tames the resulting massive-boson fit (Fix B).
+model:
+ is_boson: true
+ coupling: 1e0
+ mass: 0.0                 # vacuum-massless -> the thermal mass is the WHOLE mass (m_eff/T ~ sqrt(g/24))
+ mass0: 1.0
+ mP: 1e4
+ temperature: 1.0
+ dofs: 1
+
+bath:
+ _target_: experiments.phi4.bath.SingleParticle
+ coupling: ${model.coupling}
+ mP: ${model.mP}
+ mass0: ${model.mass0}
+ include_NLO: true
+ cfg_NLO:
+  strategy: laggauss       # deterministic loop integral (mc also supported)
+  num_laggauss: 32
+
+# Fix B: forbid the far-tail gamma components that fit y^2*f but blow up the number density. Tuned for
+# the thermal m_eff/T ~ 0.2 regime; OFF (0) for LO where the fit is already clean.
+particle0:
+ generator_kwargs:
+  rate_floor: 0.2
+
+# pretrain early stopping (overrides training/natgrad)
+training:
+ validate_interval: 25
+ es_patience: 8
+ es_min_delta: 3e-2
+
+# the thermal mass is x-independent (T fixed) -> equilibrium x-independent -> "nothing happens" gate,
+# now at the massive m_eff* instead of 0
+evolution:
+ mT0_target: null          # vacuum-massless: literal logx0 (the thermal mass sets m_eff/T, not x)
+ logx0: -2.0
+ logx_max: 0.0
+ dlogx: 0.2
+ integrator: euler
+ step_control: fixed
+ dlogx_min: 0.02
+ dlogx_max: 0.5
+ shrink: 0.5
+ grow: 1.3
+ max_retries: 4
+ tol: 1.0
+ beta: 0.9
+ kI: 0.7
+ kP: 0.4
+ rho_min: 0.5
+ rho_max: 3.0
+ rho_grow: 1.5
+ dlogx_floor: null
+
+picard:
+ max_iters: 30
+ chi2_acc: 1.2
+ eta_plateau: 0.05
+ patience: 3
+ div_factor: 5.0
+ snr_min: 1.0
+
+collision:
+ nsamples: 500
+ weighting: true
+ weight_rel_floor: 1e-3
+ atol: 1e-6
+ rtol: 1e-3
+ kappa0: 2.0
+ c_inf: 1.0
+ c_mc: 2.0
+
+pretrain:
+ gate_tol: 0.02
+ gate_strict: true
+
+particles:
+ _target_: torch.nn.ModuleList
+ modules:
+  - ${particle0}
+
+evaluation:
+ grid_size: 1000
+ nsamples: 500
+ x_points: null
+ setpoints: null
+ setpoints_from_training: false
+ interpolate: false
+
+defaults:
+ - learnedparticle@particle0
+ - default
+ - _self_

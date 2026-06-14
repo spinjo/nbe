@@ -68,3 +68,49 @@ def test_massless_thermal_mass_value():
     m_eff = p.get_mass()
     expected = coupling * 1.0**2 / 24  # T=1, dofs=1
     torch.testing.assert_close(m_eff**2, torch.full((2,), expected), rtol=2e-2, atol=0)
+
+
+def test_partner_solves_self_consistent_thermal_mass():
+    """The equilibrium partner with a self-energy func solves m^2 = m_vac^2 + coupling*eta_eq(m)
+    analytically (Fix A): decoupled from the network, exact at convergence."""
+    torch.set_default_dtype(torch.float64)
+    coupling = 0.7
+    p = _boson(1.0)
+    partner = p.equilibrium_partner
+    partner.set_self_energy_func(lambda: coupling * partner.get_eta_density())
+    rho = torch.zeros(3, 0)
+    partner.prepare(rho)
+
+    m_vac = partner.get_mass(neglect_thermal=True)
+    assert (partner.mass > m_vac).all()
+    # self-consistency residual: m^2 - m_vac^2 == coupling * eta_eq(m), eta_eq at the converged mass
+    Pi = coupling * partner.eta_density
+    torch.testing.assert_close(partner.mass**2 - m_vac**2, Pi, rtol=1e-9, atol=1e-12)
+
+
+def test_pretrain_flag_uses_self_consistent_partner_mass():
+    """use_equilibrium_self_energy: the learned particle's mass tracks the partner's m_eff* (the
+    decoupled equilibrium thermal mass), not the lagged learned eta."""
+    torch.set_default_dtype(torch.float64)
+    coupling = 0.5
+    p = _boson(1.0)
+    partner = p.equilibrium_partner
+    partner.set_self_energy_func(lambda: coupling * partner.get_eta_density())
+    p.set_self_energy_func(lambda: coupling * _lagged_self_energy_eta(p, p.rho))
+    p.use_equilibrium_self_energy = True
+
+    rho = torch.zeros(2, 0)
+    p.prepare(rho)
+    torch.testing.assert_close(p.mass, partner.mass)
+    # n_eq reference is now at m_eff* (not the vacuum mass), so it includes the thermal shift
+    assert (partner.mass > partner.get_mass(neglect_thermal=True)).all()
+
+
+def test_no_self_energy_partner_neglects_thermal():
+    """Without a partner self-energy func, prepare keeps the vacuum mass (LO unchanged)."""
+    torch.set_default_dtype(torch.float64)
+    p = _boson(1.0)
+    p.equilibrium_partner.prepare(torch.zeros(2, 0))
+    torch.testing.assert_close(
+        p.equilibrium_partner.mass, p.equilibrium_partner.get_mass(neglect_thermal=True)
+    )

@@ -6,12 +6,14 @@ import os
 import torch
 from hydra.utils import instantiate
 
-from beans.ode import AdaptiveStep, EulerTarget, FixedStep, ODEStepper, ParameterTrajectory
+from beans.ode import ParameterTrajectory
 from beans.pretrain import equilibrium_pretrain_closure
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.plots import get_z_test
+from experiments.distributed import broadcast_
 from experiments.logger import LOGGER
 from experiments.neff.plots import plotter
+from experiments.utils import build_stepper, make_controller, make_scheme
 
 
 class NeffNoMixingExperiment(BaseExperiment):
@@ -42,8 +44,8 @@ class NeffNoMixingExperiment(BaseExperiment):
 
         # ODEStepper needs self.optimizer -> built in _march()
         self.trajectory = ParameterTrajectory(neutrino)
-        self.target_builder = self._make_target_builder()
-        self.controller = self._make_controller()
+        self.scheme = make_scheme(self.cfg)
+        self.controller = make_controller(self.cfg)
         T = neutrino.temperature
         self.val_grid = get_z_test(self.cfg.evaluation.grid_size).to(self.device) * T
         self.logx0 = float(self.cfg.evolution.logx0)
@@ -53,27 +55,6 @@ class NeffNoMixingExperiment(BaseExperiment):
         self.march_converged, self.march_n, self.march_n_eq = [], [], []
         self.eval_x, self.eval_n, self.eval_n_eq = [], [], []
         self.eval_coll, self.eval_coll_std = [], []
-
-    def _make_target_builder(self):
-        integrator = self.cfg.evolution.integrator
-        if integrator == "euler":
-            return EulerTarget()
-        raise NotImplementedError(f"integrator {integrator!r} not implemented (Euler only)")
-
-    def _make_controller(self):
-        ev = self.cfg.evolution
-        if ev.step_control == "fixed":
-            return FixedStep(ev.dlogx)
-        if ev.step_control == "adaptive":
-            return AdaptiveStep(
-                ev.dlogx,
-                dlogx_min=ev.dlogx_min,
-                dlogx_max=ev.dlogx_max,
-                shrink=ev.shrink,
-                grow=ev.grow,
-                grow_below=self.cfg.picard.max_iters // 2,
-            )
-        raise NotImplementedError(f"step_control {ev.step_control!r} not implemented")
 
     def make_closure(self):
         return equilibrium_pretrain_closure(self.particles, self.rho0, self.cfg.training.batchsize)
@@ -128,38 +109,33 @@ class NeffNoMixingExperiment(BaseExperiment):
     def _march(self):
         neutrino = self.particles[0]
         # stepper marches the neutrino (ip=1) and prepares the electron alongside it each step
-        self.stepper = ODEStepper(
+        self.stepper = build_stepper(
+            self.cfg,
             neutrino,
             self.bath,
             self.optimizer,
-            self.target_builder,
+            self.scheme,
             rho0=self.rho0,
-            batchsize=self.cfg.training.batchsize,
-            nsamples=self.cfg.collision.nsamples,
-            max_iters=self.cfg.picard.max_iters,
-            patience=self.cfg.picard.patience,
-            tol=self.cfg.picard.tol,
-            weighting=self.cfg.collision.weighting,
-            weight_rel_floor=self.cfg.collision.weight_rel_floor,
-            chi2_tol=self.cfg.picard.chi2_tol,
             ip=self.neutrino_ip,
         )
 
         LOGGER.info(
             f"Marching logx: {self.logx0:.3f} -> {self.logx_max:.3f} "
-            f"(dlogx={self.cfg.evolution.dlogx}, step_control={self.cfg.evolution.step_control})"
+            f"(integrator={self.cfg.evolution.integrator}, dlogx={self.cfg.evolution.dlogx}, "
+            f"step_control={self.cfg.evolution.step_control})"
         )
         ev = self.cfg.evolution
-        retry = ev.step_control == "adaptive"
+        retry = ev.step_control in ("adaptive", "pi")
         max_retries, dlogx_min = (int(ev.max_retries), float(ev.dlogx_min)) if retry else (0, 0.0)
 
+        node = self.stepper.prime_node(self.logx0)  # FSAL old-node seed (None for Euler)
         logx, last = self.logx0, None
         while logx < self.logx_max - 1e-12:
             dlogx = self.controller.next_dlogx(last)
             attempt = 0
             while True:
                 logx_new = min(logx + dlogx, self.logx_max)
-                last = self.stepper.run_step(logx, logx_new)
+                last = self.stepper.run_step(logx, logx_new, old_node=node)
                 if last["converged"] or attempt >= max_retries or dlogx <= dlogx_min * (1 + 1e-9):
                     break
                 # roll back to logx_minus and retry with a smaller step
@@ -168,9 +144,11 @@ class NeffNoMixingExperiment(BaseExperiment):
                 self.controller.dlogx = dlogx
                 attempt += 1
                 LOGGER.info(
-                    f"  retry {attempt}/{max_retries} at dlogx={dlogx:.3g} (Picard did not converge)"
+                    f"  retry {attempt}/{max_retries} at dlogx={dlogx:.3g} ({last['flag']})"
                 )
             self.trajectory.snapshot(logx_new)
+            if last.get("node") is not None:  # FSAL: refresh the old node only on commit
+                node = last["node"]
 
             # evolution curve at the committed step (re-prepare at B=1; run_step left B=Ns)
             neutrino.set_logx(logx_new)
@@ -185,14 +163,15 @@ class NeffNoMixingExperiment(BaseExperiment):
             self.march_converged.append(last["converged"])
             self.march_n.append(n)
             self.march_n_eq.append(n_eq)
+            err = f", err2={last['err2']:.2e}" if last.get("err2") is not None else ""
             msg = (
-                f"logx={logx_new:.3f} (x={math.exp(logx_new):.3e}): {last['iters']} Picard iters, "
-                f"redchi2={last['val']:.2f}, n={n:.3e} (n_eq={n_eq:.3e})"
+                f"logx={logx_new:.3f} (x={math.exp(logx_new):.3e}): {last['iters']} iters "
+                f"[{last['flag']}], redchi2={last['val']:.2f}{err}, n={n:.3e} (n_eq={n_eq:.3e})"
             )
             if last["converged"]:
                 LOGGER.info(msg)
             else:
-                LOGGER.warning(msg + " -- Picard did NOT converge (dlogx too large?)")
+                LOGGER.warning(msg + " -- step REJECTED (dlogx too large?)")
             logx = logx_new
         LOGGER.info(f"Finished marching {len(self.march_logx)} steps")
 
@@ -229,7 +208,7 @@ class NeffNoMixingExperiment(BaseExperiment):
             # re-prepare both at B=Ns for the collision
             neutrino.prepare(self.rho0.expand(Ns, -1))
             self.electron.prepare(self.rho0.expand(Ns, -1))
-            y_s = neutrino.sample(1)[0].reshape(-1).detach()
+            y_s = broadcast_(neutrino.sample(1)[0].reshape(-1).detach())  # shared across ranks
             step = self.bath.get_collision_step_term(y_s, nsamples, ip=self.neutrino_ip)
             coll, coll_std = step.c_over_h.abs().mean().item(), step.std.mean().item()
             self.eval_x.append(x)

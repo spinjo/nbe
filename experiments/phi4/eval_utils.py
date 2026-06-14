@@ -44,8 +44,12 @@ def record_feature(feats, name, value, std=None):
 
 
 def collision_breakdown_features(feats, breakdown):
-    record_feature(feats, "gain_over_h", breakdown.gain.mean().item(), breakdown.gain_std.mean().item())
-    record_feature(feats, "loss_over_h", breakdown.loss.mean().item(), breakdown.loss_std.mean().item())
+    record_feature(
+        feats, "gain_over_h", breakdown.gain.mean().item(), breakdown.gain_std.mean().item()
+    )
+    record_feature(
+        feats, "loss_over_h", breakdown.loss.mean().item(), breakdown.loss_std.mean().item()
+    )
     record_feature(
         feats, "coll_over_h", breakdown.net.abs().mean().item(), breakdown.net_std.mean().item()
     )

@@ -31,24 +31,39 @@ evolution:
  logx0: -2.0
  logx_max: 0.0
  dlogx: 0.2
- integrator: euler
- step_control: fixed
+ integrator: crank_nicolson  # crank_nicolson (2nd order) | euler (1st order)
+ step_control: pi         # pi (adaptive, embedded-error) | fixed | adaptive  (pi requires crank_nicolson)
  dlogx_min: 0.02
  dlogx_max: 0.5
  shrink: 0.5
  grow: 1.3
  max_retries: 4
+ tol: 1.0                 # pi: normalized WRMS accept threshold (physical tol set by atol/rtol)
+ beta: 0.9
+ kI: 0.7
+ kP: 0.4
+ rho_min: 0.5
+ rho_max: 3.0
+ rho_grow: 1.5
+ dlogx_floor: null
 
 picard:
  max_iters: 30
- patience: 3
- tol: 0.0
- chi2_tol: 2.0
+ chi2_acc: 1.2            # accept at the MC noise floor when robust (median) reduced chi^2 <= this
+ eta_plateau: 0.05        # min relative redchi2 improvement that counts as progress
+ patience: 3             # iters without progress -> accept (healthy) at the expressivity-floor plateau
+ div_factor: 5.0         # reject (stall) when redchi2 grows past this x its start -> dlogx too large
+ snr_min: 1.0             # advisory: median |C/H|/std below which drift is sub-resolution
 
 collision:
  nsamples: 1000
  weighting: true
  weight_rel_floor: 1e-3
+ atol: 1e-6
+ rtol: 1e-3
+ kappa0: 2.0
+ c_inf: 1.0
+ c_mc: 2.0
 
 pretrain:
  gate_tol: 0.02

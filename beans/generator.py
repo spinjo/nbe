@@ -20,6 +20,7 @@ class GammaMixture(Module):
         rate_mean: float = 1,
         rate_std: float = 1,
         num_laggauss: int = 64,
+        rate_floor: float = 0.0,
     ):
         super().__init__()
         self.eps = torch.finfo(torch.get_default_dtype()).eps
@@ -33,10 +34,16 @@ class GammaMixture(Module):
         assert conc_std > 0
         assert rate_mean > 0
         assert rate_std > 0
+        assert rate_floor >= 0
         self.conc_mean = conc_mean
         self.conc_std = conc_std
         self.rate_mean = rate_mean
         self.rate_std = rate_std
+
+        # rate_floor>0 forbids unphysically broad components (mean = conc/rate). They sit far in the
+        # tail where y^2*f ~ 0 (a flat direction the y^2*f loss can't see) yet blow up moments like
+        # the number density. Default 0 -> only the overflow guard, i.e. unchanged behaviour.
+        self._rate_min = max(self.tiny, rate_floor * rate_mean)
 
         self.num_laggauss = num_laggauss
 
@@ -47,7 +54,7 @@ class GammaMixture(Module):
         arg = F.softplus(self.conc_std * params[..., 2].clamp(max=max))
         concentration = 1 + arg * (self.conc_mean - 1) / math.log(2)
         rate = params[..., 1].mul(self.rate_std).clamp(max=max).exp() * self.rate_mean
-        rate = rate.clamp(min=self.tiny)
+        rate = rate.clamp(min=self._rate_min)
         return log_weights, concentration, rate
 
     @staticmethod

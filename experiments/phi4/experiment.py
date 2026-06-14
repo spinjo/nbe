@@ -6,10 +6,11 @@ import os
 import torch
 from hydra.utils import instantiate
 
-from beans.ode import AdaptiveStep, EulerTarget, FixedStep, ODEStepper, ParameterTrajectory
+from beans.ode import ParameterTrajectory
 from beans.pretrain import equilibrium_pretrain_closure
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.plots import get_z_test
+from experiments.distributed import broadcast_
 from experiments.logger import LOGGER
 from experiments.phi4.eval_utils import (
     collision_breakdown_features,
@@ -20,6 +21,7 @@ from experiments.phi4.eval_utils import (
     xdependence_point,
 )
 from experiments.phi4.plots import plotter
+from experiments.utils import build_stepper, make_controller, make_scheme
 
 
 class Phi4SingleExperiment(BaseExperiment):
@@ -39,8 +41,8 @@ class Phi4SingleExperiment(BaseExperiment):
 
         # ODEStepper needs self.optimizer, so it is built in _march()
         self.trajectory = ParameterTrajectory(particle)
-        self.target_builder = self._make_target_builder()
-        self.controller = self._make_controller()
+        self.scheme = make_scheme(self.cfg)
+        self.controller = make_controller(self.cfg)
         T = particle.temperature
         self.val_grid = get_z_test(self.cfg.evaluation.grid_size).to(self.device) * T
         self.logx0 = self._resolve_logx0()
@@ -65,27 +67,6 @@ class Phi4SingleExperiment(BaseExperiment):
         )
         return logx0
 
-    def _make_target_builder(self):
-        integrator = self.cfg.evolution.integrator
-        if integrator == "euler":
-            return EulerTarget()
-        raise NotImplementedError(f"integrator {integrator!r} not implemented (Euler only)")
-
-    def _make_controller(self):
-        ev = self.cfg.evolution
-        if ev.step_control == "fixed":
-            return FixedStep(ev.dlogx)
-        if ev.step_control == "adaptive":
-            return AdaptiveStep(
-                ev.dlogx,
-                dlogx_min=ev.dlogx_min,
-                dlogx_max=ev.dlogx_max,
-                shrink=ev.shrink,
-                grow=ev.grow,
-                grow_below=self.cfg.picard.max_iters // 2,
-            )
-        raise NotImplementedError(f"step_control {ev.step_control!r} not implemented")
-
     def make_closure(self):
         return equilibrium_pretrain_closure(self.particles, self.rho0, self.cfg.training.batchsize)
 
@@ -105,9 +86,13 @@ class Phi4SingleExperiment(BaseExperiment):
     def train(self):
         particle = self.particles[0]
         particle.set_logx(self.logx0)
+        particle.use_equilibrium_self_energy = (
+            True  # pretrain: self-consistent equilibrium thermal mass
+        )
         super().train()  # equilibrium fit at x0 (the boundary condition)
         self.trajectory.snapshot(self.logx0)
         self._check_pretrain_gate()
+        particle.use_equilibrium_self_energy = False  # march: in-medium lagged occupation
         self._march()
 
     def _check_pretrain_gate(self):
@@ -138,39 +123,28 @@ class Phi4SingleExperiment(BaseExperiment):
 
     def _march(self):
         particle = self.particles[0]
-        self.stepper = ODEStepper(
-            particle,
-            self.bath,
-            self.optimizer,
-            self.target_builder,
-            rho0=self.rho0,
-            batchsize=self.cfg.training.batchsize,
-            nsamples=self.cfg.collision.nsamples,
-            max_iters=self.cfg.picard.max_iters,
-            patience=self.cfg.picard.patience,
-            tol=self.cfg.picard.tol,
-            weighting=self.cfg.collision.weighting,
-            weight_rel_floor=self.cfg.collision.weight_rel_floor,
-            chi2_tol=self.cfg.picard.chi2_tol,
-            ip=0,
+        self.stepper = build_stepper(
+            self.cfg, particle, self.bath, self.optimizer, self.scheme, rho0=self.rho0, ip=0
         )
 
         LOGGER.info(
             f"Marching logx: {self.logx0:.3f} -> {self.logx_max:.3f} "
-            f"(dlogx={self.cfg.evolution.dlogx}, step_control={self.cfg.evolution.step_control})"
+            f"(integrator={self.cfg.evolution.integrator}, dlogx={self.cfg.evolution.dlogx}, "
+            f"step_control={self.cfg.evolution.step_control})"
         )
-        # adaptive: a non-converged step is rolled back and re-run at a shrunk dlogx (fixed always commits)
+        # adaptive/pi: a rejected step is rolled back and re-run at a shrunk dlogx (fixed always commits)
         ev = self.cfg.evolution
-        retry = ev.step_control == "adaptive"
+        retry = ev.step_control in ("adaptive", "pi")
         max_retries, dlogx_min = (int(ev.max_retries), float(ev.dlogx_min)) if retry else (0, 0.0)
 
+        node = self.stepper.prime_node(self.logx0)  # FSAL old-node seed (None for Euler)
         logx, last = self.logx0, None
         while logx < self.logx_max - 1e-12:
             dlogx = self.controller.next_dlogx(last)
             attempt = 0
             while True:
                 logx_new = min(logx + dlogx, self.logx_max)
-                last = self.stepper.run_step(logx, logx_new)
+                last = self.stepper.run_step(logx, logx_new, old_node=node)
                 if last["converged"] or attempt >= max_retries or dlogx <= dlogx_min * (1 + 1e-9):
                     break
                 self.trajectory.restore_nearest(logx, self.rho0)
@@ -178,9 +152,11 @@ class Phi4SingleExperiment(BaseExperiment):
                 self.controller.dlogx = dlogx
                 attempt += 1
                 LOGGER.info(
-                    f"  retry {attempt}/{max_retries} at dlogx={dlogx:.3g} (Picard did not converge)"
+                    f"  retry {attempt}/{max_retries} at dlogx={dlogx:.3g} ({last['flag']})"
                 )
             self.trajectory.snapshot(logx_new)
+            if last.get("node") is not None:  # FSAL: refresh the old node only on commit
+                node = last["node"]
 
             # evolution curve at the committed step (re-prepare at B=1; run_step left B=G)
             particle.set_logx(logx_new)
@@ -194,14 +170,15 @@ class Phi4SingleExperiment(BaseExperiment):
             self.march_history.append(last.get("history", []))
             self.march_n.append(n)
             self.march_n_eq.append(n_eq)
+            err = f", err2={last['err2']:.2e}" if last.get("err2") is not None else ""
             msg = (
-                f"logx={logx_new:.3f} (x={math.exp(logx_new):.3e}): {last['iters']} Picard iters, "
-                f"redchi2={last['val']:.2f}, n={n:.3e} (n_eq={n_eq:.3e})"
+                f"logx={logx_new:.3f} (x={math.exp(logx_new):.3e}): {last['iters']} iters "
+                f"[{last['flag']}], redchi2={last['val']:.2f}{err}, n={n:.3e} (n_eq={n_eq:.3e})"
             )
             if last["converged"]:
                 LOGGER.info(msg)
             else:
-                LOGGER.warning(msg + " -- Picard did NOT converge (dlogx too large?)")
+                LOGGER.warning(msg + " -- step REJECTED (dlogx too large?)")
             logx = logx_new
         LOGGER.info(f"Finished marching {len(self.march_logx)} steps")
 
@@ -235,7 +212,7 @@ class Phi4SingleExperiment(BaseExperiment):
             point = xdependence_point(particle, self.val_grid)
             # re-prepare at B=Ns for the collision (set_logx persists from restore)
             particle.prepare(self.rho0.expand(Ns, -1))
-            y_s = particle.sample(1)[0].reshape(-1).detach()
+            y_s = broadcast_(particle.sample(1)[0].reshape(-1).detach())  # shared across ranks
             bd = self.bath.get_collision_breakdown(y_s, nsamples, ip=0)
             self.eval_x.append(x)
             for k, v in point.items():

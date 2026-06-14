@@ -11,6 +11,7 @@ generator_kwargs:
  conc_std: 5
  rate_mean: 1
  rate_std: 1
+ rate_floor: 0   # >0 forbids broad tail components (mean=conc/rate) that blow up moments; 0 = off
 
 defaults:
  - abstractparticle

@@ -99,3 +99,20 @@ def test_general_moment_extra_dims(batchsize=5, N=7, n_dist=8, num_laggauss=32):
         col = generator.general_moment(params, lambda z, j=j: ext[:, j, :] * z**2, extra_dims=0)
         assert col.shape == (batchsize,)
         torch.testing.assert_close(full[:, j], col, atol=1e-13, rtol=1e-13)
+
+
+def test_rate_floor_bounds_broad_components():
+    """rate_floor>0 clamps the rate (mean=conc/rate), forbidding the far-tail components that blow up
+    moments; default rate_floor=0 leaves the rate free down to the overflow guard."""
+    torch.set_default_dtype(torch.float64)
+    n_dist, rate_mean = 4, 2.0
+    params = torch.zeros(1, 3 * n_dist)
+    params[..., 1::3] = -50.0  # rate channel: exp(-50*rate_std) -> ~0 without a floor
+
+    floored = GammaMixture(n_dist=n_dist, rate_mean=rate_mean, rate_floor=0.1)
+    _, _, rate = floored._unpack_params(params)
+    assert (rate >= 0.1 * rate_mean - 1e-12).all()
+
+    free = GammaMixture(n_dist=n_dist, rate_mean=rate_mean)  # default floor 0
+    _, _, rate0 = free._unpack_params(params)
+    assert rate0.min() < 1e-10

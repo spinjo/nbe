@@ -20,6 +20,7 @@ from beans.natgrad import (
     NaturalGradientOptimizer,
     TruncatedSVDSolver,
 )
+from experiments.distributed import broadcast_module_
 from experiments.logger import FORMATTER, LOGGER, MEMORY_HANDLER, RankFilter
 
 # True to debug autograd issues (slow)
@@ -27,10 +28,11 @@ torch.autograd.set_detect_anomaly(False)
 
 
 class BaseExperiment:
-    def __init__(self, cfg, rank=0, world_size=1):
+    def __init__(self, cfg, rank=0, world_size=1, local_rank=0):
         self.cfg = cfg
         self.rank = rank
         self.world_size = world_size
+        self.local_rank = local_rank
         self.is_master = rank == 0
 
     def __call__(self):
@@ -77,12 +79,12 @@ class BaseExperiment:
             self._save_state()
 
         if self.cfg.evaluate:
-            self.evaluate()
+            self.evaluate()  # collective when it touches the collision; workers join, master records
 
-        if self.cfg.plot and self.cfg.save:
+        if self.cfg.plot and self.cfg.save and self.is_master:
             self.plot()
 
-        if self.device == torch.device("cuda"):
+        if self.device.type == "cuda":
             max_gpuram_used = torch.cuda.max_memory_allocated() / 1024**3
             max_gpuram_total = torch.cuda.mem_get_info()[1] / 1024**3
             LOGGER.info(f"GPU_RAM_max_used = {max_gpuram_used:.3} GB")
@@ -113,14 +115,11 @@ class BaseExperiment:
                 raise ValueError(f"Cannot load particles from {state_path}") from err
 
         self.particles.to(self.device, dtype=self.dtype)
-        if self.world_size > 1:
-            self.particles = torch.nn.parallel.DistributedDataParallel(
-                self.particles,
-                device_ids=[self.rank],
-                output_device=self.rank,
-                broadcast_buffers=False,
-                find_unused_parameters=False,
-            )
+        # NOTE: no DistributedDataParallel wrap. The natural-gradient optimizer never calls
+        # .backward(); it differentiates via torch.func.functional_call/vmap over named_parameters(),
+        # so DDP's gradient-hook all-reduce is dead and its `module.` prefix breaks the optimizer's
+        # param plumbing. Multi-GPU here is data-parallel over the collision integral with a
+        # master-only solve (see beans/ode/stepper.py); params are kept in sync by broadcast.
 
     def _init(self):
         run_name = self._init_experiment()
@@ -161,15 +160,19 @@ class BaseExperiment:
                 self.cfg.run_dir = run_dir
 
         if self.cfg.seed is not None:
-            LOGGER.info(f"Using seed {self.cfg.seed}")
-            torch.random.manual_seed(self.cfg.seed)
-            np.random.seed(self.cfg.seed)
+            LOGGER.info(f"Using seed {self.cfg.seed} (+rank for the data-parallel inner-MC split)")
+            # rank-offset so each rank draws independent inner collision samples; model init and
+            # outer momenta diverge too but are re-synced by broadcast (see init_particles / stepper)
+            torch.random.manual_seed(self.cfg.seed + self.rank)
+            np.random.seed(self.cfg.seed + self.rank)
 
         return run_name
 
     def _init_directory(self):
         if not self.cfg.save:
             LOGGER.info("Running with save=False, i.e. no outputs will be saved")
+            return
+        if not self.is_master:  # only the master writes run dirs / source.zip
             return
 
         run_dir = Path(self.cfg.run_dir).resolve()
@@ -203,7 +206,7 @@ class BaseExperiment:
             LOGGER.info("Logger already initialized")
             return
 
-        if self.cfg.save:
+        if self.cfg.save and self.is_master:  # only the master writes the log file
             file_handler = logging.FileHandler(
                 Path(self.cfg.run_dir) / f"out_{self.cfg.run_idx}.log"
             )
@@ -231,12 +234,12 @@ class BaseExperiment:
 
     def _init_backend(self):
         self.device = (
-            torch.device("cuda")
+            torch.device("cuda", self.local_rank)  # each rank on its own GPU
             if torch.cuda.is_available() and self.cfg.gpus != 0
             else torch.device("cpu")
         )
         torch.set_default_device(self.device)
-        LOGGER.info(f"Using device {self.device}; see {self.world_size} GPUs in total")
+        LOGGER.info(f"Using device {self.device}; see {self.world_size} rank(s) in total")
 
         self.dtype = torch.float64 if self.cfg.use_float64 else torch.float32
         torch.set_default_dtype(self.dtype)
@@ -365,6 +368,12 @@ class BaseExperiment:
         self.val_metrics = self._init_metrics()
         self.val_metrics["step"] = []
 
+        # Pretrain (equilibrium fit) is collision-free, so the master runs it alone; the workers wait
+        # at the broadcast below and receive the pretrained params. The subsequent march is collective.
+        if not self.is_master:
+            broadcast_module_(self.particles)
+            return
+
         # early stopping: progress (resets patience) requires improving the best by > es_min_delta RELATIVE
         smallest_val_loss = 1e10
         patience = 0
@@ -436,6 +445,7 @@ class BaseExperiment:
         LOGGER.info(
             f"Spend {train_time / full_time * 100:.2f}% training and {val_time / full_time * 100:.2f}% validating"
         )
+        broadcast_module_(self.particles)  # hand the pretrained params to the workers for the march
 
     def _step(self, step):
         closure = self.make_closure()
@@ -480,7 +490,7 @@ class BaseExperiment:
         raise NotImplementedError()
 
     def _save_config(self, filename):
-        if not self.cfg.save:
+        if not self.cfg.save or not self.is_master:
             return
 
         config_filename = Path(self.cfg.run_dir) / filename
@@ -489,7 +499,7 @@ class BaseExperiment:
             file.write(OmegaConf.to_yaml(self.cfg))
 
     def _save_state(self, filename=None):
-        if not self.cfg.save:
+        if not self.cfg.save or not self.is_master:
             return
 
         if filename is None:

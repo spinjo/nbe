@@ -11,6 +11,7 @@ from beans.kinematics import (
     spherical_to_cartesian,
     trafo_to_z_axis,
 )
+from experiments.distributed import all_reduce_sum_, get_world_size
 from experiments.logger import LOGGER
 
 
@@ -92,26 +93,48 @@ class Bath:
         hubble = (8 * math.pi / 3 * grav * rho_total).clamp(min=self.tiny).sqrt()
         return hubble
 
+    def _split_nsamples(self, nsamples):
+        # data-parallel inner-MC split: each rank draws ceil(nsamples/world_size) inner samples
+        return -(-nsamples // get_world_size())
+
+    def _reduce_mc(self, delta):
+        """Per-outer-sample inner-MC mean and standard error of `delta` (Ns, n_local), combined
+        across ranks. world_size==1 takes the original two-pass path (byte-identical); world_size>1
+        all-reduces the summary stats (s1, s2, count) and forms the pooled mean/variance."""
+        n_local = delta.shape[-1]
+        n_total = n_local * get_world_size()
+        if get_world_size() == 1:
+            mean = delta.mean(dim=-1)
+            var = delta.var(dim=-1, correction=1)
+        else:
+            s1 = delta.sum(dim=-1)
+            s2 = delta.square().sum(dim=-1)
+            stats = all_reduce_sum_(torch.stack([s1, s2]))  # one collective for both moments
+            S1, S2 = stats[0], stats[1]
+            mean = S1 / n_total
+            var = (S2 - S1 * S1 / n_total) / (n_total - 1)
+        std = (var.clamp(min=self.tiny) / n_total).sqrt().clamp(min=self.eps)
+        return mean, std
+
     @torch.no_grad()  # detached data; also keeps madspace off the autograd tape
     def get_collision_step_term(self, y1, nsamples, ip=0):
         """Per-outer-sample step term y^2*(C/H) and its MC std, for particle `ip`.
 
         y1 (Ns,)/(Ns,1) is the fixed outer momentum; inner MC over nsamples. REQUIRES particles
         prepared at batch B=Ns. C/H = integrand/(2E)/H from H*df/dlogx = integrand/(2E); fitting
-        y^2*f makes the y^2 the entire density conversion."""
+        y^2*f makes the y^2 the entire density conversion. Under multi-GPU the inner MC is split over
+        ranks (data parallel); y1 must be identical across ranks (broadcast by the stepper)."""
         y1 = y1.reshape(-1, 1)  # (Ns, 1)
         E1 = self.particles[ip].get_energy(y1)
         H = self.get_hubble().reshape(-1, 1)  # global per outer sample
+        n_local = self._split_nsamples(nsamples)
         integrand = 0.0
         for proc in self.process_list_by_particle[ip]:
-            proc.collision_contribution(nsamples, y1=y1)
-            integrand = integrand + proc.results["integrand"]  # (Ns, N) = amp * Lambda * det
+            proc.collision_contribution(n_local, y1=y1)
+            integrand = integrand + proc.results["integrand"]  # (Ns, n_local) = amp * Lambda * det
 
-        delta = integrand / (2 * E1) / H  # (Ns, N) per-inner-sample C/H estimator
-        N = delta.shape[-1]
-        c_over_h = delta.mean(dim=-1)  # (Ns,)
-        var = delta.var(dim=-1, correction=1)
-        std = (var.clamp(min=self.tiny) / N).sqrt().clamp(min=self.eps)
+        delta = integrand / (2 * E1) / H  # (Ns, n_local) per-inner-sample C/H estimator
+        c_over_h, std = self._reduce_mc(delta)  # (Ns,), combined across ranks
 
         y2 = y1.squeeze(-1) ** 2
         return CollisionStepTerm(step_term=y2 * c_over_h, std=y2 * std, c_over_h=c_over_h)
@@ -123,19 +146,16 @@ class Bath:
         y1 = y1.reshape(-1, 1)  # (Ns, 1)
         E1 = self.particles[ip].get_energy(y1)
         H = self.get_hubble().reshape(-1, 1)
+        n_local = self._split_nsamples(nsamples)
         integrand = integrand_pls = integrand_mns = 0.0
         for proc in self.process_list_by_particle[ip]:
-            proc.collision_contribution(nsamples, y1=y1)
+            proc.collision_contribution(n_local, y1=y1)
             integrand = integrand + proc.results["integrand"]
             integrand_pls = integrand_pls + proc.results["integrand_pls"]  # gain (Gamma_+)
             integrand_mns = integrand_mns + proc.results["integrand_mns"]  # loss (Gamma_-)
 
         def mean_std(integ):
-            delta = integ / (2 * E1) / H  # (Ns, N) per-inner-sample estimator
-            N = delta.shape[-1]
-            mean = delta.mean(dim=-1)  # (Ns,)
-            std = (delta.var(dim=-1, correction=1).clamp(min=self.tiny) / N).sqrt()
-            return mean, std.clamp(min=self.eps)
+            return self._reduce_mc(integ / (2 * E1) / H)  # (Ns,), combined across ranks
 
         net, net_std = mean_std(integrand)
         gain, gain_std = mean_std(integrand_pls)

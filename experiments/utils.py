@@ -1,5 +1,92 @@
 import torch
 
+from beans.ode import (
+    AdaptiveStep,
+    CrankNicolson,
+    FixedStep,
+    ImplicitEuler,
+    ODEStepper,
+    PIController,
+)
+from experiments.logger import LOGGER
+
+
+def make_scheme(cfg):
+    """Integrator scheme from cfg.evolution.integrator (shared by the marching experiments)."""
+    integrator = cfg.evolution.integrator
+    if integrator == "euler":
+        return ImplicitEuler()
+    if integrator == "crank_nicolson":
+        return CrankNicolson()
+    raise NotImplementedError(f"integrator {integrator!r} not implemented")
+
+
+def make_controller(cfg):
+    """Step-size controller from cfg.evolution.step_control (fixed | adaptive | pi)."""
+    ev = cfg.evolution
+    if ev.step_control == "fixed":
+        return FixedStep(ev.dlogx)
+    if ev.step_control == "adaptive":
+        return AdaptiveStep(
+            ev.dlogx,
+            dlogx_min=ev.dlogx_min,
+            dlogx_max=ev.dlogx_max,
+            shrink=ev.shrink,
+            grow=ev.grow,
+            grow_below=cfg.picard.max_iters // 2,
+        )
+    if ev.step_control == "pi":
+        if cfg.evolution.integrator != "crank_nicolson":
+            raise ValueError(
+                "step_control='pi' needs an embedded error estimate (integrator=crank_nicolson)"
+            )
+        return PIController(
+            ev.dlogx,
+            tol=ev.tol,
+            dlogx_min=ev.dlogx_min,
+            dlogx_max=ev.dlogx_max,
+            dlogx_floor=ev.get("dlogx_floor", None),
+            beta=ev.get("beta", 0.9),
+            kI=ev.get("kI", 0.7),
+            kP=ev.get("kP", 0.4),
+            rho_min=ev.get("rho_min", 0.5),
+            rho_max=ev.get("rho_max", 3.0),
+            rho_grow=ev.get("rho_grow", 1.5),
+            logger=LOGGER,
+        )
+    raise NotImplementedError(f"step_control {ev.step_control!r} not implemented")
+
+
+def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, ip=None):
+    """ODEStepper wired from cfg (shared by phi4 / phi4_n / neff). tol is passed only in PI mode so
+    fixed/adaptive accept on the exit flag alone."""
+    c = cfg.collision
+    tol = cfg.evolution.tol if cfg.evolution.step_control == "pi" else None
+    return ODEStepper(
+        particles,
+        bath,
+        optimizer,
+        scheme,
+        rho0=rho0,
+        batchsize=cfg.training.batchsize,
+        nsamples=c.nsamples,
+        max_iters=cfg.picard.max_iters,
+        chi2_acc=cfg.picard.chi2_acc,
+        eta_plateau=cfg.picard.get("eta_plateau", 0.05),
+        patience=cfg.picard.get("patience", 3),
+        div_factor=cfg.picard.get("div_factor", 5.0),
+        snr_min=cfg.picard.snr_min,
+        weighting=c.weighting,
+        weight_rel_floor=c.weight_rel_floor,
+        tol=tol,
+        atol=c.get("atol", 1e-6),
+        rtol=c.get("rtol", 1e-3),
+        kappa0=c.get("kappa0", 2.0),
+        c_inf=c.get("c_inf", 1.0),
+        c_mc=c.get("c_mc", 1.0),
+        ip=ip,
+    )
+
 
 def trapezoidal_weights(x):
     dx = torch.zeros_like(x)

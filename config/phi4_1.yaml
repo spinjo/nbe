@@ -24,32 +24,49 @@ training:
  es_patience: 8
  es_min_delta: 3e-2       # stop once a validation improves val by less than this fraction
 
-# x-evolution: Euler steps in logx, each solved implicitly by a Picard loop
+# x-evolution: implicit steps in logx, each solved by a Picard loop of natural-gradient fits
 evolution:
  mT0_target: 1e-4         # derive logx0 from this target m(x0)/T; null -> use logx0 below
  logx0: -2.0              # start; used when mT0_target is null (e.g. the massless case)
  logx_max: 0.0
- dlogx: 0.2
- integrator: euler        # euler only
- step_control: fixed      # fixed | adaptive (the keys below apply only when adaptive)
- dlogx_min: 0.02          # adaptive: dlogx floor (also the reject-and-retry floor)
- dlogx_max: 0.5           # adaptive: dlogx ceiling
- shrink: 0.5              # adaptive: shrink dlogx on non-convergence
+ dlogx: 0.2               # initial step; pi adapts it between dlogx_min and dlogx_max
+ integrator: crank_nicolson  # crank_nicolson (2nd order, A-stable) | euler (1st order, L-stable)
+ step_control: pi         # pi (adaptive, embedded-error) | fixed | adaptive  (pi requires crank_nicolson)
+ dlogx_min: 0.02          # adaptive/pi: dlogx floor (also the reject-and-retry floor)
+ dlogx_max: 0.5           # adaptive/pi: dlogx ceiling
+ shrink: 0.5              # adaptive/pi: shrink dlogx on a rejected step
  grow: 1.3                # adaptive: grow dlogx after an easy step
- max_retries: 4           # adaptive: max reject-and-retry attempts per step
+ max_retries: 4           # adaptive/pi: max reject-and-retry attempts per step
+ # pi controller (embedded-error adaptive; uses the CN local-error estimate)
+ tol: 1.0                # pi: normalized WRMS accept threshold (physical tol set by atol/rtol below)
+ beta: 0.9               # pi: safety factor
+ kI: 0.7                 # pi: integral gain
+ kP: 0.4                 # pi: proportional gain
+ rho_min: 0.5            # pi: min step ratio per accept
+ rho_max: 3.0            # pi: max step ratio per accept
+ rho_grow: 1.5           # pi: growth cap per accept
+ dlogx_floor: null       # pi: MC-noise floor on dlogx; null -> use dlogx_min
 
-# Picard inner loop per x-step
+# Picard inner loop per x-step (4-flag exit: noop / healthy -> accept, stall / cap -> reject)
 picard:
  max_iters: 30
- patience: 3              # iterations without a reduced-chi^2 drop before committing the best fit
- tol: 0.0                 # plateau epsilon on reduced chi^2
- chi2_tol: 2.0            # converged when reduced chi^2 <= this (1 = MC noise floor at the fixed point)
+ chi2_acc: 1.2           # accept at the MC noise floor when robust (median) reduced chi^2 <= this
+ eta_plateau: 0.05       # min relative redchi2 improvement that counts as progress
+ patience: 3             # iters without progress -> accept (healthy) at the expressivity-floor plateau
+ div_factor: 5.0         # reject (stall) when redchi2 grows past this x its start -> dlogx too large
+ snr_min: 1.0            # advisory: median |C/H|/std below which drift is sub-resolution
 
 # collision step term y^2*(C/H)
 collision:
  nsamples: 500            # inner MC samples per outer point
  weighting: true          # inverse-std (BLUE) weighting of the residual terms
  weight_rel_floor: 1e-3   # floor std at this fraction of max(std); caps the weight spread at 1/floor
+ # pi error-norm scales (used only when step_control=pi)
+ atol: 1e-6              # absolute tolerance band for the per-step local error in g=y^2*f
+ rtol: 1e-3              # relative tolerance band (vs |g|) -- the physical accuracy knob
+ kappa0: 2.0             # L-inf acceptance base multiple of tol
+ c_inf: 1.0              # L-inf Gumbel correction coefficient (kappa = kappa0 + c_inf*sqrt(log Ns))
+ c_mc: 2.0              # noise-interlock factor: folds c_mc*sigma_e into the error scale
 
 # pretrain quality gate at x0 (the march preserves the boundary condition)
 pretrain:

@@ -96,6 +96,7 @@ class AbstractParticle(Module):
             return 0.0
 
         self._self_energy_func = zero_self_energy
+        self._has_self_energy = False  # True once a non-trivial self-energy is set
         self._logx = 0.0  # log freeze-out clock (logx=0 <-> x=1)
         self.rho = None  # set by prepare()
         self.mass = None  # set by prepare(); theta-independent
@@ -125,6 +126,7 @@ class AbstractParticle(Module):
     def set_self_energy_func(self, func):
         # func() returns the thermal self-energy Pi (units mass^2)
         self._self_energy_func = func
+        self._has_self_energy = True
 
     def set_logx(self, logx: float):
         # set before prepare() (mass flows into the ParticleState cache)
@@ -479,9 +481,42 @@ class EquilibriumParticle(AbstractParticle):
         self._temperature_per_rho = None  # used iff learn_temperature
         self._chem_pot_per_rho = None  # used iff learn_chemical_potential
 
+    def _eta_eq_at_mass(self, mass: torch.Tensor):
+        # eta_density of the equilibrium at a trial effective mass (T, mu fixed)
+        m = mass.unsqueeze(-1)
+        temperature = self.get_temperature().unsqueeze(-1)
+        chem_pot = self.get_chemical_potential().unsqueeze(-1)
+        return self._get_equi_moments(temperature=temperature, chemical_potential=chem_pot, mass=m)[
+            0
+        ]
+
+    def _solve_thermal_mass(self, max_iters: int = 50, omega: float = 0.5, tol: float = 1e-12):
+        """Self-consistent m^2 = m_vac^2 + Pi(eta_eq(m)) by damped fixed-point on the EXACT analytic
+        eta_eq(m). A robust contraction (eta_eq varies slowly, the sqrt damps the feedback) -> a few
+        iterations, decoupled from the network. This is Fix A: the equilibrium thermal mass is a
+        property of the equilibrium state, so solve it here once rather than lagging the learned eta."""
+        m_vac = self.get_mass(neglect_thermal=True)
+        mass = m_vac
+        for _ in range(max_iters):
+            self.eta_density = self._eta_eq_at_mass(mass)  # scratch eta read by _self_energy_func
+            update = (
+                1 - omega
+            ) * mass + omega * self.get_mass()  # get_mass = sqrt(m_vac^2 + Pi(eta))
+            converged = (update - mass).abs().max() <= tol * mass.abs().clamp(min=tol).max()
+            mass = update
+            if converged:
+                break
+        return mass
+
     def prepare(self, rho: torch.Tensor, max: float = 50):
         self.rho = rho
-        self.mass = self.get_mass(neglect_thermal=True)
+        if self._has_self_energy:
+            assert not (self.learn_temperature or self.learn_chemical_potential), (
+                "thermal self-energy solve assumes fixed T, mu"
+            )
+            self.mass = self._solve_thermal_mass()
+        else:
+            self.mass = self.get_mass(neglect_thermal=True)
         mass = self.mass
 
         if self.learn_temperature or self.learn_chemical_potential:
@@ -510,7 +545,7 @@ class EquilibriumParticle(AbstractParticle):
         self.Fdeg = 1 + self.sign * f2_moment / number_density.clamp(min=self.tiny)
 
         if self.is_boson:
-            full_mass = self.get_mass().unsqueeze(-1)
+            full_mass = self.mass.unsqueeze(-1)  # = m_eff* (self-consistent) or vacuum mass
             mu_T = chem_pot / temperature
             zk1 = bessel_zk1(self.k * full_mass / temperature)
             log_weights = self.k * mu_T + zk1.clamp(min=self.tiny).log() - 2 * self.k.log()
