@@ -42,6 +42,10 @@ class ODEStepper:
         batchsize,
         nsamples,
         max_iters,
+        accumulate=1,
+        reset_momentum_per_step=False,
+        stall_reject=False,
+        n_tol=None,
         chi2_acc=1.2,
         eta_plateau=0.05,
         patience=3,
@@ -55,6 +59,7 @@ class ODEStepper:
         kappa0=2.0,
         c_inf=1.0,
         c_mc=1.0,
+        max_dn=None,
         ip=None,
     ):
         # ip maps each stepper particle to its bath particle index; None -> stepper list is the bath list
@@ -76,6 +81,21 @@ class ODEStepper:
         self.rho0 = rho0  # (1, num_rho) single control point
         self.batchsize = batchsize  # Ns outer samples
         self.nsamples = nsamples  # inner MC samples for the collision integral
+        self.accumulate = accumulate  # inner-MC chunks averaged per collision eval (noise / sqrt)
+        # SPRING/PRIME-SR momentum carries an increment across calls; when the stepping optimizer uses
+        # it, reset that state at the top of each x-step so a stale direction from the previous logx
+        # doesn't overshoot the new (warm-started, near-solved) target.
+        self.reset_momentum_per_step = reset_momentum_per_step
+        # treat a residual plateau ABOVE chi2_acc as an undertrained stall (reject -> shrink dlogx),
+        # not an expressivity floor to accept. See the exit classifier in run_step.
+        self.stall_reject = stall_reject
+        # n_tol: robust convergence criterion on the PHYSICAL abundance n. redchi2/solve-loss are
+        # per-sample SHAPE residuals that stay noisy (median z^2 spikes when a few samples' std -> 0
+        # near equilibrium), so they reject perfectly-good steps; but n is an INTEGRAL that averages
+        # that per-sample noise out and is well-determined. Accept a step once n stops moving between
+        # Picard iters (|dn|/n < n_tol) for `patience` iters -> converged to the fixed point in the
+        # quantity we actually care about. None -> criterion off (legacy shape-based exit).
+        self.n_tol = n_tol
         self.max_iters = max_iters
         self.chi2_acc = (
             chi2_acc  # MC-noise-floor acceptance bound (~1 == bulk residual at MC noise)
@@ -98,6 +118,9 @@ class ODEStepper:
         self.atol = atol
         self.rtol = rtol
         self.c_mc = c_mc  # noise-interlock factor on the L-inf scale
+        self.max_dn = (
+            max_dn  # CFL guard: max per-step relative change of the abundance n (None -> off)
+        )
         n_tot = max(len(self.particles) * self.batchsize, 2)
         self.kappa_inf = kappa0 + c_inf * math.sqrt(math.log(n_tot))  # Gumbel max under MC noise
 
@@ -154,11 +177,44 @@ class ODEStepper:
         return float(z2.median()) / self._CHI2_1_MEDIAN
 
     @torch.no_grad()
+    def _solve_loss(self, rho_s, ys, g_targets, stds):
+        # Smooth convergence metric: the optimizer's own objective, the inverse-std (1/std, BLUE) weighted
+        # mean squared residual. Unlike the reported redchi2 (median of 1/std^2-weighted z^2, which sits at
+        # the noisy expressivity-limited tail floor throughout freeze-out), this is the quantity the inner
+        # natural-gradient solve actually minimizes: it descends smoothly and flattens cleanly at the
+        # fixed point, so plateau/divergence detection on it exits as soon as the fit has converged instead
+        # of grinding extra Picard iterations against redchi2 noise. (Same relative std floor as _weights.)
+        total, count = 0.0, 0
+        for j, p in enumerate(self.particles):
+            r = p.fit_quantity(rho_s, ys[j]) - g_targets[j]
+            floor = self.weight_rel_floor * stds[j].max().clamp(min=self.eps)
+            w = 1.0 / stds[j].clamp(min=floor)
+            total += float((w * r * r).sum())
+            count += r.numel()
+        return total / max(count, 1)
+
+    @torch.no_grad()
     def _snr(self, live_steps):
         # median per-sample z-score of C/H vs 0 (|step_term|/std; the y^2 factor cancels). Under detailed
         # balance the mean is consistent with zero -> median ~ 0.67; under real drift -> >> 1.
         zs = torch.cat([s.step_term.abs() / s.std.clamp(min=self.eps) for s in live_steps])
         return float(zs.median())
+
+    @torch.no_grad()
+    def _integrated_drift_z(self, live_steps):
+        # Significance of the batch-INTEGRATED collision drift: |mean(step_term)| / SE(mean), the SE
+        # formed from the independent per-sample inner-MC errors (Var(mean)=Sum sigma_i^2 / N^2). This
+        # complements the per-sample median SNR: as the mass grows the equilibrium shifts slowly, so the
+        # net drift can be sub-resolution PER SAMPLE (median |C/H|/std < snr_min) yet significant once
+        # integrated over the N outer samples (it grows ~sqrt(N) vs the per-sample z). If the noop skips
+        # such a step, the frozen shape drifts off the moving equilibrium and the abundance error
+        # ACCUMULATES step over step -- the systematic freeze-out dip. Gating the noop on this too makes
+        # the stepper track the slowly-shifting equilibrium instead of coasting through it. At true
+        # detailed balance the mean is ~0 so this stays O(1), leaving the genuine no-op region a no-op.
+        terms = torch.cat([s.step_term for s in live_steps])
+        var = torch.cat([s.std for s in live_steps]) ** 2
+        se = var.sum().clamp(min=self.eps).sqrt() / max(terms.numel(), 1)
+        return float(terms.mean().abs() / se.clamp(min=self.eps))
 
     @torch.no_grad()
     def _error_norms(self, errs, g_minuses, stds):
@@ -223,7 +279,9 @@ class ODEStepper:
             y = broadcast_(
                 p.sample(1)[0].reshape(-1).detach()
             )  # shared outer momentum across ranks
-            step = self.bath.get_collision_step_term(y, self.nsamples, ip=self.ips[j])
+            step = self.bath.get_collision_step_term(
+                y, self.nsamples, ip=self.ips[j], accumulate=self.accumulate
+            )
             nodes.append(NodeCollision(y, step.step_term, step.std))
         return nodes
 
@@ -235,6 +293,9 @@ class ODEStepper:
         is set -- the local error is within tolerance."""
         rho_s = self._rho(self.batchsize)
         dlogx = logx_new - logx_minus
+
+        if self.reset_momentum_per_step and hasattr(self.optimizer, "reset_momentum"):
+            self.optimizer.reset_momentum()  # start each x-step's fixed-point solve from zero velocity
 
         broadcast_module_(
             self.particles
@@ -251,12 +312,24 @@ class ODEStepper:
             tuple(c.reshape(-1)[0].detach() for c in p.natgrad_constants(rho_s))
             for p in self.particles
         ]
+        # abundance at logx_minus (the warm-start = previous committed solution): the CFL guard below
+        # bounds the per-step relative change of this physical observable (only needed when it is on)
+        n_minus = (
+            [float(p.get_number_density().mean()) for p in self.particles]
+            if self.max_dn is not None
+            else None
+        )
 
         # Picard iterations at logx_new
         for p in (*self.particles, *self._extra_particles):
             p.set_logx(logx_new)
         flag, used, val, snr = None, 0, math.inf, 0.0
-        best, bad, val0 = math.inf, 0, None  # plateau tracker (best-so-far redchi2 + stall counter)
+        best, bad, sval0 = (
+            math.inf,
+            0,
+            None,
+        )  # plateau tracker (best-so-far solve loss + stall counter)
+        n_prev, n_conv = None, 0  # n-movement convergence tracker (see self.n_tol)
         history = []
         ys = g_minuses = stds = errs = live_steps = []
         for it in range(self.max_iters):
@@ -265,6 +338,17 @@ class ODEStepper:
             # reads every species' f), else species 0's target would use species 1's stale distribution
             for p in (*self.particles, *self._extra_particles):
                 p.prepare(rho_s)
+            # n-movement convergence: max relative change of the abundance across the marched species
+            # since the previous Picard iterate (a low-noise integral; see self.n_tol)
+            if self.n_tol is not None:
+                n_now = [float(p.get_number_density().mean()) for p in self.particles]
+                if n_prev is not None:
+                    dn_iter = max(
+                        abs(a - b) / max(abs(a), self.eps)
+                        for a, b in zip(n_now, n_prev, strict=True)
+                    )
+                    n_conv = n_conv + 1 if dn_iter < self.n_tol else 0
+                n_prev = n_now
             ys, g_targets, weights_list, stds, errs, g_minuses, live_steps = (
                 [],
                 [],
@@ -277,7 +361,9 @@ class ODEStepper:
             for j, p in enumerate(self.particles):
                 y_j = p.sample(1)[0].reshape(-1).detach()  # (Ns,) one outer momentum per slot
                 broadcast_(y_j)  # multi-GPU: all ranks integrate the SAME outer points
-                live = self.bath.get_collision_step_term(y_j, self.nsamples, ip=self.ips[j])
+                live = self.bath.get_collision_step_term(
+                    y_j, self.nsamples, ip=self.ips[j], accumulate=self.accumulate
+                )
                 g_minus = self._g_minus(p, rho_s, y_j, params_minus[j], consts_minus[j])
                 old = old_node[j].query(y_j) if (self.scheme.needs_old_node and old_node) else None
                 g_target, std, err = self.scheme.build(g_minus, live, old, dlogx=dlogx)
@@ -289,26 +375,53 @@ class ODEStepper:
                 g_minuses.append(g_minus)
                 live_steps.append(live)
 
-            val = self._reduced_chi2(rho_s, ys, g_targets, stds)
-            snr = self._snr(live_steps)
-            if val0 is None:
-                val0 = val
-            if val < best * (1.0 - self.eta_plateau):  # meaningful relative improvement
-                best, bad = val, 0
+            val = self._reduced_chi2(rho_s, ys, g_targets, stds)  # reported; chi2_acc noop floor
+            sval = self._solve_loss(rho_s, ys, g_targets, stds)  # smooth convergence metric
+            snr = self._snr(live_steps)  # per-sample median z (reported)
+            # noop discriminant = the LARGER of the per-sample and batch-integrated drift significance,
+            # so a small systematic net drift (sub-resolution per sample but real once integrated) is NOT
+            # skipped -- that skip is what let the abundance drift below equilibrium and accumulate.
+            drift_z = max(snr, self._integrated_drift_z(live_steps))
+            if sval0 is None:
+                sval0 = sval
+            if sval < best * (1.0 - self.eta_plateau):  # meaningful relative improvement
+                best, bad = sval, 0
             else:
                 bad += 1
 
-            # Classify on the robust reduced chi^2. The floor (chi2_acc) is only reachable when the model
-            # CAN fit to MC precision (massless / deep relativistic). In freeze-out the gamma mixture is
-            # expressivity-limited, so the solve converges to a plateau ABOVE the floor -- that is success
-            # (healthy), not a reject. Reject only on divergence (the implicit Picard is not contractive
-            # -> redchi2 grows past div_factor*val0) or the iteration cap.
-            if val <= self.chi2_acc:  # at the MC noise floor
+            # Classify the exit. Plateau and divergence are judged on the SMOOTH solve loss `sval` (the
+            # optimizer's own 1/std-weighted objective), which descends cleanly and flattens at the fixed
+            # point; the reported redchi2 (`val`) is the noisy median-z^2 that sits at the expressivity
+            # floor throughout freeze-out, so it is kept only for the deep-relativistic noop floor below.
+            # In freeze-out the gamma mixture is expressivity-limited, so the solve flattens ABOVE the MC
+            # floor -- that plateau is success (healthy), not a reject. Reject only on divergence (the
+            # implicit Picard is not contractive -> sval grows past div_factor*sval0) or the iteration cap.
+            #
+            # SNR fast path (the "nothing happens" region): when the per-sample collision drift is below
+            # MC resolution (median |C/H|/std < snr_min), there is nothing to fit -- the warm-started
+            # equilibrium net is already correct. Accept immediately. This is the robust signal in the
+            # near-equilibrium regime where redchi2 is meaningless: the MC std -> 0 pointwise as the
+            # collision -> detailed balance, so redchi2's denominator collapses and it blows up (and
+            # never reaches chi2_acc) even though the step is a true no-op.
+            if drift_z < self.snr_min:  # neither per-sample nor integrated drift resolvable -> noop
                 flag = "noop" if it == 0 else "healthy"
-            elif it >= 1 and val > self.div_factor * val0:  # non-contractive -> dlogx too large
-                flag = "stall"
-            elif bad >= self.patience:  # converged to the optimizer's (expressivity) floor
+            elif self.n_tol is not None and n_conv >= self.patience:
+                # the abundance stopped moving between iterates -> converged in the physical observable
+                # (robust to the per-sample redchi2/solve-loss noise that spuriously rejects good steps)
                 flag = "healthy"
+            elif val <= self.chi2_acc:  # residual reached the MC noise floor -> converged
+                flag = "noop" if it == 0 else "healthy"
+            elif it >= 1 and sval > self.div_factor * sval0:  # non-contractive -> dlogx too large
+                flag = "stall"
+            elif bad >= self.patience:
+                # residual plateaued. Two readings: a genuine expressivity floor (accept -- nothing
+                # better is reachable) OR an undertrained STALL of the stiff implicit solve (reject, so
+                # the controller shrinks dlogx -> less stiff -> retries and actually reaches the fixed
+                # point). The gamma mixture provably fits equilibrium to ~1e-8, so in this experiment a
+                # plateau ABOVE the noise floor (val > chi2_acc) is a stall, not expressivity. With
+                # stall_reject the shrink-and-retry loop converges the step (and, at dlogx_min, commits);
+                # legacy behaviour accepts the plateau (needed where the model truly cannot reach the floor).
+                flag = "stall" if self.stall_reject else "healthy"
             else:
                 flag = None  # still descending: take a step
 
@@ -343,10 +456,30 @@ class ODEStepper:
         )
         err2, errinf = (None, None)
         accepted = flag in ("healthy", "noop")
+        dn = None
         if accepted:
             err2, errinf = self._error_norms(errs, g_minuses, stds)
-            if self.tol is not None and err2 is not None:  # error-gated acceptance (PI/CN)
-                accepted = err2 <= self.tol and errinf <= self.kappa_inf * self.tol
+            # CFL guard on the integrated abundance (the freeze-out observable): the per-step relative
+            # change of n. A clean low-noise scalar that bounds the step three ways at once -- it rejects
+            # runaways (huge |dn|), caps accumulation creep in the stiff tail (keeps the relic plateau
+            # flat), and still allows large steps where n is genuinely frozen (|dn| ~ 0). This replaces
+            # the L-inf errinf gate, which was dominated by MC noise / the expressivity-limited tail
+            # (small per-sample sc) and spuriously rejected healthy steps. errinf is kept as a diagnostic.
+            if self.max_dn is not None:
+                dn = max(
+                    abs(float(p.get_number_density().mean()) / n_minus[j] - 1.0)
+                    for j, p in enumerate(self.particles)
+                )
+            # A noop (drift below MC resolution) is trivially accurate -- never reject it on a noisy err2.
+            if (
+                flag != "noop" and self.tol is not None and err2 is not None
+            ):  # accuracy floor (CN err)
+                accepted = err2 <= self.tol
+            # The CFL applies even to a noop: in the deep stiff tail the per-sample SNR can dip below
+            # snr_min on MC noise while n is genuinely still moving, so a "noop" with |dn| > max_dn is a
+            # misfire -> reject it (the march retries at a smaller dlogx).
+            if self.max_dn is not None:
+                accepted = accepted and dn <= self.max_dn
         return {
             "flag": flag,
             "converged": accepted,
@@ -355,6 +488,7 @@ class ODEStepper:
             "snr": snr,
             "err2": err2,
             "errinf": errinf,
+            "dn": dn,
             "node": node,
             "history": history,
         }

@@ -116,25 +116,56 @@ class Bath:
         std = (var.clamp(min=self.tiny) / n_total).sqrt().clamp(min=self.eps)
         return mean, std
 
+    def _reduce_mc_pooled(self, s1, s2, n_local):
+        """Per-outer-sample mean and standard error from pre-accumulated inner-MC sums s1=Σx, s2=Σx^2
+        over `n_local` samples per rank. Used by the chunked `accumulate` path: a single all-reduce of
+        the running sums combines both ranks and chunks (pooled one-pass form; the accumulate==1 path
+        keeps the byte-identical two-pass `_reduce_mc`)."""
+        n_total = n_local * get_world_size()
+        if get_world_size() > 1:
+            stats = all_reduce_sum_(torch.stack([s1, s2]))
+            s1, s2 = stats[0], stats[1]
+        mean = s1 / n_total
+        var = (s2 - s1 * s1 / n_total) / (n_total - 1)
+        std = (var.clamp(min=self.tiny) / n_total).sqrt().clamp(min=self.eps)
+        return mean, std
+
     @torch.no_grad()  # detached data; also keeps madspace off the autograd tape
-    def get_collision_step_term(self, y1, nsamples, ip=0):
+    def get_collision_step_term(self, y1, nsamples, ip=0, accumulate=1):
         """Per-outer-sample step term y^2*(C/H) and its MC std, for particle `ip`.
 
         y1 (Ns,)/(Ns,1) is the fixed outer momentum; inner MC over nsamples. REQUIRES particles
         prepared at batch B=Ns. C/H = integrand/(2E)/H from H*df/dlogx = integrand/(2E); fitting
         y^2*f makes the y^2 the entire density conversion. Under multi-GPU the inner MC is split over
-        ranks (data parallel); y1 must be identical across ranks (broadcast by the stepper)."""
+        ranks (data parallel); y1 must be identical across ranks (broadcast by the stepper).
+
+        `accumulate` (>=1) averages that many independent inner-MC chunks (a fresh phase-space draw
+        each) into one estimator: effective nsamples*accumulate samples, std down by ~sqrt(accumulate),
+        at ONE chunk's peak memory (Ns x n_local). Use it to cut the collision noise that roughens the
+        stepped n(x) without inflating the outer batch or the per-call memory."""
         y1 = y1.reshape(-1, 1)  # (Ns, 1)
         E1 = self.particles[ip].get_energy(y1)
         H = self.get_hubble().reshape(-1, 1)  # global per outer sample
         n_local = self._split_nsamples(nsamples)
-        integrand = 0.0
-        for proc in self.process_list_by_particle[ip]:
-            proc.collision_contribution(n_local, y1=y1)
-            integrand = integrand + proc.results["integrand"]  # (Ns, n_local) = amp * Lambda * det
 
-        delta = integrand / (2 * E1) / H  # (Ns, n_local) per-inner-sample C/H estimator
-        c_over_h, std = self._reduce_mc(delta)  # (Ns,), combined across ranks
+        def chunk():  # one independent inner-MC draw -> per-inner-sample C/H estimator (Ns, n_local)
+            integrand = 0.0
+            for proc in self.process_list_by_particle[ip]:
+                proc.collision_contribution(n_local, y1=y1)
+                integrand = integrand + proc.results["integrand"]  # amp * Lambda * det
+            return integrand / (2 * E1) / H
+
+        if accumulate == 1:
+            c_over_h, std = self._reduce_mc(chunk())  # byte-identical single-chunk path
+        else:
+            s1 = s2 = (
+                0.0  # pool the running sums over chunks (bounded memory), reduce once at the end
+            )
+            for _ in range(accumulate):
+                d = chunk()
+                s1 = s1 + d.sum(dim=-1)
+                s2 = s2 + d.square().sum(dim=-1)
+            c_over_h, std = self._reduce_mc_pooled(s1, s2, n_local * accumulate)
 
         y2 = y1.squeeze(-1) ** 2
         return CollisionStepTerm(step_term=y2 * c_over_h, std=y2 * std, c_over_h=c_over_h)

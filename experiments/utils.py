@@ -33,7 +33,11 @@ def make_controller(cfg):
             dlogx_max=ev.dlogx_max,
             shrink=ev.shrink,
             grow=ev.grow,
-            grow_below=cfg.picard.max_iters // 2,
+            # grow dlogx only on (near-)trivial steps; a small bound keeps the controller from re-growing
+            # back into the stiff tail it just shrank out of (which causes repeated reject/retry churn)
+            grow_below=(
+                gb if (gb := ev.get("grow_below", None)) is not None else cfg.picard.max_iters // 2
+            ),
         )
     if ev.step_control == "pi":
         if cfg.evolution.integrator != "crank_nicolson":
@@ -58,10 +62,15 @@ def make_controller(cfg):
 
 
 def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, ip=None):
-    """ODEStepper wired from cfg (shared by phi4 / phi4_n / neff). tol is passed only in PI mode so
-    fixed/adaptive accept on the exit flag alone."""
+    """ODEStepper wired from cfg (shared by phi4 / phi4_n / neff). The embedded-error acceptance gate
+    (err2/errinf, the blow-up + accuracy guard) needs the CN local-error estimate, so tol is passed for
+    both pi and adaptive when the integrator is crank_nicolson; euler/fixed accept on the exit flag
+    alone (no embedded estimate available)."""
     c = cfg.collision
-    tol = cfg.evolution.tol if cfg.evolution.step_control == "pi" else None
+    ev = cfg.evolution
+    gated = ev.step_control in ("pi", "adaptive") and ev.integrator == "crank_nicolson"
+    tol = ev.tol if gated else None
+    inner = ev.get("inner_step", None) or {}  # None (absent) -> empty, so .get below is safe
     return ODEStepper(
         particles,
         bath,
@@ -70,6 +79,10 @@ def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, ip=None):
         rho0=rho0,
         batchsize=cfg.training.batchsize,
         nsamples=c.nsamples,
+        accumulate=c.get("accumulate", 1),
+        reset_momentum_per_step=inner.get("reset_momentum_per_step", False),
+        stall_reject=cfg.picard.get("stall_reject", False),
+        n_tol=cfg.picard.get("n_tol", None),
         max_iters=cfg.picard.max_iters,
         chi2_acc=cfg.picard.chi2_acc,
         eta_plateau=cfg.picard.get("eta_plateau", 0.05),
@@ -84,6 +97,7 @@ def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, ip=None):
         kappa0=c.get("kappa0", 2.0),
         c_inf=c.get("c_inf", 1.0),
         c_mc=c.get("c_mc", 1.0),
+        max_dn=ev.get("max_dn", None),
         ip=ip,
     )
 

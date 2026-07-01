@@ -197,6 +197,73 @@ def test_momentum_mu_zero_matches_memoryless(make_const_case):
     assert info["mu"][0] == 0.0
 
 
+def test_set_inner_step_switches_to_line_search_and_drops_momentum(make_const_case):
+    """Phase switch (e.g. pretrain PRIME-SR -> march line_search): step_control/lr update and the
+    accumulated momentum history is dropped, so the next step matches a fresh line_search twin."""
+    ca, cb = make_const_case(seed=7), make_const_case(seed=7)
+    ft = _target(ca, shift=0.2)
+    mom = NaturalGradientOptimizer(
+        [ca["particle"]],
+        direction="gauss_newton",
+        solver=AssembledSVDSolver(),
+        lr=0.2,
+        step_control="none",
+        use_momentum=True,
+        momentum_mode="prime_sr",
+    )
+    mom.step(lambda: [(ca["rho"], ca["y"], ft, None)])  # build phi/prime_sr state
+    assert mom._phi[0] is not None and mom._prime_sr._U_prev[0] is not None
+
+    mom.set_inner_step(step_control="line_search", use_momentum=False, lr=1.0)
+    assert mom.step_control == "line_search" and not mom.use_momentum
+    assert mom.lr == 1.0
+    assert mom._phi[0] is None and mom._prime_sr._U_prev[0] is None  # history dropped
+
+    plain = NaturalGradientOptimizer(
+        [cb["particle"]],
+        direction="gauss_newton",
+        solver=AssembledSVDSolver(),
+        lr=1.0,
+        step_control="line_search",
+    )
+    cb["param"].data.copy_(ca["param"].data)  # match params before the compared step
+    mom.step(lambda: [(ca["rho"], ca["y"], ft, None)])
+    plain.step(lambda: [(cb["rho"], cb["y"], ft, None)])
+    torch.testing.assert_close(ca["param"].detach(), cb["param"].detach())
+
+
+def test_set_inner_step_rejects_bad_step_control(make_const_case):
+    opt = NaturalGradientOptimizer([make_const_case()["particle"]], step_control="line_search")
+    with pytest.raises(ValueError):
+        opt.set_inner_step(step_control="bogus", use_momentum=False)
+
+
+def test_set_inner_step_builds_prime_sr_for_stepping(make_const_case):
+    """Reverse switch (line_search pretrain -> PRIME-SR stepping): an optimizer built WITHOUT momentum
+    can be handed prime_sr momentum for the stepping loop, and the machinery is (re)built on demand."""
+    ca = make_const_case(seed=3)
+    ft = _target(ca, shift=0.2)
+    opt = NaturalGradientOptimizer(
+        [ca["particle"]],
+        direction="gauss_newton",
+        solver=AssembledSVDSolver(),
+        lr=1.0,
+        step_control="line_search",
+    )
+    assert opt._prime_sr is None
+    opt.set_inner_step(step_control="none", use_momentum=True, lr=0.1, momentum_mode="prime_sr")
+    assert opt.use_momentum and opt.step_control == "none" and opt.lr == 0.1
+    assert opt._prime_sr is not None
+    opt.step(lambda: [(ca["rho"], ca["y"], ft, None)])  # exercises the PRIME-SR path
+    assert opt._prime_sr._U_prev[0] is not None
+
+
+def test_set_inner_step_rejects_momentum_with_line_search(make_const_case):
+    opt = NaturalGradientOptimizer([make_const_case()["particle"]], step_control="none")
+    with pytest.raises(ValueError, match="line_search"):
+        opt.set_inner_step(step_control="line_search", use_momentum=True)
+
+
 def test_state_dict_roundtrip_preserves_phi(make_const_case):
     """Warm start: phi survives a state_dict round-trip, so the next step matches a twin."""
     ca, cb = make_const_case(seed=4), make_const_case(seed=4)

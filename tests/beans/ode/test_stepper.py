@@ -9,7 +9,7 @@ from beans.natgrad import NaturalGradientOptimizer
 from beans.ode import CrankNicolson, FixedStep, ImplicitEuler, ODEStepper, ParameterTrajectory
 from beans.particle import LearnedParticle
 
-from .conftest import ConstParticle, LinearBath, MockBath, SplitBath
+from .conftest import ConstParticle, LinearBath, MockBath, SplitBath, Step
 
 GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_laggauss=32)
 
@@ -95,6 +95,25 @@ def test_stepper_two_species_independent():
 
     assert toyA.theta.item() == pytest.approx(g0A + N * dlogx * cA, abs=1e-6)
     assert toyB.theta.item() == pytest.approx(g0B + N * dlogx * cB, abs=1e-6)
+
+
+def test_integrated_drift_z_catches_subresolution_systematic_drift():
+    """A small SYSTEMATIC net drift (below per-sample resolution) is flagged by the batch-integrated
+    significance (it grows ~sqrt(N)), while mean-zero noise stays O(1). This is what stops the noop
+    fast-path from skipping -- and accumulating -- the slow equilibrium tracking through the transition."""
+    torch.set_default_dtype(torch.float64)
+    stepper = _stepper(ConstParticle(0.7), MockBath(const=0.0), snr_min=1.0)
+    N = 400
+    # systematic: constant step_term 0.1 with per-sample std 1.0 -> per-sample z=0.1 (<<1), but the
+    # integrated z = 0.1 / (sqrt(N)/N) = 0.1*sqrt(N) = 2.0 (> snr_min) -> NOT skipped.
+    sysd = [Step(step_term=0.1 * torch.ones(N), std=torch.ones(N), c_over_h=torch.zeros(N))]
+    assert stepper._snr(sysd) < 1.0
+    assert stepper._integrated_drift_z(sysd) == pytest.approx(0.1 * math.sqrt(N), rel=1e-6)
+    assert stepper._integrated_drift_z(sysd) > 1.0
+    # pure mean-zero noise: integrated significance stays O(1) -> the genuine no-op region is preserved
+    torch.manual_seed(0)
+    noise = [Step(step_term=torch.randn(N), std=torch.ones(N), c_over_h=torch.zeros(N))]
+    assert stepper._integrated_drift_z(noise) < 3.0
 
 
 def test_noop_leaves_theta_unmoved():

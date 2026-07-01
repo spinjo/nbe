@@ -148,6 +148,60 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
     def lr(self):
         return self.param_groups[0]["lr"]
 
+    def reset_momentum(self):
+        """Drop the SPRING/PRIME-SR history (the accumulated increment phi and PRIME-SR's kernel
+        subspace). Used when switching optimization phases (e.g. pretrain -> march), where the carried
+        direction is stale against the new target."""
+        self._phi = [None] * len(self._particles)
+        if self._prime_sr is not None:
+            self._prime_sr = _PrimeSR(
+                len(self._particles), self._prime_sr.eps_r_factor, self._prime_sr.mu_max
+            )
+
+    def set_inner_step(
+        self,
+        *,
+        step_control,
+        use_momentum,
+        lr=None,
+        momentum_mode=None,
+        momentum_mu=None,
+        norm_constraint_C=None,
+    ):
+        """Reconfigure the inner step in place (resets momentum history). Used to hand the stepping
+        loop a different inner step than the pretrain: either a clean line_search (adaptive full-GN
+        step + backtracking, robust to MC noise but chases it), or a small fixed/trust-region step
+        with SPRING/PRIME-SR momentum (filters the noisy collision across Picard iters -> smoother
+        stepped n(x)). momentum with step_control='line_search' is rejected (SPRING needs a fixed
+        step). momentum_mode ('prime_sr'|'fixed') rebuilds the momentum machinery so the stepping
+        mode is independent of the pretrain's; momentum_mu sets the fixed-mode coefficient."""
+        if step_control not in ("line_search", "norm_constraint", "none"):
+            raise ValueError(f"unknown step_control {step_control!r}")
+        if use_momentum and step_control == "line_search":
+            raise ValueError("momentum is not supported with step_control='line_search'")
+        self.step_control = step_control
+        self.use_momentum = bool(use_momentum)
+        if norm_constraint_C is not None:  # trust radius for step_control='norm_constraint'
+            self.norm_constraint_C = float(norm_constraint_C)
+        if momentum_mu is not None:
+            self.mu = float(momentum_mu)
+        if momentum_mode is not None:
+            self.momentum_mode = momentum_mode
+        if self.use_momentum:
+            if self.momentum_mode == "prime_sr":
+                if self._prime_sr is None:
+                    self._prime_sr = _PrimeSR(len(self._particles))
+            elif self.momentum_mode == "fixed":
+                self._prime_sr = None
+                if self.mu >= 1.0:
+                    raise ValueError(f"momentum_mu must be < 1, got {self.mu}")
+            else:
+                raise ValueError(f"unknown momentum_mode {self.momentum_mode!r}")
+        self.reset_momentum()
+        if lr is not None:
+            for g in self.param_groups:
+                g["lr"] = float(lr)
+
     def flatten(self, i, tree):
         return torch.cat([tree[n].reshape(-1) for n in self._names[i]])
 

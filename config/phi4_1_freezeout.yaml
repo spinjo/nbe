@@ -1,0 +1,53 @@
+# Single massive (mass=1) phi4 boson freezing out across m/T = exp(logx) in [1e-4, 2.72].
+#   venv/bin/python run.py --config-name=phi4_1_freezeout exp_type=phi4_1 seed=0
+# Inherits config/phi4_1.yaml (the massless-gate baseline) and overrides only the freeze-out demo
+# knobs. ~5 min march on a single GPU.
+
+defaults:
+ - phi4_1
+ - _self_
+
+exp_name: phi4_1_freezeout
+
+model:
+ mass: 1.0                # massive: vacuum mass m(x)/T = exp(logx) drives Boltzmann suppression
+
+# pretrain: the base training/natgrad step (line_search full-GN + backtracking, no momentum) descends
+# smoothly to ~1e-12; the x0 gate validates the IC. validate_interval > iterations -> validation runs
+# only at step 0. pretrain_batchsize=200 is the sweet spot (smaller is noisy, full-batch overfits).
+training:
+ iterations: 150
+ validate_interval: 200
+ es_patience: 10000
+ es_min_delta: 0.0
+ pretrain_batchsize: 200
+
+evolution:
+ mT0_target: 1e-4         # deeply-massless start where the equilibrium target is exact
+ logx_max: 1.0            # end at m/T = e ~ 2.72: clear relic plateau
+ max_dn: 0.02             # CFL on the abundance: bounds runaway + accumulation creep in the stiff tail
+ dlogx_min: 0.01
+
+# Picard inner loop: converge each implicit step on the robust abundance criterion (n_tol), not the
+# per-sample redchi2, which spikes near equilibrium as a few samples' std -> 0 and rejects good steps.
+picard:
+ n_tol: 1e-3             # accept once the abundance stops moving between Picard iterates
+ max_iters: 25
+ patience: 3
+ eta_plateau: 0.03
+ snr_min: 1.0
+
+collision:
+ accumulate: 2           # average 2 inner-MC chunks per eval: de-noises the committed n, bounded memory
+
+# rate_floor regularizes the fragile massive-boson pretrain (forbids broad GammaMixture tail components
+# that blow up the n = y^2*f moments); the gate still catches a bad IC -> re-run with a new seed.
+particle0:
+ generator_kwargs:
+  rate_floor: 0.15
+
+pretrain:
+ gate_tol: 0.03          # tolerate the residual massive-boson pretrain variance (tail-sensitive n)
+
+evaluation:
+ nsamples: 250           # lighter collision budget for the per-x |C/H| diagnostic walk

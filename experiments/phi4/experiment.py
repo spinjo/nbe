@@ -68,7 +68,10 @@ class Phi4SingleExperiment(BaseExperiment):
         return logx0
 
     def make_closure(self):
-        return equilibrium_pretrain_closure(self.particles, self.rho0, self.cfg.training.batchsize)
+        # pretrain may use a smaller batch than the march (training.pretrain_batchsize); the small-batch
+        # noisy regime is where SPRING/PRIME-SR drive the closure loss to the ~1e-12 floor.
+        bs = self.cfg.training.get("pretrain_batchsize", None) or self.cfg.training.batchsize
+        return equilibrium_pretrain_closure(self.particles, self.rho0, bs)
 
     @torch.no_grad()
     def validate(self, step):
@@ -93,7 +96,52 @@ class Phi4SingleExperiment(BaseExperiment):
         self.trajectory.snapshot(self.logx0)
         self._check_pretrain_gate()
         particle.use_equilibrium_self_energy = False  # march: in-medium lagged occupation
+        self._configure_stepping_optimizer()
         self._march()
+
+    def _configure_stepping_optimizer(self):
+        # The stepping loop can solve each implicit Picard step with a DIFFERENT inner optimizer step
+        # than the pretrain. Two regimes, selected by evolution.inner_step:
+        #   - line_search (default): adaptive full-GN step + backtracking. Robust to MC noise and
+        #     reaches the freeze-out fixed point, but each step CHASES the noise -> roughened n(x).
+        #   - a small fixed/trust-region step + SPRING/PRIME-SR momentum: the momentum FILTERS the
+        #     noisy collision across Picard iters, so a small step converges to a steadier fixed point
+        #     -> smoother stepped n(x). Needs enough Picard iters (small step under-relaxes per iter).
+        # Momentum mode (prime_sr/fixed) is whatever the optimizer was built with in pretrain; here we
+        # only toggle it on/off + set step_control/lr. Absent block -> the historical line_search force.
+        from beans.natgrad import NaturalGradientOptimizer
+
+        opt = self.optimizer
+        if not isinstance(opt, NaturalGradientOptimizer):
+            return
+        cfg_inner = self.cfg.evolution.get("inner_step", None)
+        mode, mu, nc_C = None, None, None
+        if cfg_inner is None:
+            step_control = "line_search"
+            use_momentum = False
+            lr = float(self.cfg.evolution.get("march_lr", 1.0))
+        else:
+            step_control = cfg_inner.get("step_control", "line_search")
+            mom = cfg_inner.get("momentum", False)  # false | true | "prime_sr" | "fixed"
+            use_momentum = bool(mom) and str(mom).lower() not in ("false", "none", "off")
+            if str(mom).lower() in ("prime_sr", "fixed"):
+                mode = str(mom).lower()
+            mu = cfg_inner.get("momentum_mu", None)
+            lr = float(cfg_inner.get("lr", self.cfg.evolution.get("march_lr", 1.0)))
+            nc_C = cfg_inner.get("norm_constraint_C", None)
+        LOGGER.info(
+            f"Configuring stepping optimizer: step_control={step_control!r}, momentum={use_momentum} "
+            f"(mode={mode or opt.momentum_mode!r}), lr={lr} (pretrain was "
+            f"step_control={opt.step_control!r}, momentum={opt.use_momentum})"
+        )
+        opt.set_inner_step(
+            step_control=step_control,
+            use_momentum=use_momentum,
+            lr=lr,
+            momentum_mode=mode,
+            momentum_mu=(float(mu) if mu is not None else None),
+            norm_constraint_C=(float(nc_C) if nc_C is not None else None),
+        )
 
     def _check_pretrain_gate(self):
         # The march preserves the x0 boundary condition, so refuse to march a pretrain that missed
@@ -171,9 +219,10 @@ class Phi4SingleExperiment(BaseExperiment):
             self.march_n.append(n)
             self.march_n_eq.append(n_eq)
             err = f", err2={last['err2']:.2e}" if last.get("err2") is not None else ""
+            dn = f", dn={last['dn']:.1%}" if last.get("dn") is not None else ""
             msg = (
                 f"logx={logx_new:.3f} (x={math.exp(logx_new):.3e}): {last['iters']} iters "
-                f"[{last['flag']}], redchi2={last['val']:.2f}{err}, n={n:.3e} (n_eq={n_eq:.3e})"
+                f"[{last['flag']}], redchi2={last['val']:.2f}{err}{dn}, n={n:.3e} (n_eq={n_eq:.3e})"
             )
             if last["converged"]:
                 LOGGER.info(msg)

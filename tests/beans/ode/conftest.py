@@ -47,7 +47,7 @@ class MockBath:
         self.const = const
         self._std = float(std)
 
-    def get_collision_step_term(self, y, nsamples, ip=0):
+    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1):
         c = self.const[ip] if isinstance(self.const, (list, tuple, dict)) else self.const
         o = torch.ones_like(y)
         return Step(step_term=float(c) * o, std=self._std * o, c_over_h=float(c) * o)
@@ -62,7 +62,7 @@ class LinearBath:
         self.lam = float(lam)
         self._std = float(std)
 
-    def get_collision_step_term(self, y, nsamples, ip=0):
+    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1):
         g = self.particles[ip].theta[0]
         o = torch.ones_like(y)
         st = self.lam * g * o
@@ -77,7 +77,7 @@ class SplitBath:
         self.a = float(a)
         self._std = float(std)
 
-    def get_collision_step_term(self, y, nsamples, ip=0):
+    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1):
         n = y.reshape(-1).shape[0]
         sign = torch.where(torch.arange(n, device=y.device) % 2 == 0, 1.0, -1.0).to(y)
         st = self.a * sign
