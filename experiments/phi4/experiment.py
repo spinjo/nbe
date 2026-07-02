@@ -115,7 +115,7 @@ class Phi4SingleExperiment(BaseExperiment):
         if not isinstance(opt, NaturalGradientOptimizer):
             return
         cfg_inner = self.cfg.evolution.get("inner_step", None)
-        mode, mu, nc_C = None, None, None
+        mode, mu, nc_C, mu_max = None, None, None, None
         if cfg_inner is None:
             step_control = "line_search"
             use_momentum = False
@@ -129,6 +129,7 @@ class Phi4SingleExperiment(BaseExperiment):
             mu = cfg_inner.get("momentum_mu", None)
             lr = float(cfg_inner.get("lr", self.cfg.evolution.get("march_lr", 1.0)))
             nc_C = cfg_inner.get("norm_constraint_C", None)
+            mu_max = cfg_inner.get("prime_sr_mu_max", None)
         LOGGER.info(
             f"Configuring stepping optimizer: step_control={step_control!r}, momentum={use_momentum} "
             f"(mode={mode or opt.momentum_mode!r}), lr={lr} (pretrain was "
@@ -141,6 +142,7 @@ class Phi4SingleExperiment(BaseExperiment):
             momentum_mode=mode,
             momentum_mu=(float(mu) if mu is not None else None),
             norm_constraint_C=(float(nc_C) if nc_C is not None else None),
+            prime_sr_mu_max=(float(mu_max) if mu_max is not None else None),
         )
 
     def _check_pretrain_gate(self):

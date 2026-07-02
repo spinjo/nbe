@@ -11,35 +11,38 @@ from .solvers import GramEighSolver
 
 
 class _PrimeSR:
-    """Tuning-free adaptive SPRING momentum: derives mu_k from the spectrum of the Ns x Ns kernel
-    T = J J^T. Per-particle state (leading kernel eigenvectors, participation size) carried across
-    steps and checkpointed. mu_max < 1 (mu=1 diverges along ker S)."""
+    """Tuning-free adaptive SPRING momentum: derives mu_k from the Gram spectrum in the solver's
+    NATIVE space via spectrum_and_vectors() (reuses the cached factor; no extra Ns x Ns eigh for
+    Np << Ns). alpha/rank are spectrum-only; beta is the leading-subspace overlap across steps.
+    Per-particle state carried across steps and checkpointed. mu_max < 1 (mu=1 diverges along ker S)."""
 
     def __init__(self, n_particles, eps_r_factor=1.0, mu_max=0.999):
         if mu_max >= 1.0:
             raise ValueError(f"prime_sr_mu_max must be < 1, got {mu_max}")
         self.eps_r_factor = eps_r_factor
         self.mu_max = mu_max
-        self._U_prev = [None] * n_particles  # leading kernel eigenvectors (Ns, m_prev)
+        self._U_prev = [None] * n_particles  # leading eigenvectors (native_dim, m_prev)
         self._m_prev = [0] * n_particles  # ceil(alpha) of the previous step
 
     def mu(self, i, solver):
         """Adaptive mu_k for particle ``i`` and its ``(mu, {alpha, rank, beta})`` diagnostics."""
-        s2, U = solver.kernel_eigh()  # eigenvalues descending, eigenvectors as columns
-        ns = s2.shape[0]
+        s2, U = (
+            solver.spectrum_and_vectors()
+        )  # native space; eigenvalues desc, eigenvectors as cols
+        native_dim = s2.shape[0]
         tiny = torch.finfo(s2.dtype).tiny
         smax = s2[0].clamp_min(tiny)
-        eps_r = self.eps_r_factor * ns * torch.finfo(s2.dtype).eps
+        eps_r = self.eps_r_factor * native_dim * torch.finfo(s2.dtype).eps
         rank = int((s2 > eps_r * smax).sum().clamp_min(1))
         alpha = float(
             s2.sum() ** 2 / (s2 * s2).sum().clamp_min(tiny)
         )  # participation ratio (<= rank)
-        m = max(1, min(ns, math.ceil(alpha)))
+        m = max(1, min(native_dim, math.ceil(alpha)))
         U_lead = U[:, :m]
 
         U_prev, m_prev = self._U_prev[i], self._m_prev[i]
-        # U lives in R^Ns: incomparable across a changed batch size, so reset to mu=0 there
-        if U_prev is None or U_prev.shape[0] != ns:
+        # reset only if the native dimension changed (params frozen/unfrozen), not on a batch change
+        if U_prev is None or U_prev.shape[0] != native_dim:
             mu, beta = 0.0, None
         else:
             mm = min(m, m_prev)
@@ -167,6 +170,7 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         momentum_mode=None,
         momentum_mu=None,
         norm_constraint_C=None,
+        prime_sr_mu_max=None,
     ):
         """Reconfigure the inner step in place (resets momentum history). Used to hand the stepping
         loop a different inner step than the pretrain: either a clean line_search (adaptive full-GN
@@ -189,8 +193,14 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
             self.momentum_mode = momentum_mode
         if self.use_momentum:
             if self.momentum_mode == "prime_sr":
-                if self._prime_sr is None:
-                    self._prime_sr = _PrimeSR(len(self._particles))
+                # a converging fixed-point solve drives the adaptive mu toward mu_max -> cap it there
+                mu_max = (
+                    float(prime_sr_mu_max)
+                    if prime_sr_mu_max is not None
+                    else (self._prime_sr.mu_max if self._prime_sr is not None else 0.999)
+                )
+                eps_r = self._prime_sr.eps_r_factor if self._prime_sr is not None else 1.0
+                self._prime_sr = _PrimeSR(len(self._particles), eps_r, mu_max)
             elif self.momentum_mode == "fixed":
                 self._prime_sr = None
                 if self.mu >= 1.0:

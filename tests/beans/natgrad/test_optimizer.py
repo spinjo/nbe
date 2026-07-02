@@ -2,7 +2,13 @@ import pytest
 import torch
 from torch.nn import Parameter
 
-from beans.natgrad import AssembledSVDSolver, NaturalGradientOptimizer
+from beans.natgrad import (
+    AssembledSVDSolver,
+    GramEighSolver,
+    NaiveEighSolver,
+    NaturalGradientOptimizer,
+)
+from beans.natgrad.optimizer import _PrimeSR
 
 
 def _target(case, shift=0.1):
@@ -258,6 +264,33 @@ def test_set_inner_step_builds_prime_sr_for_stepping(make_const_case):
     assert opt._prime_sr._U_prev[0] is not None
 
 
+def test_set_inner_step_prime_sr_mu_max(make_const_case):
+    """prime_sr_mu_max caps the adaptive mu (a Picard fixed-point solve drives beta -> sqrt(m), so an
+    uncapped mu -> 0.999); the cap survives a later set_inner_step that omits it."""
+    ca = make_const_case(seed=3)
+    ft = _target(ca, shift=0.2)
+    opt = NaturalGradientOptimizer(
+        [ca["particle"]],
+        direction="gauss_newton",
+        solver=NaiveEighSolver(),
+        lr=1.0,
+        step_control="line_search",
+    )
+    opt.set_inner_step(
+        step_control="none",
+        use_momentum=True,
+        lr=0.5,
+        momentum_mode="prime_sr",
+        prime_sr_mu_max=0.6,
+    )
+    assert opt._prime_sr.mu_max == 0.6
+    for _ in range(4):  # converging fit: subspace stabilizes -> uncapped mu would exceed 0.6
+        info = opt.step(lambda: [(ca["rho"], ca["y"], ft, None)])
+        assert info["mu"][0] <= 0.6
+    opt.set_inner_step(step_control="none", use_momentum=True, momentum_mode="prime_sr")
+    assert opt._prime_sr.mu_max == 0.6  # omitted -> preserved, not silently reset to the default
+
+
 def test_set_inner_step_rejects_momentum_with_line_search(make_const_case):
     opt = NaturalGradientOptimizer([make_const_case()["particle"]], step_control="none")
     with pytest.raises(ValueError, match="line_search"):
@@ -298,12 +331,16 @@ def test_state_dict_roundtrip_preserves_phi(make_const_case):
 # ---- PRIME-SR ---------------------------------------------------------------------------------
 
 
-def test_prime_sr_mu_bounded_and_resets(make_const_case):
-    case = make_const_case(Na=4, Ns=10)
+def test_prime_sr_mu_bounded_np_space(make_const_case):
+    """PRIME-SR on the production NaiveEighSolver: mu bounded, alpha/rank sane, U_prev lives in the
+    Np (parameter) space, and -- unlike the old Ns-kernel version -- a CHANGED BATCH SIZE does NOT
+    reset momentum (native_dim = Np is fixed)."""
+    case = make_const_case(Na=4, Ns=10)  # Np = 4 params, Ns = 10 samples
+    Np = 4
     opt = NaturalGradientOptimizer(
         [case["particle"]],
         direction="gauss_newton",
-        solver=AssembledSVDSolver(),
+        solver=NaiveEighSolver(),
         lr=0.5,
         step_control="none",
         use_momentum=True,
@@ -316,14 +353,87 @@ def test_prime_sr_mu_bounded_and_resets(make_const_case):
         info = opt.step(lambda: [(case["rho"], case["y"], ft, None)])
         assert 0.0 <= info["mu"][0] <= 0.999
         assert info["prime_alpha"][0] >= 1.0 and info["prime_rank"][0] >= 1
+    assert opt._prime_sr._U_prev[0].shape[0] == Np  # leading vectors are parameter-space now
 
-    Ns2 = case["Ns"] + 3  # changed batch size: U_prev lives in R^Ns,
-    y2 = torch.linspace(0.2, 2.0, Ns2)  # incomparable across sample spaces -> mu=0
+    # changed batch size: native_dim (Np) is unchanged -> momentum persists (beta computed, no reset)
+    Ns2 = case["Ns"] + 3
+    y2 = torch.linspace(0.2, 2.0, Ns2)
     rho2 = torch.empty(Ns2, 0)
     with torch.no_grad():
         ft2 = case["particle"].density(rho2, y2) + 0.1
     info = opt.step(lambda: [(rho2, y2, ft2, None)])
-    assert info["mu"][0] == 0.0
+    assert info["prime_beta"][0] is not None and 0.0 <= info["mu"][0] <= 0.999
+    assert opt._prime_sr._U_prev[0].shape[0] == Np
+
+
+def test_prime_sr_resets_on_native_dim_change():
+    """The reset guard fires only when the NATIVE dimension itself changes (e.g. params frozen), not on
+    a batch-size change. Driven directly via a mock solver exposing spectrum_and_vectors()."""
+
+    class _MockSolver:
+        def __init__(self, dim):
+            self.dim = dim
+
+        def spectrum_and_vectors(self):
+            # a well-conditioned descending spectrum + an orthonormal eigenbasis of size `dim`
+            s2 = torch.linspace(1.0, 0.1, self.dim)
+            U = torch.linalg.qr(torch.randn(self.dim, self.dim))[0]
+            return s2, U
+
+    torch.manual_seed(0)
+    ps = _PrimeSR(1)
+    mu0, d0 = ps.mu(0, _MockSolver(4))
+    assert mu0 == 0.0 and d0["beta"] is None  # first call: no history
+    mu1, d1 = ps.mu(0, _MockSolver(4))  # same native_dim -> beta computed, no reset
+    assert d1["beta"] is not None
+    mu2, d2 = ps.mu(0, _MockSolver(5))  # native_dim changed -> reset to mu=0
+    assert mu2 == 0.0 and d2["beta"] is None
+
+
+def test_prime_sr_uses_no_kernel_eigh(make_const_case, monkeypatch):
+    """With the naive (Np) solver PRIME-SR must NOT touch the O(Ns^3) kernel_eigh path."""
+    case = make_const_case(Na=4, Ns=12)
+    solver = NaiveEighSolver()
+
+    def _boom(*a, **k):
+        raise AssertionError("kernel_eigh (Ns x Ns) must not be called by Np-space PRIME-SR")
+
+    monkeypatch.setattr(solver, "kernel_eigh", _boom)
+    opt = NaturalGradientOptimizer(
+        [case["particle"]],
+        direction="gauss_newton",
+        solver=solver,
+        lr=0.5,
+        step_control="none",
+        use_momentum=True,
+        momentum_mode="prime_sr",
+    )
+    ft = _target(case)
+    for _ in range(3):
+        opt.step(lambda: [(case["rho"], case["y"], ft, None)])  # would raise if kernel_eigh ran
+
+
+def test_prime_sr_spectrum_invariant_across_spaces(make_const_case):
+    """alpha and rank are spectrum-only -> identical whether PRIME-SR reads the Np (naive) or Ns (gram)
+    space, since the nonzero spectra of J^T J and J J^T coincide."""
+    diags = {}
+    for name, solver in (("naive", NaiveEighSolver()), ("gram", GramEighSolver())):
+        case = make_const_case(Na=4, Ns=10, seed=1)
+        opt = NaturalGradientOptimizer(
+            [case["particle"]],
+            direction="gauss_newton",
+            solver=solver,
+            lr=0.5,
+            step_control="none",
+            use_momentum=True,
+            momentum_mode="prime_sr",
+        )
+        ft = _target(case)
+        opt.step(lambda case=case, ft=ft: [(case["rho"], case["y"], ft, None)])
+        info = opt.step(lambda case=case, ft=ft: [(case["rho"], case["y"], ft, None)])
+        diags[name] = (info["prime_alpha"][0], info["prime_rank"][0])
+    assert diags["naive"][0] == pytest.approx(diags["gram"][0], rel=1e-9)  # alpha matches
+    assert diags["naive"][1] == diags["gram"][1]  # rank matches
 
 
 def test_state_dict_roundtrip_prime_sr(make_const_case):
@@ -352,6 +462,7 @@ def test_state_dict_roundtrip_prime_sr(make_const_case):
     opt2.load_state_dict(sd)
     assert opt2._prime_sr._m_prev == opt._prime_sr._m_prev
     torch.testing.assert_close(opt2._prime_sr._U_prev[0], opt._prime_sr._U_prev[0])
+    assert opt._prime_sr._U_prev[0].shape[0] == 4  # U_prev is now Np-shaped (Na=4 params)
 
     info = opt.step(lambda: [(ca["rho"], ca["y"], ft, None)])
     info2 = opt2.step(lambda: [(cb["rho"], cb["y"], ft, None)])
