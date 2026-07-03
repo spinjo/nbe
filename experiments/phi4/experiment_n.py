@@ -56,7 +56,7 @@ class Phi4NExperiment(BaseExperiment):
             get_z_test(self.cfg.evaluation.grid_size).to(self.device) * p.temperature
             for p in self.particles
         ]
-        self.logx0 = float(self.cfg.evolution.logx0)
+        self.logx0 = float(self.cfg.evolution.logx_min)
         self.logx_max = float(self.cfg.evolution.logx_max)
 
         self.march_logx, self.march_val, self.march_iters, self.march_converged = [], [], [], []
@@ -184,10 +184,10 @@ class Phi4NExperiment(BaseExperiment):
                 f"{self.march_n[ip][-1] / self.n_start[ip]:.3f}"
                 for ip in range(len(self.particles))
             )
-            dn = f", dn={last['dn']:.1%}" if last.get("dn") is not None else ""
+            cfl = f", cfl={last['cfl']:.1%}" if last.get("cfl") is not None else ""
             msg = (
                 f"logx={logx_new:.3f}: {last['iters']} iters [{last['flag']}], "
-                f"n/n0=[{cons}], n/n_eq=[{ratios}]{dn}, mse={last['mse']:.3g}"
+                f"n/n0=[{cons}], n/n_eq=[{ratios}]{cfl}, mse={last['mse']:.3g}"
             )
             if last["converged"]:
                 LOGGER.info(msg)

@@ -58,7 +58,7 @@ class ODEStepper:
         kappa0=2.0,
         c_inf=1.0,
         c_mc=1.0,
-        max_dn=None,
+        cfl_guard=None,
         ip=None,
     ):
         # ip maps each stepper particle to its bath particle index; None -> stepper list is the bath list
@@ -116,9 +116,9 @@ class ODEStepper:
         self.atol = atol
         self.rtol = rtol
         self.c_mc = c_mc  # noise-interlock factor on the L-inf scale
-        self.max_dn = (
-            max_dn  # CFL guard: max per-step relative change of the abundance n (None -> off)
-        )
+        # CFL guard: reject a step whose Fisher-Rao length (relative move of the fitted g=y^2 f in the
+        # solver's own metric) exceeds this (None -> off). Generic "big jump" bound; see _cfl_step.
+        self.cfl_guard = cfl_guard
         n_tot = max(len(self.particles) * self.batchsize, 2)
         self.kappa_inf = kappa0 + c_inf * math.sqrt(math.log(n_tot))  # Gumbel max under MC noise
 
@@ -287,6 +287,22 @@ class ODEStepper:
         errinf = float((err.abs() / sc).max())
         return err2, errinf
 
+    @torch.no_grad()
+    def _cfl_step(self, rho_s, ys, g_minuses, weights):
+        # Relative Fisher-Rao length of the step: sqrt(<dg,dg>_W / <g,g>_W) with dg = g_new - g_minus and
+        # the solver's own metric <u,v>_W = sum w u v (w = 1/(q g)). <g,g>_W importance-estimates int g dy
+        # ~ n, so this reduces to |dn/n| for a pure scale (corr) move but also sees shape motion -- a
+        # generic, n-free "distance the fit moved". Max over species.
+        worst = 0.0
+        for j, p in enumerate(self.particles):
+            g_new = p.fit_quantity(rho_s, ys[j]).reshape(-1)
+            dg = g_new - g_minuses[j].reshape(-1)
+            w = weights[j].reshape(-1)
+            den = float((w * g_new * g_new).sum())
+            if den > self.eps:
+                worst = max(worst, math.sqrt(float((w * dg * dg).sum()) / den))
+        return worst
+
     @staticmethod
     def _fold(info, key, reduce):
         # collapse a per-species optimizer-info list to one scalar; None if absent/empty
@@ -369,14 +385,6 @@ class ODEStepper:
             tuple(c.reshape(-1)[0].detach() for c in p.natgrad_constants(rho_s))
             for p in self.particles
         ]
-        # abundance at logx_minus (the warm-start = previous committed solution): the CFL guard below
-        # bounds the per-step relative change of this physical observable (only needed when it is on)
-        n_minus = (
-            [float(p.get_number_density().mean()) for p in self.particles]
-            if self.max_dn is not None
-            else None
-        )
-
         # Picard iterations at logx_new
         for p in (*self.particles, *self._extra_particles):
             p.set_logx(logx_new)
@@ -523,30 +531,25 @@ class ODEStepper:
         )
         err2, errinf = (None, None)
         accepted = flag in ("healthy", "noop")
-        dn = None
+        cfl = None
         if accepted:
             err2, errinf = self._error_norms(errs, g_minuses, stds)
-            # CFL guard on the integrated abundance (the freeze-out observable): the per-step relative
-            # change of n. A clean low-noise scalar that bounds the step three ways at once -- it rejects
-            # runaways (huge |dn|), caps accumulation creep in the stiff tail (keeps the relic plateau
-            # flat), and still allows large steps where n is genuinely frozen (|dn| ~ 0). This replaces
-            # the L-inf errinf gate, which was dominated by MC noise / the expressivity-limited tail
-            # (small per-sample sc) and spuriously rejected healthy steps. errinf is kept as a diagnostic.
-            if self.max_dn is not None:
-                dn = max(
-                    abs(float(p.get_number_density().mean()) / n_minus[j] - 1.0)
-                    for j, p in enumerate(self.particles)
-                )
+            # Fisher-Rao step length: a low-noise scalar bounding the step three ways at once -- rejects
+            # runaways (large jumps), caps accumulation creep in the stiff tail (keeps the relic plateau
+            # flat), and still allows large steps where the solution is genuinely frozen (cfl ~ 0). A
+            # generic replacement for the L-inf errinf gate (MC-noise/expressivity dominated) and for an
+            # n-only CFL. Cheap (no collision MC), so computed as a diagnostic even when the guard is off.
+            cfl = self._cfl_step(rho_s, ys, g_minuses, weights_list)
             # A noop (drift below MC resolution) is trivially accurate -- never reject it on a noisy err2.
             if (
                 flag != "noop" and self.tol is not None and err2 is not None
             ):  # accuracy floor (CN err)
                 accepted = err2 <= self.tol
-            # The CFL applies even to a noop: in the deep stiff tail the per-sample SNR can dip below
-            # snr_min on MC noise while n is genuinely still moving, so a "noop" with |dn| > max_dn is a
-            # misfire -> reject it (the march retries at a smaller dlogx).
-            if self.max_dn is not None:
-                accepted = accepted and dn <= self.max_dn
+            # The guard applies even to a noop: in the deep stiff tail the per-sample SNR can dip below
+            # snr_min on MC noise while the solution is genuinely still moving, so a "noop" with
+            # cfl > cfl_guard is a misfire -> reject it (the march retries at a smaller dlogx).
+            if self.cfl_guard is not None:
+                accepted = accepted and cfl <= self.cfl_guard
         return {
             "flag": flag,
             "converged": accepted,
@@ -557,7 +560,7 @@ class ODEStepper:
             "snr": snr,
             "err2": err2,
             "errinf": errinf,
-            "dn": dn,
+            "cfl": cfl,
             "node": node,
             "history": history,
         }

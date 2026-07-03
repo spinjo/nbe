@@ -30,9 +30,8 @@ training:
 # Fisher-Rao fit weights + eta-channel block solve keep it conserved to the MC floor (a naive
 # weighted-GN fit of the off-manifold target instead leaks ~20-30% of n by m/T=e).
 evolution:
- mT0_target: 1e-4         # derive logx0 from this target m(x0)/T; null -> use logx0 below
- logx0: -2.0              # start; used when mT0_target is null (e.g. the massless case)
- logx_max: 0.0
+ logx_min: -2.0           # march start in logx = log(m(x)/T); massless-gate baseline
+ logx_max: 0.0            # march end
  dlogx: 0.2               # initial step; pi adapts it between dlogx_min and dlogx_max
  integrator: crank_nicolson  # crank_nicolson (2nd order, A-stable) | euler (1st order, L-stable)
  step_control: pi         # pi (adaptive, embedded-error) | fixed | adaptive  (pi requires crank_nicolson)
@@ -44,8 +43,10 @@ evolution:
                           # (null -> picard.max_iters//2); a small bound (e.g. 2) keeps the controller
                           # from re-growing into the stiff tail it just shrank out of
  max_retries: 4           # adaptive/pi: max reject-and-retry attempts per step
- max_dn: null             # CFL guard: reject a step whose |dn/n| exceeds this (null -> off). Bounds
-                          # runaways + accumulation creep in the stiff tail; keeps the relic plateau flat
+ cfl_guard: 1.0           # CFL guard: reject a step whose Fisher-Rao length (relative move of the fitted
+                          # g=y^2 f in the solver metric) exceeds this -> retry smaller. 1.0 is a safety
+                          # ceiling that almost never fires (per-step length stays <~0.1); lower it (e.g.
+                          # 0.03) to actively cap accumulation creep in the stiff tail. null -> off
  # inner_step: the optimizer step the STEPPING loop uses to solve each implicit Picard step (distinct
  # from the pretrain's training.natgrad step). Absent -> line_search @ march_lr, the robust default;
  # momentum (SPRING/PRIME-SR) does NOT help the march (over-damps the relic or oscillates).

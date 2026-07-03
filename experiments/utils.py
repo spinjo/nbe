@@ -96,7 +96,7 @@ def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, ip=None):
         kappa0=c.get("kappa0", 2.0),
         c_inf=c.get("c_inf", 1.0),
         c_mc=c.get("c_mc", 1.0),
-        max_dn=ev.get("max_dn", None),
+        cfl_guard=ev.get("cfl_guard", None),
         ip=ip,
     )
 

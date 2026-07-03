@@ -87,19 +87,24 @@ def test_sign_and_y2_factor():
     torch.testing.assert_close(out.step_term, y1.reshape(-1) ** 2 * out.c_over_h, rtol=0, atol=0)
 
 
-def test_reduce_mc_pooled_matches_two_pass():
-    """The chunked-accumulation reduction (_reduce_mc_pooled, one-pass Welford sums) agrees with the
-    default single-chunk two-pass reduction (_reduce_mc) on the same data -> accumulate=1 is exact."""
+def test_reduce_mc_stable_for_large_mean():
+    """_reduce_mc's two-pass variance stays exact for a large-mean estimator; the naive one-pass form
+    s2 - s1^2/n cancels catastrophically here. The accumulate>1 path reduces the full list this way."""
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     stub = SimpleNamespace(tiny=1e-300, eps=1e-30)
-    delta = torch.randn(5, 200) * 3.0 + 1.5  # (Ns, n)
-    mean_r, std_r = Bath._reduce_mc(stub, delta)
-    mean_p, std_p = Bath._reduce_mc_pooled(
-        stub, delta.sum(-1), delta.square().sum(-1), delta.shape[-1]
-    )
-    torch.testing.assert_close(mean_p, mean_r, rtol=1e-10, atol=1e-12)
-    torch.testing.assert_close(std_p, std_r, rtol=1e-8, atol=1e-12)
+    delta = 1e6 + 1e-2 * torch.randn(5, 400)  # huge mean, tiny spread -> stresses cancellation
+    n = delta.shape[-1]
+
+    _, std_two = Bath._reduce_mc(stub, delta)
+    ref = (delta.var(-1, correction=1) / n).sqrt()  # exact two-pass reference
+    torch.testing.assert_close(std_two, ref, rtol=1e-12, atol=0)
+
+    # the removed one-pass pooled form is badly wrong on this data -> justifies keeping the list
+    s1, s2 = delta.sum(-1), delta.square().sum(-1)
+    var_one = (s2 - s1 * s1 / n) / (n - 1)
+    var_ref = delta.var(-1, correction=1)
+    assert (var_one < 0).any() or ((var_one - var_ref).abs() / var_ref > 0.1).any()
 
 
 def test_reduce_mc_pooled_scales_std_as_inv_sqrt_n():

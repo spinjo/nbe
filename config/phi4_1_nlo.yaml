@@ -38,8 +38,7 @@ training:
 # the thermal mass is x-independent (T fixed) -> equilibrium x-independent -> "nothing happens" gate,
 # now at the massive m_eff* instead of 0
 evolution:
- mT0_target: null          # vacuum-massless: literal logx0 (the thermal mass sets m_eff/T, not x)
- logx0: -2.0
+ logx_min: -2.0            # vacuum-massless: the thermal mass sets m_eff/T, not x
  logx_max: 0.0
  dlogx: 0.2
  integrator: euler

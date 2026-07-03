@@ -21,11 +21,12 @@ training:
  es_patience: 10000
  es_min_delta: 0.0
  pretrain_batchsize: 200
+ batchsize: 600           # outer Ns sets the number-integral accuracy: max|dn| ~ 1/sqrt(Ns) via the
+                          # eta block-solve (mean over Ns outer points). The n-conservation lever.
 
 evolution:
- mT0_target: 1e-4         # deeply-massless start where the equilibrium target is exact
+ logx_min: -10.0          # m/T = exp(logx_min) ~ 4.5e-5: deeply-massless start, equilibrium target exact
  logx_max: 1.0            # end at m/T = e ~ 2.72: clear relic plateau
- max_dn: 0.02             # CFL on the abundance: bounds runaway + accumulation creep in the stiff tail
  dlogx_min: 0.01
 
 # Picard inner loop: converge each implicit step on the robust abundance criterion (n_tol), not the
@@ -33,12 +34,13 @@ evolution:
 picard:
  n_tol: 1e-3             # accept once the abundance stops moving between Picard iterates
  max_iters: 25
- patience: 3
+ patience: 5             # let each implicit step actually reach its fixed point before accepting;
+                         # the single biggest per-step-leak reduction, mean iters still ~7 (no cost)
  eta_plateau: 0.03
  snr_min: 1.0
 
-collision:
- accumulate: 2           # average 2 inner-MC chunks per eval: de-noises the committed n, bounded memory
+# collision.accumulate stays at the base default 1: the 2x inner-MC de-noise does NOT improve
+# n-conservation (that is an outer-Ns integral, ~1/sqrt(batchsize)) and only doubles march time.
 
 # rate_floor regularizes the fragile massive-boson pretrain (forbids broad GammaMixture tail components
 # that blow up the n = y^2*f moments); the gate still catches a bad IC -> re-run with a new seed.

@@ -45,30 +45,17 @@ class Phi4SingleExperiment(BaseExperiment):
         self.controller = make_controller(self.cfg)
         T = particle.temperature
         self.val_grid = get_z_test(self.cfg.evaluation.grid_size).to(self.device) * T
-        self.logx0 = self._resolve_logx0()
+        self.logx0 = float(self.cfg.evolution.logx_min)
         self.logx_max = float(self.cfg.evolution.logx_max)
 
         self.march_logx, self.march_val, self.march_iters = [], [], []
         self.march_converged, self.march_n, self.march_n_eq = [], [], []
-        self.march_history = []
+        self.march_history = []  # per-Picard-iteration records (iteration-wise stepping plots)
+        self.march_steps = []  # one scalar-summary record per committed x-step (step-wise plots)
         self.eval_x, self.xdependence = [], {}
         self.n_start = (
             None  # boundary abundance n(x0); the conservation test n(x)/n(x0) references it
         )
-
-    def _resolve_logx0(self):
-        # Pick logx0 so the boundary relativisticness m(x0)/T = exp(logx0)*mass/(mass0*T) <= mT0_target.
-        # Massless (m/T=0) or null target -> literal logx0.
-        ev, m = self.cfg.evolution, self.cfg.model
-        mT0 = ev.get("mT0_target", None)
-        if mT0 is None or float(m.mass) == 0.0:
-            return float(ev.logx0)
-        logx0 = math.log(float(mT0) * float(m.mass0) * float(m.temperature) / float(m.mass))
-        LOGGER.info(
-            f"Resolved logx0={logx0:.3f} from mT0_target={float(mT0):.1e} "
-            f"(mass={float(m.mass)}, mass0={float(m.mass0)}, T={float(m.temperature)})"
-        )
-        return logx0
 
     def make_closure(self):
         # pretrain may use a smaller batch than the march (training.pretrain_batchsize); the small-batch
@@ -224,12 +211,26 @@ class Phi4SingleExperiment(BaseExperiment):
             self.march_history.append(last.get("history", []))
             self.march_n.append(n)
             self.march_n_eq.append(n_eq)
-            dn = f", dn={last['dn']:.1%}" if last.get("dn") is not None else ""
+            self.march_steps.append(
+                {
+                    "x": math.exp(logx_new),
+                    "iters": last["iters"],
+                    "retries": attempt,
+                    "dlogx": logx_new - logx,
+                    "mse": last["mse"],
+                    "err2": last.get("err2"),
+                    "cfl": last.get("cfl"),
+                    "redchi2": last["val"],
+                    "snr": last.get("snr"),
+                    "n_over_n0": n / self.n_start,
+                }
+            )
+            cfl = f", cfl={last['cfl']:.1%}" if last.get("cfl") is not None else ""
             # n/n0: number conservation (== 1 when the solve is good, the elastic collision is n-exact);
             # n/n_eq: the freeze-out relic; mse: normalized solve loss (1 = residual at the noise scale)
             msg = (
                 f"logx={logx_new:.3f}: {last['iters']} iters [{last['flag']}], "
-                f"n={n:.3e}, n/n0={n / self.n_start:.3f}, n/n_eq={n / n_eq:.3f}{dn}, "
+                f"n={n:.3e}, n/n0={n / self.n_start:.3f}, n/n_eq={n / n_eq:.3f}{cfl}, "
                 f"mse={last['mse']:.3g}"
             )
             if last["converged"]:
@@ -308,6 +309,7 @@ class Phi4SingleExperiment(BaseExperiment):
             train_metrics=self.train_metrics,
             march_logx=self.march_logx,
             march_history=self.march_history,
+            march_steps=self.march_steps,
             setpoints=self._eval_setpoints(),
             eval_x=self.eval_x,
             xdependence=self.xdependence,

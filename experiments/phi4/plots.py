@@ -42,8 +42,8 @@ _LOGY_FEATURES = {
 def plotter(cfg, plot_path, plot_dict):
     if cfg.train and plot_dict.get("train_loss"):
         _plot_pretraining(plot_path, plot_dict)
-    if any(plot_dict.get("march_history") or []):
-        _plot_stepping(plot_path, plot_dict)
+    if any(plot_dict.get("march_history") or []) or plot_dict.get("march_steps"):
+        _plot_stepping(cfg, plot_path, plot_dict)
     if plot_dict.get("setpoints"):
         _plot_setpoints(plot_path, plot_dict)
     if plot_dict.get("eval_x"):
@@ -66,11 +66,26 @@ def _plot_pretraining(plot_path, plot_dict):
                 plot_training_metric(file=file, metrics=[vals], metric_label=key, labels=[key])
 
 
-# --- stepping: per-ODE-step Picard convergence -----------------------------------------------------
+# --- stepping: per-ODE-step diagnostics ------------------------------------------------------------
 
-# (key, ylabel, log-y, optional horizontal reference). The normalized solve loss is the headline
-# (1 = residual at the noise/tol scale); the abundance movement |dn/n| tracks the physical fixed point.
-_STEP_METRICS = [
+# STEP-WISE: one scalar per committed x-step vs the freeze-out clock x. (key, ylabel, log-y, hline).
+# These show how the solve behaves along the march -- where it stiffens (iters/retries up, dlogx down)
+# and where the step gets large (cfl); mse/err2 are the exit accuracy, cfl the Fisher-Rao step length.
+_STEP_SUMMARY = [
+    ("mse", "final normalized solve loss (1 = noise/tol scale)", True, 1.0),
+    ("err2", "CN embedded error (PI signal)", True, None),
+    ("cfl", "Fisher-Rao step length", True, None),  # guard reference drawn from cfg below
+    ("redchi2", r"robust reduced $\chi^2$", True, None),
+    ("snr", "median drift SNR", True, None),
+    ("n_over_n0", r"$n / n(x_0)$ (conservation)", False, 1.0),
+    ("iters", "Picard iterations", False, None),
+    ("retries", "step retries", False, None),
+    ("dlogx", r"committed $\Delta \log x$", True, None),
+]
+
+# ITERATION-WISE: one line per committed x-step (x-axis = Picard iteration), colored by x. The
+# normalized solve loss is the headline (1 = residual at the noise/tol scale).
+_STEP_ITER_METRICS = [
     ("mse", "normalized solve loss (1 = noise/tol scale)", True, 1.0),
     ("dn_iter", r"$|\Delta n / n|$ per iter", True, None),
     ("grad_norm", "natgrad step length", True, None),
@@ -81,7 +96,41 @@ _STEP_METRICS = [
 ]
 
 
-def _plot_stepping(plot_path, plot_dict):
+def _plot_stepping(cfg, plot_path, plot_dict):
+    with PdfPages(f"{plot_path}/stepping.pdf") as file:
+        _plot_step_summary(cfg, file, plot_dict)
+        _plot_step_iterations(file, plot_dict)
+
+
+def _plot_step_summary(cfg, file, plot_dict):
+    # one page per metric, one point per committed x-step (x-axis = x, the freeze-out clock)
+    steps = plot_dict.get("march_steps") or []
+    if not steps:
+        return
+    guard = cfg.evolution.get("cfl_guard", None)
+    for key, label, logy, hline in _STEP_SUMMARY:
+        pts = [(s["x"], s[key]) for s in steps if s.get(key) is not None]
+        if logy:
+            pts = [
+                (x, v) for x, v in pts if v > 0
+            ]  # drop the exact-zero (noop) points on a log axis
+        if not pts:
+            continue
+        fig, ax = plt.subplots()
+        ax.set_xscale("log")
+        if logy:
+            ax.set_yscale("log")
+        ax.plot([x for x, _ in pts], [v for _, v in pts], "-o", ms=3, color="C0")
+        ref = guard if key == "cfl" else hline  # the cfl page marks the active guard ceiling
+        if ref is not None:
+            ax.axhline(float(ref), color="k", ls="--", lw=0.5)
+        ax.set_xlabel(r"$x$ (freeze-out clock)")
+        ax.set_ylabel(label)
+        fig.savefig(file, format="pdf", bbox_inches="tight")
+        plt.close()
+
+
+def _plot_step_iterations(file, plot_dict):
     # one page per metric, one line per committed x-step (x-axis = Picard iteration), colored by x
     steps = [
         (math.exp(lx), h)
@@ -97,29 +146,26 @@ def _plot_stepping(plot_path, plot_dict):
     def color(x):
         return cmap(norm(x)) if norm else cmap(0.5)
 
-    with PdfPages(f"{plot_path}/stepping.pdf") as file:
-        for key, label, logy, hline in _STEP_METRICS:
-            series = [
-                (x, [(e["iter"], e[key]) for e in h if e.get(key) is not None]) for x, h in steps
-            ]
-            series = [(x, pts) for x, pts in series if pts]
-            if not series:
-                continue
-            fig, ax = plt.subplots()
-            if logy:
-                ax.set_yscale("log")
-            for x, pts in series:
-                ax.plot([i for i, _ in pts], [v for _, v in pts], "-o", ms=3, color=color(x))
-            if hline is not None:
-                ax.axhline(hline, color="k", ls="--", lw=0.5)
-            ax.set_xlabel("Picard iteration")
-            ax.set_ylabel(label)
-            if norm:
-                sm = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
-                sm.set_array([])
-                fig.colorbar(sm, ax=ax, label=r"$x$ (freeze-out clock)")
-            fig.savefig(file, format="pdf", bbox_inches="tight")
-            plt.close()
+    for key, label, logy, hline in _STEP_ITER_METRICS:
+        series = [(x, [(e["iter"], e[key]) for e in h if e.get(key) is not None]) for x, h in steps]
+        series = [(x, pts) for x, pts in series if pts]
+        if not series:
+            continue
+        fig, ax = plt.subplots()
+        if logy:
+            ax.set_yscale("log")
+        for x, pts in series:
+            ax.plot([i for i, _ in pts], [v for _, v in pts], "-o", ms=3, color=color(x))
+        if hline is not None:
+            ax.axhline(hline, color="k", ls="--", lw=0.5)
+        ax.set_xlabel("Picard iteration")
+        ax.set_ylabel(label)
+        if norm:
+            sm = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
+            sm.set_array([])
+            fig.colorbar(sm, ax=ax, label=r"$x$ (freeze-out clock)")
+        fig.savefig(file, format="pdf", bbox_inches="tight")
+        plt.close()
 
 
 # --- setpoint distributions ------------------------------------------------------------------------

@@ -28,7 +28,7 @@ bath:
  num_streams: 1
 
 evolution:
- logx0: -2.0
+ logx_min: -2.0
  logx_max: 0.0
  dlogx: 0.2
  integrator: crank_nicolson  # crank_nicolson (2nd order) | euler (1st order)

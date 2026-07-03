@@ -48,7 +48,7 @@ class NeffNoMixingExperiment(BaseExperiment):
         self.controller = make_controller(self.cfg)
         T = neutrino.temperature
         self.val_grid = get_z_test(self.cfg.evaluation.grid_size).to(self.device) * T
-        self.logx0 = float(self.cfg.evolution.logx0)
+        self.logx0 = float(self.cfg.evolution.logx_min)
         self.logx_max = float(self.cfg.evolution.logx_max)
 
         self.march_logx, self.march_val, self.march_iters = [], [], []
@@ -165,10 +165,10 @@ class NeffNoMixingExperiment(BaseExperiment):
             self.march_converged.append(last["converged"])
             self.march_n.append(n)
             self.march_n_eq.append(n_eq)
-            dn = f", dn={last['dn']:.1%}" if last.get("dn") is not None else ""
+            cfl = f", cfl={last['cfl']:.1%}" if last.get("cfl") is not None else ""
             msg = (
                 f"logx={logx_new:.3f}: {last['iters']} iters [{last['flag']}], "
-                f"n={n:.3e}, n/n0={n / self.n_start:.3f}, n/n_eq={n / n_eq:.3f}{dn}, "
+                f"n={n:.3e}, n/n0={n / self.n_start:.3f}, n/n_eq={n / n_eq:.3f}{cfl}, "
                 f"mse={last['mse']:.3g}"
             )
             if last["converged"]:
