@@ -16,7 +16,8 @@ _FEATURE_LABELS = {
     "coll_over_h": r"$\langle |C / H| \rangle$ (net)",
     "n": r"$n$ (learned)",
     "n_eq": r"$n_\mathrm{eq}$",
-    "n_over_n_eq": r"$n / n_\mathrm{eq}$",
+    "n_over_n_eq": r"$n / n_\mathrm{eq}$ (relic)",
+    "n_over_n_start": r"$n / n(x_0)$ (conservation)",
     "eta_density": r"$\eta$ density",
     "energy_density": r"energy density",
     "pressure_density": r"pressure density",
@@ -67,10 +68,11 @@ def _plot_pretraining(plot_path, plot_dict):
 
 # --- stepping: per-ODE-step Picard convergence -----------------------------------------------------
 
-# (key, ylabel, log-y, optional horizontal reference); redchi2 is the stop criterion
+# (key, ylabel, log-y, optional horizontal reference). The normalized solve loss is the headline
+# (1 = residual at the noise/tol scale); the abundance movement |dn/n| tracks the physical fixed point.
 _STEP_METRICS = [
-    ("redchi2", r"reduced $\chi^2$", True, 1.0),
-    ("loss", "fit loss", True, None),
+    ("mse", "normalized solve loss (1 = noise/tol scale)", True, 1.0),
+    ("dn_iter", r"$|\Delta n / n|$ per iter", True, None),
     ("grad_norm", "natgrad step length", True, None),
     ("step_scale", "line-search step scale", False, None),
     ("sigma_min", r"$\sigma_\mathrm{min}$", True, None),
@@ -330,7 +332,7 @@ def _plot_xdependence(plot_path, plot_dict):
             for lower, upper, color in bands:
                 ax.fill_between(xa, lower, upper, color=color, alpha=0.2, lw=0)
             ax.set_ylim(ylim)
-            if name == "n_over_n_eq":
+            if name in ("n_over_n_eq", "n_over_n_start"):
                 ax.axhline(1.0, color="k", ls="--", lw=0.5)
             ax.set_xlabel(r"$x$ (freeze-out clock)")
             ax.set_ylabel(_FEATURE_LABELS[name])

@@ -29,6 +29,12 @@ class ConstParticle(nn.Module):
     def fit_quantity(self, rho, y):
         return torch.func.vmap(self)(rho, y, *self.natgrad_constants(rho))
 
+    def get_log_prob(self, y):
+        return torch.zeros_like(y)  # uniform proposal q=1 for the Fisher-Rao fit weights
+
+    def get_number_density(self):
+        return self.theta.detach().abs()  # stand-in abundance for the stepper's dn_iter tracker
+
     def set_logx(self, logx):
         self._logx = float(logx)
 

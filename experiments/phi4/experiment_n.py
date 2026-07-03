@@ -63,6 +63,7 @@ class Phi4NExperiment(BaseExperiment):
         self.march_history = []
         self.march_n = [[] for _ in range(n)]
         self.march_n_eq = [[] for _ in range(n)]
+        self.n_start = None  # per-species boundary abundance n(x0) for the conservation test
         self.eval_x = []
         self.xdependence = [{} for _ in range(n)]
 
@@ -99,11 +100,13 @@ class Phi4NExperiment(BaseExperiment):
     def _check_pretrain_gate(self):
         # refuse to march if any species missed equilibrium at x0; gate on max_ip |n/n_eq - 1|
         rels = []
+        self.n_start = []  # per-species boundary abundance for the conservation test n(x)/n(x0)
         for p in self.particles:
             p.set_logx(self.logx0)
             p.prepare(self.rho0)
             n = p.get_number_density().mean().item()
             n_eq = p.equilibrium_partner.get_number_density().mean().item()
+            self.n_start.append(n)
             rels.append(abs(n / n_eq - 1.0))
         rel = max(rels)
         self.pretrain_gate_rel = rel
@@ -177,10 +180,14 @@ class Phi4NExperiment(BaseExperiment):
                 f"{self.march_n[ip][-1] / self.march_n_eq[ip][-1]:.3f}"
                 for ip in range(len(self.particles))
             )
-            err = f", err2={last['err2']:.2e}" if last.get("err2") is not None else ""
+            cons = " ".join(
+                f"{self.march_n[ip][-1] / self.n_start[ip]:.3f}"
+                for ip in range(len(self.particles))
+            )
+            dn = f", dn={last['dn']:.1%}" if last.get("dn") is not None else ""
             msg = (
-                f"logx={logx_new:.3f} (x={math.exp(logx_new):.3e}): {last['iters']} iters "
-                f"[{last['flag']}], redchi2={last['val']:.2f}{err}, n/n_eq=[{ratios}]"
+                f"logx={logx_new:.3f}: {last['iters']} iters [{last['flag']}], "
+                f"n/n0=[{cons}], n/n_eq=[{ratios}]{dn}, mse={last['mse']:.3g}"
             )
             if last["converged"]:
                 LOGGER.info(msg)
@@ -217,7 +224,8 @@ class Phi4NExperiment(BaseExperiment):
             restore(logx, self.rho0)
             x = math.exp(logx)
             points = [
-                xdependence_point(p, self.val_grids[ip]) for ip, p in enumerate(self.particles)
+                xdependence_point(p, self.val_grids[ip], n_start=self.n_start[ip])
+                for ip, p in enumerate(self.particles)
             ]
             # re-prepare ALL species at B=Ns for the coupled collision (set_logx persists from restore)
             for p in self.particles:

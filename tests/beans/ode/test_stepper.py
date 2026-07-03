@@ -28,7 +28,6 @@ def _stepper(particles, bath, scheme=None, **over):
         eta_plateau=0.05,
         patience=3,
         snr_min=0.5,
-        weighting=True,
     )
     kw.update(over)
     return ODEStepper(particles, bath, opt, scheme or ImplicitEuler(), **kw)
@@ -58,8 +57,9 @@ def test_stepper_integrates_constant_ode():
         hist = res["history"]
         assert len(hist) == res["iters"]
         for e in hist:
-            assert {"iter", "redchi2", "snr", "loss", "grad_norm", "step_scale"} <= set(e)
+            assert {"iter", "redchi2", "snr", "mse", "loss", "grad_norm", "step_scale"} <= set(e)
             assert math.isfinite(e["redchi2"]) and e["loss"] is not None
+            assert math.isfinite(e["mse"])  # normalized solve loss (the reported stepping metric)
             assert e["grad_norm"] is None  # line_search exposes no metric_norm_sq
         assert min(e["redchi2"] for e in hist) == pytest.approx(res["val"], abs=1e-9)
 
@@ -191,15 +191,15 @@ def test_plateau_accepts_at_expressivity_floor():
 
 
 def test_diverging_step_rejected():
-    """A non-contractive implicit map (dlogx*lambda = 2 > 1) makes the Picard redchi2 blow up -> stall."""
+    """A non-contractive implicit map (dlogx*lambda = 4 > 1) makes the Picard solve blow up -> stall."""
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     toy = ConstParticle(1.0)
-    stepper = _stepper(toy, LinearBath(toy, lam=20.0), max_iters=10, div_factor=5.0)
+    stepper = _stepper(toy, LinearBath(toy, lam=40.0), max_iters=10, div_factor=5.0)
     toy.set_logx(0.0)
     toy.prepare(torch.zeros(1, 0).expand(8, -1))
 
-    res = stepper.run_step(0.0, 0.1)  # dlogx*lambda = 0.1*20 = 2 -> diverges
+    res = stepper.run_step(0.0, 0.1)  # dlogx*lambda = 0.1*40 = 4 -> diverges
     assert res["flag"] == "stall" and not res["converged"]
 
 
@@ -260,19 +260,26 @@ def test_crank_nicolson_is_second_order():
 
 
 def test_weights_relative_floor_caps_spread():
-    """Relative std floor keeps inverse-std weights finite, spread bounded by 1/weight_rel_floor."""
+    """The relative floor keeps the Fisher-Rao weights w=1/(q*g) finite, spread bounded by 1/floor^2."""
     torch.set_default_dtype(torch.float64)
-    toy = ConstParticle(0.5)
     rel_floor = 1e-3
-    stepper = _stepper(toy, MockBath(const=1.0), max_iters=1, weight_rel_floor=rel_floor)
-    # degenerate std spanning ~12 orders, including exact zero
-    std = torch.tensor([0.0, 1e-12, 1e-9, 1e-6, 1e-3, 1.0])
-    w = stepper._weights(std)
-    assert torch.isfinite(w).all() and (w > 0).all()
-    assert (w.max() / w.min()).item() <= 1.0 / rel_floor + 1e-6
+    stepper = _stepper(ConstParticle(0.5), MockBath(const=1.0), weight_rel_floor=rel_floor)
 
-    stepper.weighting = False
-    assert stepper._weights(std) is None
+    class _P:  # minimal double exposing q = exp(log_prob) and g = fit_quantity
+        def __init__(self, q, g):
+            self._logq, self._g = q.log(), g
+
+        def get_log_prob(self, y):
+            return self._logq
+
+        def fit_quantity(self, rho, y):
+            return self._g
+
+    q = torch.ones(6)
+    g = torch.tensor([0.0, 1e-12, 1e-9, 1e-6, 1e-3, 1.0])  # q*g spans ~12 orders, including zero
+    w = stepper._weights(_P(q, g), rho_s=None, y=None)
+    assert torch.isfinite(w).all() and (w > 0).all()
+    assert (w.max() / w.min()).item() <= 1.0 / rel_floor**2 + 1e-6
 
 
 def test_natgrad_constants_batched():

@@ -113,8 +113,12 @@ def setpoint_vals(particle, z, *, exact_eta=True):
     }
 
 
-def xdependence_point(particle, y_grid):
-    """Scalar moments + (T, mu) from a log Phi fit at the particle's current x (B=1); caller adds |C/H|."""
+def xdependence_point(particle, y_grid, n_start=None):
+    """Scalar moments + (T, mu) from a log Phi fit at the particle's current x (B=1); caller adds |C/H|.
+
+    n_start = the boundary abundance n(x0). The elastic 2<->2 collision conserves n exactly, so
+    n(x)/n(x0) is the pure solver-error meter (== 1 when the solve is good) -- the honest accuracy
+    test, distinct from the relic n/n_eq (which rises as the mass suppresses n_eq)."""
     T = particle.temperature
     n = particle.get_number_density().mean().item()
     n_eq = particle.equilibrium_partner.get_number_density().mean().item()
@@ -129,6 +133,7 @@ def xdependence_point(particle, y_grid):
         "n": n,
         "n_eq": n_eq,
         "n_over_n_eq": n / n_eq,
+        "n_over_n_start": n / n_start if n_start else float("nan"),
         "eta_density": particle.get_eta_density().mean().item(),
         "energy_density": particle.get_energy_density().mean().item(),
         "pressure_density": particle.get_pressure_density().mean().item(),

@@ -89,7 +89,6 @@ def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, ip=None):
         patience=cfg.picard.get("patience", 3),
         div_factor=cfg.picard.get("div_factor", 5.0),
         snr_min=cfg.picard.snr_min,
-        weighting=c.weighting,
         weight_rel_floor=c.weight_rel_floor,
         tol=tol,
         atol=c.get("atol", 1e-6),

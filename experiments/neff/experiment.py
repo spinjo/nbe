@@ -54,6 +54,7 @@ class NeffNoMixingExperiment(BaseExperiment):
         self.march_logx, self.march_val, self.march_iters = [], [], []
         self.march_converged, self.march_n, self.march_n_eq = [], [], []
         self.eval_x, self.eval_n, self.eval_n_eq = [], [], []
+        self.n_start = None  # boundary abundance n(x0) for the conservation test
         self.eval_coll, self.eval_coll_std = [], []
 
     def make_closure(self):
@@ -88,6 +89,7 @@ class NeffNoMixingExperiment(BaseExperiment):
         particle.prepare(self.rho0)
         n = particle.get_number_density().mean().item()
         n_eq = particle.equilibrium_partner.get_number_density().mean().item()
+        self.n_start = n  # the conserved reference for the march's n(x)/n(x0) test
         rel = abs(n / n_eq - 1.0)
         self.pretrain_gate_rel = rel
         self.pretrain_gate_passed = rel < float(self.cfg.pretrain.gate_tol)
@@ -163,10 +165,11 @@ class NeffNoMixingExperiment(BaseExperiment):
             self.march_converged.append(last["converged"])
             self.march_n.append(n)
             self.march_n_eq.append(n_eq)
-            err = f", err2={last['err2']:.2e}" if last.get("err2") is not None else ""
+            dn = f", dn={last['dn']:.1%}" if last.get("dn") is not None else ""
             msg = (
-                f"logx={logx_new:.3f} (x={math.exp(logx_new):.3e}): {last['iters']} iters "
-                f"[{last['flag']}], redchi2={last['val']:.2f}{err}, n={n:.3e} (n_eq={n_eq:.3e})"
+                f"logx={logx_new:.3f}: {last['iters']} iters [{last['flag']}], "
+                f"n={n:.3e}, n/n0={n / self.n_start:.3f}, n/n_eq={n / n_eq:.3f}{dn}, "
+                f"mse={last['mse']:.3g}"
             )
             if last["converged"]:
                 LOGGER.info(msg)

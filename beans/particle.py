@@ -38,10 +38,19 @@ class _DirectParams(Module):
             params = torch.cat(
                 [params.new_zeros(1), params]
             )  # eta-correction channel first, init 0
+        self.learn_eta = learn_eta
         self.generator_params = Parameter(params)
 
     def forward(self, rho: torch.Tensor) -> torch.Tensor:
         return self.generator_params.expand(rho.shape[0], -1)
+
+    @torch.no_grad()
+    def shift_eta_channel(self, delta: float):
+        # add delta to the eta-correction channel (output 0) -> scales eta_bare by exp(delta); used by
+        # the stepper's eta-channel block solve
+        if not self.learn_eta:
+            raise RuntimeError("shift_eta_channel needs learn_eta=True (no eta-correction channel)")
+        self.generator_params[0] += delta
 
 
 def _rejection_sample(nsamples, propose):
@@ -275,6 +284,18 @@ class LearnedParticle(AbstractParticle):
     def fit_quantity(self, rho: torch.Tensor, y: torch.Tensor):
         # batched, autograd-differentiable twin of the per-sample forward
         return torch.func.vmap(self)(rho, y, *self.natgrad_constants(rho))
+
+    @torch.no_grad()
+    def apply_eta_log_shift(self, delta: float):
+        # shift the eta-correction channel by delta (scales eta_bare by exp(delta)); the stepper's
+        # eta-channel block solve uses this. Only the direct-params net supports it today.
+        shift = getattr(self.net, "shift_eta_channel", None)
+        if shift is None:
+            raise NotImplementedError(
+                f"eta block-solve needs net.shift_eta_channel; {type(self.net).__name__} lacks it "
+                "(supported by the direct-params net; extend the net's output-0 bias for MLPs)"
+            )
+        shift(delta)
 
     def prepare(self, rho: torch.Tensor):
         self.equilibrium_partner.prepare(rho)

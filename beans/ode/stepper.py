@@ -51,7 +51,6 @@ class ODEStepper:
         patience=3,
         div_factor=5.0,
         snr_min=1.0,
-        weighting=True,
         weight_rel_floor=1e-3,
         tol=None,
         atol=1e-6,
@@ -110,8 +109,7 @@ class ODEStepper:
         self.snr_min = (
             snr_min  # advisory: median per-sample |C/H|/std below which drift is sub-resolution
         )
-        self.weighting = weighting
-        self.weight_rel_floor = weight_rel_floor  # relative std floor capping the weight spread
+        self.weight_rel_floor = weight_rel_floor  # relative floor on q*g capping the weight spread
 
         # embedded-error acceptance (CN); tol=None -> accept on the exit flag alone (Euler/fixed/adaptive)
         self.tol = tol
@@ -147,13 +145,19 @@ class ODEStepper:
 
         return torch.func.vmap(f)(rho, y).detach()
 
-    def _weights(self, std):
-        # inverse-std (BLUE-style) residual weights; relative floor caps the weight spread at 1/rel_floor
-        # (an absolute floor blows up near equilibrium where std -> 0 pointwise)
-        if not self.weighting:
-            return None
-        floor = self.weight_rel_floor * std.max().clamp(min=self.eps)
-        return 1.0 / std.clamp(min=floor)
+    @torch.no_grad()
+    def _weights(self, particle, rho_s, y):
+        # Fisher-Rao GN fit weights w = 1/(q*g): the q-sampled MC estimate of <u,v> = int u v / g dy.
+        # The eta-channel stationarity sum_i w_i g_i r_i = 0 (dg/dcorr = g) then reads sum_i r_i/q_i = 0,
+        # so the converged fit absorbs exactly the importance-estimated number of the target and the
+        # projection cannot leak n. Relative floor caps the weight spread at 1/rel_floor^2.
+        # q: sampling density per outer point. get_log_prob returns (Ns,) for a boson but the (Ns, Ns)
+        # control-point x momentum grid for a fermion -> take its diagonal (each y_i at its own point).
+        lp = particle.get_log_prob(y)
+        q = (lp.diagonal() if lp.ndim == 2 else lp).reshape(-1).exp().detach()
+        g = particle.fit_quantity(rho_s, y).reshape(-1).detach()
+        m = q * g
+        return 1.0 / m.clamp(min=self.weight_rel_floor**2 * m.max().clamp(min=self.eps))
 
     # median of a chi^2_1 variable: normalizes the robust reduced chi^2 to ~1 at the MC noise floor
     _CHI2_1_MEDIAN = 0.454936
@@ -177,21 +181,72 @@ class ODEStepper:
         return float(z2.median()) / self._CHI2_1_MEDIAN
 
     @torch.no_grad()
-    def _solve_loss(self, rho_s, ys, g_targets, stds):
-        # Smooth convergence metric: the optimizer's own objective, the inverse-std (1/std, BLUE) weighted
-        # mean squared residual. Unlike the reported redchi2 (median of 1/std^2-weighted z^2, which sits at
-        # the noisy expressivity-limited tail floor throughout freeze-out), this is the quantity the inner
-        # natural-gradient solve actually minimizes: it descends smoothly and flattens cleanly at the
-        # fixed point, so plateau/divergence detection on it exits as soon as the fit has converged instead
-        # of grinding extra Picard iterations against redchi2 noise. (Same relative std floor as _weights.)
+    def _solve_loss(self, rho_s, ys, g_targets, weights):
+        # Smooth convergence metric: the optimizer's own objective, the fisher-weighted mean squared
+        # residual Sum w_i r_i^2 (the optimizer whitens residuals by sqrt(w), so it minimizes exactly
+        # this). Unlike the reported redchi2 (median z^2, pinned at the noisy expressivity-limited tail
+        # floor) it descends smoothly and flattens at the fixed point -> reliable plateau/divergence.
         total, count = 0.0, 0
         for j, p in enumerate(self.particles):
             r = p.fit_quantity(rho_s, ys[j]) - g_targets[j]
-            floor = self.weight_rel_floor * stds[j].max().clamp(min=self.eps)
-            w = 1.0 / stds[j].clamp(min=floor)
-            total += float((w * r * r).sum())
+            total += float((r * r * weights[j]).sum())
             count += r.numel()
         return total / max(count, 1)
+
+    @torch.no_grad()
+    def _solve_loss_norm(self, rho_s, ys, g_targets, g_minuses, stds):
+        # Reported stepping metric: the fit residual in err2's noise scale, mean((r/sc)^2) with
+        # r = fit - target, sc = atol + rtol*|g| + c_mc*sigma. Dimensionless and comparable across x
+        # (the raw Fisher `mse` scale drifts with the weight): <1 the fit beats the local noise/tol
+        # scale, >1 the pointwise fit is expressivity-limited (the Boltzmann tail, where the INTEGRAL
+        # n still conserves). 1 == residual at the noise scale.
+        total, count = 0.0, 0
+        for j in range(len(self.particles)):
+            r = self.particles[j].fit_quantity(rho_s, ys[j]).reshape(-1) - g_targets[j].reshape(-1)
+            sc = (
+                self.atol
+                + self.rtol * g_minuses[j].reshape(-1).abs()
+                + self.c_mc * stds[j].reshape(-1)
+            )
+            total += float(((r / sc) ** 2).sum())
+            count += r.numel()
+        return total / max(count, 1)
+
+    @torch.no_grad()
+    def _eta_block_step(self, rho_s, ys, g_targets, weights):
+        """1-D block-Gauss-Seidel step on the eta/scale channel, applied after each shape GN step.
+
+        The number direction dg/dcorr is a weak, near-degenerate singular direction of the shape
+        Jacobian (for a boson dg/dcorr = g and sum_k dg/dlog w_k = g exactly, so corr's column nearly
+        lies in the shape span). Its conditional (Schur-complement) curvature ||g_perp||^2_W collapses,
+        so the joint GN cannot move it and the projection leaks n. This step resolves corr from its
+        MARGINAL curvature <d,d>_W (which never rank-collapses) instead.
+
+        Boson: g = eta_equi*exp(corr)*shape scales exactly as g -> g*exp(delta), so the weighted loss
+        along corr is convex in a=exp(delta) and minimized in closed form at a* = <g,t>_W/<g,g>_W
+        (delta* = log a*), zeroing the eta-row gradient in one step. Under fisher weights a* =
+        n_hat[t]/n_hat[g] -> the model's MC-number is matched to the target's, so n cannot leak.
+
+        Fermion: f = f_bare/(1+f_bare), so dg/dcorr = g*(1-f) has no closed form -> one Gauss-Newton
+        step delta* = <d, t-g>_W/<d,d>_W with tangent d = g*(1-f); the Picard loop refines it."""
+        for j, p in enumerate(self.particles):
+            net = getattr(p, "net", None)
+            if not getattr(net, "learn_eta", False):
+                continue  # no eta-correction channel (MLP nets / bare-mock particles)
+            g = p.fit_quantity(rho_s, ys[j]).reshape(-1).detach()
+            t = g_targets[j].reshape(-1)
+            w = weights[j].reshape(-1)
+            if getattr(p, "is_boson", False):
+                num = float((w * g * t).sum())
+                den = float((w * g * g).sum())
+                if den > self.eps and num > self.eps:  # a* > 0 required for the log
+                    p.apply_eta_log_shift(math.log(num / den))
+            else:
+                f = (g / ys[j].reshape(-1) ** 2).clamp(0.0, 1.0)  # occupation
+                d = g * (1.0 - f)  # tangent dg/dcorr
+                den = float((w * d * d).sum())
+                if den > self.eps:
+                    p.apply_eta_log_shift(float((w * d * (t - g)).sum()) / den)
 
     @torch.no_grad()
     def _snr(self, live_steps):
@@ -238,7 +293,7 @@ class ODEStepper:
         vals = [v for v in (info.get(key) or []) if v is not None]
         return reduce(vals) if vals else None
 
-    def _history_entry(self, info, val, used, snr):
+    def _history_entry(self, info, val, used, snr, dn_iter, mse):
         # one per-Picard-iteration record for stepping.pdf
         mns = [v for v in (info.get("metric_norm_sq") or []) if v is not None]
         grad_norm = math.sqrt(float(sum(mns))) if mns and len(mns) == len(self.particles) else None
@@ -246,6 +301,8 @@ class ODEStepper:
             "iter": used,
             "redchi2": val,
             "snr": snr,
+            "dn_iter": dn_iter,
+            "mse": mse,  # normalized solve loss (stepping.pdf per-iter curve)
             "loss": self._fold(info, "loss", lambda v: float(sum(v))),
             "grad_norm": grad_norm,
             "step_scale": self._fold(info, "step_scale", lambda v: float(sum(v) / len(v))),
@@ -288,7 +345,7 @@ class ODEStepper:
     def run_step(self, logx_minus, logx_new, old_node=None):
         """One logx-step. Warm-starts from the live (logx_minus) params; on exit they are the logx_new
         solution. `old_node` is the FSAL field s_n for schemes that need it (None otherwise). Returns
-        {flag, converged, iters, val, snr, err2, errinf, node, history}; converged when the inner
+        {flag, converged, iters, val, mse, sval, snr, err2, errinf, dn, node, history}; converged when the inner
         Picard loop accepts (flag healthy/noop) and -- when an embedded estimate is available and tol
         is set -- the local error is within tolerance."""
         rho_s = self._rho(self.batchsize)
@@ -323,13 +380,13 @@ class ODEStepper:
         # Picard iterations at logx_new
         for p in (*self.particles, *self._extra_particles):
             p.set_logx(logx_new)
-        flag, used, val, snr = None, 0, math.inf, 0.0
+        flag, used, val, snr, sval, mse = None, 0, math.inf, 0.0, math.inf, math.inf
         best, bad, sval0 = (
             math.inf,
             0,
             None,
         )  # plateau tracker (best-so-far solve loss + stall counter)
-        n_prev, n_conv = None, 0  # n-movement convergence tracker (see self.n_tol)
+        n_prev, n_conv, dn_iter = None, 0, None  # n-movement tracker (convergence + stepping.pdf)
         history = []
         ys = g_minuses = stds = errs = live_steps = []
         for it in range(self.max_iters):
@@ -338,17 +395,18 @@ class ODEStepper:
             # reads every species' f), else species 0's target would use species 1's stale distribution
             for p in (*self.particles, *self._extra_particles):
                 p.prepare(rho_s)
-            # n-movement convergence: max relative change of the abundance across the marched species
-            # since the previous Picard iterate (a low-noise integral; see self.n_tol)
-            if self.n_tol is not None:
-                n_now = [float(p.get_number_density().mean()) for p in self.particles]
-                if n_prev is not None:
-                    dn_iter = max(
-                        abs(a - b) / max(abs(a), self.eps)
-                        for a, b in zip(n_now, n_prev, strict=True)
-                    )
-                    n_conv = n_conv + 1 if dn_iter < self.n_tol else 0
-                n_prev = n_now
+            # n-movement: max relative change of the abundance across marched species since the previous
+            # Picard iterate (a low-noise integral). Drives the n_tol convergence exit AND the
+            # stepping.pdf per-iter curve; the abundance moment is cheap next to the collision MC.
+            n_now = [float(p.get_number_density().mean()) for p in self.particles]
+            dn_iter = (
+                max(abs(a - b) / max(abs(a), self.eps) for a, b in zip(n_now, n_prev, strict=True))
+                if n_prev is not None
+                else None
+            )
+            if self.n_tol is not None and dn_iter is not None:
+                n_conv = n_conv + 1 if dn_iter < self.n_tol else 0
+            n_prev = n_now
             ys, g_targets, weights_list, stds, errs, g_minuses, live_steps = (
                 [],
                 [],
@@ -369,14 +427,17 @@ class ODEStepper:
                 g_target, std, err = self.scheme.build(g_minus, live, old, dlogx=dlogx)
                 ys.append(y_j)
                 g_targets.append(g_target)
-                weights_list.append(self._weights(std))
+                weights_list.append(self._weights(p, rho_s, y_j))
                 stds.append(std)
                 errs.append(err)
                 g_minuses.append(g_minus)
                 live_steps.append(live)
 
             val = self._reduced_chi2(rho_s, ys, g_targets, stds)  # reported; chi2_acc noop floor
-            sval = self._solve_loss(rho_s, ys, g_targets, stds)  # smooth convergence metric
+            sval = self._solve_loss(rho_s, ys, g_targets, weights_list)  # smooth convergence metric
+            mse = self._solve_loss_norm(
+                rho_s, ys, g_targets, g_minuses, stds
+            )  # reported (normalized)
             snr = self._snr(live_steps)  # per-sample median z (reported)
             # noop discriminant = the LARGER of the per-sample and batch-integrated drift significance,
             # so a small systematic net drift (sub-resolution per sample but real once integrated) is NOT
@@ -438,8 +499,14 @@ class ODEStepper:
                 if is_master()
                 else {}
             )
-            broadcast_module_(self.particles)  # propagate the master update to the workers
-            history.append(self._history_entry(info, val, used, snr))
+            # eta-channel block solve: 1-D scale step after the shape GN (stepping iters only), master-
+            # only; the broadcast below propagates both the GN update and the corr shift to the workers
+            if flag is None and is_master():
+                self._eta_block_step(rho_s, ys, g_targets, weights_list)
+            broadcast_module_(
+                self.particles
+            )  # propagate the master update + eta block-solve to workers
+            history.append(self._history_entry(info, val, used, snr, dn_iter, mse))
             if flag is not None:  # accepted (noop/healthy) or rejected (stall): theta left in place
                 break
         else:
@@ -485,6 +552,8 @@ class ODEStepper:
             "converged": accepted,
             "iters": used,
             "val": val,
+            "mse": mse,  # normalized solve loss at exit (the reported stepping metric)
+            "sval": sval,  # raw Fisher solve loss (internal plateau/divergence classifier)
             "snr": snr,
             "err2": err2,
             "errinf": errinf,

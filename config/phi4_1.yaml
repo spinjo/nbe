@@ -25,11 +25,10 @@ training:
  es_patience: 8
  es_min_delta: 3e-2       # stop once a validation improves val by less than this fraction
 
-# x-evolution: implicit steps in logx, each solved by a Picard loop of natural-gradient fits.
-# KNOWN ISSUE: the weighted-GN fit of the off-manifold implicit target leaks particle number (the
-# elastic 2<->2 bath conserves n EXACTLY, so n(x)/n(x0) is a pure solver-error meter). At mass=1 the
-# march loses ~20-30% of n by m/T=e: an early-transition component that is systematic (independent of
-# batchsize/nsamples/dlogx) plus a late-transition component that shrinks with nsamples.
+# x-evolution: implicit steps in logx, each solved by a Picard loop of natural-gradient fits. The
+# elastic 2<->2 bath conserves n EXACTLY, so n(x)/n(x0) is a pure solver-error meter; the solver's
+# Fisher-Rao fit weights + eta-channel block solve keep it conserved to the MC floor (a naive
+# weighted-GN fit of the off-manifold target instead leaks ~20-30% of n by m/T=e).
 evolution:
  mT0_target: 1e-4         # derive logx0 from this target m(x0)/T; null -> use logx0 below
  logx0: -2.0              # start; used when mT0_target is null (e.g. the massless case)
@@ -81,8 +80,8 @@ collision:
  accumulate: 1            # average this many independent inner-MC chunks per collision eval:
                           # effective nsamples*accumulate, std down by sqrt(accumulate), at one
                           # chunk's peak memory. Raise to de-noise the stepped n(x) on a small GPU.
- weighting: true          # inverse-std (BLUE) weighting of the residual terms
- weight_rel_floor: 1e-3   # floor std at this fraction of max(std); caps the weight spread at 1/floor
+ weight_rel_floor: 1e-3   # floor the Fisher-Rao metric q*g at this fraction of its max (caps the
+                          # GN weight spread at 1/floor^2)
  # pi error-norm scales (used only when step_control=pi)
  atol: 1e-6              # absolute tolerance band for the per-step local error in g=y^2*f
  rtol: 1e-3              # relative tolerance band (vs |g|) -- the physical accuracy knob

@@ -52,6 +52,9 @@ class Phi4SingleExperiment(BaseExperiment):
         self.march_converged, self.march_n, self.march_n_eq = [], [], []
         self.march_history = []
         self.eval_x, self.xdependence = [], {}
+        self.n_start = (
+            None  # boundary abundance n(x0); the conservation test n(x)/n(x0) references it
+        )
 
     def _resolve_logx0(self):
         # Pick logx0 so the boundary relativisticness m(x0)/T = exp(logx0)*mass/(mass0*T) <= mT0_target.
@@ -153,6 +156,7 @@ class Phi4SingleExperiment(BaseExperiment):
         particle.prepare(self.rho0)
         n = particle.get_number_density().mean().item()
         n_eq = particle.equilibrium_partner.get_number_density().mean().item()
+        self.n_start = n  # the conserved reference for the march's n(x)/n(x0) test
         rel = abs(n / n_eq - 1.0)
         self.pretrain_gate_rel = rel
         self.pretrain_gate_passed = rel < float(self.cfg.pretrain.gate_tol)
@@ -220,11 +224,13 @@ class Phi4SingleExperiment(BaseExperiment):
             self.march_history.append(last.get("history", []))
             self.march_n.append(n)
             self.march_n_eq.append(n_eq)
-            err = f", err2={last['err2']:.2e}" if last.get("err2") is not None else ""
             dn = f", dn={last['dn']:.1%}" if last.get("dn") is not None else ""
+            # n/n0: number conservation (== 1 when the solve is good, the elastic collision is n-exact);
+            # n/n_eq: the freeze-out relic; mse: normalized solve loss (1 = residual at the noise scale)
             msg = (
-                f"logx={logx_new:.3f} (x={math.exp(logx_new):.3e}): {last['iters']} iters "
-                f"[{last['flag']}], redchi2={last['val']:.2f}{err}{dn}, n={n:.3e} (n_eq={n_eq:.3e})"
+                f"logx={logx_new:.3f}: {last['iters']} iters [{last['flag']}], "
+                f"n={n:.3e}, n/n0={n / self.n_start:.3f}, n/n_eq={n / n_eq:.3f}{dn}, "
+                f"mse={last['mse']:.3g}"
             )
             if last["converged"]:
                 LOGGER.info(msg)
@@ -256,11 +262,11 @@ class Phi4SingleExperiment(BaseExperiment):
 
         self.eval_x = []
         feats = {}
-        LOGGER.info("Evaluation walk (x, n, n_eq, n/n_eq, gain/H, loss/H, |C/H|):")
+        LOGGER.info("Evaluation walk (x, n, n/n0, n/n_eq, gain/H, loss/H, |C/H|):")
         for logx in logxs:
             restore(logx, self.rho0)
             x = math.exp(logx)
-            point = xdependence_point(particle, self.val_grid)
+            point = xdependence_point(particle, self.val_grid, n_start=self.n_start)
             # re-prepare at B=Ns for the collision (set_logx persists from restore)
             particle.prepare(self.rho0.expand(Ns, -1))
             y_s = broadcast_(particle.sample(1)[0].reshape(-1).detach())  # shared across ranks
@@ -270,7 +276,7 @@ class Phi4SingleExperiment(BaseExperiment):
                 record_feature(feats, k, v)
             collision_breakdown_features(feats, bd)
             LOGGER.info(
-                f"  x={x:.3e}  n={point['n']:.4e}  n_eq={point['n_eq']:.4e}  "
+                f"  x={x:.3e}  n={point['n']:.4e}  n/n0={point['n_over_n_start']:6.3f}  "
                 f"n/n_eq={point['n_over_n_eq']:6.3f}  gain/H={bd.gain.mean().item():.2e}  "
                 f"loss/H={bd.loss.mean().item():.2e}  |C/H|={bd.net.abs().mean().item():.2e}"
             )

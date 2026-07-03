@@ -68,7 +68,6 @@ picard:
 
 collision:
  nsamples: 500
- weighting: true
  weight_rel_floor: 1e-3
  atol: 1e-6
  rtol: 1e-3
