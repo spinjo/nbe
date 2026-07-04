@@ -43,7 +43,6 @@ class ODEStepper:
         nsamples,
         max_iters,
         accumulate=1,
-        reset_momentum_per_step=False,
         stall_reject=False,
         n_tol=None,
         chi2_acc=1.2,
@@ -81,10 +80,6 @@ class ODEStepper:
         self.batchsize = batchsize  # Ns outer samples
         self.nsamples = nsamples  # inner MC samples for the collision integral
         self.accumulate = accumulate  # inner-MC chunks averaged per collision eval (noise / sqrt)
-        # SPRING/PRIME-SR momentum carries an increment across calls; when the stepping optimizer uses
-        # it, reset that state at the top of each x-step so a stale direction from the previous logx
-        # doesn't overshoot the new (warm-started, near-solved) target.
-        self.reset_momentum_per_step = reset_momentum_per_step
         # treat a residual plateau ABOVE chi2_acc as an undertrained stall (reject -> shrink dlogx),
         # not an expressivity floor to accept. See the exit classifier in run_step.
         self.stall_reject = stall_reject
@@ -366,9 +361,6 @@ class ODEStepper:
         is set -- the local error is within tolerance."""
         rho_s = self._rho(self.batchsize)
         dlogx = logx_new - logx_minus
-
-        if self.reset_momentum_per_step and hasattr(self.optimizer, "reset_momentum"):
-            self.optimizer.reset_momentum()  # start each x-step's fixed-point solve from zero velocity
 
         broadcast_module_(
             self.particles

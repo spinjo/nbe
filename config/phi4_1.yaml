@@ -48,13 +48,11 @@ evolution:
                           # ceiling that almost never fires (per-step length stays <~0.1); lower it (e.g.
                           # 0.03) to actively cap accumulation creep in the stiff tail. null -> off
  # inner_step: the optimizer step the STEPPING loop uses to solve each implicit Picard step (distinct
- # from the pretrain's training.natgrad step). Absent -> line_search @ march_lr, the robust default;
- # momentum (SPRING/PRIME-SR) does NOT help the march (over-damps the relic or oscillates).
+ # from the pretrain's training.natgrad step). Absent -> line_search @ march_lr, the robust default.
  inner_step: null
  #  step_control: line_search   # line_search | none | norm_constraint
- #  momentum: false             # false | prime_sr | fixed
- #  lr: 1.0                     # optimizer step for the stepping fits (small when momentum is on)
- #  reset_momentum_per_step: true  # clear SPRING velocity at each x-step (avoid stale-direction overshoot)
+ #  lr: 1.0                     # optimizer step for the stepping fits
+ #  norm_constraint_C: 1.0e-3   # norm_constraint only: trust-region budget on ||J.dtheta||^2
  # pi controller (embedded-error adaptive; uses the CN local-error estimate)
  tol: 1.0                # pi: normalized WRMS accept threshold (physical tol set by atol/rtol below)
  beta: 0.9               # pi: safety factor

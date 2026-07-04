@@ -70,37 +70,6 @@ def test_solution_solves_normal_equations(solver, dense_op):
     torch.testing.assert_close(J.T @ (J @ dtheta + r), torch.zeros(4), atol=1e-7, rtol=0)
 
 
-@pytest.mark.parametrize(
-    "solver,native",
-    [
-        (NaiveEighSolver(rcond=1e-12), "Np"),
-        (GramEighSolver(rcond=1e-12), "Ns"),
-        (AssembledSVDSolver(), "Np"),
-        (TruncatedSVDSolver(), "Np"),
-    ],
-)
-def test_spectrum_and_vectors(solver, native, dense_op):
-    """spectrum_and_vectors() returns (s2 desc, U cols) in the solver's NATIVE space, reusing the
-    factorization: top eigenvalues = squared singular values, U columns orthonormal, and the eigenpair
-    relation holds in U's space (J^T J for the Np solvers, J J^T for the Ns kernel solver)."""
-    torch.manual_seed(0)
-    Ns, Np = 9, 4
-    J = torch.randn(Ns, Np)
-    solver.factorize(dense_op(J), torch.randn(Ns))
-    s2, U = solver.spectrum_and_vectors()
-    sv2 = torch.linalg.svdvals(J) ** 2  # descending, length Np
-    torch.testing.assert_close(s2[:Np], sv2, rtol=1e-6, atol=1e-9)  # top eigenvalues = sigma^2
-    dim = Ns if native == "Ns" else Np
-    assert U.shape[0] == dim and U.shape[1] == s2.shape[0]
-    torch.testing.assert_close(
-        U.transpose(-2, -1) @ U, torch.eye(U.shape[1], dtype=U.dtype), atol=1e-8, rtol=0
-    )  # orthonormal columns
-    G = J.T @ J if native == "Np" else J @ J.T
-    torch.testing.assert_close(
-        G @ U, U * s2.unsqueeze(0), atol=1e-5, rtol=1e-5
-    )  # eigenpair relation
-
-
 def test_assembled_gram_naive_agree(dense_op):
     """factored x {assembled, gram, naive} give the same step on a well-conditioned problem."""
     torch.manual_seed(1)
@@ -229,8 +198,8 @@ def test_naive_eps1_damped_normal_equations(dense_op):
 
 
 @pytest.mark.parametrize("solver", _solvers())
-def test_factorize_jvp_and_kernel_eigh(solver, dense_op):
-    """The factored interface: jvp multiplies by the cached J; kernel_eigh resolves the J J^T spectrum."""
+def test_factorize_rhs_and_jvp(solver, dense_op):
+    """The factored interface: factorize caches rhs=-r and jvp multiplies by the cached J."""
     torch.manual_seed(2)
     J = torch.randn(9, 4)
     r = torch.randn(9)
@@ -238,9 +207,6 @@ def test_factorize_jvp_and_kernel_eigh(solver, dense_op):
     torch.testing.assert_close(solver.rhs, -r)
     v = torch.randn(4)
     torch.testing.assert_close(solver.jvp(v), J @ v)
-    s2, _ = solver.kernel_eigh()  # descending, clamped at 0
-    torch.testing.assert_close(s2[:4], torch.linalg.svdvals(J) ** 2, atol=1e-9, rtol=1e-7)
-    assert float(s2[4:].max()) < 1e-9  # structural nullspace of J J^T
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

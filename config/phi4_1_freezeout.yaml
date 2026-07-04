@@ -12,7 +12,7 @@ exp_name: phi4_1_freezeout
 model:
  mass: 1.0                # massive: vacuum mass m(x)/T = exp(logx) drives Boltzmann suppression
 
-# pretrain: the base training/natgrad step (line_search full-GN + backtracking, no momentum) descends
+# pretrain: the base training/natgrad step (line_search full-GN + backtracking) descends
 # smoothly to ~1e-12; the x0 gate validates the IC. validate_interval > iterations -> validation runs
 # only at step 0. pretrain_batchsize=200 is the sweet spot (smaller is noisy, full-batch overfits).
 training:

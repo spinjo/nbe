@@ -33,9 +33,3 @@ natgrad:
     eps1: 0.0                # naive only: scale-invariant shift S += diag(eps1*diag(S))
     k: null                  # truncated only: rank cap
     power_iterations: 2      # truncated only: randomized-SVD power iterations
-  momentum:
-    enabled: false           # SPRING history reuse; requires step_control none/norm_constraint
-    mode: fixed              # fixed | prime_sr
-    mu: 0.9                  # fixed only: mu in [0, 1)
-    prime_sr_eps_r_factor: 1.0  # prime_sr only: numerical-rank tolerance factor
-    prime_sr_mu_max: 0.999      # prime_sr only: hard cap on mu_k (< 1)

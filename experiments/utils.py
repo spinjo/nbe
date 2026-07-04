@@ -70,7 +70,6 @@ def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, ip=None):
     ev = cfg.evolution
     gated = ev.step_control in ("pi", "adaptive") and ev.integrator == "crank_nicolson"
     tol = ev.tol if gated else None
-    inner = ev.get("inner_step", None) or {}  # None (absent) -> empty, so .get below is safe
     return ODEStepper(
         particles,
         bath,
@@ -80,7 +79,6 @@ def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, ip=None):
         batchsize=cfg.training.batchsize,
         nsamples=c.nsamples,
         accumulate=c.get("accumulate", 1),
-        reset_momentum_per_step=inner.get("reset_momentum_per_step", False),
         stall_reject=cfg.picard.get("stall_reject", False),
         n_tol=cfg.picard.get("n_tol", None),
         max_iters=cfg.picard.max_iters,

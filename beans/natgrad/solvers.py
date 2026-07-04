@@ -111,22 +111,8 @@ class _SpectralSolver:
         }
 
     def jvp(self, delta_flat):
-        """J @ delta_flat (R^Ns); the metric norm and SPRING's J @ phi, without forming S."""
+        """J @ delta_flat (R^Ns); the metric norm (norm_constraint step control), without forming S."""
         return self._J @ delta_flat
-
-    def kernel_eigh(self):
-        """Eigendecomposition of T = J J^T (Ns x Ns), eigenvalues descending; returns (s2, U cols).
-
-        Solver-agnostic (reuses the cached weighted J); prefer spectrum_and_vectors(), which works in
-        each solver's native (smaller) space instead.
-        """
-        evals, evecs = torch.linalg.eigh(self._J @ self._J.T)  # ascending
-        return evals.clamp_min(0).flip(0), evecs.flip(1)
-
-    def spectrum_and_vectors(self):
-        """(s2 desc, U cols) of this solver's Gram in its NATIVE space (Np or Ns). Call after
-        factorize(): overrides reuse the cached factor (no extra eigh). Base fallback = kernel_eigh()."""
-        return self.kernel_eigh()
 
     def unflatten(self, flat):
         return self._op.unflatten(flat)
@@ -156,10 +142,6 @@ class AssembledSVDSolver(_SpectralSolver):
     def apply_pinv(self, rhs):
         return self._Vh.transpose(-2, -1) @ (self._S_inv * (self._U.transpose(-2, -1) @ rhs))
 
-    def spectrum_and_vectors(self):
-        # native = param space (right singular vectors); sigma descending, Vh is (r, Np)
-        return self.sigma**2, self._Vh.transpose(-2, -1)
-
 
 class TruncatedSVDSolver(_SpectralSolver):
     """Pseudo-inverse from a top-k randomized SVD of J (``torch.svd_lowrank``, Halko).
@@ -184,10 +166,6 @@ class TruncatedSVDSolver(_SpectralSolver):
     def apply_pinv(self, rhs):
         return self._V @ (self._S_inv * (self._U.transpose(-2, -1) @ rhs))
 
-    def spectrum_and_vectors(self):
-        # native = param space, top-k right singular vectors; _V is (Np, q) descending
-        return self.sigma**2, self._V
-
 
 class GramEighSolver(_SpectralSolver):
     """Pseudo-inverse via eigh of the Gram kernel K = J J^T (GPU-resident).
@@ -210,10 +188,6 @@ class GramEighSolver(_SpectralSolver):
     def apply_pinv(self, rhs):
         x = self._evecs @ (self._inv * (self._evecs.T @ rhs))  # T^+ rhs (sample-space)
         return self._J.T @ x  # J^T T^+ rhs (param-space)
-
-    def spectrum_and_vectors(self):
-        # native = Ns (kernel) space; _evecs is (Ns, Ns) ascending -> flip columns to descending
-        return self.sigma**2, self._evecs.flip(1)
 
 
 class NaiveEighSolver(_SpectralSolver):
@@ -239,7 +213,3 @@ class NaiveEighSolver(_SpectralSolver):
     def apply_pinv(self, rhs):
         g = self._J.T @ rhs  # (Np,)
         return self._evecs @ (self._inv * (self._evecs.T @ g))
-
-    def spectrum_and_vectors(self):
-        # native = Np (param) space; _evecs is (Np, Np) ascending -> flip columns to descending
-        return self.sigma**2, self._evecs.flip(1)

@@ -5,7 +5,7 @@ import math
 import pytest
 import torch
 
-from beans.natgrad import NaiveEighSolver, NaturalGradientOptimizer
+from beans.natgrad import NaturalGradientOptimizer
 from beans.ode import CrankNicolson, FixedStep, ImplicitEuler, ODEStepper, ParameterTrajectory
 from beans.particle import LearnedParticle
 
@@ -95,46 +95,6 @@ def test_stepper_two_species_independent():
 
     assert toyA.theta.item() == pytest.approx(g0A + N * dlogx * cA, abs=1e-6)
     assert toyB.theta.item() == pytest.approx(g0B + N * dlogx * cB, abs=1e-6)
-
-
-def test_prime_sr_momentum_smoke():
-    """Np-space PRIME-SR as the stepping inner step (step_control=none) + reset_momentum_per_step:
-    run_step returns finite results and populates parameter-space (Np) PRIME-SR history; a second step
-    (momentum reset at its top) also runs."""
-    torch.set_default_dtype(torch.float64)
-    torch.manual_seed(0)
-    toy = ConstParticle(0.5)
-    Np = sum(p.numel() for p in toy.parameters() if p.requires_grad)  # = 1
-    opt = NaturalGradientOptimizer(
-        [toy],
-        direction="gauss_newton",
-        solver=NaiveEighSolver(rcond=1e-12),
-        lr=0.3,
-        step_control="none",
-        use_momentum=True,
-        momentum_mode="prime_sr",
-    )
-    stepper = ODEStepper(
-        [toy],
-        LinearBath(toy, lam=1.0),
-        opt,
-        ImplicitEuler(),
-        rho0=torch.zeros(1, 0),
-        batchsize=8,
-        nsamples=4,
-        max_iters=12,
-        reset_momentum_per_step=True,
-    )
-    toy.set_logx(0.0)
-    toy.prepare(torch.zeros(1, 0).expand(8, -1))
-
-    res = stepper.run_step(0.0, 0.1)
-    assert math.isfinite(res["val"]) and res["iters"] >= 1
-    assert opt._prime_sr._U_prev[0] is not None
-    assert opt._prime_sr._U_prev[0].shape[0] == Np  # parameter-space history, not Ns
-
-    res2 = stepper.run_step(0.1, 0.2)  # momentum reset at the top, then repopulated
-    assert math.isfinite(res2["val"])
 
 
 def test_integrated_drift_z_catches_subresolution_systematic_drift():

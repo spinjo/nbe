@@ -58,8 +58,7 @@ class Phi4SingleExperiment(BaseExperiment):
         )
 
     def make_closure(self):
-        # pretrain may use a smaller batch than the march (training.pretrain_batchsize); the small-batch
-        # noisy regime is where SPRING/PRIME-SR drive the closure loss to the ~1e-12 floor.
+        # pretrain may use a smaller batch than the march (training.pretrain_batchsize)
         bs = self.cfg.training.get("pretrain_batchsize", None) or self.cfg.training.batchsize
         return equilibrium_pretrain_closure(self.particles, self.rho0, bs)
 
@@ -91,48 +90,34 @@ class Phi4SingleExperiment(BaseExperiment):
 
     def _configure_stepping_optimizer(self):
         # The stepping loop can solve each implicit Picard step with a DIFFERENT inner optimizer step
-        # than the pretrain. Two regimes, selected by evolution.inner_step:
+        # than the pretrain, selected by evolution.inner_step:
         #   - line_search (default): adaptive full-GN step + backtracking. Robust to MC noise and
-        #     reaches the freeze-out fixed point, but each step CHASES the noise -> roughened n(x).
-        #   - a small fixed/trust-region step + SPRING/PRIME-SR momentum: the momentum FILTERS the
-        #     noisy collision across Picard iters, so a small step converges to a steadier fixed point
-        #     -> smoother stepped n(x). Needs enough Picard iters (small step under-relaxes per iter).
-        # Momentum mode (prime_sr/fixed) is whatever the optimizer was built with in pretrain; here we
-        # only toggle it on/off + set step_control/lr. Absent block -> the historical line_search force.
+        #     reaches the freeze-out fixed point.
+        #   - a plain fixed step (step_control='none') or a trust-region step
+        #     (step_control='norm_constraint'), each at its own lr.
+        # Absent block -> line_search @ march_lr.
         from beans.natgrad import NaturalGradientOptimizer
 
         opt = self.optimizer
         if not isinstance(opt, NaturalGradientOptimizer):
             return
         cfg_inner = self.cfg.evolution.get("inner_step", None)
-        mode, mu, nc_C, mu_max = None, None, None, None
+        nc_C = None
         if cfg_inner is None:
             step_control = "line_search"
-            use_momentum = False
             lr = float(self.cfg.evolution.get("march_lr", 1.0))
         else:
             step_control = cfg_inner.get("step_control", "line_search")
-            mom = cfg_inner.get("momentum", False)  # false | true | "prime_sr" | "fixed"
-            use_momentum = bool(mom) and str(mom).lower() not in ("false", "none", "off")
-            if str(mom).lower() in ("prime_sr", "fixed"):
-                mode = str(mom).lower()
-            mu = cfg_inner.get("momentum_mu", None)
             lr = float(cfg_inner.get("lr", self.cfg.evolution.get("march_lr", 1.0)))
             nc_C = cfg_inner.get("norm_constraint_C", None)
-            mu_max = cfg_inner.get("prime_sr_mu_max", None)
         LOGGER.info(
-            f"Configuring stepping optimizer: step_control={step_control!r}, momentum={use_momentum} "
-            f"(mode={mode or opt.momentum_mode!r}), lr={lr} (pretrain was "
-            f"step_control={opt.step_control!r}, momentum={opt.use_momentum})"
+            f"Configuring stepping optimizer: step_control={step_control!r}, lr={lr} "
+            f"(pretrain was step_control={opt.step_control!r})"
         )
         opt.set_inner_step(
             step_control=step_control,
-            use_momentum=use_momentum,
             lr=lr,
-            momentum_mode=mode,
-            momentum_mu=(float(mu) if mu is not None else None),
             norm_constraint_C=(float(nc_C) if nc_C is not None else None),
-            prime_sr_mu_max=(float(mu_max) if mu_max is not None else None),
         )
 
     def _check_pretrain_gate(self):
