@@ -42,14 +42,12 @@ picard:
 # collision.accumulate stays at the base default 1: the 2x inner-MC de-noise does NOT improve
 # n-conservation (that is an outer-Ns integral, ~1/sqrt(batchsize)) and only doubles march time.
 
-# rate_floor regularizes the fragile massive-boson pretrain (forbids broad GammaMixture tail components
-# that blow up the n = y^2*f moments); the gate still catches a bad IC -> re-run with a new seed.
-particle0:
- generator_kwargs:
-  rate_floor: 0.15
-
-pretrain:
- gate_tol: 0.03          # tolerate the residual massive-boson pretrain variance (tail-sensitive n)
+# NB no massive-boson special treatment needed here. The old rate_floor=0.15 / gate_tol=0.03 overrides
+# were stale headroom from shallower starts (m/T(x0)~1e-3): the broad-tail blowup that rate_floor bounds
+# only appears at m/T(x0) >~ 3e-3. At logx_min=-10 (m/T~4.5e-5) the pretrain is bulletproof -- the gate
+# sits at ~5e-5 (400x under the inherited gate_tol=0.02) and the rate floor never binds (min component
+# rate stays > 0.6*rate_mean), verified bitwise-inert through the full march. So both revert to the
+# phi4_1 base defaults (rate_floor=0.0, gate_tol=0.02, gate_strict=true).
 
 evaluation:
  nsamples: 250           # lighter collision budget for the per-x |C/H| diagnostic walk

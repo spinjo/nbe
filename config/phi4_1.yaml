@@ -92,7 +92,9 @@ collision:
 
 # pretrain quality gate at x0 (the march preserves the boundary condition)
 pretrain:
- gate_tol: 0.02           # reject the x0 IC if |n/n_eq - 1| exceeds this
+ gate_tol: 1e-3           # reject the x0 IC if |n/n_eq - 1| exceeds this. Both LO cases clear this with
+                          # ~10-20x margin (massless gate ~1e-4, massive freezeout ~5e-5 at logx_min=-10);
+                          # the fragile shallow-start / thermal-NLO configs keep their own looser 0.02.
  gate_strict: true        # true -> raise on a bad IC; false -> warn and march anyway
 
 particles:

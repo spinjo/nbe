@@ -75,7 +75,9 @@ collision:
  c_mc: 2.0
 
 pretrain:
- gate_tol: 0.02
+ gate_tol: 0.02          # NB looser than the 1e-3 LO default ON PURPOSE: the thermal-partner reference
+                         # carries a documented ~0.4% systematic (n_eq(m_eff*)/n_eq(0)), so a perfect NLO
+                         # pretrain reads n/n_eq~1.004 -- 1e-3 would gate-FAIL a correct IC and refuse to march.
  gate_strict: true
 
 particles:

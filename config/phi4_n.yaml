@@ -65,7 +65,7 @@ collision:
  c_mc: 2.0
 
 pretrain:
- gate_tol: 0.02
+ gate_tol: 1e-3
  gate_strict: true
 
 particles:

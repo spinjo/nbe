@@ -23,11 +23,13 @@ natgrad:
   chunk_size: null           # caps the assemble() vmap tape; raise if Ns is large
   step_control: line_search  # none | line_search | norm_constraint
   norm_constraint_C: 1.0e-3  # norm_constraint only: trust-region budget on ||J.dtheta||^2
-  solver:
+  solver:                    # for an MLP head (Np >> Ns) use training=natgrad_gram/_assembled/_truncated
     name: naive              # gram | naive | assembled | truncated
     rcond: 1e-12             # drop eigenvalues below rcond*max
-    rtol_smooth: null        # soft inverse-spectrum filter; null = hard rcond cutoff
-    diag_shift: null         # relative Tikhonov damping (lambda = diag_shift*emax)
+    rtol_smooth: null        # soft inverse-spectrum filter; null = hard rcond cutoff (avoid as the main
+                             # regularizer: even 1e-3 over-filters and the pretrain fails its gate)
+    diag_shift: null         # relative Tikhonov damping (lambda = diag_shift*emax); the robust regularizer
+                             # for a rank-deficient J (MLP head) -- ~1e-6. null/naive is fine for direct params
     eps1: 0.0                # naive only: scale-invariant shift S += diag(eps1*diag(S))
     k: null                  # truncated only: rank cap
     power_iterations: 2      # truncated only: randomized-SVD power iterations

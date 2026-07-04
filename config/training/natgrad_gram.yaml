@@ -1,0 +1,15 @@
+# Gram natgrad solver: pseudo-inverse via eigh of the kernel K = J J^T (Ns x Ns).
+# Use when Np >> Ns -- e.g. an MLP head (force_mlp / num_rho>0) where J^T J (Np x Np) is huge.
+# K squares the condition number, so a rank-deficient J (near-null directions) needs Tikhonov
+# damping: without diag_shift the inverse amplifies spurious tiny eigenvalues and the fit diverges
+# from the number-conserving solution. diag_shift=1e-5 is a robust default (see solver findings).
+#   run.py ... training=natgrad_gram
+defaults:
+ - natgrad
+ - _self_
+
+natgrad:
+ solver:
+  name: gram
+  diag_shift: 1e-5    # relative Tikhonov lambda = diag_shift * eval_max; the master regularizer.
+                      # 1e-5 is the sweet spot: ~1e-6 slightly under-conserves, ~1e-4 over-damps (stalls)
