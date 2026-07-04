@@ -72,15 +72,17 @@ def _plot_pretraining(plot_path, plot_dict):
 # These show how the solve behaves along the march -- where it stiffens (iters/retries up, dlogx down)
 # and where the step gets large (cfl); mse/err2 are the exit accuracy, cfl the Fisher-Rao step length.
 _STEP_SUMMARY = [
-    ("mse", "final normalized solve loss (1 = noise/tol scale)", True, 1.0),
-    ("err2", "CN embedded error (PI signal)", True, None),
-    ("cfl", "Fisher-Rao step length", True, None),  # guard reference drawn from cfg below
-    ("redchi2", r"robust reduced $\chi^2$", True, None),
-    ("snr", "median drift SNR", True, None),
+    # accuracy meter first (n/n(x0) from 1 is pure solver error), then the freeze-out relic, then
+    # march cost, then solver internals.
     ("n_over_n0", r"$n / n(x_0)$ (conservation)", False, 1.0),
+    ("n_over_neq", r"$n / n_\mathrm{eq}$ (relic)", False, 1.0),
+    ("dlogx", r"committed $\Delta \log x$", True, None),
     ("iters", "Picard iterations", False, None),
     ("retries", "step retries", False, None),
-    ("dlogx", r"committed $\Delta \log x$", True, None),
+    ("mse", "final normalized solve loss (1 = noise/tol scale)", True, 1.0),
+    ("cfl", "Fisher-Rao step length", True, None),  # guard reference drawn from cfg below
+    ("err2", "CN embedded error (PI signal)", True, None),
+    ("snr", "median drift SNR", True, None),
 ]
 
 # ITERATION-WISE: one line per committed x-step (x-axis = Picard iteration), colored by x. The
@@ -90,8 +92,8 @@ _STEP_ITER_METRICS = [
     ("dn_iter", r"$|\Delta n / n|$ per iter", True, None),
     ("grad_norm", "natgrad step length", True, None),
     ("step_scale", "line-search step scale", False, None),
-    ("sigma_min", r"$\sigma_\mathrm{min}$", True, None),
     ("sigma_max", r"$\sigma_\mathrm{max}$", True, None),
+    ("sigma_min", r"$\sigma_\mathrm{min}$", True, None),
     ("rank", "solver rank", False, None),
 ]
 

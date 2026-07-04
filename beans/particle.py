@@ -462,7 +462,7 @@ class EquilibriumParticle(AbstractParticle):
         learn_temperature: bool = False,
         learn_chemical_potential: bool = False,
         n_dist: int = 100,
-        num_laggauss: int = 64,
+        num_laggauss: int = 16,
         fermion_sampling_factor: float = 2,
         rejection_sampling_factor: float = 2,
         **kwargs,

@@ -169,38 +169,44 @@ class ODEStepper:
     _CHI2_1_MEDIAN = 0.454936
 
     @torch.no_grad()
-    def _z2(self, particle, rho_s, y_s, g_target, std):
+    def _z2(self, particle, rho_s, y_s, g_target, std, p_hat=None):
         # per-sample standardized squared residuals; std floored as in _weights
-        r = particle.fit_quantity(rho_s, y_s) - g_target
+        r = (particle.fit_quantity(rho_s, y_s) if p_hat is None else p_hat) - g_target
         floor = self.weight_rel_floor * std.max().clamp(min=self.eps)
         z = r / std.clamp(min=floor)
         return z * z  # (Ns,)
 
-    def _reduced_chi2(self, rho_s, ys, g_targets, stds):
+    def _reduced_chi2(self, rho_s, ys, g_targets, stds, p_hats=None):
         # ROBUST reduced chi^2 = median per-sample z^2 / median(chi^2_1). The mean/dof form is dominated
         # by the expressivity-limited tail (the few momenta the gamma mixture cannot represent to MC
         # precision -> z^2 ~ 1e4) so it never reaches the floor in freeze-out; the median tracks the
         # well-fit bulk -> ~1 at the MC noise floor, >> 1 only when the bulk itself is under-solved.
         z2 = torch.cat(
-            [self._z2(p, rho_s, ys[j], g_targets[j], stds[j]) for j, p in enumerate(self.particles)]
+            [
+                self._z2(
+                    p, rho_s, ys[j], g_targets[j], stds[j], None if p_hats is None else p_hats[j]
+                )
+                for j, p in enumerate(self.particles)
+            ]
         )
         return float(z2.median()) / self._CHI2_1_MEDIAN
 
     @torch.no_grad()
-    def _solve_loss(self, rho_s, ys, g_targets, weights):
+    def _solve_loss(self, rho_s, ys, g_targets, weights, p_hats=None):
         # Smooth convergence metric: the optimizer's own objective, the fisher-weighted mean squared
         # residual Sum w_i r_i^2 (the optimizer whitens residuals by sqrt(w), so it minimizes exactly
         # this). Unlike the reported redchi2 (median z^2, pinned at the noisy expressivity-limited tail
         # floor) it descends smoothly and flattens at the fixed point -> reliable plateau/divergence.
         total, count = 0.0, 0
         for j, p in enumerate(self.particles):
-            r = p.fit_quantity(rho_s, ys[j]) - g_targets[j]
+            p_hat = p.fit_quantity(rho_s, ys[j]) if p_hats is None else p_hats[j]
+            r = p_hat - g_targets[j]
             total += float((r * r * weights[j]).sum())
             count += r.numel()
         return total / max(count, 1)
 
     @torch.no_grad()
-    def _solve_loss_norm(self, rho_s, ys, g_targets, g_minuses, stds):
+    def _solve_loss_norm(self, rho_s, ys, g_targets, g_minuses, stds, p_hats=None):
         # Reported stepping metric: the fit residual in err2's noise scale, mean((r/sc)^2) with
         # r = fit - target, sc = atol + rtol*|g| + c_mc*sigma. Dimensionless and comparable across x
         # (the raw Fisher `mse` scale drifts with the weight): <1 the fit beats the local noise/tol
@@ -208,7 +214,8 @@ class ODEStepper:
         # n still conserves). 1 == residual at the noise scale.
         total, count = 0.0, 0
         for j in range(len(self.particles)):
-            r = self.particles[j].fit_quantity(rho_s, ys[j]).reshape(-1) - g_targets[j].reshape(-1)
+            p_hat = self.particles[j].fit_quantity(rho_s, ys[j]) if p_hats is None else p_hats[j]
+            r = p_hat.reshape(-1) - g_targets[j].reshape(-1)
             sc = (
                 self.atol
                 + self.rtol * g_minuses[j].reshape(-1).abs()
@@ -292,14 +299,14 @@ class ODEStepper:
         return float(((err / sc) ** 2).mean().sqrt())
 
     @torch.no_grad()
-    def _cfl_step(self, rho_s, ys, g_minuses, weights):
+    def _cfl_step(self, rho_s, ys, g_minuses, weights, p_hats=None):
         # Relative Fisher-Rao length of the step: sqrt(<dg,dg>_W / <g,g>_W) with dg = g_new - g_minus and
         # the solver's own metric <u,v>_W = sum w u v (w = 1/(q g)). <g,g>_W importance-estimates int g dy
         # ~ n, so this reduces to |dn/n| for a pure scale (corr) move but also sees shape motion -- a
         # generic, n-free "distance the fit moved". Max over species.
         worst = 0.0
         for j, p in enumerate(self.particles):
-            g_new = p.fit_quantity(rho_s, ys[j]).reshape(-1)
+            g_new = (p.fit_quantity(rho_s, ys[j]) if p_hats is None else p_hats[j]).reshape(-1)
             dg = g_new - g_minuses[j].reshape(-1)
             w = weights[j].reshape(-1)
             den = float((w * g_new * g_new).sum())
@@ -663,12 +670,17 @@ class ODEStepper:
             broadcast_module_(self.particles)  # propagate the master update + eta shift to workers
 
         # Post-update metrics (cheap, no collision): the fit residual after the single step -- this is
-        # the logged evidence a step is fit-limited (would reveal a fit-limited AB2 in the study).
-        val = self._reduced_chi2(rho_s, ys, g_targets, stds)  # reported redchi2
-        sval = self._solve_loss(rho_s, ys, g_targets, weights_list)  # raw Fisher solve loss
-        mse = self._solve_loss_norm(rho_s, ys, g_targets, g_minuses, stds)  # normalized (reported)
+        # the logged evidence a step is fit-limited (would reveal a fit-limited AB2 in the study). One
+        # forward at the updated params, shared across all four metrics (each is else a separate forward).
+        p_hats = [
+            self.particles[j].fit_quantity(rho_s, ys[j]).reshape(-1).detach()
+            for j in range(len(self.particles))
+        ]
+        val = self._reduced_chi2(rho_s, ys, g_targets, stds, p_hats)  # reported redchi2
+        sval = self._solve_loss(rho_s, ys, g_targets, weights_list, p_hats)  # raw Fisher solve loss
+        mse = self._solve_loss_norm(rho_s, ys, g_targets, g_minuses, stds, p_hats)  # normalized
         err2 = self._error_norm(errs, g_minuses, stds)  # AB2 embedded estimate (None for Euler)
-        cfl = self._cfl_step(rho_s, ys, g_minuses, weights_list)  # Fisher-Rao step length
+        cfl = self._cfl_step(rho_s, ys, g_minuses, weights_list, p_hats)  # Fisher-Rao step length
 
         # Acceptance mirrors the implicit post-loop: accept the flag, then (pi only) the err2 gate -- never
         # on a noop -- and the cfl guard (applies even to a noop, catching a mis-fired below-resolution step).

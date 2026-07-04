@@ -77,10 +77,9 @@ class Bath:
         for particle in self.particles:
             particle.prepare(rho)
 
-            # force populate to avoid races
+            # force populate to avoid races (the cheap moments consumed downstream, e.g. in get_hubble)
             particle.get_number_density()
             particle.get_energy_density()
-            particle.get_Fdeg()
 
     def get_hubble(self):
         rho = self.particles[0].rho
@@ -136,7 +135,7 @@ class Bath:
         def chunk():  # one independent inner-MC draw -> per-inner-sample C/H estimator (Ns, n_local)
             integrand = 0.0
             for proc in self.process_list_by_particle[ip]:
-                proc.collision_contribution(n_local, y1=y1)
+                proc.collision_contribution(n_local, y1=y1, breakdown=False)
                 integrand = integrand + proc.results["integrand"]  # amp * Lambda * det
             return integrand / (2 * E1) / H
 
@@ -191,18 +190,26 @@ class Task:
 
 
 class CollisionTerm(Task):
-    def __init__(self, idxs_in, idxs_out, particles):
+    def __init__(self, idxs_in, idxs_out, particles, invariant_power=0.7, multiplicity=1.0):
         super().__init__()
         self.particles = particles
 
-        assert len(idxs_in) == 2 and len(idxs_out) == 2
+        assert len(idxs_in) >= 2 and len(idxs_out) >= 2
         self.idxs_in = idxs_in
         self.idxs_out = idxs_out
+        self.multiplicity = (
+            multiplicity  # rate multiplicity (identical-particle decomposition, e.g. 2C2+3C3)
+        )
 
         self.tiny = self.particles[0].tiny
         self.eps = self.particles[0].eps
 
-        self.mapping = TPropagatorMapping(integration_order=[0], invariant_power=0.7)
+        # n_out-body final state (n_in>2 needs no mapping: the extra incoming legs are free samples,
+        # not phase-space-constrained); integration_order=[0..n_out-2] is always a valid t-propagator chain
+        n_out = len(idxs_out)
+        self.mapping = TPropagatorMapping(
+            integration_order=list(range(n_out - 1)), invariant_power=invariant_power
+        )
 
         self.results = None
 
@@ -222,42 +229,26 @@ class CollisionTerm(Task):
         nsamples = self.kwargs["nsamples"]
         return self.collision_contribution(nsamples, y1=y1)
 
-    def collision_contribution(self, nsamples, y1=None):
+    def collision_contribution(self, nsamples, y1=None, breakdown=True):
+        # breakdown=False (the march step term) skips the gain/loss split -- only `integrand` is read
+        # there; the pls/mns grids are needed solely by get_collision_breakdown (diagnostic/eval).
         p, det = self.sample_phase_space(nsamples, y1=y1)
-        y2 = p[..., 1, 1:].square().sum(dim=-1).clamp(min=self.tiny).sqrt()
-        logprob_ys = self.particles[self.idxs_in[1]].get_log_prob(y2)
-        if y1 is None:
-            y1 = p[..., 0, 1:].square().sum(dim=-1).clamp(min=self.tiny).sqrt()
-            logprob_ys += self.particles[self.idxs_in[0]].get_log_prob(y1)
 
         Lambda, Lambda_pls, Lambda_mns = self.get_Lambda(p)
-        amplitude, logprob_amp = self.get_amplitude(p)
-        integrand = amplitude * Lambda * det
-        integrand_pls = amplitude * Lambda_pls * det
-        integrand_mns = amplitude * Lambda_mns * det
-
-        pt1, pt2, pt3, pt4 = [self.particles[i] for i in self.idxs_in + self.idxs_out]
-        norm_pls = (
-            pt1.get_number_density() * pt2.get_number_density() * pt3.get_Fdeg() * pt4.get_Fdeg()
-        )
-        norm_mns = (
-            pt3.get_number_density() * pt4.get_number_density() * pt1.get_Fdeg() * pt2.get_Fdeg()
-        )
-        normalization = norm_pls * norm_mns / (norm_pls + norm_mns).clamp(min=self.eps)
-
-        self.results = {
-            "integrand": integrand,
-            "integrand_pls": integrand_pls,
-            "integrand_mns": integrand_mns,
-            "normalization": normalization,
-            "logprob": logprob_ys + logprob_amp,
-        }
+        amplitude, _ = self.get_amplitude(p)
+        self.results = {"integrand": self.multiplicity * amplitude * Lambda * det}
+        if breakdown:
+            self.results["integrand_pls"] = self.multiplicity * amplitude * Lambda_pls * det
+            self.results["integrand_mns"] = self.multiplicity * amplitude * Lambda_mns * det
 
     def sample_phase_space(self, nsamples, y1=None):
-        # y1 given: single outer momentum (B, 1) broadcast over inner N; y1 None: both sampled (B, N).
-        # Either way p_lab is (B, N, 4, 4).
-        i1, i2 = self.idxs_in
-        i3, i4 = self.idxs_out
+        # y1 given: single outer momentum (B, 1) broadcast over inner N; y1 None: all incoming sampled
+        # (B, N). Either way p_lab is (B, N, n_in+n_out, 4). i1 is the outer/observed leg; the remaining
+        # n_in-1 incoming legs are free samples (unconstrained, like i1) -- only the outgoing side is a
+        # phase-space-constrained (n_out-body, madspace) mapping.
+        i1, *i_rest = self.idxs_in
+        idxs_out = self.idxs_out
+        n_out = len(idxs_out)
 
         if y1 is None:
             y1, log_prob_y1 = self.particles[i1].sample(nsamples=nsamples)
@@ -265,69 +256,94 @@ class CollisionTerm(Task):
         else:
             sampled_y1 = False
 
-        y2, log_prob_y2 = self.particles[i2].sample(nsamples=nsamples)
+        ys_rest, log_prob_rest = [], []
+        for idx in i_rest:
+            y_k, log_prob_k = self.particles[idx].sample(nsamples=nsamples)
+            ys_rest.append(y_k)
+            log_prob_rest.append(log_prob_k)
 
         # initial state, lab frame
         phi1, theta1, prob_angles1 = sample_spherical_angles(y1.shape, y1.device, y1.dtype)
-        phi2, theta2, prob_angles2 = sample_spherical_angles(y2.shape, y2.device, y2.dtype)
         E1 = self.particles[i1].get_energy(y1)
-        E2 = self.particles[i2].get_energy(y2)
         p1 = torch.stack([E1, *spherical_to_cartesian(y1, phi1, theta1)], dim=-1)
-        p2 = torch.stack([E2, *spherical_to_cartesian(y2, phi2, theta2)], dim=-1)
+
+        p_rest, prob_angles_rest, E_rest = [], [], []
+        for idx, y_k in zip(i_rest, ys_rest):
+            phi_k, theta_k, prob_angles_k = sample_spherical_angles(
+                y_k.shape, y_k.device, y_k.dtype
+            )
+            E_k = self.particles[idx].get_energy(y_k)
+            p_k = torch.stack([E_k, *spherical_to_cartesian(y_k, phi_k, theta_k)], dim=-1)
+            p_rest.append(p_k)
+            prob_angles_rest.append(prob_angles_k)
+            E_rest.append(E_k)
+
+        p_rest_sum = p_rest[0]
+        for p_k in p_rest[1:]:
+            p_rest_sum = p_rest_sum + p_k
 
         # final state, madspace z-aligned frame
-        e_cm = get_mass(p1 + p2)
+        e_cm = get_mass(p1 + p_rest_sum)
         masses = [
             self.particles[i].mass.view(-1, *([1] * (e_cm.ndim - 1))).expand(*e_cm.shape)
-            for i in [i3, i4]
+            for i in idxs_out
         ]
-        r1, r2 = torch.rand((*e_cm.shape, 2), device=y1.device).unbind(dim=-1)
-        inputs = [r1, r2, e_cm, *masses]
+        n_random = 3 * n_out - 4
+        randoms = torch.rand((*e_cm.shape, n_random), device=y1.device).unbind(dim=-1)
+        inputs = [*randoms, e_cm, *masses]
         inputs = [x.reshape(-1).detach() for x in inputs]
         p, det_out = self._madspace_map(inputs, y1.device)
-        p = p.view(*e_cm.shape, 4, 4)
+        p = p.view(*e_cm.shape, n_out + 2, 4)
         det_out = det_out.view(*e_cm.shape)
-        det_out *= (2 * math.pi) ** -2  # madspace convention
+        det_out *= (2 * math.pi) ** (4 - 3 * n_out)  # madspace convention
 
         # boost back to lab frame
-        p1_bcast = p1.expand_as(p2) if not sampled_y1 else p1
-        _, trafo_inv = trafo_to_z_axis(p1_bcast, p2)
+        p1_bcast = p1.expand_as(p_rest_sum) if not sampled_y1 else p1
+        _, trafo_inv = trafo_to_z_axis(p1_bcast, p_rest_sum)
         p_final = p[..., 2:, :] @ trafo_inv.transpose(-1, -2)
-        p_initial = torch.stack([p1_bcast, p2], dim=-2)
+        p_initial = torch.stack([p1_bcast, *p_rest], dim=-2)
         p_lab = torch.cat([p_initial, p_final], dim=-2)
         valid = (det_out >= self.tiny).unsqueeze(-1).unsqueeze(-1)
         p_lab = torch.where(valid, p_lab, 0.0)
 
-        # determinant
-        diff_in2 = y2**2 / ((2 * math.pi) ** 3 * 2 * E2)
-        prob_in2 = log_prob_y2.exp() * prob_angles2
-        factor_in2 = diff_in2 / prob_in2.clamp(min=self.tiny)
+        # determinant: one factor per freely-sampled incoming leg (i1 only when sampled_y1)
+        factor_in = None
+        for y_k, E_k, log_prob_k, prob_angles_k in zip(
+            ys_rest, E_rest, log_prob_rest, prob_angles_rest
+        ):
+            diff_k = y_k**2 / ((2 * math.pi) ** 3 * 2 * E_k)
+            prob_k = log_prob_k.exp() * prob_angles_k
+            factor_k = diff_k / prob_k.clamp(min=self.tiny)
+            factor_in = factor_k if factor_in is None else factor_in * factor_k
         if sampled_y1:
             diff_in1 = y1**2 / ((2 * math.pi) ** 3 * 2 * E1)
             prob_in1 = log_prob_y1.exp() * prob_angles1
             factor_in1 = diff_in1 / prob_in1.clamp(min=self.tiny)
-            factor_in = factor_in1 * factor_in2
-        else:
-            factor_in = factor_in2
+            factor_in = factor_in1 if factor_in is None else factor_in1 * factor_in
         det = det_out * factor_in
         return p_lab, det
 
     def get_Lambda(self, p):
-        i1, i2 = self.idxs_in
-        i3, i4 = self.idxs_out
         idxs = self.idxs_in + self.idxs_out
+        n_in = len(self.idxs_in)
 
         ys = p[..., 1:].square().sum(dim=-1).clamp(min=self.tiny).sqrt()
         ys = ys.clamp(min=self.eps).unbind(dim=-1)
-        fs = [self.particles[idxs[i]].get_f(y) for i, y in enumerate(ys)]
-        f1, f2, f3, f4 = fs
+        fs = [self.particles[idx].get_f(y) for idx, y in zip(idxs, ys)]
+        f_in, f_out = fs[:n_in], fs[n_in:]
 
-        Lambda_pls = (
-            f1 * f2 * (1 + self.particles[i3].sign * f3) * (1 + self.particles[i4].sign * f4)
-        )
-        Lambda_mns = (
-            f3 * f4 * (1 + self.particles[i1].sign * f1) * (1 + self.particles[i2].sign * f2)
-        )
+        def fold(factors):
+            out = factors[0]
+            for factor in factors[1:]:
+                out = out * factor
+            return out
+
+        blocked_out = [
+            1 + self.particles[idxs[n_in + j]].sign * f_out[j] for j in range(len(f_out))
+        ]
+        blocked_in = [1 + self.particles[idxs[j]].sign * f_in[j] for j in range(len(f_in))]
+        Lambda_pls = fold(f_in + blocked_out)
+        Lambda_mns = fold(f_out + blocked_in)
 
         Lambda = Lambda_pls - Lambda_mns
         return Lambda, Lambda_pls, Lambda_mns

@@ -6,7 +6,8 @@ learn_chemical_potential: false
 fermion_sampling_factor: 2
 rejection_sampling_factor: 2
 n_dist: 100
-num_laggauss: 32
+num_laggauss: 16   # moment quadrature nodes; 16 matches nl=64 to ~5e-4 at half the memory (the moment
+                   # Ns*n_dist^2*num_laggauss is the batchsize memory wall, not the collision MC grid)
 
 defaults:
  - abstractparticle

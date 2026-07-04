@@ -19,8 +19,9 @@ class GammaMixture(Module):
         conc_std: float = 5,
         rate_mean: float = 1,
         rate_std: float = 1,
-        num_laggauss: int = 64,
+        num_laggauss: int = 16,
         rate_floor: float = 0.0,
+        conc_floor: float = 0.0,
     ):
         super().__init__()
         self.eps = torch.finfo(torch.get_default_dtype()).eps
@@ -35,6 +36,7 @@ class GammaMixture(Module):
         assert rate_mean > 0
         assert rate_std > 0
         assert rate_floor >= 0
+        assert conc_floor >= 0
         self.conc_mean = conc_mean
         self.conc_std = conc_std
         self.rate_mean = rate_mean
@@ -44,6 +46,13 @@ class GammaMixture(Module):
         # tail where y^2*f ~ 0 (a flat direction the y^2*f loss can't see) yet blow up moments like
         # the number density. Default 0 -> only the overflow guard, i.e. unchanged behaviour.
         self._rate_min = max(self.tiny, rate_floor * rate_mean)
+        # conc_floor>0 forbids components with concentration < 1+conc_floor. Raw f(y) ~ y^(2*conc-3) as
+        # y->0 (from the y^2*f<->kinetic-energy Jacobian): conc<1.5 makes f(y) DIVERGE at y->0, a blind
+        # spot of the y^2*f loss (it vanishes there regardless of conc>=1) that only bites when f itself
+        # is evaluated at a genuinely soft momentum -- e.g. a soft final-state leg in an n>=3-body
+        # collision (2->2 kinematics never probes y->0). Default 0 -> the pre-existing conc>=1 floor,
+        # unchanged behaviour.
+        self._conc_min = 1.0 + conc_floor
 
         self.num_laggauss = num_laggauss
 
@@ -53,6 +62,7 @@ class GammaMixture(Module):
         log_weights = F.log_softmax(params[..., 0].clamp(max=max), dim=-1)
         arg = F.softplus(self.conc_std * params[..., 2].clamp(max=max))
         concentration = 1 + arg * (self.conc_mean - 1) / math.log(2)
+        concentration = concentration.clamp(min=self._conc_min)
         rate = params[..., 1].mul(self.rate_std).clamp(max=max).exp() * self.rate_mean
         rate = rate.clamp(min=self._rate_min)
         return log_weights, concentration, rate

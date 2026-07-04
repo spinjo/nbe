@@ -53,9 +53,9 @@ class Phi4SingleExperiment(BaseExperiment):
         self.march_history = []  # per-Picard-iteration records (iteration-wise stepping plots)
         self.march_steps = []  # one scalar-summary record per committed x-step (step-wise plots)
         self.eval_x, self.xdependence = [], {}
-        self.n_start = (
-            None  # boundary abundance n(x0); the conservation test n(x)/n(x0) references it
-        )
+        # boundary abundance at x0; the n(x)/n(x0) conservation test references it (the elastic
+        # collision conserves comoving number exactly, so the excursion is a pure solver-error meter)
+        self.n_start = None
 
     def make_closure(self):
         # pretrain may use a smaller batch than the march (training.pretrain_batchsize)
@@ -159,6 +159,7 @@ class Phi4SingleExperiment(BaseExperiment):
                     "redchi2": last["val"],
                     "snr": last.get("snr"),
                     "n_over_n0": n / self.n_start,
+                    "n_over_neq": n / n_eq,  # the freeze-out relic (physics result)
                 }
             )
             cfl = f", cfl={last['cfl']:.1%}" if last.get("cfl") is not None else ""
@@ -179,7 +180,21 @@ class Phi4SingleExperiment(BaseExperiment):
         from beans.natgrad import NaturalGradientOptimizer
 
         if self.cfg.training.mode == "natgrad":
-            train_keys = ["step_scale", *NaturalGradientOptimizer.DIAGNOSTIC_KEYS]
+            available = {"step_scale", *NaturalGradientOptimizer.DIAGNOSTIC_KEYS}
+            # pretraining.pdf page order by relevance: descent health, then step length, then solver
+            # conditioning, then the niche norm-constraint-only / truncation keys last
+            order = [
+                "step_scale",
+                "metric_norm_sq",
+                "sigma_max",
+                "sigma_min",
+                "rank",
+                "n_truncated",
+                "scale",
+                "cap_active",
+            ]
+            train_keys = [k for k in order if k in available]
+            train_keys += [k for k in available if k not in order]  # any new key falls through last
         else:
             train_keys = []
         return {k: [] for k in train_keys}
