@@ -13,7 +13,7 @@ from experiments.detbal.plots import get_z_test
 from experiments.distributed import broadcast_
 from experiments.logger import LOGGER
 from experiments.neff.plots import plotter
-from experiments.utils import build_stepper, make_controller, make_scheme
+from experiments.utils import build_stepper, make_controller, make_scheme, run_march
 
 
 class NeffNoMixingExperiment(BaseExperiment):
@@ -45,7 +45,7 @@ class NeffNoMixingExperiment(BaseExperiment):
         # ODEStepper needs self.optimizer -> built in _march()
         self.trajectory = ParameterTrajectory(neutrino)
         self.scheme = make_scheme(self.cfg)
-        self.controller = make_controller(self.cfg)
+        self.controller = make_controller(self.cfg, self.scheme)
         T = neutrino.temperature
         self.val_grid = get_z_test(self.cfg.evaluation.grid_size).to(self.device) * T
         self.logx0 = float(self.cfg.evolution.logx_min)
@@ -126,32 +126,16 @@ class NeffNoMixingExperiment(BaseExperiment):
             f"(integrator={self.cfg.evolution.integrator}, dlogx={self.cfg.evolution.dlogx}, "
             f"step_control={self.cfg.evolution.step_control})"
         )
-        ev = self.cfg.evolution
-        retry = ev.step_control in ("adaptive", "pi")
-        max_retries, dlogx_min = (int(ev.max_retries), float(ev.dlogx_min)) if retry else (0, 0.0)
-
-        node = self.stepper.prime_node(self.logx0)  # FSAL old-node seed (None for Euler)
-        logx, last = self.logx0, None
-        while logx < self.logx_max - 1e-12:
-            dlogx = self.controller.next_dlogx(last)
-            attempt = 0
-            while True:
-                logx_new = min(logx + dlogx, self.logx_max)
-                last = self.stepper.run_step(logx, logx_new, old_node=node)
-                if last["converged"] or attempt >= max_retries or dlogx <= dlogx_min * (1 + 1e-9):
-                    break
-                # roll back to logx_minus and retry with a smaller step
-                self.trajectory.restore_nearest(logx, self.rho0)
-                dlogx = max(dlogx * float(ev.shrink), dlogx_min)
-                self.controller.dlogx = dlogx
-                attempt += 1
-                LOGGER.info(
-                    f"  retry {attempt}/{max_retries} at dlogx={dlogx:.3g} ({last['flag']})"
-                )
-            self.trajectory.snapshot(logx_new)
-            if last.get("node") is not None:  # FSAL: refresh the old node only on commit
-                node = last["node"]
-
+        march = run_march(
+            self.stepper,
+            self.controller,
+            self.trajectory,
+            self.cfg.evolution,
+            logx0=self.logx0,
+            logx_max=self.logx_max,
+            rho0=self.rho0,
+        )
+        for logx_new, _dlogx, last, _retries in march:
             # evolution curve at the committed step (re-prepare at B=1; run_step left B=Ns)
             neutrino.set_logx(logx_new)
             neutrino.prepare(self.rho0)
@@ -175,7 +159,6 @@ class NeffNoMixingExperiment(BaseExperiment):
                 LOGGER.info(msg)
             else:
                 LOGGER.warning(msg + " -- step REJECTED (dlogx too large?)")
-            logx = logx_new
         LOGGER.info(f"Finished marching {len(self.march_logx)} steps")
 
     def _init_metrics(self):

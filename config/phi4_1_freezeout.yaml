@@ -1,7 +1,7 @@
 # Single massive (mass=1) phi4 boson freezing out across m/T = exp(logx) in [1e-4, 2.72].
 #   venv/bin/python run.py --config-name=phi4_1_freezeout exp_type=phi4_1 seed=0
 # Inherits config/phi4_1.yaml (the massless-gate baseline) and overrides only the freeze-out demo
-# knobs. ~5 min march on a single GPU.
+# knobs. ~1 min march on a single GPU (explicit ab2 default; see scratchpad_runs/istudy).
 
 defaults:
  - phi4_1
@@ -29,8 +29,10 @@ evolution:
  logx_max: 1.0            # end at m/T = e ~ 2.72: clear relic plateau
  dlogx_min: 0.01
 
-# Picard inner loop: converge each implicit step on the robust abundance criterion (n_tol), not the
-# per-sample redchi2, which spikes near equilibrium as a few samples' std -> 0 and rejects good steps.
+# Picard inner loop -- INERT under the inherited explicit ab2 default (no Picard loop on the explicit
+# path); retained for the implicit fallback, where it converges each step on the robust abundance
+# criterion (n_tol), not the per-sample redchi2 (which spikes near equilibrium as a few samples'
+# std -> 0 and rejects good steps).
 picard:
  n_tol: 1e-3             # accept once the abundance stops moving between Picard iterates
  max_iters: 25

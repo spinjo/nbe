@@ -1,6 +1,7 @@
 """Logging utils."""
 
 import logging
+import logging.handlers  # submodule is not pulled in by `import logging` alone
 
 FORMATTER = logging.Formatter(
     "[%(asctime)-19.19s %(levelname)-1.1s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S"

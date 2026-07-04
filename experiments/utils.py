@@ -1,8 +1,12 @@
+import math
+
 import torch
 
 from beans.ode import (
-    AdaptiveStep,
+    BDF2,
+    AdamsBashforth2,
     CrankNicolson,
+    ExplicitEuler,
     FixedStep,
     ImplicitEuler,
     ODEStepper,
@@ -12,50 +16,56 @@ from experiments.logger import LOGGER
 
 
 def make_scheme(cfg):
-    """Integrator scheme from cfg.evolution.integrator (shared by the marching experiments)."""
+    """Integrator scheme from cfg.evolution.integrator (shared by the marching experiments).
+
+    Implicit (Picard fixed point per step): implicit_euler | crank_nicolson | bdf2.
+    Explicit (1 collision + 1 GN step per x-step): explicit_euler | ab2."""
     integrator = cfg.evolution.integrator
-    if integrator == "euler":
+    if integrator == "euler":  # renamed 2026-07 when the explicit schemes landed
+        raise ValueError("integrator 'euler' was renamed to 'implicit_euler'")
+    if integrator == "implicit_euler":
         return ImplicitEuler()
     if integrator == "crank_nicolson":
         return CrankNicolson()
+    if integrator == "bdf2":
+        return BDF2()
+    if integrator == "explicit_euler":
+        return ExplicitEuler()
+    if integrator == "ab2":
+        return AdamsBashforth2()
     raise NotImplementedError(f"integrator {integrator!r} not implemented")
 
 
-def make_controller(cfg):
-    """Step-size controller from cfg.evolution.step_control (fixed | adaptive | pi)."""
+def make_controller(cfg, scheme):
+    """Step-size controller from cfg.evolution.step_control (fixed | pi). pi needs an embedded error
+    estimate (scheme.has_embedded_error) and controls on the scheme's order p."""
     ev = cfg.evolution
     if ev.step_control == "fixed":
         return FixedStep(ev.dlogx)
-    if ev.step_control == "adaptive":
-        return AdaptiveStep(
-            ev.dlogx,
-            dlogx_min=ev.dlogx_min,
-            dlogx_max=ev.dlogx_max,
-            shrink=ev.shrink,
-            grow=ev.grow,
-            # grow dlogx only on (near-)trivial steps; a small bound keeps the controller from re-growing
-            # back into the stiff tail it just shrank out of (which causes repeated reject/retry churn)
-            grow_below=(
-                gb if (gb := ev.get("grow_below", None)) is not None else cfg.picard.max_iters // 2
-            ),
-        )
     if ev.step_control == "pi":
-        if cfg.evolution.integrator != "crank_nicolson":
+        if not scheme.has_embedded_error:
             raise ValueError(
-                "step_control='pi' needs an embedded error estimate (integrator=crank_nicolson)"
+                "step_control='pi' needs an embedded error estimate "
+                "(integrator=crank_nicolson, bdf2 or ab2)"
+            )
+        pi = ev.pi
+        rho_grow = pi.get("rho_grow", 1.5)
+        if scheme.needs_prev_solution:  # variable-step BDF2 is zero-stable only for w < 1+sqrt(2)
+            assert rho_grow < 1.0 + math.sqrt(2.0), (
+                f"bdf2+pi needs rho_grow < 1+sqrt(2) ~ 2.414 for zero-stability (got {rho_grow})"
             )
         return PIController(
             ev.dlogx,
-            tol=ev.tol,
+            tol=pi.tol,
             dlogx_min=ev.dlogx_min,
             dlogx_max=ev.dlogx_max,
-            dlogx_floor=ev.get("dlogx_floor", None),
-            beta=ev.get("beta", 0.9),
-            kI=ev.get("kI", 0.7),
-            kP=ev.get("kP", 0.4),
-            rho_min=ev.get("rho_min", 0.5),
-            rho_max=ev.get("rho_max", 3.0),
-            rho_grow=ev.get("rho_grow", 1.5),
+            dlogx_floor=pi.get("dlogx_floor", None),
+            p=scheme.order,
+            beta=pi.get("beta", 0.9),
+            kI=pi.get("kI", 0.7),
+            kP=pi.get("kP", 0.4),
+            rho_min=pi.get("rho_min", 0.5),
+            rho_grow=rho_grow,
             logger=LOGGER,
         )
     raise NotImplementedError(f"step_control {ev.step_control!r} not implemented")
@@ -63,13 +73,14 @@ def make_controller(cfg):
 
 def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, ip=None):
     """ODEStepper wired from cfg (shared by phi4 / phi4_n / neff). The embedded-error acceptance gate
-    (err2/errinf, the blow-up + accuracy guard) needs the CN local-error estimate, so tol is passed for
-    both pi and adaptive when the integrator is crank_nicolson; euler/fixed accept on the exit flag
-    alone (no embedded estimate available)."""
+    (err2, the blow-up + accuracy guard) needs the CN local-error estimate, so tol is passed only when
+    step_control=pi; other modes accept on the exit flag alone (no embedded estimate available). The
+    error-norm scale (atol/rtol/c_mc) also drives the reported mse metric, so it is read for all modes."""
     c = cfg.collision
     ev = cfg.evolution
-    gated = ev.step_control in ("pi", "adaptive") and ev.integrator == "crank_nicolson"
-    tol = ev.tol if gated else None
+    en = ev.get("error_norm", {})
+    gated = ev.step_control == "pi"
+    tol = ev.pi.tol if gated else None
     return ODEStepper(
         particles,
         bath,
@@ -89,14 +100,48 @@ def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, ip=None):
         snr_min=cfg.picard.snr_min,
         weight_rel_floor=c.weight_rel_floor,
         tol=tol,
-        atol=c.get("atol", 1e-6),
-        rtol=c.get("rtol", 1e-3),
-        kappa0=c.get("kappa0", 2.0),
-        c_inf=c.get("c_inf", 1.0),
-        c_mc=c.get("c_mc", 1.0),
+        atol=en.get("atol", 1e-6),
+        rtol=en.get("rtol", 1e-3),
+        c_mc=en.get("c_mc", 1.0),
         cfl_guard=ev.get("cfl_guard", None),
         ip=ip,
     )
+
+
+def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0):
+    """Shared x-march loop (phi4 / phi4_n / neff). Owns the step loop, the pi reject-and-retry with
+    rollback, and BOTH history carries -- the FSAL old-node (CN) and the previous-solution carry
+    (BDF2, g_{n-1} + previous step size). Yields (logx_new, dlogx, result, retries) per COMMITTED
+    step; the caller does its own per-step bookkeeping and logging. A rejected step is rolled back to
+    logx_minus and re-run at a shrunk dlogx (fixed always commits on the first attempt)."""
+    retry = ev.step_control == "pi"
+    max_retries, dlogx_min = (int(ev.max_retries), float(ev.dlogx_min)) if retry else (0, 0.0)
+
+    node = stepper.prime_node(logx0)  # FSAL old-node seed (None unless the scheme needs it)
+    old_solution, dlogx_prev = None, None  # BDF2 g_{n-1} carry (None -> self-start Euler)
+    logx, last = logx0, None
+    while logx < logx_max - 1e-12:
+        dlogx = controller.next_dlogx(last)
+        attempt = 0
+        while True:
+            logx_new = min(logx + dlogx, logx_max)
+            last = stepper.run_step(
+                logx, logx_new, old_node=node, old_solution=old_solution, dlogx_prev=dlogx_prev
+            )
+            if last["converged"] or attempt >= max_retries or dlogx <= dlogx_min * (1 + 1e-9):
+                break
+            trajectory.restore_nearest(logx, rho0)  # roll back to logx_minus, retry smaller
+            dlogx = controller.on_reject(shrink=float(ev.shrink), floor=dlogx_min)
+            attempt += 1
+            LOGGER.info(f"  retry {attempt}/{max_retries} at dlogx={dlogx:.3g} ({last['flag']})")
+        trajectory.snapshot(logx_new)
+        if last.get("node") is not None:  # FSAL: refresh the old node only on commit
+            node = last["node"]
+        if last.get("solution_carry") is not None:  # BDF2: g_n becomes next step's g_{n-1}
+            old_solution = last["solution_carry"]
+        dlogx_prev = logx_new - logx
+        yield logx_new, logx_new - logx, last, attempt
+        logx = logx_new
 
 
 def trapezoidal_weights(x):

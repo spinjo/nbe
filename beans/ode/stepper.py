@@ -4,6 +4,11 @@ The collision is always re-evaluated at the live iterate (the implicit part); th
 (implicit Euler / Crank-Nicolson) sets how the live + frozen-old-node terms assemble the target.
 Couples N species jointly (shared Hubble + each leg's f); a single particle is treated as N=1.
 
+Explicit schemes (explicit_euler / ab2) take a separate path (_run_step_explicit): the stage
+s(g_n, x_n) is evaluated ONCE at the previous solution (the warm-start params at entry are exactly
+g_n), the scheme builds a frozen target, and a SINGLE natural-gradient fit moves the network to it --
+one collision integral + one GN step per x-step, no Picard loop.
+
 Inner stop is a 4-flag exit, classified each iteration on a ROBUST reduced chi^2 (median per-sample
 z^2 / median(chi^2_1); see _reduced_chi2):
   - noop    : iteration 0 already at the MC noise floor (chi^2 <= chi2_acc) -> leave theta (accept)
@@ -27,7 +32,7 @@ import torch.func
 
 from experiments.distributed import broadcast_, broadcast_int, broadcast_module_, is_master
 
-from .nodes import NodeCollision
+from .nodes import FrozenSolution, NodeCollision
 
 
 class ODEStepper:
@@ -54,8 +59,6 @@ class ODEStepper:
         tol=None,
         atol=1e-6,
         rtol=1e-3,
-        kappa0=2.0,
-        c_inf=1.0,
         c_mc=1.0,
         cfl_guard=None,
         ip=None,
@@ -114,8 +117,6 @@ class ODEStepper:
         # CFL guard: reject a step whose Fisher-Rao length (relative move of the fitted g=y^2 f in the
         # solver's own metric) exceeds this (None -> off). Generic "big jump" bound; see _cfl_step.
         self.cfl_guard = cfl_guard
-        n_tot = max(len(self.particles) * self.batchsize, 2)
-        self.kappa_inf = kappa0 + c_inf * math.sqrt(math.log(n_tot))  # Gumbel max under MC noise
 
         self.eps = self.particles[0].eps
         self.n_params = sum(
@@ -141,15 +142,25 @@ class ODEStepper:
         return torch.func.vmap(f)(rho, y).detach()
 
     @torch.no_grad()
-    def _weights(self, particle, rho_s, y):
+    def _sampling_density(self, particle, y):
+        # q: sampling density per outer point (the density the y were DRAWN from). get_log_prob returns
+        # (Ns,) for a boson but the (Ns, Ns) control-point x momentum grid for a fermion -> take its
+        # diagonal (each y_i at its own point).
+        lp = particle.get_log_prob(y)
+        return (lp.diagonal() if lp.ndim == 2 else lp).reshape(-1).exp().detach()
+
+    @torch.no_grad()
+    def _weights(self, particle, rho_s, y, q=None):
         # Fisher-Rao GN fit weights w = 1/(q*g): the q-sampled MC estimate of <u,v> = int u v / g dy.
         # The eta-channel stationarity sum_i w_i g_i r_i = 0 (dg/dcorr = g) then reads sum_i r_i/q_i = 0,
         # so the converged fit absorbs exactly the importance-estimated number of the target and the
         # projection cannot leak n. Relative floor caps the weight spread at 1/rel_floor^2.
-        # q: sampling density per outer point. get_log_prob returns (Ns,) for a boson but the (Ns, Ns)
-        # control-point x momentum grid for a fermion -> take its diagonal (each y_i at its own point).
-        lp = particle.get_log_prob(y)
-        q = (lp.diagonal() if lp.ndim == 2 else lp).reshape(-1).exp().detach()
+        # q: the sampling density y was drawn from. None -> read it here at the live prepared state
+        # (implicit path, sampling and weighting share one state). The explicit path draws y at
+        # logx_minus but weights at logx_new, so it precomputes q at logx_minus and passes it in while g
+        # stays the live Fisher factor -- using the live q would bias the metric estimate.
+        if q is None:
+            q = self._sampling_density(particle, y)
         g = particle.fit_quantity(rho_s, y).reshape(-1).detach()
         m = q * g
         return 1.0 / m.clamp(min=self.weight_rel_floor**2 * m.max().clamp(min=self.eps))
@@ -267,20 +278,18 @@ class ODEStepper:
         return float(terms.mean().abs() / se.clamp(min=self.eps))
 
     @torch.no_grad()
-    def _error_norms(self, errs, g_minuses, stds):
+    def _error_norm(self, errs, g_minuses, stds):
         # Embedded per-sample error e_s vs a noise-interlocked tolerance scale
         # sc_s = atol + rtol*|g| + c_mc*sigma_e (sigma_e == the target std for CN): a noise-dominated
         # estimate (e_s ~ sigma_e, e.g. at detailed balance) lands at err ~ 1/c_mc, not a blow-up.
-        # WRMS err2 (PI control signal) + L-inf errinf (acceptance, Gumbel-corrected via kappa_inf).
+        # Returns the WRMS err2 (the PI control signal + accuracy gate); None for 1st-order schemes.
         if any(e is None for e in errs):
-            return None, None
+            return None
         err = torch.cat(errs)
         g_minus = torch.cat(g_minuses)
         std = torch.cat(stds)  # CN: target std == error-estimate std (same propagation)
         sc = self.atol + self.rtol * g_minus.abs() + self.c_mc * std
-        err2 = float(((err / sc) ** 2).mean().sqrt())
-        errinf = float((err.abs() / sc).max())
-        return err2, errinf
+        return float(((err / sc) ** 2).mean().sqrt())
 
     @torch.no_grad()
     def _cfl_step(self, rho_s, ys, g_minuses, weights):
@@ -335,7 +344,9 @@ class ODEStepper:
     def prime_node(self, logx0):
         """Seed the FSAL old-node collision field at the boundary theta_0 (one-time pump prime).
         Returns a per-species list of NodeCollision (None if the scheme needs no old node)."""
-        if not self.scheme.needs_old_node:
+        # explicit AB2 seeds its own old node from step 1's stage (self-starting as explicit Euler), so
+        # it needs no boundary prime even though it uses the FSAL carry.
+        if not self.scheme.needs_old_node or self.scheme.is_explicit:
             return None
         broadcast_module_(self.particles)  # multi-GPU: every rank primes from the master's params
         rho_s = self._rho(self.batchsize)
@@ -353,12 +364,18 @@ class ODEStepper:
             nodes.append(NodeCollision(y, step.step_term, step.std))
         return nodes
 
-    def run_step(self, logx_minus, logx_new, old_node=None):
+    def run_step(self, logx_minus, logx_new, old_node=None, old_solution=None, dlogx_prev=None):
         """One logx-step. Warm-starts from the live (logx_minus) params; on exit they are the logx_new
-        solution. `old_node` is the FSAL field s_n for schemes that need it (None otherwise). Returns
-        {flag, converged, iters, val, mse, sval, snr, err2, errinf, dn, node, history}; converged when the inner
-        Picard loop accepts (flag healthy/noop) and -- when an embedded estimate is available and tol
-        is set -- the local error is within tolerance."""
+        solution. `old_node` is the FSAL field s_n for schemes that need it (None otherwise);
+        `old_solution` is the FrozenSolution g_{n-1} + `dlogx_prev` the previous step size, for
+        multistep schemes (BDF2). Returns {flag, converged, iters, val, mse, sval, snr, err2, cfl,
+        node, solution_carry, history}; converged when the inner Picard loop accepts (flag
+        healthy/noop) and -- when an embedded estimate is available and tol is set -- the local error
+        is within tolerance."""
+        if self.scheme.is_explicit:
+            return self._run_step_explicit(
+                logx_minus, logx_new, old_node=old_node, dlogx_prev=dlogx_prev
+            )
         rho_s = self._rho(self.batchsize)
         dlogx = logx_new - logx_minus
 
@@ -388,7 +405,8 @@ class ODEStepper:
         )  # plateau tracker (best-so-far solve loss + stall counter)
         n_prev, n_conv, dn_iter = None, 0, None  # n-movement tracker (convergence + stepping.pdf)
         history = []
-        ys = g_minuses = stds = errs = live_steps = []
+        # pre-loop defaults for the post-loop FSAL/err2 reads (rebound each iteration below)
+        ys, g_minuses, stds, errs, live_steps = [], [], [], [], []
         for it in range(self.max_iters):
             used = it + 1
             # prepare ALL species at the live iterate before assembling any step term (each collision
@@ -424,7 +442,15 @@ class ODEStepper:
                 )
                 g_minus = self._g_minus(p, rho_s, y_j, params_minus[j], consts_minus[j])
                 old = old_node[j].query(y_j) if (self.scheme.needs_old_node and old_node) else None
-                g_target, std, err = self.scheme.build(g_minus, live, old, dlogx=dlogx)
+                # BDF2: g_{n-1} at the resampled y from the carried previous solution (params + consts)
+                g_minus2 = (
+                    self._g_minus(p, rho_s, y_j, old_solution[j].params, old_solution[j].consts)
+                    if (self.scheme.needs_prev_solution and old_solution is not None)
+                    else None
+                )
+                g_target, std, err = self.scheme.build(
+                    g_minus, live, old, dlogx=dlogx, g_minus2=g_minus2, dlogx_prev=dlogx_prev
+                )
                 ys.append(y_j)
                 g_targets.append(g_target)
                 weights_list.append(self._weights(p, rho_s, y_j))
@@ -521,16 +547,22 @@ class ODEStepper:
             if self.scheme.needs_old_node and ys
             else None
         )
-        err2, errinf = (None, None)
+        # multistep carry: this step's frozen g_n (params + consts at logx_minus) is next step's g_{n-1}
+        solution_carry = (
+            [FrozenSolution(params_minus[j], consts_minus[j]) for j in range(len(self.particles))]
+            if self.scheme.needs_prev_solution
+            else None
+        )
+        err2 = None
         accepted = flag in ("healthy", "noop")
         cfl = None
         if accepted:
-            err2, errinf = self._error_norms(errs, g_minuses, stds)
+            err2 = self._error_norm(errs, g_minuses, stds)
             # Fisher-Rao step length: a low-noise scalar bounding the step three ways at once -- rejects
             # runaways (large jumps), caps accumulation creep in the stiff tail (keeps the relic plateau
             # flat), and still allows large steps where the solution is genuinely frozen (cfl ~ 0). A
-            # generic replacement for the L-inf errinf gate (MC-noise/expressivity dominated) and for an
-            # n-only CFL. Cheap (no collision MC), so computed as a diagnostic even when the guard is off.
+            # generic n-free "big jump" bound. Cheap (no collision MC), so computed as a diagnostic even
+            # when the guard is off.
             cfl = self._cfl_step(rho_s, ys, g_minuses, weights_list)
             # A noop (drift below MC resolution) is trivially accurate -- never reject it on a noisy err2.
             if (
@@ -551,8 +583,120 @@ class ODEStepper:
             "sval": sval,  # raw Fisher solve loss (internal plateau/divergence classifier)
             "snr": snr,
             "err2": err2,
-            "errinf": errinf,
             "cfl": cfl,
             "node": node,
+            "solution_carry": solution_carry,
+            "history": history,
+        }
+
+    def _run_step_explicit(self, logx_minus, logx_new, old_node=None, dlogx_prev=None):
+        """Explicit one-collision/one-GN-step x-step (explicit_euler / ab2).
+
+        The warm-start params at entry ARE the previous solution g_n, so the stage s(g_n, x_n) is
+        computed once at logx_minus -- no functional_call, no Picard loop. The scheme builds a frozen
+        target; a single natural-gradient fit (+ the closed-form eta block step) moves the network to it
+        at logx_new. AB2 carries the fresh stage s_n forward as the next step's old node (FSAL). Returns
+        the SAME result-dict shape run_step does (iters=1, one history entry) so run_march is unchanged."""
+        rho_s = self._rho(self.batchsize)
+        dlogx = logx_new - logx_minus
+
+        broadcast_module_(
+            self.particles
+        )  # multi-GPU: sync warm-start (== g_n) params before staging
+
+        # Stage at g_n, x_n: prepare every species (incl. equilibrium partners) at logx_minus, then per
+        # marched species sample y, capture the sampling density q HERE (the y are drawn at THIS state),
+        # read g_minus = g_n(y) directly (params are g_n), and evaluate the single collision.
+        for p in (*self.particles, *self._extra_particles):
+            p.set_logx(logx_minus)
+            p.prepare(rho_s)
+        ys, qs, g_minuses, stages = [], [], [], []
+        for j, p in enumerate(self.particles):
+            y_j = p.sample(1)[0].reshape(-1).detach()  # (Ns,) one outer momentum per slot
+            broadcast_(y_j)  # multi-GPU: all ranks integrate the SAME outer points
+            qs.append(self._sampling_density(p, y_j))  # density y was drawn from (at logx_minus)
+            g_minuses.append(p.fit_quantity(rho_s, y_j).reshape(-1).detach())  # g_n at logx_minus
+            stages.append(
+                self.bath.get_collision_step_term(
+                    y_j, self.nsamples, ip=self.ips[j], accumulate=self.accumulate
+                )
+            )
+            ys.append(y_j)
+
+        # Build the frozen explicit target from the stage (+ the carried old stage s_{n-1} for AB2).
+        g_targets, stds, errs = [], [], []
+        for j in range(len(self.particles)):
+            old = old_node[j].query(ys[j]) if (self.scheme.needs_old_node and old_node) else None
+            g_target, std, err = self.scheme.build(
+                g_minuses[j], stages[j], old, dlogx=dlogx, dlogx_prev=dlogx_prev
+            )
+            g_targets.append(g_target)
+            stds.append(std)
+            errs.append(err)
+
+        # Fit at logx_new: weights use the live Fisher factor g here but the sampling density q from
+        # logx_minus (see _weights); the warm-start params are still g_n (unmoved).
+        for p in (*self.particles, *self._extra_particles):
+            p.set_logx(logx_new)
+            p.prepare(rho_s)
+        weights_list = [
+            self._weights(self.particles[j], rho_s, ys[j], q=qs[j])
+            for j in range(len(self.particles))
+        ]
+
+        # noop gate: the LARGER of the per-sample and batch-integrated drift significance of the stage
+        # (mirrors the implicit fast path). Below resolution -> the warm-started net is already correct.
+        snr = self._snr(stages)
+        drift_z = max(snr, self._integrated_drift_z(stages))
+        flag = self._sync_flag("noop" if drift_z < self.snr_min else "healthy")
+
+        # exactly ONE GN shape step + the eta block solve, master-only (skipped entirely on a noop)
+        info = {}
+        if flag != "noop":
+            batch = [
+                (rho_s, ys[j], g_targets[j].detach(), weights_list[j])
+                for j in range(len(self.particles))
+            ]
+            info = (self.optimizer.step(lambda b=batch: b, apply=True) or {}) if is_master() else {}
+            if is_master():
+                self._eta_block_step(rho_s, ys, g_targets, weights_list)
+            broadcast_module_(self.particles)  # propagate the master update + eta shift to workers
+
+        # Post-update metrics (cheap, no collision): the fit residual after the single step -- this is
+        # the logged evidence a step is fit-limited (would reveal a fit-limited AB2 in the study).
+        val = self._reduced_chi2(rho_s, ys, g_targets, stds)  # reported redchi2
+        sval = self._solve_loss(rho_s, ys, g_targets, weights_list)  # raw Fisher solve loss
+        mse = self._solve_loss_norm(rho_s, ys, g_targets, g_minuses, stds)  # normalized (reported)
+        err2 = self._error_norm(errs, g_minuses, stds)  # AB2 embedded estimate (None for Euler)
+        cfl = self._cfl_step(rho_s, ys, g_minuses, weights_list)  # Fisher-Rao step length
+
+        # Acceptance mirrors the implicit post-loop: accept the flag, then (pi only) the err2 gate -- never
+        # on a noop -- and the cfl guard (applies even to a noop, catching a mis-fired below-resolution step).
+        accepted = flag in ("healthy", "noop")
+        if flag != "noop" and self.tol is not None and err2 is not None:
+            accepted = err2 <= self.tol
+        if self.cfl_guard is not None:
+            accepted = accepted and cfl <= self.cfl_guard
+
+        # FSAL: the fresh stage s_n becomes next step's old node s_{n-1} (built even on a noop -- the
+        # stage exists). Explicit schemes keep no previous-solution carry.
+        node = (
+            [NodeCollision(ys[j], stages[j].step_term, stages[j].std) for j in range(len(ys))]
+            if self.scheme.needs_old_node
+            else None
+        )
+        history = [self._history_entry(info, val, 1, snr, None, mse)]
+        return {
+            "flag": flag,
+            "converged": accepted,
+            "iters": 1,
+            "val": val,
+            "mse": mse,
+            "sval": sval,
+            "snr": snr,
+            "err2": err2,
+            "cfl": cfl,
+            "node": node,
+            "solution_carry": None,
             "history": history,
         }

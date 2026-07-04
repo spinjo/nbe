@@ -13,6 +13,9 @@ OldStep = namedtuple(
     "OldStep", ["step_term", "std"]
 )  # frozen old-node term queried at the live y_s
 
+# frozen previous-solution snapshot (params + theta-independent consts) for multistep history (BDF2)
+FrozenSolution = namedtuple("FrozenSolution", ["params", "consts"])
+
 
 def interp1d(xq, x, v):
     """Linear interpolation of v(x) at query points xq, clamped to the endpoints (x must be sorted)."""

@@ -21,7 +21,7 @@ from experiments.phi4.eval_utils import (
     xdependence_point,
 )
 from experiments.phi4.plots import plotter
-from experiments.utils import build_stepper, make_controller, make_scheme
+from experiments.utils import build_stepper, make_controller, make_scheme, run_march
 
 
 class Phi4SingleExperiment(BaseExperiment):
@@ -42,7 +42,7 @@ class Phi4SingleExperiment(BaseExperiment):
         # ODEStepper needs self.optimizer, so it is built in _march()
         self.trajectory = ParameterTrajectory(particle)
         self.scheme = make_scheme(self.cfg)
-        self.controller = make_controller(self.cfg)
+        self.controller = make_controller(self.cfg, self.scheme)
         T = particle.temperature
         self.val_grid = get_z_test(self.cfg.evaluation.grid_size).to(self.device) * T
         self.logx0 = float(self.cfg.evolution.logx_min)
@@ -85,40 +85,7 @@ class Phi4SingleExperiment(BaseExperiment):
         self.trajectory.snapshot(self.logx0)
         self._check_pretrain_gate()
         particle.use_equilibrium_self_energy = False  # march: in-medium lagged occupation
-        self._configure_stepping_optimizer()
-        self._march()
-
-    def _configure_stepping_optimizer(self):
-        # The stepping loop can solve each implicit Picard step with a DIFFERENT inner optimizer step
-        # than the pretrain, selected by evolution.inner_step:
-        #   - line_search (default): adaptive full-GN step + backtracking. Robust to MC noise and
-        #     reaches the freeze-out fixed point.
-        #   - a plain fixed step (step_control='none') or a trust-region step
-        #     (step_control='norm_constraint'), each at its own lr.
-        # Absent block -> line_search @ march_lr.
-        from beans.natgrad import NaturalGradientOptimizer
-
-        opt = self.optimizer
-        if not isinstance(opt, NaturalGradientOptimizer):
-            return
-        cfg_inner = self.cfg.evolution.get("inner_step", None)
-        nc_C = None
-        if cfg_inner is None:
-            step_control = "line_search"
-            lr = float(self.cfg.evolution.get("march_lr", 1.0))
-        else:
-            step_control = cfg_inner.get("step_control", "line_search")
-            lr = float(cfg_inner.get("lr", self.cfg.evolution.get("march_lr", 1.0)))
-            nc_C = cfg_inner.get("norm_constraint_C", None)
-        LOGGER.info(
-            f"Configuring stepping optimizer: step_control={step_control!r}, lr={lr} "
-            f"(pretrain was step_control={opt.step_control!r})"
-        )
-        opt.set_inner_step(
-            step_control=step_control,
-            lr=lr,
-            norm_constraint_C=(float(nc_C) if nc_C is not None else None),
-        )
+        self._march()  # the march reuses the pretrain optimizer settings unchanged
 
     def _check_pretrain_gate(self):
         # The march preserves the x0 boundary condition, so refuse to march a pretrain that missed
@@ -158,32 +125,16 @@ class Phi4SingleExperiment(BaseExperiment):
             f"(integrator={self.cfg.evolution.integrator}, dlogx={self.cfg.evolution.dlogx}, "
             f"step_control={self.cfg.evolution.step_control})"
         )
-        # adaptive/pi: a rejected step is rolled back and re-run at a shrunk dlogx (fixed always commits)
-        ev = self.cfg.evolution
-        retry = ev.step_control in ("adaptive", "pi")
-        max_retries, dlogx_min = (int(ev.max_retries), float(ev.dlogx_min)) if retry else (0, 0.0)
-
-        node = self.stepper.prime_node(self.logx0)  # FSAL old-node seed (None for Euler)
-        logx, last = self.logx0, None
-        while logx < self.logx_max - 1e-12:
-            dlogx = self.controller.next_dlogx(last)
-            attempt = 0
-            while True:
-                logx_new = min(logx + dlogx, self.logx_max)
-                last = self.stepper.run_step(logx, logx_new, old_node=node)
-                if last["converged"] or attempt >= max_retries or dlogx <= dlogx_min * (1 + 1e-9):
-                    break
-                self.trajectory.restore_nearest(logx, self.rho0)
-                dlogx = max(dlogx * float(ev.shrink), dlogx_min)
-                self.controller.dlogx = dlogx
-                attempt += 1
-                LOGGER.info(
-                    f"  retry {attempt}/{max_retries} at dlogx={dlogx:.3g} ({last['flag']})"
-                )
-            self.trajectory.snapshot(logx_new)
-            if last.get("node") is not None:  # FSAL: refresh the old node only on commit
-                node = last["node"]
-
+        march = run_march(
+            self.stepper,
+            self.controller,
+            self.trajectory,
+            self.cfg.evolution,
+            logx0=self.logx0,
+            logx_max=self.logx_max,
+            rho0=self.rho0,
+        )
+        for logx_new, dlogx, last, retries in march:
             # evolution curve at the committed step (re-prepare at B=1; run_step left B=G)
             particle.set_logx(logx_new)
             particle.prepare(self.rho0)
@@ -200,8 +151,8 @@ class Phi4SingleExperiment(BaseExperiment):
                 {
                     "x": math.exp(logx_new),
                     "iters": last["iters"],
-                    "retries": attempt,
-                    "dlogx": logx_new - logx,
+                    "retries": retries,
+                    "dlogx": dlogx,
                     "mse": last["mse"],
                     "err2": last.get("err2"),
                     "cfl": last.get("cfl"),
@@ -222,7 +173,6 @@ class Phi4SingleExperiment(BaseExperiment):
                 LOGGER.info(msg)
             else:
                 LOGGER.warning(msg + " -- step REJECTED (dlogx too large?)")
-            logx = logx_new
         LOGGER.info(f"Finished marching {len(self.march_logx)} steps")
 
     def _init_metrics(self):

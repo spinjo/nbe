@@ -69,20 +69,6 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
     def lr(self):
         return self.param_groups[0]["lr"]
 
-    def set_inner_step(self, *, step_control, lr=None, norm_constraint_C=None):
-        """Reconfigure the inner step in place. Used to hand the stepping loop a different inner step
-        than the pretrain: a clean line_search (adaptive full-GN step + backtracking, robust to MC
-        noise but chases it), a plain fixed step (step_control='none'), or a trust-region step
-        (step_control='norm_constraint', capped at norm_constraint_C)."""
-        if step_control not in ("line_search", "norm_constraint", "none"):
-            raise ValueError(f"unknown step_control {step_control!r}")
-        self.step_control = step_control
-        if norm_constraint_C is not None:  # trust radius for step_control='norm_constraint'
-            self.norm_constraint_C = float(norm_constraint_C)
-        if lr is not None:
-            for g in self.param_groups:
-                g["lr"] = float(lr)
-
     def flatten(self, i, tree):
         return torch.cat([tree[n].reshape(-1) for n in self._names[i]])
 

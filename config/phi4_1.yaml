@@ -25,43 +25,39 @@ training:
  es_patience: 8
  es_min_delta: 3e-2       # stop once a validation improves val by less than this fraction
 
-# x-evolution: implicit steps in logx, each solved by a Picard loop of natural-gradient fits. The
-# elastic 2<->2 bath conserves n EXACTLY, so n(x)/n(x0) is a pure solver-error meter; the solver's
-# Fisher-Rao fit weights + eta-channel block solve keep it conserved to the MC floor (a naive
-# weighted-GN fit of the off-manifold target instead leaks ~20-30% of n by m/T=e).
+# x-evolution: steps in logx = log(m(x)/T). Default = explicit AB2 (one collision + one GN step per
+# step) with pi step-control -- ~1.7x cheaper AND slightly more precise than implicit crank_nicolson+
+# Picard on freeze-out (study in scratchpad_runs/istudy). The elastic 2<->2 bath conserves n EXACTLY, so
+# n(x)/n(x0) is a pure solver-error meter; the solver's Fisher-Rao fit weights + eta-channel block solve
+# keep it conserved to the MC floor (a naive weighted-GN fit of the off-manifold target instead leaks
+# ~20-30% of n by m/T=e).
 evolution:
  logx_min: -2.0           # march start in logx = log(m(x)/T); massless-gate baseline
  logx_max: 0.0            # march end
  dlogx: 0.2               # initial step; pi adapts it between dlogx_min and dlogx_max
- integrator: crank_nicolson  # crank_nicolson (2nd order, A-stable) | euler (1st order, L-stable)
- step_control: pi         # pi (adaptive, embedded-error) | fixed | adaptive  (pi requires crank_nicolson)
- dlogx_min: 0.02          # adaptive/pi: dlogx floor (also the reject-and-retry floor)
- dlogx_max: 0.5           # adaptive/pi: dlogx ceiling
- shrink: 0.5              # adaptive/pi: shrink dlogx on a rejected step
- grow: 1.3                # adaptive: grow dlogx after an easy step
- grow_below: null         # adaptive: grow dlogx only when a step took <= this many Picard iters
-                          # (null -> picard.max_iters//2); a small bound (e.g. 2) keeps the controller
-                          # from re-growing into the stiff tail it just shrank out of
- max_retries: 4           # adaptive/pi: max reject-and-retry attempts per step
- cfl_guard: 1.0           # CFL guard: reject a step whose Fisher-Rao length (relative move of the fitted
-                          # g=y^2 f in the solver metric) exceeds this -> retry smaller. 1.0 is a safety
-                          # ceiling that almost never fires (per-step length stays <~0.1); lower it (e.g.
-                          # 0.03) to actively cap accumulation creep in the stiff tail. null -> off
- # inner_step: the optimizer step the STEPPING loop uses to solve each implicit Picard step (distinct
- # from the pretrain's training.natgrad step). Absent -> line_search @ march_lr, the robust default.
- inner_step: null
- #  step_control: line_search   # line_search | none | norm_constraint
- #  lr: 1.0                     # optimizer step for the stepping fits
- #  norm_constraint_C: 1.0e-3   # norm_constraint only: trust-region budget on ||J.dtheta||^2
- # pi controller (embedded-error adaptive; uses the CN local-error estimate)
- tol: 1.0                # pi: normalized WRMS accept threshold (physical tol set by atol/rtol below)
- beta: 0.9               # pi: safety factor
- kI: 0.7                 # pi: integral gain
- kP: 0.4                 # pi: proportional gain
- rho_min: 0.5            # pi: min step ratio per accept
- rho_max: 3.0            # pi: max step ratio per accept
- rho_grow: 1.5           # pi: growth cap per accept
- dlogx_floor: null       # pi: MC-noise floor on dlogx; null -> use dlogx_min
+ integrator: ab2          # explicit (1 collision + 1 GN step/step): ab2 (2nd) | explicit_euler (1st) -- implicit: crank_nicolson (2nd, A-stable) | implicit_euler (1st, L-stable) | bdf2 (2nd, L-stable)
+ step_control: pi         # pi (embedded-error adaptive; needs crank_nicolson, bdf2 or ab2) | fixed
+ dlogx_min: 0.02          # dlogx floor (also the reject-and-retry floor)
+ dlogx_max: 0.075         # dlogx ceiling -- the main step/accuracy lever for explicit ab2 (0.1 leaves a
+                          # ~2% n-cons tail on freeze-out, 0.075 removes it); implicit schemes tolerate 0.5
+ shrink: 0.5              # retry: shrink dlogx on a rejected step
+ max_retries: 4           # retry: max reject-and-retry attempts per step
+ cfl_guard: 0.03          # CFL guard: reject a step whose Fisher-Rao length (relative move of the fitted
+                          # g=y^2 f in the solver metric) exceeds this -> retry smaller. 0.03 actively caps
+                          # accumulation creep in the stiff tail (cheap reactive tail insurance, ~10% extra
+                          # steps); 1.0 is an almost-never-fires ceiling. null -> off
+ error_norm:              # local-error scale sc = atol + rtol*|g| + c_mc*sigma_MC; also the reported mse
+  atol: 1e-6             # absolute tolerance band for the per-step local error in g=y^2*f
+  rtol: 1e-3             # relative tolerance band (vs |g|) -- the physical accuracy knob
+  c_mc: 2.0             # noise-interlock factor: folds c_mc*sigma_e into the error scale
+ pi:                      # embedded-error controller (used only when step_control=pi)
+  tol: 1.0               # normalized WRMS accept threshold (physical tol set by error_norm.rtol)
+  beta: 0.9              # safety factor
+  kI: 0.7                # integral gain
+  kP: 0.4                # proportional gain
+  rho_min: 0.5           # min step ratio per accept
+  rho_grow: 1.5          # growth cap per accept
+  dlogx_floor: null      # MC-noise floor on dlogx; null -> use dlogx_min
 
 # Picard inner loop per x-step (4-flag exit: noop / healthy -> accept, stall / cap -> reject)
 picard:
@@ -74,19 +70,14 @@ picard:
 
 # collision step term y^2*(C/H)
 collision:
- nsamples: 500            # inner MC samples per outer point; the main cost AND stability lever
-                          # (250 for quick sweeps; 1000 shrinks the late-transition n-leak at ~2x cost)
+ nsamples: 250            # inner MC samples per outer point; a COST knob, NOT an n-conservation lever
+                          # (that is the outer batchsize integral) -- 250 holds precision, 500/1000 just
+                          # cost more for the same n-cons floor
  accumulate: 1            # average this many independent inner-MC chunks per collision eval:
                           # effective nsamples*accumulate, std down by sqrt(accumulate), at one
                           # chunk's peak memory. Raise to de-noise the stepped n(x) on a small GPU.
  weight_rel_floor: 1e-3   # floor the Fisher-Rao metric q*g at this fraction of its max (caps the
                           # GN weight spread at 1/floor^2)
- # pi error-norm scales (used only when step_control=pi)
- atol: 1e-6              # absolute tolerance band for the per-step local error in g=y^2*f
- rtol: 1e-3              # relative tolerance band (vs |g|) -- the physical accuracy knob
- kappa0: 2.0             # L-inf acceptance base multiple of tol
- c_inf: 1.0              # L-inf Gumbel correction coefficient (kappa = kappa0 + c_inf*sqrt(log Ns))
- c_mc: 2.0              # noise-interlock factor: folds c_mc*sigma_e into the error scale
 
 # pretrain quality gate at x0 (the march preserves the boundary condition)
 pretrain:

@@ -41,21 +41,16 @@ evolution:
  logx_min: -2.0            # vacuum-massless: the thermal mass sets m_eff/T, not x
  logx_max: 0.0
  dlogx: 0.2
- integrator: euler
- step_control: fixed
+ integrator: implicit_euler  # implicit: crank_nicolson (2nd, A-stable) | implicit_euler (1st, L-stable) | bdf2 (2nd, L-stable) -- explicit (1 collision + 1 GN step/step): explicit_euler (1st) | ab2 (2nd)
+ step_control: fixed       # pi (embedded-error adaptive; needs crank_nicolson, bdf2 or ab2) | fixed
  dlogx_min: 0.02
  dlogx_max: 0.5
- shrink: 0.5
- grow: 1.3
- max_retries: 4
- tol: 1.0
- beta: 0.9
- kI: 0.7
- kP: 0.4
- rho_min: 0.5
- rho_max: 3.0
- rho_grow: 1.5
- dlogx_floor: null
+ shrink: 0.5               # retry: shrink dlogx on a rejected step (pi only; inert under fixed)
+ max_retries: 4            # retry: max reject-and-retry attempts per step (pi only; inert under fixed)
+ error_norm:               # local-error scale sc = atol + rtol*|g| + c_mc*sigma_MC; drives the reported mse
+  atol: 1e-6
+  rtol: 1e-3
+  c_mc: 2.0
 
 picard:
  max_iters: 30
@@ -68,11 +63,6 @@ picard:
 collision:
  nsamples: 500
  weight_rel_floor: 1e-3
- atol: 1e-6
- rtol: 1e-3
- kappa0: 2.0
- c_inf: 1.0
- c_mc: 2.0
 
 pretrain:
  gate_tol: 0.02          # NB looser than the 1e-3 LO default ON PURPOSE: the thermal-partner reference

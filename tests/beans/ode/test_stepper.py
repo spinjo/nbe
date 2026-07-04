@@ -6,7 +6,16 @@ import pytest
 import torch
 
 from beans.natgrad import NaturalGradientOptimizer
-from beans.ode import CrankNicolson, FixedStep, ImplicitEuler, ODEStepper, ParameterTrajectory
+from beans.ode import (
+    BDF2,
+    AdamsBashforth2,
+    CrankNicolson,
+    ExplicitEuler,
+    FixedStep,
+    ImplicitEuler,
+    ODEStepper,
+    ParameterTrajectory,
+)
 from beans.particle import LearnedParticle
 
 from .conftest import ConstParticle, LinearBath, MockBath, SplitBath, Step
@@ -191,12 +200,18 @@ def _integrate_linear(scheme, lam, h, n_steps, g0=1.0, Ns=8):
     toy.set_logx(0.0)
     toy.prepare(torch.zeros(1, 0).expand(Ns, -1))
     node = stepper.prime_node(0.0)
+    old_solution, dlogx_prev = None, None  # BDF2 g_{n-1} carry (inert for CN/Euler)
     logx = 0.0
     for _ in range(n_steps):
-        res = stepper.run_step(logx, logx + h, old_node=node)
+        res = stepper.run_step(
+            logx, logx + h, old_node=node, old_solution=old_solution, dlogx_prev=dlogx_prev
+        )
         assert res["converged"], f"linear ODE step did not converge ({res['flag']})"
         if res["node"] is not None:
             node = res["node"]
+        if res["solution_carry"] is not None:
+            old_solution = res["solution_carry"]
+        dlogx_prev = h
         logx += h
     return toy.theta.item()
 
@@ -217,6 +232,137 @@ def test_crank_nicolson_is_second_order():
     assert 1.7 < eE1 / eE2 < 2.4  # 1st order: error halves
     assert 3.3 < eC1 / eC2 < 4.7  # 2nd order: error quarters
     assert eC1 < eE1  # CN strictly more accurate at the same step
+
+
+def test_bdf2_is_second_order():
+    """Global-error Richardson check on g'=lambda*g: BDF2 ~ O(h^2) (one Euler self-start step aside,
+    which itself contributes O(h^2) globally). Also strictly beats implicit Euler at equal step."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    lam, T = 0.5, 0.4
+    exact = math.exp(lam * T)
+
+    def err(scheme, h):
+        return abs(_integrate_linear(scheme, lam, h, round(T / h)) - exact)
+
+    eB1, eB2 = err(BDF2(), 0.1), err(BDF2(), 0.05)
+    eE1 = err(ImplicitEuler(), 0.1)
+    assert 3.3 < eB1 / eB2 < 4.7  # 2nd order: error quarters
+    assert eB1 < eE1  # BDF2 strictly more accurate than 1st-order Euler at the same step
+
+
+def test_bdf2_solution_carry_and_embedded_error():
+    """BDF2 needs no FSAL prime; it returns a solution_carry every step, self-starts as Euler (no
+    embedded error on step 1), then exposes a finite err2 from step 2 using the carried g_{n-1}."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    toy = ConstParticle(1.0)
+    stepper = _stepper(toy, LinearBath(toy, lam=0.5), scheme=BDF2())
+    toy.set_logx(0.0)
+    toy.prepare(torch.zeros(1, 0).expand(8, -1))
+
+    assert stepper.prime_node(0.0) is None  # BDF2 needs no old collision field
+    r1 = stepper.run_step(0.0, 0.1)  # self-start (no g_{n-1}) -> implicit Euler
+    assert r1["converged"] and r1["err2"] is None
+    assert r1["solution_carry"] is not None and len(r1["solution_carry"]) == 1
+    r2 = stepper.run_step(
+        0.1, 0.2, old_solution=r1["solution_carry"], dlogx_prev=0.1
+    )  # BDF2 proper
+    assert r2["converged"] and r2["err2"] is not None and math.isfinite(r2["err2"])
+
+
+def _count_optimizer_steps(stepper):
+    """Wrap optimizer.step to record each call's apply flag; returns the recording list."""
+    calls = []
+    orig = stepper.optimizer.step
+
+    def wrapped(closure, apply=True):
+        calls.append(apply)
+        return orig(closure, apply=apply)
+
+    stepper.optimizer.step = wrapped
+    return calls
+
+
+def test_explicit_euler_is_first_order():
+    """Global-error Richardson check on g'=lambda*g: explicit Euler ~ O(h) (one collision + one GN
+    step per x-step, stage evaluated at the previous solution)."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    lam, T = 0.5, 0.4
+    exact = math.exp(lam * T)
+
+    def err(h):
+        return abs(_integrate_linear(ExplicitEuler(), lam, h, round(T / h)) - exact)
+
+    e1, e2 = err(0.1), err(0.05)
+    assert 1.7 < e1 / e2 < 2.4  # 1st order: error halves
+
+
+def test_ab2_is_second_order():
+    """Global-error Richardson check on g'=lambda*g: AB2 ~ O(h^2) (one explicit-Euler self-start step
+    aside, itself O(h^2) globally). Also strictly beats explicit Euler at equal step."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    lam, T = 0.5, 0.4
+    exact = math.exp(lam * T)
+
+    def err(scheme, h):
+        return abs(_integrate_linear(scheme, lam, h, round(T / h)) - exact)
+
+    eA1, eA2 = err(AdamsBashforth2(), 0.1), err(AdamsBashforth2(), 0.05)
+    eE1 = err(ExplicitEuler(), 0.1)
+    assert 3.3 < eA1 / eA2 < 4.7  # 2nd order: error quarters
+    assert eA1 < eE1  # AB2 strictly more accurate than 1st-order explicit Euler at the same step
+
+
+def test_ab2_self_start_node_carry_and_embedded_error():
+    """AB2 needs no boundary prime; it self-starts as explicit Euler (no embedded error, but carries the
+    fresh stage as its own old node), then exposes a finite err2 from step 2 using that carried s_{n-1}.
+    It keeps no previous-SOLUTION carry (unlike BDF2)."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    toy = ConstParticle(1.0)
+    stepper = _stepper(toy, LinearBath(toy, lam=0.5), scheme=AdamsBashforth2())
+    toy.set_logx(0.0)
+    toy.prepare(torch.zeros(1, 0).expand(8, -1))
+
+    assert stepper.prime_node(0.0) is None  # AB2 seeds its own old node from step 1's stage
+    r1 = stepper.run_step(0.0, 0.1)  # self-start (no s_{n-1}) -> explicit Euler
+    assert r1["converged"] and r1["err2"] is None and r1["iters"] == 1
+    assert r1["node"] is not None and len(r1["node"]) == 1  # fresh stage carried forward
+    assert r1["solution_carry"] is None
+    r2 = stepper.run_step(0.1, 0.2, old_node=r1["node"], dlogx_prev=0.1)  # AB2 proper
+    assert r2["converged"] and r2["err2"] is not None and math.isfinite(r2["err2"])
+    assert r2["node"] is not None and r2["solution_carry"] is None
+
+
+def test_explicit_single_gn_step():
+    """The explicit path takes EXACTLY one GN step when there is drift, and ZERO on a noop (frozen
+    y/target/collision -> a 2nd GN iteration would get no new information)."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+
+    # real drift -> healthy: one apply=True GN step
+    toy = ConstParticle(1.0)
+    s1 = _stepper(toy, LinearBath(toy, lam=0.5), scheme=ExplicitEuler())
+    toy.set_logx(0.0)
+    toy.prepare(torch.zeros(1, 0).expand(8, -1))
+    calls = _count_optimizer_steps(s1)
+    r1 = s1.run_step(0.0, 0.1)
+    assert r1["flag"] == "healthy" and r1["converged"]
+    assert calls == [True]  # exactly one GN step, and it applied
+
+    # zero drift -> noop: the optimizer is never called, theta unmoved
+    toy2 = ConstParticle(0.7)
+    s2 = _stepper(toy2, MockBath(const=0.0), scheme=ExplicitEuler())
+    toy2.set_logx(0.0)
+    toy2.prepare(torch.zeros(1, 0).expand(8, -1))
+    calls2 = _count_optimizer_steps(s2)
+    r2 = s2.run_step(0.0, 0.1)
+    assert r2["flag"] == "noop" and r2["converged"]
+    assert calls2 == []  # no GN step at all
+    assert toy2.theta.item() == pytest.approx(0.7, abs=1e-12)
 
 
 def test_weights_relative_floor_caps_spread():

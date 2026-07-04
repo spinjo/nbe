@@ -2,7 +2,15 @@
 
 import torch
 
-from beans.ode import CrankNicolson, ImplicitEuler, NodeCollision, interp1d
+from beans.ode import (
+    BDF2,
+    AdamsBashforth2,
+    CrankNicolson,
+    ExplicitEuler,
+    ImplicitEuler,
+    NodeCollision,
+    interp1d,
+)
 
 from .conftest import Step
 
@@ -40,6 +48,108 @@ def test_crank_nicolson_self_starts_as_euler():
     g_target, std, err = CrankNicolson().build(g_minus, live, None, dlogx=0.2)
     torch.testing.assert_close(g_target, g_minus + 0.2 * live.step_term)
     assert err is None
+
+
+def test_bdf2_self_starts_as_euler():
+    # no g_{n-1} yet -> falls back to an implicit-Euler step (1st order), no error estimate
+    g_minus = torch.tensor([0.5, 1.0])
+    live = _step([0.1, -0.2], [0.01, 0.02])
+    g_target, std, err = BDF2().build(g_minus, live, None, dlogx=0.2)
+    torch.testing.assert_close(g_target, g_minus + 0.2 * live.step_term)
+    torch.testing.assert_close(std, 0.2 * live.std)
+    assert err is None
+
+
+def test_bdf2_constant_step():
+    # equal steps (w=1): coeffs 4/3, -1/3, 2/3; std from the live term only; Milne err vs the
+    # noise-free extrapolation predictor 2*g_n - g_{n-1}
+    g_minus = torch.tensor([0.5, 1.0])
+    g_minus2 = torch.tensor([0.4, 0.9])
+    live = _step([0.1, -0.2], [0.01, 0.02])
+    h = 0.3
+    g_target, std, err = BDF2().build(g_minus, live, None, dlogx=h, g_minus2=g_minus2, dlogx_prev=h)
+    expected = (4 / 3) * g_minus - (1 / 3) * g_minus2 + (2 / 3) * h * live.step_term
+    torch.testing.assert_close(g_target, expected)
+    torch.testing.assert_close(std, (2 / 3) * h * live.std)  # err std == target std
+    torch.testing.assert_close(err, g_target - (2 * g_minus - g_minus2))
+    b = BDF2()
+    assert b.needs_prev_solution and b.order == 2 and b.has_embedded_error and not b.needs_old_node
+
+
+def test_bdf2_variable_step():
+    # general ratio w = h_new/h_prev: a+b == 1 (preserves constants), c = (1+w)/(1+2w)
+    g_minus = torch.tensor([0.5, 1.0])
+    g_minus2 = torch.tensor([0.4, 0.9])
+    live = _step([0.1, -0.2], [0.01, 0.02])
+    h, h_prev = 0.3, 0.2
+    w = h / h_prev
+    a = (1 + w) ** 2 / (1 + 2 * w)
+    b = -(w**2) / (1 + 2 * w)
+    c = (1 + w) / (1 + 2 * w)
+    assert abs((a + b) - 1.0) < 1e-12
+    g_target, std, err = BDF2().build(
+        g_minus, live, None, dlogx=h, g_minus2=g_minus2, dlogx_prev=h_prev
+    )
+    torch.testing.assert_close(g_target, a * g_minus + b * g_minus2 + c * h * live.step_term)
+    torch.testing.assert_close(std, c * h * live.std)
+    torch.testing.assert_close(err, g_target - (g_minus + w * (g_minus - g_minus2)))
+
+
+def test_explicit_euler_target():
+    # same algebra as implicit Euler, but `live` is the stage evaluated at g_n (the stepper's job)
+    g_minus = torch.tensor([0.5, 1.0, 2.0])
+    live = _step([0.1, -0.2, 0.3], [0.01, 0.02, 0.03])
+    g_target, std, err = ExplicitEuler().build(g_minus, live, None, dlogx=0.25)
+    torch.testing.assert_close(g_target, g_minus + 0.25 * live.step_term, rtol=0, atol=0)
+    torch.testing.assert_close(std, 0.25 * live.std, rtol=0, atol=0)
+    assert err is None
+    s = ExplicitEuler()
+    assert s.is_explicit and s.order == 1 and not s.has_embedded_error and not s.needs_old_node
+
+
+def test_ab2_self_starts_as_euler():
+    # no old stage yet -> one explicit-Euler step (1st order), no error estimate
+    g_minus = torch.tensor([0.5, 1.0])
+    live = _step([0.1, -0.2], [0.01, 0.02])
+    g_target, std, err = AdamsBashforth2().build(g_minus, live, None, dlogx=0.2, dlogx_prev=None)
+    torch.testing.assert_close(g_target, g_minus + 0.2 * live.step_term)
+    torch.testing.assert_close(std, 0.2 * live.std)
+    assert err is None
+    # an old stage but no previous step size (first proper call) also self-starts
+    old = _step([0.3, 0.5], [0.03, 0.04])
+    _, _, err2 = AdamsBashforth2().build(g_minus, live, old, dlogx=0.2, dlogx_prev=None)
+    assert err2 is None
+
+
+def test_ab2_constant_step():
+    # equal steps (w=1): coeffs 3/2, -1/2; std from BOTH stages; err vs the explicit-Euler predictor
+    g_minus = torch.tensor([0.5, 1.0])
+    old = _step([0.2, 0.4], [0.03, 0.04])
+    live = _step([0.1, -0.2], [0.01, 0.02])
+    h = 0.3
+    g_target, std, err = AdamsBashforth2().build(g_minus, live, old, dlogx=h, dlogx_prev=h)
+    b1, b2 = 1.5, -0.5
+    torch.testing.assert_close(g_target, g_minus + h * (b1 * live.step_term + b2 * old.step_term))
+    # std = h*sqrt((9/4)sigma_n^2 + (1/4)sigma_o^2)
+    torch.testing.assert_close(std, h * (b1**2 * live.std**2 + b2**2 * old.std**2).sqrt())
+    torch.testing.assert_close(err, 0.5 * h * (live.step_term - old.step_term))
+    s = AdamsBashforth2()
+    assert s.is_explicit and s.needs_old_node and s.has_embedded_error and s.order == 2
+    assert not s.needs_prev_solution
+
+
+def test_ab2_variable_step():
+    # general ratio w = h_new/h_prev: b1 = 1 + w/2, b2 = -w/2, err = h*(w/2)*(s_n - s_{n-1})
+    g_minus = torch.tensor([0.5, 1.0])
+    old = _step([0.2, 0.4], [0.03, 0.04])
+    live = _step([0.1, -0.2], [0.01, 0.02])
+    h, h_prev = 0.3, 0.2
+    w = h / h_prev
+    b1, b2 = 1 + 0.5 * w, -0.5 * w
+    g_target, std, err = AdamsBashforth2().build(g_minus, live, old, dlogx=h, dlogx_prev=h_prev)
+    torch.testing.assert_close(g_target, g_minus + h * (b1 * live.step_term + b2 * old.step_term))
+    torch.testing.assert_close(std, h * (b1**2 * live.std**2 + b2**2 * old.std**2).sqrt())
+    torch.testing.assert_close(err, 0.5 * h * w * (live.step_term - old.step_term))
 
 
 def test_interp1d_linear_and_clamped():
