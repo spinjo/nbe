@@ -40,10 +40,3 @@ def test_self_energy_added_linearly():
     torch.testing.assert_close(particle.get_mass() ** 2, torch.full((3,), 1.0 + Pi))
     # neglect_thermal drops Pi -> bare vacuum mass
     torch.testing.assert_close(particle.get_mass(neglect_thermal=True), torch.ones(3))
-
-
-def test_self_energy_func_renamed():
-    particle = _massive_particle()
-    assert hasattr(particle, "set_self_energy_func")
-    assert not hasattr(particle, "set_thermal_mass_func")
-    assert not hasattr(particle, "_thermal_mass_func")

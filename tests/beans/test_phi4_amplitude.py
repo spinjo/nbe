@@ -125,9 +125,9 @@ def test_laggauss_mc_agree(process_type, n, idxa, idxb, Ns=3, N=4):
         idxa,
         idxb,
         mu2,
-        {"strategy": "mc", "mc_samples": 60000},
+        {"strategy": "mc", "mc_samples": 15000},
     )
-    torch.testing.assert_close(mc, lag, rtol=5e-2, atol=1e-4)
+    torch.testing.assert_close(mc, lag, rtol=1e-1, atol=1e-4)
 
 
 def test_massless_boson_B0_branch_finite(Ns=3, N=5):

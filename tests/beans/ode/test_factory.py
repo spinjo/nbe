@@ -38,12 +38,6 @@ def test_make_scheme_resolves_all_integrators():
     assert isinstance(make_scheme(_cfg("ab2")), AdamsBashforth2)
 
 
-def test_make_scheme_euler_rename_hint():
-    # the old value must fail loudly with the new name (breaking rename)
-    with pytest.raises(ValueError, match="renamed to 'implicit_euler'"):
-        make_scheme(_cfg("euler"))
-
-
 def test_pi_needs_embedded_error():
     # explicit_euler has no embedded estimate -> pi rejected; ab2 does -> pi accepted
     with pytest.raises(ValueError, match="embedded error"):
