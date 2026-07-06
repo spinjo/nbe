@@ -411,3 +411,120 @@ def test_natgrad_constants_batched():
     p.prepare(torch.zeros(1, 0))  # B=1
     g1 = p.fit_quantity(rho_s, y)
     assert g1.shape == (Ns,) and torch.isfinite(g1).all()
+
+
+def _eta_particle(seed=0, Ns=64):
+    """A prepared massive-boson LearnedParticle with the eta/scale channel live (learn_eta=True)."""
+    torch.manual_seed(seed)
+    p = LearnedParticle(
+        num_rho=0,
+        mass=2.0,
+        is_boson=True,
+        temperature=1.0,
+        dofs=1,
+        generator_kwargs=dict(n_dist=5, **GEN_KWARGS),
+    )
+    rho_s = torch.zeros(Ns, 0)
+    p.prepare(rho_s)
+    return p, rho_s
+
+
+def test_factor_out_number_and_temperature_each_pin_their_moment():
+    """A single factored-out coordinate pins exactly its own moment: factor_number matches the number
+    moment sum(t/q) via the corr scale; factor_temperature matches the intensive mean energy per
+    particle sum(E t/q)/sum(t/q) via the exp(-b*E) energy reweight. The two moments decouple, so each
+    mode leaves the OTHER moment off (number leaves <E>, temperature leaves n)."""
+    torch.set_default_dtype(torch.float64)
+    Ns = 64
+    y = torch.linspace(0.05, 6.0, Ns)
+    p0, rho_s = _eta_particle(Ns=Ns)
+    g0 = p0.fit_quantity(rho_s, y).reshape(-1).detach()
+    E = p0.get_energy(y).reshape(-1).detach()
+    q = p0.get_log_prob(y).reshape(-1).exp().detach()  # scale/reweight leave the draw density fixed
+    target = g0 * (1.3 + 0.2 * torch.tanh(E - E.mean()))  # scale + reshape -> the moments differ
+    n_t = float((target / q).sum())
+    ebar_t = float((E * target / q).sum()) / n_t  # target mean energy per particle
+
+    def solve(factor_number, factor_temperature):
+        p, rs = _eta_particle(Ns=Ns)
+        s = _stepper(
+            p,
+            MockBath(const=0.0),
+            factor_number=factor_number,
+            factor_temperature=factor_temperature,
+        )
+        s._factor_out_solve(rs, [y], [target])
+        g = p.fit_quantity(rs, y).reshape(-1).detach()
+        n = float((g / q).sum())
+        return n, float((E * g / q).sum()) / n  # (number, mean energy per particle)
+
+    n_num, ebar_num = solve(factor_number=True, factor_temperature=False)
+    n_tmp, ebar_tmp = solve(factor_number=False, factor_temperature=True)
+    assert n_num == pytest.approx(n_t, rel=1e-6)  # number mode pins the number moment
+    assert ebar_tmp == pytest.approx(ebar_t, rel=1e-4)  # temperature mode pins the mean energy
+    assert abs(ebar_num / ebar_t - 1) > 1e-3  # each pins ONLY its own moment
+    assert abs(n_tmp / n_t - 1) > 1e-3
+
+
+def test_factor_out_both_pins_number_and_energy():
+    """factor_number + factor_temperature pin BOTH moments at once (energy reweight for <E> + scale for
+    number), where a single coordinate (test above) pins only one. The target differs in both."""
+    torch.set_default_dtype(torch.float64)
+    Ns = 64
+    y = torch.linspace(0.05, 6.0, Ns)
+    p0, rho_s = _eta_particle(Ns=Ns)
+    g0 = p0.fit_quantity(rho_s, y).reshape(-1).detach()
+    E = p0.get_energy(y).reshape(-1).detach()
+    q = p0.get_log_prob(y).reshape(-1).exp().detach()  # sampling density at draw time (pre-solve)
+    target = g0 * (1.3 + 0.2 * torch.tanh(E - E.mean()))  # scale + reshape -> both moments differ
+    n_t = float((target / q).sum())
+    e_t = float((E * target / q).sum())
+
+    p, rs = _eta_particle(Ns=Ns)
+    s = _stepper(p, MockBath(const=0.0), factor_number=True, factor_temperature=True)
+    s._factor_out_solve(rs, [y], [target])
+    g = p.fit_quantity(rs, y).reshape(-1).detach()
+    n, e = float((g / q).sum()), float((E * g / q).sum())
+    assert n == pytest.approx(n_t, rel=1e-5)  # scale pins number
+    assert e == pytest.approx(e_t, rel=1e-4)  # reweight pins energy (root-find tolerance)
+    assert abs(s._eta_dbeta[0]) > 1e-6  # a non-trivial energy reweight was applied
+
+
+def test_factor_out_both_degenerate_falls_back_to_number():
+    """When the energy has no spread the model can reweight (heavy non-rel limit e~m*n), the root
+    returns None and 'both' degrades to the pure number pin -- which there also fixes energy."""
+    torch.set_default_dtype(torch.float64)
+    Ns = 48
+    y = torch.linspace(0.01, 0.05, Ns)  # tiny momenta at mass=2 -> E~m, negligible kinetic spread
+    p, rs = _eta_particle(Ns=Ns)
+    q = p.get_log_prob(y).reshape(-1).exp().detach()
+    g0 = p.fit_quantity(rs, y).reshape(-1).detach()
+    target = 1.4 * g0  # pure scale mismatch
+    s = _stepper(p, MockBath(const=0.0), factor_number=True, factor_temperature=True)
+    s._factor_out_solve(rs, [y], [target])
+    g = p.fit_quantity(rs, y).reshape(-1).detach()
+    assert float((g / q).sum()) == pytest.approx(float((target / q).sum()), rel=1e-5)
+    assert s._eta_dbeta[0] == 0.0  # no reweight applied (degenerate -> number pin only)
+
+
+def test_factor_out_batch_carries_deflate_directions():
+    """The GN batch's 5th element carries the (Ns, k) Schur-deflation directions of the factored-out
+    coordinates: k=1 for number only, k=2 for both (number + temperature); None when both bools off."""
+    torch.set_default_dtype(torch.float64)
+    Ns = 32
+    y = torch.linspace(0.05, 6.0, Ns)
+    p, rho_s = _eta_particle(Ns=Ns)
+    g_t = p.fit_quantity(rho_s, y).reshape(-1).detach() * 1.1
+    w = torch.ones(Ns)
+
+    def batch(**over):
+        return _stepper(p, MockBath(const=0.0), **over)._eta_batch(rho_s, [y], [g_t], [w])[0]
+
+    num = batch(factor_number=True, factor_temperature=False)
+    assert len(num) == 5 and tuple(num[4].shape) == (Ns, 1)  # number direction only
+
+    both = batch(factor_number=True, factor_temperature=True)
+    assert tuple(both[4].shape) == (Ns, 2)  # number + temperature directions
+
+    off = batch(factor_number=False, factor_temperature=False)
+    assert off[4] is None  # trick off -> no deflation

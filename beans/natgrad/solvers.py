@@ -84,13 +84,31 @@ class _SpectralSolver:
         self._rhs = None  # weighted residual rhs = -(sw*r)
         self._op = None
 
-    def _weighted_J_rhs(self, op, r, weights, chunk_size):
-        """Assemble J (Ns, Np) and rhs = -r, both sqrt(weight)-scaled when weights are given."""
+    def _weighted_J_rhs(self, op, r, weights, chunk_size, deflate=None):
+        """Assemble J (Ns, Np) and rhs = -r, both sqrt(weight)-scaled when weights are given.
+
+        deflate (Ns,) or (Ns, k): rank-k Schur deflation of the W-metric directions (columns) out of
+        rhs AND every column of J, so the returned system solves on their orthogonal complement -- the
+        factored-out coordinates are removed from the shape GN and resolved separately by the exact 1-D
+        solves. In whitened space this is the exact reduction of the joint min ||[U|J_s] d - r||^2_W to
+        min ||P(J_s d_s - r)||^2_W."""
         J = op.assemble(chunk_size=chunk_size)  # (Ns, Np)
         if weights is not None:
             sw = weights.sqrt()
-            return sw[:, None] * J, -(sw * r)
-        return J, -r
+            J, rhs = sw[:, None] * J, -(sw * r)
+            U = sw[:, None] * deflate if deflate is not None else None
+        else:
+            J, rhs, U = J, -r, deflate
+        if U is not None:  # project span(U) out of rhs and each column of J (whitened Euclidean)
+            if U.ndim == 1:
+                U = U.unsqueeze(-1)
+            # pinv of the small (k x k) Gram is rank-safe: collinear/degenerate deflate directions
+            # collapse cleanly (a zero column projects nothing; a near-collinear pair keeps its span)
+            Ut = U.transpose(-2, -1)
+            Ginv = torch.linalg.pinv(Ut @ U)
+            rhs = rhs - U @ (Ginv @ (Ut @ rhs))
+            J = J - U @ (Ginv @ (Ut @ J))
+        return J, rhs
 
     def _record_diagnostics(self, rank_ceiling):
         self.sigma_max, self.sigma_min, self.n_truncated = _diagnostics(
@@ -129,8 +147,8 @@ class AssembledSVDSolver(_SpectralSolver):
     Avoids forming J^T J / J J^T, so the spectrum is resolved without squaring the condition number.
     """
 
-    def factorize(self, op, r, weights=None, chunk_size=None):
-        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size)
+    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None):
+        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate)
         U, S, Vh = torch.linalg.svd(J, full_matrices=False)  # S descending
         inv, keep = _filtered_inverse(S * S, self.rcond, self.diag_shift, self.rtol_smooth)
         self._J, self._rhs, self._op = J, rhs, op
@@ -150,8 +168,8 @@ class TruncatedSVDSolver(_SpectralSolver):
     above rcond, else truncation changes the update.
     """
 
-    def factorize(self, op, r, weights=None, chunk_size=None):
-        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size)
+    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None):
+        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate)
         q = min((self.k or min(J.shape)) + 5, min(J.shape))  # +5 oversampling for accuracy
         U, S, V = torch.svd_lowrank(
             J, q=q, niter=self.power_iterations
@@ -173,8 +191,8 @@ class GramEighSolver(_SpectralSolver):
     Squares the condition number kappa(J)^2 vs AssembledSVDSolver.
     """
 
-    def factorize(self, op, r, weights=None, chunk_size=None):
-        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size)
+    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None):
+        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate)
         K = J @ J.T
         evals, evecs = torch.linalg.eigh(K)  # ascending
         evals = evals.clamp_min(0)
@@ -196,8 +214,8 @@ class NaiveEighSolver(_SpectralSolver):
     Cheap when Np << Ns; squares kappa(J)^2 like GramEighSolver.
     """
 
-    def factorize(self, op, r, weights=None, chunk_size=None):
-        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size)
+    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None):
+        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate)
         S = J.T @ J  # (Np, Np)
         if self.eps1:  # scale-invariant shift S + diag(eps1*diag(S)), on top of diag_shift
             S = S + torch.diag(self.eps1 * S.diagonal())

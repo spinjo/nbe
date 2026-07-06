@@ -48,8 +48,7 @@ class Phi4SingleExperiment(BaseExperiment):
         self.logx0 = float(self.cfg.evolution.logx_min)
         self.logx_max = float(self.cfg.evolution.logx_max)
 
-        self.march_logx, self.march_val, self.march_iters = [], [], []
-        self.march_converged, self.march_n, self.march_n_eq = [], [], []
+        self.march_logx = []
         self.march_history = []  # per-Picard-iteration records (iteration-wise stepping plots)
         self.march_steps = []  # one scalar-summary record per committed x-step (step-wise plots)
         self.eval_x, self.xdependence = [], {}
@@ -141,12 +140,7 @@ class Phi4SingleExperiment(BaseExperiment):
             n = particle.get_number_density().mean().item()
             n_eq = particle.equilibrium_partner.get_number_density().mean().item()
             self.march_logx.append(logx_new)
-            self.march_val.append(last["val"])
-            self.march_iters.append(last["iters"])
-            self.march_converged.append(last["converged"])
             self.march_history.append(last.get("history", []))
-            self.march_n.append(n)
-            self.march_n_eq.append(n_eq)
             self.march_steps.append(
                 {
                     "x": math.exp(logx_new),
@@ -160,20 +154,33 @@ class Phi4SingleExperiment(BaseExperiment):
                     "snr": last.get("snr"),
                     "n_over_n0": n / self.n_start,
                     "n_over_neq": n / n_eq,  # the freeze-out relic (physics result)
+                    "eta_diag": last.get("eta_diag"),
                 }
             )
             cfl = f", cfl={last['cfl']:.1%}" if last.get("cfl") is not None else ""
+            ed = last.get("eta_diag")
+            beta = f", dbeta={ed['dbeta']:+.2e}" if ed is not None and ed.get("dbeta") else ""
+            eta = (
+                f", dcorr={ed['dcorr']:+.2e}{beta}, res_frac={ed['res_frac']:+.2f}, "
+                f"res_n={ed['res_n']:+.1e}, res_E={ed['res_E']:+.1e}"
+                if ed is not None
+                else ""
+            )
             # n/n0: number conservation (== 1 when the solve is good, the elastic collision is n-exact);
             # n/n_eq: the freeze-out relic; mse: normalized solve loss (1 = residual at the noise scale)
             msg = (
                 f"logx={logx_new:.3f}: {last['iters']} iters [{last['flag']}], "
-                f"n={n:.3e}, n/n0={n / self.n_start:.3f}, n/n_eq={n / n_eq:.3f}{cfl}, "
-                f"mse={last['mse']:.3g}"
+                f"n/n0={n / self.n_start:.3f}, n/n_eq={n / n_eq:.3f}{cfl}, "
+                f"mse={last['mse']:.3g}{eta}"
             )
             if last["converged"]:
                 LOGGER.info(msg)
+            elif last.get("rolled_back"):
+                LOGGER.warning(
+                    msg + " -- step HELD (Picard non-contractive; rolled back to last good state)"
+                )
             else:
-                LOGGER.warning(msg + " -- step REJECTED (dlogx too large?)")
+                LOGGER.info(msg + " -- committed at dlogx floor (err2 > tol)")
         LOGGER.info(f"Finished marching {len(self.march_logx)} steps")
 
     def _init_metrics(self):

@@ -157,8 +157,12 @@ class NeffNoMixingExperiment(BaseExperiment):
             )
             if last["converged"]:
                 LOGGER.info(msg)
+            elif last.get("rolled_back"):
+                LOGGER.warning(
+                    msg + " -- step HELD (Picard non-contractive; rolled back to last good state)"
+                )
             else:
-                LOGGER.warning(msg + " -- step REJECTED (dlogx too large?)")
+                LOGGER.info(msg + " -- committed at dlogx floor (err2 > tol)")
         LOGGER.info(f"Finished marching {len(self.march_logx)} steps")
 
     def _init_metrics(self):

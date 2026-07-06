@@ -21,8 +21,6 @@ def make_scheme(cfg):
     Implicit (Picard fixed point per step): implicit_euler | crank_nicolson | bdf2.
     Explicit (1 collision + 1 GN step per x-step): explicit_euler | ab2."""
     integrator = cfg.evolution.integrator
-    if integrator == "euler":  # renamed 2026-07 when the explicit schemes landed
-        raise ValueError("integrator 'euler' was renamed to 'implicit_euler'")
     if integrator == "implicit_euler":
         return ImplicitEuler()
     if integrator == "crank_nicolson":
@@ -79,6 +77,7 @@ def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, ip=None):
     c = cfg.collision
     ev = cfg.evolution
     en = ev.get("error_norm", {})
+    tel = cfg.get("telemetry", {})
     gated = ev.step_control == "pi"
     tol = ev.pi.tol if gated else None
     return ODEStepper(
@@ -90,7 +89,6 @@ def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, ip=None):
         batchsize=cfg.training.batchsize,
         nsamples=c.nsamples,
         accumulate=c.get("accumulate", 1),
-        stall_reject=cfg.picard.get("stall_reject", False),
         n_tol=cfg.picard.get("n_tol", None),
         max_iters=cfg.picard.max_iters,
         chi2_acc=cfg.picard.chi2_acc,
@@ -99,11 +97,16 @@ def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, ip=None):
         div_factor=cfg.picard.get("div_factor", 5.0),
         snr_min=cfg.picard.snr_min,
         weight_rel_floor=c.weight_rel_floor,
+        factor_number=cfg.training.get("factor_number", True),
+        factor_temperature=cfg.training.get("factor_temperature", True),
+        recenter_logits=cfg.training.get("recenter_logits", False),
         tol=tol,
         atol=en.get("atol", 1e-6),
         rtol=en.get("rtol", 1e-3),
         c_mc=en.get("c_mc", 1.0),
         cfl_guard=ev.get("cfl_guard", None),
+        telemetry=tel.get("enabled", False),
+        telemetry_stride=tel.get("stride", 0),
         ip=ip,
     )
 
@@ -134,11 +137,29 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0):
             dlogx = controller.on_reject(shrink=float(ev.shrink), floor=dlogx_min)
             attempt += 1
             LOGGER.info(f"  retry {attempt}/{max_retries} at dlogx={dlogx:.3g} ({last['flag']})")
+        # A step whose retry budget / step floor is exhausted still commits (t advances) -- but only if
+        # the Picard solve produced a USABLE iterate. flag in {healthy, noop} with cfl within the guard
+        # left theta at a converged fit that merely missed the err2 accuracy tol (commit, coarser than
+        # desired -- the common floor-bound case). We roll back and hold the last good state instead when
+        # the terminal iterate is NOT usable: flag in {stall, cap} is a non-contractive Picard iterate
+        # that can be an O(1e6) invariant blow-up, and a cfl beyond the guard is a runaway jump (the same
+        # jumps the guard rejects mid-retry, here about to be force-committed at the floor and collapse a
+        # conserved moment). Holding is a benign no-op; committing either poisons the trajectory and every
+        # downstream FSAL/BDF2 history carry.
+        cfl_guard = ev.get("cfl_guard", None)
+        cfl_runaway = (
+            cfl_guard is not None and last.get("cfl") is not None and last["cfl"] > float(cfl_guard)
+        )
+        rolled_back = last["flag"] in ("stall", "cap") or cfl_runaway
+        if rolled_back:
+            trajectory.restore_nearest(logx, rho0)
         trajectory.snapshot(logx_new)
-        if last.get("node") is not None:  # FSAL: refresh the old node only on commit
-            node = last["node"]
-        if last.get("solution_carry") is not None:  # BDF2: g_n becomes next step's g_{n-1}
-            old_solution = last["solution_carry"]
+        if not rolled_back:  # refresh the history carries only from a usable iterate
+            if last.get("node") is not None:  # FSAL old node (CN / AB2)
+                node = last["node"]
+            if last.get("solution_carry") is not None:  # BDF2: g_n becomes next step's g_{n-1}
+                old_solution = last["solution_carry"]
+        last["rolled_back"] = rolled_back  # let the caller log commit-at-floor vs held distinctly
         dlogx_prev = logx_new - logx
         yield logx_new, logx_new - logx, last, attempt
         logx = logx_new

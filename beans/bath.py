@@ -98,8 +98,8 @@ class Bath:
 
     def _reduce_mc(self, delta):
         """Per-outer-sample inner-MC mean and standard error of `delta` (Ns, n_local), combined
-        across ranks. world_size==1 takes the original two-pass path (byte-identical); world_size>1
-        all-reduces the summary stats (s1, s2, count) and forms the pooled mean/variance."""
+        across ranks. world_size==1 uses the direct two-pass mean/variance; world_size>1 all-reduces
+        the summary stats (s1, s2, count) and forms the pooled mean/variance."""
         n_local = delta.shape[-1]
         n_total = n_local * get_world_size()
         if get_world_size() == 1:
@@ -109,6 +109,41 @@ class Bath:
             s1 = delta.sum(dim=-1)
             s2 = delta.square().sum(dim=-1)
             stats = all_reduce_sum_(torch.stack([s1, s2]))  # one collective for both moments
+            S1, S2 = stats[0], stats[1]
+            mean = S1 / n_total
+            var = (S2 - S1 * S1 / n_total) / (n_total - 1)
+        std = (var.clamp(min=self.tiny) / n_total).sqrt().clamp(min=self.eps)
+        return mean, std
+
+    @staticmethod
+    def _chunk_stats(raw):
+        # one chunk's (mean, M2, count) via torch's own two-pass var -- numerically stable per chunk,
+        # not yet combined across chunks.
+        n = raw.shape[-1]
+        return raw.mean(dim=-1), raw.var(dim=-1, correction=0) * n, n
+
+    @staticmethod
+    def _combine_stats(a, b):
+        # Chan et al. parallel variance combination: merges two (mean, M2, count) summaries exactly
+        # as if computed from the pooled data, without ever materializing that pooled data.
+        mean_a, m2_a, n_a = a
+        mean_b, m2_b, n_b = b
+        n = n_a + n_b
+        delta = mean_b - mean_a
+        mean = mean_a + delta * n_b / n
+        m2 = m2_a + m2_b + delta**2 * n_a * n_b / n
+        return mean, m2, n
+
+    def _reduce_mc_stats(self, mean, m2, n_local):
+        """Like `_reduce_mc`, but takes an already-combined local (mean, M2, count) summary instead
+        of a raw tensor -- lets a caller fold arbitrarily many chunks via `_combine_stats` at O(1)
+        memory instead of concatenating every chunk before reducing once."""
+        n_total = n_local * get_world_size()
+        if get_world_size() == 1:
+            var = m2 / (n_local - 1)
+        else:
+            s1, s2 = mean * n_local, m2 + mean * mean * n_local
+            stats = all_reduce_sum_(torch.stack([s1, s2]))
             S1, S2 = stats[0], stats[1]
             mean = S1 / n_total
             var = (S2 - S1 * S1 / n_total) / (n_total - 1)
@@ -141,34 +176,69 @@ class Bath:
 
         if accumulate == 1:
             c_over_h, std = self._reduce_mc(chunk())
-        else:  # reduce the full k*nsamples list at once: identical to a single nsamples*k draw
-            chunks = [chunk() for _ in range(accumulate)]
-            c_over_h, std = self._reduce_mc(torch.cat(chunks, dim=-1))
+        else:
+            # fold chunks via Chan et al.'s stable parallel-variance combination instead of
+            # concatenating every raw chunk first -- bounds memory to a single chunk regardless of
+            # how large `accumulate` grows (see get_collision_breakdown, same pattern).
+            stats = None
+            for _ in range(accumulate):
+                new_stats = self._chunk_stats(chunk())
+                stats = new_stats if stats is None else self._combine_stats(stats, new_stats)
+            c_over_h, std = self._reduce_mc_stats(*stats)
 
         y2 = y1.squeeze(-1) ** 2
         return CollisionStepTerm(step_term=y2 * c_over_h, std=y2 * std, c_over_h=c_over_h)
 
     @torch.no_grad()  # detached data; also keeps madspace off the autograd tape
-    def get_collision_breakdown(self, y1, nsamples, ip=0):
+    def get_collision_breakdown(self, y1, nsamples, ip=0, accumulate=1):
         """Per-outer-sample gain/loss/net collision rates normalized by H, with MC std (diagnostic).
-        Same machinery + B=Ns requirement as get_collision_step_term."""
+        Same machinery + B=Ns requirement as get_collision_step_term. `accumulate` (>=1) draws that
+        many independent inner-MC chunks of nsamples each (gain/loss/net drawn jointly per chunk, so
+        their per-sample identity net=gain-loss is exact) and reduces the pooled list once --
+        equivalent to a single nsamples*accumulate draw. Lets a caller reach an arbitrarily large
+        effective sample count at a fixed per-chunk memory footprint (e.g. capped at the march's own
+        collision.nsamples budget, already known to fit)."""
         y1 = y1.reshape(-1, 1)  # (Ns, 1)
         E1 = self.particles[ip].get_energy(y1)
         H = self.get_hubble().reshape(-1, 1)
         n_local = self._split_nsamples(nsamples)
-        integrand = integrand_pls = integrand_mns = 0.0
-        for proc in self.process_list_by_particle[ip]:
-            proc.collision_contribution(n_local, y1=y1)
-            integrand = integrand + proc.results["integrand"]
-            integrand_pls = integrand_pls + proc.results["integrand_pls"]  # gain (Gamma_+)
-            integrand_mns = integrand_mns + proc.results["integrand_mns"]  # loss (Gamma_-)
+        denom = 2 * E1 * H
 
-        def mean_std(integ):
-            return self._reduce_mc(integ / (2 * E1) / H)  # (Ns,), combined across ranks
+        def chunk():  # one independent inner-MC draw -> per-inner-sample net/gain/loss over H
+            integrand = integrand_pls = integrand_mns = 0.0
+            for proc in self.process_list_by_particle[ip]:
+                proc.collision_contribution(n_local, y1=y1)
+                integrand = integrand + proc.results["integrand"]
+                integrand_pls = integrand_pls + proc.results["integrand_pls"]  # gain (Gamma_+)
+                integrand_mns = integrand_mns + proc.results["integrand_mns"]  # loss (Gamma_-)
+            return integrand / denom, integrand_pls / denom, integrand_mns / denom
 
-        net, net_std = mean_std(integrand)
-        gain, gain_std = mean_std(integrand_pls)
-        loss, loss_std = mean_std(integrand_mns)
+        if accumulate == 1:
+            net_raw, pls_raw, mns_raw = chunk()
+            net, net_std = self._reduce_mc(net_raw)  # (Ns,), combined across ranks
+            gain, gain_std = self._reduce_mc(pls_raw)
+            loss, loss_std = self._reduce_mc(mns_raw)
+        else:
+            # fold chunks via Chan et al.'s stable parallel-variance combination instead of
+            # concatenating every raw chunk first -- bounds memory to a single chunk regardless of
+            # how large `accumulate` grows.
+            net_stats = pls_stats = mns_stats = None
+            for _ in range(accumulate):
+                net_raw, pls_raw, mns_raw = chunk()
+                new_stats = (
+                    self._chunk_stats(net_raw),
+                    self._chunk_stats(pls_raw),
+                    self._chunk_stats(mns_raw),
+                )
+                if net_stats is None:
+                    net_stats, pls_stats, mns_stats = new_stats
+                else:
+                    net_stats = self._combine_stats(net_stats, new_stats[0])
+                    pls_stats = self._combine_stats(pls_stats, new_stats[1])
+                    mns_stats = self._combine_stats(mns_stats, new_stats[2])
+            net, net_std = self._reduce_mc_stats(*net_stats)
+            gain, gain_std = self._reduce_mc_stats(*pls_stats)
+            loss, loss_std = self._reduce_mc_stats(*mns_stats)
         return CollisionBreakdown(
             gain=gain,
             loss=loss,
@@ -268,7 +338,7 @@ class CollisionTerm(Task):
         p1 = torch.stack([E1, *spherical_to_cartesian(y1, phi1, theta1)], dim=-1)
 
         p_rest, prob_angles_rest, E_rest = [], [], []
-        for idx, y_k in zip(i_rest, ys_rest):
+        for idx, y_k in zip(i_rest, ys_rest, strict=True):
             phi_k, theta_k, prob_angles_k = sample_spherical_angles(
                 y_k.shape, y_k.device, y_k.dtype
             )
@@ -304,12 +374,12 @@ class CollisionTerm(Task):
         p_initial = torch.stack([p1_bcast, *p_rest], dim=-2)
         p_lab = torch.cat([p_initial, p_final], dim=-2)
         valid = (det_out >= self.tiny).unsqueeze(-1).unsqueeze(-1)
-        p_lab = torch.where(valid, p_lab, 0.0)
+        p_lab.masked_fill_(~valid, 0.0)
 
         # determinant: one factor per freely-sampled incoming leg (i1 only when sampled_y1)
         factor_in = None
         for y_k, E_k, log_prob_k, prob_angles_k in zip(
-            ys_rest, E_rest, log_prob_rest, prob_angles_rest
+            ys_rest, E_rest, log_prob_rest, prob_angles_rest, strict=True
         ):
             diff_k = y_k**2 / ((2 * math.pi) ** 3 * 2 * E_k)
             prob_k = log_prob_k.exp() * prob_angles_k
@@ -329,7 +399,7 @@ class CollisionTerm(Task):
 
         ys = p[..., 1:].square().sum(dim=-1).clamp(min=self.tiny).sqrt()
         ys = ys.clamp(min=self.eps).unbind(dim=-1)
-        fs = [self.particles[idx].get_f(y) for idx, y in zip(idxs, ys)]
+        fs = [self.particles[idx].get_f(y) for idx, y in zip(idxs, ys, strict=True)]
         f_in, f_out = fs[:n_in], fs[n_in:]
 
         def fold(factors):
@@ -342,10 +412,13 @@ class CollisionTerm(Task):
             1 + self.particles[idxs[n_in + j]].sign * f_out[j] for j in range(len(f_out))
         ]
         blocked_in = [1 + self.particles[idxs[j]].sign * f_in[j] for j in range(len(f_in))]
-        Lambda_pls = fold(f_in + blocked_out)
-        Lambda_mns = fold(f_out + blocked_in)
+        # df1/dt = gain - loss for the observed incoming leg 1:
+        #   gain = f_out * (1 +- f_in)  = f3 f4 (1+f1)(1+f2)  (reverse process repopulates leg 1)
+        #   loss = f_in  * (1 +- f_out) = f1 f2 (1+f3)(1+f4)  (forward process depletes leg 1)
+        Lambda_pls = fold(f_out + blocked_in)  # gain
+        Lambda_mns = fold(f_in + blocked_out)  # loss
 
-        Lambda = Lambda_pls - Lambda_mns
+        Lambda = Lambda_pls - Lambda_mns  # = gain - loss = +df/dt
         return Lambda, Lambda_pls, Lambda_mns
 
     def get_amplitude(self, p):
@@ -360,10 +433,11 @@ class CollisionTerm(Task):
         p_list, det_madspace = self.mapping.map_forward(inputs)
 
         p = torch.stack(p_list, dim=-2)
-        det = det_madspace.clone()
 
         # extreme e_cm yields unphysical nonzero values; zero them
-        det = torch.where(torch.isfinite(det), det, torch.zeros_like(det))
+        det = torch.where(
+            torch.isfinite(det_madspace), det_madspace, torch.zeros_like(det_madspace)
+        )
 
         if on_cuda:
             current.synchronize()

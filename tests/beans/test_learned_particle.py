@@ -164,3 +164,44 @@ def test_num_rho_positive_still_builds_net():
     assert samples.shape == (1, 128)
     assert (samples > 0).all()
     assert torch.isfinite(log_probs).all()
+
+
+def test_energy_shift():
+    """apply_energy_shift(b) applies the exp(-b*E) energy reweight as an EXACT mixture reparametrization
+    (folded into generator_params, not a separate buffer factor): b>0 lowers the mean energy per
+    particle, and every observable sees it consistently -- forward (fit_quantity) == y^2*get_f both
+    before and after, and the closed-form energy density stays valid on the reweighted params."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+
+    p = LearnedParticle(
+        num_rho=0,
+        mass=1.0,
+        is_boson=True,
+        temperature=1.0,
+        dofs=1,
+        generator_kwargs=dict(n_dist=8, **GEN_KWARGS),
+    )
+    rho = torch.zeros(4, 0)
+    p.set_logx(0.0)
+    p.prepare(rho)
+
+    with torch.no_grad():
+        n0 = float(p.get_number_density().mean())
+        e0 = float(p.get_energy_density().mean())
+    y = torch.linspace(0.1, 8, 20).unsqueeze(0).expand(4, -1)
+
+    def assert_forward_matches_get_f():  # forward (fit_quantity) == y^2 * get_f
+        fq = p.fit_quantity(rho, y)[0]
+        gf = (y**2 * p.get_f(y))[0]
+        assert torch.allclose(fq, gf, rtol=1e-10, atol=1e-12)
+
+    assert_forward_matches_get_f()
+
+    # a positive reweight downweights high energy -> mean energy per particle drops; consistency holds
+    p.apply_energy_shift(0.3)
+    p.prepare(rho)  # refresh the cached state from the reparametrized params
+    with torch.no_grad():
+        ebar = float(p.get_energy_density().mean()) / float(p.get_number_density().mean())
+    assert ebar < e0 / n0
+    assert_forward_matches_get_f()

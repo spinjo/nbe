@@ -9,6 +9,16 @@ validate_interval: 100
 es_patience: 10
 es_min_delta: 0.0            # min relative val improvement to reset ES patience
 
+# factor_number / factor_temperature: the "factor out the collision-unconstrained moments" preconditioner
+# for the x-march. Each enabled coordinate is deflated from the shape Gauss-Newton solve and pinned by an
+# exact 1-D solve at the post-step state (no stale weights, no shape/scale double-update).
+#   factor_number      = pin n via the corr scale
+#   factor_temperature = pin <E> via the exp(-beta*E) energy reweight (boson only)
+# Both on -> rank-2 deflation (pin n AND <E>); the two decouple (mean energy per particle depends only on
+# the reweight, number only on the scale). Both off -> raw shape GN.
+factor_number: true
+factor_temperature: true
+
 weight_decay: 0
 clip_grad_norm: null
 

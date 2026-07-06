@@ -30,7 +30,12 @@ class ParticleState:
 class _DirectParams(Module):
     """One (out,) Parameter broadcast over the (Ns,) rho batch; forward has no rho dependence."""
 
-    def __init__(self, num_params: int, init_scale: float, learn_eta: bool = False):
+    def __init__(
+        self,
+        num_params: int,
+        init_scale: float,
+        learn_eta: bool = False,
+    ):
         super().__init__()
         assert num_params > 0, "num_params must be positive"
         params = init_scale * torch.randn(num_params)
@@ -52,15 +57,25 @@ class _DirectParams(Module):
             raise RuntimeError("shift_eta_channel needs learn_eta=True (no eta-correction channel)")
         self.generator_params[0] += delta
 
+    @torch.no_grad()
+    def recenter_logits(self):
+        # gauge-fix the mixture softmax zero mode: subtract the mean logit (log_softmax is shift-
+        # invariant, so the density and every moment are bitwise unchanged) to stop the common logit
+        # mode from drifting into the exp-clamp over a long march. Channel-0 of each (logit,rate,conc)
+        # triple, offset by the leading eta-correction channel when present.
+        off = 1 if self.learn_eta else 0
+        logits = self.generator_params[off::3]
+        logits.sub_(logits.mean())
 
-def _rejection_sample(nsamples, propose):
+
+def _rejection_sample(nsamples, propose, max_rounds=200):
     samples, accept = propose()
     batchsize = samples.shape[0]
     device, dtype = samples.device, samples.dtype
     result = torch.empty(batchsize, nsamples + 1, device=device, dtype=dtype)
     counts = torch.zeros(batchsize, dtype=torch.long, device=device)
 
-    while True:
+    for _ in range(max_rounds):
         cumcount = accept.long().cumsum(dim=-1) - 1
         abs_pos = counts.unsqueeze(-1) + cumcount
         valid = accept & (abs_pos < nsamples)
@@ -70,6 +85,13 @@ def _rejection_sample(nsamples, propose):
         if counts.min().item() >= nsamples:
             break
         samples, accept = propose()
+    else:
+        stuck = (counts < nsamples).nonzero(as_tuple=True)[0].tolist()
+        raise RuntimeError(
+            f"_rejection_sample: {len(stuck)}/{batchsize} rows still short of {nsamples} samples "
+            f"after {max_rounds} rounds (rows {stuck[:10]}{'...' if len(stuck) > 10 else ''}); "
+            "acceptance probability is ~0 for these rows -- likely NaN/degenerate proposal params."
+        )
 
     return result[:, :nsamples]
 
@@ -199,7 +221,9 @@ class LearnedParticle(AbstractParticle):
         out_channels = 1 + inner_generator.num_params  # +1 eta-correction channel
         if num_rho == 0 and not self.force_mlp:
             self.net = _DirectParams(
-                inner_generator.num_params, generator_init_scale, learn_eta=True
+                inner_generator.num_params,
+                generator_init_scale,
+                learn_eta=True,
             )
         elif self.force_mlp:
             self.net = net(in_channels=0, out_channels=out_channels)
@@ -240,7 +264,9 @@ class LearnedParticle(AbstractParticle):
 
         theta enters only via module params (functional_call substitutes them); net must stay
         per-sample-safe (no BatchNorm / dim-0 reductions); batched = vmap. eta is trained via the
-        correction channel, eta_bare = eta_equi*exp(corr)."""
+        correction channel, eta_bare = eta_equi*exp(corr). The energy reweight exp(-b*E) that pins the
+        temperature lives in the generator params (apply_energy_shift), so forward needs no extra
+        factor -- it is already baked into the mixture shape."""
         gen_params, eta_log_corr = self._split_params(self.net(rho.unsqueeze(0)).squeeze(0))
         eta_bare = self._eta_bare(eta_equi, eta_log_corr)
         f_bare = self._f_bare(gen_params, mass_T, eta_bare, y)
@@ -296,6 +322,30 @@ class LearnedParticle(AbstractParticle):
                 "(supported by the direct-params net; extend the net's output-0 bias for MLPs)"
             )
         shift(delta)
+
+    @torch.no_grad()
+    def recenter_logits(self):
+        # gauge-fix the mixture softmax zero mode (no-op on the forward output); direct-params net
+        # only -- MLP heads lack a fixed logit layout, so this silently no-ops there.
+        fn = getattr(self.net, "recenter_logits", None)
+        if fn is not None:
+            fn()
+
+    @torch.no_grad()
+    def apply_energy_shift(self, b: float):
+        # Cool/heat by the exact exp(-beta*E) energy reweight (b = beta*T) as a REPARAMETRIZATION of the
+        # mixture (generator.reweight: rate+=b, log-weights shifted, conc fixed), so sample/log_prob/
+        # moments all see it consistently. b>0 cools. The overall normalization shift is left to the
+        # number/scale pin (corr); the number-neutral kinetic shape is what changes, so the temperature
+        # pin uses this as its DOF. Direct-params net only (needs the raw generator_params buffer).
+        gp = getattr(self.net, "generator_params", None)
+        if gp is None:
+            raise NotImplementedError(
+                f"energy reweight reparametrization needs net.generator_params; "
+                f"{type(self.net).__name__} lacks it (direct-params net only)"
+            )
+        off = 1 if getattr(self.net, "learn_eta", False) else 0  # skip the leading eta channel
+        gp[off:] = self.generator.reweight(gp[off:], b)
 
     def prepare(self, rho: torch.Tensor):
         self.equilibrium_partner.prepare(rho)
@@ -356,7 +406,8 @@ class LearnedParticle(AbstractParticle):
         return out
 
     def _physical_moment(self, g_func: callable):
-        # E_p_bare[g*w] with w = 1/(1+f_bare); converts bare-measure moments to physical-f (w==1 boson)
+        # E_p_bare[g*w] with w = 1/(1+f_bare); converts bare-measure moments to physical-f (w==1 boson).
+        # The energy reweight, when applied, lives in gen_params, so the mixture already carries it.
         s = self._state
         if self.is_boson:
             return self.generator.general_moment(s.gen_params, g_func, s.mass_T)
@@ -368,7 +419,7 @@ class LearnedParticle(AbstractParticle):
 
     def _y2_moment(self):
         s = self._state
-        if self.is_boson:
+        if self.is_boson:  # the energy reweight is baked into gen_params -> closed form stays exact
             return self.generator.square_moment(s.gen_params, s.mass_T)
         return self._physical_moment(lambda y: y**2)
 
@@ -441,10 +492,13 @@ class LearnedParticle(AbstractParticle):
         return log_prob - torch.log1p(f_bare) - norm.log()
 
     def get_f(self, y: torch.Tensor):
-        # physical occupation: boson f_bare, fermion f_bare/(1+f_bare)
+        # physical occupation: boson f_bare (the energy reweight is already in gen_params -> f_bare),
+        # fermion f_bare/(1+f_bare)
         gen_params, mass_T, eta_bare = self._state_inputs(y)
         f_bare = self._f_bare(gen_params, mass_T, eta_bare, y)
-        return f_bare if self.is_boson else f_bare / (1 + f_bare)
+        if not self.is_boson:
+            return f_bare / (1 + f_bare)
+        return f_bare
 
     def _get_eta_density_bare(self):
         return self._state.eta_bare
@@ -514,8 +568,7 @@ class EquilibriumParticle(AbstractParticle):
     def _solve_thermal_mass(self, max_iters: int = 50, omega: float = 0.5, tol: float = 1e-12):
         """Self-consistent m^2 = m_vac^2 + Pi(eta_eq(m)) by damped fixed-point on the EXACT analytic
         eta_eq(m). A robust contraction (eta_eq varies slowly, the sqrt damps the feedback) -> a few
-        iterations, decoupled from the network. This is Fix A: the equilibrium thermal mass is a
-        property of the equilibrium state, so solve it here once rather than lagging the learned eta."""
+        iterations, decoupled from the network."""
         m_vac = self.get_mass(neglect_thermal=True)
         mass = m_vac
         for _ in range(max_iters):
@@ -714,5 +767,5 @@ class EquilibriumParticle(AbstractParticle):
             terms = torch.exp(-k * arg.unsqueeze(1))
             f = terms.sum(dim=1)
         else:
-            f = torch.sigmoid(-arg)  # f_bare = exp(-arg)
+            f = torch.sigmoid(-arg)  # Fermi-Dirac 1/(exp(arg)+1)
         return f

@@ -35,11 +35,11 @@ evolution:
  logx_min: -2.0           # march start in logx = log(m(x)/T); massless-gate baseline
  logx_max: 0.0            # march end
  dlogx: 0.2               # initial step; pi adapts it between dlogx_min and dlogx_max
- integrator: ab2          # explicit (1 collision + 1 GN step/step): ab2 (2nd) | explicit_euler (1st) -- implicit: crank_nicolson (2nd, A-stable) | implicit_euler (1st, L-stable) | bdf2 (2nd, L-stable)
+ integrator: bdf2         # implicit: crank_nicolson (2nd, A-stable) | implicit_euler (1st, L-stable) | bdf2 (2nd, L-stable) -- explicit: ab2 (2nd) | explicit_euler (1st). bdf2 (not ab2): factor-out needs the implicit Picard loop to reconcile its post-step corr/reweight; the explicit path spikes and leaks number
  step_control: pi         # pi (embedded-error adaptive; needs crank_nicolson, bdf2 or ab2) | fixed
  dlogx_min: 0.02          # dlogx floor (also the reject-and-retry floor)
- dlogx_max: 0.075         # dlogx ceiling -- the main step/accuracy lever for explicit ab2 (0.1 leaves a
-                          # ~2% n-cons tail on freeze-out, 0.075 removes it); implicit schemes tolerate 0.5
+ dlogx_max: 0.075         # dlogx ceiling. Kept at the ab2-era 0.075 (proven clean); bdf2 is L-stable and
+                          # tolerates up to ~0.5 for fewer/faster steps if accuracy is re-checked
  shrink: 0.5              # retry: shrink dlogx on a rejected step
  max_retries: 4           # retry: max reject-and-retry attempts per step
  cfl_guard: 0.03          # CFL guard: reject a step whose Fisher-Rao length (relative move of the fitted

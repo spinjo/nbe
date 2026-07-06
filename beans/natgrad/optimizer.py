@@ -107,14 +107,16 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         )
 
     @torch.no_grad()
-    def _direction(self, i, op, r, weights):
-        """Update direction (theta-pytree) plus step-control diagnostics."""
+    def _direction(self, i, op, r, weights, deflate=None):
+        """Update direction (theta-pytree) plus step-control diagnostics. deflate (Ns,) or (Ns, k):
+        W-metric directions Schur-eliminated from the GN solve (the factored-out coordinates; see
+        solvers)."""
         extra = dict.fromkeys(self._STEP_CONTROL_KEYS)
         if self.direction == "gradient":
             wr = r if weights is None else weights * r
             return op.rmatvec(-wr), extra
 
-        self.solver.factorize(op, r, weights=weights, chunk_size=self.chunk_size)
+        self.solver.factorize(op, r, weights=weights, chunk_size=self.chunk_size, deflate=deflate)
         delta_flat = self.solver.apply_pinv(self.solver.rhs)
 
         if self.step_control == "norm_constraint":
@@ -129,14 +131,18 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
     def step(self, closure, apply=True):
         """One optimization step over all particles.
 
-        closure: zero-arg, returns a per-particle list of ``(rho, y, target, weights)``; called once,
-        the line search re-evaluates only the loss. apply=False reports diagnostics (loss, solver
-        spectrum) without moving theta (step_scale is None). Returns per-particle lists keyed by
-        "loss", "step_scale", and DIAGNOSTIC_KEYS (None when a feature is off).
+        closure: zero-arg, returns a per-particle list of ``(rho, y, target, weights)`` optionally
+        extended with ``deflate`` ((Ns,) or (Ns, k) W-metric directions Schur-eliminated from the GN).
+        Called once; the line search re-evaluates only the loss.
+        apply=False reports diagnostics (loss, solver spectrum) without moving theta (step_scale is
+        None). Returns per-particle lists keyed by "loss", "step_scale", and DIAGNOSTIC_KEYS (None
+        when a feature is off).
         """
         batch = closure()
         info = {k: [] for k in ("loss", "step_scale", *self.DIAGNOSTIC_KEYS)}
-        for i, (rho, y, target, weights) in enumerate(batch):
+        for i, item in enumerate(batch):
+            rho, y, target, weights = item[:4]
+            deflate = item[4] if len(item) > 4 else None
             op = self._build_op(i, rho, y)
             p_hat = (
                 op.values()
@@ -144,8 +150,8 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
                 else op.value_and_jac(self.chunk_size)[0]
             )
             r = p_hat - target
-            pre = self._half_weighted_sq(r, weights).item()  # pre-update loss
-            dtheta, extra = self._direction(i, op, r, weights)
+            pre = self._half_weighted_sq(r, weights).item()
+            dtheta, extra = self._direction(i, op, r, weights, deflate)
             if not apply:  # diagnostics-only: leave theta as-is
                 step_scale = None
             elif self.step_control == "line_search":

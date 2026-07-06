@@ -122,6 +122,32 @@ class GammaMixture(Module):
         term = weights * log_kernel.clamp(max=-math.log(self.tiny)).exp() * g_val
         return (lg_weights * term).sum([-1, -2])
 
+    def reweight(self, params: torch.Tensor, b):
+        """Reparametrize the mixture to the energy-reweighted density p(z)*exp(-b*z), EXACTLY up to an
+        overall normalization (which the caller's number/scale pin absorbs). This is how the ansatz's
+        explicit exp(-b*z) factor is "multiplied into the sum": the Gamma family is closed under an
+        exponential reweighting, so component Gamma(c, r) -> Gamma(c, r+b) with its log-weight shifted
+        by c*log(r/(r+b)) and conc unchanged. Because the factor lives in the returned params,
+        sample(), log_prob() and the moments all see it CONSISTENTLY -- no separate physics-only factor
+        to keep in sync.
+
+        b>0 cools (down-weights kinetic energy), b<0 heats; for a physical exp(-beta*E) reweighting on
+        a RelativeKineticEnergyGenerator use b = beta*T (the exp(-beta*m) constant is part of the
+        absorbed normalization). Requires r+b>0 per component -- caller trust-region-guards b; floored
+        at _rate_min (a component whose rate floors is reweighted only approximately, fine in the tail).
+
+        Closure identity (verified in tests): mixture_log_prob(reweight(params,b), z) ==
+        mixture_log_prob(params, z) - b*z + const, const = logsumexp(raw_logits)-logsumexp(raw_logits')
+        (exponential tilting of the Gamma family, in statistics terms)."""
+        _, conc, rate = self._unpack_params(params)  # natural, with the same clamps used everywhere
+        new_rate = (rate + b).clamp(min=self._rate_min)
+        p = params.reshape(*params.shape[:-1], self.n_dist, 3).clone()
+        p[..., 1] = (
+            new_rate / self.rate_mean
+        ).log() / self.rate_std  # invert rate = exp(p*std)*mean
+        p[..., 0] = p[..., 0] + conc * (rate / new_rate).log()  # log-weight shift c*log(r/(r+b))
+        return p.reshape(params.shape)
+
     def _sample(self, log_weights, conc, rate, nsamples: int):
         mix = D.Categorical(logits=log_weights, validate_args=False)
         idx = mix.sample((nsamples,)).transpose(0, 1)
@@ -215,6 +241,11 @@ class RelativeKineticEnergyGenerator(Module):
     def sample(self, params: torch.Tensor, mass_T: torch.Tensor, nsamples: int):
         kin_T = self.generator.sample(params, nsamples)
         return self._y_from_kin_T(kin_T, self._align_mass_T(mass_T, kin_T))
+
+    def reweight(self, params: torch.Tensor, b):
+        # exp(-beta*E) reweighting as an exact mixture reparametrization in kin/T space (z=kin_T=(E-m)/T),
+        # so exp(-beta*E) = exp(-beta*m)*exp(-(beta*T)*z); b = beta*T. See GammaMixture.reweight.
+        return self.generator.reweight(params, b)
 
     def square_moment(self, params: torch.Tensor, mass_T: torch.Tensor):
         m1 = self.generator.power_moment(params, 1)
