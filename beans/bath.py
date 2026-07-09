@@ -189,6 +189,39 @@ class Bath:
         y2 = y1.squeeze(-1) ** 2
         return CollisionStepTerm(step_term=y2 * c_over_h, std=y2 * std, c_over_h=c_over_h)
 
+    @staticmethod
+    def _pareto_k(flat: torch.Tensor, tail_frac: float = 0.2):
+        """Method-of-moments generalized-Pareto shape k_hat = 0.5*(1 - mean^2/var) of the excesses
+        over the top-`tail_frac` |values| threshold (Hosking & Wallis 1987). Cheap tail-health gate:
+        <0.5 comfortable, 0.5-0.7 usable, >0.7 heavy-tailed, >=1 infinite variance."""
+        k = max(int(flat.numel() * tail_frac), 5)
+        tail = flat.abs().topk(min(k, flat.numel())).values.double()
+        excess = (tail - tail.min()).clamp(min=0)
+        m, v = excess.mean(), excess.var(correction=0)
+        if v <= 0:
+            return 0.0
+        return float(0.5 * (1.0 - m * m / v))
+
+    @torch.no_grad()
+    def get_collision_tail_diagnostics(self, y1, nsamples, ip=0):
+        """Tail heaviness of one raw inner-MC chunk, pooled across all outer points: max |share| of
+        the total |integrand|, excess kurtosis, and the generalized-Pareto k_hat of the top ~20%
+        (see _pareto_k). Diagnostic-only, never called from the production step-term path."""
+        y1 = y1.reshape(-1, 1)
+        n_local = self._split_nsamples(nsamples)
+        integrand = 0.0
+        for proc in self.process_list_by_particle[ip]:
+            proc.collision_contribution(n_local, y1=y1, breakdown=False)
+            integrand = integrand + proc.results["integrand"]
+        flat = integrand.reshape(-1).abs()
+        total = flat.sum().clamp(min=self.tiny)
+        mean, std = flat.mean(), flat.std(correction=0).clamp(min=self.tiny)
+        return {
+            "max_share": float((flat.max() / total).item()),
+            "excess_kurtosis": float((((flat - mean) / std) ** 4).mean().item() - 3.0),
+            "pareto_k": self._pareto_k(flat),
+        }
+
     @torch.no_grad()  # detached data; also keeps madspace off the autograd tape
     def get_collision_breakdown(self, y1, nsamples, ip=0, accumulate=1):
         """Per-outer-sample gain/loss/net collision rates normalized by H, with MC std (diagnostic).

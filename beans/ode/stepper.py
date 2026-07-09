@@ -56,7 +56,6 @@ class ODEStepper:
         weight_rel_floor=1e-3,
         factor_number=True,
         factor_temperature=True,
-        recenter_logits=False,
         tol=None,
         atol=1e-6,
         rtol=1e-3,
@@ -122,10 +121,6 @@ class ODEStepper:
         self._do_number = factor_number
         self._do_temperature = factor_temperature
         self._factor_out_on = factor_number or factor_temperature
-        # recenter_logits: after each shape update, gauge-fix the mixture softmax zero mode (subtract
-        # the mean logit -- a no-op on the density) so the common logit mode cannot drift into the
-        # exp-clamp over a long march. Free conditioning hygiene; direct-params net only.
-        self.recenter_logits = recenter_logits
 
         # embedded-error acceptance (CN); tol=None -> accept on the exit flag alone (Euler/fixed/adaptive)
         self.tol = tol
@@ -441,13 +436,9 @@ class ODEStepper:
 
     @torch.no_grad()
     def _apply_eta_scale(self, rho_s, ys, g_targets):
-        # Master-only post-shape-step: the exact 1-D factor-out solve, then the optional softmax-logit
-        # gauge fix. Callers gate on flag/is_master.
+        # Master-only post-shape-step: the exact 1-D factor-out solve. Callers gate on flag/is_master.
         if self._factor_out_on:
             self._factor_out_solve(rho_s, ys, g_targets)
-        if self.recenter_logits:
-            for p in self.particles:
-                p.recenter_logits()
 
     @torch.no_grad()
     def _eta_telemetry(self, rho_s, ys, g_targets):
@@ -560,36 +551,69 @@ class ODEStepper:
 
     @torch.no_grad()
     def _telemetry(self, rho_s, ys, stages, g_targets, g_minuses, old_node):
-        """Per-step conservation-invariant probes for the ConservationMonitor (M1-M4). Single primary
-        species (elastic number/energy fluxes are per-species); computed at the live prepared state.
-        `stages` are the fresh-stage CollisionStepTerm (s_n); `old_node` the FSAL list or None."""
+        """Per-step conservation-invariant probes for the ConservationMonitor, computed at the live
+        prepared state. `stages` are the fresh-stage CollisionStepTerm (s_n); `old_node` the FSAL
+        list or None.
+
+        Two scopes: species-0 (F*/inj_*; exactly 0 for same-species elastic) and joint_* (numerator
+        and denominator concatenated across every marched species before the ratio; exactly 0 for any
+        process that conserves the invariant across species). Cross-species transfer (e.g. elastic
+        A+B->A+B moving energy between species) is invisible per-species, so only the joint channels
+        probe it. No extra collision evals: reuses the caller's per-species stages/targets."""
         if not self.telemetry:
             return None
         self._telem_step += 1
+        qs = [self._sampling_density(p, ys[jj].reshape(-1)) for jj, p in enumerate(self.particles)]
+        Es = [p.get_energy(ys[jj].reshape(-1)).reshape(-1) for jj, p in enumerate(self.particles)]
+        rec = {}
+
+        # primary species-0 probes (kept for single-species-march parity / backward compat)
         j, p = 0, self.particles[0]
-        y = ys[j].reshape(-1)
-        q = self._sampling_density(p, y)
+        y, q, E = ys[j].reshape(-1), qs[j], Es[j]
         gm = g_minuses[j].reshape(-1)
-        g = gm  # density reference for <g/q> ~ int g dy ~ n (start-of-step; dn/n is O(<1%))
         s = stages[j].step_term.reshape(-1)
         t = g_targets[j].reshape(-1)
-        E = p.get_energy(y).reshape(-1)
         one = torch.ones_like(E)
-        rec = {}
         for c, h in (("n", one), ("E", E)):
-            F, se = self._ratio_flux(h, s / q, g / q)  # fresh-stage flux (true 0)
+            F, se = self._ratio_flux(h, s / q, gm / q)  # fresh-stage flux (true 0)
             rec[f"F{c}"], rec[f"F{c}_se"], rec[f"F{c}_z"] = F, se, (F / se if se > 0 else 0.0)
-            inj, ise = self._ratio_flux(h, (t - gm) / q, g / q)  # applied integrator increment
+            inj, ise = self._ratio_flux(h, (t - gm) / q, gm / q)  # applied integrator increment
             rec[f"inj_{c}"], rec[f"inj_{c}_se"] = inj, ise
         if self.scheme.needs_old_node and old_node is not None:  # multistep old-stage audit
             so = old_node[j].query(y).step_term.reshape(-1)
             for c, h in (("n", one), ("E", E)):
-                oc, ose = self._ratio_flux(h, so / q, g / q)
+                oc, ose = self._ratio_flux(h, so / q, gm / q)
                 rec[f"old_{c}"], rec[f"old_{c}_se"] = oc, ose
-        _, jack, jse = self._jackknife_ratio(t / q, g / q)  # eta-ratio jackknife bias (number)
+        _, jack, jse = self._jackknife_ratio(t / q, gm / q)  # eta-ratio jackknife bias (number)
         rec["jack_a"], rec["jack_a_se"] = jack, jse
         if self.telemetry_stride and self._telem_step % self.telemetry_stride == 0:
-            self._telemetry_strided(rho_s, p, j, y, q, g, s, E, one, rec)
+            self._telemetry_strided(rho_s, p, j, y, q, gm, s, E, one, rec)
+
+        # joint cross-species probes: per-species num/den terms concatenated (not averaged) before
+        # the ratio -- the mean-zero cancellation of an A<->B transfer only holds jointly
+        s_over_q = torch.cat(
+            [stages[jj].step_term.reshape(-1) / qs[jj] for jj in range(len(self.particles))]
+        )
+        g_over_q = torch.cat(
+            [g_minuses[jj].reshape(-1) / qs[jj] for jj in range(len(self.particles))]
+        )
+        inj_over_q = torch.cat(
+            [
+                (g_targets[jj].reshape(-1) - g_minuses[jj].reshape(-1)) / qs[jj]
+                for jj in range(len(self.particles))
+            ]
+        )
+        E_all = torch.cat(Es)
+        one_all = torch.ones_like(E_all)
+        for c, h in (("n", one_all), ("E", E_all)):
+            F, se = self._ratio_flux(h, s_over_q, g_over_q)
+            rec[f"joint_F{c}"], rec[f"joint_F{c}_se"], rec[f"joint_F{c}_z"] = (
+                F,
+                se,
+                (F / se if se > 0 else 0.0),
+            )
+            inj, ise = self._ratio_flux(h, inj_over_q, g_over_q)
+            rec[f"joint_inj_{c}"], rec[f"joint_inj_{c}_se"] = inj, ise
         return rec
 
     @torch.no_grad()

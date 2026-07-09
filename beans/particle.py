@@ -57,16 +57,6 @@ class _DirectParams(Module):
             raise RuntimeError("shift_eta_channel needs learn_eta=True (no eta-correction channel)")
         self.generator_params[0] += delta
 
-    @torch.no_grad()
-    def recenter_logits(self):
-        # gauge-fix the mixture softmax zero mode: subtract the mean logit (log_softmax is shift-
-        # invariant, so the density and every moment are bitwise unchanged) to stop the common logit
-        # mode from drifting into the exp-clamp over a long march. Channel-0 of each (logit,rate,conc)
-        # triple, offset by the leading eta-correction channel when present.
-        off = 1 if self.learn_eta else 0
-        logits = self.generator_params[off::3]
-        logits.sub_(logits.mean())
-
 
 def _rejection_sample(nsamples, propose, max_rounds=200):
     samples, accept = propose()
@@ -322,14 +312,6 @@ class LearnedParticle(AbstractParticle):
                 "(supported by the direct-params net; extend the net's output-0 bias for MLPs)"
             )
         shift(delta)
-
-    @torch.no_grad()
-    def recenter_logits(self):
-        # gauge-fix the mixture softmax zero mode (no-op on the forward output); direct-params net
-        # only -- MLP heads lack a fixed logit layout, so this silently no-ops there.
-        fn = getattr(self.net, "recenter_logits", None)
-        if fn is not None:
-            fn()
 
     @torch.no_grad()
     def apply_energy_shift(self, b: float):

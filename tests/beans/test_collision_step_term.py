@@ -219,3 +219,39 @@ def test_breakdown_detailed_balance():
     assert (bd.gain > 0).all() and (bd.loss > 0).all()
     torch.testing.assert_close(bd.gain, bd.loss, rtol=1e-3, atol=0)  # detailed balance
     assert bd.net.abs().max() < 1e-3 * bd.gain.max()  # net = gain - loss is the small residual
+
+
+def test_tail_diagnostics_shape_and_ranges():
+    """get_collision_tail_diagnostics returns finite, sane-range diagnostics and never mutates the
+    production step-term path (called independently, same MockBath instance)."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    ns, nsamples = 8, 2000
+
+    p = _learned_particle()
+    bath = _MockBath([p], collision_cls=_PosLambdaCollision)
+    p.prepare(torch.zeros(ns, p.num_rho))
+    y1, _ = p.sample(1)
+
+    diag = bath.get_collision_tail_diagnostics(y1, nsamples)
+    assert set(diag) == {"max_share", "excess_kurtosis", "pareto_k"}
+    for v in diag.values():
+        assert math.isfinite(v)
+    assert 0.0 < diag["max_share"] <= 1.0
+    assert diag["excess_kurtosis"] > -3.0  # kurtosis of any real distribution is >= -2 in practice
+
+    out = bath.get_collision_step_term(y1, nsamples)  # unaffected by the diagnostic call above
+    assert torch.isfinite(out.step_term).all()
+
+
+def test_pareto_k_light_tail_vs_heavy_tail():
+    """A uniform (bounded, light-tailed) sample gets a small/negative k_hat; a heavy-tailed sample
+    (few dominant outliers) gets a much larger one -- the ordering the PSIS gate relies on."""
+    torch.manual_seed(0)
+    light = torch.rand(5000)  # bounded support -> negative shape
+    heavy = torch.distributions.Pareto(1.0, 1.5).sample((5000,))  # genuinely heavy-tailed
+
+    k_light = Bath._pareto_k(light)
+    k_heavy = Bath._pareto_k(heavy)
+    assert k_light < 0.3
+    assert k_heavy > k_light + 0.3

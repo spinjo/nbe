@@ -48,6 +48,8 @@ def plotter(cfg, plot_path, plot_dict):
         _plot_setpoints(plot_path, plot_dict)
     if plot_dict.get("eval_x"):
         _plot_xdependence(plot_path, plot_dict)
+        if plot_dict.get("multi"):
+            _plot_thermalization(plot_path, plot_dict)
 
 
 def _plot_pretraining(plot_path, plot_dict):
@@ -101,33 +103,74 @@ _STEP_ITER_METRICS = [
 def _plot_stepping(cfg, plot_path, plot_dict):
     with PdfPages(f"{plot_path}/stepping.pdf") as file:
         _plot_step_summary(cfg, file, plot_dict)
+        _plot_totals_summary(file, plot_dict)
         _plot_step_iterations(file, plot_dict)
 
 
+# aggregate (summed-over-species) conservation: only the sum holds under species-changing processes
+# (model.processes=all); the per-species n/n0 in _STEP_SUMMARY is the tighter meter for self/elastic
+_TOTALS_SUMMARY = [
+    ("n_total_over_n0", r"$\sum_i n_i / \sum_i n_i(x_0)$ (total number)", 1.0),
+    ("e_total_over_e0", r"$\sum_i \rho_i / \sum_i \rho_i(x_0)$ (total energy)", 1.0),
+]
+
+
+def _plot_totals_summary(file, plot_dict):
+    totals = plot_dict.get("march_totals") or []
+    if not totals:
+        return
+    for key, label, hline in _TOTALS_SUMMARY:
+        pts = [(s["x"], s[key]) for s in totals if s.get(key) is not None]
+        if not pts:
+            continue
+        fig, ax = plt.subplots()
+        ax.set_xscale("log")
+        ax.plot([x for x, _ in pts], [v for _, v in pts], "-o", ms=3, color="C0")
+        if hline is not None:
+            ax.axhline(float(hline), color="k", ls="--", lw=0.5)
+        ax.set_xlabel(r"$x$ (freeze-out clock)")
+        ax.set_ylabel(label)
+        fig.savefig(file, format="pdf", bbox_inches="tight")
+        plt.close()
+
+
 def _plot_step_summary(cfg, file, plot_dict):
-    # one page per metric, one point per committed x-step (x-axis = x, the freeze-out clock)
+    # one page per metric, one point per committed x-step (x-axis = x, the freeze-out clock).
+    # phi4_n: march_steps is a list of per-species step lists -- one colored line per species.
     steps = plot_dict.get("march_steps") or []
-    if not steps:
+    multi = plot_dict.get("multi", False)
+    species = steps if multi else [steps]
+    if not any(species):
         return
     guard = cfg.evolution.get("cfl_guard", None)
+    cmap = plt.get_cmap("tab10")
     for key, label, logy, hline in _STEP_SUMMARY:
-        pts = [(s["x"], s[key]) for s in steps if s.get(key) is not None]
-        if logy:
-            pts = [
-                (x, v) for x, v in pts if v > 0
-            ]  # drop the exact-zero (noop) points on a log axis
-        if not pts:
+        series = []
+        for ip, s_steps in enumerate(species):
+            pts = [(s["x"], s[key]) for s in s_steps if s.get(key) is not None]
+            if logy:
+                pts = [
+                    (x, v) for x, v in pts if v > 0
+                ]  # drop the exact-zero (noop) points on a log axis
+            if pts:
+                series.append((ip, pts))
+        if not series:
             continue
         fig, ax = plt.subplots()
         ax.set_xscale("log")
         if logy:
             ax.set_yscale("log")
-        ax.plot([x for x, _ in pts], [v for _, v in pts], "-o", ms=3, color="C0")
+        for ip, pts in series:
+            color = cmap(ip) if multi else "C0"
+            lab = rf"$p_{ip}$" if multi else None
+            ax.plot([x for x, _ in pts], [v for _, v in pts], "-o", ms=3, color=color, label=lab)
         ref = guard if key == "cfl" else hline  # the cfl page marks the active guard ceiling
         if ref is not None:
             ax.axhline(float(ref), color="k", ls="--", lw=0.5)
         ax.set_xlabel(r"$x$ (freeze-out clock)")
         ax.set_ylabel(label)
+        if multi:
+            ax.legend(frameon=False, fontsize=7)
         fig.savefig(file, format="pdf", bbox_inches="tight")
         plt.close()
 
@@ -388,3 +431,82 @@ def _plot_xdependence(plot_path, plot_dict):
                 ax.legend(frameon=False, fontsize=7)
             fig.savefig(file, format="pdf", bbox_inches="tight")
             plt.close()
+
+
+# --- thermalization: N-species temperature convergence check ---------------------------------------
+
+
+def _plot_thermalization(plot_path, plot_dict):
+    # Page 1: per-species T_fit(x) vs the mean of the boundary T0's (the elastic/all thermalization
+    # target). Page 2: the decay |T_fit_i(x) - mean(T0)| with an empirical exponential fit, overlaid
+    # against the conjectured `thermalize_rate_theory` (amplitude-matched, only the slope is compared).
+    x = plot_dict.get("eval_x")
+    xd = plot_dict.get("xdependence")
+    t0 = plot_dict.get("t0_species")
+    if not x or not xd or not t0 or len(t0) < 2:
+        return
+    xa = np.asarray(x, dtype=float)
+    t_mean0 = float(np.mean(t0))
+    rate_theory = plot_dict.get("thermalize_rate_theory")
+    cmap = plt.get_cmap("tab10")
+
+    series = []
+    for ip, feats in enumerate(xd):
+        feat = feats.get("temperature")
+        if feat:
+            series.append((ip, np.asarray(feat["mean"], dtype=float)))
+    if not series:
+        return
+
+    with PdfPages(f"{plot_path}/thermalization.pdf") as file:
+        fig, ax = plt.subplots()
+        ax.set_xscale("log")
+        for ip, t in series:
+            ax.plot(xa, t, "-o", ms=3, color=cmap(ip), label=rf"$p_{ip}$ ($T_0$={t0[ip]:.3g})")
+        ax.axhline(t_mean0, color="k", ls="--", lw=0.5, label=r"mean $T_0$")
+        ax.set_xlabel(r"$x$ (freeze-out clock)")
+        ax.set_ylabel(r"$T_\mathrm{fit}$")
+        ax.legend(frameon=False, fontsize=7)
+        fig.savefig(file, format="pdf", bbox_inches="tight")
+        plt.close()
+
+        fig, ax = plt.subplots()
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        theory_lines = []  # deferred: the guessed rate can be orders of magnitude off the data
+        # (that mismatch is itself the finding), so it must never drive the axis autoscale
+        for ip, t in series:
+            dT = np.abs(t - t_mean0)
+            mask = dT > 0
+            px, py = xa[mask], dT[mask]
+            if len(px) == 0:
+                continue
+            color = cmap(ip)
+            ax.plot(px, py, "-o", ms=3, color=color, label=rf"$p_{ip}$")
+            if len(px) >= 2:
+                slope, intercept = np.polyfit(px, np.log(py), 1)
+                fit_curve = np.exp(intercept + slope * px)
+                ax.plot(px, fit_curve, ":", color=color, lw=1, label=rf"fit rate={-slope:.2e}")
+            if rate_theory:
+                theory_curve = py[0] * np.exp(-rate_theory * (px - px[0]))
+                theory_lines.append((px, theory_curve, color))
+        ylim = ax.get_ylim()  # lock to the data/fit before the (possibly wildly off) theory overlay
+        for px, theory_curve, color in theory_lines:
+            ax.plot(px, theory_curve, "--", color=color, lw=1, alpha=0.5)
+        ax.set_ylim(ylim)
+        if rate_theory:
+            ax.text(
+                0.05,
+                0.05,
+                rf"theory rate (guess) = {rate_theory:.3e}"
+                "\ndashed = theory, amplitude-matched at first point (slope is the test)",
+                transform=ax.transAxes,
+                ha="left",
+                va="bottom",
+                fontsize=7,
+            )
+        ax.set_xlabel(r"$x$ (freeze-out clock)")
+        ax.set_ylabel(r"$|T_\mathrm{fit} - \overline{T_0}|$")
+        ax.legend(frameon=False, fontsize=7)
+        fig.savefig(file, format="pdf", bbox_inches="tight")
+        plt.close()

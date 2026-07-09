@@ -52,6 +52,7 @@ class BestThermalizationExperiment(BaseExperiment):
         self.march_steps = []
         self.n_start = None
         self.e_start = None
+        self.monitor = None  # ConservationMonitor once _march() runs, when telemetry.enabled
 
     def make_closure(self):
         bs = self.cfg.training.get("pretrain_batchsize", None) or self.cfg.training.batchsize
@@ -141,6 +142,7 @@ class BestThermalizationExperiment(BaseExperiment):
             if tel.get("enabled", False)
             else None
         )
+        self.monitor = monitor
         for t_new, dt, last, retries in march:
             particle.set_logx(t_new)  # inert (StaticParticle); kept for symmetry with run_march's API
             particle.prepare(self.rho0)

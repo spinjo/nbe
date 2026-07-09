@@ -99,7 +99,6 @@ def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, ip=None):
         weight_rel_floor=c.weight_rel_floor,
         factor_number=cfg.training.get("factor_number", True),
         factor_temperature=cfg.training.get("factor_temperature", True),
-        recenter_logits=cfg.training.get("recenter_logits", False),
         tol=tol,
         atol=en.get("atol", 1e-6),
         rtol=en.get("rtol", 1e-3),

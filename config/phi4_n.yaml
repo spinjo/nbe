@@ -27,16 +27,24 @@ bath:
  cfg_NLO: null
  num_streams: 1
 
+# pretrain early stopping (overrides training/natgrad); matches phi4_1's tuned values
+training:
+ batchsize: 300
+ validate_interval: 25
+ es_patience: 8
+ es_min_delta: 3e-2
+
 evolution:
  logx_min: -2.0
  logx_max: 0.0
  dlogx: 0.2
- integrator: crank_nicolson  # implicit: crank_nicolson (2nd, A-stable) | implicit_euler (1st, L-stable) | bdf2 (2nd, L-stable) -- explicit (1 collision + 1 GN step/step): explicit_euler (1st) | ab2 (2nd)
+ integrator: bdf2         # implicit: crank_nicolson (2nd, A-stable) | implicit_euler (1st, L-stable) | bdf2 (2nd, L-stable) -- explicit (1 collision + 1 GN step/step): explicit_euler (1st) | ab2 (2nd)
  step_control: pi         # pi (embedded-error adaptive; needs crank_nicolson, bdf2 or ab2) | fixed
  dlogx_min: 0.02
- dlogx_max: 0.5
+ dlogx_max: 0.075         # matches phi4_1's proven-clean value (bdf2 tolerates more)
  shrink: 0.5              # retry: shrink dlogx on a rejected step
  max_retries: 4           # retry: max reject-and-retry attempts per step
+ cfl_guard: 0.03          # CFL guard: reject a step whose Fisher-Rao length exceeds this -> retry smaller. null -> off
  error_norm:              # local-error scale sc = atol + rtol*|g| + c_mc*sigma_MC; also the reported mse
   atol: 1e-6
   rtol: 1e-3             # the physical accuracy knob
@@ -59,8 +67,16 @@ picard:
  snr_min: 1.0             # advisory: median |C/H|/std below which drift is sub-resolution
 
 collision:
- nsamples: 1000
+ nsamples: 250            # inner MC samples per outer point (matches phi4_1); a cost knob, not an n-conservation lever
+ accumulate: 1            # average this many independent inner-MC chunks per collision eval
  weight_rel_floor: 1e-3
+
+# conservation telemetry (default off, zero cost): species-0 and joint cross-species invariant
+# fluxes (see beans/ode/monitor.py, stepper.py::_telemetry)
+telemetry:
+ enabled: false
+ stride: 0                # >0: run the strided richardson/shadow probes every Nth step (extra forward)
+ log_stride: 0            # >0: print a running monitor summary every Nth committed step
 
 pretrain:
  gate_tol: 1e-3

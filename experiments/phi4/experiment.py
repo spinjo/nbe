@@ -7,6 +7,7 @@ import torch
 from hydra.utils import instantiate
 
 from beans.ode import ParameterTrajectory
+from beans.ode.monitor import ConservationMonitor
 from beans.pretrain import equilibrium_pretrain_closure
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.plots import get_z_test
@@ -55,6 +56,7 @@ class Phi4SingleExperiment(BaseExperiment):
         # boundary abundance at x0; the n(x)/n(x0) conservation test references it (the elastic
         # collision conserves comoving number exactly, so the excursion is a pure solver-error meter)
         self.n_start = None
+        self.monitor = None  # ConservationMonitor once _march() runs, when telemetry.enabled
 
     def make_closure(self):
         # pretrain may use a smaller batch than the march (training.pretrain_batchsize)
@@ -133,6 +135,13 @@ class Phi4SingleExperiment(BaseExperiment):
             logx_max=self.logx_max,
             rho0=self.rho0,
         )
+        tel = self.cfg.get("telemetry", {})
+        monitor = (
+            ConservationMonitor(LOGGER, log_stride=tel.get("log_stride", 0))
+            if tel.get("enabled", False)
+            else None
+        )
+        self.monitor = monitor
         for logx_new, dlogx, last, retries in march:
             # evolution curve at the committed step (re-prepare at B=1; run_step left B=G)
             particle.set_logx(logx_new)
@@ -181,6 +190,10 @@ class Phi4SingleExperiment(BaseExperiment):
                 )
             else:
                 LOGGER.info(msg + " -- committed at dlogx floor (err2 > tol)")
+            if monitor is not None:  # every committed step (run_march yields only commits)
+                monitor.update(last.get("telemetry"))
+        if monitor is not None:
+            monitor.summary()
         LOGGER.info(f"Finished marching {len(self.march_logx)} steps")
 
     def _init_metrics(self):

@@ -160,3 +160,15 @@ def test_rate_floor_bounds_broad_components():
     free = GammaMixture(n_dist=n_dist, rate_mean=rate_mean)  # default floor 0
     _, _, rate0 = free._unpack_params(params)
     assert rate0.min() < 1e-10
+
+
+def test_sample_matches_analytic_mean_at_high_nsamples():
+    """End-to-end: the sampler is an unbiased/consistent estimator of the analytic first moment."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(3)
+    generator = GammaMixture(n_dist=6, conc_mean=2, conc_std=1, rate_mean=1, rate_std=1)
+    params = torch.randn(4, generator.num_params)
+    y = generator.sample(params, 200_000)
+    mc = y.mean(dim=-1)
+    analytic = generator.power_moment(params, 1.0)
+    torch.testing.assert_close(mc, analytic, rtol=2e-2, atol=1e-3)
