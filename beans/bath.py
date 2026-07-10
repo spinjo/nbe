@@ -328,11 +328,11 @@ class CollisionTerm(Task):
         self.kwargs = kwargs
 
     def _execute(self):
-        y1 = self.kwargs.get("y1", None)
+        y1 = self.kwargs["y1"]
         nsamples = self.kwargs["nsamples"]
         return self.collision_contribution(nsamples, y1=y1)
 
-    def collision_contribution(self, nsamples, y1=None, breakdown=True):
+    def collision_contribution(self, nsamples, y1, breakdown=True):
         # breakdown=False (the march step term) skips the gain/loss split -- only `integrand` is read
         # there; the pls/mns grids are needed solely by get_collision_breakdown (diagnostic/eval).
         p, det = self.sample_phase_space(nsamples, y1=y1)
@@ -344,20 +344,14 @@ class CollisionTerm(Task):
             self.results["integrand_pls"] = self.multiplicity * amplitude * Lambda_pls * det
             self.results["integrand_mns"] = self.multiplicity * amplitude * Lambda_mns * det
 
-    def sample_phase_space(self, nsamples, y1=None):
-        # y1 given: single outer momentum (B, 1) broadcast over inner N; y1 None: all incoming sampled
-        # (B, N). Either way p_lab is (B, N, n_in+n_out, 4). i1 is the outer/observed leg; the remaining
-        # n_in-1 incoming legs are free samples (unconstrained, like i1) -- only the outgoing side is a
-        # phase-space-constrained (n_out-body, madspace) mapping.
+    def sample_phase_space(self, nsamples, y1):
+        # y1 is the given outer momentum (B, 1) broadcast over inner N; p_lab is (B, N, n_in+n_out, 4).
+        # i1 is the outer/observed leg; the remaining n_in-1 incoming legs are free samples
+        # (unconstrained) -- only the outgoing side is a phase-space-constrained (n_out-body, madspace)
+        # mapping.
         i1, *i_rest = self.idxs_in
         idxs_out = self.idxs_out
         n_out = len(idxs_out)
-
-        if y1 is None:
-            y1, log_prob_y1 = self.particles[i1].sample(nsamples=nsamples)
-            sampled_y1 = True
-        else:
-            sampled_y1 = False
 
         ys_rest, log_prob_rest = [], []
         for idx in i_rest:
@@ -366,7 +360,7 @@ class CollisionTerm(Task):
             log_prob_rest.append(log_prob_k)
 
         # initial state, lab frame
-        phi1, theta1, prob_angles1 = sample_spherical_angles(y1.shape, y1.device, y1.dtype)
+        phi1, theta1, _ = sample_spherical_angles(y1.shape, y1.device, y1.dtype)
         E1 = self.particles[i1].get_energy(y1)
         p1 = torch.stack([E1, *spherical_to_cartesian(y1, phi1, theta1)], dim=-1)
 
@@ -401,7 +395,7 @@ class CollisionTerm(Task):
         det_out *= (2 * math.pi) ** (4 - 3 * n_out)  # madspace convention
 
         # boost back to lab frame
-        p1_bcast = p1.expand_as(p_rest_sum) if not sampled_y1 else p1
+        p1_bcast = p1.expand_as(p_rest_sum)
         _, trafo_inv = trafo_to_z_axis(p1_bcast, p_rest_sum)
         p_final = p[..., 2:, :] @ trafo_inv.transpose(-1, -2)
         p_initial = torch.stack([p1_bcast, *p_rest], dim=-2)
@@ -409,7 +403,8 @@ class CollisionTerm(Task):
         valid = (det_out >= self.tiny).unsqueeze(-1).unsqueeze(-1)
         p_lab.masked_fill_(~valid, 0.0)
 
-        # determinant: one factor per freely-sampled incoming leg (i1 only when sampled_y1)
+        # determinant: one factor per freely-sampled incoming leg (the i_rest legs; the fixed outer
+        # leg i1 is not integrated)
         factor_in = None
         for y_k, E_k, log_prob_k, prob_angles_k in zip(
             ys_rest, E_rest, log_prob_rest, prob_angles_rest, strict=True
@@ -418,11 +413,6 @@ class CollisionTerm(Task):
             prob_k = log_prob_k.exp() * prob_angles_k
             factor_k = diff_k / prob_k.clamp(min=self.tiny)
             factor_in = factor_k if factor_in is None else factor_in * factor_k
-        if sampled_y1:
-            diff_in1 = y1**2 / ((2 * math.pi) ** 3 * 2 * E1)
-            prob_in1 = log_prob_y1.exp() * prob_angles1
-            factor_in1 = diff_in1 / prob_in1.clamp(min=self.tiny)
-            factor_in = factor_in1 if factor_in is None else factor_in1 * factor_in
         det = det_out * factor_in
         return p_lab, det
 
