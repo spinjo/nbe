@@ -38,7 +38,9 @@ def _kinematic_F(p1, p_a, p_b, gamma, Q, cos_grid, coupling2, tiny):
     c = 4 * pa_**2 * pb_**2 * sin2 - (2 * (g_ + eps) + Q) ** 2
     disc = b**2 - 4 * a * c
     valid = (a < 0) & (disc >= 0)
-    integrand = torch.where(valid, coupling2 * math.pi / (-a).clamp(min=tiny).sqrt(), torch.zeros_like(a))
+    integrand = torch.where(
+        valid, coupling2 * math.pi / (-a).clamp(min=tiny).sqrt(), torch.zeros_like(a)
+    )
     return torch.trapezoid(integrand, cos_grid, dim=-1)
 
 
@@ -68,8 +70,18 @@ def _trapz(y, x, dim):
 
 @torch.no_grad()
 def analytic_collision_2to2(
-    p1_grid, particle, rho0, mass, coupling, multiplicity, p_min, p_max,
-    n_F=200, n_sub=200, n_cos=400, p1_chunk=2,
+    p1_grid,
+    particle,
+    rho0,
+    mass,
+    coupling,
+    multiplicity,
+    p_min,
+    p_max,
+    n_F=200,
+    n_sub=200,
+    n_cos=400,
+    p1_chunk=2,
 ):
     """BEST Fig 2 semi-analytical net rate C(p1) = multiplicity*(gain-loss) for the constant
     |M|^2=coupling^2, equal-mass (m1=m2=m3=m4=mass) 2->2 process -- same sign convention as
@@ -124,7 +136,9 @@ def analytic_collision_2to2(
         p2 = (E2**2 - mass2).clamp(min=0.0).sqrt()
         gamma_bw = E3 * E4 - E1v * E3 - E1v * E4
 
-        F_bw = _kinematic_F(p1v, p3_b, p4, gamma_bw, Q, cos_grid, coupling2, tiny)  # (c, n_sub, n_F)
+        F_bw = _kinematic_F(
+            p1v, p3_b, p4, gamma_bw, Q, cos_grid, coupling2, tiny
+        )  # (c, n_sub, n_F)
         F_bw = torch.where(valid_E2, F_bw, torch.zeros_like(F_bw))
 
         f3_bw = f3.reshape(c, n_sub, 1)
@@ -132,8 +146,12 @@ def analytic_collision_2to2(
         # get_f only supports (B, N) inputs (its mass_T is a rigid (B,1)); flatten the 2D (n_sub,n_F)
         # grid into a single trailing axis for the call, then restore.
         f2 = particle.get_f(p2.reshape(c, n_sub * n_F)).reshape(c, n_sub, n_F)
-        integrand_bw = (p3_b**2 / (2 * E3)) * (p4**2 / (2 * E4)) * F_bw * f3_bw * f4 * (1 + f1) * (1 + f2)
-        inner_bw = torch.trapezoid(integrand_bw, p_F, dim=2)  # (c, n_sub): plain log-grid axis first
+        integrand_bw = (
+            (p3_b**2 / (2 * E3)) * (p4**2 / (2 * E4)) * F_bw * f3_bw * f4 * (1 + f1) * (1 + f2)
+        )
+        inner_bw = torch.trapezoid(
+            integrand_bw, p_F, dim=2
+        )  # (c, n_sub): plain log-grid axis first
         result_bw = _trapz(inner_bw * jac3, t3, dim=1)  # (c,): substitution axis, Jacobian applied
         C_BW = (2.0 / (2 * math.pi) ** 4) / (2 * E1) * result_bw
 
@@ -148,13 +166,17 @@ def analytic_collision_2to2(
         p4f = (E4f**2 - mass2).clamp(min=0.0).sqrt()
         gamma_fw = E1v * E2f - E1v * E3f - E2f * E3f
 
-        F_fw = _kinematic_F(p1v, p3f_b, p2f, gamma_fw, Q, cos_grid, coupling2, tiny)  # (c, n_F, n_sub)
+        F_fw = _kinematic_F(
+            p1v, p3f_b, p2f, gamma_fw, Q, cos_grid, coupling2, tiny
+        )  # (c, n_F, n_sub)
         F_fw = torch.where(valid_E4, F_fw, torch.zeros_like(F_fw))
 
         f2b = f_pF.unsqueeze(2)  # (c, n_F, 1)
         f3b = f3.reshape(c, 1, n_sub)
         f4b = particle.get_f(p4f.reshape(c, n_F * n_sub)).reshape(c, n_F, n_sub)
-        integrand_fw = (p2f**2 / (2 * E2f)) * (p3f_b**2 / (2 * E3f)) * F_fw * f1 * f2b * (1 + f3b) * (1 + f4b)
+        integrand_fw = (
+            (p2f**2 / (2 * E2f)) * (p3f_b**2 / (2 * E3f)) * F_fw * f1 * f2b * (1 + f3b) * (1 + f4b)
+        )
         jac3f_b = jac3.reshape(c, 1, n_sub)
         t3f_b = t3.reshape(c, 1, n_sub)
         inner_fw = _trapz(integrand_fw * jac3f_b, t3f_b, dim=2)  # (c, n_F): substitution axis first

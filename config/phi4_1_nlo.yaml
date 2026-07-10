@@ -47,7 +47,12 @@ evolution:
  dlogx_max: 0.5
  shrink: 0.5               # retry: shrink dlogx on a rejected step (pi only; inert under fixed)
  max_retries: 4            # retry: max reject-and-retry attempts per step (pi only; inert under fixed)
- error_norm:               # local-error scale sc = atol + rtol*|g| + c_mc*sigma_MC; drives the reported mse
+ jump_guard:               # reject a step whose moment jump is dominated by one heavy-tailed MC draw -> resample, don't shrink
+  enabled: true
+  scale: 10.0              # threshold: jump / MAD_50 (rolling ~50 steps)
+  share: 0.5               # alt trigger: single-sample contribution share (with scale > 3)
+  max_resamples: 2         # resample budget, separate from evolution.max_retries
+ error_norm:               # local-error scale sc = atol + rtol*|g| + c_mc*sigma_MC; drives the reported fres
   atol: 1e-6
   rtol: 1e-3
   c_mc: 2.0
@@ -63,6 +68,11 @@ picard:
 collision:
  nsamples: 500
  weight_rel_floor: 1e-3
+
+telemetry:
+ enabled: true
+ stride: 0                # >0: run the strided richardson/shadow probes every Nth step (extra forward)
+ log_stride: 50           # >0: print a periodic conservation audit line every Nth committed step
 
 pretrain:
  gate_tol: 0.02          # NB looser than the 1e-3 LO default ON PURPOSE: the thermal-partner reference

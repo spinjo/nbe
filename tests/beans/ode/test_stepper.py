@@ -1,5 +1,6 @@
 """ODEStepper: analytic ODE integration, the plateau-accept Picard exit, FSAL old-node, CN 2nd order."""
 
+import collections
 import math
 
 import pytest
@@ -66,11 +67,13 @@ def test_stepper_integrates_constant_ode():
         hist = res["history"]
         assert len(hist) == res["iters"]
         for e in hist:
-            assert {"iter", "redchi2", "snr", "mse", "loss", "grad_norm", "step_scale"} <= set(e)
+            assert {"iter", "redchi2", "snr", "fres", "loss", "grad_norm", "step_scale"} <= set(e)
             assert math.isfinite(e["redchi2"]) and e["loss"] is not None
-            assert math.isfinite(e["mse"])  # normalized solve loss (the reported stepping metric)
+            assert math.isfinite(
+                e["fres"]
+            )  # normalized fit residual (the reported stepping metric)
             assert e["grad_norm"] is None  # line_search exposes no metric_norm_sq
-        assert min(e["redchi2"] for e in hist) == pytest.approx(res["val"], abs=1e-9)
+        assert min(e["redchi2"] for e in hist) == pytest.approx(hist[-1]["redchi2"], abs=1e-9)
 
         traj.snapshot(logx_new)
         logx = logx_new
@@ -154,7 +157,7 @@ def test_plateau_accepts_at_expressivity_floor():
     res = stepper.run_step(0.0, 0.1)
     assert res["flag"] == "healthy" and res["converged"]
     assert (
-        res["val"] > stepper.chi2_acc
+        res["history"][-1]["redchi2"] > stepper.chi2_acc
     )  # plateaued above the MC noise floor (expressivity-limited)
     assert res["iters"] >= 2  # descended, then plateaued for `patience` iters
 
@@ -186,9 +189,7 @@ def test_fsal_node_returned_and_threaded():
     assert node is not None and len(node) == 1  # CN needs an old node, primed at the boundary
     res = stepper.run_step(0.0, 0.1, old_node=node)
     assert res["converged"] and res["node"] is not None
-    assert res["err2"] is not None and math.isfinite(
-        res["err2"]
-    )  # CN exposes the embedded estimate
+    assert res["err"] is not None and math.isfinite(res["err"])  # CN exposes the embedded estimate
     # the returned node carries s_{n+1} = lambda*theta at the converged theta
     old = res["node"][0].query(torch.zeros(8))
     assert old.step_term.mean().item() == pytest.approx(0.5 * toy.theta.item(), rel=1e-6)
@@ -253,7 +254,7 @@ def test_bdf2_is_second_order():
 
 def test_bdf2_solution_carry_and_embedded_error():
     """BDF2 needs no FSAL prime; it returns a solution_carry every step, self-starts as Euler (no
-    embedded error on step 1), then exposes a finite err2 from step 2 using the carried g_{n-1}."""
+    embedded error on step 1), then exposes a finite err from step 2 using the carried g_{n-1}."""
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     toy = ConstParticle(1.0)
@@ -263,12 +264,12 @@ def test_bdf2_solution_carry_and_embedded_error():
 
     assert stepper.prime_node(0.0) is None  # BDF2 needs no old collision field
     r1 = stepper.run_step(0.0, 0.1)  # self-start (no g_{n-1}) -> implicit Euler
-    assert r1["converged"] and r1["err2"] is None
+    assert r1["converged"] and r1["err"] is None
     assert r1["solution_carry"] is not None and len(r1["solution_carry"]) == 1
     r2 = stepper.run_step(
         0.1, 0.2, old_solution=r1["solution_carry"], dlogx_prev=0.1
     )  # BDF2 proper
-    assert r2["converged"] and r2["err2"] is not None and math.isfinite(r2["err2"])
+    assert r2["converged"] and r2["err"] is not None and math.isfinite(r2["err"])
 
 
 def _count_optimizer_steps(stepper):
@@ -318,7 +319,7 @@ def test_ab2_is_second_order():
 
 def test_ab2_self_start_node_carry_and_embedded_error():
     """AB2 needs no boundary prime; it self-starts as explicit Euler (no embedded error, but carries the
-    fresh stage as its own old node), then exposes a finite err2 from step 2 using that carried s_{n-1}.
+    fresh stage as its own old node), then exposes a finite err from step 2 using that carried s_{n-1}.
     It keeps no previous-SOLUTION carry (unlike BDF2)."""
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
@@ -329,11 +330,11 @@ def test_ab2_self_start_node_carry_and_embedded_error():
 
     assert stepper.prime_node(0.0) is None  # AB2 seeds its own old node from step 1's stage
     r1 = stepper.run_step(0.0, 0.1)  # self-start (no s_{n-1}) -> explicit Euler
-    assert r1["converged"] and r1["err2"] is None and r1["iters"] == 1
+    assert r1["converged"] and r1["err"] is None and r1["iters"] == 1
     assert r1["node"] is not None and len(r1["node"]) == 1  # fresh stage carried forward
     assert r1["solution_carry"] is None
     r2 = stepper.run_step(0.1, 0.2, old_node=r1["node"], dlogx_prev=0.1)  # AB2 proper
-    assert r2["converged"] and r2["err2"] is not None and math.isfinite(r2["err2"])
+    assert r2["converged"] and r2["err"] is not None and math.isfinite(r2["err"])
     assert r2["node"] is not None and r2["solution_carry"] is None
 
 
@@ -528,3 +529,222 @@ def test_factor_out_batch_carries_deflate_directions():
 
     off = batch(factor_number=False, factor_temperature=False)
     assert off[4] is None  # trick off -> no deflation
+
+
+def test_checkpoint_decomposition_arithmetic_identity():
+    """dn/dE (exact quadrature) decompose exactly into gn_frac + pin_frac + budget, since all three are
+    normalized against the SAME fixed n_old/e_old denominator by construction."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    p, _ = _eta_particle(Ns=8)
+    s = _stepper(p, MockBath(const=0.3), factor_number=True, factor_temperature=True)
+    p.set_logx(0.0)
+    p.prepare(torch.zeros(8, 0))
+
+    res = s.run_step(0.0, 0.05)
+    assert res["eta_diag"] is not None
+    assert res["budget_n"] is not None and res["budget_E"] is not None
+    ed = res["eta_diag"]
+    assert res["dn"][0] == pytest.approx(
+        ed["gn_n"][0] + ed["pin_n"][0] + res["budget_n"][0], abs=1e-9
+    )
+    assert res["dE"][0] == pytest.approx(
+        ed["gn_E"][0] + ed["pin_E"][0] + res["budget_E"][0], abs=1e-9
+    )
+
+
+def test_checkpoint_decomposition_none_when_factor_out_off():
+    """gn_*/pin_*/budget_* are None when both factor_number and factor_temperature are off (mirrors the
+    existing eta_diag off-behavior)."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    p, _ = _eta_particle(Ns=8)
+    s = _stepper(p, MockBath(const=0.3), factor_number=False, factor_temperature=False)
+    p.set_logx(0.0)
+    p.prepare(torch.zeros(8, 0))
+
+    res = s.run_step(0.0, 0.05)
+    assert res["eta_diag"] is None
+    assert res["budget_n"] is None and res["budget_E"] is None
+
+
+def test_history_gn_pin_only_on_factor_out_iterations():
+    """Per-iteration history: the final (accepting/rejecting) Picard iteration never runs the
+    factor-out solve -> its gn_n/pin_n are None; any prior iteration (which by construction still had
+    flag=None) DOES run it -> non-None."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    p, _ = _eta_particle(Ns=8)
+    s = _stepper(
+        p, SplitBath(a=1.0, std=1e-2), factor_number=True, factor_temperature=True, patience=3
+    )
+    p.set_logx(0.0)
+    p.prepare(torch.zeros(8, 0))
+
+    res = s.run_step(0.0, 0.1)
+    hist = res["history"]
+    assert res["iters"] >= 2
+    assert hist[-1]["gn_n"] is None and hist[-1]["pin_n"] is None
+    assert any(e["gn_n"] is not None for e in hist[:-1])
+
+
+def test_gn_pin_zero_for_species_without_learn_eta():
+    """A species with no eta/scale channel (learn_eta False, e.g. a plain ConstParticle) never
+    participates in the checkpoint decomposition -- its gn_n/pin_n stay exactly 0.0."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    toy = ConstParticle(0.7)
+    eta_p, _ = _eta_particle(Ns=8)
+    particles = [toy, eta_p]
+    s = _stepper(particles, MockBath(const=[0.3, 0.3]), factor_number=True, factor_temperature=True)
+    for p in particles:
+        p.set_logx(0.0)
+        p.prepare(torch.zeros(8, 0))
+
+    s.run_step(0.0, 0.05)
+    assert s._gn_n[0] == 0.0 and s._pin_n[0] == 0.0  # species 0 (ConstParticle): no learn_eta
+
+
+# -- moment-jump gate --------------------------------------------------------------------------
+
+
+def test_jump_gate_scale_none_during_warmup():
+    """Fewer than _JUMP_WARMUP committed samples in the history -> _scale is None (gate inactive),
+    regardless of how large the raw delta is."""
+    torch.set_default_dtype(torch.float64)
+    s = _stepper(ConstParticle(0.5), MockBath(const=0.0))
+    hist = collections.deque([0.001] * (s._JUMP_WARMUP - 1), maxlen=50)
+    assert s._scale(1e6, hist, zero_centered=False) is None
+    hist.append(0.001)  # now exactly _JUMP_WARMUP samples
+    assert s._scale(1e6, hist, zero_centered=False) is not None
+
+
+def test_jump_gate_E_zero_centered_vs_n_median_centered():
+    """The numerator and MAD denominator are centered on the same reference (0 for E, running median
+    for n). A steady secular n-drift must NOT fire (median-centering absorbs the trend to scale=0),
+    while an equally-sized single-step excursion off a flat E history DOES fire (zero-centering sees
+    it as a real outlier)."""
+    torch.set_default_dtype(torch.float64)
+    s = _stepper(ConstParticle(0.5), MockBath(const=0.0))
+    n_hist = collections.deque([0.01] * 25, maxlen=50)  # steady drift, tightly clustered at 0.01
+    e_hist = collections.deque([0.0] * 25, maxlen=50)  # exactly conserved: flat at 0
+
+    scale_n = s._scale(0.01, n_hist, zero_centered=False)  # the drift just continues
+    scale_E = s._scale(0.01, e_hist, zero_centered=True)  # a one-step excursion off a flat history
+
+    assert scale_n == pytest.approx(0.0, abs=1e-9)
+    assert scale_E > s._jump_scale_thr
+
+
+def test_jump_gate_share_single_sample_dominance():
+    s = _stepper(ConstParticle(0.5), MockBath(const=0.0))
+    uniform = torch.ones(8)
+    assert s._share(uniform) == pytest.approx(1.0 / 8)
+    dominant = torch.tensor([10.0, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01])
+    assert s._share(dominant) > 0.5
+
+
+def test_jump_fires_combines_scale_and_share_thresholds():
+    s = _stepper(ConstParticle(0.5), MockBath(const=0.0))
+    assert s._jump_fires(None, 0.99) is False  # warm-up (scale=None) -> never fires
+    assert s._jump_fires(11.0, 0.0) is True  # scale alone above jump_scale (default 10)
+    assert s._jump_fires(9.0, 0.0) is False  # below both branches
+    assert s._jump_fires(4.0, 0.6) is True  # share>jump_share AND scale>_JUMP_SHARE_MIN_SCALE (3)
+    assert s._jump_fires(2.0, 0.6) is False  # share alone, scale too low to corroborate it
+
+
+def test_jump_gate_full_scan_fires_and_names_culprit_per_species_and_joint():
+    """Two independent species: only species 0 gets a moment-delta outlier vs its own history.
+    _jump_gate must name species 0's channel as the culprit while species 1 stays under threshold,
+    and the joint channel (which pools both) reflects the pooled outlier too."""
+    torch.set_default_dtype(torch.float64)
+    p0, p1 = ConstParticle(0.5), ConstParticle(0.5)
+    s = _stepper([p0, p1], MockBath(const=[0.0, 0.0]))
+    for _ in range(25):
+        for j in range(2):
+            s._dn_hist[j].append(0.001)
+            s._dE_hist[j].append(0.001)
+        s._dn_hist_joint.append(0.001)
+        s._dE_hist_joint.append(0.001)
+
+    y = torch.zeros(8)
+    g_minus = torch.zeros(8)
+    g_target_flat = torch.zeros(8) + 0.001  # species 1: unremarkable target, no outlier
+    qs = [torch.ones(8), torch.ones(8)]
+
+    fired, culprit, diag = s._jump_gate(
+        [y, y],
+        [g_target_flat, g_target_flat],
+        [g_minus, g_minus],
+        dn=[5.0, 0.001],  # species 0: huge outlier vs its history; species 1: consistent
+        dE=[5.0, 0.001],
+        dn_joint=5.0,
+        dE_joint=5.0,
+        qs=qs,
+    )
+    assert fired is True
+    assert culprit == "n_0"
+    assert diag["scale_n"][1] is not None and diag["scale_n"][1] < s._jump_scale_thr
+    assert diag["scale_n_joint"] > s._jump_scale_thr  # pooled channel also sees the outlier
+
+
+def test_jump_gate_history_not_contaminated_by_rejected_step():
+    """A step the gate rejects (reason='jump') must NOT be pushed into the rolling history --
+    otherwise the very outlier the gate exists to catch would poison its own future reference."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    toy = ConstParticle(0.5)
+    s = _stepper(toy, MockBath(const=1000.0), jump_guard={"enabled": True})
+    toy.set_logx(0.0)
+    toy.prepare(torch.zeros(1, 0).expand(8, -1))
+    for _ in range(25):
+        s._dn_hist[0].append(0.001)
+        s._dE_hist[0].append(0.001)
+        s._dn_hist_joint.append(0.001)
+        s._dE_hist_joint.append(0.001)
+    before = len(s._dn_hist[0])
+
+    res = s.run_step(0.0, 0.1)  # huge collision drift -> dn is an enormous outlier vs the history
+
+    assert res["jump_diag"]["fired"] is True
+    assert res["converged"] is False and res["reason"] == "jump"
+    assert len(s._dn_hist[0]) == before  # _jump_commit was never invoked
+
+
+def test_jump_guard_disabled_is_inert():
+    """jump_guard=None (the ctor default) must never affect acceptance -- the scale/share
+    diagnostic stays live (jump_diag still reports fired=True) but nothing gets rejected."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    toy = ConstParticle(0.5)
+    s = _stepper(toy, MockBath(const=1000.0))  # jump_guard defaults to None
+    toy.set_logx(0.0)
+    toy.prepare(torch.zeros(1, 0).expand(8, -1))
+    for _ in range(25):
+        s._dn_hist[0].append(0.001)
+        s._dE_hist[0].append(0.001)
+        s._dn_hist_joint.append(0.001)
+        s._dE_hist_joint.append(0.001)
+
+    res = s.run_step(0.0, 0.1)
+
+    assert res["jump_diag"]["fired"] is True  # the outlier is still detected...
+    assert res["converged"] is True  # ...but the disabled guard never rejects on it
+    assert res["reason"] != "jump"
+
+
+def test_jump_diag_present_regardless_of_telemetry():
+    """jump_diag must be populated even with telemetry off (the default) -- the guard's own
+    diagnostic must not vanish just because the unrelated conservation-telemetry probes are off."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    toy = ConstParticle(0.7)
+    s = _stepper(toy, MockBath(const=0.0), telemetry=False)
+    toy.set_logx(0.0)
+    toy.prepare(torch.zeros(1, 0).expand(8, -1))
+
+    res = s.run_step(0.0, 0.1)
+
+    assert res["telemetry"] is None
+    assert res["jump_diag"] is not None
+    assert "scale_n" in res["jump_diag"] and "fired" in res["jump_diag"]

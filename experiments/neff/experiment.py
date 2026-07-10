@@ -7,13 +7,49 @@ import torch
 from hydra.utils import instantiate
 
 from beans.ode import ParameterTrajectory
+from beans.ode.monitor import ConservationMonitor
 from beans.pretrain import equilibrium_pretrain_closure
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.plots import get_z_test
 from experiments.distributed import broadcast_
 from experiments.logger import LOGGER
 from experiments.neff.plots import plotter
-from experiments.utils import build_stepper, make_controller, make_scheme, run_march
+from experiments.utils import (
+    StepEvents,
+    build_stepper,
+    format_step_line,
+    log_step_events,
+    make_controller,
+    make_scheme,
+    run_march,
+)
+
+
+def _eta_scalar(eta, key):
+    """Species-0 scalar from eta_diag's per-species gn_n/gn_E/pin_n/pin_E lists."""
+    if eta is None:
+        return None
+    v = eta.get(key)
+    return v[0] if v is not None else None
+
+
+def _log_debug_step(logger, last):
+    """DEBUG companion line: drift_z, pin_n/E, pin_frac, gn_n/E (species-0). Skipped when eta_diag
+    is None."""
+    eta = last.get("eta_diag")
+    if eta is None:
+        return
+    dz = last.get("drift_z")
+
+    def fmt(v):
+        return f"{v:+.2e}" if v is not None else "n/a"
+
+    logger.debug(
+        f"    drift_z={f'{dz:.2f}' if dz is not None else 'n/a'} "
+        f"pin_n={fmt(_eta_scalar(eta, 'pin_n'))} pin_E={fmt(_eta_scalar(eta, 'pin_E'))} "
+        f"pin_frac={eta['pin_frac']:+.2f} gn_n={fmt(_eta_scalar(eta, 'gn_n'))} "
+        f"gn_E={fmt(_eta_scalar(eta, 'gn_E'))}"
+    )
 
 
 class NeffNoMixingExperiment(BaseExperiment):
@@ -51,10 +87,12 @@ class NeffNoMixingExperiment(BaseExperiment):
         self.logx0 = float(self.cfg.evolution.logx_min)
         self.logx_max = float(self.cfg.evolution.logx_max)
 
-        self.march_logx, self.march_val, self.march_iters = [], [], []
-        self.march_converged, self.march_n, self.march_n_eq = [], [], []
+        self.march_logx = []
+        self.march_steps = []  # phi4-shaped flat list (single species; see plots() derivation)
         self.eval_x, self.eval_n, self.eval_n_eq = [], [], []
         self.n_start = None  # boundary abundance n(x0) for the conservation test
+        self.e_start = None  # boundary energy density e(x0) for the e/e0 conservation test
+        self.monitor = None  # ConservationMonitor once _march() runs, when telemetry.enabled
         self.eval_coll, self.eval_coll_std = [], []
 
     def make_closure(self):
@@ -90,6 +128,7 @@ class NeffNoMixingExperiment(BaseExperiment):
         n = particle.get_number_density().mean().item()
         n_eq = particle.equilibrium_partner.get_number_density().mean().item()
         self.n_start = n  # the conserved reference for the march's n(x)/n(x0) test
+        self.e_start = particle.get_energy_density().mean().item()
         rel = abs(n / n_eq - 1.0)
         self.pretrain_gate_rel = rel
         self.pretrain_gate_passed = rel < float(self.cfg.pretrain.gate_tol)
@@ -126,6 +165,14 @@ class NeffNoMixingExperiment(BaseExperiment):
             f"(integrator={self.cfg.evolution.integrator}, dlogx={self.cfg.evolution.dlogx}, "
             f"step_control={self.cfg.evolution.step_control})"
         )
+        tel = self.cfg.get("telemetry", {})
+        monitor = (
+            ConservationMonitor(LOGGER, log_stride=tel.get("log_stride", 0))
+            if tel.get("enabled", False)
+            else None
+        )
+        self.monitor = monitor
+        tol = float(self.cfg.evolution.pi.tol) if self.cfg.evolution.step_control == "pi" else None
         march = run_march(
             self.stepper,
             self.controller,
@@ -134,8 +181,13 @@ class NeffNoMixingExperiment(BaseExperiment):
             logx0=self.logx0,
             logx_max=self.logx_max,
             rho0=self.rho0,
+            monitor=monitor,
         )
-        for logx_new, _dlogx, last, _retries in march:
+        audit_since = StepEvents(0, 0, 0, 0, 0, 0)
+        audited_step = -1
+        counts = dict(healthy=0, noop=0, stall_held=0, resamples=0, jumps=0, pin_skips=0)
+        logx_new = n_ratio = e_ratio = None
+        for logx_new, dlogx, last, retries, events in march:
             # evolution curve at the committed step (re-prepare at B=1; run_step left B=Ns)
             neutrino.set_logx(logx_new)
             neutrino.prepare(self.rho0)
@@ -143,27 +195,85 @@ class NeffNoMixingExperiment(BaseExperiment):
             self.electron.prepare(self.rho0)
             n = neutrino.get_number_density().mean().item()
             n_eq = neutrino.equilibrium_partner.get_number_density().mean().item()
+            e = neutrino.get_energy_density().mean().item()
+            n_ratio, e_ratio = n / self.n_start, e / self.e_start
             self.march_logx.append(logx_new)
-            self.march_val.append(last["val"])
-            self.march_iters.append(last["iters"])
-            self.march_converged.append(last["converged"])
-            self.march_n.append(n)
-            self.march_n_eq.append(n_eq)
-            cfl = f", cfl={last['cfl']:.1%}" if last.get("cfl") is not None else ""
-            msg = (
-                f"logx={logx_new:.3f}: {last['iters']} iters [{last['flag']}], "
-                f"n={n:.3e}, n/n0={n / self.n_start:.3f}, n/n_eq={n / n_eq:.3f}{cfl}, "
-                f"mse={last['mse']:.3g}"
+            eta = last.get("eta_diag")
+            self.march_steps.append(
+                {
+                    "x": math.exp(logx_new),
+                    "iters": last["iters"],
+                    "retries_shrink": retries.shrink,
+                    "retries_resample": retries.resample,
+                    "dlogx": dlogx,
+                    "fres": last["fres"],
+                    "err": last.get("err"),
+                    "cfl": last.get("cfl"),
+                    "drift_z": last.get("drift_z"),
+                    "flag": last["flag"],
+                    "reason": last.get("reason"),
+                    "converged": last["converged"],
+                    "rolled_back": last.get("rolled_back", False),
+                    "dn": last.get("dn"),
+                    "dE": last.get("dE"),
+                    "gn_n": _eta_scalar(eta, "gn_n"),
+                    "gn_E": _eta_scalar(eta, "gn_E"),
+                    "pin_n": _eta_scalar(eta, "pin_n"),
+                    "pin_E": _eta_scalar(eta, "pin_E"),
+                    "n": n,  # absolute number density (neff/plots.py's freezeout.pdf needs it)
+                    "n_eq": n_eq,
+                    "n_over_n0": n_ratio,
+                    "n_over_neq": n / n_eq,
+                    "e_over_e0": e_ratio,
+                }
             )
-            if last["converged"]:
-                LOGGER.info(msg)
-            elif last.get("rolled_back"):
-                LOGGER.warning(
-                    msg + " -- step HELD (Picard non-contractive; rolled back to last good state)"
-                )
-            else:
-                LOGGER.info(msg + " -- committed at dlogx floor (err2 > tol)")
-        LOGGER.info(f"Finished marching {len(self.march_logx)} steps")
+            line = format_step_line(
+                f"logx={logx_new:.3f}",
+                dt=dlogx,
+                iters=last["iters"],
+                flag=last["flag"],
+                reason=last.get("reason"),
+                n_ratio=n_ratio,
+                e_ratio=e_ratio,
+                fres=last["fres"],
+                dn=(last["dn"][0] if last.get("dn") is not None else None),
+                dE=(last["dE"][0] if last.get("dE") is not None else None),
+                cfl=last.get("cfl"),
+                err=last.get("err"),
+                extra=f"n/n_eq={n / n_eq:.3f}",
+            )
+            log_step_events(LOGGER, line, last, tol=tol)
+            _log_debug_step(LOGGER, last)
+            if (
+                monitor is not None
+            ):  # update() itself skips held/rolled-back steps (rec["rolled_back"])
+                monitor.update(last, t=logx_new)
+            if last.get("rolled_back"):
+                counts["stall_held"] += 1
+            elif last["flag"] == "healthy":
+                counts["healthy"] += 1
+            elif last["flag"] == "noop":
+                counts["noop"] += 1
+            counts["resamples"] += retries.resample
+            counts["jumps"] += events.jump
+            counts["pin_skips"] += events.pin_skip
+            audit_since = StepEvents(*(a + b for a, b in zip(audit_since, events, strict=True)))
+            if monitor is not None and monitor.log_stride > 0 and monitor.step > 0:
+                if monitor.step % monitor.log_stride == 0 and monitor.step != audited_step:
+                    LOGGER.info(
+                        monitor.audit_line(logx_new, n_ratio, e_ratio, dict(audit_since._asdict()))
+                    )
+                    audited_step = monitor.step
+                    audit_since = StepEvents(0, 0, 0, 0, 0, 0)
+        if monitor is not None and monitor.step > 0 and monitor.step != audited_step:
+            LOGGER.info(monitor.audit_line(logx_new, n_ratio, e_ratio, dict(audit_since._asdict())))
+        if monitor is not None:
+            monitor.summary()
+        LOGGER.info(
+            f"Finished marching {len(self.march_logx)} steps "
+            f"(healthy={counts['healthy']} noop={counts['noop']} stall-held={counts['stall_held']} "
+            f"resamples={counts['resamples']} jumps={counts['jumps']} pin-skips={counts['pin_skips']})"
+        )
 
     def _init_metrics(self):
         from beans.natgrad import NaturalGradientOptimizer
@@ -240,11 +350,11 @@ class NeffNoMixingExperiment(BaseExperiment):
             train_lr=self.train_lr,
             train_metrics=self.train_metrics,
             march_logx=self.march_logx,
-            march_n=self.march_n,
-            march_n_eq=self.march_n_eq,
-            march_val=self.march_val,
-            march_iters=self.march_iters,
-            march_converged=self.march_converged,
+            march_n=[s["n"] for s in self.march_steps],
+            march_n_eq=[s["n_eq"] for s in self.march_steps],
+            march_fres=[s["fres"] for s in self.march_steps],
+            march_iters=[s["iters"] for s in self.march_steps],
+            march_converged=[s["converged"] for s in self.march_steps],
             eval_x=self.eval_x,
             eval_n=self.eval_n,
             eval_n_eq=self.eval_n_eq,

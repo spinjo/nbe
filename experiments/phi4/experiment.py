@@ -22,7 +22,42 @@ from experiments.phi4.eval_utils import (
     xdependence_point,
 )
 from experiments.phi4.plots import plotter
-from experiments.utils import build_stepper, make_controller, make_scheme, run_march
+from experiments.utils import (
+    StepEvents,
+    build_stepper,
+    format_step_line,
+    log_step_events,
+    make_controller,
+    make_scheme,
+    run_march,
+)
+
+
+def _eta_scalar(eta, key):
+    """Species-0 scalar from eta_diag's per-species list; eta_diag is None when factor-out is off."""
+    if eta is None:
+        return None
+    v = eta.get(key)
+    return v[0] if v is not None else None
+
+
+def _log_debug_step(logger, last):
+    """DEBUG companion line: drift_z, pin_n/E, pin_frac, gn_n/E (species-0); skipped when eta_diag
+    is None (an all-n/a line is noise)."""
+    eta = last.get("eta_diag")
+    if eta is None:
+        return
+    dz = last.get("drift_z")
+
+    def fmt(v):
+        return f"{v:+.2e}" if v is not None else "n/a"
+
+    logger.debug(
+        f"    drift_z={f'{dz:.2f}' if dz is not None else 'n/a'} "
+        f"pin_n={fmt(_eta_scalar(eta, 'pin_n'))} pin_E={fmt(_eta_scalar(eta, 'pin_E'))} "
+        f"pin_frac={eta['pin_frac']:+.2f} gn_n={fmt(_eta_scalar(eta, 'gn_n'))} "
+        f"gn_E={fmt(_eta_scalar(eta, 'gn_E'))}"
+    )
 
 
 class Phi4SingleExperiment(BaseExperiment):
@@ -56,6 +91,7 @@ class Phi4SingleExperiment(BaseExperiment):
         # boundary abundance at x0; the n(x)/n(x0) conservation test references it (the elastic
         # collision conserves comoving number exactly, so the excursion is a pure solver-error meter)
         self.n_start = None
+        self.e_start = None
         self.monitor = None  # ConservationMonitor once _march() runs, when telemetry.enabled
 
     def make_closure(self):
@@ -97,6 +133,7 @@ class Phi4SingleExperiment(BaseExperiment):
         n = particle.get_number_density().mean().item()
         n_eq = particle.equilibrium_partner.get_number_density().mean().item()
         self.n_start = n  # the conserved reference for the march's n(x)/n(x0) test
+        self.e_start = particle.get_energy_density().mean().item()
         rel = abs(n / n_eq - 1.0)
         self.pretrain_gate_rel = rel
         self.pretrain_gate_passed = rel < float(self.cfg.pretrain.gate_tol)
@@ -126,6 +163,14 @@ class Phi4SingleExperiment(BaseExperiment):
             f"(integrator={self.cfg.evolution.integrator}, dlogx={self.cfg.evolution.dlogx}, "
             f"step_control={self.cfg.evolution.step_control})"
         )
+        tel = self.cfg.get("telemetry", {})
+        monitor = (
+            ConservationMonitor(LOGGER, log_stride=tel.get("log_stride", 0))
+            if tel.get("enabled", False)
+            else None
+        )
+        self.monitor = monitor
+        tol = float(self.cfg.evolution.pi.tol) if self.cfg.evolution.step_control == "pi" else None
         march = run_march(
             self.stepper,
             self.controller,
@@ -134,67 +179,97 @@ class Phi4SingleExperiment(BaseExperiment):
             logx0=self.logx0,
             logx_max=self.logx_max,
             rho0=self.rho0,
+            monitor=monitor,
         )
-        tel = self.cfg.get("telemetry", {})
-        monitor = (
-            ConservationMonitor(LOGGER, log_stride=tel.get("log_stride", 0))
-            if tel.get("enabled", False)
-            else None
-        )
-        self.monitor = monitor
-        for logx_new, dlogx, last, retries in march:
+        audit_since = StepEvents(0, 0, 0, 0, 0, 0)
+        audited_step = -1
+        counts = dict(healthy=0, noop=0, stall_held=0, resamples=0, jumps=0, pin_skips=0)
+        logx_new = n_ratio = e_ratio = None
+        for logx_new, dlogx, last, retries, events in march:
             # evolution curve at the committed step (re-prepare at B=1; run_step left B=G)
             particle.set_logx(logx_new)
             particle.prepare(self.rho0)
             n = particle.get_number_density().mean().item()
             n_eq = particle.equilibrium_partner.get_number_density().mean().item()
+            e = particle.get_energy_density().mean().item()
+            n_ratio, e_ratio = n / self.n_start, e / self.e_start
             self.march_logx.append(logx_new)
             self.march_history.append(last.get("history", []))
+            eta = last.get("eta_diag")
             self.march_steps.append(
                 {
                     "x": math.exp(logx_new),
                     "iters": last["iters"],
-                    "retries": retries,
+                    "retries_shrink": retries.shrink,
+                    "retries_resample": retries.resample,
                     "dlogx": dlogx,
-                    "mse": last["mse"],
-                    "err2": last.get("err2"),
+                    "fres": last["fres"],
+                    "err": last.get("err"),
                     "cfl": last.get("cfl"),
-                    "redchi2": last["val"],
-                    "snr": last.get("snr"),
-                    "n_over_n0": n / self.n_start,
+                    "drift_z": last.get("drift_z"),
+                    "flag": last["flag"],
+                    "reason": last.get("reason"),
+                    "converged": last["converged"],
+                    "rolled_back": last.get("rolled_back", False),
+                    "dn": last.get("dn"),
+                    "dE": last.get("dE"),
+                    "gn_n": _eta_scalar(eta, "gn_n"),
+                    "gn_E": _eta_scalar(eta, "gn_E"),
+                    "pin_n": _eta_scalar(eta, "pin_n"),
+                    "pin_E": _eta_scalar(eta, "pin_E"),
+                    "pin_frac": eta.get("pin_frac") if eta is not None else None,
+                    "n_over_n0": n_ratio,
                     "n_over_neq": n / n_eq,  # the freeze-out relic (physics result)
-                    "eta_diag": last.get("eta_diag"),
+                    "e_over_e0": e_ratio,
                 }
             )
-            cfl = f", cfl={last['cfl']:.1%}" if last.get("cfl") is not None else ""
-            ed = last.get("eta_diag")
-            beta = f", dbeta={ed['dbeta']:+.2e}" if ed is not None and ed.get("dbeta") else ""
-            eta = (
-                f", dcorr={ed['dcorr']:+.2e}{beta}, res_frac={ed['res_frac']:+.2f}, "
-                f"res_n={ed['res_n']:+.1e}, res_E={ed['res_E']:+.1e}"
-                if ed is not None
-                else ""
+            line = format_step_line(
+                f"logx={logx_new:.3f}",
+                dt=dlogx,
+                iters=last["iters"],
+                flag=last["flag"],
+                reason=last.get("reason"),
+                n_ratio=n_ratio,
+                e_ratio=e_ratio,
+                fres=last["fres"],
+                dn=(last["dn"][0] if last.get("dn") is not None else None),
+                dE=(last["dE"][0] if last.get("dE") is not None else None),
+                cfl=last.get("cfl"),
+                err=last.get("err"),
+                extra=f"n/n_eq={n / n_eq:.3f}",
             )
-            # n/n0: number conservation (== 1 when the solve is good, the elastic collision is n-exact);
-            # n/n_eq: the freeze-out relic; mse: normalized solve loss (1 = residual at the noise scale)
-            msg = (
-                f"logx={logx_new:.3f}: {last['iters']} iters [{last['flag']}], "
-                f"n/n0={n / self.n_start:.3f}, n/n_eq={n / n_eq:.3f}{cfl}, "
-                f"mse={last['mse']:.3g}{eta}"
-            )
-            if last["converged"]:
-                LOGGER.info(msg)
-            elif last.get("rolled_back"):
-                LOGGER.warning(
-                    msg + " -- step HELD (Picard non-contractive; rolled back to last good state)"
-                )
-            else:
-                LOGGER.info(msg + " -- committed at dlogx floor (err2 > tol)")
-            if monitor is not None:  # every committed step (run_march yields only commits)
-                monitor.update(last.get("telemetry"))
+            log_step_events(LOGGER, line, last, tol=tol)
+            _log_debug_step(LOGGER, last)
+            if (
+                monitor is not None
+            ):  # update() itself skips held/rolled-back steps (rec["rolled_back"])
+                monitor.update(last, t=logx_new)
+            if last.get("rolled_back"):
+                counts["stall_held"] += 1
+            elif last["flag"] == "healthy":
+                counts["healthy"] += 1
+            elif last["flag"] == "noop":
+                counts["noop"] += 1
+            counts["resamples"] += retries.resample
+            counts["jumps"] += events.jump
+            counts["pin_skips"] += events.pin_skip
+            audit_since = StepEvents(*(a + b for a, b in zip(audit_since, events, strict=True)))
+            if monitor is not None and monitor.log_stride > 0 and monitor.step > 0:
+                if monitor.step % monitor.log_stride == 0 and monitor.step != audited_step:
+                    LOGGER.info(
+                        monitor.audit_line(logx_new, n_ratio, e_ratio, dict(audit_since._asdict()))
+                    )
+                    audited_step = monitor.step
+                    audit_since = StepEvents(0, 0, 0, 0, 0, 0)
+        if monitor is not None and monitor.step > 0 and monitor.step != audited_step:
+            LOGGER.info(monitor.audit_line(logx_new, n_ratio, e_ratio, dict(audit_since._asdict())))
         if monitor is not None:
             monitor.summary()
-        LOGGER.info(f"Finished marching {len(self.march_logx)} steps")
+        LOGGER.info(
+            f"Finished marching {len(self.march_logx)} steps "
+            f"(healthy={counts['healthy']} noop={counts['noop']} stall-held={counts['stall_held']} "
+            f"resamples={counts['resamples']} jumps={counts['jumps']} pin-skips={counts['pin_skips']})"
+        )
 
     def _init_metrics(self):
         from beans.natgrad import NaturalGradientOptimizer
@@ -279,6 +354,7 @@ class Phi4SingleExperiment(BaseExperiment):
             train_metrics=self.train_metrics,
             march_logx=self.march_logx,
             march_history=self.march_history,
+            monitor_history=self.monitor.history() if self.monitor else None,
             march_steps=self.march_steps,
             setpoints=self._eval_setpoints(),
             eval_x=self.eval_x,

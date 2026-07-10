@@ -46,7 +46,12 @@ evolution:
                           # g=y^2 f in the solver metric) exceeds this -> retry smaller. 0.03 actively caps
                           # accumulation creep in the stiff tail (cheap reactive tail insurance, ~10% extra
                           # steps); 1.0 is an almost-never-fires ceiling. null -> off
- error_norm:              # local-error scale sc = atol + rtol*|g| + c_mc*sigma_MC; also the reported mse
+ jump_guard:              # reject a step whose moment jump is dominated by one heavy-tailed MC draw -> resample, don't shrink
+  enabled: true
+  scale: 10.0             # threshold: jump / MAD_50 (rolling ~50 steps)
+  share: 0.5              # alt trigger: single-sample contribution share (with scale > 3)
+  max_resamples: 2        # resample budget, separate from evolution.max_retries
+ error_norm:              # local-error scale sc = atol + rtol*|g| + c_mc*sigma_MC; also the reported fres
   atol: 1e-6             # absolute tolerance band for the per-step local error in g=y^2*f
   rtol: 1e-3             # relative tolerance band (vs |g|) -- the physical accuracy knob
   c_mc: 2.0             # noise-interlock factor: folds c_mc*sigma_e into the error scale
@@ -100,9 +105,9 @@ evaluation:
  interpolate: false       # restore between committed x's: false=nearest, true=param-space lerp (unreliable, label-swap)
 
 telemetry:
- enabled: false
+ enabled: true
  stride: 0                # >0: run the strided richardson/shadow probes every Nth step (extra forward)
- log_stride: 0            # >0: print a running monitor summary every Nth committed step
+ log_stride: 50           # >0: print a periodic conservation audit line every Nth committed step
 
 defaults:
  - learnedparticle@particle0

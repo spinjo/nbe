@@ -22,7 +22,7 @@ training:
  batchsize: 1200          # Ns outer samples. Memory ~ batchsize*nsamples (confirmed empirically, equal
                           # weight to either factor), so trading batchsize down for more nsamples looks
                           # free in a single-step precision check -- but DON'T: a smaller outer batch
-                          # makes the GN fit itself noisier (mse ~3-6x higher at batchsize=600), and that
+                          # makes the GN fit itself noisier (fres ~3-6x higher at batchsize=600), and that
                           # extra noise re-triggers the bdf2+pi dlogx floor-lock below just as badly as
                           # low collision.nsamples does (confirmed: batchsize=600 with nsamples=2000,
                           # accumulate=3 re-locks permanently by t~70, worse than this config's escape).
@@ -60,6 +60,11 @@ evolution:
  shrink: 0.5
  max_retries: 4
  cfl_guard: 0.05
+ jump_guard:              # reject a step whose moment jump is dominated by one heavy-tailed MC draw -> resample, don't shrink
+  enabled: true
+  scale: 10.0             # threshold: jump / MAD_50 (rolling ~50 steps)
+  share: 0.5              # alt trigger: single-sample contribution share (with scale > 3)
+  max_resamples: 2        # resample budget, separate from evolution.max_retries
  error_norm:
   atol: 1e-6
   rtol: 1e-3
@@ -91,13 +96,13 @@ collision:
                           # (mean, M2, count) stats, not concatenation, so this only costs wall-time).
  weight_rel_floor: 1e-3
 
-# conservation telemetry (default off, zero cost): logs the elastic invariants that are exactly 0 for
-# 2->2 -- number/energy IS-fluxes + CUSUM (M1), eta-ratio jackknife bias (M2), inner-MC Richardson
-# (M3, strided), old-stage audit + fresh-batch shadow (M4). See beans/ode/monitor.py.
+# conservation telemetry: logs elastic invariants exactly 0 for 2->2 -- number/energy IS-fluxes +
+# CUSUM (M1), eta-ratio jackknife bias (M2), inner-MC Richardson (M3, strided), old-stage audit +
+# fresh-batch shadow (M4). See beans/ode/monitor.py.
 telemetry:
- enabled: false
+ enabled: true
  stride: 0                # >0: run the M3/M4 strided probes every Nth step (skips the extra forward)
- log_stride: 0            # >0: print a running monitor summary every Nth committed step
+ log_stride: 50           # >0: print a periodic conservation audit line every Nth committed step
 
 # pretrain quality gate at t=0: the march preserves this boundary condition, so refuse a bad sigmoid fit
 pretrain:

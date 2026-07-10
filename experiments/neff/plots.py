@@ -75,24 +75,24 @@ def _plot_freezeout(plot_path, plot_dict):
 
 
 def _plot_march(plot_path, plot_dict):
-    # per-step Picard diagnostics vs logx: stop residual + iteration count
+    # per-step Picard diagnostics vs logx: normalized fit residual + iteration count
     logx = plot_dict["march_logx"]
-    val, iters, conv = (
-        plot_dict["march_val"],
+    fres, iters, conv = (
+        plot_dict["march_fres"],
         plot_dict["march_iters"],
         plot_dict["march_converged"],
     )
     with PdfPages(f"{plot_path}/march.pdf") as file:
         fig, ax = plt.subplots()
         ax.set_yscale("log")
-        ax.plot(logx, val, "b-o", ms=3)
-        bad = [(lx, v) for lx, v, c in zip(logx, val, conv, strict=True) if not c]
+        ax.plot(logx, fres, "b-o", ms=3)
+        bad = [(lx, v) for lx, v, c in zip(logx, fres, conv, strict=True) if not c]
         if bad:
             ax.plot([b[0] for b in bad], [b[1] for b in bad], "rx", ms=8, label="not converged")
             ax.legend(frameon=False)
-        ax.axhline(1.0, color="k", ls="--", lw=0.5)  # reduced chi^2 = 1 is the MC noise floor
+        ax.axhline(1.0, color="k", ls="--", lw=0.5)  # 1 = residual at the noise/tol floor
         ax.set_xlabel(r"$\log x$")
-        ax.set_ylabel(r"reduced $\chi^2$ (stop criterion)")
+        ax.set_ylabel("fres (normalized fit residual)")
         fig.savefig(file, format="pdf", bbox_inches="tight")
         plt.close()
 

@@ -45,7 +45,12 @@ evolution:
  shrink: 0.5              # retry: shrink dlogx on a rejected step
  max_retries: 4           # retry: max reject-and-retry attempts per step
  cfl_guard: 0.03          # CFL guard: reject a step whose Fisher-Rao length exceeds this -> retry smaller. null -> off
- error_norm:              # local-error scale sc = atol + rtol*|g| + c_mc*sigma_MC; also the reported mse
+ jump_guard:              # reject a step whose moment jump is dominated by one heavy-tailed MC draw -> resample, don't shrink
+  enabled: true
+  scale: 10.0             # threshold: jump / MAD_50 (rolling ~50 steps)
+  share: 0.5              # alt trigger: single-sample contribution share (with scale > 3)
+  max_resamples: 2        # resample budget, separate from evolution.max_retries
+ error_norm:              # local-error scale sc = atol + rtol*|g| + c_mc*sigma_MC; also the reported fres
   atol: 1e-6
   rtol: 1e-3             # the physical accuracy knob
   c_mc: 2.0
@@ -71,12 +76,11 @@ collision:
  accumulate: 1            # average this many independent inner-MC chunks per collision eval
  weight_rel_floor: 1e-3
 
-# conservation telemetry (default off, zero cost): species-0 and joint cross-species invariant
-# fluxes (see beans/ode/monitor.py, stepper.py::_telemetry)
+# conservation telemetry: species-0 and joint cross-species invariant fluxes (see beans/ode/monitor.py, stepper.py::_telemetry)
 telemetry:
- enabled: false
+ enabled: true
  stride: 0                # >0: run the strided richardson/shadow probes every Nth step (extra forward)
- log_stride: 0            # >0: print a running monitor summary every Nth committed step
+ log_stride: 50           # >0: print a periodic conservation audit line every Nth committed step
 
 pretrain:
  gate_tol: 1e-3

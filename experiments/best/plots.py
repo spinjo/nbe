@@ -15,11 +15,11 @@ import math
 import matplotlib.pyplot as plt
 import torch
 from matplotlib.backends.backend_pdf import PdfPages
-from matplotlib.colors import Normalize
 from scipy.optimize import brentq, fsolve
 
 from beans.bessel import bessel_z2k2, bessel_zk1
 from experiments.plots import plot_training_metric
+from experiments.stepping_plots import plot_stepping
 
 _N_DIST = 100  # Bose k-series terms (matches beans.particle.EquilibriumParticle default)
 
@@ -121,102 +121,24 @@ def _plot_pretraining(plot_path, plot_dict):
                 plot_training_metric(file=file, metrics=[vals], metric_label=key, labels=[key])
 
 
-# --- stepping: per-ODE-step diagnostics vs physical time t (phi4's stepping.pdf, t-axis) -----------
-
-# STEP-WISE: one scalar per committed t-step. Conservation meters first (N/N0, E/E0 from 1 is the
-# solver+integrator error -- the elastic 2->2 target conserves both exactly), then march cost, then
-# solver internals. (key, ylabel, log-y, hline).
-_STEP_SUMMARY = [
-    ("n_over_n0", r"$N / N_0$ (number conservation)", False, 1.0),
-    ("e_over_e0", r"$E / E_0$ (energy conservation)", False, 1.0),
-    ("dt", r"committed $\Delta t$", True, None),
-    ("iters", "Picard iterations", False, None),
-    ("retries", "step retries", False, None),
-    ("mse", "final normalized solve loss (1 = noise/tol scale)", True, 1.0),
-    ("cfl", "Fisher-Rao step length", True, None),  # guard reference drawn from cfg below
-    ("err2", "embedded error (PI signal)", True, None),
-    ("snr", "median drift SNR", True, None),
-]
-
-# ITERATION-WISE: one line per committed t-step (x-axis = Picard iteration), colored by t.
-_STEP_ITER_METRICS = [
-    ("mse", "normalized solve loss (1 = noise/tol scale)", True, 1.0),
-    ("dn_iter", r"$|\Delta n / n|$ per iter", True, None),
-    ("grad_norm", "natgrad step length", True, None),
-    ("step_scale", "line-search step scale", False, None),
-    ("sigma_max", r"$\sigma_\mathrm{max}$", True, None),
-    ("sigma_min", r"$\sigma_\mathrm{min}$", True, None),
-    ("rank", "solver rank", False, None),
-]
+# --- stepping: per-ODE-step diagnostics vs physical time t (shared with phi4/phi4_n via
+# experiments/stepping_plots.py) ----------------------------------------------------------------
 
 
 def _plot_stepping(cfg, plot_path, plot_dict):
+    number_changing = "2to3" in str(cfg.get("exp_type", ""))  # n is NOT conserved for 2->3
     with PdfPages(f"{plot_path}/stepping.pdf") as file:
-        _plot_step_summary(cfg, file, plot_dict)
-        _plot_step_iterations(file, plot_dict)
-
-
-def _plot_step_summary(cfg, file, plot_dict):
-    # one page per metric, one point per committed t-step (x-axis = physical time t)
-    steps = plot_dict.get("march_steps") or []
-    if not steps:
-        return
-    guard = cfg.evolution.get("cfl_guard", None)
-    for key, label, logy, hline in _STEP_SUMMARY:
-        pts = [(s["t"], s[key]) for s in steps if s.get(key) is not None]
-        if logy:
-            pts = [(t, v) for t, v in pts if v > 0]  # drop exact-zero (noop) points on a log axis
-        if not pts:
-            continue
-        fig, ax = plt.subplots()
-        if logy:
-            ax.set_yscale("log")
-        ax.plot([t for t, _ in pts], [v for _, v in pts], "-o", ms=3, color="C0")
-        ref = guard if key == "cfl" else hline  # the cfl page marks the active guard ceiling
-        if ref is not None:
-            ax.axhline(float(ref), color="k", ls="--", lw=0.5)
-        ax.set_xlabel(r"$t$ (physical time)")
-        ax.set_ylabel(label)
-        fig.savefig(file, format="pdf", bbox_inches="tight")
-        plt.close()
-
-
-def _plot_step_iterations(file, plot_dict):
-    # one page per metric, one line per committed t-step (x-axis = Picard iteration), colored by t
-    steps = [
-        (s["t"], h)
-        for s, h in zip(plot_dict["march_steps"], plot_dict["march_history"], strict=True)
-        if h
-    ]
-    if not steps:
-        return
-    ts = [t for t, _ in steps]
-    norm = Normalize(vmin=min(ts), vmax=max(ts)) if max(ts) > min(ts) else None
-    cmap = plt.get_cmap("viridis")
-
-    def color(t):
-        return cmap(norm(t)) if norm else cmap(0.5)
-
-    for key, label, logy, hline in _STEP_ITER_METRICS:
-        series = [(t, [(e["iter"], e[key]) for e in h if e.get(key) is not None]) for t, h in steps]
-        series = [(t, pts) for t, pts in series if pts]
-        if not series:
-            continue
-        fig, ax = plt.subplots()
-        if logy:
-            ax.set_yscale("log")
-        for t, pts in series:
-            ax.plot([i for i, _ in pts], [v for _, v in pts], "-o", ms=3, color=color(t))
-        if hline is not None:
-            ax.axhline(hline, color="k", ls="--", lw=0.5)
-        ax.set_xlabel("Picard iteration")
-        ax.set_ylabel(label)
-        if norm:
-            sm = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
-            sm.set_array([])
-            fig.colorbar(sm, ax=ax, label=r"$t$ (physical time)")
-        fig.savefig(file, format="pdf", bbox_inches="tight")
-        plt.close()
+        plot_stepping(
+            file,
+            [plot_dict.get("march_steps") or []],
+            clock_label=r"$t$ (physical time)",
+            log_clock=False,
+            cfg=cfg,
+            march_history=plot_dict.get("march_history"),
+            monitor_history=plot_dict.get("monitor_history"),
+            n_conserved=not number_changing,
+            e_conserved=True,  # energy conserved in both 2to2 and 2to3
+        )
 
 
 # --- reproduce: the paper's Fig 3 (two panels on one page) -----------------------------------------
@@ -278,7 +200,9 @@ def _plot_reproduce(cfg, plot_path, plot_dict):
         # page 1: f(p), the occupation number the paper plots (log-y).
         _distribution_page(file, use_y2f=False, ylabel=r"$f(p)$", logy=True)
         # page 2: p^2 f(p), the MC sampling density -- where the run actually carries statistical weight.
-        _distribution_page(file, use_y2f=True, ylabel=r"$p^2 f(p)$  (MC sampling density)", logy=False)
+        _distribution_page(
+            file, use_y2f=True, ylabel=r"$p^2 f(p)$  (MC sampling density)", logy=False
+        )
         # page 3: p^2 f(p) on a log-y axis -- BEST Fig 4's bottom-left panel style; resolves the
         # low-|p| Bose pile-up and the tail decades that the linear page compresses.
         _distribution_page(file, use_y2f=True, ylabel=r"$p^2 f(p)$", logy=True)
@@ -317,8 +241,12 @@ def _plot_collision(plot_path, plot_dict):
     with PdfPages(f"{plot_path}/collision.pdf") as file:
         if analytic is not None:
             fig, (ax, ax_ratio, ax_logratio) = plt.subplots(
-                3, 1, figsize=(6, 7.5), sharex=True,
-                height_ratios=[3, 1, 1], gridspec_kw={"hspace": 0.08},
+                3,
+                1,
+                figsize=(6, 7.5),
+                sharex=True,
+                height_ratios=[3, 1, 1],
+                gridspec_kw={"hspace": 0.08},
             )
         else:
             fig, ax = plt.subplots(figsize=(6, 4.5))
@@ -328,8 +256,15 @@ def _plot_collision(plot_path, plot_dict):
             d = data[ns]
             color = cmap(i / max(len(ns_sorted) - 1, 1))
             ax.errorbar(
-                d["y"], d["net"].abs(), yerr=d["net_std"], fmt="o", ms=1.5, lw=0.5,
-                color=color, alpha=0.8, label=f"nsamples={ns}",
+                d["y"],
+                d["net"].abs(),
+                yerr=d["net_std"],
+                fmt="o",
+                ms=1.5,
+                lw=0.5,
+                color=color,
+                alpha=0.8,
+                label=f"nsamples={ns}",
             )
             if ax_ratio is not None:
                 ratio = d["net"] / analytic["net"]
@@ -338,8 +273,14 @@ def _plot_collision(plot_path, plot_dict):
                     d["y"], ratio, yerr=ratio_err, fmt="o", ms=1.5, lw=0.5, color=color, alpha=0.8
                 )
                 ax_logratio.errorbar(
-                    d["y"], (ratio - 1.0).abs(), yerr=ratio_err, fmt="o", ms=1.5, lw=0.5,
-                    color=color, alpha=0.8,
+                    d["y"],
+                    (ratio - 1.0).abs(),
+                    yerr=ratio_err,
+                    fmt="o",
+                    ms=1.5,
+                    lw=0.5,
+                    color=color,
+                    alpha=0.8,
                 )
 
         if analytic is not None:
@@ -370,8 +311,15 @@ def _plot_collision(plot_path, plot_dict):
             d = data[ns]
             color = cmap(i / max(len(ns_sorted) - 1, 1))
             ax2.errorbar(
-                d["y"], d["net"], yerr=d["net_std"], fmt="o", ms=1.5, lw=0.5,
-                color=color, alpha=0.8, label=f"nsamples={ns}",
+                d["y"],
+                d["net"],
+                yerr=d["net_std"],
+                fmt="o",
+                ms=1.5,
+                lw=0.5,
+                color=color,
+                alpha=0.8,
+                label=f"nsamples={ns}",
             )
         if analytic is not None:
             ax2.plot(analytic["y"], analytic["net"], "r-", lw=1, label="semi-analytical")

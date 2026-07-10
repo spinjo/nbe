@@ -35,6 +35,12 @@ class ConstParticle(nn.Module):
     def get_number_density(self):
         return self.theta.detach().abs()  # stand-in abundance for the stepper's dn_iter tracker
 
+    def get_energy_density(self):
+        return self.theta.detach().abs()  # stand-in; no separate energy structure
+
+    def get_energy(self, y):
+        return torch.ones_like(y) * self.theta[0].detach().abs()
+
     def set_logx(self, logx):
         self._logx = float(logx)
 

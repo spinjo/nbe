@@ -117,8 +117,8 @@ def test_ab2_self_starts_as_euler():
     assert err is None
     # an old stage but no previous step size (first proper call) also self-starts
     old = _step([0.3, 0.5], [0.03, 0.04])
-    _, _, err2 = AdamsBashforth2().build(g_minus, live, old, dlogx=0.2, dlogx_prev=None)
-    assert err2 is None
+    _, _, err = AdamsBashforth2().build(g_minus, live, old, dlogx=0.2, dlogx_prev=None)
+    assert err is None
 
 
 def test_ab2_constant_step():

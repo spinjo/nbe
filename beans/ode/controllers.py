@@ -25,8 +25,8 @@ class FixedStep(StepController):
 
 class PIController(StepController):
     """PI step control off the embedded local-error estimate (CN's RK2(1) pair). Reads
-    last_result["err2"] (WRMS, the control signal); rho = beta*(tol/err2)^(kI/(p+1)) *
-    (err2_prev/err2)^(kP/(p+1)), clamped to [rho_min, rho_grow].
+    last_result["err"] (WRMS, the control signal); rho = beta*(tol/err)^(kI/(p+1)) *
+    (err_prev/err)^(kP/(p+1)), clamped to [rho_min, rho_grow].
 
     p is wired from the advancing scheme's `order` (2 for CN and BDF2): the embedded estimate is the
     local error of the 1st-order member of the pair (~h^2), and this codebase controls on p = the
@@ -63,32 +63,36 @@ class PIController(StepController):
         self.rho_min = float(rho_min)
         self.rho_grow = float(rho_grow)
         self.logger = logger
-        self._err2_prev = None
+        self._err_prev = None
+        self._floor_hits = 0
 
     def next_dlogx(self, last_result=None):
         if last_result is None:
             return self._clamp(self.dlogx)
-        err2 = last_result.get("err2")
-        if err2 is None or not math.isfinite(err2) or err2 <= 0.0:
+        err = last_result.get("err")
+        if err is None or not math.isfinite(err) or err <= 0.0:
             # no usable error estimate (Euler / under-solved): fall back to a coarse shrink-on-reject
             if not last_result["converged"]:
                 self.dlogx *= self.rho_min
             return self._clamp(self.dlogx)
         e = self.kI / (self.p + 1)
-        rho = self.beta * (self.tol / err2) ** e
-        if self._err2_prev is not None and self._err2_prev > 0.0:
-            rho *= (self._err2_prev / err2) ** (self.kP / (self.p + 1))
+        rho = self.beta * (self.tol / err) ** e
+        if self._err_prev is not None and self._err_prev > 0.0:
+            rho *= (self._err_prev / err) ** (self.kP / (self.p + 1))
         rho = min(max(rho, self.rho_min), self.rho_grow)
-        self._err2_prev = err2
+        self._err_prev = err
         self.dlogx *= rho
         return self._clamp(self.dlogx)
 
     def _clamp(self, dlogx):
         floored = max(dlogx, self.dlogx_floor)
-        if floored > dlogx and self.logger is not None:
-            self.logger.info(
-                f"  dlogx hit the MC-noise floor {self.dlogx_floor:.3g} "
-                f"(raise collision.nsamples to tighten further)"
-            )
+        if floored > dlogx:
+            self._floor_hits += 1
+            # rate-limit: log first hit + every 50th to avoid flooding a floor-locked march
+            if self.logger is not None and (self._floor_hits == 1 or self._floor_hits % 50 == 0):
+                self.logger.info(
+                    f"[event] dt floor binding (drift below MC resolution; raise nsamples) "
+                    f"floor={self.dlogx_floor:.3g} hit={self._floor_hits}"
+                )
         self.dlogx = min(floored, self.dlogx_max)
         return self.dlogx

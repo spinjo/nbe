@@ -1,3 +1,4 @@
+import collections
 import math
 
 import torch
@@ -13,6 +14,14 @@ from beans.ode import (
     PIController,
 )
 from experiments.logger import LOGGER
+
+# Yielded per committed/held march slot. RetryCounts.resample includes jump-caused resamples
+# (see StepEvents.jump for that count alone). StepEvents fields are per-slot, not cumulative --
+# accumulating and resetting is the caller's job.
+RetryCounts = collections.namedtuple("RetryCounts", ["shrink", "resample"])
+StepEvents = collections.namedtuple(
+    "StepEvents", ["stall", "cap", "jump", "resample", "pin_skip", "floor"]
+)
 
 
 def make_scheme(cfg):
@@ -71,9 +80,9 @@ def make_controller(cfg, scheme):
 
 def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, ip=None):
     """ODEStepper wired from cfg (shared by phi4 / phi4_n / neff). The embedded-error acceptance gate
-    (err2, the blow-up + accuracy guard) needs the CN local-error estimate, so tol is passed only when
+    (err, the blow-up + accuracy guard) needs the CN local-error estimate, so tol is passed only when
     step_control=pi; other modes accept on the exit flag alone (no embedded estimate available). The
-    error-norm scale (atol/rtol/c_mc) also drives the reported mse metric, so it is read for all modes."""
+    error-norm scale (atol/rtol/c_mc) also drives the reported fres metric, so it is read for all modes."""
     c = cfg.collision
     ev = cfg.evolution
     en = ev.get("error_norm", {})
@@ -104,53 +113,108 @@ def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, ip=None):
         rtol=en.get("rtol", 1e-3),
         c_mc=en.get("c_mc", 1.0),
         cfl_guard=ev.get("cfl_guard", None),
+        jump_guard=ev.get("jump_guard", None),
         telemetry=tel.get("enabled", False),
         telemetry_stride=tel.get("stride", 0),
         ip=ip,
     )
 
 
-def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0):
-    """Shared x-march loop (phi4 / phi4_n / neff). Owns the step loop, the pi reject-and-retry with
-    rollback, and BOTH history carries -- the FSAL old-node (CN) and the previous-solution carry
-    (BDF2, g_{n-1} + previous step size). Yields (logx_new, dlogx, result, retries) per COMMITTED
-    step; the caller does its own per-step bookkeeping and logging. A rejected step is rolled back to
-    logx_minus and re-run at a shrunk dlogx (fixed always commits on the first attempt)."""
-    retry = ev.step_control == "pi"
-    max_retries, dlogx_min = (int(ev.max_retries), float(ev.dlogx_min)) if retry else (0, 0.0)
+def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0, monitor=None):
+    """Shared x-march loop (phi4 / phi4_n / neff). Owns the step loop, reject-and-retry (shrink
+    and/or resample) with rollback, both history carries -- the FSAL old-node (CN) and the
+    previous-solution carry (BDF2, g_{n-1} + previous step size) -- and rejected-attempt selection-
+    bias accounting. Yields (logx_new, dlogx, result, retries, events) per COMMITTED-OR-HELD step;
+    the caller does its own per-step bookkeeping and logging.
+
+    Two retry actions, never both for the same attempt:
+    - shrink: pi-only, away from dlogx_floor. Goes through controller.on_reject, the only action
+      that mutates dlogx permanently.
+    - resample: same dlogx, fresh MC draw, no call to on_reject. Used by fixed control (no shrink
+      concept), by pi once at dlogx_floor, and always for reason=="jump" (a bad-draw problem, not
+      a step-size one). Jump resamples draw from their own `jump_guard.max_resamples` budget,
+      separate from the generic shrink/resample pool (`max_retries`) used by stall/cap/diverged/cfl.
+    """
+    retry_pi = ev.step_control == "pi"
+    max_retries = int(ev.max_retries)
+    dlogx_min = float(ev.dlogx_min)
+    max_resamples = int(ev.get("jump_guard", {}).get("max_resamples", 2))
 
     node = stepper.prime_node(logx0)  # FSAL old-node seed (None unless the scheme needs it)
     old_solution, dlogx_prev = None, None  # BDF2 g_{n-1} carry (None -> self-start Euler)
     logx, last = logx0, None
     while logx < logx_max - 1e-12:
         dlogx = controller.next_dlogx(last)
-        attempt = 0
+        shrink_used = resample_used = jump_resamples_used = 0
+        rejected_tel = []  # (inj_n, inj_n_se, inj_E, inj_E_se) of every discarded attempt this slot
         while True:
             logx_new = min(logx + dlogx, logx_max)
             last = stepper.run_step(
                 logx, logx_new, old_node=node, old_solution=old_solution, dlogx_prev=dlogx_prev
             )
-            if last["converged"] or attempt >= max_retries or dlogx <= dlogx_min * (1 + 1e-9):
+            if last["converged"]:
                 break
-            trajectory.restore_nearest(logx, rho0)  # roll back to logx_minus, retry smaller
-            dlogx = controller.on_reject(shrink=float(ev.shrink), floor=dlogx_min)
-            attempt += 1
-            LOGGER.info(f"  retry {attempt}/{max_retries} at dlogx={dlogx:.3g} ({last['flag']})")
+            reason = last.get("reason")
+            if reason == "jump":
+                # own budget; never falls through to the generic pool once exhausted.
+                action, used, budget = "resample", jump_resamples_used, max_resamples
+            else:
+                at_floor = retry_pi and dlogx <= (
+                    getattr(controller, "dlogx_floor", dlogx_min) * (1 + 1e-9)
+                )
+                action = "resample" if (not retry_pi or at_floor) else "shrink"
+                used, budget = shrink_used + resample_used, max_retries
+            if used >= budget:
+                break
+            tel = last.get("telemetry")
+            if tel is not None and tel.get("inj_n") is not None:
+                rejected_tel.append(
+                    (tel["inj_n"], tel.get("inj_n_se", 0.0), tel["inj_E"], tel.get("inj_E_se", 0.0))
+                )
+            trajectory.restore_nearest(logx, rho0)  # roll back to logx_minus, retry
+            if action == "shrink":
+                dlogx = controller.on_reject(shrink=float(ev.shrink), floor=dlogx_min)
+                shrink_used += 1
+                LOGGER.info(
+                    f"  RETRY {shrink_used}/{max_retries} shrink [{last['flag']}/{reason}] "
+                    f"dt->{dlogx:.3g}"
+                )
+            elif reason == "jump":
+                jump_resamples_used += 1
+                LOGGER.info(
+                    f"  RETRY {jump_resamples_used}/{max_resamples} resample "
+                    f"[{last['flag']}/{reason}]"
+                )
+            else:
+                resample_used += 1
+                LOGGER.info(
+                    f"  RETRY {resample_used}/{max_retries} resample [{last['flag']}/{reason}]"
+                )
         # A step whose retry budget / step floor is exhausted still commits (t advances) -- but only if
         # the Picard solve produced a USABLE iterate. flag in {healthy, noop} with cfl within the guard
-        # left theta at a converged fit that merely missed the err2 accuracy tol (commit, coarser than
+        # left theta at a converged fit that merely missed the err accuracy tol (commit, coarser than
         # desired -- the common floor-bound case). We roll back and hold the last good state instead when
         # the terminal iterate is NOT usable: flag in {stall, cap} is a non-contractive Picard iterate
-        # that can be an O(1e6) invariant blow-up, and a cfl beyond the guard is a runaway jump (the same
-        # jumps the guard rejects mid-retry, here about to be force-committed at the floor and collapse a
-        # conserved moment). Holding is a benign no-op; committing either poisons the trajectory and every
+        # that can be an O(1e6) invariant blow-up, a cfl beyond the guard is a runaway jump, and
+        # reason=="jump" is the moment-jump gate firing -- all three are the same jumps the
+        # guard rejects mid-retry, here about to be force-committed at the floor and collapse a
+        # conserved moment. Holding is a benign no-op; committing either poisons the trajectory and every
         # downstream FSAL/BDF2 history carry.
         cfl_guard = ev.get("cfl_guard", None)
         cfl_runaway = (
             cfl_guard is not None and last.get("cfl") is not None and last["cfl"] > float(cfl_guard)
         )
-        rolled_back = last["flag"] in ("stall", "cap") or cfl_runaway
+        rolled_back = (
+            last["flag"] in ("stall", "cap") or cfl_runaway or last.get("reason") == "jump"
+        )
         if rolled_back:
+            # terminal attempt never got applied either -- one more rejected attempt, replacement =
+            # null move.
+            tel = last.get("telemetry")
+            if tel is not None and tel.get("inj_n") is not None:
+                rejected_tel.append(
+                    (tel["inj_n"], tel.get("inj_n_se", 0.0), tel["inj_E"], tel.get("inj_E_se", 0.0))
+                )
             trajectory.restore_nearest(logx, rho0)
         trajectory.snapshot(logx_new)
         if not rolled_back:  # refresh the history carries only from a usable iterate
@@ -159,9 +223,99 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0):
             if last.get("solution_carry") is not None:  # BDF2: g_n becomes next step's g_{n-1}
                 old_solution = last["solution_carry"]
         last["rolled_back"] = rolled_back  # let the caller log commit-at-floor vs held distinctly
+
+        if monitor is not None and rejected_tel:
+            if rolled_back:  # replacement = null move (state never advanced this slot)
+                for inj_n, inj_n_se, inj_E, inj_E_se in rejected_tel:
+                    monitor.update_selection(inj_n, inj_n_se, inj_E, inj_E_se, t=logx_new)
+            else:  # replacement = the eventual committed attempt's own applied increment
+                final_tel = last.get("telemetry") or {}
+                final_n, final_n_se = final_tel.get("inj_n"), final_tel.get("inj_n_se", 0.0)
+                final_E, final_E_se = final_tel.get("inj_E"), final_tel.get("inj_E_se", 0.0)
+                if final_n is not None:
+                    for inj_n, inj_n_se, inj_E, inj_E_se in rejected_tel:
+                        monitor.update_selection(
+                            inj_n - final_n,
+                            math.sqrt(inj_n_se**2 + final_n_se**2),
+                            inj_E - final_E,
+                            math.sqrt(inj_E_se**2 + final_E_se**2),
+                            t=logx_new,
+                        )
+
         dlogx_prev = logx_new - logx
-        yield logx_new, logx_new - logx, last, attempt
+        retries = RetryCounts(shrink=shrink_used, resample=resample_used + jump_resamples_used)
+        events = StepEvents(
+            stall=int(last["flag"] == "stall"),
+            cap=int(last["flag"] == "cap"),
+            jump=jump_resamples_used,
+            resample=retries.resample,
+            pin_skip=int(bool((last.get("eta_diag") or {}).get("skipped"))),
+            floor=int((not last["converged"]) and (not rolled_back)),
+        )
+        yield logx_new, logx_new - logx, last, retries, events
         logx = logx_new
+
+
+def format_step_line(
+    clock_str,
+    *,
+    dt,
+    iters,
+    flag,
+    reason,
+    n_ratio,
+    e_ratio,
+    fres,
+    dn=None,
+    dE=None,
+    cfl=None,
+    err=None,
+    extra="",
+):
+    """Canonical per-step INFO line. `clock_str` is pre-formatted by the caller (best/neff use
+    f"t={t:.3e}", phi4/phi4_n use f"logx={x:.3f}"). `extra` is a pre-formatted, caller-built suffix
+    (phi4's n/n_eq, phi4_n's per-species brackets), inserted right after e/e0. dn/dE/cfl/err are
+    omitted when None -- pre-telemetry runs or configs with no cfl_guard/pi control."""
+    parts = [
+        clock_str,
+        f"dt={dt:.3g}",
+        f"it={iters}",
+        f"[{flag}/{reason}]",
+        f"n/n0={n_ratio:.5f}",
+        f"e/e0={e_ratio:.5f}",
+    ]
+    if extra:
+        parts.append(extra)
+    if dn is not None:
+        parts.append(f"dn={dn:+.1e}")
+    if dE is not None:
+        parts.append(f"dE={dE:+.1e}")
+    if cfl is not None:
+        parts.append(f"cfl={cfl:.1e}")
+    parts.append(f"fres={fres:.3g}")
+    if err is not None:
+        parts.append(f"err={err:.2g}")
+    return " ".join(parts)
+
+
+def log_step_events(logger, line, last, *, tol=None):
+    """ACTION suffix + level for one committed/held step's already-built line: a clean commit logs
+    the plain line at INFO; a held step (last["rolled_back"]) logs `-- HELD [flag/reason]` at
+    WARNING; a floor-commit (accepted despite missing the pi err tol) logs `-- FLOOR-COMMIT
+    [flag/reason]` at INFO. Also emits the species-0 pin-skip WARNING when eta_diag['skipped'] is
+    truthy -- species-0-only, since eta_diag carries no per-species breakdown."""
+    flag, reason = last.get("flag"), last.get("reason")
+    if last["converged"]:
+        logger.info(line)
+    elif last.get("rolled_back"):
+        logger.warning(f"{line} -- HELD [{flag}/{reason}]")
+    else:
+        err = last.get("err")
+        suffix = f" err={err:.2g}>tol={tol:.2g}" if (err is not None and tol is not None) else ""
+        logger.info(f"{line} -- FLOOR-COMMIT [{flag}/{reason}]{suffix}")
+    eta = last.get("eta_diag")
+    if eta and eta.get("skipped"):
+        logger.warning("[event] pin-skip species=0 (no leverage)")
 
 
 def trapezoidal_weights(x):

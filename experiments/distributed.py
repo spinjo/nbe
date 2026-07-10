@@ -47,6 +47,25 @@ def broadcast_int(value: int, src: int = 0) -> int:
     return int(t.item())
 
 
+def broadcast_float(value: float, src: int = 0) -> float:
+    """Broadcast a python float from ``src``; returns ``value`` unchanged if not distributed."""
+    if not is_initialized():
+        return value
+    t = torch.tensor(float(value), dtype=torch.float64)
+    dist.broadcast(t, src=src)
+    return float(t.item())
+
+
+def broadcast_floats(values, src: int = 0):
+    """Broadcast a list of python floats from ``src`` as ONE tensor (batched -- avoids N separate
+    collective calls). Returns a new list, or ``list(values)`` unchanged if not distributed."""
+    if not is_initialized():
+        return list(values)
+    t = torch.tensor(list(values), dtype=torch.float64)
+    dist.broadcast(t, src=src)
+    return t.tolist()
+
+
 def broadcast_module_(modules, src: int = 0):
     """Broadcast every parameter of ``modules`` from ``src`` in-place (no-op if not distributed).
 

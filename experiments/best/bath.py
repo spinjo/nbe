@@ -25,7 +25,11 @@ class Elastic2to2(StaticBox):
         super().__init__(*args, **kwargs)
         assert len(self.particles) == 1
         proc = BestCollisionTerm(
-            idxs_in=(0, 0), idxs_out=(0, 0), particles=self.particles, coupling=coupling, multiplicity=2.0
+            idxs_in=(0, 0),
+            idxs_out=(0, 0),
+            particles=self.particles,
+            coupling=coupling,
+            multiplicity=2.0,
         )
         self.process_list = [proc]
         self.process_list_by_particle = {0: [proc]}
@@ -40,10 +44,18 @@ class Cannibal2to3(StaticBox):
         super().__init__(*args, **kwargs)
         assert len(self.particles) == 1
         c2 = BestCollisionTerm(
-            idxs_in=(0, 0), idxs_out=(0, 0, 0), particles=self.particles, coupling=coupling, multiplicity=2.0
+            idxs_in=(0, 0),
+            idxs_out=(0, 0, 0),
+            particles=self.particles,
+            coupling=coupling,
+            multiplicity=2.0,
         )
         c3 = BestCollisionTerm(
-            idxs_in=(0, 0, 0), idxs_out=(0, 0), particles=self.particles, coupling=coupling, multiplicity=3.0
+            idxs_in=(0, 0, 0),
+            idxs_out=(0, 0),
+            particles=self.particles,
+            coupling=coupling,
+            multiplicity=3.0,
         )
         self.process_list = [c2, c3]
         self.process_list_by_particle = {0: [c2, c3]}

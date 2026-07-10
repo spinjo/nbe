@@ -1,13 +1,11 @@
 """phi4 freeze-out plots. x = exp(logx) is the freeze-out clock; z = y/T_0."""
 
-import math
-
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.backends.backend_pdf import PdfPages
-from matplotlib.colors import LogNorm
 
 from experiments.plots import plot_training_metric
+from experiments.stepping_plots import plot_stepping
 
 _YREF = [1e0, 1e-2, 1e-4, 1e-6]  # grid lines on the log error panels
 _FEATURE_LABELS = {
@@ -68,149 +66,29 @@ def _plot_pretraining(plot_path, plot_dict):
                 plot_training_metric(file=file, metrics=[vals], metric_label=key, labels=[key])
 
 
-# --- stepping: per-ODE-step diagnostics ------------------------------------------------------------
-
-# STEP-WISE: one scalar per committed x-step vs the freeze-out clock x. (key, ylabel, log-y, hline).
-# These show how the solve behaves along the march -- where it stiffens (iters/retries up, dlogx down)
-# and where the step gets large (cfl); mse/err2 are the exit accuracy, cfl the Fisher-Rao step length.
-_STEP_SUMMARY = [
-    # accuracy meter first (n/n(x0) from 1 is pure solver error), then the freeze-out relic, then
-    # march cost, then solver internals.
-    ("n_over_n0", r"$n / n(x_0)$ (conservation)", False, 1.0),
-    ("n_over_neq", r"$n / n_\mathrm{eq}$ (relic)", False, 1.0),
-    ("dlogx", r"committed $\Delta \log x$", True, None),
-    ("iters", "Picard iterations", False, None),
-    ("retries", "step retries", False, None),
-    ("mse", "final normalized solve loss (1 = noise/tol scale)", True, 1.0),
-    ("cfl", "Fisher-Rao step length", True, None),  # guard reference drawn from cfg below
-    ("err2", "CN embedded error (PI signal)", True, None),
-    ("snr", "median drift SNR", True, None),
-]
-
-# ITERATION-WISE: one line per committed x-step (x-axis = Picard iteration), colored by x. The
-# normalized solve loss is the headline (1 = residual at the noise/tol scale).
-_STEP_ITER_METRICS = [
-    ("mse", "normalized solve loss (1 = noise/tol scale)", True, 1.0),
-    ("dn_iter", r"$|\Delta n / n|$ per iter", True, None),
-    ("grad_norm", "natgrad step length", True, None),
-    ("step_scale", "line-search step scale", False, None),
-    ("sigma_max", r"$\sigma_\mathrm{max}$", True, None),
-    ("sigma_min", r"$\sigma_\mathrm{min}$", True, None),
-    ("rank", "solver rank", False, None),
-]
+# --- stepping: per-ODE-step diagnostics (shared with best/phi4_n, see experiments/stepping_plots.py)
 
 
 def _plot_stepping(cfg, plot_path, plot_dict):
-    with PdfPages(f"{plot_path}/stepping.pdf") as file:
-        _plot_step_summary(cfg, file, plot_dict)
-        _plot_totals_summary(file, plot_dict)
-        _plot_step_iterations(file, plot_dict)
-
-
-# aggregate (summed-over-species) conservation: only the sum holds under species-changing processes
-# (model.processes=all); the per-species n/n0 in _STEP_SUMMARY is the tighter meter for self/elastic
-_TOTALS_SUMMARY = [
-    ("n_total_over_n0", r"$\sum_i n_i / \sum_i n_i(x_0)$ (total number)", 1.0),
-    ("e_total_over_e0", r"$\sum_i \rho_i / \sum_i \rho_i(x_0)$ (total energy)", 1.0),
-]
-
-
-def _plot_totals_summary(file, plot_dict):
-    totals = plot_dict.get("march_totals") or []
-    if not totals:
-        return
-    for key, label, hline in _TOTALS_SUMMARY:
-        pts = [(s["x"], s[key]) for s in totals if s.get(key) is not None]
-        if not pts:
-            continue
-        fig, ax = plt.subplots()
-        ax.set_xscale("log")
-        ax.plot([x for x, _ in pts], [v for _, v in pts], "-o", ms=3, color="C0")
-        if hline is not None:
-            ax.axhline(float(hline), color="k", ls="--", lw=0.5)
-        ax.set_xlabel(r"$x$ (freeze-out clock)")
-        ax.set_ylabel(label)
-        fig.savefig(file, format="pdf", bbox_inches="tight")
-        plt.close()
-
-
-def _plot_step_summary(cfg, file, plot_dict):
-    # one page per metric, one point per committed x-step (x-axis = x, the freeze-out clock).
-    # phi4_n: march_steps is a list of per-species step lists -- one colored line per species.
     steps = plot_dict.get("march_steps") or []
     multi = plot_dict.get("multi", False)
-    species = steps if multi else [steps]
-    if not any(species):
-        return
-    guard = cfg.evolution.get("cfl_guard", None)
-    cmap = plt.get_cmap("tab10")
-    for key, label, logy, hline in _STEP_SUMMARY:
-        series = []
-        for ip, s_steps in enumerate(species):
-            pts = [(s["x"], s[key]) for s in s_steps if s.get(key) is not None]
-            if logy:
-                pts = [
-                    (x, v) for x, v in pts if v > 0
-                ]  # drop the exact-zero (noop) points on a log axis
-            if pts:
-                series.append((ip, pts))
-        if not series:
-            continue
-        fig, ax = plt.subplots()
-        ax.set_xscale("log")
-        if logy:
-            ax.set_yscale("log")
-        for ip, pts in series:
-            color = cmap(ip) if multi else "C0"
-            lab = rf"$p_{ip}$" if multi else None
-            ax.plot([x for x, _ in pts], [v for _, v in pts], "-o", ms=3, color=color, label=lab)
-        ref = guard if key == "cfl" else hline  # the cfl page marks the active guard ceiling
-        if ref is not None:
-            ax.axhline(float(ref), color="k", ls="--", lw=0.5)
-        ax.set_xlabel(r"$x$ (freeze-out clock)")
-        ax.set_ylabel(label)
-        if multi:
-            ax.legend(frameon=False, fontsize=7)
-        fig.savefig(file, format="pdf", bbox_inches="tight")
-        plt.close()
-
-
-def _plot_step_iterations(file, plot_dict):
-    # one page per metric, one line per committed x-step (x-axis = Picard iteration), colored by x
-    steps = [
-        (math.exp(lx), h)
-        for lx, h in zip(plot_dict["march_logx"], plot_dict["march_history"], strict=True)
-        if h
-    ]
-    if not steps:
-        return
-    xs = [x for x, _ in steps]
-    norm = LogNorm(vmin=min(xs), vmax=max(xs)) if max(xs) > min(xs) > 0 else None
-    cmap = plt.get_cmap("viridis")
-
-    def color(x):
-        return cmap(norm(x)) if norm else cmap(0.5)
-
-    for key, label, logy, hline in _STEP_ITER_METRICS:
-        series = [(x, [(e["iter"], e[key]) for e in h if e.get(key) is not None]) for x, h in steps]
-        series = [(x, pts) for x, pts in series if pts]
-        if not series:
-            continue
-        fig, ax = plt.subplots()
-        if logy:
-            ax.set_yscale("log")
-        for x, pts in series:
-            ax.plot([i for i, _ in pts], [v for _, v in pts], "-o", ms=3, color=color(x))
-        if hline is not None:
-            ax.axhline(hline, color="k", ls="--", lw=0.5)
-        ax.set_xlabel("Picard iteration")
-        ax.set_ylabel(label)
-        if norm:
-            sm = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
-            sm.set_array([])
-            fig.colorbar(sm, ax=ax, label=r"$x$ (freeze-out clock)")
-        fig.savefig(file, format="pdf", bbox_inches="tight")
-        plt.close()
+    steps_per_species = steps if multi else [steps]
+    # processes="all" moves number/energy between species, so per-species n/n0, e/e0 are physics,
+    # not a solver-error meter, there.
+    species_changing = multi and cfg.model.get("processes", "self") == "all"
+    with PdfPages(f"{plot_path}/stepping.pdf") as file:
+        plot_stepping(
+            file,
+            steps_per_species,
+            clock_label=r"$x$ (freeze-out clock)",
+            log_clock=True,
+            cfg=cfg,
+            totals=plot_dict.get("march_totals"),
+            march_history=plot_dict.get("march_history"),
+            monitor_history=plot_dict.get("monitor_history"),
+            n_conserved=not species_changing,
+            e_conserved=not species_changing,
+        )
 
 
 # --- setpoint distributions ------------------------------------------------------------------------

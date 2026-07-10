@@ -72,7 +72,7 @@ class BDF2(IntegratorScheme):
 
     Embedded error: the Milne estimate vs a noise-free linear-extrapolation predictor
     g_pred = g_n + w*(g_n - g_{n-1}); err = g_target - g_pred has std == target std exactly (the
-    predictor is frozen-net, zero MC noise), so it slots into err2 like CN's estimate.
+    predictor is frozen-net, zero MC noise), so it slots into err like CN's estimate.
 
     Zero-stability needs w < 1+sqrt(2) ~ 2.414; the PI growth cap rho_grow (<= 1.5) guarantees it
     (asserted once in make_controller)."""
