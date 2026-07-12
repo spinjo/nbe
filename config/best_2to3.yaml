@@ -24,7 +24,9 @@ collision:
  accumulate: 3            # effective 6000 inner samples: the 9-dim 2->3 MC is noisier than 2->2, and
                           # more samples cut the Picard-non-contractive stalls (see the user note; also
                           # de-noises the stepped n(t)/e(t) -- [[integrator-stepcontrol-study]])
- weight_rel_floor: 1e-3
+ weight_rel_floor: 1e-4    # relative floor on the per-sample redchi2 std denominator (telemetry/accept)
+ c_share: 1e-2            # robust weights (R2): water-filling share cap (ESS >= ~1/c_share); null -> off.
+ cap_mode: metric      # cap acts on: gradient (metric+RHS, legacy) | metric (GN metric only, RHS stays pure Fisher)
 
 # H=0 static box: no logx clock. batchsize is lowered from best_2to2's 1200 so the heavier 5-leg,
 # 3-body-madspace collision fits in ~6 GB (B x nsamples x n_legs).

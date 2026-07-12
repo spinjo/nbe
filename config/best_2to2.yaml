@@ -59,6 +59,7 @@ evolution:
  dlogx_max: 150.0
  shrink: 0.5
  max_retries: 4
+ max_holds: 5              # consecutive held (rolled-back) slots before the march hard-fails
  cfl_guard: 0.05
  jump_guard:              # reject a step whose moment jump is dominated by one heavy-tailed MC draw -> resample, don't shrink
   enabled: true
@@ -94,7 +95,27 @@ collision:
  accumulate: 3            # effective 6000 inner samples (std ~1/sqrt(accumulate) tighter, no extra
                           # outer-batch memory -- get_collision_step_term folds chunks via running
                           # (mean, M2, count) stats, not concatenation, so this only costs wall-time).
- weight_rel_floor: 1e-3
+ weight_rel_floor: 1e-4    # relative floor on the per-sample redchi2 std denominator (telemetry/accept)
+ c_share: 1e-2            # robust weights (R2): water-filling cap so no draw owns > this share of sum(w)
+                          # (ESS >= ~1/c_share). null -> cap off.
+ cap_mode: metric      # cap acts on: gradient (metric+RHS, legacy) | metric (GN metric only, RHS stays pure Fisher)
+ madnis:                   # optional MadNIS importance-sampling flow for the collision integral
+  enabled: false          # collision.madnis.enabled=true to switch on
+  bin_count: 10
+  subnet_hidden_dim: 32
+  subnet_layers: 3
+  loss: variance          # variance | kl
+  cache_sample: false     # stash (v, log q) per chunk for the score hook (O(Ns*N*D) memory)
+  training:
+   mode: gd                # gd (Adam, tested-working default) | natgrad | null (sampling only)
+   lr: 1e-3                # gd (Adam) step size; natgrad uses ~1.0 but is unstable on this objective
+   train_samples: 512      # per-update subsample of the (Ns*N) chunk
+   init_seed: null         # seed the (madspace-unseeded) hidden-layer reinit for reproducible runs
+   line_search: true       # natgrad only: backtrack on the true loss
+   solver:                 # natgrad only: Np~10^4 >> train_samples -- gram+diag_shift, not naive+rcond
+    name: gram
+    diag_shift: 1e-5
+    rcond: null
 
 # conservation telemetry: logs elastic invariants exactly 0 for 2->2 -- number/energy IS-fluxes +
 # CUSUM (M1), eta-ratio jackknife bias (M2), inner-MC Richardson (M3, strided), old-stage audit +
@@ -108,6 +129,7 @@ telemetry:
 pretrain:
  gate_tol: 5e-2           # relative L2(y^2 f, y^2 f0); the gamma mixture should fit the sigmoid easily
  gate_strict: true
+ gate_retries: 2          # gate FAIL re-enters the equilibrium fit (fresh ES window) this many times
 
 particles:
  _target_: torch.nn.ModuleList
@@ -132,6 +154,7 @@ defaults:
 # density moment (~y^3*f), which the 2->3/3->2 heavy-tailed collision MC can otherwise drive up.
 particle0:
  _target_: experiments.best.particle.StaticParticle
+ # unit_map: weibull  # opt-in unit-cube map for the madnis flow base (default exp)
  generator_kwargs:
   conc_floor: 0.5
   rate_floor: 0.2

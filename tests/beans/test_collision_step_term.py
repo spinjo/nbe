@@ -163,6 +163,24 @@ def test_accumulate_one_matches_direct_reduction():
     torch.testing.assert_close(a.std, b.std, rtol=0, atol=0)
 
 
+def test_step_term_is_grad_free():
+    """The production step term must run under no_grad: with learnable particle params, none of the
+    outputs may carry an autograd graph (a retained graph multiplies the march's peak memory)."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+
+    p = _learned_particle()
+    bath = _MockBath([p], collision_cls=_PosLambdaCollision)
+    p.prepare(torch.zeros(4, p.num_rho))
+    y1, _ = p.sample(1)
+
+    out = bath.get_collision_step_term(y1, 32, accumulate=2)
+    for t in (out.step_term, out.std, out.c_over_h):
+        assert not t.requires_grad and t.grad_fn is None
+    for proc in bath.process_list:  # results dict must not pin a graph either
+        assert not proc.results["integrand"].requires_grad
+
+
 def test_x0_noop_at_equilibrium():
     """Exact equilibrium fermion => detailed balance => Lambda=0 => step_term~0."""
     torch.set_default_dtype(torch.float64)

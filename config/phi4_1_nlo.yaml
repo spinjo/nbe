@@ -47,6 +47,7 @@ evolution:
  dlogx_max: 0.5
  shrink: 0.5               # retry: shrink dlogx on a rejected step (pi only; inert under fixed)
  max_retries: 4            # retry: max reject-and-retry attempts per step (pi only; inert under fixed)
+ max_holds: 5              # consecutive held (rolled-back) slots before the march hard-fails
  jump_guard:               # reject a step whose moment jump is dominated by one heavy-tailed MC draw -> resample, don't shrink
   enabled: true
   scale: 10.0              # threshold: jump / MAD_50 (rolling ~50 steps)
@@ -67,7 +68,7 @@ picard:
 
 collision:
  nsamples: 500
- weight_rel_floor: 1e-3
+ weight_rel_floor: 1e-4
 
 telemetry:
  enabled: true
@@ -79,6 +80,7 @@ pretrain:
                          # carries a documented ~0.4% systematic (n_eq(m_eff*)/n_eq(0)), so a perfect NLO
                          # pretrain reads n/n_eq~1.004 -- 1e-3 would gate-FAIL a correct IC and refuse to march.
  gate_strict: true
+ gate_retries: 2          # gate FAIL re-enters the equilibrium fit (fresh ES window) this many times
 
 particles:
  _target_: torch.nn.ModuleList

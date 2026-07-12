@@ -177,8 +177,12 @@ def _plot_three_panel(plot_path, plot_dict, name, learned_key, true_key, labels)
 
 def _plot_mixture(plot_path, plot_dict):
     # gamma-mixture components in (alpha, lambda) space, marker area ~ mixture weight
+    if not any(vals.get("n_dist", 0) > 0 for _, _, vals in _iter_setpoints(plot_dict)):
+        return  # no mixture particles (e.g. an all-EquilibriumParticle run) -> no mixture.pdf
     with PdfPages(f"{plot_path}/mixture.pdf") as file:
         for x, ip, vals in _iter_setpoints(plot_dict):
+            if vals.get("n_dist", 0) == 0:  # EquilibriumParticle: no gamma mixture -> skip the page
+                continue
             sizes = vals["n_dist"] * np.asarray(vals["weights"])
             fig, ax = plt.subplots(1, 1, figsize=(5, 4))
             ax.scatter(

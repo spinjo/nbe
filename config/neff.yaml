@@ -37,6 +37,7 @@ evolution:
  dlogx_max: 0.5
  shrink: 0.5              # retry: shrink dlogx on a rejected step
  max_retries: 4           # retry: max reject-and-retry attempts per step
+ max_holds: 5              # consecutive held (rolled-back) slots before the march hard-fails
  jump_guard:              # reject a step whose moment jump is dominated by one heavy-tailed MC draw -> resample, don't shrink
   enabled: true
   scale: 10.0             # threshold: jump / MAD_50 (rolling ~50 steps)
@@ -65,7 +66,9 @@ picard:
 
 collision:
  nsamples: 1000
- weight_rel_floor: 1e-3
+ weight_rel_floor: 1e-4    # relative floor on the per-sample redchi2 std denominator (telemetry/accept)
+ c_share: 1e-2            # robust weights (R2): water-filling share cap (ESS >= ~1/c_share); null -> off.
+ cap_mode: metric      # cap acts on: gradient (metric+RHS, legacy) | metric (GN metric only, RHS stays pure Fisher)
 
 telemetry:
  enabled: true
@@ -75,6 +78,7 @@ telemetry:
 pretrain:
  gate_tol: 1e-3
  gate_strict: true
+ gate_retries: 2          # gate FAIL re-enters the equilibrium fit (fresh ES window) this many times
 
 particles:
  _target_: torch.nn.ModuleList

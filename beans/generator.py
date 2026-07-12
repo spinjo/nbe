@@ -186,6 +186,75 @@ class GammaMixture(Module):
         return self._general_moment(g_func, log_weights.exp(), conc, rate, num_laggauss, extra_dims)
 
 
+def z_to_unit(z: torch.Tensor):
+    # z=(E-m)/T>=0 -> unit cube: u = 1-exp(-z); log|du/dz| = -z. State-independent reference transform
+    # (MadNIS flow base). u clamped open (0,1) for the RQ-spline; the log-det stays exact.
+    eps = torch.finfo(z.dtype).eps
+    return (-torch.expm1(-z)).clamp(min=eps, max=1 - eps), -z
+
+
+def z_from_unit(u: torch.Tensor):
+    # inverse of z_to_unit: z = -log1p(-u); log|dz/du| = z
+    eps = torch.finfo(u.dtype).eps
+    z = -torch.log1p(-u.clamp(min=eps, max=1 - eps))
+    return z, z
+
+
+# ---- dynamic per-control-point unit-cube maps: b/k are broadcastable tensors set per control point
+# by prepare(); the particle picks the pair.
+
+
+def z_to_unit_scaled(z: torch.Tensor, b: torch.Tensor):
+    # M1: u = 1-exp(-b*z); log|du/dz| = log(b) - b*z. b = 1/E[z] matches an exponential's mean.
+    eps = torch.finfo(z.dtype).eps
+    bz = b * z
+    return (-torch.expm1(-bz)).clamp(min=eps, max=1 - eps), b.log() - bz
+
+
+def z_from_unit_scaled(u: torch.Tensor, b: torch.Tensor):
+    # inverse of z_to_unit_scaled
+    eps = torch.finfo(u.dtype).eps
+    bz = -torch.log1p(-u.clamp(min=eps, max=1 - eps))
+    return bz / b, bz - b.log()
+
+
+def z_to_unit_weibull(z: torch.Tensor, b: torch.Tensor, k: torch.Tensor, max_exp: float = 700.0):
+    # M2: u = 1-exp(-(b*z)^k); log|du/dz| = log(k) + k*log(b) + (k-1)*log(z) - (b*z)^k.
+    # (b*z)^k in log-space (clamped) to stay finite for large k*log(b*z).
+    eps = torch.finfo(z.dtype).eps
+    tiny = torch.finfo(z.dtype).tiny ** 0.2
+    log_bz = (b * z).clamp(min=tiny).log()
+    x = (k * log_bz).clamp(max=max_exp).exp()
+    u = (-torch.expm1(-x)).clamp(min=eps, max=1 - eps)
+    log_det = k.log() + k * b.log() + (k - 1) * z.clamp(min=tiny).log() - x
+    return u, log_det
+
+
+def solve_weibull_k(
+    cv2: torch.Tensor, iters: int = 8, k_min: float = 0.2, k_max: float = 20.0
+) -> torch.Tensor:
+    # k matching Weibull(k)'s CV^2 = Gamma(1+2/k)/Gamma(1+1/k)^2 - 1 to cv2 (monotone decreasing in k).
+    # Newton in the log-domain: log(Gamma(1+2/k)/Gamma(1+1/k)^2) = log1p(cv2). k=1 (CV=1) init.
+    log_ratio_target = torch.log1p(cv2.clamp(min=0))
+    k = torch.ones_like(cv2)
+    for _ in range(iters):
+        inv_k = 1.0 / k
+        f = torch.lgamma(1 + 2 * inv_k) - 2 * torch.lgamma(1 + inv_k) - log_ratio_target
+        fprime = (2 / k**2) * (torch.digamma(1 + inv_k) - torch.digamma(1 + 2 * inv_k))
+        k = (k - f / fprime.clamp(max=-1e-8)).clamp(min=k_min, max=k_max)
+    return k
+
+
+def z_from_unit_weibull(u: torch.Tensor, b: torch.Tensor, k: torch.Tensor):
+    # inverse of z_to_unit_weibull: x = (b*z)^k = -log1p(-u) -> z = x^(1/k)/b
+    eps = torch.finfo(u.dtype).eps
+    tiny = torch.finfo(u.dtype).tiny ** 0.2
+    x = -torch.log1p(-u.clamp(min=eps, max=1 - eps))
+    z = (x.clamp(min=tiny).log() / k).exp() / b
+    log_det = k.log() + k * b.log() + (k - 1) * z.clamp(min=tiny).log() - x
+    return z, -log_det
+
+
 class RelativeKineticEnergyGenerator(Module):
     """Stateless kinematic transform (y <-> relative kinetic energy) wrapping a GammaMixture.
     mass_T = m/T is passed explicitly by the caller."""

@@ -89,6 +89,19 @@ def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, ip=None):
     tel = cfg.get("telemetry", {})
     gated = ev.step_control == "pi"
     tol = ev.pi.tol if gated else None
+    # Picard damping was removed (scan2: net-negative everywhere); fail loudly on stale config keys.
+    removed = {
+        "damping",
+        "damping_min",
+        "align_thresh",
+        "recover_iters",
+        "damping_iter_factor",
+        "warm_start_alpha",
+    } & set(cfg.picard.keys())
+    if removed:
+        raise ValueError(
+            f"picard damping was removed; drop these keys from the config: {sorted(removed)}"
+        )
     return ODEStepper(
         particles,
         bath,
@@ -106,6 +119,8 @@ def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, ip=None):
         div_factor=cfg.picard.get("div_factor", 5.0),
         snr_min=cfg.picard.snr_min,
         weight_rel_floor=c.weight_rel_floor,
+        c_share=c.get("c_share", 1e-2),
+        cap_mode=c.get("cap_mode", "metric"),
         factor_number=cfg.training.get("factor_number", True),
         factor_temperature=cfg.training.get("factor_temperature", True),
         tol=tol,
@@ -120,12 +135,48 @@ def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, ip=None):
     )
 
 
+def enforce_pretrain_gate(exp, evaluate, retrain, *, fail_hint):
+    """Shared pretrain-gate verdict with retry (phi4 / phi4_n / best / neff). `evaluate` recomputes
+    the gate residual (refreshing the experiment's n_start/e_start bookkeeping) and returns
+    (rel, desc); a FAIL re-enters the equilibrium fit via `retrain` (same params/optimizer, fresh
+    early-stopping window) up to pretrain.gate_retries times before the strict verdict. `evaluate`
+    must be deterministic: in distributed mode every rank runs this loop and must take the same
+    number of retrain (broadcast) rounds."""
+    pre = exp.cfg.pretrain
+    tol = float(pre.gate_tol)
+    retries = int(pre.get("gate_retries", 2))
+    for attempt in range(retries + 1):
+        rel, desc = evaluate()
+        passed = rel < tol
+        exp.pretrain_gate_rel = rel
+        exp.pretrain_gate_passed = passed
+        msg = f"{desc} -> {'PASS' if passed else 'FAIL'}"
+        if passed:
+            LOGGER.info(msg)
+            return
+        if attempt < retries:
+            LOGGER.warning(
+                f"{msg} -- re-entering the equilibrium fit "
+                f"(gate retry {attempt + 1}/{retries}, fresh early-stopping window)"
+            )
+            retrain()
+        elif pre.gate_strict:
+            raise RuntimeError(
+                f"{msg} -- {fail_hint} (set pretrain.gate_strict=false to march anyway)."
+            )
+        else:
+            LOGGER.warning(f"{msg} -- marching anyway (pretrain.gate_strict=false)")
+
+
 def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0, monitor=None):
     """Shared x-march loop (phi4 / phi4_n / neff). Owns the step loop, reject-and-retry (shrink
     and/or resample) with rollback, both history carries -- the FSAL old-node (CN) and the
     previous-solution carry (BDF2, g_{n-1} + previous step size) -- and rejected-attempt selection-
     bias accounting. Yields (logx_new, dlogx, result, retries, events) per COMMITTED-OR-HELD step;
-    the caller does its own per-step bookkeeping and logging.
+    the caller does its own per-step bookkeeping and logging. Held steps do not advance logx: the
+    slot is retried in place with a fresh draw, and after `max_holds` consecutive holds the march
+    hard-fails. Stall-flagged attempts get at most 1 resample from the generic pool (non-contraction
+    is not a bad-draw problem).
 
     Two retry actions, never both for the same attempt:
     - shrink: pi-only, away from dlogx_floor. Goes through controller.on_reject, the only action
@@ -139,10 +190,12 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0, mon
     max_retries = int(ev.max_retries)
     dlogx_min = float(ev.dlogx_min)
     max_resamples = int(ev.get("jump_guard", {}).get("max_resamples", 2))
+    max_holds = int(ev.get("max_holds", 5))
 
     node = stepper.prime_node(logx0)  # FSAL old-node seed (None unless the scheme needs it)
     old_solution, dlogx_prev = None, None  # BDF2 g_{n-1} carry (None -> self-start Euler)
     logx, last = logx0, None
+    holds = 0  # consecutive held slots at the same logx
     while logx < logx_max - 1e-12:
         dlogx = controller.next_dlogx(last)
         shrink_used = resample_used = jump_resamples_used = 0
@@ -164,6 +217,9 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0, mon
                 )
                 action = "resample" if (not retry_pi or at_floor) else "shrink"
                 used, budget = shrink_used + resample_used, max_retries
+                if action == "resample" and last["flag"] == "stall":
+                    # a stall is Picard non-contraction, not a bad draw; resampling never rescues it
+                    budget = min(budget, 1)
             if used >= budget:
                 break
             tel = last.get("telemetry")
@@ -198,8 +254,8 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0, mon
         # that can be an O(1e6) invariant blow-up, a cfl beyond the guard is a runaway jump, and
         # reason=="jump" is the moment-jump gate firing -- all three are the same jumps the
         # guard rejects mid-retry, here about to be force-committed at the floor and collapse a
-        # conserved moment. Holding is a benign no-op; committing either poisons the trajectory and every
-        # downstream FSAL/BDF2 history carry.
+        # conserved moment. A held slot does not advance time: it is yielded (so the caller logs it)
+        # and retried in place with a fresh draw, up to max_holds consecutive times before hard-failing.
         cfl_guard = ev.get("cfl_guard", None)
         cfl_runaway = (
             cfl_guard is not None and last.get("cfl") is not None and last["cfl"] > float(cfl_guard)
@@ -216,8 +272,9 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0, mon
                     (tel["inj_n"], tel.get("inj_n_se", 0.0), tel["inj_E"], tel.get("inj_E_se", 0.0))
                 )
             trajectory.restore_nearest(logx, rho0)
-        trajectory.snapshot(logx_new)
-        if not rolled_back:  # refresh the history carries only from a usable iterate
+        else:
+            trajectory.snapshot(logx_new)
+            # refresh the history carries only from a usable iterate
             if last.get("node") is not None:  # FSAL old node (CN / AB2)
                 node = last["node"]
             if last.get("solution_carry") is not None:  # BDF2: g_n becomes next step's g_{n-1}
@@ -242,7 +299,6 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0, mon
                             t=logx_new,
                         )
 
-        dlogx_prev = logx_new - logx
         retries = RetryCounts(shrink=shrink_used, resample=resample_used + jump_resamples_used)
         events = StepEvents(
             stall=int(last["flag"] == "stall"),
@@ -253,7 +309,25 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0, mon
             floor=int((not last["converged"]) and (not rolled_back)),
         )
         yield logx_new, logx_new - logx, last, retries, events
-        logx = logx_new
+        if rolled_back:
+            holds += 1
+            if holds > max_holds:
+                # Graceful stop, not a hard crash: the march has committed everything up to here, so
+                # return (ending the generator) and let the caller run its normal end-of-march summary
+                # + state save + plots on the partial trajectory. The loud WARNING (and the [event])
+                # mark it INCOMPLETE so a truncated run is never mistaken for a finished one.
+                LOGGER.warning(
+                    f"MARCH INCOMPLETE: stuck at logx={logx:.4f} ({holds} consecutive held slots, "
+                    f"last flag={last['flag']}/{last.get('reason')}, dlogx={logx_new - logx:.3g}); "
+                    f"stopping and saving the partial trajectory. Raise evolution.max_holds to keep "
+                    f"retrying in place."
+                )
+                LOGGER.info(f"[event] march incomplete (stuck at logx={logx:.4f}) hit=1")
+                return
+        else:
+            holds = 0
+            dlogx_prev = logx_new - logx  # BDF2 carry: must pair with the committed old_solution
+            logx = logx_new
 
 
 def format_step_line(

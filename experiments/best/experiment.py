@@ -21,6 +21,7 @@ from experiments.logger import LOGGER
 from experiments.utils import (
     StepEvents,
     build_stepper,
+    enforce_pretrain_gate,
     format_step_line,
     log_step_events,
     make_controller,
@@ -38,22 +39,37 @@ def _eta_scalar(eta, key):
 
 
 def _log_debug_step(logger, last):
-    """DEBUG companion line: drift_z, pin_n/E, pin_frac, gn_n/E (species-0). Skipped when eta_diag
-    is None."""
+    """DEBUG companion line: drift_z, pin_n/E, pin_frac, gn_n/E (species-0), plus a madnis flow-
+    trainer fragment (last Picard iteration's fold) when training is on. Skipped entirely when both
+    eta_diag and madnis diagnostics are absent."""
     eta = last.get("eta_diag")
-    if eta is None:
+    m = (last.get("history") or [{}])[-1]
+    madnis_loss_pre = m.get("madnis_loss_pre")
+    if eta is None and madnis_loss_pre is None:
         return
     dz = last.get("drift_z")
 
     def fmt(v):
         return f"{v:+.2e}" if v is not None else "n/a"
 
-    logger.debug(
-        f"    drift_z={f'{dz:.2f}' if dz is not None else 'n/a'} "
-        f"pin_n={fmt(_eta_scalar(eta, 'pin_n'))} pin_E={fmt(_eta_scalar(eta, 'pin_E'))} "
-        f"pin_frac={eta['pin_frac']:+.2f} gn_n={fmt(_eta_scalar(eta, 'gn_n'))} "
-        f"gn_E={fmt(_eta_scalar(eta, 'gn_E'))}"
-    )
+    parts = []
+    if eta is not None:
+        parts.append(
+            f"drift_z={f'{dz:.2f}' if dz is not None else 'n/a'} "
+            f"pin_n={fmt(_eta_scalar(eta, 'pin_n'))} pin_E={fmt(_eta_scalar(eta, 'pin_E'))} "
+            f"pin_frac={eta['pin_frac']:+.2f} gn_n={fmt(_eta_scalar(eta, 'gn_n'))} "
+            f"gn_E={fmt(_eta_scalar(eta, 'gn_E'))}"
+        )
+    clip = last.get("clip")
+    if clip:  # worst species by capped-weight mass: share-cap (frac/mass) + min ESS
+        cf, cm, _ = max(clip, key=lambda c: c[1])
+        parts.append(f"cap={cf:.1e}/{cm:.1e} ess={min(c[2] for c in clip):.0f}")
+    if madnis_loss_pre is not None:
+        parts.append(
+            f"madnis_loss={madnis_loss_pre:.3e}->{fmt(m.get('madnis_loss_post'))} "
+            f"scale={fmt(m.get('madnis_step_scale'))} rank={m.get('madnis_rank')}"
+        )
+    logger.debug("    " + " ".join(parts))
 
 
 class BestThermalizationExperiment(BaseExperiment):
@@ -67,7 +83,12 @@ class BestThermalizationExperiment(BaseExperiment):
 
     def init_physics_post(self):
         particle = self.particles[0]
-        self.bath = instantiate(self.cfg.bath, particles=self.particles, use_gpu=self.cfg.gpus != 0)
+        self.bath = instantiate(
+            self.cfg.bath,
+            particles=self.particles,
+            use_gpu=self.cfg.gpus != 0,
+            madnis=self.cfg.collision.get("madnis", None),
+        )
         self.rho0 = torch.zeros(1, particle.num_rho, device=self.device)
 
         self.trajectory = ParameterTrajectory(particle)
@@ -113,40 +134,37 @@ class BestThermalizationExperiment(BaseExperiment):
         bs = self.cfg.training.get("pretrain_batchsize", None) or self.cfg.training.batchsize
         warm_start_eta(particle, self.rho0, bs)
         super().train()  # sigmoid fit at t=0 (the boundary condition)
-        self.trajectory.snapshot(self.t0)
         self._check_pretrain_gate()
+        self.trajectory.snapshot(self.t0)  # after the gate: a gate retry retrains the params
         self._march()
 
     def _check_pretrain_gate(self):
         # Gate on the L2 residual to f0 (NOT n/n_eq -- there is no equilibrium reference here, see the
         # plan's notation dictionary: the gas has no well-defined T until it thermalizes).
-        particle = self.particles[0]
-        particle.set_logx(0.0)
-        particle.prepare(self.rho0)
-        y = self.val_grid
-        pred = y**2 * particle.get_f(y.unsqueeze(0)).squeeze(0)
-        target = y**2 * f0(y)
-        rel = float(
-            ((pred - target) ** 2).sum().sqrt() / target.square().sum().sqrt().clamp(min=1e-300)
-        )
-        self.n_start = particle.get_number_density().mean().item()
-        self.e_start = particle.get_energy_density().mean().item()
-        self.pretrain_gate_rel = rel
-        self.pretrain_gate_passed = rel < float(self.cfg.pretrain.gate_tol)
-        msg = (
-            f"Pretrain gate at t=0: relative L2(y^2 f, y^2 f0)={rel:.2%} "
-            f"(tol={float(self.cfg.pretrain.gate_tol):.2%}) -> "
-            f"{'PASS' if self.pretrain_gate_passed else 'FAIL'}"
-        )
-        if self.pretrain_gate_passed:
-            LOGGER.info(msg)
-        elif self.cfg.pretrain.gate_strict:
-            raise RuntimeError(
-                msg + " -- boundary condition did not match the sigmoid IC; refusing to march "
-                "(set pretrain.gate_strict=false to march anyway)."
+        def evaluate():
+            particle = self.particles[0]
+            particle.set_logx(0.0)
+            particle.prepare(self.rho0)
+            y = self.val_grid
+            pred = y**2 * particle.get_f(y.unsqueeze(0)).squeeze(0)
+            target = y**2 * f0(y)
+            rel = float(
+                ((pred - target) ** 2).sum().sqrt() / target.square().sum().sqrt().clamp(min=1e-300)
             )
-        else:
-            LOGGER.warning(msg + " -- marching anyway (pretrain.gate_strict=false)")
+            self.n_start = particle.get_number_density().mean().item()
+            self.e_start = particle.get_energy_density().mean().item()
+            desc = (
+                f"Pretrain gate at t=0: relative L2(y^2 f, y^2 f0)={rel:.2%} "
+                f"(tol={float(self.cfg.pretrain.gate_tol):.2%})"
+            )
+            return rel, desc
+
+        enforce_pretrain_gate(
+            self,
+            evaluate,
+            lambda: BaseExperiment.train(self),
+            fail_hint="boundary condition did not match the sigmoid IC; refusing to march",
+        )
 
     def _march(self):
         if self.t_max <= self.t0:

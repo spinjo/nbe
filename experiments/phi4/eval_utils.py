@@ -90,7 +90,16 @@ def setpoint_vals(particle, z, *, exact_eta=True):
     f_true = particle._equilibrium_f(y)
     prob_true = particle.equilibrium_density(y, exact_eta=exact_eta)
     energy = particle.get_energy(y)
-    log_w, conc, rate = particle.generator.generator._unpack_params(particle._state.gen_params)
+    # gamma-mixture components (LearnedParticle only); the trainable EquilibriumParticle has no mixture,
+    # so it reports empty component arrays (n_dist=0 -> the mixture plot page is skipped for it).
+    gen = getattr(particle, "generator", None)
+    if gen is not None:
+        log_w, conc, rate = gen.generator._unpack_params(particle._state.gen_params)
+        weights, conc, rate = log_w.exp().squeeze(0), conc.squeeze(0), rate.squeeze(0)
+        n_dist = int(log_w.shape[-1])
+    else:
+        weights = conc = rate = z.new_zeros(0)
+        n_dist = 0
     sign = particle.sign
     return {
         "z": z.detach().cpu(),
@@ -100,10 +109,10 @@ def setpoint_vals(particle, z, *, exact_eta=True):
         "prob_true": prob_true.detach().cpu(),
         "y2f_learned": (y**2 * f_learned).detach().cpu(),
         "y2f_true": (y**2 * f_true).detach().cpu(),
-        "weights": log_w.exp().squeeze(0).detach().cpu(),
-        "conc": conc.squeeze(0).detach().cpu(),
-        "rate": rate.squeeze(0).detach().cpu(),
-        "n_dist": int(log_w.shape[-1]),
+        "weights": weights.detach().cpu(),
+        "conc": conc.detach().cpu(),
+        "rate": rate.detach().cpu(),
+        "n_dist": n_dist,
         "temperature": T,
         "mass": particle.get_mass().mean().item(),
         "m_over_T": particle.get_mass().mean().item() / T,

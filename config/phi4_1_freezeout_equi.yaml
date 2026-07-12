@@ -1,0 +1,41 @@
+# Massive (mass=1) phi4 boson freeze-out marched as a trainable equilibrium (T, mu) particle.
+#   venv/bin/python run.py --config-name=phi4_1_freezeout_equi seed=0
+# Inherits phi4_1_equi (the equilibrium-particle massless baseline) and re-applies the freeze-out
+# deltas (mirrors config/phi4_1_freezeout.yaml, which inherits the learned-mixture phi4_1).
+defaults:
+ - phi4_1_equi
+ - _self_
+
+exp_name: phi4_1_freezeout_equi
+
+# Pins ON (the unified equilibrium-particle setting, inherited from phi4_1_equi): the freeze-out is
+# WHY pins are the unified choice -- here the collision drives the number and the exact number pin
+# (mu-solve) keeps n conserved (pins-off leaks n / blows up the moments in the m/T ~ O(1) region,
+# whereas pins-on tracks n/n0 ~ 0.998, e/e0 ~ 1.000 into the relic). The training block below only
+# re-applies the freeze-out deltas; the factor flags come from phi4_1_equi.
+# NB: the march still stalls on the PRE-EXISTING deep-massless jump-guard (LearnedParticle
+# phi4_1_freezeout stalls identically) -- add evolution.jump_guard.enabled=false to traverse it.
+model:
+ mass: 1.0                # massive: vacuum mass m(x)/T = exp(logx) drives Boltzmann suppression
+
+training:
+ iterations: 150
+ validate_interval: 200
+ es_patience: 10000
+ es_min_delta: 0.0
+ pretrain_batchsize: 200
+ batchsize: 600
+
+evolution:
+ logx_min: -10.0          # m/T ~ 4.5e-5: deeply-massless start, equilibrium target exact
+ logx_max: 1.0            # end at m/T = e ~ 2.72
+ dlogx_min: 0.01
+
+picard:
+ n_tol: 1e-3             # accept once the abundance stops moving between Picard iterates
+ max_iters: 25
+ patience: 5
+ eta_plateau: 0.03
+
+evaluation:
+ nsamples: 250

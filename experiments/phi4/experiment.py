@@ -25,6 +25,7 @@ from experiments.phi4.plots import plotter
 from experiments.utils import (
     StepEvents,
     build_stepper,
+    enforce_pretrain_gate,
     format_step_line,
     log_step_events,
     make_controller,
@@ -42,22 +43,37 @@ def _eta_scalar(eta, key):
 
 
 def _log_debug_step(logger, last):
-    """DEBUG companion line: drift_z, pin_n/E, pin_frac, gn_n/E (species-0); skipped when eta_diag
-    is None (an all-n/a line is noise)."""
+    """DEBUG companion line: drift_z, pin_n/E, pin_frac, gn_n/E (species-0), plus a madnis flow-
+    trainer fragment (last Picard iteration's fold) when training is on; skipped entirely when both
+    eta_diag and madnis diagnostics are absent (an all-n/a line is noise)."""
     eta = last.get("eta_diag")
-    if eta is None:
+    m = (last.get("history") or [{}])[-1]
+    madnis_loss_pre = m.get("madnis_loss_pre")
+    if eta is None and madnis_loss_pre is None:
         return
     dz = last.get("drift_z")
 
     def fmt(v):
         return f"{v:+.2e}" if v is not None else "n/a"
 
-    logger.debug(
-        f"    drift_z={f'{dz:.2f}' if dz is not None else 'n/a'} "
-        f"pin_n={fmt(_eta_scalar(eta, 'pin_n'))} pin_E={fmt(_eta_scalar(eta, 'pin_E'))} "
-        f"pin_frac={eta['pin_frac']:+.2f} gn_n={fmt(_eta_scalar(eta, 'gn_n'))} "
-        f"gn_E={fmt(_eta_scalar(eta, 'gn_E'))}"
-    )
+    parts = []
+    if eta is not None:
+        parts.append(
+            f"drift_z={f'{dz:.2f}' if dz is not None else 'n/a'} "
+            f"pin_n={fmt(_eta_scalar(eta, 'pin_n'))} pin_E={fmt(_eta_scalar(eta, 'pin_E'))} "
+            f"pin_frac={eta['pin_frac']:+.2f} gn_n={fmt(_eta_scalar(eta, 'gn_n'))} "
+            f"gn_E={fmt(_eta_scalar(eta, 'gn_E'))}"
+        )
+    clip = last.get("clip")
+    if clip:  # worst species by capped-weight mass: share-cap (frac/mass) + min ESS
+        cf, cm, _ = max(clip, key=lambda c: c[1])
+        parts.append(f"cap={cf:.1e}/{cm:.1e} ess={min(c[2] for c in clip):.0f}")
+    if madnis_loss_pre is not None:
+        parts.append(
+            f"madnis_loss={madnis_loss_pre:.3e}->{fmt(m.get('madnis_loss_post'))} "
+            f"scale={fmt(m.get('madnis_step_scale'))} rank={m.get('madnis_rank')}"
+        )
+    logger.debug("    " + " ".join(parts))
 
 
 class Phi4SingleExperiment(BaseExperiment):
@@ -72,7 +88,12 @@ class Phi4SingleExperiment(BaseExperiment):
 
     def init_physics_post(self):
         particle = self.particles[0]
-        self.bath = instantiate(self.cfg.bath, particles=self.particles, use_gpu=self.cfg.gpus != 0)
+        self.bath = instantiate(
+            self.cfg.bath,
+            particles=self.particles,
+            use_gpu=self.cfg.gpus != 0,
+            madnis=self.cfg.collision.get("madnis", None),
+        )
         self.rho0 = torch.zeros(1, particle.num_rho, device=self.device)
 
         # ODEStepper needs self.optimizer, so it is built in _march()
@@ -119,38 +140,35 @@ class Phi4SingleExperiment(BaseExperiment):
             True  # pretrain: self-consistent equilibrium thermal mass
         )
         super().train()  # equilibrium fit at x0 (the boundary condition)
-        self.trajectory.snapshot(self.logx0)
         self._check_pretrain_gate()
+        self.trajectory.snapshot(self.logx0)  # after the gate: a gate retry retrains the params
         particle.use_equilibrium_self_energy = False  # march: in-medium lagged occupation
         self._march()  # the march reuses the pretrain optimizer settings unchanged
 
     def _check_pretrain_gate(self):
         # The march preserves the x0 boundary condition, so refuse to march a pretrain that missed
         # equilibrium. Gate on |n/n_eq - 1| at x0.
-        particle = self.particles[0]
-        particle.set_logx(self.logx0)
-        particle.prepare(self.rho0)
-        n = particle.get_number_density().mean().item()
-        n_eq = particle.equilibrium_partner.get_number_density().mean().item()
-        self.n_start = n  # the conserved reference for the march's n(x)/n(x0) test
-        self.e_start = particle.get_energy_density().mean().item()
-        rel = abs(n / n_eq - 1.0)
-        self.pretrain_gate_rel = rel
-        self.pretrain_gate_passed = rel < float(self.cfg.pretrain.gate_tol)
-        msg = (
-            f"Pretrain gate at x0: n/n_eq={n / n_eq:.4f} (|rel|={rel:.2%}, "
-            f"tol={float(self.cfg.pretrain.gate_tol):.2%}) -> "
-            f"{'PASS' if self.pretrain_gate_passed else 'FAIL'}"
-        )
-        if self.pretrain_gate_passed:
-            LOGGER.info(msg)
-        elif self.cfg.pretrain.gate_strict:
-            raise RuntimeError(
-                msg + " -- boundary condition did not reach equilibrium; refusing to march a bad "
-                "initial condition (set pretrain.gate_strict=false to march anyway)."
+        def evaluate():
+            particle = self.particles[0]
+            particle.set_logx(self.logx0)
+            particle.prepare(self.rho0)
+            n = particle.get_number_density().mean().item()
+            n_eq = particle.equilibrium_partner.get_number_density().mean().item()
+            self.n_start = n  # the conserved reference for the march's n(x)/n(x0) test
+            self.e_start = particle.get_energy_density().mean().item()
+            desc = (
+                f"Pretrain gate at x0: n/n_eq={n / n_eq:.4f} (|rel|={abs(n / n_eq - 1.0):.2%}, "
+                f"tol={float(self.cfg.pretrain.gate_tol):.2%})"
             )
-        else:
-            LOGGER.warning(msg + " -- marching anyway (pretrain.gate_strict=false)")
+            return abs(n / n_eq - 1.0), desc
+
+        enforce_pretrain_gate(
+            self,
+            evaluate,
+            lambda: BaseExperiment.train(self),
+            fail_hint="boundary condition did not reach equilibrium; refusing to march a bad "
+            "initial condition",
+        )
 
     def _march(self):
         particle = self.particles[0]

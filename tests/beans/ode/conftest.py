@@ -64,6 +64,9 @@ class MockBath:
         o = torch.ones_like(y)
         return Step(step_term=float(c) * o, std=self._std * o, c_over_h=float(c) * o)
 
+    def madnis_training_step(self):
+        return {}
+
 
 class LinearBath:
     """dg/dlogx = lambda*g: the step term is lambda*theta read at the live iterate (so the implicit
@@ -80,6 +83,9 @@ class LinearBath:
         st = self.lam * g * o
         return Step(step_term=st, std=self._std * o, c_over_h=st)
 
+    def madnis_training_step(self):
+        return {}
+
 
 class SplitBath:
     """Per-sample step term alternating +a/-a across the batch: a constant model cannot fit it, so the
@@ -94,6 +100,9 @@ class SplitBath:
         sign = torch.where(torch.arange(n, device=y.device) % 2 == 0, 1.0, -1.0).to(y)
         st = self.a * sign
         return Step(step_term=st, std=self._std * torch.ones_like(st), c_over_h=st)
+
+    def madnis_training_step(self):
+        return {}
 
 
 @pytest.fixture(autouse=True)

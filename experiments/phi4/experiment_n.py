@@ -27,6 +27,7 @@ from experiments.phi4.plots import plotter
 from experiments.utils import (
     StepEvents,
     build_stepper,
+    enforce_pretrain_gate,
     format_step_line,
     log_step_events,
     make_controller,
@@ -44,22 +45,37 @@ def _eta_scalar(eta, key):
 
 
 def _log_debug_step(logger, last):
-    """DEBUG companion line: drift_z, pin_n/E, pin_frac, gn_n/E (species-0); skipped when eta_diag
-    is None (an all-n/a line is noise)."""
+    """DEBUG companion line: drift_z, pin_n/E, pin_frac, gn_n/E (species-0), plus a madnis flow-
+    trainer fragment (last Picard iteration's fold) when training is on; skipped entirely when both
+    eta_diag and madnis diagnostics are absent (an all-n/a line is noise)."""
     eta = last.get("eta_diag")
-    if eta is None:
+    m = (last.get("history") or [{}])[-1]
+    madnis_loss_pre = m.get("madnis_loss_pre")
+    if eta is None and madnis_loss_pre is None:
         return
     dz = last.get("drift_z")
 
     def fmt(v):
         return f"{v:+.2e}" if v is not None else "n/a"
 
-    logger.debug(
-        f"    drift_z={f'{dz:.2f}' if dz is not None else 'n/a'} "
-        f"pin_n={fmt(_eta_scalar(eta, 'pin_n'))} pin_E={fmt(_eta_scalar(eta, 'pin_E'))} "
-        f"pin_frac={eta['pin_frac']:+.2f} gn_n={fmt(_eta_scalar(eta, 'gn_n'))} "
-        f"gn_E={fmt(_eta_scalar(eta, 'gn_E'))}"
-    )
+    parts = []
+    if eta is not None:
+        parts.append(
+            f"drift_z={f'{dz:.2f}' if dz is not None else 'n/a'} "
+            f"pin_n={fmt(_eta_scalar(eta, 'pin_n'))} pin_E={fmt(_eta_scalar(eta, 'pin_E'))} "
+            f"pin_frac={eta['pin_frac']:+.2f} gn_n={fmt(_eta_scalar(eta, 'gn_n'))} "
+            f"gn_E={fmt(_eta_scalar(eta, 'gn_E'))}"
+        )
+    clip = last.get("clip")
+    if clip:  # worst species by capped-weight mass: share-cap (frac/mass) + min ESS
+        cf, cm, _ = max(clip, key=lambda c: c[1])
+        parts.append(f"cap={cf:.1e}/{cm:.1e} ess={min(c[2] for c in clip):.0f}")
+    if madnis_loss_pre is not None:
+        parts.append(
+            f"madnis_loss={madnis_loss_pre:.3e}->{fmt(m.get('madnis_loss_post'))} "
+            f"scale={fmt(m.get('madnis_step_scale'))} rank={m.get('madnis_rank')}"
+        )
+    logger.debug("    " + " ".join(parts))
 
 
 class Phi4NExperiment(BaseExperiment):
@@ -81,7 +97,12 @@ class Phi4NExperiment(BaseExperiment):
 
     def init_physics_post(self):
         n = len(self.particles)
-        self.bath = instantiate(self.cfg.bath, particles=self.particles, use_gpu=self.cfg.gpus != 0)
+        self.bath = instantiate(
+            self.cfg.bath,
+            particles=self.particles,
+            use_gpu=self.cfg.gpus != 0,
+            madnis=self.cfg.collision.get("madnis", None),
+        )
         self.rho0 = torch.zeros(1, self.particles[0].num_rho, device=self.device)
 
         # ODEStepper needs self.optimizer, so it is built in _march()
@@ -131,42 +152,40 @@ class Phi4NExperiment(BaseExperiment):
                 True  # pretrain: self-consistent equilibrium thermal mass
             )
         super().train()  # equilibrium fit at x0 (the boundary condition), all species
-        self.trajectory.snapshot(self.logx0)
         self._check_pretrain_gate()
+        self.trajectory.snapshot(self.logx0)  # after the gate: a gate retry retrains the params
         for p in self.particles:
             p.use_equilibrium_self_energy = False  # march: in-medium lagged occupation
         self._march()
 
     def _check_pretrain_gate(self):
         # refuse to march if any species missed equilibrium at x0; gate on max_ip |n/n_eq - 1|
-        rels = []
-        self.n_start = []  # per-species boundary abundance for the conservation test n(x)/n(x0)
-        self.e_start = []  # per-species boundary energy density for the total-energy test
-        for p in self.particles:
-            p.set_logx(self.logx0)
-            p.prepare(self.rho0)
-            n = p.get_number_density().mean().item()
-            n_eq = p.equilibrium_partner.get_number_density().mean().item()
-            self.n_start.append(n)
-            self.e_start.append(p.get_energy_density().mean().item())
-            rels.append(abs(n / n_eq - 1.0))
-        rel = max(rels)
-        self.pretrain_gate_rel = rel
-        self.pretrain_gate_passed = rel < float(self.cfg.pretrain.gate_tol)
-        msg = (
-            f"Pretrain gate at x0: max|n/n_eq-1|={rel:.2%} over {len(self.particles)} species "
-            f"(per-species {[f'{r:.2%}' for r in rels]}, tol={float(self.cfg.pretrain.gate_tol):.2%}) "
-            f"-> {'PASS' if self.pretrain_gate_passed else 'FAIL'}"
-        )
-        if self.pretrain_gate_passed:
-            LOGGER.info(msg)
-        elif self.cfg.pretrain.gate_strict:
-            raise RuntimeError(
-                msg + " -- a boundary condition did not reach equilibrium; refusing to march a bad "
-                "initial condition (set pretrain.gate_strict=false to march anyway)."
+        def evaluate():
+            rels = []
+            self.n_start = []  # per-species boundary abundance for the conservation test n(x)/n(x0)
+            self.e_start = []  # per-species boundary energy density for the total-energy test
+            for p in self.particles:
+                p.set_logx(self.logx0)
+                p.prepare(self.rho0)
+                n = p.get_number_density().mean().item()
+                n_eq = p.equilibrium_partner.get_number_density().mean().item()
+                self.n_start.append(n)
+                self.e_start.append(p.get_energy_density().mean().item())
+                rels.append(abs(n / n_eq - 1.0))
+            desc = (
+                f"Pretrain gate at x0: max|n/n_eq-1|={max(rels):.2%} over "
+                f"{len(self.particles)} species (per-species {[f'{r:.2%}' for r in rels]}, "
+                f"tol={float(self.cfg.pretrain.gate_tol):.2%})"
             )
-        else:
-            LOGGER.warning(msg + " -- marching anyway (pretrain.gate_strict=false)")
+            return max(rels), desc
+
+        enforce_pretrain_gate(
+            self,
+            evaluate,
+            lambda: BaseExperiment.train(self),
+            fail_hint="a boundary condition did not reach equilibrium; refusing to march a bad "
+            "initial condition",
+        )
 
     def _march(self):
         # the stepper evolves ALL species jointly (ip=None)

@@ -1,0 +1,20 @@
+# phi4_1 massless boson marched as a trainable equilibrium (T, mu) particle -- the cheap
+# LearnedParticle variant (2 params instead of the gamma mixture). Same physics / solver as phi4_1;
+# only the particle REPRESENTATION changes.
+#   venv/bin/python run.py --config-name=phi4_1_equi seed=0
+# Factor-out pins ON -- the unified equilibrium-particle setting across massless AND freeze-out (see
+# phi4_1_freezeout_equi). Pins are REQUIRED for the stiff freeze-out (pins-off leaks n / blows up the
+# moments there); the price is a small accuracy cost on the massless gate, where the pure 2-param GN
+# alone would be cleaner (pins-off n/n0 ~ 0.9997 vs pins-on ~ 0.999 -- any pin overrides the exact GN
+# fit with noisier moment-matched values). The freeze-out robustness wins, so pins-on everywhere.
+# Pins-off A/B (massless only): ... training.factor_number=false training.factor_temperature=false
+defaults:
+ - phi4_1_base
+ - equiparticle_learned@particle0
+ - _self_
+
+exp_name: phi4_1_equi
+
+training:
+ factor_number: true
+ factor_temperature: true

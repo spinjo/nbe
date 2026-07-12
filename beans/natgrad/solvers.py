@@ -3,6 +3,24 @@ from __future__ import annotations
 import torch
 
 
+def _robust_eigh(M):
+    """torch.linalg.eigh(M) for a symmetric PSD M, guarded against LAPACK non-convergence on a
+    near-degenerate spectrum. On failure, retry with an escalating relative diagonal jitter: it lifts
+    every eigenvalue equally, nudging only the tiny/degenerate tail eigh chokes on (which the rcond
+    filter discards anyway) and leaving the well-determined directions untouched. Rarely fires."""
+    try:
+        return torch.linalg.eigh(M)
+    except torch.linalg.LinAlgError:
+        scale = max(float(M.diagonal().abs().mean()), 1e-300) if M.numel() else 1.0
+        eye = torch.eye(M.shape[-1], dtype=M.dtype, device=M.device)
+        for jitter in (1e-12, 1e-9, 1e-6):
+            try:
+                return torch.linalg.eigh(M + (jitter * scale) * eye)
+            except torch.linalg.LinAlgError:
+                continue
+        raise
+
+
 def _diagnostics(sigma, rank, rank_ceiling):
     """(sigma_max, sigma_min, n_truncated) from a descending singular spectrum.
 
@@ -84,18 +102,25 @@ class _SpectralSolver:
         self._rhs = None  # weighted residual rhs = -(sw*r)
         self._op = None
 
-    def _weighted_J_rhs(self, op, r, weights, chunk_size, deflate=None):
+    def _weighted_J_rhs(self, op, r, weights, chunk_size, deflate=None, w_grad=None):
         """Assemble J (Ns, Np) and rhs = -r, both sqrt(weight)-scaled when weights are given.
 
         deflate (Ns,) or (Ns, k): rank-k Schur deflation of the W-metric directions (columns) out of
         rhs AND every column of J, so the returned system solves on their orthogonal complement -- the
         factored-out coordinates are removed from the shape GN and resolved separately by the exact 1-D
         solves. In whitened space this is the exact reduction of the joint min ||[U|J_s] d - r||^2_W to
-        min ||P(J_s d_s - r)||^2_W."""
+        min ||P(J_s d_s - r)||^2_W.
+
+        w_grad (Ns,), optional: a SEPARATE residual (gradient) weighting so the solve realizes
+        (J^T diag(weights) J) d = J^T diag(w_grad) r -- the metric is whitened by `weights` while the
+        RHS uses `w_grad`. Whitened, rhs = -(w_grad / sqrt(weights)) * r. Default (w_grad is weights)
+        recovers rhs = -(sqrt(weights) * r) exactly. Used by the cap-metric weighting (metric=capped,
+        gradient=pure Fisher), which keeps the pure-Fisher fixed point while conditioning the metric."""
         J = op.assemble(chunk_size=chunk_size)  # (Ns, Np)
         if weights is not None:
             sw = weights.sqrt()
-            J, rhs = sw[:, None] * J, -(sw * r)
+            wg = weights if w_grad is None else w_grad
+            J, rhs = sw[:, None] * J, -(wg / sw) * r
             U = sw[:, None] * deflate if deflate is not None else None
         else:
             J, rhs, U = J, -r, deflate
@@ -135,9 +160,9 @@ class _SpectralSolver:
     def unflatten(self, flat):
         return self._op.unflatten(flat)
 
-    def solve(self, op, r, weights=None, chunk_size=None):
+    def solve(self, op, r, weights=None, chunk_size=None, w_grad=None):
         """Factorize and return the regularised step dtheta (theta pytree)."""
-        self.factorize(op, r, weights=weights, chunk_size=chunk_size)
+        self.factorize(op, r, weights=weights, chunk_size=chunk_size, w_grad=w_grad)
         return self.unflatten(self.apply_pinv(self._rhs))
 
 
@@ -147,8 +172,8 @@ class AssembledSVDSolver(_SpectralSolver):
     Avoids forming J^T J / J J^T, so the spectrum is resolved without squaring the condition number.
     """
 
-    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None):
-        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate)
+    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None, w_grad=None):
+        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate, w_grad)
         U, S, Vh = torch.linalg.svd(J, full_matrices=False)  # S descending
         inv, keep = _filtered_inverse(S * S, self.rcond, self.diag_shift, self.rtol_smooth)
         self._J, self._rhs, self._op = J, rhs, op
@@ -168,8 +193,8 @@ class TruncatedSVDSolver(_SpectralSolver):
     above rcond, else truncation changes the update.
     """
 
-    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None):
-        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate)
+    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None, w_grad=None):
+        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate, w_grad)
         q = min((self.k or min(J.shape)) + 5, min(J.shape))  # +5 oversampling for accuracy
         U, S, V = torch.svd_lowrank(
             J, q=q, niter=self.power_iterations
@@ -191,10 +216,10 @@ class GramEighSolver(_SpectralSolver):
     Squares the condition number kappa(J)^2 vs AssembledSVDSolver.
     """
 
-    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None):
-        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate)
+    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None, w_grad=None):
+        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate, w_grad)
         K = J @ J.T
-        evals, evecs = torch.linalg.eigh(K)  # ascending
+        evals, evecs = _robust_eigh(K)  # ascending
         evals = evals.clamp_min(0)
         inv, keep = _filtered_inverse(evals, self.rcond, self.diag_shift, self.rtol_smooth)
         self._J, self._rhs, self._op = J, rhs, op
@@ -214,12 +239,12 @@ class NaiveEighSolver(_SpectralSolver):
     Cheap when Np << Ns; squares kappa(J)^2 like GramEighSolver.
     """
 
-    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None):
-        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate)
+    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None, w_grad=None):
+        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate, w_grad)
         S = J.T @ J  # (Np, Np)
         if self.eps1:  # scale-invariant shift S + diag(eps1*diag(S)), on top of diag_shift
             S = S + torch.diag(self.eps1 * S.diagonal())
-        evals, evecs = torch.linalg.eigh(S)  # ascending
+        evals, evecs = _robust_eigh(S)  # ascending
         evals = evals.clamp_min(0)
         inv, keep = _filtered_inverse(evals, self.rcond, self.diag_shift, self.rtol_smooth)
         self._J, self._rhs, self._op = J, rhs, op

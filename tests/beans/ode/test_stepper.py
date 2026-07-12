@@ -366,27 +366,49 @@ def test_explicit_single_gn_step():
     assert toy2.theta.item() == pytest.approx(0.7, abs=1e-12)
 
 
-def test_weights_relative_floor_caps_spread():
-    """The relative floor keeps the Fisher-Rao weights w=1/(q*g) finite, spread bounded by 1/floor^2."""
+class _WeightP:  # minimal particle double exposing q = exp(log_prob) and g = fit_quantity
+    def __init__(self, q, g):
+        self._logq, self._g = q.log(), g
+
+    def get_log_prob(self, y):
+        return self._logq
+
+    def fit_quantity(self, rho, y):
+        return self._g
+
+
+def test_weights_share_cap_bounds_ess():
+    """The water-filling share cap (R2) bounds any single draw's fraction of sum(w) at c_share, so a
+    lone tail sample (tiny q*g -> huge weight, ESS~1) can no longer own the whole fit."""
     torch.set_default_dtype(torch.float64)
-    rel_floor = 1e-3
-    stepper = _stepper(ConstParticle(0.5), MockBath(const=1.0), weight_rel_floor=rel_floor)
+    c_share = 1e-2
+    stepper = _stepper(
+        ConstParticle(0.5),
+        MockBath(const=1.0),
+        weight_rel_floor=1e-8,
+        c_share=c_share,
+    )
+    q = torch.ones(200)
+    g = torch.full((200,), 1.0)
+    g[0] = 1e-6  # one sample where the proposal barely covers -> would dominate uncapped
+    w = stepper._weights(_WeightP(q, g), rho_s=None, y=None)
+    assert float((w / w.sum()).max()) <= c_share + 1e-9  # no draw owns more than c_share
+    cap_frac, cap_mass, ess = stepper._clip_last
+    assert cap_frac > 0.0  # the dominator was capped
+    assert ess >= 0.9 / c_share  # ESS lifted to O(1/c_share) instead of ~1
 
-    class _P:  # minimal double exposing q = exp(log_prob) and g = fit_quantity
-        def __init__(self, q, g):
-            self._logq, self._g = q.log(), g
 
-        def get_log_prob(self, y):
-            return self._logq
-
-        def fit_quantity(self, rho, y):
-            return self._g
-
+def test_weights_uncapped_are_pure_fisher():
+    """With the cap off (c_share=None) the weights are exactly 1/(q*g) (eps-clamped only) and the clip
+    telemetry reports no capping -> ESS == N for a uniform metric."""
+    torch.set_default_dtype(torch.float64)
+    stepper = _stepper(ConstParticle(0.5), MockBath(const=1.0), c_share=None)
     q = torch.ones(6)
-    g = torch.tensor([0.0, 1e-12, 1e-9, 1e-6, 1e-3, 1.0])  # q*g spans ~12 orders, including zero
-    w = stepper._weights(_P(q, g), rho_s=None, y=None)
-    assert torch.isfinite(w).all() and (w > 0).all()
-    assert (w.max() / w.min()).item() <= 1.0 / rel_floor**2 + 1e-6
+    g = torch.tensor([0.1, 0.2, 0.5, 1.0, 2.0, 5.0])
+    w = stepper._weights(_WeightP(q, g), rho_s=None, y=None)
+    assert torch.allclose(w, 1.0 / (q * g))
+    stepper._weights(_WeightP(q, torch.ones(6)), rho_s=None, y=None)
+    assert stepper._clip_last == (0.0, 0.0, 6.0)
 
 
 def test_natgrad_constants_batched():
@@ -414,13 +436,13 @@ def test_natgrad_constants_batched():
     assert g1.shape == (Ns,) and torch.isfinite(g1).all()
 
 
-def _eta_particle(seed=0, Ns=64):
-    """A prepared massive-boson LearnedParticle with the eta/scale channel live (learn_eta=True)."""
+def _eta_particle(seed=0, Ns=64, is_boson=True, mass=2.0):
+    """A prepared massive LearnedParticle with the eta/scale channel live (learn_eta=True)."""
     torch.manual_seed(seed)
     p = LearnedParticle(
         num_rho=0,
-        mass=2.0,
-        is_boson=True,
+        mass=mass,
+        is_boson=is_boson,
         temperature=1.0,
         dofs=1,
         generator_kwargs=dict(n_dist=5, **GEN_KWARGS),
@@ -428,6 +450,104 @@ def _eta_particle(seed=0, Ns=64):
     rho_s = torch.zeros(Ns, 0)
     p.prepare(rho_s)
     return p, rho_s
+
+
+def test_fermion_number_pin_matches_is_number_moment():
+    """The fermion number pin zeroes the IS number residual exactly (the FD analog of the boson
+    closed-form scale), for a plain scale mismatch and a near-saturation (f~1) target."""
+    torch.set_default_dtype(torch.float64)
+    Ns = 64
+    y = torch.linspace(0.05, 6.0, Ns)
+
+    def run(target_of):
+        p, rs = _eta_particle(Ns=Ns, is_boson=False)
+        q = p.get_log_prob(y).reshape(-1).exp().detach()
+        g0 = p.fit_quantity(rs, y).reshape(-1).detach()
+        target = target_of(g0, y)
+        s = _stepper(p, MockBath(const=0.0), factor_number=True, factor_temperature=False)
+        s._factor_out_solve(rs, [y], [target])
+        g = p.fit_quantity(rs, y).reshape(-1).detach()
+        return float((g / q).sum()), float((target / q).sum()), g
+
+    n, n_t, g = run(lambda g0, y: 1.3 * g0)  # plain scale mismatch
+    assert n == pytest.approx(n_t, rel=1e-6)
+    # near-saturation: boost eta so f -> 1 on part of the grid, then ask for more number still
+    n2, n_t2, g2 = run(lambda g0, y: 1.2 * g0)
+    assert n2 == pytest.approx(n_t2, rel=1e-6)
+
+
+@pytest.mark.parametrize("is_boson", [True, False])
+def test_energy_reweight_response_matches_apply(is_boson):
+    """energy_reweight_response(b) predicts exactly the fit AFTER apply_energy_shift(b) -- validating
+    the fermion log Z(b) normalization term (the reason there is no fugacity-style closed form)."""
+    torch.set_default_dtype(torch.float64)
+    Ns = 64
+    y = torch.linspace(0.05, 6.0, Ns)
+    p, rs = _eta_particle(Ns=Ns, is_boson=is_boson)
+    g = p.fit_quantity(rs, y).reshape(-1).detach()
+    b0 = 0.35
+    pred = p.energy_reweight_response(rs, y, g, b0).reshape(-1)
+    p.apply_energy_shift(b0)
+    actual = p.fit_quantity(rs, y).reshape(-1).detach()
+    torch.testing.assert_close(pred, actual)
+
+
+def test_fermion_temperature_pin_recovers_reachable_target():
+    """factor_number + factor_temperature on a fermion pin BOTH the number and the mean energy per
+    particle. The two pins are coupled (the fugacity shift reshapes f via Pauli blocking and moves
+    <E>), so the temperature root nests the exact number solve; a target generated by a known
+    reweight+fugacity of the same model is recovered exactly -- both the moments (machine precision)
+    and the generating (b, delta) pair itself."""
+    torch.set_default_dtype(torch.float64)
+    Ns = 64
+    y = torch.linspace(0.05, 6.0, Ns)
+    p0, rs = _eta_particle(Ns=Ns, is_boson=False)
+    q = p0.get_log_prob(y).reshape(-1).exp().detach()
+    E = p0.get_energy(y).reshape(-1).detach()
+
+    p_ref, _ = _eta_particle(Ns=Ns, is_boson=False)  # same seed -> same start
+    p_ref.apply_energy_shift(0.3)
+    p_ref.apply_eta_log_shift(0.2)
+    t = p_ref.fit_quantity(rs, y).reshape(-1).detach()
+    n_t = float((t / q).sum())
+    ebar_t = float((E * t / q).sum()) / n_t
+
+    p, _ = _eta_particle(Ns=Ns, is_boson=False)
+    s = _stepper(p, MockBath(const=0.0), factor_number=True, factor_temperature=True)
+    s._factor_out_solve(rs, [y], [t])
+    g = p.fit_quantity(rs, y).reshape(-1).detach()
+    n = float((g / q).sum())
+    assert n == pytest.approx(n_t, rel=1e-12)  # number pinned exactly
+    assert float((E * g / q).sum()) / n == pytest.approx(ebar_t, rel=1e-9)  # <E> pinned exactly
+    assert s._eta_dbeta[0] == pytest.approx(0.3, abs=1e-8)  # the generating reweight recovered
+    assert s._eta_dcorr[0] == pytest.approx(0.2, abs=1e-8)  # the generating fugacity recovered
+
+
+def test_factor_out_dirs_fermion_two_columns():
+    """factor_number + factor_temperature yields a (Ns, 2) deflation block for a fermion (both the
+    g*(1-f) scale and the z*g*(1-f) reweight directions)."""
+    torch.set_default_dtype(torch.float64)
+    Ns = 32
+    y = torch.linspace(0.05, 6.0, Ns)
+    p, rs = _eta_particle(Ns=Ns, is_boson=False)
+    s = _stepper(p, MockBath(const=0.0), factor_number=True, factor_temperature=True)
+    dirs = s._factor_out_dirs(p, rs, y)
+    assert dirs.shape == (Ns, 2)
+
+
+def test_fermion_number_pin_beyond_pauli_ceiling_clamps():
+    """A target above the Pauli ceiling sum(y^2/q) (f would exceed 1) clamps the fugacity to the
+    bracket instead of raising, leaving a finite fit."""
+    torch.set_default_dtype(torch.float64)
+    Ns = 48
+    y = torch.linspace(0.05, 6.0, Ns)
+    p, rs = _eta_particle(Ns=Ns, is_boson=False)
+    target = 1.5 * y**2  # f_target = 1.5 > 1 everywhere -> unreachable
+    s = _stepper(p, MockBath(const=0.0), factor_number=True, factor_temperature=False)
+    s._factor_out_solve(rs, [y], [target])
+    g = p.fit_quantity(rs, y).reshape(-1).detach()
+    assert torch.isfinite(g).all()
+    assert (g <= y**2 + 1e-9).all()  # stays under the Pauli ceiling
 
 
 def test_factor_out_number_and_temperature_each_pin_their_moment():
@@ -748,3 +868,32 @@ def test_jump_diag_present_regardless_of_telemetry():
     assert res["telemetry"] is None
     assert res["jump_diag"] is not None
     assert "scale_n" in res["jump_diag"] and "fired" in res["jump_diag"]
+
+
+def test_cap_mode_metric_plumbs_and_matches_when_cap_inactive():
+    """cap_mode='metric' threads the uncapped pure-Fisher weight as the batch 6th element (metric
+    stays capped, gradient/objective go pure). On a uniform-weight problem (q*g constant -> the share
+    cap has no consistent fixed point and leaves the weights untouched) w_grad == the metric weight,
+    so a converged step is byte-identical to cap_mode='gradient' -- confirms the split plumbing runs
+    through optimizer.step and does not perturb the default numerics."""
+    torch.set_default_dtype(torch.float64)
+
+    def run(cap_mode):
+        torch.manual_seed(0)
+        toy = ConstParticle(1.0)
+        s = _stepper(toy, LinearBath(toy, lam=-5.0), max_iters=30, cap_mode=cap_mode)
+        toy.set_logx(0.0)
+        toy.prepare(torch.zeros(1, 0).expand(8, -1))
+        r = s.run_step(0.0, 0.1)
+        return toy.theta.item(), r
+
+    th_g, r_g = run("gradient")
+    th_m, r_m = run("metric")
+    assert th_g == th_m  # byte-identical when the cap does not bind
+    assert r_g["flag"] == r_m["flag"]
+
+
+def test_cap_mode_rejects_bad_value():
+    toy = ConstParticle(1.0)
+    with pytest.raises(ValueError, match="cap_mode"):
+        _stepper(toy, LinearBath(toy, lam=-5.0), cap_mode="bogus")

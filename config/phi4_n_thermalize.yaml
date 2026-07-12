@@ -1,0 +1,22 @@
+# N=2 elastic thermalization demo: two species start ~2.5% apart in temperature and relax toward
+# their mean under elastic scattering.
+#   venv/bin/python run.py --config-name=phi4_n_thermalize exp_type=phi4_n seed=0
+# Inherits config/phi4_n.yaml and overrides only the demo knobs. phi4_n.yaml's "cosmological"
+# defaults (coupling_mean=1, mP=1e4) make cross-species elastic thermalization real but far too
+# slow to see within a feasible march (net collision rate / H ~ 1e-4 per e-fold there, vs the
+# self-scattering channel it inherits from phi4_1 -- verified via probe_rhs_integral.py: both are
+# correctly signed/scaled, coupling_mean=1 just gives a genuinely tiny relaxation rate at these
+# mP/T values). Rate/H scales as coupling^2 (verified: 225x coupling^2 increase -> 225x rate); this
+# config dials coupling_mean up (mP down, to stay numerically tractable/non-stiff) so the T-gap
+# visibly closes over the current logx_min/logx_max range. ~3 min march on a single GPU.
+defaults:
+ - phi4_n
+ - _self_
+
+exp_name: phi4_n_thermalize
+
+model:
+ processes: elastic
+ coupling_mean: 15.0
+ mP: 50
+ temperature_std_rel: 0.2

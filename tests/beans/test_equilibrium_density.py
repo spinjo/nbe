@@ -134,12 +134,28 @@ def test_exact_eta_is_noop_except_massless_boson(mass, is_boson):
     )
 
 
-@pytest.mark.parametrize("is_boson", [True, False])
-def test_massive_is_normalized_density(is_boson):
-    """For mass>0 the occupancy must be f(E), not f(y): p*(y) integrates to ~1."""
-    particle = _particle(mass=1.5, is_boson=is_boson)
+# (is_boson, chem_pot): bosons need mu<mass (mu<=0 here); fermions are unrestricted.
+@pytest.mark.parametrize(
+    "is_boson,chem_pot", [(True, 0.0), (True, -0.5), (False, 0.0), (False, 0.7)]
+)
+def test_massive_is_normalized_density(is_boson, chem_pot):
+    """For mass>0 the occupancy must be f(E), not f(y), and must carry chem_pot: p*(y) integrates
+    to ~1 (the partner eta that normalizes it also carries chem_pot)."""
+    particle = _particle(mass=1.5, is_boson=is_boson, chem_pot=chem_pot)
     particle.prepare(torch.zeros(1, 0))
     y = torch.linspace(1e-6, 60.0, 200_000)
 
     integral = torch.trapezoid(particle.equilibrium_density(y), y)
     assert abs(integral.item() - 1.0) < 0.01
+
+
+@pytest.mark.parametrize("is_boson,chem_pot", [(True, -0.5), (False, 0.7)])
+def test_equilibrium_f_matches_partner_get_f(is_boson, chem_pot):
+    """The closed-form _equilibrium_f target equals the partner EquilibriumParticle's get_f at
+    (T0, mu) -- so pretrain fits the same occupancy the partner reports."""
+    particle = _particle(mass=1.2, is_boson=is_boson, chem_pot=chem_pot)
+    particle.prepare(torch.zeros(1, 0))
+    y = torch.linspace(0.05, 8.0, 64)
+    f_target = particle._equilibrium_f(y)
+    f_partner = particle.equilibrium_partner.get_f(y.unsqueeze(0)).squeeze(0)
+    torch.testing.assert_close(f_target, f_partner)
