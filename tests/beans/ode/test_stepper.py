@@ -19,7 +19,7 @@ from beans.ode import (
 )
 from beans.particle import LearnedParticle
 
-from .conftest import ConstParticle, LinearBath, MockBath, SplitBath, Step
+from .conftest import ConstParticle, LinearBath, MockBath, RelapseBath, SpikeBath, SplitBath, Step
 
 GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_laggauss=32)
 
@@ -163,7 +163,9 @@ def test_plateau_accepts_at_expressivity_floor():
 
 
 def test_diverging_step_rejected():
-    """A non-contractive implicit map (dlogx*lambda = 4 > 1) makes the Picard solve blow up -> stall."""
+    """A non-contractive implicit map (dlogx*lambda = 4 > 1) makes the Picard solve blow up -> stall.
+    A GENUINE divergence sits far above the noise scale (fres >> div_fres), so the fres floor does not
+    rescue it -- this guards the honest-death path (e.g. p4n at the stiff heating onset)."""
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     toy = ConstParticle(1.0)
@@ -173,6 +175,44 @@ def test_diverging_step_rejected():
 
     res = stepper.run_step(0.0, 0.1)  # dlogx*lambda = 0.1*40 = 4 -> diverges
     assert res["flag"] == "stall" and not res["converged"]
+    assert res["reason"] == "diverged"
+    assert res["fres"] > stepper.div_fres  # above the noise scale -> a real divergence
+
+
+def test_div_fres_defaults_and_plumbing():
+    """div_fres is wired with a default of 1.0 and stored as passed."""
+    toy = ConstParticle(1.0)
+    assert _stepper(toy, MockBath(const=0.0)).div_fres == 1.0
+    assert _stepper(toy, MockBath(const=0.0), div_fres=2.5).div_fres == 2.5
+
+
+def test_low_fres_growth_not_flagged_diverged():
+    """Near-fixed-point warm start (tiny sval0) + a resolved step-term jump spikes the Fisher
+    solve-loss past div_factor*sval0, but the residual stays far below the noise scale
+    (fres << 1) -- the relative test alone would reject; the fres floor must let it converge
+    and accept instead."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    # large g so sc ~ rtol*|g| ~ 0.1 dominates the MC std (1e-3): fres decouples from sval growth.
+    seq = [0.01, 0.05, 0.05, 0.05, 0.05, 0.05]  # jump at iter 1 spikes sval, then settles
+    bath = RelapseBath(seq, std=1e-3)
+
+    toy = ConstParticle(100.0)
+    stepper = _stepper(toy, bath, div_factor=5.0, div_fres=0.0)  # floor OFF -> old behavior
+    toy.set_logx(0.0)
+    toy.prepare(torch.zeros(1, 0).expand(8, -1))
+    res_off = stepper.run_step(0.0, 0.1)
+    assert res_off["flag"] == "stall" and res_off["reason"] == "diverged"
+    assert res_off["fres"] < 1.0  # ... yet the residual was below the noise scale all along
+
+    torch.manual_seed(0)
+    toy2 = ConstParticle(100.0)
+    stepper2 = _stepper(toy2, RelapseBath(seq, std=1e-3), div_factor=5.0)  # div_fres=1.0 default
+    toy2.set_logx(0.0)
+    toy2.prepare(torch.zeros(1, 0).expand(8, -1))
+    res_on = stepper2.run_step(0.0, 0.1)
+    assert res_on["converged"] and res_on["flag"] in ("healthy", "noop")
+    assert res_on["reason"] != "diverged"
 
 
 def test_fsal_node_returned_and_threaded():
@@ -377,38 +417,24 @@ class _WeightP:  # minimal particle double exposing q = exp(log_prob) and g = fi
         return self._g
 
 
-def test_weights_share_cap_bounds_ess():
-    """The water-filling share cap (R2) bounds any single draw's fraction of sum(w) at c_share, so a
-    lone tail sample (tiny q*g -> huge weight, ESS~1) can no longer own the whole fit."""
+def test_weights_are_pure_fisher_and_ess_diagnostic():
+    """GN weights are exactly the pure Fisher weight 1/(q*g) (eps-clamped only, no cap), and the
+    logged ess is the effective sample size: N for a uniform metric, and it collapses toward O(1)
+    when one draw develops a heavy weight -- reported as a diagnostic, never corrected."""
     torch.set_default_dtype(torch.float64)
-    c_share = 1e-2
-    stepper = _stepper(
-        ConstParticle(0.5),
-        MockBath(const=1.0),
-        weight_rel_floor=1e-8,
-        c_share=c_share,
-    )
-    q = torch.ones(200)
-    g = torch.full((200,), 1.0)
-    g[0] = 1e-6  # one sample where the proposal barely covers -> would dominate uncapped
-    w = stepper._weights(_WeightP(q, g), rho_s=None, y=None)
-    assert float((w / w.sum()).max()) <= c_share + 1e-9  # no draw owns more than c_share
-    cap_frac, cap_mass, ess = stepper._clip_last
-    assert cap_frac > 0.0  # the dominator was capped
-    assert ess >= 0.9 / c_share  # ESS lifted to O(1/c_share) instead of ~1
-
-
-def test_weights_uncapped_are_pure_fisher():
-    """With the cap off (c_share=None) the weights are exactly 1/(q*g) (eps-clamped only) and the clip
-    telemetry reports no capping -> ESS == N for a uniform metric."""
-    torch.set_default_dtype(torch.float64)
-    stepper = _stepper(ConstParticle(0.5), MockBath(const=1.0), c_share=None)
+    stepper = _stepper(ConstParticle(0.5), MockBath(const=1.0))
     q = torch.ones(6)
     g = torch.tensor([0.1, 0.2, 0.5, 1.0, 2.0, 5.0])
     w = stepper._weights(_WeightP(q, g), rho_s=None, y=None)
-    assert torch.allclose(w, 1.0 / (q * g))
+    assert torch.allclose(w, 1.0 / (q * g))  # pure Fisher, unchanged
     stepper._weights(_WeightP(q, torch.ones(6)), rho_s=None, y=None)
-    assert stepper._clip_last == (0.0, 0.0, 6.0)
+    assert stepper._ess_last == 6.0  # uniform metric -> ESS == N
+
+    gh = torch.full((200,), 1.0)
+    gh[0] = 1e-6  # one heavy weight: the fit weights are NOT capped, ESS just falls
+    wh = stepper._weights(_WeightP(torch.ones(200), gh), rho_s=None, y=None)
+    assert float((wh / wh.sum()).max()) > 0.9  # the dominator keeps its full share (no cap)
+    assert stepper._ess_last < 2.0  # ESS reports the collapse
 
 
 def test_natgrad_constants_batched():
@@ -753,7 +779,7 @@ def test_jump_gate_E_zero_centered_vs_n_median_centered():
     scale_E = s._scale(0.01, e_hist, zero_centered=True)  # a one-step excursion off a flat history
 
     assert scale_n == pytest.approx(0.0, abs=1e-9)
-    assert scale_E > s._jump_scale_thr
+    assert scale_E > 10.0  # a large MAD-outlier (well above the share branch's scale>3 floor)
 
 
 def test_jump_gate_share_single_sample_dominance():
@@ -764,13 +790,16 @@ def test_jump_gate_share_single_sample_dominance():
     assert s._share(dominant) > 0.5
 
 
-def test_jump_fires_combines_scale_and_share_thresholds():
+def test_jump_fires_requires_single_draw_dominance():
+    # The gate fires ONLY on a single-draw-dominated increment (share over threshold), gated by a
+    # mild scale>3 floor. A large MAD-outlier that is NOT single-draw-dominated (low share) is real
+    # physics (secular onset) and must pass, not livelock.
     s = _stepper(ConstParticle(0.5), MockBath(const=0.0))
     assert s._jump_fires(None, 0.99) is False  # warm-up (scale=None) -> never fires
-    assert s._jump_fires(11.0, 0.0) is True  # scale alone above jump_scale (default 10)
-    assert s._jump_fires(9.0, 0.0) is False  # below both branches
-    assert s._jump_fires(4.0, 0.6) is True  # share>jump_share AND scale>_JUMP_SHARE_MIN_SCALE (3)
-    assert s._jump_fires(2.0, 0.6) is False  # share alone, scale too low to corroborate it
+    assert s._jump_fires(1000.0, 0.0) is False  # huge scale, low share -> real physics, NOT a jump
+    assert s._jump_fires(1000.0, 0.3) is False  # still below the share threshold (0.5)
+    assert s._jump_fires(4.0, 0.6) is True  # share>share_thr AND scale>_JUMP_SHARE_MIN_SCALE (3)
+    assert s._jump_fires(2.0, 0.6) is False  # single-draw share but scale too low to corroborate it
 
 
 def test_jump_gate_full_scan_fires_and_names_culprit_per_species_and_joint():
@@ -789,12 +818,14 @@ def test_jump_gate_full_scan_fires_and_names_culprit_per_species_and_joint():
 
     y = torch.zeros(8)
     g_minus = torch.zeros(8)
-    g_target_flat = torch.zeros(8) + 0.001  # species 1: unremarkable target, no outlier
+    g_spike = torch.zeros(8)
+    g_spike[0] = 0.008  # species 0: single-draw-dominated target increment (share ~1)
+    g_target_flat = torch.zeros(8) + 0.001  # species 1: unremarkable, well-distributed target
     qs = [torch.ones(8), torch.ones(8)]
 
     fired, culprit, diag = s._jump_gate(
         [y, y],
-        [g_target_flat, g_target_flat],
+        [g_spike, g_target_flat],
         [g_minus, g_minus],
         dn=[5.0, 0.001],  # species 0: huge outlier vs its history; species 1: consistent
         dE=[5.0, 0.001],
@@ -802,10 +833,11 @@ def test_jump_gate_full_scan_fires_and_names_culprit_per_species_and_joint():
         dE_joint=5.0,
         qs=qs,
     )
-    assert fired is True
+    assert fired is True  # species 0: MAD-outlier AND single-draw-dominated
     assert culprit == "n_0"
-    assert diag["scale_n"][1] is not None and diag["scale_n"][1] < s._jump_scale_thr
-    assert diag["scale_n_joint"] > s._jump_scale_thr  # pooled channel also sees the outlier
+    assert diag["share_n"][0] > 0.5 and diag["share_n"][1] < 0.5  # only species 0 is draw-dominated
+    assert diag["scale_n"][1] is not None and diag["scale_n"][1] < 3.0  # species 1 near its history
+    assert diag["scale_n_joint"] > 3.0  # pooled channel also sees the outlier
 
 
 def test_jump_gate_history_not_contaminated_by_rejected_step():
@@ -814,7 +846,7 @@ def test_jump_gate_history_not_contaminated_by_rejected_step():
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     toy = ConstParticle(0.5)
-    s = _stepper(toy, MockBath(const=1000.0), jump_guard={"enabled": True})
+    s = _stepper(toy, SpikeBath(spike=1000.0), jump_guard={"enabled": True})
     toy.set_logx(0.0)
     toy.prepare(torch.zeros(1, 0).expand(8, -1))
     for _ in range(25):
@@ -824,7 +856,7 @@ def test_jump_gate_history_not_contaminated_by_rejected_step():
         s._dE_hist_joint.append(0.001)
     before = len(s._dn_hist[0])
 
-    res = s.run_step(0.0, 0.1)  # huge collision drift -> dn is an enormous outlier vs the history
+    res = s.run_step(0.0, 0.1)  # one dominant draw -> single-draw-dominated outlier vs the history
 
     assert res["jump_diag"]["fired"] is True
     assert res["converged"] is False and res["reason"] == "jump"
@@ -837,7 +869,7 @@ def test_jump_guard_disabled_is_inert():
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     toy = ConstParticle(0.5)
-    s = _stepper(toy, MockBath(const=1000.0))  # jump_guard defaults to None
+    s = _stepper(toy, SpikeBath(spike=1000.0))  # jump_guard defaults to None
     toy.set_logx(0.0)
     toy.prepare(torch.zeros(1, 0).expand(8, -1))
     for _ in range(25):
@@ -850,6 +882,31 @@ def test_jump_guard_disabled_is_inert():
 
     assert res["jump_diag"]["fired"] is True  # the outlier is still detected...
     assert res["converged"] is True  # ...but the disabled guard never rejects on it
+    assert res["reason"] != "jump"
+
+
+def test_jump_guard_passes_well_distributed_outlier():
+    """A large moment increment that is a MAD-outlier vs a stale history but well-distributed
+    across MC samples (low share) is real physics (a secular onset), not a heavy-tailed draw --
+    the guard must not reject it. A uniform bath gives share=1/Ns << 0.5, so even an enormous
+    dn stays accepted."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    toy = ConstParticle(0.5)
+    s = _stepper(toy, MockBath(const=1000.0), jump_guard={"enabled": True})  # uniform -> low share
+    toy.set_logx(0.0)
+    toy.prepare(torch.zeros(1, 0).expand(8, -1))
+    for _ in range(25):  # a tight, quiet history -- the increment will be a huge scale-outlier
+        s._dn_hist[0].append(0.001)
+        s._dE_hist[0].append(0.001)
+        s._dn_hist_joint.append(0.001)
+        s._dE_hist_joint.append(0.001)
+
+    res = s.run_step(0.0, 0.1)
+
+    assert res["jump_diag"]["scale_n"][0] > 3.0  # genuinely a large MAD-outlier...
+    assert res["jump_diag"]["share_n"][0] < 0.5  # ...but well-distributed (not draw-dominated)
+    assert res["jump_diag"]["fired"] is False  # so the gate does NOT fire
     assert res["reason"] != "jump"
 
 
@@ -870,30 +927,49 @@ def test_jump_diag_present_regardless_of_telemetry():
     assert "scale_n" in res["jump_diag"] and "fired" in res["jump_diag"]
 
 
-def test_cap_mode_metric_plumbs_and_matches_when_cap_inactive():
-    """cap_mode='metric' threads the uncapped pure-Fisher weight as the batch 6th element (metric
-    stays capped, gradient/objective go pure). On a uniform-weight problem (q*g constant -> the share
-    cap has no consistent fixed point and leaves the weights untouched) w_grad == the metric weight,
-    so a converged step is byte-identical to cap_mode='gradient' -- confirms the split plumbing runs
-    through optimizer.step and does not perturb the default numerics."""
+class _EMBath(MockBath):
+    """MockBath + the neff EM-solve hooks; records every freeze/update call the stepper makes."""
+
+    def __init__(self, const, coupling=False):
+        super().__init__(const=const)
+        self.em_coupling = coupling
+        self.em_solve_tol = 1e-12
+        self.freezes, self.updates = [], []
+
+    def em_freeze(self, logx_minus, logx_new):
+        self.freezes.append((logx_minus, logx_new))
+
+    def em_step_update(self, logx_minus, logx_new, coeffs, coupling_source=0.0, tol=1e-12):
+        self.updates.append((coeffs.w_old, coeffs.w_new, coupling_source))
+        return 1.0
+
+
+def test_stepper_em_hook_called_each_iterate():
+    # the EM solve is frozen once per step and solved once per Picard iterate, with the scheme's
+    # balance coefficients; coupling OFF -> coupling_source is exactly 0 (no flux leaks into the EM sector)
     torch.set_default_dtype(torch.float64)
-
-    def run(cap_mode):
-        torch.manual_seed(0)
-        toy = ConstParticle(1.0)
-        s = _stepper(toy, LinearBath(toy, lam=-5.0), max_iters=30, cap_mode=cap_mode)
-        toy.set_logx(0.0)
-        toy.prepare(torch.zeros(1, 0).expand(8, -1))
-        r = s.run_step(0.0, 0.1)
-        return toy.theta.item(), r
-
-    th_g, r_g = run("gradient")
-    th_m, r_m = run("metric")
-    assert th_g == th_m  # byte-identical when the cap does not bind
-    assert r_g["flag"] == r_m["flag"]
+    torch.manual_seed(0)
+    toy = ConstParticle(0.5)
+    bath = _EMBath(const=2.0, coupling=False)
+    stepper = _stepper(toy, bath, scheme=ImplicitEuler(), batchsize=8)
+    toy.set_logx(0.0)
+    toy.prepare(torch.zeros(1, 0).expand(8, -1))
+    res = stepper.run_step(0.0, 0.1)
+    assert len(bath.freezes) == 1
+    assert len(bath.updates) == res["iters"] >= 1  # one solve per iterate
+    for w_old, w_new, src in bath.updates:
+        assert (w_old, w_new) == (0.0, 1.0)  # implicit Euler
+        assert src == 0.0
 
 
-def test_cap_mode_rejects_bad_value():
-    toy = ConstParticle(1.0)
-    with pytest.raises(ValueError, match="cap_mode"):
-        _stepper(toy, LinearBath(toy, lam=-5.0), cap_mode="bogus")
+def test_stepper_em_hook_coupling_flux_finite():
+    # coupling ON -> the stepper assembles a finite, nonzero flux_E*rho_nu from the live iterate
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    toy = ConstParticle(0.5)
+    bath = _EMBath(const=2.0, coupling=True)
+    stepper = _stepper(toy, bath, scheme=ImplicitEuler(), batchsize=8)
+    toy.set_logx(0.0)
+    toy.prepare(torch.zeros(1, 0).expand(8, -1))
+    stepper.run_step(0.0, 0.1)
+    assert bath.updates and all(math.isfinite(src) and src != 0.0 for _, _, src in bath.updates)

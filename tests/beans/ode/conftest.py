@@ -68,6 +68,28 @@ class MockBath:
         return {}
 
 
+class SpikeBath:
+    """Heavy-tailed collision step term: one outlier sample carries a large value, the rest ~0. The
+    applied target-increment is dominated by a single MC draw (share ~1) -- exactly the corruption
+    the moment-jump gate exists to reject (vs a well-distributed large increment = real physics)."""
+
+    def __init__(self, spike: float = 1000.0, std: float = 1e-3):
+        self.spike = float(spike)
+        self._std = float(
+            std
+        )  # tight per-sample std so the lone spike is a resolved (non-noop) move
+
+    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1):
+        flat = y.reshape(-1)
+        st = torch.zeros_like(flat)
+        st[0] = self.spike  # a single dominant sample
+        o = torch.ones_like(st)
+        return Step(step_term=st, std=self._std * o, c_over_h=st)
+
+    def madnis_training_step(self):
+        return {}
+
+
 class LinearBath:
     """dg/dlogx = lambda*g: the step term is lambda*theta read at the live iterate (so the implicit
     solve is the analytic recurrence for g'=lambda*g). Tiny std -> the inner solve is always tight."""
@@ -100,6 +122,27 @@ class SplitBath:
         sign = torch.where(torch.arange(n, device=y.device) % 2 == 0, 1.0, -1.0).to(y)
         st = self.a * sign
         return Step(step_term=st, std=self._std * torch.ones_like(st), c_over_h=st)
+
+    def madnis_training_step(self):
+        return {}
+
+
+class RelapseBath:
+    """A per-iteration constant step term (last value of seq held). With large |g|, a jump between
+    iterations spikes the Fisher solve-loss (sval) past div_factor*sval0 while the fit residual
+    stays far below the noise scale (fres << 1) -- exercises the relative-vs-fres-floor divergence
+    classification."""
+
+    def __init__(self, seq, std: float = 1e-3):
+        self.seq = [float(s) for s in seq]
+        self._std = float(std)
+        self.calls = 0
+
+    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1):
+        c = self.seq[min(self.calls, len(self.seq) - 1)]
+        self.calls += 1
+        o = torch.ones_like(y)
+        return Step(step_term=c * o, std=self._std * o, c_over_h=c * o)
 
     def madnis_training_step(self):
         return {}

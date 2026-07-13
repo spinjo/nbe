@@ -39,8 +39,8 @@ training:
 # step-size fields build_stepper/make_controller/run_march expect verbatim; here they mean dt, not
 # dlog(m/T). t_max is best/'s own field (the march always starts at t=0).
 evolution:
- t_max: 2.0e4             # BEST's t: 0 -> 2e4 (code units)
- dlogx: 50.0              # fixed dt (~cfl <1% at the IC); ~400 steps to t_max=2e4
+ t_max: 1.0e5             # full range; results.pdf block 1 keeps the paper's [0, 2e4] Fig 3 window
+ dlogx: 50.0              # fixed dt (~cfl <1% at the IC); ~2000 steps to t_max=1e5
  integrator: bdf2             # implicit + 2nd-order, A- AND L-stable (damps the stiff initial
                               # transient CN would ring on). step_control=pi was tried at
                               # collision.nsamples=2000/accumulate=3 (below) on the theory that raising
@@ -63,8 +63,7 @@ evolution:
  cfl_guard: 0.05
  jump_guard:              # reject a step whose moment jump is dominated by one heavy-tailed MC draw -> resample, don't shrink
   enabled: true
-  scale: 10.0             # threshold: jump / MAD_50 (rolling ~50 steps)
-  share: 0.5              # alt trigger: single-sample contribution share (with scale > 3)
+  share: 0.5              # trigger: single-sample contribution share (heavy-tail MC draw), with an internal scale>3 floor
   max_resamples: 2        # resample budget, separate from evolution.max_retries
  error_norm:
   atol: 1e-6
@@ -96,9 +95,6 @@ collision:
                           # outer-batch memory -- get_collision_step_term folds chunks via running
                           # (mean, M2, count) stats, not concatenation, so this only costs wall-time).
  weight_rel_floor: 1e-4    # relative floor on the per-sample redchi2 std denominator (telemetry/accept)
- c_share: 1e-2            # robust weights (R2): water-filling cap so no draw owns > this share of sum(w)
-                          # (ESS >= ~1/c_share). null -> cap off.
- cap_mode: metric      # cap acts on: gradient (metric+RHS, legacy) | metric (GN metric only, RHS stays pure Fisher)
  madnis:                   # optional MadNIS importance-sampling flow for the collision integral
   enabled: false          # collision.madnis.enabled=true to switch on
   bin_count: 10
@@ -138,8 +134,10 @@ particles:
 
 evaluation:
  grid_size: 1000          # deterministic y-grid for pretrain validation + snapshot plots
+ nsamples: 2000           # MC collision budget per point of the xdependence.pdf evaluation walk
+ t_points: null           # xdependence walk t's; null -> <=48 evenly spaced committed steps
  nsamples_collision: null # MC sample-budget list for the Fig 2 |C[f](p)| benchmark; null = skip
- plot_reproduce: true     # set false to skip reproduce.pdf (e.g. collision-only configs)
+ plot_results: true       # set false to skip results/distribution/density.pdf (collision-only configs)
 
 defaults:
  - learnedparticle@particle0

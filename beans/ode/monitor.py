@@ -54,6 +54,18 @@ import math
 _SANITY_ABS = 1e3
 
 
+def _stddev(vals, mean, n):
+    # sample std, overflow-safe: scale deviations by their max before squaring so a heavy-tailed
+    # channel (e.g. a diverged Picard attempt feeding ~1e82 into sel) can't overflow the sum of
+    # squares. sd = m*sqrt(sum(((v-mean)/m)^2)/(n-1)); m=0 (all equal) -> sd 0.
+    if n < 2:
+        return 0.0
+    m = max((abs(v - mean) for v in vals), default=0.0)
+    if m == 0.0:
+        return 0.0
+    return m * math.sqrt(sum(((v - mean) / m) ** 2 for v in vals) / (n - 1))
+
+
 class _Series:
     """Running accumulator for one signed per-step quantity, plus its full (t, val, se) history
     backing the SE-free empirical significance tests (empirical_t, sign_frac)."""
@@ -66,13 +78,16 @@ class _Series:
         self.max_abs = 0.0  # largest per-step |val| seen
         self.history = []  # [(t, val, se), ...]; unbounded, but small (~2000 steps x ~20 channels)
 
-    def add(self, val, se, t):
+    def add(self, val, se, t, raw_abs=None):
+        # raw_abs: the pre-winsorization magnitude, fed only to the blowup latch (max_abs). A caller
+        # that clips `val` before storing (see update_selection) passes the raw magnitude here so a
+        # numerical blowup still trips blown_up even though the stored value is bounded.
         self.n += 1
         se = se or 0.0  # None -> 0.0; se>0 guard below then skips the CUSUM cleanly
         self.sum += val
         self.sum_se2 += se * se
         self.cusum_z += val / se if se > 0 else 0.0
-        self.max_abs = max(self.max_abs, abs(val))
+        self.max_abs = max(self.max_abs, abs(val) if raw_abs is None else raw_abs)
         self.history.append((t, val, se))
 
     @property
@@ -98,7 +113,7 @@ class _Series:
             return 0.0
         vals = [v for _, v, _ in self.history]
         mean = self.sum / self.n
-        sd = math.sqrt(sum((v - mean) ** 2 for v in vals) / (self.n - 1))
+        sd = _stddev(vals, mean, self.n)
         return self.sum / (sd * math.sqrt(self.n)) if sd > 0 else 0.0
 
     @property
@@ -151,13 +166,24 @@ class ConservationMonitor:
         ("gn", "joint_gn"),
         ("pin", "joint_pin"),
     )
-    # channels the verdict rule scans; old/shadow (diagnostic, MA(1)) and budget/rich (closure
-    # checks, not bias hypotheses) are excluded, though they still appear in the summary table.
-    _VERDICT_CHANNELS = ("flux", "inj", "gn", "pin", "jack", "sel")
+    # channels the verdict rule scans; old (MA(1) FSAL carry) and budget/rich (closure checks, not
+    # bias hypotheses) are excluded, though still shown in the summary table. shadow IS scanned
+    # (fresh independent-batch probe catches drift the in-batch flux channel can miss). Strided,
+    # so n==0 -> silently skipped when telemetry_stride is off.
+    _VERDICT_CHANNELS = ("flux", "inj", "gn", "pin", "jack", "sel", "shadow", "committed")
+    # number channels whose H0 (zero true flux) is void when the process changes number -- exempted
+    # from the one-sidedness alarm under number_changing (still reported in the table). committed_n is
+    # the actual per-step number drift, one-signed by construction when the process destroys number.
+    _SECULAR_EXEMPT = ("flux_n", "inj_n", "shadow_n", "committed_n")
 
-    def __init__(self, logger, log_stride=1):
+    def __init__(self, logger, log_stride=1, number_changing=False):
         self.logger = logger
         self.log_stride = log_stride  # per-step audit cadence, read by the caller
+        # number_changing: the marched processes change total particle number (e.g. 2->3), so the
+        # number flux/injection have a NONZERO true value (secular n destruction). Their
+        # one-sidedness is then physics, not a bias -- excluded from the verdict alarm (still tabled).
+        self._number_changing = bool(number_changing)
+        self._sel_clamped = 0  # count of sel ingests winsorized at _SANITY_ABS (diverged attempts)
         self.step = 0
         self.flux = {c: _Series() for c in self._FLUX}  # fresh-stage estimator probe (species-0)
         self.inj = {c: _Series() for c in self._INJ}  # applied integrator increment (species-0)
@@ -167,6 +193,11 @@ class ConservationMonitor:
         self.old = {c: _Series() for c in ("n", "E")}  # multistep old-stage audit
         self.shadow = {c: _Series() for c in ("n", "E")}  # independent-batch shadow
         self.jack = {c: _Series() for c in ("n", "E")}  # number/energy ratio jackknife bias
+        # committed: the actual per-step exact-quadrature drift (n_new/n_old-1, e_new/e_old-1) the
+        # trajectory accumulates. The flux/inj probes read the collision integral; this reads what was
+        # COMMITTED, so it catches a slow solver-driven walk the flux probe misses (e.g. a one-signed
+        # energy drift under a 2->2 process, whose true flux is exactly 0). SE-free -> empirical_t.
+        self.committed = {c: _Series() for c in ("n", "E")}
         self.rich = _Series()  # inner-MC Richardson bias (n-only)
         # joint (cross-species) variants: probe inter-species transfer the species-0 series miss
         self.joint_flux = {c: _Series() for c in self._JOINT_FLUX}
@@ -236,18 +267,31 @@ class ConservationMonitor:
             self.budget["n"].add(rec["budget_n"][0], 0.0, t)
             self.budget["E"].add(rec["budget_E"][0], 0.0, t)
 
-        if rec.get("dn") is not None:  # not a bias probe -- feeds the lag-1 autocorr report only
+        if (
+            rec.get("dn") is not None
+        ):  # exact-quadrature committed drift: lag-1 report + committed channel
             self.dn_hist.append(rec["dn"][0])
             self.dE_hist.append(rec["dE"][0])
+            self.committed["n"].add(
+                rec["dn"][0], 0.0, t
+            )  # SE-free; empirical_t is the significance
+            self.committed["E"].add(rec["dE"][0], 0.0, t)
 
         self._check_blowup()
 
     def update_selection(self, n_delta, n_se, E_delta, E_se, t):
         """Ingest one rejected attempt's selection-bias contribution: the (rejected -
         accepted-replacement) moment delta, computed by the caller's resample-retry loop.
-        Unreachable (sel stays n=0) until that loop exists."""
-        self.sel["n"].add(n_delta, n_se, t)
-        self.sel["E"].add(E_delta, E_se, t)
+
+        A rejected attempt can be a diverged Picard iterate with an O(1e80) moment; winsorize the
+        stored value at _SANITY_ABS so downstream sd/z arithmetic can't overflow, but hand the raw
+        magnitude to the blowup latch so the [event] blowup warning still fires."""
+        for c, (delta, se) in (("n", (n_delta, n_se)), ("E", (E_delta, E_se))):
+            raw = abs(delta)
+            clipped = max(-_SANITY_ABS, min(_SANITY_ABS, delta)) if math.isfinite(delta) else 0.0
+            if raw != abs(clipped):
+                self._sel_clamped += 1
+            self.sel[c].add(clipped, se, t, raw_abs=(raw if math.isfinite(raw) else math.inf))
 
     def _check_blowup(self):
         # warn once per channel the first time it blows up; _Series stays logger-agnostic, so
@@ -279,6 +323,15 @@ class ConservationMonitor:
             snapshot[f"{name}_n"], snapshot[f"{name}_E"] = s["n"].total_z, s["E"].total_z
         parts.append(f"jack {self.jack['n'].total_z:+.1f}/{self.jack['E'].total_z:+.1f}")
         snapshot["jack_n"], snapshot["jack_E"] = self.jack["n"].total_z, self.jack["E"].total_z
+        # committed is SE-free -> its verdict significance is empirical_t (not total_z, which is 0)
+        snapshot["committed_n"] = self.committed["n"].empirical_t
+        snapshot["committed_E"] = self.committed["E"].empirical_t
+        # sel/shadow also feed the verdict escalation (need their z in the snapshot, not just printed)
+        snapshot["sel_n"], snapshot["sel_E"] = self.sel["n"].total_z, self.sel["E"].total_z
+        snapshot["shadow_n"], snapshot["shadow_E"] = (
+            self.shadow["n"].total_z,
+            self.shadow["E"].total_z,
+        )
         if self.rich.n:
             parts.append(f"rich {self.rich.total_z:+.1f}")
         if self.shadow["n"].n:
@@ -304,6 +357,10 @@ class ConservationMonitor:
             ("jack_E", self.jack["E"]),
             ("sel_n", self.sel["n"]),
             ("sel_E", self.sel["E"]),
+            ("shadow_n", self.shadow["n"]),
+            ("shadow_E", self.shadow["E"]),
+            ("committed_n", self.committed["n"]),
+            ("committed_E", self.committed["E"]),
         )
 
     def _sigma_step(self, c):
@@ -312,7 +369,7 @@ class ConservationMonitor:
         if len(vals) < 2:
             return 0.0
         mean = sum(vals) / len(vals)
-        return math.sqrt(sum((v - mean) ** 2 for v in vals) / (len(vals) - 1))
+        return _stddev(vals, mean, len(vals))
 
     def _verdict(self):
         series = dict(self._verdict_series())
@@ -341,6 +398,8 @@ class ConservationMonitor:
                 s = series[key]
                 if s.n == 0:
                     continue
+                if self._number_changing and key in self._SECULAR_EXEMPT:
+                    continue  # nonzero true flux (2->3 destroys number) -> one-sidedness is physics
                 sev = _classify_severity(z_now(key), z_prev(key))
                 if worst is None or rank[sev] > rank[worst[1]]:
                     worst = (key, sev, z_now(key))
@@ -369,6 +428,7 @@ class ConservationMonitor:
             ("joint_gn", self.joint_gn),
             ("joint_pin", self.joint_pin),
             ("sel", self.sel),
+            ("committed", self.committed),
         )
 
     @staticmethod
@@ -434,6 +494,16 @@ class ConservationMonitor:
             L(
                 f"*** SANITY WARNING: raw |value| exceeded {_SANITY_ABS:.0e} on {blown} -- "
                 "numerical blowup, not real drift (z-scores self-normalize and can mask this)."
+            )
+        if self._sel_clamped:
+            L(
+                f"sel: winsorized {self._sel_clamped} ingest(s) at |{_SANITY_ABS:.0e}| "
+                "(diverged rejected attempts; blowup latch preserved)"
+            )
+        if self._number_changing:
+            L(
+                f"number-changing process: {list(self._SECULAR_EXEMPT)} exempt from the verdict alarm "
+                "(nonzero true number flux)"
             )
         if len(self.dn_hist) >= 3:
             L(

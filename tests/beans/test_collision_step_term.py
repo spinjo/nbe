@@ -239,6 +239,70 @@ def test_breakdown_detailed_balance():
     assert bd.net.abs().max() < 1e-3 * bd.gain.max()  # net = gain - loss is the small residual
 
 
+class _Amp3Collision(_PosLambdaCollision):
+    amp = 3.0
+
+
+class _MockBath2(Bath):
+    """Two self-processes with distinct amplitudes (1 and 3) for the per-process breakdown split."""
+
+    def __init__(self, particles):
+        super().__init__(particles, mP=1e10, mass0=1.0, use_gpu=False)
+        p1 = _PosLambdaCollision(idxs_in=(0, 0), idxs_out=(0, 0), particles=particles)
+        p2 = _Amp3Collision(idxs_in=(0, 0), idxs_out=(0, 0), particles=particles)
+        self.process_list = [p1, p2]
+        self.process_list_by_particle = {0: [p1, p2]}
+
+
+def test_breakdown_by_process_split_and_total_identity():
+    """by_process=True: per-process net/gain/loss means sum to the total (linearity of the mean),
+    the amp=3 process contributes ~3x the amp=1 one, and the total is byte-identical to the
+    by_process=False call under the same seed (same RNG stream, same reduction)."""
+    torch.set_default_dtype(torch.float64)
+    ns, nsamples = 6, 64
+
+    p = _learned_particle()
+    bath = _MockBath2([p])
+    p.prepare(torch.zeros(ns, p.num_rho))
+    torch.manual_seed(3)
+    y1, _ = p.sample(1)
+
+    torch.manual_seed(11)
+    total_plain = bath.get_collision_breakdown(y1, nsamples)
+    torch.manual_seed(11)
+    total, per = bath.get_collision_breakdown(y1, nsamples, by_process=True)
+
+    assert len(per) == 2  # identical index patterns must still yield two distinct keys
+    for t_ref, t in ((total_plain.net, total.net), (total_plain.net_std, total.net_std)):
+        torch.testing.assert_close(t_ref, t, rtol=0, atol=0)
+    parts = list(per.values())
+    for field in ("net", "gain", "loss"):
+        summed = sum(getattr(b, field) for b in parts)
+        torch.testing.assert_close(summed, getattr(total, field), rtol=1e-12, atol=1e-300)
+    # amp=3 vs amp=1 (independent MC draws per process, so only an aggregate direction check)
+    assert parts[1].gain.sum() > parts[0].gain.sum()
+
+
+def test_breakdown_by_process_accumulate():
+    """The accumulate>1 path carries the per-process split too and keeps shapes/finiteness."""
+    torch.set_default_dtype(torch.float64)
+    ns, nsamples, K = 6, 32, 4
+
+    p = _learned_particle()
+    bath = _MockBath2([p])
+    p.prepare(torch.zeros(ns, p.num_rho))
+    torch.manual_seed(5)
+    y1, _ = p.sample(1)
+
+    total, per = bath.get_collision_breakdown(y1, nsamples, accumulate=K, by_process=True)
+    assert len(per) == 2
+    for bd in (total, *per.values()):
+        for t in (bd.gain, bd.loss, bd.net, bd.gain_std, bd.loss_std, bd.net_std):
+            assert t.shape == (ns,) and torch.isfinite(t).all()
+    summed = sum(b.net for b in per.values())
+    torch.testing.assert_close(summed, total.net, rtol=1e-12, atol=1e-300)
+
+
 def test_tail_diagnostics_shape_and_ranges():
     """get_collision_tail_diagnostics returns finite, sane-range diagnostics and never mutates the
     production step-term path (called independently, same MockBath instance)."""

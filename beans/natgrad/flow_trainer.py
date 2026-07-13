@@ -80,19 +80,21 @@ class FlowScoreJacobian:
             _, global_grads = runtime.call_backward([cot_u, cot_det], saved, eval_grad)
             gmap = {name.replace(".", ":"): grad for name, grad in global_grads}
             off = 0
-            for n, ne in zip(self._names, self._numel):
+            for n, ne in zip(self._names, self._numel, strict=True):
                 g = gmap.get(n)
                 if g is not None:
                     S[i, off : off + ne] = torch.from_dlpack(g).reshape(-1)
                 off += ne
             cot_u[i], cot_det[i] = 0, 0  # reset for the next row
-        self.log_g = log_g.detach()  # read by FlowTrainer.step to avoid a redundant flow-inverse eval
+        self.log_g = (
+            log_g.detach()
+        )  # read by FlowTrainer.step to avoid a redundant flow-inverse eval
         return S
 
     def unflatten(self, flat):
         """flat (Np,) -> dict matching term._flow_inv.global_params' keys/shapes (the update to apply)."""
         out, off = {}, 0
-        for n, sh, ne in zip(self._names, self._shapes, self._numel):
+        for n, sh, ne in zip(self._names, self._shapes, self._numel, strict=True):
             out[n] = flat[off : off + ne].reshape(sh)
             off += ne
         return out
@@ -174,12 +176,19 @@ class FlowTrainer:
                     loss.backward()
                     self.optimizer.step()
                 return {
-                    "loss_pre": float(loss.detach()), "loss_post": None, "step_scale": self.lr,
-                    "sigma_min": None, "sigma_max": None, "rank": None, "n_truncated": None,
+                    "loss_pre": float(loss.detach()),
+                    "loss_post": None,
+                    "step_scale": self.lr,
+                    "sigma_min": None,
+                    "sigma_max": None,
+                    "rank": None,
+                    "n_truncated": None,
                 }
 
             op = FlowScoreJacobian(self.term, v)
-            c_centered = c - c.mean()  # E_g[s]=0 -> no-op in expectation; kept for variance reduction
+            c_centered = (
+                c - c.mean()
+            )  # E_g[s]=0 -> no-op in expectation; kept for variance reduction
             # factorize() calls op.assemble(), which computes log_g at the live theta as a side effect
             # (op.log_g) -- reuse it instead of a second, redundant flow-inverse eval via op.values().
             self.solver.factorize(op, -c_centered, weights=None)

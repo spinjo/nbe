@@ -25,8 +25,6 @@ collision:
                           # more samples cut the Picard-non-contractive stalls (see the user note; also
                           # de-noises the stepped n(t)/e(t) -- [[integrator-stepcontrol-study]])
  weight_rel_floor: 1e-4    # relative floor on the per-sample redchi2 std denominator (telemetry/accept)
- c_share: 1e-2            # robust weights (R2): water-filling share cap (ESS >= ~1/c_share); null -> off.
- cap_mode: metric      # cap acts on: gradient (metric+RHS, legacy) | metric (GN metric only, RHS stays pure Fisher)
 
 # H=0 static box: no logx clock. batchsize is lowered from best_2to2's 1200 so the heavier 5-leg,
 # 3-body-madspace collision fits in ~6 GB (B x nsamples x n_legs).
@@ -43,7 +41,7 @@ evolution:
                               # ab2 (explicit) freezes outright. Revisit bdf2+pi if/when more MC precision
                               # or a longer tuning pass is available.
  step_control: fixed
- dlogx: 50.0                  # fixed dt (~cfl 3% on the 2->3 rate at the IC); ~400 steps to t_max=2e4
+ dlogx: 50.0                  # fixed dt (~cfl 3% on the 2->3 rate at the IC); ~2000 steps to t_max=1e5
 
 # The 2->3 soft-final f(y->0) blow-up is handled in BestCollisionTerm.get_Lambda (a momentum floor on
 # the f-evaluation), NOT by conc_floor: raising conc_floor bounds f too but makes the sigmoid pretrain

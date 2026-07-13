@@ -1,4 +1,18 @@
-"""neff freeze-out plots. Each panel is guarded on its data being present."""
+"""neff freeze-out plots, phi4-style file set:
+  - pretraining.pdf  : equilibrium pretrain loss + natgrad diagnostics (phi4 layout).
+  - stepping.pdf     : shared per-ODE-step diagnostics (experiments/stepping_plots.py); the
+                       conservation-flag labels follow cfg.model.processes (self conserves both
+                       neutrino n and E, elastic moves E to the EM sector, all moves n too).
+  - results.pdf      : the money pages with quantitative legends -- N_eff(x), T_EM/T_EM,0(x) with
+                       the entropy reference + (11/4)^(1/3) asymptote, the y^2 f spectral-evolution
+                       overlay, and the n/n0 + e/e0 meters.
+  - xdependence.pdf  : phi4's feature-vs-x pages off the evaluation walk (same curves as results
+                       but plain, no money legends) incl. the per-process collision sizes; the
+                       closure telemetry pages are appended when telemetry.em_closure recorded data.
+  - distribution.pdf / density.pdf : phi4's three-panel pages vs equilibrium at T_0 -- the ratio
+                       panel is literally the neutrino spectral-distortion observable.
+
+Each page is guarded on its data being present (an em_only Run A produces only the T_EM pages)."""
 
 import math
 
@@ -6,24 +20,45 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.backends.backend_pdf import PdfPages
 
+from experiments.distribution_plots import plot_three_panel
+from experiments.neff.analytic import T_EM_ASYMPTOTE
 from experiments.plots import plot_training_metric
+from experiments.stepping_plots import plot_stepping
+from experiments.xdependence_plots import plot_xdependence
+
+_YREF = [1e0, 1e-2, 1e-4, 1e-6]  # grid lines on the log relative-deviation panel
+
+# process display labels, keyed by the CollisionTerm class name (experiment.py builds the
+# repr -> label map from these at eval time)
+PROC_LABELS_BY_CLASS = {
+    "NeutrinoSelfInteraction": r"$\nu\nu \leftrightarrow \nu\nu$",
+    "NeutrinoElectronScattering": r"$\nu e \leftrightarrow \nu e$",
+    "NeutrinoElectronAnnihilation": r"$\nu\bar\nu \leftrightarrow e^+e^-$",
+}
+
+
+def conservation_flags(cfg):
+    """(n_conserved, e_conserved) for the marched neutrino: self-interactions conserve both within
+    the nu sector; nu-e scattering moves energy to the EM sector (physics, not error); annihilation
+    moves number too."""
+    processes = str(cfg.model.get("processes", "self"))
+    return processes in ("none", "self", "elastic"), processes in ("none", "self")
 
 
 def plotter(cfg, plot_path, plot_dict):
     if cfg.train and plot_dict.get("train_loss"):
-        _plot_training(plot_path, plot_dict)
-    if plot_dict.get("march_logx"):
-        _plot_freezeout(plot_path, plot_dict)
-        _plot_march(plot_path, plot_dict)
+        _plot_pretraining(plot_path, plot_dict)
+    if plot_dict.get("march_steps"):
+        _plot_stepping(cfg, plot_path, plot_dict)
+    _plot_results(cfg, plot_path, plot_dict)
     if plot_dict.get("eval_x"):
-        _plot_collision_vs_x(plot_path, plot_dict)
-    snaps = plot_dict.get("y2f_snapshots") or {}
-    if snaps.get("snaps"):
-        _plot_y2f_snapshots(plot_path, snaps)
+        _plot_xdependence(plot_path, plot_dict)
+    if plot_dict.get("setpoints"):
+        _plot_setpoints(plot_path, plot_dict)
 
 
-def _plot_training(plot_path, plot_dict):
-    with PdfPages(f"{plot_path}/training.pdf") as file:
+def _plot_pretraining(plot_path, plot_dict):
+    with PdfPages(f"{plot_path}/pretraining.pdf") as file:
         plot_training_metric(
             file=file,
             metrics=[plot_dict["train_loss"], plot_dict["val_loss"]],
@@ -38,113 +73,301 @@ def _plot_training(plot_path, plot_dict):
                 plot_training_metric(file=file, metrics=[vals], metric_label=key, labels=[key])
 
 
-def _plot_freezeout(plot_path, plot_dict):
-    # n(x), n_eq(x) and the ratio n/n_eq; march_n/n_eq are flat lists or lists-of-lists (per species)
-    x = [math.exp(lx) for lx in plot_dict["march_logx"]]
-    n, n_eq = plot_dict["march_n"], plot_dict["march_n_eq"]
-    multi = bool(n) and isinstance(n[0], (list, tuple))
-    series = list(zip(n, n_eq, strict=True)) if multi else [(n, n_eq)]
-    cmap = plt.get_cmap("tab10")
-    with PdfPages(f"{plot_path}/freezeout.pdf") as file:
-        fig, ax = plt.subplots()
-        ax.set_xscale("log")
-        ax.set_yscale("log")
-        for i, (ni, neqi) in enumerate(series):
-            nlabel = rf"$n_{i}$" if multi else r"$n$ (learned)"
-            eqlabel = rf"$n_{{{i},\mathrm{{eq}}}}$" if multi else r"$n_\mathrm{eq}$"
-            ax.plot(x, ni, "-o", ms=3, color=cmap(i), label=nlabel)
-            ax.plot(x, neqi, "--", color=cmap(i), label=eqlabel)
-        ax.set_xlabel(r"$x$ (freeze-out clock)")
-        ax.set_ylabel("number density")
-        ax.legend(frameon=False, fontsize=7)
-        fig.savefig(file, format="pdf", bbox_inches="tight")
-        plt.close()
-
-        fig, ax = plt.subplots()
-        ax.set_xscale("log")
-        for i, (ni, neqi) in enumerate(series):
-            ratio = [a / b for a, b in zip(ni, neqi, strict=True)]
-            ax.plot(x, ratio, "-o", ms=3, color=cmap(i), label=(rf"$p_{i}$" if multi else None))
-        ax.axhline(1.0, color="k", ls="--", lw=0.5)
-        ax.set_xlabel(r"$x$ (freeze-out clock)")
-        ax.set_ylabel(r"$n / n_\mathrm{eq}$")
-        if multi:
-            ax.legend(frameon=False, fontsize=7)
-        fig.savefig(file, format="pdf", bbox_inches="tight")
-        plt.close()
+# --- stepping: shared per-ODE-step diagnostics ------------------------------------------------------
 
 
-def _plot_march(plot_path, plot_dict):
-    # per-step Picard diagnostics vs logx: normalized fit residual + iteration count
-    logx = plot_dict["march_logx"]
-    fres, iters, conv = (
-        plot_dict["march_fres"],
-        plot_dict["march_iters"],
-        plot_dict["march_converged"],
+def _plot_stepping(cfg, plot_path, plot_dict):
+    n_conserved, e_conserved = conservation_flags(cfg)
+    with PdfPages(f"{plot_path}/stepping.pdf") as file:
+        plot_stepping(
+            file,
+            [plot_dict.get("march_steps") or []],
+            clock_label=r"$x$ (freeze-out clock)",
+            log_clock=True,
+            cfg=cfg,
+            march_history=plot_dict.get("march_history"),
+            monitor_history=plot_dict.get("monitor_history"),
+            n_conserved=n_conserved,
+            e_conserved=e_conserved,
+        )
+
+
+# --- results: the money pages, quantitative legends, ordered by relevance --------------------------
+
+
+def _plot_results(cfg, plot_path, plot_dict):
+    # only open the file if at least one page has data (an eval-only rerun may have none)
+    if not (
+        plot_dict.get("march_neff")
+        or plot_dict.get("em_logx")
+        or (plot_dict.get("y2f_snapshots") or {}).get("snaps")
+        or plot_dict.get("march_steps")
+    ):
+        return
+    with PdfPages(f"{plot_path}/results.pdf") as file:
+        _page_neff(file, plot_dict)
+        _page_background(file, plot_dict)
+        _page_spectral_evolution(file, plot_dict)
+        _page_conservation(file, cfg, plot_dict)
+
+
+def _page_neff(file, plot_dict):
+    # N_eff(x) off the trained states, with the expected reference line (3 = coupling off, 3.044 on).
+    # em_logx (committed steps only) is the matching axis -- march_neff skips held slots (as does the
+    # T_EM curve), so pairing it with march_logx (which keeps held entries) would misalign the lengths.
+    neff = plot_dict.get("march_neff")
+    if not neff:
+        return
+    x = [math.exp(lx) for lx in (plot_dict.get("em_logx") or plot_dict["march_logx"])]
+    coupling = plot_dict.get("em_coupling", False)
+    fig, ax = plt.subplots(figsize=(5, 3))
+    ax.set_xscale("log")
+    ax.plot(x, neff, "-o", ms=3, color="C0", label=rf"$N_\mathrm{{eff}}$ (final = {neff[-1]:.4f})")
+    ax.axhline(
+        3.0,
+        color="k",
+        ls="--",
+        lw=0.5,
+        label="3 (instant decoupling)" + ("" if coupling else " -- expected here"),
     )
-    with PdfPages(f"{plot_path}/march.pdf") as file:
-        fig, ax = plt.subplots()
-        ax.set_yscale("log")
-        ax.plot(logx, fres, "b-o", ms=3)
-        bad = [(lx, v) for lx, v, c in zip(logx, fres, conv, strict=True) if not c]
-        if bad:
-            ax.plot([b[0] for b in bad], [b[1] for b in bad], "rx", ms=8, label="not converged")
-            ax.legend(frameon=False)
-        ax.axhline(1.0, color="k", ls="--", lw=0.5)  # 1 = residual at the noise/tol floor
-        ax.set_xlabel(r"$\log x$")
-        ax.set_ylabel("fres (normalized fit residual)")
-        fig.savefig(file, format="pdf", bbox_inches="tight")
-        plt.close()
-
-        fig, ax = plt.subplots()
-        ax.plot(logx, iters, "g-o", ms=3)
-        ax.set_xlabel(r"$\log x$")
-        ax.set_ylabel("Picard iterations")
-        fig.savefig(file, format="pdf", bbox_inches="tight")
-        plt.close()
+    ax.axhline(
+        3.044,
+        color="C3",
+        ls=":",
+        lw=1,
+        label="3.044 (full theory)" + (" -- expected here" if coupling else ""),
+    )
+    ax.set_xlabel(r"$x$")
+    ax.set_ylabel(r"$N_\mathrm{eff}$")
+    ax.legend(frameon=False, fontsize=8)
+    fig.savefig(file, format="pdf", bbox_inches="tight")
+    plt.close()
 
 
-def _plot_collision_vs_x(plot_path, plot_dict):
-    # per-x Boltzmann residual <|C/H|> from the evaluation walk (per species)
-    x, coll, std = plot_dict["eval_x"], plot_dict["eval_coll"], plot_dict["eval_coll_std"]
-    multi = bool(coll) and isinstance(coll[0], (list, tuple))
-    series = list(zip(coll, std, strict=True)) if multi else [(coll, std)]
-    cmap = plt.get_cmap("tab10")
-    with PdfPages(f"{plot_path}/collision_vs_x.pdf") as file:
-        fig, ax = plt.subplots()
-        ax.set_xscale("log")
-        ax.set_yscale("log")
-        for i, (ci, si) in enumerate(series):
-            color = cmap(i) if multi else "m"
-            ax.errorbar(
-                x,
-                ci,
-                yerr=si,
-                fmt="-o",
-                ms=3,
-                capsize=2,
-                color=color,
-                label=(rf"$p_{i}$" if multi else None),
-            )
-        ax.set_xlabel(r"$x$ (freeze-out clock)")
-        ax.set_ylabel(r"$\langle |C/H| \rangle$")
-        if multi:
-            ax.legend(frameon=False, fontsize=7)
-        fig.savefig(file, format="pdf", bbox_inches="tight")
-        plt.close()
+def _page_background(file, plot_dict):
+    # Fig. 2 reproduction: T_EM/T_EM,0 vs x with the (11/4)^(1/3) asymptote. When the entropy reference
+    # is present (nu-coupling OFF, Runs A/B) overlay it + a relative-deviation panel below; with
+    # coupling ON (Run C) the reference is invalid, so plot the main panel alone.
+    if not plot_dict.get("em_logx"):
+        return
+    x = [math.exp(lx) for lx in plot_dict["em_logx"]]
+    ratio = plot_dict["march_T_EM_ratio"]
+    T_ref = plot_dict.get("march_T_ref") or []
+    T0 = plot_dict["T0"]
+    has_ref = len(T_ref) == len(ratio) and len(T_ref) > 0
+    if has_ref:
+        fig, (ax1, ax2) = plt.subplots(
+            2,
+            1,
+            figsize=(5, 4),
+            sharex=True,
+            gridspec_kw={"height_ratios": [3, 1], "hspace": 0.0},
+        )
+    else:
+        fig, ax1 = plt.subplots(figsize=(5, 3))
+    ax1.set_xscale("log")
+    ax1.plot(
+        x,
+        ratio,
+        "-o",
+        ms=3,
+        color="C0",
+        label=rf"$T_\mathrm{{EM}}/T_\mathrm{{EM,0}}$ (marched, final = {ratio[-1]:.5f})",
+    )
+    if has_ref:
+        ax1.plot(x, [t / T0 for t in T_ref], "k--", lw=1, label="entropy reference")
+    ax1.axhline(
+        T_EM_ASYMPTOTE,
+        color="C3",
+        ls=":",
+        lw=1,
+        label=rf"$(11/4)^{{1/3}}$ = {T_EM_ASYMPTOTE:.5f} (asymptote)",
+    )
+    ax1.set_ylabel(r"$T_\mathrm{EM}/T_\mathrm{EM,0}$")
+    ax1.legend(frameon=False, fontsize=8, loc=2)
+
+    if has_ref:
+        ref_ratio = np.asarray([t / T0 for t in T_ref])
+        reldev = np.abs((np.asarray(ratio) - ref_ratio) / ref_ratio)
+        ax2.set_yscale("log")
+        ax2.plot(x, reldev, "-", color="C0")
+        ax2.set_yticks(_YREF)
+        for yv in _YREF:
+            ax2.axhline(yv, color="k", ls="--", lw=0.5)
+        ax2.set_ylim(1e-7, 1e-1)
+        ax2.set_ylabel(r"$|T_\mathrm{EM}/T_\mathrm{ref} - 1|$")
+        ax2.set_xlabel(r"$x$")
+    else:
+        ax1.set_xlabel(r"$x$")
+    fig.savefig(file, format="pdf", bbox_inches="tight")
+    plt.close()
 
 
-def _plot_y2f_snapshots(plot_path, snaps):
-    # learned y^2*f at a few x overlaid with the x0 equilibrium target
+def _page_spectral_evolution(file, plot_dict):
+    # learned y^2*f at a few x overlaid with the x0 equilibrium target: the qualitative
+    # spectral-distortion picture (the quantitative one is distribution.pdf's ratio panel)
+    snaps = plot_dict.get("y2f_snapshots") or {}
+    if not snaps.get("snaps"):
+        return
     y = np.asarray(snaps["y"])
-    with PdfPages(f"{plot_path}/y2f_snapshots.pdf") as file:
-        fig, ax = plt.subplots()
-        ax.set_xscale("log")
-        for x, g in sorted(snaps["snaps"].items()):
-            ax.plot(y, np.asarray(g), label=f"x={x:.2e}")
-        ax.plot(y, np.asarray(snaps["equilibrium"]), "k--", label="equilibrium (x0)")
-        ax.set_xlabel(r"$y$")
-        ax.set_ylabel(r"$y^2 f(y)$")
-        ax.legend(frameon=False, fontsize=7)
-        fig.savefig(file, format="pdf", bbox_inches="tight")
-        plt.close()
+    cmap = plt.get_cmap("viridis")
+    items = sorted(snaps["snaps"].items())
+    fig, ax = plt.subplots()
+    ax.set_xscale("log")
+    for i, (x, g) in enumerate(items):
+        ax.plot(y, np.asarray(g), color=cmap(i / max(len(items) - 1, 1)), label=f"x = {x:.2e}")
+    ax.plot(y, np.asarray(snaps["equilibrium"]), "k--", label="equilibrium (x0)")
+    ax.set_xlabel(r"$y$")
+    ax.set_ylabel(r"$y^2 f(y)$")
+    ax.legend(frameon=False, fontsize=7)
+    fig.savefig(file, format="pdf", bbox_inches="tight")
+    plt.close()
+
+
+def _page_conservation(file, cfg, plot_dict):
+    # neutrino n/n0 and e/e0 vs x, final values in the legend; committed steps only (held slots
+    # restored the old state, plotting them would draw sawteeth at spurious x)
+    steps = [s for s in plot_dict.get("march_steps") or [] if not s.get("rolled_back")]
+    if not steps:
+        return
+    n_conserved, e_conserved = conservation_flags(cfg)
+    x = [s["x"] for s in steps]
+    fig, ax = plt.subplots()
+    ax.set_xscale("log")
+    for key, conserved, base in (
+        ("n_over_n0", n_conserved, r"$n/n_0$"),
+        ("e_over_e0", e_conserved, r"$e/e_0$"),
+    ):
+        vals = [s.get(key) for s in steps]
+        if any(v is None for v in vals):
+            continue
+        tag = (
+            "conserved: deviation = solver error" if conserved else "not conserved: physics + error"
+        )
+        ax.plot(x, vals, "-o", ms=2, label=f"{base} (final = {vals[-1]:.4f}; {tag})")
+    ax.axhline(1.0, color="k", ls="--", lw=0.5)
+    ax.set_xlabel(r"$x$ (freeze-out clock)")
+    ax.set_ylabel("neutrino moment / initial value")
+    ax.legend(frameon=False, fontsize=7)
+    fig.savefig(file, format="pdf", bbox_inches="tight")
+    plt.close()
+
+
+# --- xdependence: feature-vs-x pages off the evaluation walk (plain, no money legends) -------------
+
+_NEFF_LABELS = {
+    "n_eff": r"$N_\mathrm{eff}$",
+    "T_EM_ratio": r"$T_\mathrm{EM}/T_\mathrm{EM,0}$",
+    "T_EM": r"$T_\mathrm{EM}$",
+    "rho_gamma": r"$\rho_\gamma$",
+    "temperature": r"$T_{\nu,\mathrm{fit}}$ (spectral $\Phi$ fit)",
+}
+_NEFF_ORDER = [
+    "n_eff",
+    "T_EM_ratio",
+    "temperature",
+    "n_over_n_start",
+    "e_over_e_start",
+    "n_over_n_eq",
+    "coll_over_h",
+    "gain_over_h",
+    "loss_over_h",
+    "chem_potential",
+    "n",
+    "n_eq",
+    "energy_density",
+    "rho_gamma",
+    "eta_density",
+    "pressure_density",
+    "hubble",
+]
+
+
+def _plot_xdependence(plot_path, plot_dict):
+    x = plot_dict["eval_x"]
+    xd = plot_dict.get("xdependence")
+    if not x or not xd:
+        return
+    # the neutrino fitted T vs the EM temperature on one page (the decoupling picture), and the
+    # entropy-reference overlay on the T_EM ratio page (Runs A/B; empty when coupling is on)
+    overlays = {}
+    T_EM = (xd.get("T_EM") or {}).get("mean")
+    if T_EM and "temperature" in xd:
+        overlays["temperature"] = [(T_EM, dict(color="C1", ls="-", lw=1), r"$T_\mathrm{EM}$")]
+    ref = plot_dict.get("eval_T_ref_ratio")
+    if ref and len(ref) == len(x):
+        overlays["T_EM_ratio"] = [(ref, dict(color="k", ls="--", lw=1), "entropy reference")]
+    xd_pages = {k: v for k, v in xd.items() if k != "T_EM"}  # T_EM only overlays the T_nu page
+    with PdfPages(f"{plot_path}/xdependence.pdf") as file:
+        plot_xdependence(
+            file,
+            x,
+            [xd_pages],
+            clock_label=r"$x$ (freeze-out clock)",
+            log_clock=True,
+            feature_order=_NEFF_ORDER,
+            labels=_NEFF_LABELS,
+            overlays=overlays,
+        )
+        _pages_closure(file, plot_dict)
+
+
+def _pages_closure(file, plot_dict):
+    # debug closure telemetry (telemetry.em_closure): (a) the EM-solve's own integration drift
+    # rho_EM - [rho_EM,0 + W - Q] (~0 to the scheme order), (b) the Q_fitted - Q neutrino energy leak
+    # (the fit's actual delta rho_nu vs the collision-flux estimate fed to the EM solve). ~0 in Run B.
+    # committed-step x-axis (held slots are excluded from the closure accumulation)
+    if not plot_dict.get("em_closure"):
+        return
+    x = [math.exp(lx) for lx in plot_dict.get("em_closure_logx") or plot_dict["march_logx"]]
+    drift = plot_dict["em_closure"]
+    leak = plot_dict["q_leak"]
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(5, 4), sharex=True)
+    ax1.set_xscale("log")
+    ax1.axhline(0.0, color="k", ls="--", lw=0.5)
+    ax1.plot(x, drift, "-o", ms=3, color="C0")
+    ax1.set_ylabel(r"$\rho_\mathrm{EM} - [\rho_\mathrm{EM,0} + W - Q]$")
+    ax2.set_xscale("log")
+    ax2.axhline(0.0, color="k", ls="--", lw=0.5)
+    ax2.plot(x, leak, "-o", ms=3, color="C1")
+    ax2.set_ylabel(r"$Q_\mathrm{fitted} - Q$")
+    ax2.set_xlabel(r"$x$")
+    fig.savefig(file, format="pdf", bbox_inches="tight")
+    plt.close()
+
+
+# --- distribution/density: three-panel pages vs equilibrium at T_0 ---------------------------------
+
+_F_LABELS = (
+    r"$f(y)$",
+    r"$|f_\mathrm{NN} - f_\mathrm{eq}(T_0)|$",
+    r"$|f_\mathrm{NN}/f_\mathrm{eq}(T_0)-1|$ (spectral distortion)",
+)
+_P_LABELS = (
+    r"$p(y)$",
+    r"$|p_\mathrm{NN} - p_\mathrm{eq}(T_0)|$",
+    r"$|p_\mathrm{NN}/p_\mathrm{eq}(T_0)-1|$",
+)
+
+
+def _plot_setpoints(plot_path, plot_dict):
+    sp = plot_dict["setpoints"]
+    with PdfPages(f"{plot_path}/distribution.pdf") as file:
+        plot_three_panel(
+            file,
+            sp,
+            learned_key="f_learned",
+            true_key="f_true",
+            labels=_F_LABELS,
+            true_label=r"equilibrium ($T_0$)",
+        )
+    with PdfPages(f"{plot_path}/density.pdf") as file:
+        plot_three_panel(
+            file,
+            sp,
+            learned_key="prob_learned",
+            true_key="prob_true",
+            labels=_P_LABELS,
+            true_label=r"equilibrium ($T_0$)",
+            fix_ylim=True,
+        )

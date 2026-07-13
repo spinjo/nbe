@@ -14,8 +14,7 @@ from beans.pretrain import equilibrium_pretrain_closure
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.plots import get_z_test
 from experiments.distributed import broadcast_
-from experiments.logger import LOGGER
-from experiments.phi4.eval_utils import (
+from experiments.eval_utils import (
     collision_breakdown_features,
     record_feature,
     restore_fn,
@@ -23,9 +22,11 @@ from experiments.phi4.eval_utils import (
     setpoint_vals,
     xdependence_point,
 )
+from experiments.logger import LOGGER
 from experiments.phi4.plots import plotter
 from experiments.utils import (
     StepEvents,
+    bath_number_changing,
     build_stepper,
     enforce_pretrain_gate,
     format_step_line,
@@ -51,7 +52,8 @@ def _log_debug_step(logger, last):
     eta = last.get("eta_diag")
     m = (last.get("history") or [{}])[-1]
     madnis_loss_pre = m.get("madnis_loss_pre")
-    if eta is None and madnis_loss_pre is None:
+    # don't skip the line just because ess is the only thing to report
+    if eta is None and madnis_loss_pre is None and not last.get("ess"):
         return
     dz = last.get("drift_z")
 
@@ -66,10 +68,9 @@ def _log_debug_step(logger, last):
             f"pin_frac={eta['pin_frac']:+.2f} gn_n={fmt(_eta_scalar(eta, 'gn_n'))} "
             f"gn_E={fmt(_eta_scalar(eta, 'gn_E'))}"
         )
-    clip = last.get("clip")
-    if clip:  # worst species by capped-weight mass: share-cap (frac/mass) + min ESS
-        cf, cm, _ = max(clip, key=lambda c: c[1])
-        parts.append(f"cap={cf:.1e}/{cm:.1e} ess={min(c[2] for c in clip):.0f}")
+    ess = last.get("ess")
+    if ess:  # smallest per-species effective sample size the solve saw
+        parts.append(f"ess={min(ess):.0f}")
     if madnis_loss_pre is not None:
         parts.append(
             f"madnis_loss={madnis_loss_pre:.3e}->{fmt(m.get('madnis_loss_post'))} "
@@ -200,7 +201,11 @@ class Phi4NExperiment(BaseExperiment):
         )
         tel = self.cfg.get("telemetry", {})
         monitor = (
-            ConservationMonitor(LOGGER, log_stride=tel.get("log_stride", 0))
+            ConservationMonitor(
+                LOGGER,
+                log_stride=tel.get("log_stride", 0),
+                number_changing=bath_number_changing(self.bath),
+            )
             if tel.get("enabled", False)
             else None
         )
@@ -218,7 +223,9 @@ class Phi4NExperiment(BaseExperiment):
         )
         audit_since = StepEvents(0, 0, 0, 0, 0, 0)
         audited_step = -1
-        counts = dict(healthy=0, noop=0, stall_held=0, resamples=0, jumps=0, pin_skips=0)
+        counts = dict(
+            healthy=0, noop=0, stall_held=0, resamples=0, jumps=0, pin_skips=0, floor_commits=0
+        )
         logx_new = n_ratio = e_ratio = None
         for logx_new, dlogx, last, retries, events in march:
             # per-species evolution curve at the committed step (re-prepare at B=1; run_step left B=Ns)
@@ -315,6 +322,7 @@ class Phi4NExperiment(BaseExperiment):
             counts["resamples"] += retries.resample
             counts["jumps"] += events.jump
             counts["pin_skips"] += events.pin_skip
+            counts["floor_commits"] += events.floor
             audit_since = StepEvents(*(a + b for a, b in zip(audit_since, events, strict=True)))
             if monitor is not None and monitor.log_stride > 0 and monitor.step > 0:
                 if monitor.step % monitor.log_stride == 0 and monitor.step != audited_step:
@@ -326,12 +334,23 @@ class Phi4NExperiment(BaseExperiment):
         if monitor is not None and monitor.step > 0 and monitor.step != audited_step:
             LOGGER.info(monitor.audit_line(logx_new, n_ratio, e_ratio, dict(audit_since._asdict())))
         if monitor is not None:
-            monitor.summary()
+            try:  # a telemetry printer must never destroy run output (state save runs after this)
+                monitor.summary()
+            except Exception:
+                LOGGER.exception("conservation telemetry summary failed; continuing to save/plots")
         LOGGER.info(
             f"Finished marching {len(self.march_logx)} steps "
             f"(healthy={counts['healthy']} noop={counts['noop']} stall-held={counts['stall_held']} "
-            f"resamples={counts['resamples']} jumps={counts['jumps']} pin-skips={counts['pin_skips']})"
+            f"resamples={counts['resamples']} jumps={counts['jumps']} pin-skips={counts['pin_skips']} "
+            f"floor-commits={counts['floor_commits']})"
         )
+        _committed = counts["healthy"] + counts["noop"]
+        if _committed and counts["floor_commits"] / _committed > 0.5:
+            LOGGER.warning(
+                f"{counts['floor_commits']}/{_committed} committed steps were FLOOR-COMMITs "
+                "(accepted despite err>tol): the march completed by tolerance relaxation, not "
+                "convergence -- treat per-species accuracy with care."
+            )
 
     def _init_metrics(self):
         from beans.natgrad import NaturalGradientOptimizer
@@ -374,7 +393,9 @@ class Phi4NExperiment(BaseExperiment):
             restore(logx, self.rho0)
             x = math.exp(logx)
             points = [
-                xdependence_point(p, self.val_grids[ip], n_start=self.n_start[ip])
+                xdependence_point(
+                    p, self.val_grids[ip], n_start=self.n_start[ip], e_start=self.e_start[ip]
+                )
                 for ip, p in enumerate(self.particles)
             ]
             # re-prepare ALL species at B=Ns for the coupled collision (set_logx persists from restore)
@@ -384,10 +405,14 @@ class Phi4NExperiment(BaseExperiment):
             parts = []
             for ip, p in enumerate(self.particles):
                 y_s = broadcast_(p.sample(1)[0].reshape(-1).detach())  # shared across ranks
-                bd = self.bath.get_collision_breakdown(y_s, nsamples, ip=ip)
+                bd, per = self.bath.get_collision_breakdown(y_s, nsamples, ip=ip, by_process=True)
                 for k, v in points[ip].items():
                     record_feature(feats[ip], k, v)
-                collision_breakdown_features(feats[ip], bd)
+                # per-process contribution pages only when there is something to split
+                # (processes=all attaches several terms per species; processes=self just one)
+                collision_breakdown_features(
+                    feats[ip], bd, per_process=per if len(per) > 1 else None
+                )
                 parts.append(
                     f"p{ip}: n/n_eq={points[ip]['n_over_n_eq']:.3f} |C/H|={bd.net.abs().mean().item():.2e}"
                 )

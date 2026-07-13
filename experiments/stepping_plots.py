@@ -28,8 +28,18 @@ def _dt(step):
     return step.get("dt", step.get("dlogx"))
 
 
-def _simple_page(file, series, *, clock_label, log_clock, ylabel, logy=False, hline=None,
-                  labels=None, scatter=False):
+def _simple_page(
+    file,
+    series,
+    *,
+    clock_label,
+    log_clock,
+    ylabel,
+    logy=False,
+    hline=None,
+    labels=None,
+    scatter=False,
+):
     """series: [[(x, y), ...], ...], one line/scatter per entry. >1 non-empty entries draw
     tab10-colored with a legend (labels, default $p_i$); exactly one draws in neutral C0, no
     legend."""
@@ -86,31 +96,53 @@ _TOTALS_KEY = {"n": "n_total_over_n0", "E": "e_total_over_e0"}
 _STEP_KEY = {"n": "n_over_n0", "E": "e_over_e0"}
 
 
-def _page_conservation(file, steps_per_species, totals, *, clock_label, log_clock,
-                        n_conserved, e_conserved):
+def _page_conservation(
+    file, steps_per_species, totals, *, clock_label, log_clock, n_conserved, e_conserved
+):
     multi = len(steps_per_species) > 1
     labels = {
-        "n_over_n0": (r"$n/n_0$ (conserved: deviation = solver error)" if n_conserved
-                      else r"$n/n_0$ (not conserved by this process: physics + error)"),
-        "e_over_e0": (r"$E/E_0$ (conserved: deviation = solver error)" if e_conserved
-                      else r"$E/E_0$ (not conserved by this process: physics + error)"),
+        "n_over_n0": (
+            r"$n/n_0$ (conserved: deviation = solver error)"
+            if n_conserved
+            else r"$n/n_0$ (not conserved by this process: physics + error)"
+        ),
+        "e_over_e0": (
+            r"$E/E_0$ (conserved: deviation = solver error)"
+            if e_conserved
+            else r"$E/E_0$ (not conserved by this process: physics + error)"
+        ),
         "n_over_neq": r"$n/n_\mathrm{eq}$ (relic)",
     }
     for key, label in labels.items():
-        series = [[(_clock(s), s[key]) for s in sp if s.get(key) is not None]
-                  for sp in steps_per_species]
+        series = [
+            [(_clock(s), s[key]) for s in sp if s.get(key) is not None] for sp in steps_per_species
+        ]
         if not any(series):
             continue
-        _simple_page(file, series, clock_label=clock_label, log_clock=log_clock, ylabel=label,
-                     hline=(1.0 if key != "n_over_neq" else None),
-                     labels=[rf"$p_{i}$" for i in range(len(series))] if multi else None)
+        _simple_page(
+            file,
+            series,
+            clock_label=clock_label,
+            log_clock=log_clock,
+            ylabel=label,
+            hline=(1.0 if key != "n_over_neq" else None),
+            labels=[rf"$p_{i}$" for i in range(len(series))] if multi else None,
+        )
     if totals:
-        for key, tot_label in ((_TOTALS_KEY["n"], r"$\sum n_i/\sum n_i(x_0)$ (conserved total)"),
-                                (_TOTALS_KEY["E"], r"$\sum \rho_i/\sum \rho_i(x_0)$ (conserved total)")):
+        for key, tot_label in (
+            (_TOTALS_KEY["n"], r"$\sum n_i/\sum n_i(x_0)$ (conserved total)"),
+            (_TOTALS_KEY["E"], r"$\sum \rho_i/\sum \rho_i(x_0)$ (conserved total)"),
+        ):
             pts = [(s["x"], s[key]) for s in totals if s.get(key) is not None]
             if pts:
-                _simple_page(file, [pts], clock_label=clock_label, log_clock=log_clock,
-                             ylabel=tot_label, hline=1.0)
+                _simple_page(
+                    file,
+                    [pts],
+                    clock_label=clock_label,
+                    log_clock=log_clock,
+                    ylabel=tot_label,
+                    hline=1.0,
+                )
 
 
 def _page_budget(file, steps_per_species, totals, monitor_history, *, clock_label, log_clock):
@@ -129,7 +161,9 @@ def _page_budget(file, steps_per_species, totals, monitor_history, *, clock_labe
         closure = [a + b for a, b in zip(sum_gn, sum_pin, strict=True)]
         if multi:
             m_t = [s["x"] for s in totals or [] if s.get(_TOTALS_KEY[c]) is not None]
-            m_v = [s[_TOTALS_KEY[c]] - 1.0 for s in totals or [] if s.get(_TOTALS_KEY[c]) is not None]
+            m_v = [
+                s[_TOTALS_KEY[c]] - 1.0 for s in totals or [] if s.get(_TOTALS_KEY[c]) is not None
+            ]
         else:
             key = _STEP_KEY[c]
             steps0 = steps_per_species[0]
@@ -152,12 +186,24 @@ def _page_budget(file, steps_per_species, totals, monitor_history, *, clock_labe
         plt.close(fig)
 
 
-_ZTRACE_KEYS = ("joint_flux_n", "joint_flux_E", "joint_inj_n", "joint_inj_E", "joint_gn_n",
-                "joint_gn_E", "joint_pin_n", "joint_pin_E", "jack_n", "jack_E", "rich_n",
-                "shadow_n", "shadow_E")
+_ZTRACE_KEYS = (
+    "joint_flux_n",
+    "joint_flux_E",
+    "joint_inj_n",
+    "joint_inj_E",
+    "joint_gn_n",
+    "joint_gn_E",
+    "joint_pin_n",
+    "joint_pin_E",
+    "jack_n",
+    "jack_E",
+    "rich_n",
+    "shadow_n",
+    "shadow_E",
+)
 
 
-def _page_ztrace(file, monitor_history, *, clock_label, log_clock):
+def _page_ztrace(file, monitor_history, *, clock_label, log_clock, n_conserved=True):
     if not monitor_history:
         return
     for key in _ZTRACE_KEYS:
@@ -172,7 +218,12 @@ def _page_ztrace(file, monitor_history, *, clock_label, log_clock):
         ax.axhline(3.0, color="k", ls="--", lw=0.5)
         ax.axhline(-3.0, color="k", ls="--", lw=0.5)
         ax.set_xlabel(clock_label)
-        ax.set_ylabel(f"cusum_sig[{key}]")
+        label = f"cusum_sig[{key}]"
+        if key == "joint_flux_n" and not n_conserved:
+            # number flux is secular (not a null quantity) for number-changing processes, so a
+            # +-3 crossing here is expected physics, not an alarm
+            label += "\n(secular for number-changing processes -- not a null test)"
+        ax.set_ylabel(label)
         fig.savefig(file, format="pdf", bbox_inches="tight")
         plt.close(fig)
 
@@ -181,9 +232,15 @@ _REASON_ORDER = ["drift", "n-conv", "mc-floor", "plateau", "diverged", "max-iter
 
 
 def _page_flag_timeline(file, pts, *, clock_label, log_clock):
-    cats = sorted({c for _, c in pts}, key=lambda c: (
-        _REASON_ORDER.index(c.split("/", 1)[1]) if c.split("/", 1)[1] in _REASON_ORDER
-        else len(_REASON_ORDER), c))
+    cats = sorted(
+        {c for _, c in pts},
+        key=lambda c: (
+            _REASON_ORDER.index(c.split("/", 1)[1])
+            if c.split("/", 1)[1] in _REASON_ORDER
+            else len(_REASON_ORDER),
+            c,
+        ),
+    )
     y = {c: i for i, c in enumerate(cats)}
     fig, ax = plt.subplots()
     if log_clock:
@@ -201,26 +258,69 @@ def _page_cost(file, steps_per_species, *, clock_label, log_clock):
     steps = steps_per_species[0]  # shared across species -- plot once
     pts = [(t, v) for t, v in ((_clock(s), _dt(s)) for s in steps) if v is not None and v > 0]
     if pts:
-        _simple_page(file, [pts], clock_label=clock_label, log_clock=log_clock,
-                     ylabel=r"committed step ($\Delta t$ / $\Delta\log x$)", logy=True)
+        _simple_page(
+            file,
+            [pts],
+            clock_label=clock_label,
+            log_clock=log_clock,
+            ylabel=r"committed step ($\Delta t$ / $\Delta\log x$)",
+            logy=True,
+        )
     pts = [(_clock(s), s["iters"]) for s in steps if s.get("iters") is not None]
     if pts:
-        _simple_page(file, [pts], clock_label=clock_label, log_clock=log_clock, ylabel="Picard iterations")
-    shrink = [(_clock(s), s["retries_shrink"]) for s in steps if s.get("retries_shrink") is not None]
-    resample = [(_clock(s), s["retries_resample"]) for s in steps if s.get("retries_resample") is not None]
+        _simple_page(
+            file, [pts], clock_label=clock_label, log_clock=log_clock, ylabel="Picard iterations"
+        )
+    shrink = [
+        (_clock(s), s["retries_shrink"]) for s in steps if s.get("retries_shrink") is not None
+    ]
+    resample = [
+        (_clock(s), s["retries_resample"]) for s in steps if s.get("retries_resample") is not None
+    ]
     if shrink or resample:
-        _simple_page(file, [shrink, resample], clock_label=clock_label, log_clock=log_clock,
-                     ylabel="step retries", labels=["shrink", "resample"])
-    pts = [(_clock(s), f"{s['flag']}/{s.get('reason') or '-'}") for s in steps if s.get("flag") is not None]
+        _simple_page(
+            file,
+            [shrink, resample],
+            clock_label=clock_label,
+            log_clock=log_clock,
+            ylabel="step retries",
+            labels=["shrink", "resample"],
+        )
+    pts = [
+        (_clock(s), f"{s['flag']}/{s.get('reason') or '-'}")
+        for s in steps
+        if s.get("flag") is not None
+    ]
     if pts:
         _page_flag_timeline(file, pts, clock_label=clock_label, log_clock=log_clock)
 
 
-def _page_health(file, steps_per_species, march_history, *, clock_label, log_clock, guard,
-                 snr_min, pi_tol):
+def _page_health(
+    file, steps_per_species, march_history, *, clock_label, log_clock, guard, snr_min, pi_tol
+):
     steps = steps_per_species[0]
+    # fres gets a custom page: the shared line style plus red crosses on not-converged steps
+    pts = [
+        (_clock(s), s["fres"], s.get("converged"))
+        for s in steps
+        if s.get("fres") is not None and s["fres"] > 0
+    ]
+    if pts:
+        fig, ax = plt.subplots()
+        if log_clock:
+            ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.plot([t for t, _, _ in pts], [v for _, v, _ in pts], "-o", ms=3, color="C0")
+        bad = [(t, v) for t, v, c in pts if c is False]
+        if bad:
+            ax.plot([t for t, _ in bad], [v for _, v in bad], "rx", ms=8, label="not converged")
+            ax.legend(frameon=False, fontsize=7)
+        ax.axhline(1.0, color="k", ls="--", lw=0.5)
+        ax.set_xlabel(clock_label)
+        ax.set_ylabel("fres: normalized fit residual (1 = noise/tol floor)")
+        fig.savefig(file, format="pdf", bbox_inches="tight")
+        plt.close(fig)
     for key, label, logy, hline in (
-        ("fres", "fres: normalized fit residual (1 = noise/tol floor)", True, 1.0),
         ("cfl", "Fisher-Rao step length", True, guard),
         ("drift_z", "drift_z: median per-sample |C/H|/std", True, snr_min),
         ("err", "err: embedded local error / tol (PI signal)", True, pi_tol),
@@ -230,17 +330,40 @@ def _page_health(file, steps_per_species, march_history, *, clock_label, log_clo
         if logy:
             pts = [(t, v) for t, v in pts if v > 0]
         if pts:
-            _simple_page(file, [pts], clock_label=clock_label, log_clock=log_clock, ylabel=label,
-                         logy=logy, hline=hline)
-    for key, label in (("pin_n", r"$\mathrm{pin}_n$ per-step (species 0)"),
-                        ("pin_E", r"$\mathrm{pin}_E$ per-step (species 0)")):
+            _simple_page(
+                file,
+                [pts],
+                clock_label=clock_label,
+                log_clock=log_clock,
+                ylabel=label,
+                logy=logy,
+                hline=hline,
+            )
+    for key, label in (
+        ("pin_n", r"$\mathrm{pin}_n$ per-step (species 0)"),
+        ("pin_E", r"$\mathrm{pin}_E$ per-step (species 0)"),
+    ):
         pts = [(_clock(s), s[key]) for s in steps if s.get(key) is not None]
         if pts:
-            _simple_page(file, [pts], clock_label=clock_label, log_clock=log_clock, ylabel=label, scatter=True)
+            _simple_page(
+                file,
+                [pts],
+                clock_label=clock_label,
+                log_clock=log_clock,
+                ylabel=label,
+                scatter=True,
+            )
     for key, label in (("dn", r"$dn$ per-step (species 0)"), ("dE", r"$dE$ per-step (species 0)")):
         pts = [(_clock(s), s[key][0]) for s in steps if s.get(key) is not None]
         if pts:
-            _simple_page(file, [pts], clock_label=clock_label, log_clock=log_clock, ylabel=label, scatter=True)
+            _simple_page(
+                file,
+                [pts],
+                clock_label=clock_label,
+                log_clock=log_clock,
+                ylabel=label,
+                scatter=True,
+            )
     if march_history:
         pts = []
         for s, h in zip(steps, march_history, strict=True):
@@ -248,8 +371,13 @@ def _page_health(file, steps_per_species, march_history, *, clock_label, log_clo
             if vals:
                 pts.append((_clock(s), sum(vals) / len(vals)))
         if pts:
-            _simple_page(file, [pts], clock_label=clock_label, log_clock=log_clock,
-                         ylabel="mean line-search step scale per step")
+            _simple_page(
+                file,
+                [pts],
+                clock_label=clock_label,
+                log_clock=log_clock,
+                ylabel="mean line-search step scale per step",
+            )
 
 
 # DROP grad_norm/loss: line_search can't produce them (STEPPING_LOGGING_PLAN.md §2 settled verdict)
@@ -276,7 +404,9 @@ def _page_iterations(file, steps_per_species, march_history, *, clock_label, log
         return
     clocks = [c for c, _ in paired]
     if log_clock:
-        norm = LogNorm(vmin=min(clocks), vmax=max(clocks)) if max(clocks) > min(clocks) > 0 else None
+        norm = (
+            LogNorm(vmin=min(clocks), vmax=max(clocks)) if max(clocks) > min(clocks) > 0 else None
+        )
     else:
         norm = Normalize(vmin=min(clocks), vmax=max(clocks)) if max(clocks) > min(clocks) else None
     cmap = plt.get_cmap("viridis")
@@ -306,8 +436,19 @@ def _page_iterations(file, steps_per_species, march_history, *, clock_label, log
         plt.close(fig)
 
 
-def plot_stepping(file, steps_per_species, *, clock_label, log_clock, cfg, totals=None,
-                   march_history=None, monitor_history=None, n_conserved=True, e_conserved=True):
+def plot_stepping(
+    file,
+    steps_per_species,
+    *,
+    clock_label,
+    log_clock,
+    cfg,
+    totals=None,
+    march_history=None,
+    monitor_history=None,
+    n_conserved=True,
+    e_conserved=True,
+):
     """Render every §6 stepping.pdf page into the already-open `file` (a PdfPages instance the
     caller owns). `steps_per_species`: list of one march_steps list per species. `totals`:
     phi4_n's march_totals, else None. `n_conserved`/`e_conserved`: caller-supplied physics
@@ -315,13 +456,42 @@ def plot_stepping(file, steps_per_species, *, clock_label, log_clock, cfg, total
     formats the label, stays physics-agnostic otherwise."""
     guard = cfg.evolution.get("cfl_guard", None)
     snr_min = cfg.get("picard", {}).get("snr_min", None)
-    pi_tol = (float(cfg.evolution.pi.tol)
-              if cfg.evolution.get("step_control") == "pi" and cfg.evolution.get("pi") else None)
-    _page_conservation(file, steps_per_species, totals, clock_label=clock_label, log_clock=log_clock,
-                       n_conserved=n_conserved, e_conserved=e_conserved)
-    _page_budget(file, steps_per_species, totals, monitor_history, clock_label=clock_label, log_clock=log_clock)
-    _page_ztrace(file, monitor_history, clock_label=clock_label, log_clock=log_clock)
+    pi_tol = (
+        float(cfg.evolution.pi.tol)
+        if cfg.evolution.get("step_control") == "pi" and cfg.evolution.get("pi")
+        else None
+    )
+    _page_conservation(
+        file,
+        steps_per_species,
+        totals,
+        clock_label=clock_label,
+        log_clock=log_clock,
+        n_conserved=n_conserved,
+        e_conserved=e_conserved,
+    )
+    _page_budget(
+        file,
+        steps_per_species,
+        totals,
+        monitor_history,
+        clock_label=clock_label,
+        log_clock=log_clock,
+    )
+    _page_ztrace(
+        file, monitor_history, clock_label=clock_label, log_clock=log_clock, n_conserved=n_conserved
+    )
     _page_cost(file, steps_per_species, clock_label=clock_label, log_clock=log_clock)
-    _page_health(file, steps_per_species, march_history, clock_label=clock_label, log_clock=log_clock,
-                guard=guard, snr_min=snr_min, pi_tol=pi_tol)
-    _page_iterations(file, steps_per_species, march_history, clock_label=clock_label, log_clock=log_clock)
+    _page_health(
+        file,
+        steps_per_species,
+        march_history,
+        clock_label=clock_label,
+        log_clock=log_clock,
+        guard=guard,
+        snr_min=snr_min,
+        pi_tol=pi_tol,
+    )
+    _page_iterations(
+        file, steps_per_species, march_history, clock_label=clock_label, log_clock=log_clock
+    )

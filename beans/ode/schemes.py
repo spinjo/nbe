@@ -17,6 +17,16 @@ build(g_minus, live, old, *, dlogx) -> (g_target (Ns,), std (Ns,), err (Ns,) | N
   - std:  the step term's MC error propagated to the target, for the stepper's inverse-std weighting
   - err:  (h/2)(s_{n+1}-s_n) local-error estimate; its std equals the returned target std."""
 
+import collections
+
+# Coefficients of the integrated 1-D energy-balance the neff EM sector solves each step (scheme-
+# consistent with the neutrino integrator). The balance assembled by the bath is
+#   rho_EM(T_new) = c_n*rho_EM_n + c_nm1*rho_EM_{n-1}
+#                   + h*( w_old*(src_old - coupling_old) + w_new*(src_new - coupling_new) )
+# One-endpoint (theta) schemes set c_n=1, c_nm1=0; BDF2 uses the two-solution history (c_n=a, c_nm1=b,
+# w_new=c) and evaluates the source only at the live endpoint (w_old=0).
+EMBalance = collections.namedtuple("EMBalance", ["c_n", "c_nm1", "w_old", "w_new"])
+
 
 class IntegratorScheme:
     needs_old_node = False  # whether the stepper must supply the FSAL old node s_n
@@ -30,6 +40,15 @@ class IntegratorScheme:
     def build(self, g_minus, live, old=None, *, dlogx, g_minus2=None, dlogx_prev=None):
         raise NotImplementedError
 
+    def em_balance(self, *, has_old, has_prev, dlogx, dlogx_prev):
+        # EMBalance coefficients for the neff EM energy-balance solve (scheme-consistent quadrature of
+        # the smooth 1st-order source over the step). Implemented for implicit_euler / crank_nicolson /
+        # bdf2 / explicit_euler; the AB2 multistep form is not needed for neff and deliberately raises.
+        raise NotImplementedError(
+            f"em_balance not supported for {type(self).__name__}; use bdf2 / crank_nicolson / "
+            "implicit_euler / explicit_euler"
+        )
+
 
 class ImplicitEuler(IntegratorScheme):
     """g_{n+1} = g_n + h*s_{n+1}; first-order, L-stable. The live term is the only collision."""
@@ -39,6 +58,9 @@ class ImplicitEuler(IntegratorScheme):
 
     def build(self, g_minus, live, old=None, *, dlogx, g_minus2=None, dlogx_prev=None):
         return g_minus + dlogx * live.step_term, dlogx * live.std, None
+
+    def em_balance(self, *, has_old, has_prev, dlogx, dlogx_prev):
+        return EMBalance(c_n=1.0, c_nm1=0.0, w_old=0.0, w_new=1.0)
 
 
 class CrankNicolson(IntegratorScheme):
@@ -59,6 +81,13 @@ class CrankNicolson(IntegratorScheme):
         std = half * (old.std**2 + live.std**2).sqrt()  # independent-stage MC variance
         err = half * (live.step_term - old.step_term)  # O(h^2); std == target std
         return g_target, std, err
+
+    def em_balance(self, *, has_old, has_prev, dlogx, dlogx_prev):
+        # trapezoid on both endpoints; the coupling gets the SAME (0.5, 0.5) split as the analytic
+        # source, so the EM transfer channel is quadrature-consistent with the neutrino step.
+        if has_old:
+            return EMBalance(c_n=1.0, c_nm1=0.0, w_old=0.5, w_new=0.5)
+        return EMBalance(c_n=1.0, c_nm1=0.0, w_old=0.0, w_new=1.0)  # self-start -> implicit Euler
 
 
 class BDF2(IntegratorScheme):
@@ -95,6 +124,17 @@ class BDF2(IntegratorScheme):
         err = g_target - g_pred  # Milne local-error estimate; std == target std
         return g_target, std, err
 
+    def em_balance(self, *, has_old, has_prev, dlogx, dlogx_prev):
+        # rho_EM(T_new) = a*rho_EM_n + b*rho_EM_{n-1} + c*h*(src_new - coupling_new); the source is
+        # evaluated ONLY at the live endpoint, so the weight-1-on-live coupling is scheme-consistent.
+        if not has_prev or dlogx_prev is None:  # self-start -> implicit Euler (matches build())
+            return EMBalance(c_n=1.0, c_nm1=0.0, w_old=0.0, w_new=1.0)
+        w = dlogx / dlogx_prev
+        a = (1.0 + w) ** 2 / (1.0 + 2.0 * w)
+        b = -(w**2) / (1.0 + 2.0 * w)
+        c = (1.0 + w) / (1.0 + 2.0 * w)
+        return EMBalance(c_n=a, c_nm1=b, w_old=0.0, w_new=c)
+
 
 class ExplicitEuler(IntegratorScheme):
     """g_{n+1} = g_n + h*s_n; first-order, explicit. `live` is the frozen stage s(g_n, x_n) the stepper
@@ -109,6 +149,11 @@ class ExplicitEuler(IntegratorScheme):
 
     def build(self, g_minus, live, old=None, *, dlogx, g_minus2=None, dlogx_prev=None):
         return g_minus + dlogx * live.step_term, dlogx * live.std, None
+
+    def em_balance(self, *, has_old, has_prev, dlogx, dlogx_prev):
+        return EMBalance(
+            c_n=1.0, c_nm1=0.0, w_old=1.0, w_new=0.0
+        )  # source at the old endpoint only
 
 
 class AdamsBashforth2(IntegratorScheme):

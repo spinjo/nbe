@@ -15,11 +15,14 @@ from beans.ode.monitor import ConservationMonitor
 from experiments.base_experiment import BaseExperiment
 from experiments.best.analytic import analytic_collision_2to2
 from experiments.best.initial import f0, sigmoid_pretrain_closure, warm_start_eta
-from experiments.best.plots import plotter, setpoint_vals
+from experiments.best.plots import PROC_LABELS, block_targets, plotter, setpoint_vals
 from experiments.detbal.plots import get_z_test
+from experiments.distributed import broadcast_
+from experiments.eval_utils import collision_breakdown_features, phi_fit, record_feature
 from experiments.logger import LOGGER
 from experiments.utils import (
     StepEvents,
+    bath_number_changing,
     build_stepper,
     enforce_pretrain_gate,
     format_step_line,
@@ -45,7 +48,8 @@ def _log_debug_step(logger, last):
     eta = last.get("eta_diag")
     m = (last.get("history") or [{}])[-1]
     madnis_loss_pre = m.get("madnis_loss_pre")
-    if eta is None and madnis_loss_pre is None:
+    # don't skip the line just because ess is the only thing to report
+    if eta is None and madnis_loss_pre is None and not last.get("ess"):
         return
     dz = last.get("drift_z")
 
@@ -60,10 +64,9 @@ def _log_debug_step(logger, last):
             f"pin_frac={eta['pin_frac']:+.2f} gn_n={fmt(_eta_scalar(eta, 'gn_n'))} "
             f"gn_E={fmt(_eta_scalar(eta, 'gn_E'))}"
         )
-    clip = last.get("clip")
-    if clip:  # worst species by capped-weight mass: share-cap (frac/mass) + min ESS
-        cf, cm, _ = max(clip, key=lambda c: c[1])
-        parts.append(f"cap={cf:.1e}/{cm:.1e} ess={min(c[2] for c in clip):.0f}")
+    ess = last.get("ess")
+    if ess:  # smallest per-species effective sample size the solve saw
+        parts.append(f"ess={min(ess):.0f}")
     if madnis_loss_pre is not None:
         parts.append(
             f"madnis_loss={madnis_loss_pre:.3e}->{fmt(m.get('madnis_loss_post'))} "
@@ -109,6 +112,7 @@ class BestThermalizationExperiment(BaseExperiment):
         self.n_start = None
         self.e_start = None
         self.monitor = None  # ConservationMonitor once _march() runs, when telemetry.enabled
+        self.eval_t, self.xdependence = [], {}
 
     def make_closure(self):
         bs = self.cfg.training.get("pretrain_batchsize", None) or self.cfg.training.batchsize
@@ -182,7 +186,11 @@ class BestThermalizationExperiment(BaseExperiment):
         )
         tel = self.cfg.get("telemetry", {})
         monitor = (
-            ConservationMonitor(LOGGER, log_stride=tel.get("log_stride", 0))
+            ConservationMonitor(
+                LOGGER,
+                log_stride=tel.get("log_stride", 0),
+                number_changing=bath_number_changing(self.bath),
+            )
             if tel.get("enabled", False)
             else None
         )
@@ -200,7 +208,9 @@ class BestThermalizationExperiment(BaseExperiment):
         )
         audit_since = StepEvents(0, 0, 0, 0, 0, 0)  # since the last audit_line() call
         audited_step = -1  # monitor.step value of the last audit_line() call
-        counts = dict(healthy=0, noop=0, stall_held=0, resamples=0, jumps=0, pin_skips=0)
+        counts = dict(
+            healthy=0, noop=0, stall_held=0, resamples=0, jumps=0, pin_skips=0, floor_commits=0
+        )
         t_new = n_ratio = e_ratio = None
         for t_new, dt, last, retries, events in march:
             particle.set_logx(
@@ -270,6 +280,7 @@ class BestThermalizationExperiment(BaseExperiment):
             counts["resamples"] += retries.resample
             counts["jumps"] += events.jump
             counts["pin_skips"] += events.pin_skip
+            counts["floor_commits"] += events.floor
             audit_since = StepEvents(*(a + b for a, b in zip(audit_since, events, strict=True)))
             if monitor is not None and monitor.log_stride > 0 and monitor.step > 0:
                 if monitor.step % monitor.log_stride == 0 and monitor.step != audited_step:
@@ -281,12 +292,23 @@ class BestThermalizationExperiment(BaseExperiment):
         if monitor is not None and monitor.step > 0 and monitor.step != audited_step:
             LOGGER.info(monitor.audit_line(t_new, n_ratio, e_ratio, dict(audit_since._asdict())))
         if monitor is not None:
-            monitor.summary()
+            try:  # a telemetry printer must never destroy run output (state save runs after this)
+                monitor.summary()
+            except Exception:
+                LOGGER.exception("conservation telemetry summary failed; continuing to save/plots")
         LOGGER.info(
             f"Finished marching {len(self.march_t)} steps "
             f"(healthy={counts['healthy']} noop={counts['noop']} stall-held={counts['stall_held']} "
-            f"resamples={counts['resamples']} jumps={counts['jumps']} pin-skips={counts['pin_skips']})"
+            f"resamples={counts['resamples']} jumps={counts['jumps']} pin-skips={counts['pin_skips']} "
+            f"floor-commits={counts['floor_commits']})"
         )
+        _committed = counts["healthy"] + counts["noop"]
+        if _committed and counts["floor_commits"] / _committed > 0.5:
+            LOGGER.warning(
+                f"{counts['floor_commits']}/{_committed} committed steps were FLOOR-COMMITs "
+                "(accepted despite err>tol): the march completed by tolerance relaxation, not "
+                "convergence -- treat per-species accuracy with care."
+            )
 
     def _init_metrics(self):
         from beans.natgrad import NaturalGradientOptimizer
@@ -310,7 +332,78 @@ class BestThermalizationExperiment(BaseExperiment):
             )
         else:
             LOGGER.info(f"Recorded {len(self.trajectory.logxs)} states (march skipped)")
+        self.eval_t, self.xdependence = self._eval_xdependence()
         self.collision_data = self._eval_collision()
+
+    def _snapshot_grid(self):
+        # |p| grid for the snapshot/fit evaluations: [1e-2, 30] (the physically relevant regime;
+        # p^2 f weight is negligible beyond -- get_z_test's default max of 100 is an empty tail
+        # here). Log-spaced to resolve the low-p Bose pile-up.
+        n_grid = self.cfg.evaluation.grid_size
+        return (10 ** torch.linspace(-2, math.log10(30.0), n_grid)).to(self.device)
+
+    @torch.no_grad()
+    def _eval_xdependence(self):
+        """phi4-style feature walk over the trajectory: fitted (T, mu) approach to the BE endpoint,
+        conservation meters, moments, and the MC collision rates incl. per-process sizes."""
+        if not getattr(self, "trajectory", None) or not self.trajectory.logxs:
+            return [], {}
+        particle = self.particles[0]
+        t_points = self.cfg.evaluation.get("t_points", None)
+        if t_points:
+            targets = sorted(float(t) for t in t_points)
+        else:
+            # a full best march commits O(10^3) steps; walking each one is evaluation overkill
+            ts_all = list(self.trajectory.logxs)
+            idx = torch.linspace(0, len(ts_all) - 1, min(48, len(ts_all))).round().long().tolist()
+            targets = [ts_all[i] for i in dict.fromkeys(idx)]
+        Ns = self.cfg.training.batchsize
+        nsamples = int(self.cfg.evaluation.get("nsamples", 2000))
+        y_grid = self._snapshot_grid()
+        eval_t, feats = [], {}
+        LOGGER.info("Evaluation walk (t, T_fit, mu_fit, N/N0, E/E0, |C|):")
+        for target in targets:
+            t = self.trajectory.restore_nearest(target, self.rho0)
+            if eval_t and t <= eval_t[-1]:  # neighboring targets snapped to the same state
+                continue
+            n = particle.get_number_density().mean().item()
+            e = particle.get_energy_density().mean().item()
+            # T=1 is best/'s momentum unit (there is no gas temperature until it thermalizes); the
+            # fitted (T, mu) converge to the BE endpoint values as the box thermalizes
+            fit = phi_fit(
+                particle.get_f(y_grid.unsqueeze(0)).squeeze(0),
+                particle.get_energy(y_grid),
+                1.0,
+                particle.sign,
+                form="log",
+            )
+            point = {
+                "temperature": fit["temperature"],
+                "chem_potential": fit["chem_potential"],
+                "n_over_n_start": n / self.n_start,
+                "e_over_e_start": e / self.e_start,
+                "n": n,
+                "energy_density": e,
+                "pressure_density": particle.get_pressure_density().mean().item(),
+                "eta_density": particle.get_eta_density().mean().item(),
+            }
+            # re-prepare at B=Ns for the collision (phi4 pattern); y sampled from the particle
+            particle.prepare(self.rho0.expand(Ns, -1))
+            y_s = broadcast_(particle.sample(1)[0].reshape(-1).detach())  # shared across ranks
+            bd, per = self.bath.get_collision_breakdown(y_s, nsamples, ip=0, by_process=True)
+            eval_t.append(t)
+            for k, v in point.items():
+                record_feature(feats, k, v)
+            collision_breakdown_features(
+                feats, bd, per_process=per if len(per) > 1 else None, labels=PROC_LABELS
+            )
+            LOGGER.info(
+                f"  t={t:.3e}  T_fit={fit['temperature']:.4f}  "
+                f"mu_fit={fit['chem_potential']:+.4f}  N/N0={n / self.n_start:.4f}  "
+                f"E/E0={e / self.e_start:.4f}  |C|={bd.net.abs().mean().item():.2e}"
+            )
+        self.trajectory.restore_nearest(self.t0, self.rho0)  # leave the particle at the boundary
+        return eval_t, feats
 
     # BEST Fig 2 (right/massive panel): |p| range matches besthep.py's own examples (q_min=0.1,
     # q_max=50.0); grid size kept below besthep's own compare_rates.py (n_grid=200) since cost scales
@@ -382,19 +475,16 @@ class BestThermalizationExperiment(BaseExperiment):
 
     @torch.no_grad()
     def _eval_setpoints(self):
-        # learned distribution at the paper's Fig 3/4 snapshot times t = 0, 5e3, 1e4, 1.5e4, 2e4
-        # (restore_nearest snaps each target to the closest committed step)
+        # learned distribution at the results.pdf snapshot times: the paper's Fig 3/4 t's (block 1)
+        # plus the full-range block-2 targets (restore_nearest snaps each to the closest committed
+        # step; the plotter re-derives the same per-block target lists from cfg)
         if not getattr(self, "trajectory", None) or not self.trajectory.logxs:
             return {}
         particle = self.particles[0]
-        # grid for the reproduce.pdf f(p)/p^2 f(p) snapshots: |p| in [1e-2, 30] (the physically
-        # relevant regime; p^2 f weight is negligible beyond -- get_z_test's default max of 100 is
-        # an empty tail here). Log-spaced to resolve the low-p Bose pile-up.
-        n_grid = self.cfg.evaluation.grid_size
-        z = (10 ** torch.linspace(-2, math.log10(30.0), n_grid)).to(self.device)
-        targets = [t for t in (0.0, 5e3, 1e4, 1.5e4, 2e4) if t <= self.t_max + 1e-9]
+        z = self._snapshot_grid()
+        targets1, targets2 = block_targets(self.t_max)
         out = {}
-        for target in targets:
+        for target in sorted(set(targets1) | set(targets2)):
             t = self.trajectory.restore_nearest(target, self.rho0)  # returns the snapped time
             out[t] = setpoint_vals(particle, z)
         self.trajectory.restore_nearest(self.t0, self.rho0)  # leave the particle at the boundary
@@ -416,6 +506,8 @@ class BestThermalizationExperiment(BaseExperiment):
             setpoints=self._eval_setpoints(),
             n_start=self.n_start,
             e_start=self.e_start,
+            eval_t=self.eval_t,
+            xdependence=self.xdependence,
             collision_data=getattr(self, "collision_data", {}),
         )
         plotter(self.cfg, plot_path, plot_dict)

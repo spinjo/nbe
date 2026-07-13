@@ -51,8 +51,7 @@ evolution:
  cfl_guard: 0.03          # CFL guard: reject a step whose Fisher-Rao length exceeds this -> retry smaller. null -> off
  jump_guard:              # reject a step whose moment jump is dominated by one heavy-tailed MC draw -> resample, don't shrink
   enabled: true
-  scale: 10.0             # threshold: jump / MAD_50 (rolling ~50 steps)
-  share: 0.5              # alt trigger: single-sample contribution share (with scale > 3)
+  share: 0.5              # trigger: single-sample contribution share (heavy-tail MC draw), with an internal scale>3 floor
   max_resamples: 2        # resample budget, separate from evolution.max_retries
  error_norm:              # local-error scale sc = atol + rtol*|g| + c_mc*sigma_MC; also the reported fres
   atol: 1e-6
@@ -79,8 +78,6 @@ collision:
  nsamples: 250            # inner MC samples per outer point (matches phi4_1); a cost knob, not an n-conservation lever
  accumulate: 1            # average this many independent inner-MC chunks per collision eval
  weight_rel_floor: 1e-4    # relative floor on the per-sample redchi2 std denominator (telemetry/accept)
- c_share: 1e-2            # robust weights (R2): water-filling share cap (ESS >= ~1/c_share); null -> off.
- cap_mode: metric      # cap acts on: gradient (metric+RHS, legacy) | metric (GN metric only, RHS stays pure Fisher)
 
 # conservation telemetry: species-0 and joint cross-species invariant fluxes (see beans/ode/monitor.py, stepper.py::_telemetry)
 telemetry:

@@ -5,8 +5,6 @@ covered by the existing test_collision_step_term.py exact-equality tests (they r
 branch), so here we only assert the off-path builds no flow.
 """
 
-import math
-
 import pytest
 import torch
 
@@ -16,7 +14,9 @@ from beans.particle import EquilibriumParticle, LearnedParticle
 UNIT_MAPS = ["exp", "scaled_exp", "weibull"]
 
 GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_laggauss=32)
-MADNIS_CFG = dict(enabled=True, bin_count=10, subnet_hidden_dim=16, subnet_layers=2, loss="variance")
+MADNIS_CFG = dict(
+    enabled=True, bin_count=10, subnet_hidden_dim=16, subnet_layers=2, loss="variance"
+)
 
 
 class _PosLambdaCollision(CollisionTerm):
@@ -41,7 +41,9 @@ class _ConstAmpCollision(CollisionTerm):
 
 
 class _MadnisMockBath(Bath):
-    def __init__(self, particles, idxs_in=(0, 0), idxs_out=(0, 0), madnis=None, cls=_PosLambdaCollision):
+    def __init__(
+        self, particles, idxs_in=(0, 0), idxs_out=(0, 0), madnis=None, cls=_PosLambdaCollision
+    ):
         super().__init__(particles, mP=1e10, mass0=1.0, use_gpu=False, madnis=madnis)
         procs = [cls(idxs_in=idxs_in, idxs_out=idxs_out, particles=particles)]
         self.process_list = procs
@@ -50,12 +52,18 @@ class _MadnisMockBath(Bath):
 
 def _learned_particle(mass=0.0, is_boson=True, n_dist=8, unit_map="exp"):
     return LearnedParticle(
-        num_rho=0, mass=mass, is_boson=is_boson, temperature=1.0, dofs=1, unit_map=unit_map,
+        num_rho=0,
+        mass=mass,
+        is_boson=is_boson,
+        temperature=1.0,
+        dofs=1,
+        unit_map=unit_map,
         generator_kwargs=dict(n_dist=n_dist, **GEN_KWARGS),
     )
 
 
 # --------------------------------------------------------------------------- transforms
+
 
 def _check_transform(particle, ns=6):
     particle.prepare(torch.zeros(ns, getattr(particle, "num_rho", 0) or 0))
@@ -137,6 +145,7 @@ def test_equilibrium_particle_rejects_dynamic_map():
 
 # --------------------------------------------------------------------------- wiring / off-path
 
+
 def test_off_path_builds_no_flow():
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
@@ -161,6 +170,7 @@ def test_disabled_flag_is_off():
 
 
 # --------------------------------------------------------------------------- unbiasedness
+
 
 def _unbiased(idxs_in, idxs_out, unit_map="exp"):
     torch.set_default_dtype(torch.float64)
@@ -215,6 +225,7 @@ def test_equilibrium_stationary_with_flow():
 
 # --------------------------------------------------------------------------- score
 
+
 def test_score_matches_log_q_sample():
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
@@ -244,6 +255,7 @@ def test_cache_off_by_default():
 
 
 # --------------------------------------------------------------------------- prefix independence
+
 
 def test_two_flows_independent():
     """Two madnis-enabled terms in one bath build without a prefix collision and have distinct params."""

@@ -8,12 +8,19 @@ from test_madnis_sampling.py.
 import pytest
 import torch
 
-from beans.natgrad import FlowScoreJacobian, FlowTrainer
+from beans.natgrad import FlowScoreJacobian
 from beans.natgrad.solvers import GramEighSolver
-from tests.beans.test_madnis_sampling import MADNIS_CFG, _learned_particle, _MadnisMockBath, _PosLambdaCollision
+from tests.beans.test_madnis_sampling import (
+    MADNIS_CFG,
+    _learned_particle,
+    _MadnisMockBath,
+)
 
 TRAIN_CFG = dict(
-    mode="natgrad", lr=1.0, train_samples=64, line_search=False,
+    mode="natgrad",
+    lr=1.0,
+    train_samples=64,
+    line_search=False,
     solver=dict(name="gram", diag_shift=1e-5, rcond=None),
 )
 
@@ -21,7 +28,9 @@ TRAIN_CFG = dict(
 def _flow_proc(mode="natgrad", loss="variance", **train_overrides):
     torch.set_default_dtype(torch.float64)
     p = _learned_particle(mass=1.0, is_boson=True)
-    p.prepare(torch.zeros(1, 0))  # sets p.mass; shape[0]=1 broadcasts against any get_madnis_score batch
+    p.prepare(
+        torch.zeros(1, 0)
+    )  # sets p.mass; shape[0]=1 broadcasts against any get_madnis_score batch
     train_cfg = dict(TRAIN_CFG, mode=mode, **train_overrides)
     cfg = dict(MADNIS_CFG, loss=loss, training=train_cfg)
     bath = _MadnisMockBath([p], (0, 0), (0, 0, 0), madnis=cfg)
@@ -30,6 +39,7 @@ def _flow_proc(mode="natgrad", loss="variance", **train_overrides):
 
 
 # --------------------------------------------------------------------------- FlowScoreJacobian
+
 
 def test_flow_score_jacobian_matches_naive_autograd_reference():
     """Decisive check against a plain per-row .backward(gradient=one_hot, retain_graph=True) reference
@@ -79,6 +89,7 @@ def test_flow_score_jacobian_values_matches_get_madnis_score():
 
 # --------------------------------------------------------------------------- FlowTrainer / natgrad
 
+
 def test_natgrad_step_matches_explicit_gram_solve():
     """The delta FlowTrainer.step applies equals an independently-built GramEighSolver solve on the
     SAME (S, c) -- no line search, so the applied step is exactly lr * delta_flat."""
@@ -124,6 +135,7 @@ def test_natgrad_fixed_point_constant_weight_gives_near_zero_step():
 
 # --------------------------------------------------------------------------- loss decreases
 
+
 def _true_loss(trainer, proc, v, log_q_bar, hat_w):
     c = hat_w.abs() if trainer.loss_name == "kl" else hat_w.square()
     with torch.no_grad():
@@ -151,6 +163,7 @@ def test_loss_decreases_over_training_steps(mode, loss):
 
 
 # --------------------------------------------------------------------------- alignment / off-path
+
 
 def test_train_stash_hat_w_matches_integrand_at_stashed_indices():
     """Exact alignment check: independently reconstruct the subsample `idx` (same seed, same
@@ -186,7 +199,9 @@ def test_train_stash_hat_w_matches_integrand_at_stashed_indices():
 def test_no_stash_when_training_mode_null():
     torch.set_default_dtype(torch.float64)
     p = _learned_particle(mass=1.0, is_boson=True)
-    bath = _MadnisMockBath([p], (0, 0), (0, 0, 0), madnis=MADNIS_CFG)  # no training block -> mode null
+    bath = _MadnisMockBath(
+        [p], (0, 0), (0, 0, 0), madnis=MADNIS_CFG
+    )  # no training block -> mode null
     bath._ensure_madnis(torch.device("cpu"))
     proc = bath.process_list[0]
     assert proc._flow_trainer is None
@@ -200,7 +215,9 @@ def test_training_enabled_does_not_change_this_calls_integrand():
     """Enabling the trainer only records a stash for the NEXT external step -- it must not perturb the
     current collision_contribution call's result (same seed => byte-identical integrand)."""
     torch.set_default_dtype(torch.float64)
-    p = _learned_particle(mass=1.0, is_boson=True)  # ONE particle shared by both baths -> identical sampling
+    p = _learned_particle(
+        mass=1.0, is_boson=True
+    )  # ONE particle shared by both baths -> identical sampling
     p.prepare(torch.zeros(6, 0))
     torch.manual_seed(7)
     y1, _ = p.sample(1)
@@ -214,7 +231,7 @@ def test_training_enabled_does_not_change_this_calls_integrand():
     with torch.no_grad():
         gp_off = bath_off.process_list[0]._flow_fwd.global_params
         gp_on = bath_on.process_list[0]._flow_fwd.global_params
-        for n_off, n_on in zip(sorted(gp_off), sorted(gp_on)):
+        for n_off, n_on in zip(sorted(gp_off), sorted(gp_on), strict=True):
             gp_on[n_on].data.copy_(gp_off[n_off].data)
 
     torch.manual_seed(9)
@@ -224,7 +241,8 @@ def test_training_enabled_does_not_change_this_calls_integrand():
     torch.testing.assert_close(
         bath_off.process_list[0].results["integrand"],
         bath_on.process_list[0].results["integrand"],
-        rtol=0, atol=0,
+        rtol=0,
+        atol=0,
     )
     assert bath_on.process_list[0]._train_stash is not None
     assert bath_off.process_list[0]._train_stash is None

@@ -50,8 +50,7 @@ evolution:
  max_holds: 5              # consecutive held (rolled-back) slots before the march hard-fails
  jump_guard:               # reject a step whose moment jump is dominated by one heavy-tailed MC draw -> resample, don't shrink
   enabled: true
-  scale: 10.0              # threshold: jump / MAD_50 (rolling ~50 steps)
-  share: 0.5               # alt trigger: single-sample contribution share (with scale > 3)
+  share: 0.5               # trigger: single-sample contribution share (heavy-tail MC draw), with an internal scale>3 floor
   max_resamples: 2         # resample budget, separate from evolution.max_retries
  error_norm:               # local-error scale sc = atol + rtol*|g| + c_mc*sigma_MC; drives the reported fres
   atol: 1e-6

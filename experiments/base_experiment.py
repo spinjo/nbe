@@ -240,6 +240,9 @@ class BaseExperiment:
         )
         torch.set_default_device(self.device)
         LOGGER.info(f"Using device {self.device}; see {self.world_size} rank(s) in total")
+        if self.device.type == "cuda":
+            # helps diagnose incompatible-arch crashes from the log
+            LOGGER.info(f"GPU: {torch.cuda.get_device_name(self.local_rank)}")
 
         self.dtype = torch.float64 if self.cfg.use_float64 else torch.float32
         torch.set_default_dtype(self.dtype)

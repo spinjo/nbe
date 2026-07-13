@@ -6,7 +6,6 @@ helper, so these tests skip cleanly if the venv is rebuilt without the patch.
 
 import pytest
 import torch
-
 from madspace import Flow, default_context
 from madspace.torch import FunctionModule
 
@@ -19,8 +18,13 @@ pytestmark = pytest.mark.skipif(
 def _flow(prefix, D=5, perturb=False):
     ctx = default_context()
     flow = Flow(
-        input_dim=D, condition_dim=0, prefix=prefix, bin_count=10,
-        subnet_hidden_dim=16, subnet_layers=2, invert_spline=False,
+        input_dim=D,
+        condition_dim=0,
+        prefix=prefix,
+        bin_count=10,
+        subnet_hidden_dim=16,
+        subnet_layers=2,
+        invert_spline=False,
     )
     flow.initialize_globals(ctx)
     fwd = FunctionModule(flow.forward_function(), context=ctx)

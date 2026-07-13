@@ -145,9 +145,9 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         for i, item in enumerate(batch):
             rho, y, target, weights = item[:4]
             deflate = item[4] if len(item) > 4 else None
-            # optional 6th element: separate gradient/objective weighting (cap-metric split). None ->
-            # metric and gradient share `weights` (bit-identical to the pre-split path). The objective
-            # (pre/line-search loss) uses w_grad so the accepted step tracks the w_grad fixed point.
+            # optional 6th element: separate gradient/objective weighting. None -> metric and gradient
+            # share `weights` (bit-identical to the no-split path). When given, the objective (pre/
+            # line-search loss) uses w_grad so the accepted step tracks the w_grad fixed point.
             w_grad = item[5] if len(item) > 5 else None
             w_obj = weights if w_grad is None else w_grad
             op = self._build_op(i, rho, y)

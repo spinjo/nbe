@@ -1,5 +1,6 @@
 """Integrator schemes: target assembly + embedded error, and the FSAL NodeCollision interpolant."""
 
+import pytest
 import torch
 
 from beans.ode import (
@@ -150,6 +151,38 @@ def test_ab2_variable_step():
     torch.testing.assert_close(g_target, g_minus + h * (b1 * live.step_term + b2 * old.step_term))
     torch.testing.assert_close(std, h * (b1**2 * live.std**2 + b2**2 * old.std**2).sqrt())
     torch.testing.assert_close(err, 0.5 * h * w * (live.step_term - old.step_term))
+
+
+def test_em_balance():
+    # EMBalance coefficients for the neff EM energy-balance solve (schemes-consistent quadrature)
+    def bal(scheme, *, has_old=False, has_prev=False, dlogx=0.2, dlogx_prev=0.1):
+        return scheme.em_balance(
+            has_old=has_old, has_prev=has_prev, dlogx=dlogx, dlogx_prev=dlogx_prev
+        )
+
+    assert bal(ImplicitEuler(), has_old=True) == (1.0, 0.0, 0.0, 1.0)
+    assert bal(ImplicitEuler()) == (1.0, 0.0, 0.0, 1.0)
+    assert bal(CrankNicolson(), has_old=True) == (1.0, 0.0, 0.5, 0.5)
+    assert bal(CrankNicolson(), has_old=False) == (
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+    )  # self-start -> implicit Euler
+    assert bal(ExplicitEuler()) == (1.0, 0.0, 1.0, 0.0)  # source at the old endpoint
+
+    # BDF2: self-start (no history) is implicit Euler; with history it is (a, b, 0, c), a+b=1
+    assert bal(BDF2(), has_prev=False) == (1.0, 0.0, 0.0, 1.0)
+    w = 0.2 / 0.1
+    c_n, c_nm1, w_old, w_new = bal(BDF2(), has_prev=True, dlogx=0.2, dlogx_prev=0.1)
+    assert w_old == 0.0  # source evaluated only at the live endpoint (F3 moot under bdf2)
+    assert abs(c_n - (1 + w) ** 2 / (1 + 2 * w)) < 1e-12
+    assert abs(c_nm1 - (-(w**2) / (1 + 2 * w))) < 1e-12
+    assert abs(c_n + c_nm1 - 1.0) < 1e-12  # preserves constants
+    assert abs(w_new - (1 + w) / (1 + 2 * w)) < 1e-12
+
+    with pytest.raises(NotImplementedError):  # AB2 EM balance is not needed for neff
+        bal(AdamsBashforth2(), has_old=True)
 
 
 def test_interp1d_linear_and_clamped():

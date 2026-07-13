@@ -1,4 +1,4 @@
-"""Per-setpoint and x-dependence plot data for the phi4 freeze-out experiments.
+"""Per-setpoint and x-dependence plot data, shared by the marching experiments (phi4/phi4_n/best/neff).
 
 Every scalar the plotter needs is carried in the returned vals dict, so the plotter stays physics-free
 (it must never read cfg.particle0, which is wrong for phi4_n's per-species temperatures)."""
@@ -43,7 +43,11 @@ def record_feature(feats, name, value, std=None):
         f.setdefault("std", []).append(std)
 
 
-def collision_breakdown_features(feats, breakdown):
+def collision_breakdown_features(feats, breakdown, *, per_process=None, labels=None):
+    """Record the combined gain/loss/net rate features; `per_process` (dict repr -> CollisionBreakdown,
+    from Bath.get_collision_breakdown(by_process=True)) additionally records per-process copies under
+    bracketed names like "coll_over_h[2<->3]" -- the xdependence plotter matches them by prefix.
+    `labels` maps raw process reprs to display strings (defaults to the repr)."""
     record_feature(
         feats, "gain_over_h", breakdown.gain.mean().item(), breakdown.gain_std.mean().item()
     )
@@ -54,6 +58,17 @@ def collision_breakdown_features(feats, breakdown):
         feats, "coll_over_h", breakdown.net.abs().mean().item(), breakdown.net_std.mean().item()
     )
     record_feature(feats, "hubble", breakdown.hubble.mean().item())
+    for key, bd in (per_process or {}).items():
+        label = (labels or {}).get(key, key)
+        record_feature(
+            feats, f"gain_over_h[{label}]", bd.gain.mean().item(), bd.gain_std.mean().item()
+        )
+        record_feature(
+            feats, f"loss_over_h[{label}]", bd.loss.mean().item(), bd.loss_std.mean().item()
+        )
+        record_feature(
+            feats, f"coll_over_h[{label}]", bd.net.abs().mean().item(), bd.net_std.mean().item()
+        )
 
 
 def phi_fit(f_learned, energy, temperature, sign, *, form):
@@ -122,15 +137,17 @@ def setpoint_vals(particle, z, *, exact_eta=True):
     }
 
 
-def xdependence_point(particle, y_grid, n_start=None):
+def xdependence_point(particle, y_grid, n_start=None, e_start=None):
     """Scalar moments + (T, mu) from a log Phi fit at the particle's current x (B=1); caller adds |C/H|.
 
-    n_start = the boundary abundance n(x0). The elastic 2<->2 collision conserves n exactly, so
-    n(x)/n(x0) is the pure solver-error meter (== 1 when the solve is good) -- the honest accuracy
-    test, distinct from the relic n/n_eq (which rises as the mass suppresses n_eq)."""
+    n_start/e_start = the boundary abundance/energy density at x0. The elastic 2<->2 collision
+    conserves both exactly, so n(x)/n(x0) and e(x)/e(x0) are pure solver-error meters (== 1 when the
+    solve is good) -- the honest accuracy tests, distinct from the relic n/n_eq (which rises as the
+    mass suppresses n_eq)."""
     T = particle.temperature
     n = particle.get_number_density().mean().item()
     n_eq = particle.equilibrium_partner.get_number_density().mean().item()
+    e = particle.get_energy_density().mean().item()
     fit = phi_fit(
         particle.get_f(y_grid.unsqueeze(0)).squeeze(0),
         particle.get_energy(y_grid),
@@ -143,8 +160,9 @@ def xdependence_point(particle, y_grid, n_start=None):
         "n_eq": n_eq,
         "n_over_n_eq": n / n_eq,
         "n_over_n_start": n / n_start if n_start else float("nan"),
+        "e_over_e_start": e / e_start if e_start else float("nan"),
         "eta_density": particle.get_eta_density().mean().item(),
-        "energy_density": particle.get_energy_density().mean().item(),
+        "energy_density": e,
         "pressure_density": particle.get_pressure_density().mean().item(),
         "m_over_T": particle.get_mass().mean().item() / T,
         "temperature": fit["temperature"],

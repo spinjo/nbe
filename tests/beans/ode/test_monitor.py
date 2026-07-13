@@ -145,6 +145,9 @@ def test_series_accumulation_all_channels():
     assert mon.gn["n"].empirical_t != 0.0
     assert mon.jack["E"].n == 3
     assert mon.dn_hist == [0.01, 0.01, 0.01]
+    # the committed channel accumulates the same exact-quadrature per-step drift (SE-free)
+    assert mon.committed["n"].n == 3 and mon.committed["n"].sum == pytest.approx(0.03)
+    assert mon.committed["E"].total_z == 0.0  # no SE -> empirical_t is the only significance stat
 
 
 def test_audit_line_format():
@@ -245,3 +248,75 @@ def test_history_retention_and_lag1_autocorr():
     # alternating sequence: adjacent pairs always opposite sign -> strongly negative
     alternating = [1.0 if i % 2 == 0 else -1.0 for i in range(100)]
     assert _lag1_autocorr(alternating) < -0.9
+
+
+def test_update_selection_winsorizes_blowup_and_survives_summary():
+    """A diverged rejected attempt can feed an O(1e82) moment into sel; update_selection winsorizes
+    the stored value (so summary()'s sd/z arithmetic can't overflow) while still tripping the blowup
+    latch via the raw magnitude."""
+    mon = ConservationMonitor(_Logger())
+    for v in (0.01, -0.02, 0.015):
+        mon.update_selection(v, 0.0, v, 0.0, t=1.0)
+    mon.update_selection(9.22e82, 0.0, -9.22e82, 0.0, t=2.0)  # diverged Picard attempt
+    d = mon.summary_dict()
+    assert d["sel_n"]["blown_up"] is True  # latch preserved through the winsorization
+    assert abs(d["sel_n"]["sum"]) <= 5e3  # stored value clamped at _SANITY_ABS, not ~1e82
+    assert math.isfinite(d["sel_n"]["empirical_t"])  # overflow-safe sd
+    mon.summary()  # must not raise on the winsorized values
+
+
+def test_number_changing_exempts_number_flux_from_verdict():
+    """A number-changing process (2->3) has nonzero true number flux, so a one-signed flux_n is
+    physics, not bias -> exempt from the verdict alarm; flux_E stays checked. When number is
+    conserved the same one-signed flux_n IS flagged."""
+
+    def verdict(number_changing):
+        mon = ConservationMonitor(_Logger(), number_changing=number_changing)
+        for i in range(20):
+            j = 0.1 + 0.01 * ((i % 3) - 1)  # one-signed positive with spread -> large empirical_t
+            mon.update(
+                _rec(
+                    telemetry={
+                        "joint_flux_n": j,
+                        "joint_flux_n_se": 1e-4,
+                        "joint_flux_E": 0.0,
+                        "joint_flux_E_se": 1e-4,
+                    }
+                ),
+                t=float(i),
+            )
+        return mon._verdict()
+
+    assert "flux_n" not in verdict(True)  # exempted under number-changing
+    assert "flux_n" in verdict(False)  # flagged when number is conserved
+
+
+def test_committed_channel_flags_slow_drift_flux_probe_misses():
+    """The committed channel catches a one-signed drift in the ACTUAL committed trajectory even
+    when the collision-flux probe reads clean. committed_n stays exempt under a number-changing
+    process."""
+
+    def verdict(number_changing, drift_n):
+        mon = ConservationMonitor(_Logger(), number_changing=number_changing)
+        for i in range(30):
+            d = -1e-3 * (1.0 + 0.1 * ((i % 3) - 1))  # one-signed with spread -> large empirical_t
+            mon.update(
+                _rec(
+                    telemetry={
+                        "joint_flux_n": 0.0,
+                        "joint_flux_n_se": 1e-4,  # flux reads clean
+                        "joint_flux_E": 0.0,
+                        "joint_flux_E_se": 1e-4,
+                    },
+                    dn=[d if drift_n else 0.0],
+                    dE=[d],
+                ),
+                t=float(i),
+            )
+        return mon._verdict()
+
+    # number conserved, only energy walks: the flux probe is clean but committed_E IS flagged
+    assert "committed_E" in verdict(False, drift_n=False)
+    # number-changing: committed_n one-sidedness is physics (exempt); committed_E still catches the walk
+    assert "committed_n" not in verdict(True, drift_n=True)
+    assert "committed_E" in verdict(True, drift_n=True)

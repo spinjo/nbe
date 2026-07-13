@@ -266,65 +266,94 @@ class Bath:
         }
 
     @torch.no_grad()  # detached data; also keeps madspace off the autograd tape
-    def get_collision_breakdown(self, y1, nsamples, ip=0, accumulate=1):
+    def get_collision_breakdown(self, y1, nsamples, ip=0, accumulate=1, by_process=False):
         """Per-outer-sample gain/loss/net collision rates normalized by H, with MC std (diagnostic).
         Same machinery + B=Ns requirement as get_collision_step_term. `accumulate` (>=1) draws that
         many independent inner-MC chunks of nsamples each (gain/loss/net drawn jointly per chunk, so
         their per-sample identity net=gain-loss is exact) and reduces the pooled list once --
         equivalent to a single nsamples*accumulate draw. Lets a caller reach an arbitrarily large
         effective sample count at a fixed per-chunk memory footprint (e.g. capped at the march's own
-        collision.nsamples budget, already known to fit)."""
+        collision.nsamples budget, already known to fit).
+
+        `by_process` returns (total, {repr(proc): CollisionBreakdown}) instead -- the per-process
+        contribution sizes, from the same draws; the total stays identical to by_process=False."""
         y1 = y1.reshape(-1, 1)  # (Ns, 1)
         self._ensure_madnis(y1.device)
         E1 = self.particles[ip].get_energy(y1)
         H = self.get_hubble().reshape(-1, 1)
         n_local = self._split_nsamples(nsamples)
         denom = 2 * E1 * H
+        procs = self.process_list_by_particle[ip]
 
-        def chunk():  # one independent inner-MC draw -> per-inner-sample net/gain/loss over H
+        def chunk():  # one independent inner-MC draw -> per-inner-sample (net, gain, loss) over H,
+            # for the total and (when by_process) for each process from the same draw
             integrand = integrand_pls = integrand_mns = 0.0
-            for proc in self.process_list_by_particle[ip]:
+            per_proc = []
+            for proc in procs:
                 proc.collision_contribution(n_local, y1=y1, for_training=False)
-                integrand = integrand + proc.results["integrand"]
-                integrand_pls = integrand_pls + proc.results["integrand_pls"]  # gain (Gamma_+)
-                integrand_mns = integrand_mns + proc.results["integrand_mns"]  # loss (Gamma_-)
-            return integrand / denom, integrand_pls / denom, integrand_mns / denom
+                r = proc.results
+                integrand = integrand + r["integrand"]
+                integrand_pls = integrand_pls + r["integrand_pls"]  # gain (Gamma_+)
+                integrand_mns = integrand_mns + r["integrand_mns"]  # loss (Gamma_-)
+                if by_process:
+                    per_proc.append(
+                        (
+                            r["integrand"] / denom,
+                            r["integrand_pls"] / denom,
+                            r["integrand_mns"] / denom,
+                        )
+                    )
+            return (integrand / denom, integrand_pls / denom, integrand_mns / denom), per_proc
 
         if accumulate == 1:
-            net_raw, pls_raw, mns_raw = chunk()
-            net, net_std = self._reduce_mc(net_raw)  # (Ns,), combined across ranks
-            gain, gain_std = self._reduce_mc(pls_raw)
-            loss, loss_std = self._reduce_mc(mns_raw)
+            total_raw, per_raw = chunk()
+            reduced_total = [self._reduce_mc(t) for t in total_raw]  # (net, gain, loss) w/ stds
+            reduced_per = [[self._reduce_mc(t) for t in triple] for triple in per_raw]
         else:
             # fold chunks via Chan et al.'s stable parallel-variance combination instead of
             # concatenating every raw chunk first -- bounds memory to a single chunk regardless of
             # how large `accumulate` grows.
-            net_stats = pls_stats = mns_stats = None
+            total_stats = per_stats = None
             for _ in range(accumulate):
-                net_raw, pls_raw, mns_raw = chunk()
-                new_stats = (
-                    self._chunk_stats(net_raw),
-                    self._chunk_stats(pls_raw),
-                    self._chunk_stats(mns_raw),
-                )
-                if net_stats is None:
-                    net_stats, pls_stats, mns_stats = new_stats
+                total_raw, per_raw = chunk()
+                new_total = tuple(self._chunk_stats(t) for t in total_raw)
+                new_per = [tuple(self._chunk_stats(t) for t in triple) for triple in per_raw]
+                if total_stats is None:
+                    total_stats, per_stats = new_total, new_per
                 else:
-                    net_stats = self._combine_stats(net_stats, new_stats[0])
-                    pls_stats = self._combine_stats(pls_stats, new_stats[1])
-                    mns_stats = self._combine_stats(mns_stats, new_stats[2])
-            net, net_std = self._reduce_mc_stats(*net_stats)
-            gain, gain_std = self._reduce_mc_stats(*pls_stats)
-            loss, loss_std = self._reduce_mc_stats(*mns_stats)
-        return CollisionBreakdown(
-            gain=gain,
-            loss=loss,
-            net=net,
-            gain_std=gain_std,
-            loss_std=loss_std,
-            net_std=net_std,
-            hubble=H.squeeze(-1),
-        )
+                    total_stats = tuple(
+                        self._combine_stats(a, b)
+                        for a, b in zip(total_stats, new_total, strict=True)
+                    )
+                    per_stats = [
+                        tuple(self._combine_stats(a, b) for a, b in zip(olds, news, strict=True))
+                        for olds, news in zip(per_stats, new_per, strict=True)
+                    ]
+            reduced_total = [self._reduce_mc_stats(*s) for s in total_stats]
+            reduced_per = [[self._reduce_mc_stats(*s) for s in triple] for triple in per_stats]
+
+        def to_breakdown(reduced):
+            (net, net_std), (gain, gain_std), (loss, loss_std) = reduced
+            return CollisionBreakdown(
+                gain=gain,
+                loss=loss,
+                net=net,
+                gain_std=gain_std,
+                loss_std=loss_std,
+                net_std=net_std,
+                hubble=H.squeeze(-1),
+            )
+
+        total = to_breakdown(reduced_total)
+        if not by_process:
+            return total
+        per = {}
+        for proc, r in zip(procs, reduced_per, strict=True):
+            key = repr(proc)
+            if key in per:  # two processes with identical index patterns: disambiguate
+                key = f"{key}#{len(per)}"
+            per[key] = to_breakdown(r)
+        return total, per
 
 
 class Task:

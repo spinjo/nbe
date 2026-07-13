@@ -53,8 +53,7 @@ evolution:
                           # steps); 1.0 is an almost-never-fires ceiling. null -> off
  jump_guard:              # reject a step whose moment jump is dominated by one heavy-tailed MC draw -> resample, don't shrink
   enabled: true
-  scale: 10.0             # threshold: jump / MAD_50 (rolling ~50 steps)
-  share: 0.5              # alt trigger: single-sample contribution share (with scale > 3)
+  share: 0.5              # trigger: single-sample contribution share (heavy-tail MC draw), with an internal scale>3 floor
   max_resamples: 2        # resample budget, separate from evolution.max_retries
  error_norm:              # local-error scale sc = atol + rtol*|g| + c_mc*sigma_MC; also the reported fres
   atol: 1e-6             # absolute tolerance band for the per-step local error in g=y^2*f
@@ -87,9 +86,6 @@ collision:
                           # effective nsamples*accumulate, std down by sqrt(accumulate), at one
                           # chunk's peak memory. Raise to de-noise the stepped n(x) on a small GPU.
  weight_rel_floor: 1e-4   # relative floor on the per-sample redchi2 std denominator (telemetry/accept)
- c_share: 1e-2            # robust weights (R2): water-filling cap so no draw owns > this share of sum(w)
-                          # (ESS >= ~1/c_share). null -> cap off.
- cap_mode: metric      # cap acts on: gradient (metric+RHS, legacy) | metric (GN metric only, RHS stays pure Fisher)
  madnis:                  # optional MadNIS importance-sampling flow for the collision integral
   enabled: false          # collision.madnis.enabled=true to switch on
   bin_count: 10

@@ -33,7 +33,12 @@ class PIController(StepController):
     scheme order, so p=2 is deliberate for both 2nd-order schemes.
 
     dlogx is clamped at dlogx_floor (the MC-noise floor, eq. 61): below it, refining dlogx is futile
-    and the answer is more nsamples, so the floor binding is logged rather than chased."""
+    and the answer is more nsamples, so the floor binding is logged rather than chased.
+
+    err is floored at err_floor (default 0.0 = off) before the control law. In a frozen sector the
+    embedded error is pure noise jittering many decades below tol; the kP ratio term (err_prev/err)
+    then whiplashes dt for no reason. Flooring both err and the stored err_prev at err_floor collapses
+    that jitter while leaving genuinely controlled regimes (err ~ tol) untouched."""
 
     def __init__(
         self,
@@ -43,6 +48,7 @@ class PIController(StepController):
         dlogx_min,
         dlogx_max,
         dlogx_floor=None,
+        err_floor=0.0,
         p=2,
         beta=0.9,
         kI=0.7,
@@ -53,6 +59,7 @@ class PIController(StepController):
     ):
         self.dlogx = min(max(float(dlogx), float(dlogx_min)), float(dlogx_max))
         self.tol = float(tol)
+        self.err_floor = float(err_floor)
         self.dlogx_min = float(dlogx_min)
         self.dlogx_max = float(dlogx_max)
         self.dlogx_floor = self.dlogx_min if dlogx_floor is None else float(dlogx_floor)
@@ -75,11 +82,16 @@ class PIController(StepController):
             if not last_result["converged"]:
                 self.dlogx *= self.rho_min
             return self._clamp(self.dlogx)
+        err = max(err, self.err_floor)  # floor the control signal (and, via line below, err_prev)
         e = self.kI / (self.p + 1)
         rho = self.beta * (self.tol / err) ** e
         if self._err_prev is not None and self._err_prev > 0.0:
             rho *= (self._err_prev / err) ** (self.kP / (self.p + 1))
         rho = min(max(rho, self.rho_min), self.rho_grow)
+        # never reward a rejected/held step with a larger dt (a tiny frozen-sector err would
+        # otherwise grow dt every retry); cap rho at 1 on any non-converged step.
+        if not last_result.get("converged", True):
+            rho = min(rho, 1.0)
         self._err_prev = err
         self.dlogx *= rho
         return self._clamp(self.dlogx)

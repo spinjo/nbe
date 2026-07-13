@@ -1,40 +1,15 @@
-"""phi4 freeze-out plots. x = exp(logx) is the freeze-out clock; z = y/T_0."""
+"""phi4 freeze-out plots. x = exp(logx) is the freeze-out clock; z = y/T_0. The generic page
+builders (three-panel setpoints, xdependence features, stepping) live in experiments/ shared
+modules -- this file keeps only the phi4-specific pages (mixture, Phi fits, thermalization)."""
 
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.backends.backend_pdf import PdfPages
 
+from experiments.distribution_plots import YREF, iter_setpoints, plot_three_panel, setpoint_tag
 from experiments.plots import plot_training_metric
 from experiments.stepping_plots import plot_stepping
-
-_YREF = [1e0, 1e-2, 1e-4, 1e-6]  # grid lines on the log error panels
-_FEATURE_LABELS = {
-    "gain_over_h": r"$\langle \Gamma_+ / H \rangle$ (gain)",
-    "loss_over_h": r"$\langle \Gamma_- / H \rangle$ (loss)",
-    "coll_over_h": r"$\langle |C / H| \rangle$ (net)",
-    "n": r"$n$ (learned)",
-    "n_eq": r"$n_\mathrm{eq}$",
-    "n_over_n_eq": r"$n / n_\mathrm{eq}$ (relic)",
-    "n_over_n_start": r"$n / n(x_0)$ (conservation)",
-    "eta_density": r"$\eta$ density",
-    "energy_density": r"energy density",
-    "pressure_density": r"pressure density",
-    "m_over_T": r"$m_\mathrm{eff} / T$",
-    "temperature": r"$T_\mathrm{fit}$",
-    "chem_potential": r"$\mu_\mathrm{fit}$",
-    "hubble": r"$H$ (Hubble)",
-}
-_LOGY_FEATURES = {
-    "gain_over_h",
-    "loss_over_h",
-    "coll_over_h",
-    "n",
-    "n_eq",
-    "eta_density",
-    "energy_density",
-    "pressure_density",
-    "hubble",
-}
+from experiments.xdependence_plots import plot_xdependence
 
 
 def plotter(cfg, plot_path, plot_dict):
@@ -94,26 +69,23 @@ def _plot_stepping(cfg, plot_path, plot_dict):
 # --- setpoint distributions ------------------------------------------------------------------------
 
 
-def _iter_setpoints(plot_dict):
-    # yields (x, ip, vals); ip is None for the single-species case
-    sp = plot_dict["setpoints"]
-    if plot_dict.get("multi"):
-        for x, per_species in sorted(sp.items()):
-            for ip, vals in sorted(per_species.items()):
-                yield x, ip, vals
-    else:
-        for x, vals in sorted(sp.items()):
-            yield x, None, vals
-
-
-def _label(x, ip):
-    return f"x = {x:.2e}" if ip is None else f"x = {x:.2e}, $p_{ip}$"
-
-
 def _plot_setpoints(plot_path, plot_dict):
     multi = plot_dict.get("multi", False)
-    _plot_three_panel(plot_path, plot_dict, "distribution", "f_learned", "f_true", _F_LABELS)
-    _plot_three_panel(plot_path, plot_dict, "density", "prob_learned", "prob_true", _P_LABELS)
+    sp = plot_dict["setpoints"]
+    with PdfPages(f"{plot_path}/distribution.pdf") as file:
+        plot_three_panel(
+            file, sp, learned_key="f_learned", true_key="f_true", labels=_F_LABELS, multi=multi
+        )
+    with PdfPages(f"{plot_path}/density.pdf") as file:
+        plot_three_panel(
+            file,
+            sp,
+            learned_key="prob_learned",
+            true_key="prob_true",
+            labels=_P_LABELS,
+            multi=multi,
+            fix_ylim=True,  # p(y) is O(1); f(y) spans decades
+        )
     if multi:
         _plot_phi(plot_path, plot_dict, form="log", filename="phi_fit")
     else:
@@ -134,53 +106,13 @@ _P_LABELS = (
 )
 
 
-def _plot_three_panel(plot_path, plot_dict, name, learned_key, true_key, labels):
-    # learned vs true (top), |diff| and |ratio-1| on log axes (bottom two)
-    ylabel, diff_label, ratio_label = labels
-    fix_ylim = name == "density"  # p(y) is O(1); f(y) spans decades
-    with PdfPages(f"{plot_path}/{name}.pdf") as file:
-        for x, ip, vals in _iter_setpoints(plot_dict):
-            z = np.asarray(vals["z"])
-            learned, true = np.asarray(vals[learned_key]), np.asarray(vals[true_key])
-            fig, axs = plt.subplots(
-                3,
-                1,
-                figsize=(5, 5),
-                sharex=True,
-                gridspec_kw={"height_ratios": [3, 1, 1], "hspace": 0.0},
-            )
-            ax1, ax2, ax3 = axs
-            ax1.plot(z, learned, "r-", label="learned")
-            ax1.plot(z, true, "k--", label="true")
-            ax1.set_ylabel(ylabel)
-            if fix_ylim:
-                ax1.set_ylim(-0.05, float(true.max()) * 1.1)
-            ax1.legend(frameon=False, loc=3)
-            ax1.text(0.95, 0.95, _label(x, ip), transform=ax1.transAxes, ha="right", va="top")
-
-            with np.errstate(divide="ignore", invalid="ignore"):
-                diff = np.abs(learned - true)
-                ratio = np.abs(learned / true - 1)
-            for ax, vy, lab in [(ax2, diff, diff_label), (ax3, ratio, ratio_label)]:
-                ax.set_yscale("log")
-                ax.plot(z, vy, "r-")
-                ax.set_ylabel(lab)
-                ax.set_yticks(_YREF)
-                for yv in _YREF:
-                    ax.axhline(yv, color="k", ls="--", lw=0.5)
-                ax.set_ylim(1e-7, 1e1)
-            ax3.set_xscale("log")
-            ax3.set_xlabel(r"$z = y/T_0$")
-            fig.savefig(file, format="pdf")
-            plt.close()
-
-
 def _plot_mixture(plot_path, plot_dict):
     # gamma-mixture components in (alpha, lambda) space, marker area ~ mixture weight
-    if not any(vals.get("n_dist", 0) > 0 for _, _, vals in _iter_setpoints(plot_dict)):
+    sp, multi = plot_dict["setpoints"], plot_dict.get("multi", False)
+    if not any(vals.get("n_dist", 0) > 0 for _, _, vals in iter_setpoints(sp, multi=multi)):
         return  # no mixture particles (e.g. an all-EquilibriumParticle run) -> no mixture.pdf
     with PdfPages(f"{plot_path}/mixture.pdf") as file:
-        for x, ip, vals in _iter_setpoints(plot_dict):
+        for x, ip, vals in iter_setpoints(sp, multi=multi):
             if vals.get("n_dist", 0) == 0:  # EquilibriumParticle: no gamma mixture -> skip the page
                 continue
             sizes = vals["n_dist"] * np.asarray(vals["weights"])
@@ -199,7 +131,7 @@ def _plot_mixture(plot_path, plot_dict):
             ax.set_ylim(0, 5)
             ax.grid()
             ax.legend(frameon=False, loc=2)
-            ax.text(0.95, 0.95, _label(x, ip), transform=ax.transAxes, ha="right", va="top")
+            ax.text(0.95, 0.95, setpoint_tag(x, ip), transform=ax.transAxes, ha="right", va="top")
             fig.savefig(file, format="pdf")
             plt.close()
 
@@ -208,7 +140,9 @@ def _plot_phi(plot_path, plot_dict, *, form, filename):
     # Phi = (E+mu)/T vs E with the recovered straight-line fit
     key = f"{form}_fit"
     with PdfPages(f"{plot_path}/{filename}.pdf") as file:
-        for x, ip, vals in _iter_setpoints(plot_dict):
+        for x, ip, vals in iter_setpoints(
+            plot_dict["setpoints"], multi=plot_dict.get("multi", False)
+        ):
             fit = vals[key]
             E = np.asarray(fit["energy_rel"])
             Phi, Phi_fit = np.asarray(fit["Phi_learned"]), np.asarray(fit["Phi_fit"])
@@ -230,7 +164,7 @@ def _plot_phi(plot_path, plot_dict, *, form, filename):
                 ax1.plot(E, Phi_fit, "k--", label="fit")
             ax1.set_ylabel(r"$\Phi = -\log \frac{f}{1\pm f} = \frac{E + \mu}{T}$")
             ax1.legend(frameon=False, loc=4)
-            ax1.text(0.95, 0.95, _label(x, ip), transform=ax1.transAxes, ha="right", va="top")
+            ax1.text(0.95, 0.95, setpoint_tag(x, ip), transform=ax1.transAxes, ha="right", va="top")
             ax1.text(
                 0.05,
                 0.95,
@@ -254,8 +188,8 @@ def _plot_phi(plot_path, plot_dict, *, form, filename):
                 ax.set_yscale("log")
                 ax.plot(E, vy, "r-")
                 ax.set_ylabel(lab)
-                ax.set_yticks(_YREF)
-                for yv in _YREF:
+                ax.set_yticks(YREF)
+                for yv in YREF:
                     ax.axhline(yv, color="k", ls="--", lw=0.5)
                 ax.set_ylim(1e-7, 1e1)
             if form == "log":
@@ -265,7 +199,7 @@ def _plot_phi(plot_path, plot_dict, *, form, filename):
             plt.close()
 
 
-# --- xdependence: feature-vs-x evolution -----------------------------------------------------------
+# --- xdependence: feature-vs-x evolution (shared builder; phi4 uses the default feature set) -------
 
 
 def _plot_xdependence(plot_path, plot_dict):
@@ -275,44 +209,10 @@ def _plot_xdependence(plot_path, plot_dict):
     if not x or not xd:
         return
     multi = plot_dict.get("multi", False)
-    series = xd if multi else [xd]
-    names = [n for n in _FEATURE_LABELS if any(n in feats for feats in series)]
-    cmap = plt.get_cmap("tab10")
-    xa = np.asarray(x)
     with PdfPages(f"{plot_path}/xdependence.pdf") as file:
-        for name in names:
-            fig, ax = plt.subplots()
-            ax.set_xscale("log")
-            logy = name in _LOGY_FEATURES
-            if logy:
-                ax.set_yscale("log")
-            bands = []  # deferred so the mean lines alone drive the autoscale
-            for ip, feats in enumerate(series):
-                feat = feats.get(name)
-                if not feat:
-                    continue
-                color = cmap(ip) if multi else cmap(0)
-                label = rf"$p_{ip}$" if multi else None
-                mean = np.asarray(feat["mean"], dtype=float)
-                ax.plot(xa, mean, "-", color=color, label=label)
-                std = feat.get("std")
-                if std is not None:
-                    lower = mean - np.asarray(std, dtype=float)
-                    if logy:  # mean-std can dip <= 0 near equilibrium
-                        lower = np.maximum(lower, np.finfo(float).tiny)
-                    bands.append((lower, mean + np.asarray(std, dtype=float), color))
-            ylim = ax.get_ylim()  # lock to the mean lines, not the wide MC band
-            for lower, upper, color in bands:
-                ax.fill_between(xa, lower, upper, color=color, alpha=0.2, lw=0)
-            ax.set_ylim(ylim)
-            if name in ("n_over_n_eq", "n_over_n_start"):
-                ax.axhline(1.0, color="k", ls="--", lw=0.5)
-            ax.set_xlabel(r"$x$ (freeze-out clock)")
-            ax.set_ylabel(_FEATURE_LABELS[name])
-            if multi:
-                ax.legend(frameon=False, fontsize=7)
-            fig.savefig(file, format="pdf", bbox_inches="tight")
-            plt.close()
+        plot_xdependence(
+            file, x, xd if multi else [xd], clock_label=r"$x$ (freeze-out clock)", log_clock=True
+        )
 
 
 # --- thermalization: N-species temperature convergence check ---------------------------------------

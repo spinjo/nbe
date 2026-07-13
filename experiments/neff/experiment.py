@@ -8,14 +8,29 @@ from hydra.utils import instantiate
 
 from beans.ode import ParameterTrajectory
 from beans.ode.monitor import ConservationMonitor
+from beans.particle import EquilibriumParticle
 from beans.pretrain import equilibrium_pretrain_closure
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.plots import get_z_test
 from experiments.distributed import broadcast_
+from experiments.eval_utils import (
+    collision_breakdown_features,
+    record_feature,
+    setpoint_logxs,
+    setpoint_vals,
+    xdependence_point,
+)
 from experiments.logger import LOGGER
-from experiments.neff.plots import plotter
+from experiments.neff.analytic import (
+    T_EM_ASYMPTOTE,
+    em_temperature_entropy,
+    make_electron,
+    neff_from_densities,
+)
+from experiments.neff.plots import PROC_LABELS_BY_CLASS, plotter
 from experiments.utils import (
     StepEvents,
+    bath_number_changing,
     build_stepper,
     enforce_pretrain_gate,
     format_step_line,
@@ -41,7 +56,8 @@ def _log_debug_step(logger, last):
     eta = last.get("eta_diag")
     m = (last.get("history") or [{}])[-1]
     madnis_loss_pre = m.get("madnis_loss_pre")
-    if eta is None and madnis_loss_pre is None:
+    # don't skip the line just because ess is the only thing to report
+    if eta is None and madnis_loss_pre is None and not last.get("ess"):
         return
     dz = last.get("drift_z")
 
@@ -56,10 +72,9 @@ def _log_debug_step(logger, last):
             f"pin_frac={eta['pin_frac']:+.2f} gn_n={fmt(_eta_scalar(eta, 'gn_n'))} "
             f"gn_E={fmt(_eta_scalar(eta, 'gn_E'))}"
         )
-    clip = last.get("clip")
-    if clip:  # worst species by capped-weight mass: share-cap (frac/mass) + min ESS
-        cf, cm, _ = max(clip, key=lambda c: c[1])
-        parts.append(f"cap={cf:.1e}/{cm:.1e} ess={min(c[2] for c in clip):.0f}")
+    ess = last.get("ess")
+    if ess:  # smallest per-species effective sample size the solve saw
+        parts.append(f"ess={min(ess):.0f}")
     if madnis_loss_pre is not None:
         parts.append(
             f"madnis_loss={madnis_loss_pre:.3e}->{fmt(m.get('madnis_loss_post'))} "
@@ -84,13 +99,39 @@ class NeffNoMixingExperiment(BaseExperiment):
         e.mass0 = m.electron.mass0
         e.dofs = m.electron.dofs
         e.temperature = m.electron.temperature
+        # EM sector: the electron's temperature is a solved DOF (the shared T_EM). learn_temperature
+        # gives it a single log(T/T0) param; it is frozen (requires_grad off) in init_physics_post --
+        # solved exactly by the energy-balance march, never gradient-fit.
+        e.learn_temperature = True
 
     def init_physics_post(self):
         neutrino = self.particles[0]
-        # equilibrium plasma partner: in the bath (photon Hubble + e-nu collision) but NOT self.particles
+        m = self.cfg.model
+        self.em_only = bool(m.background.em_only)
+        # EM sector: a learnable-T electron + a massless photon sharing the SAME temperature DOF
+        # (the photon's net IS the electron's _DirectParams). Both are bath partners (photon Hubble +
+        # e-nu collision) but NOT self.particles; the shared T_EM is solved by the energy-balance march.
         self.electron = instantiate(self.cfg.electron_particle).to(self.device, dtype=self.dtype)
-        self.neutrino_ip = 1  # neutrino's index in the bath's [electron, neutrino] list
-        bath_particles = torch.nn.ModuleList([self.electron, neutrino])
+        self.electron.net.generator_params.requires_grad_(False)  # solved exactly, not gradient-fit
+        ph = m.photon
+        self.photon = EquilibriumParticle(
+            mass=ph.mass,
+            is_boson=ph.is_boson,
+            temperature=ph.temperature,
+            dofs=ph.dofs,
+            mass0=ph.mass0,
+            learn_temperature=True,
+            net=self.electron.net,  # share the electron's log(T_EM/T0) parameter
+            n_dist=self.cfg.electron_particle.n_dist,
+            num_laggauss=self.cfg.electron_particle.num_laggauss,
+        ).to(self.device, dtype=self.dtype)
+
+        # bath layout: photon LAST so the collision indices (electron=0, neutrino=1) stay valid.
+        if self.em_only:
+            bath_particles = torch.nn.ModuleList([self.electron, self.photon])
+        else:
+            bath_particles = torch.nn.ModuleList([self.electron, neutrino, self.photon])
+        self.neutrino_ip = 1  # neutrino's index in the bath list
         self.bath = instantiate(
             self.cfg.bath,
             particles=bath_particles,
@@ -99,8 +140,13 @@ class NeffNoMixingExperiment(BaseExperiment):
         )
         self.rho0 = torch.zeros(1, neutrino.num_rho, device=self.device)
 
-        # ODEStepper needs self.optimizer -> built in _march()
-        self.trajectory = ParameterTrajectory(neutrino)
+        # ODEStepper needs self.optimizer -> built in _march(). The shared T_EM param lives on the
+        # electron's net, so the trajectory snapshots [neutrino, electron] and re-prepares all three
+        # (photon shares the same Parameter) -- retry rollback / eval restore then carry T_EM too.
+        self.trajectory = ParameterTrajectory(
+            torch.nn.ModuleList([neutrino, self.electron]),
+            particles=[neutrino, self.electron, self.photon],
+        )
         self.scheme = make_scheme(self.cfg)
         self.controller = make_controller(self.cfg, self.scheme)
         T = neutrino.temperature
@@ -109,12 +155,30 @@ class NeffNoMixingExperiment(BaseExperiment):
         self.logx_max = float(self.cfg.evolution.logx_max)
 
         self.march_logx = []
+        self.march_history = []  # per-Picard-iteration records (iteration-wise stepping plots)
         self.march_steps = []  # phi4-shaped flat list (single species; see plots() derivation)
-        self.eval_x, self.eval_n, self.eval_n_eq = [], [], []
+        self.eval_x, self.xdependence = [], {}
+        self.eval_T_ref_ratio = []  # entropy-reference T_EM/T0 on the eval walk (Runs A/B only)
         self.n_start = None  # boundary abundance n(x0) for the conservation test
         self.e_start = None  # boundary energy density e(x0) for the e/e0 conservation test
         self.monitor = None  # ConservationMonitor once _march() runs, when telemetry.enabled
-        self.eval_coll, self.eval_coll_std = [], []
+        # T_EM march vs the exact entropy reference (Fig. 2 reproduction); march_neff = N_eff(x)
+        self.em_logx, self.march_T_EM, self.march_T_EM_ratio, self.march_T_ref = [], [], [], []
+        self.march_neff = []
+        # closure telemetry (debug, off by default -- read-only diagnostics, not the physics path):
+        # W = int(rho_e-3P_e)dlogx, Q = int(flux_E*rho_nu)dlogx, Q_fitted = delta rho_nu (trained);
+        # em_closure = rho_EM_trained - (rho_EM,0 + W - Q); q_leak = Q_fitted - Q.
+        self._em_closure_on = bool(self.cfg.get("telemetry", {}).get("em_closure", False))
+        self.march_W, self.march_Q, self.march_Qfit = [], [], []
+        self.em_closure, self.q_leak = [], []
+        self.em_closure_logx = []  # x-axis for the closure series (committed steps only)
+        self._ref_electron = make_electron(
+            m.me,
+            m.electron.mass0,
+            m.electron.dofs,
+            n_dist=self.cfg.electron_particle.n_dist,
+            num_laggauss=self.cfg.electron_particle.num_laggauss,
+        )
 
     def make_closure(self):
         return equilibrium_pretrain_closure(self.particles, self.rho0, self.cfg.training.batchsize)
@@ -133,6 +197,12 @@ class NeffNoMixingExperiment(BaseExperiment):
         return val_loss
 
     def train(self):
+        if self.em_only:  # Run A: no neutrino / pretrain / natgrad -- just march the EM temperature
+            # empty training-metric lists (plot() reads them; there is no pretrain here)
+            self.train_lr, self.train_loss, self.val_loss = [], [], []
+            self.train_metrics, self.val_metrics = self._init_metrics(), self._init_metrics()
+            self._march_em_only()
+            return
         neutrino = self.particles[0]
         neutrino.set_logx(self.logx0)
         self.electron.set_logx(self.logx0)
@@ -140,6 +210,71 @@ class NeffNoMixingExperiment(BaseExperiment):
         self._check_pretrain_gate()
         self.trajectory.snapshot(self.logx0)  # after the gate: a gate retry retrains the params
         self._march()
+
+    def _record_em_step(self, logx, T_EM, record_ref=True):
+        T0 = self.electron.temperature
+        self.em_logx.append(logx)
+        self.march_T_EM.append(T_EM)
+        self.march_T_EM_ratio.append(T_EM / T0)
+        if record_ref:  # entropy reference only valid with the nu-coupling OFF (Runs A/B)
+            m = self.cfg.model
+            self.march_T_ref.append(
+                em_temperature_entropy(
+                    logx,
+                    logx0=self.logx0,
+                    me=m.me,
+                    mass0=m.electron.mass0,
+                    dofs_e=m.electron.dofs,
+                    n_dist=self.cfg.electron_particle.n_dist,
+                    num_laggauss=self.cfg.electron_particle.num_laggauss,
+                    electron=self._ref_electron,
+                )
+            )
+
+    def _march_em_only(self):
+        # slim fixed-grid march of the shared T_EM by the exact 1-D energy-balance solve (coupling=0),
+        # validated in isolation against the entropy reference; no stepper/trajectory needed here.
+        bg = self.cfg.model.background
+        integrator = self.cfg.evolution.integrator
+        dlogx = float(self.cfg.evolution.dlogx)
+        tol = float(bg.solve_tol)
+        LOGGER.info(
+            f"EM-only march logx: {self.logx0:.3f} -> {self.logx_max:.3f} "
+            f"(integrator={integrator}, dlogx={dlogx})"
+        )
+        lx = self.logx0
+        self.electron.set_logx(lx)
+        self.electron.prepare(self.rho0)
+        self.photon.set_logx(lx)
+        self.photon.prepare(self.rho0)
+        self._record_em_step(lx, float(self.electron.get_temperature().reshape(-1)[0]))
+        dlogx_prev = None  # scheme self-start until a step commits (bdf2/CN carry a history)
+        while lx < self.logx_max - 1e-12:
+            lxn = min(lx + dlogx, self.logx_max)
+            self.electron.set_logx(lx)
+            self.electron.prepare(self.rho0)
+            self.photon.set_logx(lx)
+            self.photon.prepare(self.rho0)
+            self.bath.em_freeze(lx, lxn)
+            self.electron.set_logx(lxn)
+            self.photon.set_logx(lxn)
+            # scheme-consistent balance coefficients (bdf2 / crank_nicolson / implicit_euler); the
+            # self-start (no committed history yet) falls back to implicit Euler inside em_balance.
+            has_prev = dlogx_prev is not None
+            coeffs = self.scheme.em_balance(
+                has_old=has_prev, has_prev=has_prev, dlogx=lxn - lx, dlogx_prev=dlogx_prev
+            )
+            T_new = self.bath.em_step_update(lx, lxn, coeffs, 0.0, tol=tol)
+            self._record_em_step(lxn, T_new)
+            self.bath.em_commit()  # advance the rho_EM history (this is an accepted step)
+            dlogx_prev = lxn - lx
+            lx = lxn
+        dev = [abs(t - r) for t, r in zip(self.march_T_EM, self.march_T_ref, strict=True)]
+        LOGGER.info(
+            f"EM-only march done ({len(self.em_logx)} steps): "
+            f"T_EM/T0={self.march_T_EM_ratio[-1]:.6f} (expected {T_EM_ASYMPTOTE:.5f}); "
+            f"max|T_EM - T_ref|={max(dev):.3e} (entropy-reference / EoS-consistency floor)"
+        )
 
     def _check_pretrain_gate(self):
         # the march preserves the x0 boundary condition; gate on |n/n_eq - 1| at x0
@@ -185,7 +320,11 @@ class NeffNoMixingExperiment(BaseExperiment):
         )
         tel = self.cfg.get("telemetry", {})
         monitor = (
-            ConservationMonitor(LOGGER, log_stride=tel.get("log_stride", 0))
+            ConservationMonitor(
+                LOGGER,
+                log_stride=tel.get("log_stride", 0),
+                number_changing=bath_number_changing(self.bath),
+            )
             if tel.get("enabled", False)
             else None
         )
@@ -203,19 +342,59 @@ class NeffNoMixingExperiment(BaseExperiment):
         )
         audit_since = StepEvents(0, 0, 0, 0, 0, 0)
         audited_step = -1
-        counts = dict(healthy=0, noop=0, stall_held=0, resamples=0, jumps=0, pin_skips=0)
+        counts = dict(
+            healthy=0, noop=0, stall_held=0, resamples=0, jumps=0, pin_skips=0, floor_commits=0
+        )
         logx_new = n_ratio = e_ratio = None
+        if self._em_closure_on:  # x0 baselines for the trapezoid closure integrals (Sec. 3.2)
+            m0 = math.exp(self.logx0) * self.bath.me / self.bath.mass0
+            rho_e0, P_e0, rho_g0 = self.bath._em_moments(float(self.electron.temperature), m0)
+            rho_EM0 = rho_e0 + rho_g0
+            W = Q = Qfit = 0.0
+            prev_src, prev_qsrc, prev_rho_nu = rho_e0 - 3 * P_e0, 0.0, self.e_start
         for logx_new, dlogx, last, retries, events in march:
             # evolution curve at the committed step (re-prepare at B=1; run_step left B=Ns)
             neutrino.set_logx(logx_new)
             neutrino.prepare(self.rho0)
             self.electron.set_logx(logx_new)
             self.electron.prepare(self.rho0)
+            self.photon.set_logx(logx_new)
+            self.photon.prepare(self.rho0)
             n = neutrino.get_number_density().mean().item()
             n_eq = neutrino.equilibrium_partner.get_number_density().mean().item()
             e = neutrino.get_energy_density().mean().item()
             n_ratio, e_ratio = n / self.n_start, e / self.e_start
+            # N_eff off the trained states: rho_nu = e, rho_gamma from the photon particle.
+            T_EM = float(self.electron.get_temperature().reshape(-1)[0])
+            rho_gamma = float(self.photon.get_energy_density().mean())
+            n_eff = neff_from_densities(e, T_EM, rho_gamma=rho_gamma)
+            # T_EM / N_eff curves record COMMITTED steps only: a held slot (rolled_back) restored the old
+            # state but carries the attempted (advanced) logx_new, so recording it would draw a flat-T
+            # sawtooth at spurious x. march_steps below still logs the held attempt (stepping.pdf
+            # plots held/rejected steps too).
+            if not last.get("rolled_back"):
+                self._record_em_step(logx_new, T_EM, record_ref=not self.bath.em_coupling)
+                self.march_neff.append(n_eff)
+            # closure accumulation runs ONLY on committed steps: a held slot didn't advance logx and
+            # its _em_last is the rejected attempt's stale state, so including it would double-count
+            # W/Q. Its own logx list keeps the closure series aligned (march_logx still keeps held
+            # entries).
+            if self._em_closure_on and not last.get("rolled_back"):
+                em = self.bath._em_last
+                src_new, qsrc = em["src_new"], em["coupling_source"]
+                rho_EM_tr = float(self.electron.get_energy_density().mean()) + rho_gamma
+                W += 0.5 * (prev_src + src_new) * dlogx
+                Q += 0.5 * (prev_qsrc + qsrc) * dlogx
+                Qfit += e - prev_rho_nu
+                self.em_closure_logx.append(logx_new)
+                self.march_W.append(W)
+                self.march_Q.append(Q)
+                self.march_Qfit.append(Qfit)
+                self.em_closure.append(rho_EM_tr - (rho_EM0 + W - Q))
+                self.q_leak.append(Qfit - Q)
+                prev_src, prev_qsrc, prev_rho_nu = src_new, qsrc, e
             self.march_logx.append(logx_new)
+            self.march_history.append(last.get("history", []))
             eta = last.get("eta_diag")
             self.march_steps.append(
                 {
@@ -238,11 +417,14 @@ class NeffNoMixingExperiment(BaseExperiment):
                     "gn_E": _eta_scalar(eta, "gn_E"),
                     "pin_n": _eta_scalar(eta, "pin_n"),
                     "pin_E": _eta_scalar(eta, "pin_E"),
-                    "n": n,  # absolute number density (neff/plots.py's freezeout.pdf needs it)
+                    "pin_frac": eta.get("pin_frac") if eta is not None else None,
+                    "n": n,
                     "n_eq": n_eq,
                     "n_over_n0": n_ratio,
                     "n_over_neq": n / n_eq,
                     "e_over_e0": e_ratio,
+                    "T_EM_ratio": T_EM / self.electron.temperature,
+                    "n_eff": n_eff,
                 }
             )
             line = format_step_line(
@@ -258,7 +440,8 @@ class NeffNoMixingExperiment(BaseExperiment):
                 dE=(last["dE"][0] if last.get("dE") is not None else None),
                 cfl=last.get("cfl"),
                 err=last.get("err"),
-                extra=f"n/n_eq={n / n_eq:.3f}",
+                extra=f"n/n_eq={n / n_eq:.3f} T_EM/T0={T_EM / self.electron.temperature:.4f} "
+                f"N_eff={n_eff:.4f}",
             )
             log_step_events(LOGGER, line, last, tol=tol)
             _log_debug_step(LOGGER, last)
@@ -275,6 +458,7 @@ class NeffNoMixingExperiment(BaseExperiment):
             counts["resamples"] += retries.resample
             counts["jumps"] += events.jump
             counts["pin_skips"] += events.pin_skip
+            counts["floor_commits"] += events.floor
             audit_since = StepEvents(*(a + b for a, b in zip(audit_since, events, strict=True)))
             if monitor is not None and monitor.log_stride > 0 and monitor.step > 0:
                 if monitor.step % monitor.log_stride == 0 and monitor.step != audited_step:
@@ -286,58 +470,149 @@ class NeffNoMixingExperiment(BaseExperiment):
         if monitor is not None and monitor.step > 0 and monitor.step != audited_step:
             LOGGER.info(monitor.audit_line(logx_new, n_ratio, e_ratio, dict(audit_since._asdict())))
         if monitor is not None:
-            monitor.summary()
+            try:  # a telemetry printer must never destroy run output (state save runs after this)
+                monitor.summary()
+            except Exception:
+                LOGGER.exception("conservation telemetry summary failed; continuing to save/plots")
         LOGGER.info(
             f"Finished marching {len(self.march_logx)} steps "
             f"(healthy={counts['healthy']} noop={counts['noop']} stall-held={counts['stall_held']} "
-            f"resamples={counts['resamples']} jumps={counts['jumps']} pin-skips={counts['pin_skips']})"
+            f"resamples={counts['resamples']} jumps={counts['jumps']} pin-skips={counts['pin_skips']} "
+            f"floor-commits={counts['floor_commits']})"
         )
+        _committed = counts["healthy"] + counts["noop"]
+        if _committed and counts["floor_commits"] / _committed > 0.5:
+            LOGGER.warning(
+                f"{counts['floor_commits']}/{_committed} committed steps were FLOOR-COMMITs "
+                "(accepted despite err>tol): the march completed by tolerance relaxation, not "
+                "convergence -- treat per-species accuracy with care."
+            )
+        if self.march_neff:
+            expected = "~3.044" if self.bath.em_coupling else "3.0 exactly"
+            LOGGER.info(
+                f"Final: N_eff={self.march_neff[-1]:.4f} (expected {expected}); "
+                f"T_EM/T0={self.march_T_EM_ratio[-1]:.5f} (expected {T_EM_ASYMPTOTE:.5f})"
+            )
+        if self._em_closure_on and self.em_closure:
+            LOGGER.info(
+                f"Closure telemetry: |EM-solve drift|_max={max(abs(c) for c in self.em_closure):.3e}; "
+                f"Q_fitted-Q (final)={self.q_leak[-1]:.3e} (neutrino energy leak; ~0 in Run B)"
+            )
 
     def _init_metrics(self):
         from beans.natgrad import NaturalGradientOptimizer
 
         if self.cfg.training.mode == "natgrad":
-            train_keys = ["step_scale", *NaturalGradientOptimizer.DIAGNOSTIC_KEYS]
+            available = {"step_scale", *NaturalGradientOptimizer.DIAGNOSTIC_KEYS}
+            # pretraining.pdf page order: descent health, step length, solver conditioning, niche last
+            order = [
+                "step_scale",
+                "metric_norm_sq",
+                "sigma_max",
+                "sigma_min",
+                "rank",
+                "n_truncated",
+                "scale",
+                "cap_active",
+            ]
+            train_keys = [k for k in order if k in available]
+            train_keys += [k for k in available if k not in order]  # any new key falls through last
         else:
             train_keys = []
         return {k: [] for k in train_keys}
 
     @torch.no_grad()
     def evaluate(self):
-        # walk x and record n(x)/n_eq(x) plus a collision diagnostic |C/H| per x
+        # walk x and build the xdependence feature curves: neutrino moments + (T,mu) fit (phi4's
+        # xdependence_point), the EM/N_eff observables recomputed off the restored states (the
+        # trajectory snapshots [neutrino, electron] and the photon shares the electron's T
+        # parameter, so restore_nearest restores T_EM too), and the MC collision breakdown
+        # (total + per-process).
         if not getattr(self, "trajectory", None) or not self.trajectory.logxs:
             LOGGER.info("No trajectory recorded (training disabled?); nothing to evaluate")
             return
         neutrino = self.particles[0]
+        m = self.cfg.model
         x_points = self.cfg.evaluation.x_points
         logxs = sorted(math.log(float(x)) for x in x_points) if x_points else self.trajectory.logxs
         Ns, nsamples = self.cfg.training.batchsize, self.cfg.evaluation.nsamples
+        proc_labels = {
+            repr(p): PROC_LABELS_BY_CLASS.get(type(p).__name__, repr(p))
+            for p in self.bath.process_list_by_particle[self.neutrino_ip]
+        }
 
-        self.eval_x, self.eval_n, self.eval_n_eq = [], [], []
-        self.eval_coll, self.eval_coll_std = [], []
-        LOGGER.info("Evaluation walk (x, n, n_eq, n/n_eq, |C/H|):")
+        self.eval_x, feats = [], {}
+        self.eval_T_ref_ratio = []
+        LOGGER.info("Evaluation walk (x, n/n_eq, T_EM/T0, N_eff, |C/H|):")
         for logx in logxs:
             self.trajectory.restore_nearest(logx, self.rho0)
             x = math.exp(logx)
             self.electron.set_logx(logx)
             self.electron.prepare(self.rho0)
-            n = neutrino.get_number_density().mean().item()
-            n_eq = neutrino.equilibrium_partner.get_number_density().mean().item()
+            self.photon.set_logx(logx)
+            self.photon.prepare(self.rho0)
+            point = xdependence_point(
+                neutrino, self.val_grid, n_start=self.n_start, e_start=self.e_start
+            )
+            point.pop("m_over_T")  # massless neutrino: identically 0, drop the page
+            T_EM = float(self.electron.get_temperature().reshape(-1)[0])
+            rho_gamma = float(self.photon.get_energy_density().mean())
+            n_eff = neff_from_densities(point["energy_density"], T_EM, rho_gamma=rho_gamma)
+            point.update(
+                {
+                    "n_eff": n_eff,
+                    "T_EM_ratio": T_EM / self.electron.temperature,
+                    "T_EM": T_EM,  # absolute; overlays the fitted T_nu page (decoupling picture)
+                    "rho_gamma": rho_gamma,
+                }
+            )
+            if not self.bath.em_coupling:  # entropy reference only valid with the coupling OFF
+                self.eval_T_ref_ratio.append(
+                    em_temperature_entropy(
+                        logx,
+                        logx0=self.logx0,
+                        me=m.me,
+                        mass0=m.electron.mass0,
+                        dofs_e=m.electron.dofs,
+                        n_dist=self.cfg.electron_particle.n_dist,
+                        num_laggauss=self.cfg.electron_particle.num_laggauss,
+                        electron=self._ref_electron,
+                    )
+                    / self.electron.temperature
+                )
             # re-prepare both at B=Ns for the collision
             neutrino.prepare(self.rho0.expand(Ns, -1))
             self.electron.prepare(self.rho0.expand(Ns, -1))
             y_s = broadcast_(neutrino.sample(1)[0].reshape(-1).detach())  # shared across ranks
-            step = self.bath.get_collision_step_term(y_s, nsamples, ip=self.neutrino_ip)
-            coll, coll_std = step.c_over_h.abs().mean().item(), step.std.mean().item()
-            self.eval_x.append(x)
-            self.eval_n.append(n)
-            self.eval_n_eq.append(n_eq)
-            self.eval_coll.append(coll)
-            self.eval_coll_std.append(coll_std)
-            LOGGER.info(
-                f"  x={x:.3e}  n={n:.4e}  n_eq={n_eq:.4e}  n/n_eq={n / n_eq:6.3f}  "
-                f"|C/H|={coll:.2e} +/- {coll_std:.2e}"
+            bd, per = self.bath.get_collision_breakdown(
+                y_s, nsamples, ip=self.neutrino_ip, by_process=True
             )
+            self.eval_x.append(x)
+            for k, v in point.items():
+                record_feature(feats, k, v)
+            collision_breakdown_features(
+                feats, bd, per_process=per if len(per) > 1 else None, labels=proc_labels
+            )
+            LOGGER.info(
+                f"  x={x:.3e}  n/n_eq={point['n_over_n_eq']:6.3f}  "
+                f"T_EM/T0={point['T_EM_ratio']:.4f}  N_eff={n_eff:.4f}  "
+                f"|C/H|={bd.net.abs().mean().item():.2e} +/- {bd.net_std.mean().item():.2e}"
+            )
+        self.xdependence = feats
+
+    @torch.no_grad()
+    def _eval_setpoints(self):
+        # learned-vs-equilibrium neutrino distribution (+ Phi fits) at each x setpoint, keyed by x
+        if not getattr(self, "trajectory", None) or not self.trajectory.logxs:
+            return {}
+        z = get_z_test(self.cfg.evaluation.grid_size).to(self.device)
+        neutrino = self.particles[0]
+        out = {}
+        for logx in setpoint_logxs(self.cfg, self.trajectory):
+            self.trajectory.restore_nearest(logx, self.rho0)
+            out[math.exp(logx)] = setpoint_vals(neutrino, z)
+        self.trajectory.restore_nearest(self.logx0, self.rho0)  # leave it at the boundary
+        return out
 
     @torch.no_grad()
     def _y2f_snapshots(self, n_snap=5):
@@ -368,16 +643,22 @@ class NeffNoMixingExperiment(BaseExperiment):
             train_lr=self.train_lr,
             train_metrics=self.train_metrics,
             march_logx=self.march_logx,
-            march_n=[s["n"] for s in self.march_steps],
-            march_n_eq=[s["n_eq"] for s in self.march_steps],
-            march_fres=[s["fres"] for s in self.march_steps],
-            march_iters=[s["iters"] for s in self.march_steps],
-            march_converged=[s["converged"] for s in self.march_steps],
+            march_history=self.march_history,
+            monitor_history=self.monitor.history() if self.monitor else None,
+            march_steps=self.march_steps,
+            setpoints=self._eval_setpoints(),
             eval_x=self.eval_x,
-            eval_n=self.eval_n,
-            eval_n_eq=self.eval_n_eq,
-            eval_coll=self.eval_coll,
-            eval_coll_std=self.eval_coll_std,
+            xdependence=self.xdependence,
+            eval_T_ref_ratio=self.eval_T_ref_ratio,
             y2f_snapshots=self._y2f_snapshots(),
+            em_logx=self.em_logx,
+            march_T_EM_ratio=self.march_T_EM_ratio,
+            march_T_ref=self.march_T_ref,
+            march_neff=self.march_neff,
+            em_coupling=self.bath.em_coupling,
+            em_closure=self.em_closure,
+            em_closure_logx=self.em_closure_logx,
+            q_leak=self.q_leak,
+            T0=self.electron.temperature,
         )
         plotter(self.cfg, plot_path, plot_dict)

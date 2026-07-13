@@ -123,7 +123,7 @@ def test_weighting_applied_once(solver, dense_op):
 
 @pytest.mark.parametrize("solver", _solvers())
 def test_w_grad_none_is_identical(solver, dense_op):
-    """w_grad=None (the default cap_mode=gradient path) is byte-identical to omitting it."""
+    """w_grad=None (metric and gradient share `weights`) is byte-identical to omitting it."""
     torch.manual_seed(3)
     J, r, w = torch.randn(9, 4), torch.randn(9), torch.rand(9) + 0.5
     base = solver.solve(dense_op(J), r, weights=w)
@@ -134,13 +134,13 @@ def test_w_grad_none_is_identical(solver, dense_op):
 @pytest.mark.parametrize("solver", _solvers())
 def test_w_grad_split_solves_metric_gradient_normal_equations(solver, dense_op):
     """Full-rank J: solving with metric `weights` and residual `w_grad` gives dtheta satisfying the
-    split normal equations (J^T diag(weights) J) dtheta = -J^T diag(w_grad) r -- the cap-metric fixed
-    point uses the pure-Fisher gradient (w_grad) while conditioning on the capped metric (weights)."""
+    split normal equations (J^T diag(weights) J) dtheta = -J^T diag(w_grad) r -- a generic capability
+    to condition on one metric while taking the gradient under another weighting."""
     torch.manual_seed(4)
     J = torch.randn(10, 4)
     r = torch.randn(10)
-    w = torch.rand(10) + 0.5  # metric (e.g. capped)
-    wg = torch.rand(10) + 0.5  # gradient (e.g. pure Fisher), independent of w
+    w = torch.rand(10) + 0.5  # metric
+    wg = torch.rand(10) + 0.5  # gradient weighting, independent of w
     dtheta = solver.solve(dense_op(J), r, weights=w, w_grad=wg)
     lhs = J.T @ (w * (J @ dtheta))
     rhs = -(J.T @ (wg * r))

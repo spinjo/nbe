@@ -71,6 +71,12 @@ class _DirectParams(Module):
         self.generator_params[0] += delta
 
 
+class DegenerateProposalError(RuntimeError):
+    """Rejection sampling could not fill some rows because the proposal collapsed (NaN/degenerate
+    params, ~0 acceptance). Distinct from a generic RuntimeError so the march can treat it as an
+    un-steppable state (graceful MARCH INCOMPLETE) rather than a code bug that must crash."""
+
+
 def _rejection_sample(nsamples, propose, max_rounds=200):
     samples, accept = propose()
     batchsize = samples.shape[0]
@@ -90,7 +96,7 @@ def _rejection_sample(nsamples, propose, max_rounds=200):
         samples, accept = propose()
     else:
         stuck = (counts < nsamples).nonzero(as_tuple=True)[0].tolist()
-        raise RuntimeError(
+        raise DegenerateProposalError(
             f"_rejection_sample: {len(stuck)}/{batchsize} rows still short of {nsamples} samples "
             f"after {max_rounds} rounds (rows {stuck[:10]}{'...' if len(stuck) > 10 else ''}); "
             "acceptance probability is ~0 for these rows -- likely NaN/degenerate proposal params."
@@ -678,8 +684,16 @@ class EquilibriumParticle(AbstractParticle):
         if self.learnable:
             out_channels = 2 if learn_chemical_potential else 1
             if num_rho == 0:
-                self.net = _DirectParams(out_channels, init_scale=0.0)
-                self.net.learn_eta = True
+                if isinstance(
+                    net, Module
+                ):  # share an existing T DOF (e.g. photon -> electron's net)
+                    assert net.generator_params.shape[-1] == out_channels, (
+                        "shared net's parameter width must match this particle's (T[, mu]) channels"
+                    )
+                    self.net = net
+                else:
+                    self.net = _DirectParams(out_channels, init_scale=0.0)
+                    self.net.learn_eta = True
             else:
                 assert net is not None, "learnable EquilibriumParticle with num_rho>0 needs a net"
                 self.net = net(in_channels=num_rho, out_channels=out_channels)

@@ -21,7 +21,7 @@ class _Cfg(dict):
         try:
             return self[key]
         except KeyError:
-            raise AttributeError(key)
+            raise AttributeError(key) from None
 
 
 def _ev(**kw):
@@ -182,6 +182,29 @@ def test_consecutive_holds_exhaust_max_holds_and_stop_gracefully():
     assert held == 3  # max_holds+1 held yields, then the generator returns
 
 
+def test_degenerate_proposal_stops_gracefully():
+    # A DegenerateProposalError from the sampler mid-step is un-steppable (resampling can't help);
+    # the march stops gracefully after the already-committed slots instead of crashing the run.
+    from beans.particle import DegenerateProposalError
+
+    class _RaisingStepper(FakeStepper):
+        def run_step(self, logx, logx_new, **kw):
+            if self.calls == 0:
+                self.calls += 1
+                return _rec(True, "healthy")  # first slot commits
+            raise DegenerateProposalError("acceptance ~0")  # second slot: proposal collapsed
+
+    stepper = _RaisingStepper([])
+    controller = FakeFixedController(dlogx=0.4)
+    trajectory = FakeTrajectory()
+    march = run_march(
+        stepper, controller, trajectory, _ev(), logx0=0.0, logx_max=1.0, rho0=None, monitor=None
+    )
+    yields = list(march)  # must not raise
+    assert len(yields) == 1  # only the committed slot; the degenerate slot ends the generator
+    assert yields[0][2]["flag"] == "healthy"
+
+
 def test_fixed_control_exhausts_retries_and_holds():
     stepper = FakeStepper([_rec(False, "cap", reason="max-iters") for _ in range(5)])
     controller = FakeFixedController(dlogx=1.0)
@@ -250,7 +273,10 @@ def test_sel_accounting_commit_case():
     rejected = {"inj_n": 1.0, "inj_n_se": 0.1, "inj_E": 2.0, "inj_E_se": 0.2}
     final = {"inj_n": 0.5, "inj_n_se": 0.05, "inj_E": 1.0, "inj_E_se": 0.1}
     stepper = FakeStepper(
-        [_rec(False, "stall", reason="diverged", telemetry=rejected), _rec(True, "healthy", telemetry=final)]
+        [
+            _rec(False, "stall", reason="diverged", telemetry=rejected),
+            _rec(True, "healthy", telemetry=final),
+        ]
     )
     controller = FakeFixedController(dlogx=1.0)
     monitor = FakeMonitor()
@@ -265,13 +291,15 @@ def test_sel_accounting_commit_case():
 
 def test_sel_accounting_hold_case():
     rejected = {"inj_n": 1.0, "inj_n_se": 0.1, "inj_E": 2.0, "inj_E_se": 0.2}
-    stepper = FakeStepper([_rec(False, "cap", reason="max-iters", telemetry=rejected) for _ in range(2)])
+    stepper = FakeStepper(
+        [_rec(False, "cap", reason="max-iters", telemetry=rejected) for _ in range(2)]
+    )
     controller = FakeFixedController(dlogx=1.0)
     monitor = FakeMonitor()
     _yielded, _traj = _run_one_slot(stepper, controller, _ev(max_retries=1), monitor=monitor)
     # the mid-loop retried attempt AND the terminal held attempt both contribute (replacement = null)
     assert len(monitor.calls) == 2
-    for n_delta, n_se, E_delta, E_se, t in monitor.calls:
+    for n_delta, n_se, E_delta, E_se, _t in monitor.calls:
         assert n_delta == pytest.approx(1.0)
         assert n_se == pytest.approx(0.1)
         assert E_delta == pytest.approx(2.0)
@@ -346,7 +374,9 @@ def test_format_step_line_omits_none_fields_and_appends_extra():
         fres=0.9,
         extra="n/n_eq=0.500",
     )
-    assert line == "logx=1.234 dt=5 it=3 [noop/None] n/n0=1.00000 e/e0=1.00000 n/n_eq=0.500 fres=0.9"
+    assert (
+        line == "logx=1.234 dt=5 it=3 [noop/None] n/n0=1.00000 e/e0=1.00000 n/n_eq=0.500 fres=0.9"
+    )
     assert "dn=" not in line and "dE=" not in line and "cfl=" not in line
 
 

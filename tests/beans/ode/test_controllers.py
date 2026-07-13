@@ -27,6 +27,42 @@ def test_pi_grows_capped_when_error_below_tol():
     assert out == pytest.approx(0.2 * 1.5)
 
 
+def test_pi_never_grows_after_reject():
+    # A jump-held step carries a tiny (frozen-sector) err that would otherwise grow dt every retry ->
+    # the raw moment delta grows with it and the jump gate keeps firing (spiral). A non-converged step
+    # must never earn a larger dt, even with err << tol.
+    c = PIController(0.2, tol=1.0, dlogx_min=0.01, dlogx_max=0.5, rho_grow=1.5)
+    out = c.next_dlogx({"converged": False, "err": 1e-9})  # tiny err but rejected -> no growth
+    assert out <= 0.2 + 1e-12
+    # the converged twin with the same tiny err does grow (unchanged behaviour)
+    c2 = PIController(0.2, tol=1.0, dlogx_min=0.01, dlogx_max=0.5, rho_grow=1.5)
+    assert c2.next_dlogx({"converged": True, "err": 1e-9}) == pytest.approx(0.3)
+
+
+def test_pi_err_floor_collapses_subfloor_error():
+    # A converged step with err far below err_floor is controlled as if err == err_floor: the law
+    # cannot chase (nor whiplash on) sub-floor noise. tol == err_floor keeps the at-floor step
+    # unclamped (rho = beta), so the collapse is observable rather than masked by rho_grow.
+    floored = PIController(0.2, tol=1e-2, dlogx_min=0.01, dlogx_max=0.5, err_floor=1e-2)
+    ref = PIController(0.2, tol=1e-2, dlogx_min=0.01, dlogx_max=0.5, err_floor=1e-2)
+    raw = PIController(0.2, tol=1e-2, dlogx_min=0.01, dlogx_max=0.5)  # err_floor=0.0 default
+    out_floored = floored.next_dlogx({"converged": True, "err": 1e-8})
+    out_ref = ref.next_dlogx({"converged": True, "err": 1e-2})
+    out_raw = raw.next_dlogx({"converged": True, "err": 1e-8})
+    assert out_floored == pytest.approx(out_ref)  # 1e-8 treated exactly as the floor value
+    assert out_raw > out_floored  # unfloored chases the tiny err and grows harder
+
+
+def test_pi_err_floor_zero_is_noop():
+    # default err_floor=0.0 leaves every existing trajectory byte-identical (incl. the kP ratio term
+    # across a decade-spanning err pair)
+    seq = [{"converged": True, "err": 1e-3}, {"converged": True, "err": 1e-9}]
+    a = PIController(0.2, tol=1.0, dlogx_min=0.01, dlogx_max=0.5)
+    b = PIController(0.2, tol=1.0, dlogx_min=0.01, dlogx_max=0.5, err_floor=0.0)
+    for s in seq:
+        assert a.next_dlogx(dict(s)) == pytest.approx(b.next_dlogx(dict(s)))
+
+
 def test_pi_clamps_at_floor():
     c = PIController(0.05, tol=1e-3, dlogx_min=0.01, dlogx_max=0.5, dlogx_floor=0.04, rho_min=0.1)
     out = c.next_dlogx({"converged": False, "err": 1.0})  # wants to shrink hard, floored

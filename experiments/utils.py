@@ -13,6 +13,7 @@ from beans.ode import (
     ODEStepper,
     PIController,
 )
+from beans.particle import DegenerateProposalError
 from experiments.logger import LOGGER
 
 # Yielded per committed/held march slot. RetryCounts.resample includes jump-caused resamples
@@ -22,6 +23,15 @@ RetryCounts = collections.namedtuple("RetryCounts", ["shrink", "resample"])
 StepEvents = collections.namedtuple(
     "StepEvents", ["stall", "cap", "jump", "resample", "pin_skip", "floor"]
 )
+
+
+def bath_number_changing(bath):
+    """True if any marched collision changes total particle number (|idxs_in| != |idxs_out|, e.g.
+    2->3). Such a process has a NONZERO true number flux, so ConservationMonitor exempts
+    flux_n/inj_n/shadow_n from the one-sidedness alarm. Detected from the process list, not
+    per-experiment config."""
+    procs = getattr(bath, "process_list", None) or []
+    return any(len(getattr(p, "idxs_in", ())) != len(getattr(p, "idxs_out", ())) for p in procs)
 
 
 def make_scheme(cfg):
@@ -67,6 +77,7 @@ def make_controller(cfg, scheme):
             dlogx_min=ev.dlogx_min,
             dlogx_max=ev.dlogx_max,
             dlogx_floor=pi.get("dlogx_floor", None),
+            err_floor=pi.get("err_floor", 0.0),
             p=scheme.order,
             beta=pi.get("beta", 0.9),
             kI=pi.get("kI", 0.7),
@@ -102,6 +113,18 @@ def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, ip=None):
         raise ValueError(
             f"picard damping was removed; drop these keys from the config: {sorted(removed)}"
         )
+    # pure_commit was removed: an extra pure-weight step past the accept gate that destabilizes
+    # p41 and doesn't recover 2->3 accuracy.
+    if "pure_commit" in c:
+        raise ValueError("collision.pure_commit was removed; drop it from the config")
+    # Robust share-cap removed: it biases the low-q number flux LOW (fatal on 2->3, exactly
+    # unbiased only on conserved moments). GN weights are pure Fisher 1/(q*g); ESS is a
+    # diagnostic only.
+    for k in ("c_share", "cap_mode"):
+        if k in c:
+            raise ValueError(
+                f"collision.{k} was removed (share-cap deleted); drop it from the config"
+            )
     return ODEStepper(
         particles,
         bath,
@@ -117,10 +140,9 @@ def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, ip=None):
         eta_plateau=cfg.picard.get("eta_plateau", 0.05),
         patience=cfg.picard.get("patience", 3),
         div_factor=cfg.picard.get("div_factor", 5.0),
+        div_fres=cfg.picard.get("div_fres", 1.0),
         snr_min=cfg.picard.snr_min,
         weight_rel_floor=c.weight_rel_floor,
-        c_share=c.get("c_share", 1e-2),
-        cap_mode=c.get("cap_mode", "metric"),
         factor_number=cfg.training.get("factor_number", True),
         factor_temperature=cfg.training.get("factor_temperature", True),
         tol=tol,
@@ -202,9 +224,22 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0, mon
         rejected_tel = []  # (inj_n, inj_n_se, inj_E, inj_E_se) of every discarded attempt this slot
         while True:
             logx_new = min(logx + dlogx, logx_max)
-            last = stepper.run_step(
-                logx, logx_new, old_node=node, old_solution=old_solution, dlogx_prev=dlogx_prev
-            )
+            try:
+                last = stepper.run_step(
+                    logx, logx_new, old_node=node, old_solution=old_solution, dlogx_prev=dlogx_prev
+                )
+            except DegenerateProposalError as e:
+                # The proposal collapsed at this state -- resampling cannot recover it (the sampler
+                # already exhausted its own rounds). Same contract as the stuck-march exit: stop
+                # gracefully so the caller saves the partial trajectory committed up to logx.
+                LOGGER.warning(
+                    f"MARCH INCOMPLETE: degenerate proposal at logx={logx:.4f} ({e}); stopping and "
+                    f"saving the partial trajectory."
+                )
+                LOGGER.info(
+                    f"[event] march incomplete (degenerate proposal at logx={logx:.4f}) hit=1"
+                )
+                return
             if last["converged"]:
                 break
             reason = last.get("reason")
@@ -279,6 +314,11 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0, mon
                 node = last["node"]
             if last.get("solution_carry") is not None:  # BDF2: g_n becomes next step's g_{n-1}
                 old_solution = last["solution_carry"]
+            em_commit = getattr(getattr(stepper, "bath", None), "em_commit", None)
+            if (
+                em_commit is not None
+            ):  # neff: advance the EM rho_EM history in lockstep (BDF2 balance)
+                em_commit()
         last["rolled_back"] = rolled_back  # let the caller log commit-at-floor vs held distinctly
 
         if monitor is not None and rejected_tel:
@@ -372,17 +412,41 @@ def format_step_line(
     return " ".join(parts)
 
 
+def _jump_gate_summary(last):
+    """Terse rendering of the moment-jump gate's decision for a HELD-on-jump line: the culprit
+    channel and its scale (MAD-outlier vs history) + share (single-draw dominance). Empty string
+    when no jump_diag or no culprit. Lets a freeze-out livelock be diagnosed from the log (is the
+    gate firing on `scale` or the `share` branch?) without an extra probe run."""
+    diag = last.get("jump_diag")
+    culprit = diag.get("culprit") if diag else None
+    if not culprit:
+        return ""
+    moment, _, who = culprit.partition("_")  # "n"/"E" and "0".."joint"
+    if who == "joint":
+        sc, sh = diag.get(f"scale_{moment}_joint"), diag.get(f"share_{moment}_joint")
+    else:
+        sc_l, sh_l = diag.get(f"scale_{moment}"), diag.get(f"share_{moment}")
+        idx = int(who)
+        sc = sc_l[idx] if sc_l and idx < len(sc_l) else None
+        sh = sh_l[idx] if sh_l and idx < len(sh_l) else None
+    sc_s = f"{sc:.1f}" if sc is not None else "n/a"
+    sh_s = f"{sh:.2f}" if sh is not None else "n/a"
+    return f" jump={culprit} sc={sc_s} sh={sh_s}"
+
+
 def log_step_events(logger, line, last, *, tol=None):
     """ACTION suffix + level for one committed/held step's already-built line: a clean commit logs
     the plain line at INFO; a held step (last["rolled_back"]) logs `-- HELD [flag/reason]` at
     WARNING; a floor-commit (accepted despite missing the pi err tol) logs `-- FLOOR-COMMIT
-    [flag/reason]` at INFO. Also emits the species-0 pin-skip WARNING when eta_diag['skipped'] is
+    [flag/reason]` at INFO. A jump-caused hold also appends the gate's culprit + scale/share (see
+    _jump_gate_summary). Also emits the species-0 pin-skip WARNING when eta_diag['skipped'] is
     truthy -- species-0-only, since eta_diag carries no per-species breakdown."""
     flag, reason = last.get("flag"), last.get("reason")
     if last["converged"]:
         logger.info(line)
     elif last.get("rolled_back"):
-        logger.warning(f"{line} -- HELD [{flag}/{reason}]")
+        jump = _jump_gate_summary(last) if reason == "jump" else ""
+        logger.warning(f"{line} -- HELD [{flag}/{reason}]{jump}")
     else:
         err = last.get("err")
         suffix = f" err={err:.2g}>tol={tol:.2g}" if (err is not None and tol is not None) else ""

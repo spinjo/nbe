@@ -18,6 +18,7 @@ def _equi_moments(mass, T, mu, nlag):
     mst = torch.tensor([[mass]], dtype=torch.float64)
     return p, p._get_equi_moments(temperature=Tt, chemical_potential=mut, mass=mst)
 
+
 GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_laggauss=32)
 TINY_MLP = partial(MLP, hidden_channels=8, hidden_layers=2, activation="tanh")
 
