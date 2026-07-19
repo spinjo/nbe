@@ -33,6 +33,24 @@ class CollisionStepTerm:
     step_term: torch.Tensor  # y^2 * (C/H)(y_s)
     std: torch.Tensor
     c_over_h: torch.Tensor  # C/H = df/dlogx
+    kappa: torch.Tensor = (
+        None  # (Gamma_-/H) d/df-style specific relaxation rate = -d(C/H)/df at the observed leg,
+        # >=0; the diagonal Jacobian for the semi-implicit (Patankar) solve. Unweighted (a rate on f).
+    )
+
+    @staticmethod
+    def cat(terms):
+        """Concatenate per-outer-sample step terms from independent outer batches into one
+        (pool*Ns,) term; a single chunk returns unchanged. kappa stays None if any chunk's is None."""
+        if len(terms) == 1:
+            return terms[0]
+        kappa = None if terms[0].kappa is None else torch.cat([t.kappa for t in terms])
+        return CollisionStepTerm(
+            step_term=torch.cat([t.step_term for t in terms]),
+            std=torch.cat([t.std for t in terms]),
+            c_over_h=torch.cat([t.c_over_h for t in terms]),
+            kappa=kappa,
+        )
 
 
 @dataclass(frozen=True)
@@ -64,9 +82,9 @@ class Bath:
         self.mass0 = mass0
 
         # optional MadNIS importance-sampling flow; off unless enabled
-        self.madnis_cfg = madnis if (madnis and madnis.get("enabled", False)) else None
+        self.madnis_cfg = madnis if (madnis and madnis.enabled) else None
         if self.madnis_cfg is not None:
-            loss = self.madnis_cfg.get("loss", "variance")
+            loss = self.madnis_cfg.loss
             assert loss in ("variance", "kl"), (
                 f"collision.madnis.loss must be variance|kl, got {loss}"
             )
@@ -195,41 +213,63 @@ class Bath:
     def get_collision_step_term(self, y1, nsamples, ip=0, accumulate=1):
         """Per-outer-sample step term y^2*(C/H) and its MC std, for particle `ip`.
 
-        y1 (Ns,)/(Ns,1) is the fixed outer momentum; inner MC over nsamples. REQUIRES particles
-        prepared at batch B=Ns. C/H = integrand/(2E)/H from H*df/dlogx = integrand/(2E); fitting
-        y^2*f makes the y^2 the entire density conversion. Under multi-GPU the inner MC is split over
-        ranks (data parallel); y1 must be identical across ranks (broadcast by the stepper).
+        y1 (Ns,)/(Ns,1) is the fixed outer momentum; inner MC over nsamples. Requires particles
+        prepared at batch B=Ns. Multi-GPU splits the inner MC across ranks; y1 must match across ranks.
 
-        `accumulate` (>=1) draws that many independent inner-MC chunks and reduces the pooled list
-        once: equivalent to a single nsamples*accumulate draw (std ~1/sqrt(accumulate)). Cuts the
-        collision noise that roughens the stepped n(x) without inflating the outer batch."""
+        `accumulate` (>=1) draws that many independent inner-MC chunks and pools them once,
+        equivalent to a single nsamples*accumulate draw (std ~1/sqrt(accumulate))."""
         y1 = y1.reshape(-1, 1)  # (Ns, 1)
         self._ensure_madnis(y1.device)
         E1 = self.particles[ip].get_energy(y1)
         H = self.get_hubble().reshape(-1, 1)  # global per outer sample
         n_local = self._split_nsamples(nsamples)
 
-        def chunk():  # one independent inner-MC draw -> per-inner-sample C/H estimator (Ns, n_local)
+        def chunk():  # one inner-MC draw -> per-inner-sample (net, kappa) C/H estimators (Ns, n_local)
             integrand = 0.0
+            kappa = 0.0
             for proc in self.process_list_by_particle[ip]:
-                proc.collision_contribution(n_local, y1=y1, breakdown=False)
-                integrand = integrand + proc.results["integrand"]  # amp * Lambda * det
-            return integrand / (2 * E1) / H
+                proc.collision_contribution(n_local, y1=y1, breakdown=False, with_kappa=True)
+                integrand = integrand + proc.results["integrand"]  # amp * Lambda * det (net)
+                kappa = (
+                    kappa + proc.results["integrand_kappa"]
+                )  # amp * (-d net/df1) * det (>=0 at equilib)
+            return integrand / (2 * E1) / H, kappa / (2 * E1) / H
 
         if accumulate == 1:
-            c_over_h, std = self._reduce_mc(chunk())
+            net_ch, kappa_ch = chunk()
+            c_over_h, std = self._reduce_mc(net_ch)
+            kappa_over_h = kappa_ch.mean(
+                dim=-1
+            )  # relaxation rate: affects iteration only, mean is enough
         else:
-            # fold chunks via Chan et al.'s stable parallel-variance combination instead of
-            # concatenating every raw chunk first -- bounds memory to a single chunk regardless of
-            # how large `accumulate` grows (see get_collision_breakdown, same pattern).
-            stats = None
+            # fold chunks via Chan et al.'s parallel-variance combination -- bounds memory to one
+            # chunk regardless of `accumulate` (see get_collision_breakdown, same pattern).
+            stats, kappas = None, []
             for _ in range(accumulate):
-                new_stats = self._chunk_stats(chunk())
+                net_ch, kappa_ch = chunk()
+                new_stats = self._chunk_stats(net_ch)
                 stats = new_stats if stats is None else self._combine_stats(stats, new_stats)
+                kappas.append(kappa_ch.mean(dim=-1))
             c_over_h, std = self._reduce_mc_stats(*stats)
+            kappa_over_h = torch.stack(kappas).mean(dim=0)
 
         y2 = y1.squeeze(-1) ** 2
-        return CollisionStepTerm(step_term=y2 * c_over_h, std=y2 * std, c_over_h=c_over_h)
+        # g_p-weight y^2*E1^(p-1): p=1 (default) is the byte-identical y^2-only fast path; p=0/2 fold
+        # in the particle's own e_power (see AbstractParticle.g_weight).
+        e_power = self.particles[ip].e_power
+        if e_power == 1:
+            weight = y2
+        else:
+            E1_flat = E1.reshape(-1).clamp(min=self.tiny)
+            weight = y2 / E1_flat if e_power == 0 else y2 * E1_flat
+        # kappa is a rate on f, so (unlike step_term) it carries NO g_p weight -- the weight cancels
+        # in d(step_term)/d(g). Clamped >=0: negative (growth) directions fall back to explicit-in-f.
+        return CollisionStepTerm(
+            step_term=weight * c_over_h,
+            std=weight * std,
+            c_over_h=c_over_h,
+            kappa=kappa_over_h.clamp(min=0.0),
+        )
 
     @staticmethod
     def _pareto_k(flat: torch.Tensor, tail_frac: float = 0.2):
@@ -268,15 +308,12 @@ class Bath:
     @torch.no_grad()  # detached data; also keeps madspace off the autograd tape
     def get_collision_breakdown(self, y1, nsamples, ip=0, accumulate=1, by_process=False):
         """Per-outer-sample gain/loss/net collision rates normalized by H, with MC std (diagnostic).
-        Same machinery + B=Ns requirement as get_collision_step_term. `accumulate` (>=1) draws that
-        many independent inner-MC chunks of nsamples each (gain/loss/net drawn jointly per chunk, so
-        their per-sample identity net=gain-loss is exact) and reduces the pooled list once --
-        equivalent to a single nsamples*accumulate draw. Lets a caller reach an arbitrarily large
-        effective sample count at a fixed per-chunk memory footprint (e.g. capped at the march's own
-        collision.nsamples budget, already known to fit).
+        Same machinery + B=Ns requirement as get_collision_step_term. `accumulate` (>=1) pools that
+        many independent inner-MC chunks (gain/loss/net drawn jointly, so net=gain-loss exactly),
+        equivalent to one nsamples*accumulate draw at fixed per-chunk memory.
 
-        `by_process` returns (total, {repr(proc): CollisionBreakdown}) instead -- the per-process
-        contribution sizes, from the same draws; the total stays identical to by_process=False."""
+        `by_process` returns (total, {repr(proc): CollisionBreakdown}) instead; total is identical
+        to by_process=False."""
         y1 = y1.reshape(-1, 1)  # (Ns, 1)
         self._ensure_madnis(y1.device)
         E1 = self.particles[ip].get_energy(y1)
@@ -310,9 +347,8 @@ class Bath:
             reduced_total = [self._reduce_mc(t) for t in total_raw]  # (net, gain, loss) w/ stds
             reduced_per = [[self._reduce_mc(t) for t in triple] for triple in per_raw]
         else:
-            # fold chunks via Chan et al.'s stable parallel-variance combination instead of
-            # concatenating every raw chunk first -- bounds memory to a single chunk regardless of
-            # how large `accumulate` grows.
+            # fold chunks via Chan et al.'s parallel-variance combination -- bounds memory to one
+            # chunk regardless of `accumulate`.
             total_stats = per_stats = None
             for _ in range(accumulate):
                 total_raw, per_raw = chunk()
@@ -366,7 +402,15 @@ class Task:
 
 
 class CollisionTerm(Task):
-    def __init__(self, idxs_in, idxs_out, particles, invariant_power=0.7, multiplicity=1.0):
+    def __init__(
+        self,
+        idxs_in,
+        idxs_out,
+        particles,
+        invariant_power=0.7,
+        multiplicity=1.0,
+        f_eval_floor=None,
+    ):
         super().__init__()
         self.particles = particles
 
@@ -379,6 +423,10 @@ class CollisionTerm(Task):
 
         self.tiny = self.particles[0].tiny
         self.eps = self.particles[0].eps
+        # momentum floor for the get_f evaluation in get_Lambda (distinct from tiny, the sqrt guard):
+        # reads f at its flat physical value instead of the g=y^2*f parametrization's |p|->0 spike.
+        # Defaults to eps (no-op); subclasses raise it where a soft final leg can reach |p|=0.
+        self.f_eval_floor = self.eps if f_eval_floor is None else f_eval_floor
 
         # n_out-body final state (n_in>2 needs no mapping: the extra incoming legs are free samples,
         # not phase-space-constrained); integration_order=[0..n_out-2] is always a valid t-propagator chain
@@ -417,9 +465,9 @@ class CollisionTerm(Task):
             input_dim=self._madnis_D,
             condition_dim=0,  # unconditioned
             prefix=f"flow{flow_index}_",
-            bin_count=cfg.get("bin_count", 10),
-            subnet_hidden_dim=cfg.get("subnet_hidden_dim", 32),
-            subnet_layers=cfg.get("subnet_layers", 3),
+            bin_count=cfg.bin_count,
+            subnet_hidden_dim=cfg.subnet_hidden_dim,
+            subnet_layers=cfg.subnet_layers,
             invert_spline=False,  # forward (sampling) is the cheap direction; inverse only in training
         )
         flow.initialize_globals(ctx)
@@ -428,15 +476,15 @@ class CollisionTerm(Task):
         # dedicated generator: training subsample draw stays off the global RNG stream
         self._rng = torch.Generator(device=device)
         # per-chunk (v, log q) stash for the training/score hook -- O(Ns*N*D) memory, so opt-in
-        self._cache_sample = cfg.get("cache_sample", False)
+        self._cache_sample = cfg.cache_sample
         n_params = sum(p.numel() for p in self._flow_fwd.parameters())
         LOGGER.info(f"MadNIS flow for {self!r}: D={self._madnis_D}, params={n_params}")
 
-        training_cfg = cfg.get("training", {})
-        if training_cfg.get("mode"):
-            self._flow_trainer = FlowTrainer(self, cfg.get("loss", "variance"), training_cfg)
+        training_cfg = cfg.training
+        if training_cfg.mode:
+            self._flow_trainer = FlowTrainer(self, cfg.loss, training_cfg)
 
-        init_seed = training_cfg.get("init_seed")
+        init_seed = training_cfg.init_seed
         if init_seed is not None:
             # seeded reinit of the (madspace-unseeded) hidden-layer weights for reproducibility;
             # zero-init output layers (std==0) keep identity-at-init.
@@ -469,18 +517,24 @@ class CollisionTerm(Task):
         nsamples = self.kwargs["nsamples"]
         return self.collision_contribution(nsamples, y1=y1)
 
-    def collision_contribution(self, nsamples, y1, breakdown=True, for_training=True):
+    def collision_contribution(
+        self, nsamples, y1, breakdown=True, for_training=True, with_kappa=False
+    ):
         # breakdown=False (the march step term) skips the gain/loss split -- only `integrand` is read
         # there; the pls/mns grids are needed solely by get_collision_breakdown (diagnostic/eval).
+        # with_kappa exposes the own-leg specific relaxation rate (semi-implicit/Patankar solve): one
+        # extra elementwise multiply of already-computed factors, no extra sampling/amplitude work.
         # for_training=False (diagnostic callers) must not arm the flow-trainer stash.
         p, det = self.sample_phase_space(nsamples, y1=y1, for_training=for_training)
 
-        Lambda, Lambda_pls, Lambda_mns = self.get_Lambda(p)
+        Lambda, Lambda_pls, Lambda_mns, kappa_Lambda = self.get_Lambda(p, with_kappa=with_kappa)
         amplitude, _ = self.get_amplitude(p)
         self.results = {"integrand": self.multiplicity * amplitude * Lambda * det}
         if breakdown:
             self.results["integrand_pls"] = self.multiplicity * amplitude * Lambda_pls * det
             self.results["integrand_mns"] = self.multiplicity * amplitude * Lambda_mns * det
+        if with_kappa:
+            self.results["integrand_kappa"] = self.multiplicity * amplitude * kappa_Lambda * det
 
         if for_training and self._train_stash is not None:
             v_sub, log_q_sub, idx, base_shape = self._train_stash
@@ -498,10 +552,9 @@ class CollisionTerm(Task):
             self._train_stash = (v_sub, log_q_sub, hat_w)
 
     def sample_phase_space(self, nsamples, y1, for_training=True):
-        # y1 is the given outer momentum (B, 1) broadcast over inner N; p_lab is (B, N, n_in+n_out, 4).
-        # i1 is the outer/observed leg; the remaining n_in-1 incoming legs are free samples
-        # (unconstrained) -- only the outgoing side is a phase-space-constrained (n_out-body, madspace)
-        # mapping.
+        # y1 is the outer momentum (B, 1) broadcast over inner N; p_lab is (B, N, n_in+n_out, 4).
+        # i1 is the observed leg; the remaining incoming legs are free samples (unconstrained) --
+        # only the outgoing side is a phase-space-constrained (n_out-body, madspace) mapping.
         i1, *i_rest = self.idxs_in
         idxs_out = self.idxs_out
         n_out = len(idxs_out)
@@ -619,9 +672,8 @@ class CollisionTerm(Task):
     @contextlib.contextmanager
     def narrowed_i_rest_particles(self):
         """Temporarily re-prepare each i_rest particle at a single-row slice of its rho. Every outer
-        batch row is the same control point (rho_s = rho0.expand(n, -1)), so per-outer prepared state
-        is constant across the batch; narrowing it to size 1 lets it broadcast against the trainer's
-        flat (n_train, D) subsample (whose leading dim is neither 1 nor Ns). Training path only."""
+        batch row is the same control point, so narrowing to size 1 lets prepared state broadcast
+        against the trainer's flat (n_train, D) subsample. Training path only."""
         idxs = sorted(set(self.idxs_in[1:]))
         saved = [(i, self.particles[i].rho) for i in idxs]
         for i, rho in saved:
@@ -649,12 +701,12 @@ class CollisionTerm(Task):
             log_q = log_q + self.particles[idx].get_log_prob(y_base) + ld_from_k
         return log_q  # angle & final dims are uniform-base -> contribute 0
 
-    def get_Lambda(self, p):
+    def get_Lambda(self, p, with_kappa=False):
         idxs = self.idxs_in + self.idxs_out
         n_in = len(self.idxs_in)
 
-        ys = p[..., 1:].square().sum(dim=-1).clamp(min=self.tiny).sqrt()
-        ys = ys.clamp(min=self.eps).unbind(dim=-1)
+        ys = p[..., 1:].square().sum(dim=-1).clamp(min=self.tiny).sqrt()  # tiny: sqrt guard
+        ys = ys.clamp(min=self.f_eval_floor).unbind(dim=-1)  # physical momentum floor for get_f
         fs = [self.particles[idx].get_f(y) for idx, y in zip(idxs, ys, strict=True)]
         f_in, f_out = fs[:n_in], fs[n_in:]
 
@@ -675,7 +727,16 @@ class CollisionTerm(Task):
         Lambda_mns = fold(f_in + blocked_out)  # loss
 
         Lambda = Lambda_pls - Lambda_mns  # = gain - loss = +df/dt
-        return Lambda, Lambda_pls, Lambda_mns
+        kappa_Lambda = None
+        if with_kappa:
+            # f1 enters the loss linearly and the gain only via its blocking factor (1+sign1*f1), so
+            # net is affine in f1 with kappa = -d(net)/df1 = loss/f1 - sign1*gain/(1+sign1*f1).
+            # Folded WITHOUT leg-1's own factor (no division -> tail-safe).
+            sign1 = self.particles[idxs[0]].sign
+            Lambda_mns_ex1 = fold(f_in[1:] + blocked_out)  # loss without own f1
+            Lambda_pls_ex1 = fold(f_out + blocked_in[1:])  # gain without own blocking (1+sign1*f1)
+            kappa_Lambda = Lambda_mns_ex1 - sign1 * Lambda_pls_ex1
+        return Lambda, Lambda_pls, Lambda_mns, kappa_Lambda
 
     def get_amplitude(self, p):
         raise NotImplementedError

@@ -1,9 +1,6 @@
-# Assembled natgrad solver: pseudo-inverse via a full SVD of J (Ns x Np).
-# Resolves the spectrum WITHOUT forming J^T J / J J^T, so it does not square the condition number
-# -- the most precise of the Ns-space solvers, at the cost of a full SVD (slowest, heaviest memory).
-# Still needs Tikhonov damping on a rank-deficient J: the default rcond otherwise faithfully inverts
-# the accurately-resolved near-null directions and injects noise. diag_shift set from the findings.
-#   run.py ... training=natgrad_assembled
+# Assembled solver: pseudo-inverse via a full SVD of J (Ns x Np) -- no J^T J / J J^T, so it doesn't
+# square the condition number. Most precise of the Ns-space solvers, at the cost of a full SVD
+# (slowest, heaviest memory); still needs Tikhonov damping on a rank-deficient J.
 defaults:
  - natgrad
  - _self_
@@ -11,5 +8,5 @@ defaults:
 natgrad:
  solver:
   name: assembled
-  diag_shift: 1e-5    # relative Tikhonov lambda = diag_shift * eval_max. No kappa^2 squaring, so it
-                      # tolerates a smaller shift than gram if you want more precision (down to ~1e-7)
+  diag_shift: 1e-5    # relative Tikhonov lambda = diag_shift * eval_max; no kappa^2 squaring, so it
+                      # tolerates a smaller shift than gram (down to ~1e-7)

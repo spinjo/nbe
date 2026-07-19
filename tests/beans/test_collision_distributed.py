@@ -5,7 +5,7 @@ import torch
 from beans.bath import Bath
 from beans.particle import LearnedParticle
 
-GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_laggauss=32)
+GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
 
 
 class _BareBath(Bath):

@@ -3,129 +3,45 @@ exp_name: best_2to2
 
 # BEST Fig 3: phi phi -> phi phi thermalization-in-a-box (H=0), sigmoid non-thermal IC.
 #   venv/bin/python run.py --config-name=best_2to2 exp_type=best_2to2 seed=0
+# Static box (H=0): the march has no logx clock; evolution.{dlogx,dlogx_min,...} mean dt, t_max is
+# best's own range field. Shared stepper defaults come from march.yaml.
 
 model:
  is_boson: true
  coupling: 1.0            # BEST examples/2to2m1.py: coupling=1.0, |M|^2=coupling^2 flat
  mass: 1.0
  mass0: 1.0
- temperature: 1.0         # a momentum unit here, not the gas temperature (see the plan's notation dict)
+ temperature: 1.0         # a momentum unit here, not the gas temperature
  dofs: 1
 
 bath:
  _target_: experiments.best.bath.Elastic2to2
  coupling: ${model.coupling}
- mP: 1.0                  # unused (StaticBox.get_hubble is pinned to 1, never reads mP/mass0)
+ mP: 1.0                  # unused (StaticBox.get_hubble is pinned to 1)
  mass0: ${model.mass0}
 
 training:
- batchsize: 1200          # Ns outer samples. Memory ~ batchsize*nsamples (confirmed empirically, equal
-                          # weight to either factor), so trading batchsize down for more nsamples looks
-                          # free in a single-step precision check -- but DON'T: a smaller outer batch
-                          # makes the GN fit itself noisier (fres ~3-6x higher at batchsize=600), and that
-                          # extra noise re-triggers the bdf2+pi dlogx floor-lock below just as badly as
-                          # low collision.nsamples does (confirmed: batchsize=600 with nsamples=2000,
-                          # accumulate=3 re-locks permanently by t~70, worse than this config's escape).
-                          # Keep batchsize here and spend the memory budget on collision.nsamples/
-                          # accumulate instead. Both B and collision.accumulate reduce the N-leak (MC
-                          # noise the integrator rectifies into the number zero mode); the E-leak is a
-                          # shape-fit projection neither B nor accumulate removes (see the conservation
-                          # telemetry, cfg.telemetry).
+ batchsize: 2000          # Ns outer samples; raising it lifts ESS on the heavy-tailed 2->2 flux and cuts the seed-fragile energy leak (unbiased)
+ accumulate_batchsize: 1      # single outer draw; fit/GN isn't memory-bound here, so widen batchsize directly instead of chunking
  validate_interval: 25
  es_patience: 8
  es_min_delta: 3e-2
 
-# t-evolution (H=0, no logx/Hubble). evolution.{dlogx,dlogx_min,dlogx_max,pi,...} are the generic
-# step-size fields build_stepper/make_controller/run_march expect verbatim; here they mean dt, not
-# dlog(m/T). t_max is best/'s own field (the march always starts at t=0).
 evolution:
  t_max: 1.0e5             # full range; results.pdf block 1 keeps the paper's [0, 2e4] Fig 3 window
  dlogx: 50.0              # fixed dt (~cfl <1% at the IC); ~2000 steps to t_max=1e5
- integrator: bdf2             # implicit + 2nd-order, A- AND L-stable (damps the stiff initial
-                              # transient CN would ring on). step_control=pi was tried at
-                              # collision.nsamples=2000/accumulate=3 (below) on the theory that raising
-                              # MC precision lets the PI controller escape its dlogx floor-lock -- a
-                              # short (t<=300-500) verification run seemed to confirm this, but a longer
-                              # re-check to t=5000 REFUTED it: dlogx pinned at dlogx_min=5 for essentially
-                              # the entire march (t=55 to t=302+, 50 consecutive floor-committed steps,
-                              # one lone dt=7 blip that immediately re-locked -- the earlier "reliably
-                              # escapes" claim was a misread of that blip on too short a window). At
-                              # dlogx=5 this is 10x SLOWER than the fixed dlogx=50 below, i.e. pi was a
-                              # regression, not a win. Reverted to FIXED step control until the root
-                              # cause (MC noise floor vs pi.tol at this nsamples/accumulate) is actually
-                              # fixed -- see best-precision-tuning-bdf2pi memory note for the correction.
- step_control: fixed
+ step_control: fixed      # bdf2+pi floor-locks dlogx at this MC precision (10x slower); fixed is faster
  dlogx_min: 5.0
  dlogx_max: 150.0
- shrink: 0.5
- max_retries: 4
- max_holds: 5              # consecutive held (rolled-back) slots before the march hard-fails
  cfl_guard: 0.05
- jump_guard:              # reject a step whose moment jump is dominated by one heavy-tailed MC draw -> resample, don't shrink
-  enabled: true
-  share: 0.5              # trigger: single-sample contribution share (heavy-tail MC draw), with an internal scale>3 floor
-  max_resamples: 2        # resample budget, separate from evolution.max_retries
- error_norm:
-  atol: 1e-6
-  rtol: 1e-3
-  c_mc: 2.0
- pi:
-  tol: 1.0
-  beta: 0.9
-  kI: 0.7
-  kP: 0.4
-  rho_min: 0.5
-  rho_grow: 1.5
-  dlogx_floor: null
-
-picard:
- max_iters: 30
- chi2_acc: 1.2
- eta_plateau: 0.05
- patience: 3
- div_factor: 5.0
- snr_min: 1.0
 
 collision:
- nsamples: 2000           # BEST uses neval=1e6 (Vegas); beans' MC inner-sample budget per outer point.
-                          # Raised 2x from the old default (1000): at 1000, bdf2+pi's embedded error is
-                          # noise-dominated and pi permanently floor-locks dlogx (confirmed); at 2000 +
-                          # accumulate=3 below it reliably escapes and grows dlogx past the floor.
- accumulate: 3            # effective 6000 inner samples (std ~1/sqrt(accumulate) tighter, no extra
-                          # outer-batch memory -- get_collision_step_term folds chunks via running
-                          # (mean, M2, count) stats, not concatenation, so this only costs wall-time).
- weight_rel_floor: 1e-4    # relative floor on the per-sample redchi2 std denominator (telemetry/accept)
- madnis:                   # optional MadNIS importance-sampling flow for the collision integral
-  enabled: false          # collision.madnis.enabled=true to switch on
-  bin_count: 10
-  subnet_hidden_dim: 32
-  subnet_layers: 3
-  loss: variance          # variance | kl
-  cache_sample: false     # stash (v, log q) per chunk for the score hook (O(Ns*N*D) memory)
-  training:
-   mode: gd                # gd (Adam, tested-working default) | natgrad | null (sampling only)
-   lr: 1e-3                # gd (Adam) step size; natgrad uses ~1.0 but is unstable on this objective
-   train_samples: 512      # per-update subsample of the (Ns*N) chunk
-   init_seed: null         # seed the (madspace-unseeded) hidden-layer reinit for reproducible runs
-   line_search: true       # natgrad only: backtrack on the true loss
-   solver:                 # natgrad only: Np~10^4 >> train_samples -- gram+diag_shift, not naive+rcond
-    name: gram
-    diag_shift: 1e-5
-    rcond: null
+ nsamples: 2000           # BEST uses neval=1e6 (Vegas); at 1000 the embedded error is noise-dominated
+ accumulate_nsamples: 3   # effective 6000 inner samples (std ~1/sqrt tighter, no extra per-chunk memory)
 
-# conservation telemetry: logs elastic invariants exactly 0 for 2->2 -- number/energy IS-fluxes +
-# CUSUM (M1), eta-ratio jackknife bias (M2), inner-MC Richardson (M3, strided), old-stage audit +
-# fresh-batch shadow (M4). See beans/ode/monitor.py.
-telemetry:
- enabled: true
- stride: 0                # >0: run the M3/M4 strided probes every Nth step (skips the extra forward)
- log_stride: 50           # >0: print a periodic conservation audit line every Nth committed step
-
-# pretrain quality gate at t=0: the march preserves this boundary condition, so refuse a bad sigmoid fit
+# pretrain quality gate at t=0: the march preserves this boundary condition
 pretrain:
  gate_tol: 5e-2           # relative L2(y^2 f, y^2 f0); the gamma mixture should fit the sigmoid easily
- gate_strict: true
- gate_retries: 2          # gate FAIL re-enters the equilibrium fit (fresh ES window) this many times
 
 particles:
  _target_: torch.nn.ModuleList
@@ -141,18 +57,14 @@ evaluation:
 
 defaults:
  - learnedparticle@particle0
+ - march
  - default
  - _self_
 
-# StaticParticle overrides LearnedParticle.set_logx to a no-op (mass_T=m/T stays pinned at 1; there is
-# no logx clock at H=0 -- see BEST_BENCHMARK_PLAN.md sec. 2). conc_floor=0.5 (concentration>=1.5) keeps
-# raw f(y) bounded as y->0 -- a blind spot of the y^2*f pretrain loss that 2->3+ soft final-state legs
-# DO probe (see beans/generator.py::GammaMixture). rate_floor=0.2 (as phi4_1_nlo.yaml) forbids
-# unphysically broad components: harmless for y^2*f (~0 in the tail) but they blow up the energy-
-# density moment (~y^3*f), which the 2->3/3->2 heavy-tailed collision MC can otherwise drive up.
+# StaticParticle: set_logx is a no-op (no logx clock at H=0). conc_floor=0.5 bounds f(y) as y->0
+# (blind spot of the y^2*f pretrain loss); rate_floor=0.2 forbids overly broad components that blow up the energy-density moment.
 particle0:
  _target_: experiments.best.particle.StaticParticle
- # unit_map: weibull  # opt-in unit-cube map for the madnis flow base (default exp)
  generator_kwargs:
   conc_floor: 0.5
   rate_floor: 0.2

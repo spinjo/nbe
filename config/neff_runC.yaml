@@ -1,0 +1,28 @@
+# Run C (fixed-background N_eff, step 2): + neutrino, processes=all, nu->EM coupling ON (PDF eq. 242).
+# Expected N_eff = 3.034 (collision-only, Escudero-Abenza 2020); finite-T QED EoS and neutrino mixing NOT modelled.
+#   venv/bin/python run.py --config-name=neff_runC exp_type=neff
+defaults:
+ - neff
+ - _self_
+
+exp_name: neff_runC
+
+model:
+ processes: all
+ background:
+  coupling: true             # subtract flux_E*rho_nu (current-iterate) in the T_EM solve
+  em_only: false
+
+evolution:
+ logx_min: -4.605            # x0 = 1e-2 (2012.02726 / FortEPiaNO x_in=0.01); starting before the |C/H|=1
+                            # decoupling crossing (x~0.1) captures the full e+- entropy transfer (N_eff=3.044 signal)
+ logx_max: 5.0               # x ~ 148; T_EM/T0 asymptotic by logx~4.4
+ step_control: pi            # embedded-error adaptive; the EM sector's error joins the WRMS signal
+ dlogx_max: 1.5              # ceiling; shrinks toward dlogx_min in the stiff start + annihilation
+
+electron_particle:
+ quadrature: adaptive        # per-step from the live m_e/T_EM: laguerre in the massless start -> hermite as
+ num_quad: 64            # m/T crosses 1 through annihilation (the sqrt(zeta) source branch)
+
+telemetry:
+ em_closure: true            # the real leak measurement: Q_fitted-Q (neutrino energy accuracy meter)

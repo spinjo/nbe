@@ -1,13 +1,21 @@
 exp_type: neff
 exp_name: neff_debug
 
+# Shared stepper/Picard/collision/telemetry/pretrain defaults live in march.yaml; this file keeps the
+# neff physics + its march overrides (softer dlogx_max, more holds, a control-signal err_floor).
+
 model:
- neutrino:
+ neutrino:                  # nu_e: CC+NC coupling (bath idx 1). dofs=2 (nu_e + nu-bar_e)
   is_boson: false
   mass: 0.0
   mass0: ${model.me}
-  dofs: 6                    # one effective flavor (3 nu x 2 for nu-bar); f is per-dof, dofs only
-                            # enters density conversions -> Hubble/rho_nu/coupling stay consistent
+  dofs: 2                    # f is per-dof; dofs only enters density conversions (Hubble/rho_nu/coupling)
+  temperature: 1.0
+ neutrino_x:                # nu_x = nu_mu + nu_tau: NC-only coupling (bath idx 2). dofs=4 (2 flavors x nu/nu-bar)
+  is_boson: false
+  mass: 0.0
+  mass0: ${model.me}
+  dofs: 4
   temperature: 1.0
  electron:
   is_boson: false
@@ -22,88 +30,51 @@ model:
   dofs: 2
   temperature: 1.0
  background:                # EM sector energy-balance solve
-  coupling: false           # nu->EM coupling term in the T_EM solve (used by Run C); off for now
-  solve_tol: 1e-12          # log-T bisection tolerance
+  coupling: false           # include the nu->EM energy flux Q in the T_EM source (Run C)
   em_only: false            # Run A: march T_EM alone (electron + photon), no neutrino
  me: 0.5110                 # electron mass (also mass0, the x-clock reference scale)
  GF: 1.1664e-11             # Fermi constant
+ sin2w: 0.231               # weak mixing angle (Escudero 2020 / PDG effective ~0.231); NC couplings scale with this
  mP: 1.221e22              # Planck mass
  processes: self
+ nu_self_same_flavour: true # nu nu self-interaction |M|^2 = 32 G_F^2 s^2 (B.11 same-flavour); false ->
+                            # the old 1/4-strength 8 G_F^2 s^2
 
 electron_particle:
- num_laggauss: 16           # EM-moment quadrature (separate from the collision MC); nl=16 keeps the
-                            # Gauss-Laguerre bias well below the ~1% N_eff signal. Raise to 64 for a
-                            # tighter asymptote.
+ num_quad: 32               # EM source-moment quadrature (separate from the collision MC); hermgauss
+                            # resolves the massive-electron source rho_e-3P_e=2m^2 eta_e spectrally
+ quadrature: hermgauss
 
 bath:
  _target_: experiments.neff.bath.NeffNoMixing
  me: ${model.me}
  GF: ${model.GF}
+ sin2w: ${model.sin2w}
  mP: ${model.mP}
  mass0: ${model.me}
  processes: ${model.processes}
- em_coupling: ${model.background.coupling}   # subtract flux_E*rho_nu in the T_EM solve (Run C)
- em_solve_tol: ${model.background.solve_tol}
+ em_coupling: ${model.background.coupling}   # include Q = sum_j drho_nu/dlogx in the T_EM source (Run C)
+ nu_self_same_flavour: ${model.nu_self_same_flavour}
 
 evolution:
- logx_min: -2.0
- logx_max: 0.0
- dlogx: 0.2
- integrator: bdf2           # default; L-stable, damps the stiff early transient. EM hook: bdf2 |
-                            # crank_nicolson | implicit_euler | explicit_euler (NOT ab2)
- step_control: pi         # pi (embedded-error adaptive; needs crank_nicolson, bdf2 or ab2) | fixed. When the
-                         # EM background is active, the EM sector's own BDF2 Milne error is folded into the
-                         # WRMS signal (stepper._fold_em_err) so T_EM is controlled at the neutrino level.
- dlogx_min: 0.02
- dlogx_max: 0.5
- shrink: 0.5              # retry: shrink dlogx on a rejected step
- max_retries: 4           # retry: max reject-and-retry attempts per step
- max_holds: 25             # consecutive held (rolled-back) slots before the march hard-fails
- jump_guard:              # reject a step whose moment jump is dominated by one heavy-tailed MC draw -> resample, don't shrink
-  enabled: true
-  share: 0.5              # trigger: single-sample contribution share (heavy-tail MC draw), with an internal scale>3 floor
-  max_resamples: 2        # resample budget, separate from evolution.max_retries
- error_norm:              # local-error scale sc = atol + rtol*|g| + c_mc*sigma_MC; also the reported fres
-  atol: 1e-6
-  rtol: 1e-3             # the physical accuracy knob
-  c_mc: 2.0
- pi:                      # embedded-error controller (used only when step_control=pi)
-  tol: 1.0               # normalized WRMS accept threshold
-  beta: 0.9
-  kI: 0.7
-  kP: 0.4
-  rho_min: 0.5
-  rho_grow: 1.5
-  dlogx_floor: null
+ logx_min: -2.0           # march start
+ logx_max: 0.0            # march end
+ dlogx_max: 0.5           # bdf2 is L-stable and tolerates a larger ceiling here
+ max_holds: 25
+ pi:
   err_floor: 1e-3          # floor the control signal: kills frozen-tail dt whiplash on sub-tol noise
-
-picard:
- max_iters: 30
- chi2_acc: 1.2            # accept at the MC noise floor when robust (median) reduced chi^2 <= this
- eta_plateau: 0.05        # min relative redchi2 improvement that counts as progress
- patience: 3             # iters without progress -> accept (healthy) at the expressivity-floor plateau
- div_factor: 5.0         # reject (stall) when redchi2 grows past this x its start -> dlogx too large
- snr_min: 1.0             # advisory: median |C/H|/std below which drift is sub-resolution
 
 collision:
  nsamples: 1000
- weight_rel_floor: 1e-4    # relative floor on the per-sample redchi2 std denominator (telemetry/accept)
 
 telemetry:
- enabled: true
- stride: 0                # >0: run the strided richardson/shadow probes every Nth step (extra forward)
- log_stride: 50           # >0: print a periodic conservation audit line every Nth committed step
- em_closure: false        # debug: accumulate the W/Q energy-balance closure integrals (Runs B/C)
-
-pretrain:
- gate_tol: 1e-3
- gate_strict: true
- gate_retries: 2          # gate FAIL re-enters the equilibrium fit (fresh ES window) this many times
+ em_closure: false         # debug: accumulate the W/Q energy-balance closure integrals (Runs B/C)
 
 particles:
  _target_: torch.nn.ModuleList
  modules:
-  - ${particle0}           # the neutrino, the only trained/marched species
+  - ${particle0}           # nu_e  (trained/marched species, CC+NC)
+  - ${particle1}           # nu_x  (trained/marched species, NC only)
 
 evaluation:
  grid_size: 1000
@@ -113,7 +84,9 @@ evaluation:
  setpoints_from_training: false  # use ALL committed x's instead (data-heavy)
 
 defaults:
- - learnedparticle@particle0        # the neutrino template
+ - learnedparticle@particle0        # nu_e template
+ - learnedparticle@particle1        # nu_x template
  - equiparticle@electron_particle   # the electron equilibrium node (instantiated separately, not trained)
+ - march
  - default
  - _self_

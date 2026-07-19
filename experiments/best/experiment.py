@@ -1,11 +1,9 @@
 """BEST benchmark: H=0 thermalization-in-a-box, static march in physical time t (no logx/Hubble; the
-Boltzmann eq loses its clock at H=0, so t replaces logx as beans' march variable -- see
-experiments/best/BEST_BENCHMARK_PLAN.md sec. 2). Reuses beans' ODEStepper/natgrad/pretrain stack
-wholesale via experiments/utils.py; only the boundary condition (sigmoid, not equilibrium) and the
-bath (StaticBox, no Hubble) are new."""
+Boltzmann eq loses its clock at H=0, so t replaces logx as beans' march variable). Reuses beans'
+ODEStepper/natgrad/pretrain stack wholesale via experiments/utils.py; only the boundary condition
+(sigmoid, not equilibrium) and the bath (StaticBox, no Hubble) are new."""
 
 import math
-import os
 
 import torch
 from hydra.utils import instantiate
@@ -22,6 +20,8 @@ from experiments.eval_utils import collision_breakdown_features, phi_fit, record
 from experiments.logger import LOGGER
 from experiments.utils import (
     StepEvents,
+    _eta_scalar,
+    _log_debug_step,
     bath_number_changing,
     build_stepper,
     enforce_pretrain_gate,
@@ -33,49 +33,9 @@ from experiments.utils import (
 )
 
 
-def _eta_scalar(eta, key):
-    """Species-0 scalar from eta_diag's per-species gn_n/gn_E/pin_n/pin_E lists."""
-    if eta is None:
-        return None
-    v = eta.get(key)
-    return v[0] if v is not None else None
-
-
-def _log_debug_step(logger, last):
-    """DEBUG companion line: drift_z, pin_n/E, pin_frac, gn_n/E (species-0), plus a madnis flow-
-    trainer fragment (last Picard iteration's fold) when training is on. Skipped entirely when both
-    eta_diag and madnis diagnostics are absent."""
-    eta = last.get("eta_diag")
-    m = (last.get("history") or [{}])[-1]
-    madnis_loss_pre = m.get("madnis_loss_pre")
-    # don't skip the line just because ess is the only thing to report
-    if eta is None and madnis_loss_pre is None and not last.get("ess"):
-        return
-    dz = last.get("drift_z")
-
-    def fmt(v):
-        return f"{v:+.2e}" if v is not None else "n/a"
-
-    parts = []
-    if eta is not None:
-        parts.append(
-            f"drift_z={f'{dz:.2f}' if dz is not None else 'n/a'} "
-            f"pin_n={fmt(_eta_scalar(eta, 'pin_n'))} pin_E={fmt(_eta_scalar(eta, 'pin_E'))} "
-            f"pin_frac={eta['pin_frac']:+.2f} gn_n={fmt(_eta_scalar(eta, 'gn_n'))} "
-            f"gn_E={fmt(_eta_scalar(eta, 'gn_E'))}"
-        )
-    ess = last.get("ess")
-    if ess:  # smallest per-species effective sample size the solve saw
-        parts.append(f"ess={min(ess):.0f}")
-    if madnis_loss_pre is not None:
-        parts.append(
-            f"madnis_loss={madnis_loss_pre:.3e}->{fmt(m.get('madnis_loss_post'))} "
-            f"scale={fmt(m.get('madnis_step_scale'))} rank={m.get('madnis_rank')}"
-        )
-    logger.debug("    " + " ".join(parts))
-
-
 class BestThermalizationExperiment(BaseExperiment):
+    _plotter = staticmethod(plotter)
+
     def init_physics_pre(self):
         m = self.cfg.model
         p0 = self.cfg.particles.modules[0]
@@ -90,15 +50,15 @@ class BestThermalizationExperiment(BaseExperiment):
             self.cfg.bath,
             particles=self.particles,
             use_gpu=self.cfg.gpus != 0,
-            madnis=self.cfg.collision.get("madnis", None),
+            madnis=self.cfg.collision.madnis,
         )
         self.rho0 = torch.zeros(1, particle.num_rho, device=self.device)
 
         self.trajectory = ParameterTrajectory(particle)
         self.scheme = make_scheme(self.cfg)
         self.controller = make_controller(self.cfg, self.scheme)
-        # T=1 (a momentum unit, not the gas temperature -- see the plan's notation dictionary), so the
-        # deterministic evaluation grid z==y directly.
+        # T=1 (a momentum unit, not the gas temperature), so the deterministic evaluation grid z==y
+        # directly.
         self.val_grid = get_z_test(self.cfg.evaluation.grid_size).to(self.device)
         self.t0 = 0.0
         self.t_max = float(self.cfg.evolution.t_max)
@@ -115,7 +75,7 @@ class BestThermalizationExperiment(BaseExperiment):
         self.eval_t, self.xdependence = [], {}
 
     def make_closure(self):
-        bs = self.cfg.training.get("pretrain_batchsize", None) or self.cfg.training.batchsize
+        bs = self.cfg.training.pretrain_batchsize or self.cfg.training.batchsize
         return sigmoid_pretrain_closure(self.particles, self.rho0, bs)
 
     @torch.no_grad()
@@ -125,8 +85,11 @@ class BestThermalizationExperiment(BaseExperiment):
         particle.set_logx(0.0)
         particle.prepare(self.rho0)
         y = self.val_grid
-        pred = y**2 * particle.get_f(y.unsqueeze(0)).squeeze(0)
-        target = y**2 * f0(y)
+        # early-stop meter in the particle's g_measure units (g_weight == y^2 at p=1), so it tracks
+        # the g-weighted training objective; the acceptance gate below stays in number units.
+        gw = particle.g_weight(y)
+        pred = gw * particle.get_f(y.unsqueeze(0)).squeeze(0)
+        target = gw * f0(y)
         val_loss = 0.5 * ((pred - target) ** 2).sum().item()
         self.val_loss.append(val_loss)
         self.val_metrics["step"].append(step)
@@ -135,7 +98,7 @@ class BestThermalizationExperiment(BaseExperiment):
     def train(self):
         particle = self.particles[0]
         particle.set_logx(0.0)
-        bs = self.cfg.training.get("pretrain_batchsize", None) or self.cfg.training.batchsize
+        bs = self.cfg.training.pretrain_batchsize or self.cfg.training.batchsize
         warm_start_eta(particle, self.rho0, bs)
         super().train()  # sigmoid fit at t=0 (the boundary condition)
         self._check_pretrain_gate()
@@ -143,8 +106,8 @@ class BestThermalizationExperiment(BaseExperiment):
         self._march()
 
     def _check_pretrain_gate(self):
-        # Gate on the L2 residual to f0 (NOT n/n_eq -- there is no equilibrium reference here, see the
-        # plan's notation dictionary: the gas has no well-defined T until it thermalizes).
+        # Gate on the L2 residual to f0 (NOT n/n_eq -- there is no equilibrium reference here, the gas
+        # has no well-defined T until it thermalizes).
         def evaluate():
             particle = self.particles[0]
             particle.set_logx(0.0)
@@ -184,14 +147,14 @@ class BestThermalizationExperiment(BaseExperiment):
             f"step_control={self.cfg.evolution.step_control}), "
             f"n_start={self.n_start:.3e}, e_start={self.e_start:.3e}"
         )
-        tel = self.cfg.get("telemetry", {})
+        tel = self.cfg.telemetry
         monitor = (
             ConservationMonitor(
                 LOGGER,
-                log_stride=tel.get("log_stride", 0),
+                log_stride=tel.log_stride,
                 number_changing=bath_number_changing(self.bath),
             )
-            if tel.get("enabled", False)
+            if tel.enabled
             else None
         )
         self.monitor = monitor
@@ -206,11 +169,9 @@ class BestThermalizationExperiment(BaseExperiment):
             rho0=self.rho0,
             monitor=monitor,
         )
-        audit_since = StepEvents(0, 0, 0, 0, 0, 0)  # since the last audit_line() call
+        audit_since = StepEvents(0, 0, 0, 0, 0)  # since the last audit_line() call
         audited_step = -1  # monitor.step value of the last audit_line() call
-        counts = dict(
-            healthy=0, noop=0, stall_held=0, resamples=0, jumps=0, pin_skips=0, floor_commits=0
-        )
+        counts = dict(healthy=0, noop=0, stall_held=0, resamples=0, pin_skips=0, floor_commits=0)
         t_new = n_ratio = e_ratio = None
         for t_new, dt, last, retries, events in march:
             particle.set_logx(
@@ -247,6 +208,9 @@ class BestThermalizationExperiment(BaseExperiment):
                     "pin_n": _eta_scalar(eta, "pin_n"),
                     "pin_E": _eta_scalar(eta, "pin_E"),
                     "pin_frac": eta.get("pin_frac") if eta is not None else None,
+                    "pin_frac_E": eta.get("pin_frac_E") if eta is not None else None,
+                    "res_n": eta.get("res_n") if eta is not None else None,
+                    "res_E": eta.get("res_E") if eta is not None else None,
                     "n_over_n0": n_ratio,
                     "e_over_e0": e_ratio,
                 }
@@ -278,7 +242,6 @@ class BestThermalizationExperiment(BaseExperiment):
             elif last["flag"] == "noop":
                 counts["noop"] += 1
             counts["resamples"] += retries.resample
-            counts["jumps"] += events.jump
             counts["pin_skips"] += events.pin_skip
             counts["floor_commits"] += events.floor
             audit_since = StepEvents(*(a + b for a, b in zip(audit_since, events, strict=True)))
@@ -288,7 +251,7 @@ class BestThermalizationExperiment(BaseExperiment):
                         monitor.audit_line(t_new, n_ratio, e_ratio, dict(audit_since._asdict()))
                     )
                     audited_step = monitor.step
-                    audit_since = StepEvents(0, 0, 0, 0, 0, 0)
+                    audit_since = StepEvents(0, 0, 0, 0, 0)
         if monitor is not None and monitor.step > 0 and monitor.step != audited_step:
             LOGGER.info(monitor.audit_line(t_new, n_ratio, e_ratio, dict(audit_since._asdict())))
         if monitor is not None:
@@ -299,7 +262,7 @@ class BestThermalizationExperiment(BaseExperiment):
         LOGGER.info(
             f"Finished marching {len(self.march_t)} steps "
             f"(healthy={counts['healthy']} noop={counts['noop']} stall-held={counts['stall_held']} "
-            f"resamples={counts['resamples']} jumps={counts['jumps']} pin-skips={counts['pin_skips']} "
+            f"resamples={counts['resamples']} pin-skips={counts['pin_skips']} "
             f"floor-commits={counts['floor_commits']})"
         )
         _committed = counts["healthy"] + counts["noop"]
@@ -349,7 +312,7 @@ class BestThermalizationExperiment(BaseExperiment):
         if not getattr(self, "trajectory", None) or not self.trajectory.logxs:
             return [], {}
         particle = self.particles[0]
-        t_points = self.cfg.evaluation.get("t_points", None)
+        t_points = self.cfg.evaluation.t_points
         if t_points:
             targets = sorted(float(t) for t in t_points)
         else:
@@ -358,7 +321,7 @@ class BestThermalizationExperiment(BaseExperiment):
             idx = torch.linspace(0, len(ts_all) - 1, min(48, len(ts_all))).round().long().tolist()
             targets = [ts_all[i] for i in dict.fromkeys(idx)]
         Ns = self.cfg.training.batchsize
-        nsamples = int(self.cfg.evaluation.get("nsamples", 2000))
+        nsamples = int(self.cfg.evaluation.nsamples)
         y_grid = self._snapshot_grid()
         eval_t, feats = [], {}
         LOGGER.info("Evaluation walk (t, T_fit, mu_fit, N/N0, E/E0, |C|):")
@@ -427,7 +390,7 @@ class BestThermalizationExperiment(BaseExperiment):
         evaluation.nsamples_collision MC budgets, plus the paper's Sec IV semi-analytical benchmark
         curve (independent of nsamples -- computed once). Each MC total is drawn in chunks capped at
         collision.nsamples (via get_collision_breakdown's accumulate) to bound memory."""
-        nsamples_list = self.cfg.evaluation.get("nsamples_collision", None)
+        nsamples_list = self.cfg.evaluation.nsamples_collision
         if not nsamples_list:
             return {}
         particle = self.particles[0]
@@ -490,24 +453,29 @@ class BestThermalizationExperiment(BaseExperiment):
         self.trajectory.restore_nearest(self.t0, self.rho0)  # leave the particle at the boundary
         return out
 
-    def plot(self):
-        plot_path = os.path.join(self.cfg.run_dir, f"plots_{self.cfg.run_idx}")
-        os.makedirs(plot_path, exist_ok=True)
-        LOGGER.info(f"Creating plots in {plot_path}")
-        plot_dict = dict(
-            train_loss=self.train_loss,
-            val_loss=self.val_loss,
-            train_lr=self.train_lr,
-            train_metrics=self.train_metrics,
-            march_t=self.march_t,
-            march_steps=self.march_steps,
-            march_history=self.march_history,
-            monitor_history=self.monitor.history() if self.monitor else None,
-            setpoints=self._eval_setpoints(),
-            n_start=self.n_start,
-            e_start=self.e_start,
-            eval_t=self.eval_t,
-            xdependence=self.xdependence,
-            collision_data=getattr(self, "collision_data", {}),
+    def plot_training(self):
+        self._render_plots(
+            dict(
+                train_loss=self.train_loss,
+                val_loss=self.val_loss,
+                train_lr=self.train_lr,
+                train_metrics=self.train_metrics,
+                march_t=self.march_t,
+                march_steps=self.march_steps,
+                march_history=self.march_history,
+                monitor_history=self.monitor.history() if self.monitor else None,
+                setpoints=self._eval_setpoints(),
+                n_start=self.n_start,
+                e_start=self.e_start,
+            ),
+            "Creating training plots",
         )
-        plotter(self.cfg, plot_path, plot_dict)
+
+    def plot(self):
+        self._render_plots(
+            dict(
+                eval_t=self.eval_t,
+                xdependence=self.xdependence,
+                collision_data=getattr(self, "collision_data", {}),
+            )
+        )

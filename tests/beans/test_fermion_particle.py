@@ -11,15 +11,17 @@ from beans.mlp import MLP
 from beans.particle import EquilibriumParticle, LearnedParticle
 
 
-def _equi_moments(mass, T, mu, nlag):
-    p = EquilibriumParticle(mass=mass, is_boson=False, temperature=T, dofs=1, num_laggauss=nlag)
+def _equi_moments(mass, T, mu, nlag, quadrature="adaptive"):
+    p = EquilibriumParticle(
+        mass=mass, is_boson=False, temperature=T, dofs=1, num_quad=nlag, quadrature=quadrature
+    )
     Tt = torch.tensor([[T]], dtype=torch.float64)
     mut = torch.tensor([[mu]], dtype=torch.float64)
     mst = torch.tensor([[mass]], dtype=torch.float64)
     return p, p._get_equi_moments(temperature=Tt, chemical_potential=mut, mass=mst)
 
 
-GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_laggauss=32)
+GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
 TINY_MLP = partial(MLP, hidden_channels=8, hidden_layers=2, activation="tanh")
 
 
@@ -39,7 +41,7 @@ def _mlp_particle(n_dist=6, mass=0.5, is_boson=True, num_rho=1, seed=0, **kwargs
     )
 
 
-# --- F1: 1-D input pairs diagonally (each y_i at its own control point) for both statistics ------
+# --- 1-D input pairs diagonally (each y_i at its own control point) for both statistics ------
 
 
 @pytest.mark.parametrize("is_boson", [True, False])
@@ -73,7 +75,7 @@ def test_get_log_prob_b1_matches_2d(is_boson):
     torch.testing.assert_close(lp, p.get_log_prob(y.unsqueeze(0)).squeeze(0))
 
 
-# --- F6: fractional sampling factors don't crash the sample() count math ------------------------
+# --- fractional sampling factors don't crash the sample() count math ------------------------
 
 
 @pytest.mark.parametrize("is_boson", [True, False])
@@ -101,18 +103,19 @@ def test_equilibrium_sample_fractional_factor(is_boson):
     assert y.shape == (1, 17)
 
 
-# --- F5: degenerate fermion (mu-m)/T -- quadrature escalation + warnings ------------------------
+# --- degenerate fermion (mu-m)/T -- quadrature escalation + warnings ------------------------
 
 
 def test_degenerate_fermion_escalates_and_warns():
     """Above (mu-m)/T = 6 the 16-node moment quadrature auto-escalates to 128 nodes and warns; the
-    escalated moments match an explicit 128-node reference."""
+    escalated moments match an explicit 128-node reference. (laggauss: the escalation guard exists for
+    the Laguerre branch, where the Fermi surface sits off the exp(-zeta) node support.)"""
     torch.set_default_dtype(torch.float64)
     mass, T, deg = 1.0, 1.0, 10.0
     mu = mass + deg * T
     with pytest.warns(UserWarning, match="Degenerate fermion"):
-        _, m16 = _equi_moments(mass, T, mu, 16)  # 16 -> auto-escalates internally
-    _, m128 = _equi_moments(mass, T, mu, 128)
+        _, m16 = _equi_moments(mass, T, mu, 16, "laggauss")  # 16 -> auto-escalates internally
+    _, m128 = _equi_moments(mass, T, mu, 128, "laggauss")
     for a, b in zip(m16, m128, strict=True):
         torch.testing.assert_close(a, b)
 
@@ -125,9 +128,10 @@ def test_below_threshold_no_escalation():
     mu = mass + deg * T
     with warnings.catch_warnings():
         warnings.simplefilter("error")  # any warning -> test failure
-        _, m16 = _equi_moments(mass, T, mu, 16)
-    _, m128 = _equi_moments(mass, T, mu, 128)
-    # 16 vs 128 must actually differ here (else the escalation guard would be untested)
+        _, m16 = _equi_moments(mass, T, mu, 16, "laggauss")
+    _, m128 = _equi_moments(mass, T, mu, 128, "laggauss")
+    # 16 vs 128 must actually differ here (else the escalation guard would be untested). laggauss
+    # pinned: adaptive at m/T=1 now picks hermgauss (mT_crit=0.1), where 16 nodes already ~= 128.
     assert abs(float(m16[1] / m128[1]) - 1.0) > 1e-5
 
 
@@ -137,8 +141,7 @@ def test_degenerate_learned_fermion_sample_warns():
     torch.set_default_dtype(torch.float64)
     p = _mlp_particle(is_boson=False, num_rho=0, mass=0.2, seed=7)
     p.prepare(torch.zeros(1, 0))
-    with torch.no_grad():  # force a huge eta scale -> f_bare >> 1 -> tiny acceptance norm
-        p.net.generator_params[0] += 15.0
+    p.apply_eta_log_shift(15.0)  # force a huge eta scale -> f_bare >> 1 -> tiny acceptance norm
     p.prepare(torch.zeros(1, 0))
     assert float(p.norm.detach().min()) < 1.0 / (p.fermion_sampling_factor * 200)
     # the warning precedes the documented rejection-sampling exhaustion it exists to pre-explain

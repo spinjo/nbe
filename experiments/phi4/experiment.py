@@ -1,7 +1,6 @@
 """phi4 freeze-out experiment: pretrain equilibrium y^2*f at x0, then march in logx via ODEStepper."""
 
 import math
-import os
 
 import torch
 from hydra.utils import instantiate
@@ -24,6 +23,8 @@ from experiments.logger import LOGGER
 from experiments.phi4.plots import plotter
 from experiments.utils import (
     StepEvents,
+    _eta_scalar,
+    _log_debug_step,
     bath_number_changing,
     build_stepper,
     enforce_pretrain_gate,
@@ -35,49 +36,9 @@ from experiments.utils import (
 )
 
 
-def _eta_scalar(eta, key):
-    """Species-0 scalar from eta_diag's per-species list; eta_diag is None when factor-out is off."""
-    if eta is None:
-        return None
-    v = eta.get(key)
-    return v[0] if v is not None else None
-
-
-def _log_debug_step(logger, last):
-    """DEBUG companion line: drift_z, pin_n/E, pin_frac, gn_n/E (species-0), plus a madnis flow-
-    trainer fragment (last Picard iteration's fold) when training is on; skipped entirely when both
-    eta_diag and madnis diagnostics are absent (an all-n/a line is noise)."""
-    eta = last.get("eta_diag")
-    m = (last.get("history") or [{}])[-1]
-    madnis_loss_pre = m.get("madnis_loss_pre")
-    # don't skip the line just because ess is the only thing to report
-    if eta is None and madnis_loss_pre is None and not last.get("ess"):
-        return
-    dz = last.get("drift_z")
-
-    def fmt(v):
-        return f"{v:+.2e}" if v is not None else "n/a"
-
-    parts = []
-    if eta is not None:
-        parts.append(
-            f"drift_z={f'{dz:.2f}' if dz is not None else 'n/a'} "
-            f"pin_n={fmt(_eta_scalar(eta, 'pin_n'))} pin_E={fmt(_eta_scalar(eta, 'pin_E'))} "
-            f"pin_frac={eta['pin_frac']:+.2f} gn_n={fmt(_eta_scalar(eta, 'gn_n'))} "
-            f"gn_E={fmt(_eta_scalar(eta, 'gn_E'))}"
-        )
-    ess = last.get("ess")
-    if ess:  # smallest per-species effective sample size the solve saw
-        parts.append(f"ess={min(ess):.0f}")
-    if madnis_loss_pre is not None:
-        parts.append(
-            f"madnis_loss={madnis_loss_pre:.3e}->{fmt(m.get('madnis_loss_post'))} "
-            f"scale={fmt(m.get('madnis_step_scale'))} rank={m.get('madnis_rank')}"
-        )
-    logger.debug("    " + " ".join(parts))
-
-
 class Phi4SingleExperiment(BaseExperiment):
+    _plotter = staticmethod(plotter)
+
     def init_physics_pre(self):
         m = self.cfg.model
         p0 = self.cfg.particles.modules[0]
@@ -93,7 +54,7 @@ class Phi4SingleExperiment(BaseExperiment):
             self.cfg.bath,
             particles=self.particles,
             use_gpu=self.cfg.gpus != 0,
-            madnis=self.cfg.collision.get("madnis", None),
+            madnis=self.cfg.collision.madnis,
         )
         self.rho0 = torch.zeros(1, particle.num_rho, device=self.device)
 
@@ -118,7 +79,7 @@ class Phi4SingleExperiment(BaseExperiment):
 
     def make_closure(self):
         # pretrain may use a smaller batch than the march (training.pretrain_batchsize)
-        bs = self.cfg.training.get("pretrain_batchsize", None) or self.cfg.training.batchsize
+        bs = self.cfg.training.pretrain_batchsize or self.cfg.training.batchsize
         return equilibrium_pretrain_closure(self.particles, self.rho0, bs)
 
     @torch.no_grad()
@@ -128,8 +89,10 @@ class Phi4SingleExperiment(BaseExperiment):
         particle.set_logx(self.logx0)
         particle.prepare(self.rho0)
         y = self.val_grid
-        pred = y**2 * particle.get_f(y.unsqueeze(0)).squeeze(0)
-        val_loss = 0.5 * ((pred - particle.equilibrium_y2f(y)) ** 2).sum().item()
+        # g_measure units (g_weight == y^2 at p=1) to match the g-weighted equilibrium_g target;
+        # a bare y^2 factor makes the early-stop meter nonsense under g_measure eta/energy.
+        pred = particle.g_weight(y) * particle.get_f(y.unsqueeze(0)).squeeze(0)
+        val_loss = 0.5 * ((pred - particle.equilibrium_g(y)) ** 2).sum().item()
         self.val_loss.append(val_loss)
         self.val_metrics["step"].append(step)
         return val_loss
@@ -182,14 +145,14 @@ class Phi4SingleExperiment(BaseExperiment):
             f"(integrator={self.cfg.evolution.integrator}, dlogx={self.cfg.evolution.dlogx}, "
             f"step_control={self.cfg.evolution.step_control})"
         )
-        tel = self.cfg.get("telemetry", {})
+        tel = self.cfg.telemetry
         monitor = (
             ConservationMonitor(
                 LOGGER,
-                log_stride=tel.get("log_stride", 0),
+                log_stride=tel.log_stride,
                 number_changing=bath_number_changing(self.bath),
             )
-            if tel.get("enabled", False)
+            if tel.enabled
             else None
         )
         self.monitor = monitor
@@ -204,11 +167,9 @@ class Phi4SingleExperiment(BaseExperiment):
             rho0=self.rho0,
             monitor=monitor,
         )
-        audit_since = StepEvents(0, 0, 0, 0, 0, 0)
+        audit_since = StepEvents(0, 0, 0, 0, 0)
         audited_step = -1
-        counts = dict(
-            healthy=0, noop=0, stall_held=0, resamples=0, jumps=0, pin_skips=0, floor_commits=0
-        )
+        counts = dict(healthy=0, noop=0, stall_held=0, resamples=0, pin_skips=0, floor_commits=0)
         logx_new = n_ratio = e_ratio = None
         for logx_new, dlogx, last, retries, events in march:
             # evolution curve at the committed step (re-prepare at B=1; run_step left B=G)
@@ -243,6 +204,9 @@ class Phi4SingleExperiment(BaseExperiment):
                     "pin_n": _eta_scalar(eta, "pin_n"),
                     "pin_E": _eta_scalar(eta, "pin_E"),
                     "pin_frac": eta.get("pin_frac") if eta is not None else None,
+                    "pin_frac_E": eta.get("pin_frac_E") if eta is not None else None,
+                    "res_n": eta.get("res_n") if eta is not None else None,
+                    "res_E": eta.get("res_E") if eta is not None else None,
                     "n_over_n0": n_ratio,
                     "n_over_neq": n / n_eq,  # the freeze-out relic (physics result)
                     "e_over_e0": e_ratio,
@@ -276,7 +240,6 @@ class Phi4SingleExperiment(BaseExperiment):
             elif last["flag"] == "noop":
                 counts["noop"] += 1
             counts["resamples"] += retries.resample
-            counts["jumps"] += events.jump
             counts["pin_skips"] += events.pin_skip
             counts["floor_commits"] += events.floor
             audit_since = StepEvents(*(a + b for a, b in zip(audit_since, events, strict=True)))
@@ -286,7 +249,7 @@ class Phi4SingleExperiment(BaseExperiment):
                         monitor.audit_line(logx_new, n_ratio, e_ratio, dict(audit_since._asdict()))
                     )
                     audited_step = monitor.step
-                    audit_since = StepEvents(0, 0, 0, 0, 0, 0)
+                    audit_since = StepEvents(0, 0, 0, 0, 0)
         if monitor is not None and monitor.step > 0 and monitor.step != audited_step:
             LOGGER.info(monitor.audit_line(logx_new, n_ratio, e_ratio, dict(audit_since._asdict())))
         if monitor is not None:
@@ -297,7 +260,7 @@ class Phi4SingleExperiment(BaseExperiment):
         LOGGER.info(
             f"Finished marching {len(self.march_logx)} steps "
             f"(healthy={counts['healthy']} noop={counts['noop']} stall-held={counts['stall_held']} "
-            f"resamples={counts['resamples']} jumps={counts['jumps']} pin-skips={counts['pin_skips']} "
+            f"resamples={counts['resamples']} pin-skips={counts['pin_skips']} "
             f"floor-commits={counts['floor_commits']})"
         )
         _committed = counts["healthy"] + counts["noop"]
@@ -382,22 +345,28 @@ class Phi4SingleExperiment(BaseExperiment):
         restore(self.logx0, self.rho0)  # leave the particle at the boundary
         return out
 
-    def plot(self):
-        plot_path = os.path.join(self.cfg.run_dir, f"plots_{self.cfg.run_idx}")
-        os.makedirs(plot_path, exist_ok=True)
-        LOGGER.info(f"Creating plots in {plot_path}")
-        plot_dict = dict(
-            train_loss=self.train_loss,
-            val_loss=self.val_loss,
-            train_lr=self.train_lr,
-            train_metrics=self.train_metrics,
-            march_logx=self.march_logx,
-            march_history=self.march_history,
-            monitor_history=self.monitor.history() if self.monitor else None,
-            march_steps=self.march_steps,
-            setpoints=self._eval_setpoints(),
-            eval_x=self.eval_x,
-            xdependence=self.xdependence,
-            multi=False,
+    def plot_training(self):
+        self._render_plots(
+            dict(
+                train_loss=self.train_loss,
+                val_loss=self.val_loss,
+                train_lr=self.train_lr,
+                train_metrics=self.train_metrics,
+                march_logx=self.march_logx,
+                march_history=self.march_history,
+                monitor_history=self.monitor.history() if self.monitor else None,
+                march_steps=self.march_steps,
+                setpoints=self._eval_setpoints(),
+                multi=False,
+            ),
+            "Creating training plots",
         )
-        plotter(self.cfg, plot_path, plot_dict)
+
+    def plot(self):
+        self._render_plots(
+            dict(
+                eval_x=self.eval_x,
+                xdependence=self.xdependence,
+                multi=False,
+            )
+        )

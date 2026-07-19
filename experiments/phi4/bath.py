@@ -10,11 +10,10 @@ from experiments.phi4.amplitude import get_amp_NLO
 def _lagged_self_energy_eta(particle, rho):
     """Source eta for the NLO thermal self-energy Pi = coupling * eta. Detached (no fit gradient).
 
-    Pretrain (particle.use_equilibrium_self_energy): the network is being fit TO equilibrium, so
-    source the self-consistent equilibrium-partner eta -- robust and decoupled from the fragile
-    network state (Fix A). March: lag the learned eta by one prepare (the in-medium occupation, which
-    can exceed n_eq off equilibrium); the lag vanishes at convergence. Falls back to the partner when
-    no usable learned state exists.
+    Pretrain (particle.use_equilibrium_self_energy): source the self-consistent equilibrium-partner
+    eta, decoupled from the network state. March: lag the learned eta by one prepare (the in-medium
+    occupation, which can exceed n_eq off equilibrium); the lag vanishes at convergence. Falls back
+    to the partner when no usable learned state exists.
     """
     partner = particle.equilibrium_partner
     use_eq = getattr(particle, "use_equilibrium_self_energy", False)
@@ -42,7 +41,7 @@ class SingleParticle(Bath):
             p0 = self.particles[0]
             p0.set_self_energy_func(lambda: coupling * _lagged_self_energy_eta(p0, p0.rho))
             # the equilibrium partner solves its OWN self-consistent thermal mass, so n_eq/eta_equi
-            # references are at m_eff* and the pretrain self-energy source is exact (Fix A)
+            # references are at m_eff* and the pretrain self-energy source is exact
             partner = p0.equilibrium_partner
             partner.set_self_energy_func(lambda: coupling * partner.get_eta_density())
 
@@ -95,11 +94,10 @@ class NParticles(Bath):
                     )
 
                 self.particles[ip].set_self_energy_func(self_energy)
-                # Reference partner (Fix A): solve each species' self-consistent thermal mass. The
-                # cross-species sum couples the partners; here the reference keeps only the self term
-                # (coupling_ii * own eta) to avoid a coupled multi-species solve -- an O(coupling)
-                # approximation for the n_eq reference (phi4_n NLO is deferred). The learned particles
-                # above still carry the full cross-species sum for the march.
+                # Reference partner solves each species' self-consistent thermal mass using only the
+                # self term (coupling_ii * own eta), an O(coupling) approximation avoiding a coupled
+                # multi-species solve. The learned particles above still carry the full cross-species
+                # sum for the march.
                 partner = self.particles[ip].equilibrium_partner
                 c_ii = self.couplings[(ip, ip)]
                 partner.set_self_energy_func(

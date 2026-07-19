@@ -142,6 +142,69 @@ def test_norm_constraint_caps_applied_metric_norm(make_const_case):
     assert info["metric_norm_sq"][0] > C  # reported norm is the pre-cap one
 
 
+# ---- fresh line-search weights (w_fn) ----------------------------------------------------------
+
+
+def test_batch_item_without_w_fn_matches_shorter_tuple(make_const_case):
+    """A 6-element item (rho, y, target, weights, deflate, w_grad) with w_fn absent is bit-identical
+    to the plain 4-element item -- adding the optional slots (deflate=None, w_grad=None) must not
+    change behavior on its own."""
+    ca, cb = make_const_case(seed=3), make_const_case(seed=3)
+    ft = _target(ca)
+    opt_a = NaturalGradientOptimizer(
+        [ca["particle"]],
+        direction="gauss_newton",
+        solver=AssembledSVDSolver(),
+        lr=1.0,
+        step_control="line_search",
+    )
+    opt_b = NaturalGradientOptimizer(
+        [cb["particle"]],
+        direction="gauss_newton",
+        solver=AssembledSVDSolver(),
+        lr=1.0,
+        step_control="line_search",
+    )
+    opt_a.step(lambda: [(ca["rho"], ca["y"], ft, None)])
+    opt_b.step(lambda: [(cb["rho"], cb["y"], ft, None, None, None)])
+    torch.testing.assert_close(ca["param"].detach(), cb["param"].detach())
+
+
+def test_fresh_line_search_rejects_overshoot_frozen_accepts(make_const_case):
+    """Frozen (static) line-search weights accept an overshooting GN step that the fresh
+    self-consistent weight w_fn(g)=1/g correctly rejects (1/g blows up as g->0)."""
+    ca, cb = make_const_case(Na=1, Ns=1, scale=0.0), make_const_case(Na=1, Ns=1, scale=0.0)
+    target = torch.tensor([-1000.0])
+    weights = torch.ones(1)
+
+    def w_fn(vals):
+        return 1.0 / vals.clamp(min=1e-12)
+
+    opt_frozen = NaturalGradientOptimizer(
+        [ca["particle"]],
+        direction="gauss_newton",
+        solver=AssembledSVDSolver(),
+        lr=1.0,
+        step_control="line_search",
+        max_backtracks=40,
+    )
+    info_frozen = opt_frozen.step(lambda: [(ca["rho"], ca["y"], target, weights)])
+
+    opt_fresh = NaturalGradientOptimizer(
+        [cb["particle"]],
+        direction="gauss_newton",
+        solver=AssembledSVDSolver(),
+        lr=1.0,
+        step_control="line_search",
+        max_backtracks=40,
+    )
+    info_fresh = opt_fresh.step(lambda: [(cb["rho"], cb["y"], target, weights, None, None, w_fn)])
+
+    assert info_frozen["step_scale"][0] == 1.0  # frozen: accepts the raw overshooting step
+    assert info_fresh["step_scale"][0] == 0.0  # fresh: correctly rejects it at every scale
+    torch.testing.assert_close(cb["param"].detach(), torch.zeros(1))
+
+
 def test_norm_constraint_inactive_matches_plain_step(make_const_case):
     ca, cb = make_const_case(seed=2), make_const_case(seed=2)
     ft = _target(ca, shift=1e-4)  # tiny residual -> well under budget

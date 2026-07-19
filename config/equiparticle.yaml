@@ -6,8 +6,10 @@ learn_chemical_potential: false
 fermion_sampling_factor: 2
 rejection_sampling_factor: 2
 n_dist: 100
-num_laggauss: 16   # moment quadrature nodes; 16 matches nl=64 to ~5e-4 at half the memory (the moment
-                   # Ns*n_dist^2*num_laggauss is the batchsize memory wall, not the collision MC grid)
+num_quad: 16   # moment quadrature nodes (Ns*n_dist^2*num_quad is the memory wall, not the collision MC
+                   # grid); 16 gives number/energy ~1e-6, eta ~3e-4; bump to 32 only for a tight eta null-meter.
+quadrature: adaptive  # fermion-moment rule: laggauss (Laguerre) | hermgauss (Hermite, resolves the massive
+                   # phase-space branch) | adaptive (default; mass/T vs mT_crit=0.1 picks light/heavy)
 
 defaults:
  - abstractparticle

@@ -1,11 +1,10 @@
-"""Shared xdependence.pdf page builder (one feature-vs-clock page per feature), extracted from
-experiments/phi4/plots.py so best/neff render the identical style: mean line per species, deferred
-+/- std fill band (alpha=0.2, excluded from the autoscale), tab10 colors when multi-species / C0
-when single, optional hline references, log or linear clock.
+"""Shared xdependence.pdf page builder: one feature-vs-clock page per feature, mean line per
+species with a deferred +/- std fill band (alpha=0.2, excluded from the autoscale), tab10 colors
+when multi-species / C0 when single, optional hline references.
 
 Feature dicts are the eval_utils.record_feature shape: {name: {"mean": [...], "std": [...]?}}.
-Per-process collision features ("coll_over_h[2<->3]", see eval_utils.collision_breakdown_features)
-inherit their base feature's label/scale and are ordered right after the base feature."""
+Per-process features ("coll_over_h[2<->3]") inherit their base feature's label and sort right
+after it."""
 
 import matplotlib.pyplot as plt
 import numpy as np

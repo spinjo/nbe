@@ -1,8 +1,6 @@
-# Truncated natgrad solver: pseudo-inverse via a top-k randomized SVD of J (Halko).
-# O(Ns*Np*k) instead of a full SVD -- the cheapest Ns-space solver WHEN k tracks the effective rank.
-# k must cover the rank above the noise floor (too small truncates real signal); a generous k plus
-# diag_shift damps the in-band junk. k is the one problem-specific knob -- raise it if the fit stalls.
-#   run.py ... training=natgrad_truncated
+# Truncated solver: pseudo-inverse via a top-k randomized SVD of J (Halko), O(Ns*Np*k) -- cheapest
+# of the three but least precise. k must cover the effective rank above the noise floor; raise it
+# (the one problem-specific knob) if the fit stalls.
 defaults:
  - natgrad
  - _self_
@@ -12,6 +10,4 @@ natgrad:
   name: truncated
   k: 64               # rank cap; must cover the effective rank (~output dim). Problem-specific.
   diag_shift: 1e-5    # relative Tikhonov lambda = diag_shift * eval_max
-  power_iterations: 2  # randomized-SVD accuracy; raise if the top-k spectrum is poorly separated.
-                       # Note: truncated is the least clean here (randomized SVD adds ~few-% noise to
-                       # n-conservation); prefer natgrad_gram / natgrad_assembled unless speed demands it
+  power_iterations: 2  # randomized-SVD accuracy; raise if the top-k spectrum is poorly separated

@@ -5,7 +5,7 @@ import torch
 
 from beans.particle import LearnedParticle
 
-GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_laggauss=32)
+GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
 
 
 @pytest.fixture(autouse=True)
@@ -33,7 +33,7 @@ def test_matches_detbal_inline_formula():
     y = torch.linspace(0.05, 8.0, 64)
 
     f_true = 1.0 / ((y / particle.temperature).exp() - particle.sign)
-    # the partner's live eta_density replaces the dropped eta_density_boundary
+    # eta_true: the partner's live eta_density, which normalizes f_true
     eta_true = particle.equilibrium_partner.eta_density.squeeze()
     energy = particle.get_energy(y)
     expected = particle.dofs * y**2 / (4 * math.pi**2 * energy * eta_true) * f_true

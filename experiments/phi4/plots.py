@@ -50,7 +50,7 @@ def _plot_stepping(cfg, plot_path, plot_dict):
     steps_per_species = steps if multi else [steps]
     # processes="all" moves number/energy between species, so per-species n/n0, e/e0 are physics,
     # not a solver-error meter, there.
-    species_changing = multi and cfg.model.get("processes", "self") == "all"
+    species_changing = multi and cfg.model.processes == "all"
     with PdfPages(f"{plot_path}/stepping.pdf") as file:
         plot_stepping(
             file,

@@ -1,7 +1,6 @@
-# Single massive (mass=1) phi4 boson freezing out across m/T = exp(logx) in [1e-4, 2.72].
+# Single massive (mass=1) phi4 boson freezing out across m/T = exp(logx) in [4.5e-5, 2.72].
 #   venv/bin/python run.py --config-name=phi4_1_freezeout exp_type=phi4_1 seed=0
-# Inherits config/phi4_1.yaml (the massless-gate baseline) and overrides only the freeze-out demo
-# knobs. ~1 min march on a single GPU (explicit ab2 default; see scratchpad_runs/istudy).
+# Inherits phi4_1 (the massless-gate baseline) and overrides only the freeze-out knobs.
 
 defaults:
  - phi4_1
@@ -12,44 +11,29 @@ exp_name: phi4_1_freezeout
 model:
  mass: 1.0                # massive: vacuum mass m(x)/T = exp(logx) drives Boltzmann suppression
 
-# pretrain: the base training/natgrad step (line_search full-GN + backtracking) descends
-# smoothly to ~1e-12; the x0 gate validates the IC. validate_interval > iterations -> validation runs
-# only at step 0. pretrain_batchsize=200 is the sweet spot (smaller is noisy, full-batch overfits).
+# pretrain: validate_interval > iterations -> validation runs only at step 0. pretrain_batchsize=200
+# is the sweet spot (smaller is noisy, full-batch overfits).
 training:
  iterations: 150
  validate_interval: 200
  es_patience: 10000
  es_min_delta: 0.0
  pretrain_batchsize: 200
- batchsize: 600           # outer Ns sets the number-integral accuracy: max|dn| ~ 1/sqrt(Ns) via the
-                          # eta block-solve (mean over Ns outer points). The n-conservation lever.
+ batchsize: 600           # outer Ns sets the number-integral accuracy (~1/sqrt(Ns)); the n-cons lever
 
 evolution:
- logx_min: -10.0          # m/T = exp(logx_min) ~ 4.5e-5: deeply-massless start, equilibrium target exact
+ logx_min: -10.0          # m/T ~ 4.5e-5: deeply-massless start, equilibrium target exact
  logx_max: 1.0            # end at m/T = e ~ 2.72: clear relic plateau
  dlogx_min: 0.01
 
-# Picard inner loop -- INERT under the inherited explicit ab2 default (no Picard loop on the explicit
-# path); retained for the implicit fallback, where it converges each step on the robust abundance
-# criterion (n_tol), not the per-sample redchi2 (which spikes near equilibrium as a few samples'
-# std -> 0 and rejects good steps).
+# Picard inner loop: implicit fallback converges each step on the robust abundance criterion (n_tol),
+# not the per-sample redchi2 (which spikes near equilibrium and rejects good steps).
 picard:
  n_tol: 1e-3             # accept once the abundance stops moving between Picard iterates
  max_iters: 25
- patience: 5             # let each implicit step actually reach its fixed point before accepting;
-                         # the single biggest per-step-leak reduction, mean iters still ~7 (no cost)
+ patience: 5             # let each implicit step reach its fixed point before accepting
  eta_plateau: 0.03
  snr_min: 1.0
-
-# collision.accumulate stays at the base default 1: the 2x inner-MC de-noise does NOT improve
-# n-conservation (that is an outer-Ns integral, ~1/sqrt(batchsize)) and only doubles march time.
-
-# NB no massive-boson special treatment needed here. The old rate_floor=0.15 / gate_tol=0.03 overrides
-# were stale headroom from shallower starts (m/T(x0)~1e-3): the broad-tail blowup that rate_floor bounds
-# only appears at m/T(x0) >~ 3e-3. At logx_min=-10 (m/T~4.5e-5) the pretrain is bulletproof -- the gate
-# sits at ~5e-5 (400x under the inherited gate_tol=0.02) and the rate floor never binds (min component
-# rate stays > 0.6*rate_mean), verified bitwise-inert through the full march. So both revert to the
-# phi4_1 base defaults (rate_floor=0.0, gate_tol=0.02, gate_strict=true).
 
 evaluation:
  nsamples: 250           # lighter collision budget for the per-x |C/H| diagnostic walk

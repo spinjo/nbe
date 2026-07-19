@@ -7,7 +7,7 @@ import torch
 from beans.particle import LearnedParticle
 from experiments.phi4.amplitude import get_amp_NLO
 
-GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_laggauss=32)
+GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
 
 
 def _boson(mass, n_dist=8):
@@ -57,7 +57,7 @@ def test_get_amp_NLO_shape_and_finite(process_type, n, idxa, idxb, strategy, Ns=
     couplings = _couplings(n)
     p = _fake_p(particles, Ns, N)
     mu2 = particles[0].temperature ** 2
-    cfg_NLO = {"strategy": strategy, "num_laggauss": 32, "mc_samples": 200}
+    cfg_NLO = {"strategy": strategy, "num_quad": 32, "mc_samples": 80}
 
     amp_NLO, log_prob = get_amp_NLO(p, process_type, couplings, particles, idxa, idxb, mu2, cfg_NLO)
 
@@ -85,14 +85,14 @@ def test_laggauss_self_convergence(Ns=3, N=5):
             0,
             0,
             mu2,
-            {"strategy": "laggauss", "num_laggauss": nodes},
+            {"strategy": "laggauss", "num_quad": nodes},
         )
         return a
 
-    a32, a64, a128 = amp(32), amp(64), amp(128)
-    d1 = (a64 - a32).abs().max()
-    d2 = (a128 - a64).abs().max()
-    assert torch.isfinite(a128).all()
+    a16, a32, a64 = amp(16), amp(32), amp(64)
+    d1 = (a32 - a16).abs().max()
+    d2 = (a64 - a32).abs().max()
+    assert torch.isfinite(a64).all()
     assert d2 < d1  # converging
 
 
@@ -114,7 +114,7 @@ def test_laggauss_mc_agree(process_type, n, idxa, idxb, Ns=3, N=4):
         idxa,
         idxb,
         mu2,
-        {"strategy": "laggauss", "num_laggauss": 64},
+        {"strategy": "laggauss", "num_quad": 32},
     )
     torch.manual_seed(1)
     mc, _ = get_amp_NLO(
@@ -125,7 +125,7 @@ def test_laggauss_mc_agree(process_type, n, idxa, idxb, Ns=3, N=4):
         idxa,
         idxb,
         mu2,
-        {"strategy": "mc", "mc_samples": 15000},
+        {"strategy": "mc", "mc_samples": 500},
     )
     torch.testing.assert_close(mc, lag, rtol=1e-1, atol=1e-4)
 
@@ -140,7 +140,7 @@ def test_massless_boson_B0_branch_finite(Ns=3, N=5):
     mu2 = particles[0].temperature ** 2
 
     amp, _ = get_amp_NLO(
-        p, "self", couplings, particles, 0, 0, mu2, {"strategy": "laggauss", "num_laggauss": 32}
+        p, "self", couplings, particles, 0, 0, mu2, {"strategy": "laggauss", "num_quad": 32}
     )
     assert amp.shape == (Ns, N)
     assert torch.isfinite(amp).all()

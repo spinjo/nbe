@@ -109,7 +109,7 @@ def test_stepping_fres_page_with_not_converged_crosses(tmp_path):
     """plot_stepping renders a march with a converged=False step (the red-cross overlay) without
     error; the fres page exists among the produced pages."""
     cfg = OmegaConf.create(
-        {"evolution": {"cfl_guard": None, "step_control": "fixed"}, "picard": {}}
+        {"evolution": {"cfl_guard": None, "step_control": "fixed"}, "picard": {"snr_min": 1.0}}
     )
     steps = [_step(1.0, 2.0, True), _step(2.0, 5.0, False), _step(3.0, 1.0, True)]
     out = tmp_path / "stepping.pdf"

@@ -4,7 +4,7 @@ import torch
 
 from beans.particle import LearnedParticle
 
-GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_laggauss=32)
+GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
 
 
 def _massive_particle(mass=1.0, mass0=1.0, n_dist=8):

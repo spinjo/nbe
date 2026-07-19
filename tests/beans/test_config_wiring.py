@@ -20,11 +20,12 @@ def _compose(name, overrides=None):
         return compose(config_name=name, overrides=overrides or [])
 
 
-def test_num_rho_present_in_composed_config():
-    """The field exists in the composed detbal particle config (not just the code default)."""
+def test_default_config_fields_present():
+    """num_rho/force_mlp exist in the composed detbal particle config (not just code defaults)
+    and default to the direct-parameter, non-MLP wiring."""
     cfg = _compose("detbal")
-    assert "num_rho" in cfg.particle0
-    assert cfg.particle0.num_rho == 0
+    assert "num_rho" in cfg.particle0 and cfg.particle0.num_rho == 0
+    assert "force_mlp" in cfg.particle0 and cfg.particle0.force_mlp is False
 
 
 def test_detbal_default_is_direct_parameter():
@@ -45,23 +46,31 @@ def test_num_rho_override_builds_mlp():
     assert particle.net is not None
 
 
-def test_force_mlp_present_and_default_false():
-    """force_mlp exists in the composed detbal particle config and defaults off."""
-    cfg = _compose("detbal")
-    assert "force_mlp" in cfg.particle0
-    assert cfg.particle0.force_mlp is False
-
-
-def test_direct_params_has_eta_channel():
-    """The detbal _DirectParams param carries a leading eta-correction channel (3*n_dist + 1): the fit
-    targets y^2*f and trains eta."""
+def test_direct_params_trains_eta_via_corr():
+    """The detbal _DirectParams param is exactly the (3*n_dist,) Gamma-mixture buffer: corr (the
+    eta-training DOF, log_norm(params) - log(n_dist)) is derived from the logits, not a separate
+    leading channel -- the fit still targets y^2*f and trains eta through the same params."""
     from beans.particle import _DirectParams
 
     cfg = _compose("detbal")
     particle = instantiate(cfg.particle0)
     assert isinstance(particle.net, _DirectParams)
     n_dist = cfg.particle0.generator_kwargs.n_dist
-    assert particle.net.generator_params.shape == (3 * n_dist + 1,)
+    assert particle.net.generator_params.shape == (3 * n_dist,)
+
+
+def test_accumulate_batchsize_wired_and_jump_guard_removed():
+    """The outer-batch accumulate knob (cfg.training.accumulate_batchsize, read by build_stepper)
+    defaults to 1, and the jump_guard block (mode/max_resamples keys) is absent from evolution."""
+    base = _compose("phi4_1_base")
+    assert "accumulate_batchsize" in base.training and base.training.accumulate_batchsize == 1
+    assert "pool" not in base.training
+    assert "jump_guard" not in base.evolution
+
+    best = _compose("best_2to2")
+    assert best.training.accumulate_batchsize == 1
+    assert best.training.batchsize == 2000
+    assert "jump_guard" not in best.evolution
 
 
 def test_force_mlp_override_builds_net_at_num_rho0():

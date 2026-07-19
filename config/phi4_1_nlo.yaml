@@ -1,100 +1,41 @@
-exp_type: phi4_1
 exp_name: phi4_1_nlo_debug
 
-# NLO: a thermal self-energy shifts the effective mass (m^2 = m_vac^2 + coupling*eta) and a 1-loop
-# amplitude correction is added. The thermal mass is solved self-consistently and decoupled from the
-# network during pretrain (Fix A); rate_floor (below) tames the resulting massive-boson fit (Fix B).
-model:
- is_boson: true
- coupling: 1e0
- mass: 0.0                 # vacuum-massless -> the thermal mass is the WHOLE mass (m_eff/T ~ sqrt(g/24))
- mass0: 1.0
- mP: 1e4
- temperature: 1.0
- dofs: 1
+# NLO: thermal self-energy shifts the effective mass (m^2 = m_vac^2 + coupling*eta) plus a 1-loop
+# amplitude correction; thermal mass solved self-consistently, decoupled from the network during
+# pretrain. rate_floor (below) tames the resulting massive-boson fit. Inherits phi4_1_base, overrides only NLO deltas.
+defaults:
+ - phi4_1_base
+ - learnedparticle@particle0
+ - _self_
 
 bath:
- _target_: experiments.phi4.bath.SingleParticle
- coupling: ${model.coupling}
- mP: ${model.mP}
- mass0: ${model.mass0}
  include_NLO: true
  cfg_NLO:
   strategy: laggauss       # deterministic loop integral (mc also supported)
-  num_laggauss: 32
+  num_quad: 32
+  mc_samples: 1            # strategy=mc only: MC samples for the loop integral
 
-# Fix B: forbid the far-tail gamma components that fit y^2*f but blow up the number density. Tuned for
-# the thermal m_eff/T ~ 0.2 regime; OFF (0) for LO where the fit is already clean.
-particle0:
- generator_kwargs:
-  rate_floor: 0.2
-
-# pretrain early stopping (overrides training/natgrad)
+# NLO keeps the full natgrad batch (phi4_1_base tunes 300 for the LO fit)
 training:
- validate_interval: 25
- es_patience: 8
- es_min_delta: 3e-2
+ batchsize: 1000
 
 # the thermal mass is x-independent (T fixed) -> equilibrium x-independent -> "nothing happens" gate,
 # now at the massive m_eff* instead of 0
 evolution:
- logx_min: -2.0            # vacuum-massless: the thermal mass sets m_eff/T, not x
- logx_max: 0.0
- dlogx: 0.2
- integrator: implicit_euler  # implicit: crank_nicolson (2nd, A-stable) | implicit_euler (1st, L-stable) | bdf2 (2nd, L-stable) -- explicit (1 collision + 1 GN step/step): explicit_euler (1st) | ab2 (2nd)
- step_control: fixed       # pi (embedded-error adaptive; needs crank_nicolson, bdf2 or ab2) | fixed
- dlogx_min: 0.02
+ integrator: implicit_euler
+ step_control: fixed
  dlogx_max: 0.5
- shrink: 0.5               # retry: shrink dlogx on a rejected step (pi only; inert under fixed)
- max_retries: 4            # retry: max reject-and-retry attempts per step (pi only; inert under fixed)
- max_holds: 5              # consecutive held (rolled-back) slots before the march hard-fails
- jump_guard:               # reject a step whose moment jump is dominated by one heavy-tailed MC draw -> resample, don't shrink
-  enabled: true
-  share: 0.5               # trigger: single-sample contribution share (heavy-tail MC draw), with an internal scale>3 floor
-  max_resamples: 2         # resample budget, separate from evolution.max_retries
- error_norm:               # local-error scale sc = atol + rtol*|g| + c_mc*sigma_MC; drives the reported fres
-  atol: 1e-6
-  rtol: 1e-3
-  c_mc: 2.0
-
-picard:
- max_iters: 30
- chi2_acc: 1.2
- eta_plateau: 0.05
- patience: 3
- div_factor: 5.0
- snr_min: 1.0
+ cfl_guard: null           # NLO equilibrium is x-independent; no CFL cap needed
 
 collision:
  nsamples: 500
- weight_rel_floor: 1e-4
-
-telemetry:
- enabled: true
- stride: 0                # >0: run the strided richardson/shadow probes every Nth step (extra forward)
- log_stride: 50           # >0: print a periodic conservation audit line every Nth committed step
 
 pretrain:
- gate_tol: 0.02          # NB looser than the 1e-3 LO default ON PURPOSE: the thermal-partner reference
-                         # carries a documented ~0.4% systematic (n_eq(m_eff*)/n_eq(0)), so a perfect NLO
-                         # pretrain reads n/n_eq~1.004 -- 1e-3 would gate-FAIL a correct IC and refuse to march.
- gate_strict: true
- gate_retries: 2          # gate FAIL re-enters the equilibrium fit (fresh ES window) this many times
+ gate_tol: 0.02          # looser than the LO 1e-3 ON PURPOSE: the thermal-partner reference carries a
+                         # documented ~0.4% systematic, so a correct NLO IC reads n/n_eq~1.004
 
-particles:
- _target_: torch.nn.ModuleList
- modules:
-  - ${particle0}
-
-evaluation:
- grid_size: 1000
- nsamples: 500
- x_points: null
- setpoints: null
- setpoints_from_training: false
- interpolate: false
-
-defaults:
- - learnedparticle@particle0
- - default
- - _self_
+# forbid far-tail gamma components that fit y^2*f but blow up the number density; regime m_eff/T ~ 0.2.
+# OFF (0) for LO where the fit is already clean.
+particle0:
+ generator_kwargs:
+  rate_floor: 0.2

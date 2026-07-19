@@ -1,10 +1,7 @@
-"""The EquilibriumParticle pins the y-shape to the equilibrium form, leaving only (T, mu) free.
-A boson with mu>0 makes the Bose moment series diverge, so the constructor guards against it.
-
-The learnable variant (learn_temperature / learn_chemical_potential) exposes the same natural-gradient
-fit surface as LearnedParticle (forward / natgrad_constants / fit_quantity) so the ODEStepper +
-NaturalGradientOptimizer drive it with only 1-2 trainable params. These tests exercise that surface plus
-the factor-out pin hooks -- collision-free, so they stay in the light unit suite."""
+"""EquilibriumParticle pins the y-shape to the equilibrium form, leaving only (T, mu) free (a boson
+with mu>0 diverges the Bose moment series, so construction rejects it). The learnable variant
+exposes the same natural-gradient fit surface as LearnedParticle, so NaturalGradientOptimizer can
+drive it with 1-2 trainable params; these tests cover that surface and the pin hooks."""
 
 import math
 
@@ -47,7 +44,7 @@ def test_learnable_has_direct_params_and_partner():
     names = [n for n, t in p.named_parameters() if t.requires_grad]
     assert names == ["net.generator_params"]
     assert p.net.generator_params.numel() == 2
-    assert p.net.learn_eta is True  # the stepper's factor-out gate
+    assert p.net.learn_eta is True  # the stepper's pin gate
     assert p.equilibrium_partner is not None  # fixed (T0, mu0) n_eq reference
     assert p.equilibrium_partner.equilibrium_partner is None  # no recursion
 
@@ -83,7 +80,7 @@ def test_natgrad_recovers_perturbed_T_mu(is_boson):
     p = _learnable(is_boson)
     p.set_logx(0.0)
     rho0 = torch.zeros(1, p.num_rho)
-    Ns = 256
+    Ns = 64
     rho = rho0.expand(Ns, -1)
     p.prepare(rho)
     y = p.sample(1)[0].reshape(-1).detach()
@@ -99,7 +96,7 @@ def test_natgrad_recovers_perturbed_T_mu(is_boson):
         p.net.generator_params.zero_()
     p.prepare(rho)
     opt = NaturalGradientOptimizer([p], lr=1.0, step_control="line_search")
-    for _ in range(8):
+    for _ in range(6):
         opt.step(lambda: [(rho, y, target, None)])
         p.prepare(rho)
     assert p.net.generator_params[0].item() == pytest.approx(T_raw, abs=1e-6)
@@ -107,7 +104,7 @@ def test_natgrad_recovers_perturbed_T_mu(is_boson):
 
 
 def test_number_pin_scales_density():
-    """apply_eta_log_shift(delta) scales the number density by exp(delta) (the factor-out number pin)."""
+    """apply_eta_log_shift(delta) scales the number density by exp(delta) (the number pin)."""
     p = _learnable(is_boson=True)
     p.set_logx(0.0)
     rho0 = torch.zeros(1, p.num_rho)

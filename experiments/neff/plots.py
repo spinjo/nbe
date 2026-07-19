@@ -1,18 +1,8 @@
-"""neff freeze-out plots, phi4-style file set:
-  - pretraining.pdf  : equilibrium pretrain loss + natgrad diagnostics (phi4 layout).
-  - stepping.pdf     : shared per-ODE-step diagnostics (experiments/stepping_plots.py); the
-                       conservation-flag labels follow cfg.model.processes (self conserves both
-                       neutrino n and E, elastic moves E to the EM sector, all moves n too).
-  - results.pdf      : the money pages with quantitative legends -- N_eff(x), T_EM/T_EM,0(x) with
-                       the entropy reference + (11/4)^(1/3) asymptote, the y^2 f spectral-evolution
-                       overlay, and the n/n0 + e/e0 meters.
-  - xdependence.pdf  : phi4's feature-vs-x pages off the evaluation walk (same curves as results
-                       but plain, no money legends) incl. the per-process collision sizes; the
-                       closure telemetry pages are appended when telemetry.em_closure recorded data.
-  - distribution.pdf / density.pdf : phi4's three-panel pages vs equilibrium at T_0 -- the ratio
-                       panel is literally the neutrino spectral-distortion observable.
-
-Each page is guarded on its data being present (an em_only Run A produces only the T_EM pages)."""
+"""neff freeze-out plots, phi4-style file set: pretraining.pdf (pretrain loss + natgrad diagnostics),
+stepping.pdf (per-ODE-step diagnostics + closure telemetry pages), results.pdf (money pages -- N_eff(x),
+T_EM/T_EM,0(x), y^2 f spectral evolution, n/n0 + e/e0 meters), xdependence.pdf (feature-vs-x pages off
+the evaluation walk), and distribution.pdf/density.pdf (three-panel pages vs equilibrium at T_0). Each
+page is guarded on its data being present (an em_only Run A produces only the T_EM pages)."""
 
 import math
 
@@ -41,7 +31,7 @@ def conservation_flags(cfg):
     """(n_conserved, e_conserved) for the marched neutrino: self-interactions conserve both within
     the nu sector; nu-e scattering moves energy to the EM sector (physics, not error); annihilation
     moves number too."""
-    processes = str(cfg.model.get("processes", "self"))
+    processes = str(cfg.model.processes)
     return processes in ("none", "self", "elastic"), processes in ("none", "self")
 
 
@@ -90,6 +80,7 @@ def _plot_stepping(cfg, plot_path, plot_dict):
             n_conserved=n_conserved,
             e_conserved=e_conserved,
         )
+        _pages_closure(file, plot_dict)
 
 
 # --- results: the money pages, quantitative legends, ordered by relevance --------------------------
@@ -112,9 +103,9 @@ def _plot_results(cfg, plot_path, plot_dict):
 
 
 def _page_neff(file, plot_dict):
-    # N_eff(x) off the trained states, with the expected reference line (3 = coupling off, 3.044 on).
-    # em_logx (committed steps only) is the matching axis -- march_neff skips held slots (as does the
-    # T_EM curve), so pairing it with march_logx (which keeps held entries) would misalign the lengths.
+    # N_eff(x) with reference lines (3 = coupling off; 3.034 = no-QED/no-mixing collision-only value,
+    # coupling on). em_logx (committed steps only) is the matching axis -- march_neff/T_EM skip held
+    # slots that march_logx keeps, so pairing with march_logx would misalign the lengths.
     neff = plot_dict.get("march_neff")
     if not neff:
         return
@@ -131,11 +122,11 @@ def _page_neff(file, plot_dict):
         label="3 (instant decoupling)" + ("" if coupling else " -- expected here"),
     )
     ax.axhline(
-        3.044,
+        3.034,
         color="C3",
         ls=":",
         lw=1,
-        label="3.044 (full theory)" + (" -- expected here" if coupling else ""),
+        label="3.034 (no-QED SM)" + (" -- expected here" if coupling else ""),
     )
     ax.set_xlabel(r"$x$")
     ax.set_ylabel(r"$N_\mathrm{eff}$")
@@ -309,14 +300,13 @@ def _plot_xdependence(plot_path, plot_dict):
             labels=_NEFF_LABELS,
             overlays=overlays,
         )
-        _pages_closure(file, plot_dict)
 
 
 def _pages_closure(file, plot_dict):
-    # debug closure telemetry (telemetry.em_closure): (a) the EM-solve's own integration drift
-    # rho_EM - [rho_EM,0 + W - Q] (~0 to the scheme order), (b) the Q_fitted - Q neutrino energy leak
-    # (the fit's actual delta rho_nu vs the collision-flux estimate fed to the EM solve). ~0 in Run B.
-    # committed-step x-axis (held slots are excluded from the closure accumulation)
+    # debug closure telemetry (telemetry.em_closure): (a) EM-solve integration drift
+    # rho_EM - [rho_EM,0 + W - Q] (~0 to scheme order), (b) Q_fitted - Q neutrino energy leak (fit's
+    # delta rho_nu vs the collision-flux fed to the EM solve). Committed-step x-axis only (held slots
+    # excluded from the accumulation).
     if not plot_dict.get("em_closure"):
         return
     x = [math.exp(lx) for lx in plot_dict.get("em_closure_logx") or plot_dict["march_logx"]]

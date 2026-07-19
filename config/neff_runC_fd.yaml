@@ -1,0 +1,11 @@
+# FD-neutrino cross-check (Escudero's momentum-averaged ansatz): marches the two neutrino species as
+# TRAINABLE (T, mu) EquilibriumParticles (Fermi-Dirac) instead of LearnedParticle; else identical to neff_runC.
+#   venv/bin/python run.py --config-name=neff_runC_fd exp_type=neff
+defaults:
+ - neff_runC
+ - _self_
+
+exp_name: neff_runC_fd
+
+model:
+ neutrino_fd: true

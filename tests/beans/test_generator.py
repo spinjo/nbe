@@ -4,11 +4,10 @@ import torch
 from beans.generator import GammaMixture
 
 
-@pytest.mark.parametrize("n_dist", [1, 100])
+@pytest.mark.parametrize("n_dist,num_quad", [(1, 1), (100, 64)])
 @pytest.mark.parametrize("conc_mean,conc_std,rate_mean,rate_std", [[2, 1, 1, 1]])
-@pytest.mark.parametrize("num_laggauss", [1, 16, 64, 186])
 def test_shapes(
-    n_dist, conc_mean, conc_std, rate_mean, rate_std, num_laggauss, batchsize=16, nsamples=100
+    n_dist, conc_mean, conc_std, rate_mean, rate_std, num_quad, batchsize=16, nsamples=100
 ):
     """Shapes of the basic generator functions."""
     torch.set_default_dtype(torch.float64)
@@ -19,7 +18,7 @@ def test_shapes(
         conc_std=conc_std,
         rate_mean=rate_mean,
         rate_std=rate_std,
-        num_laggauss=num_laggauss,
+        num_quad=num_quad,
     )
 
     params = torch.randn(batchsize, generator.num_params)
@@ -45,22 +44,22 @@ def test_shapes(
 
 @pytest.mark.parametrize("n_dist", [1, 100])
 @pytest.mark.parametrize("conc_mean,conc_std,rate_mean,rate_std", [[2, 1, 1, 1]])
-@pytest.mark.parametrize("num_laggauss", [16, 64, 186])
-@pytest.mark.parametrize("power", range(1, 10))
+@pytest.mark.parametrize("num_quad", [16, 186])  # 16 = borderline vs tolerance, 186 = high-quality
+@pytest.mark.parametrize("power", [1, 2, 5, 9])
 def test_moments_agreement(
     n_dist,
     conc_mean,
     conc_std,
     rate_mean,
     rate_std,
-    num_laggauss,
+    num_quad,
     power,
     batchsize=16,
     nsamples=100,
 ):
     """Analytic power_moment matches the laggauss general_moment."""
     torch.set_default_dtype(torch.float64)
-    torch.manual_seed(0)  # num_laggauss=16 is borderline vs the 1e-3 tolerance
+    torch.manual_seed(0)  # num_quad=16 is borderline vs the 1e-3 tolerance
 
     generator = GammaMixture(
         n_dist=n_dist,
@@ -68,7 +67,7 @@ def test_moments_agreement(
         conc_std=conc_std,
         rate_mean=rate_mean,
         rate_std=rate_std,
-        num_laggauss=num_laggauss,
+        num_quad=num_quad,
     )
 
     params = torch.randn(batchsize, generator.num_params)
@@ -125,12 +124,12 @@ def test_reweight_clamps_on_overheating(n_dist=8):
     assert torch.isfinite(gen.log_prob(tp, y)).all()
 
 
-def test_general_moment_extra_dims(batchsize=5, N=7, n_dist=8, num_laggauss=32):
+def test_general_moment_extra_dims(batchsize=5, N=7, n_dist=8, num_quad=32):
     """extra_dims=1: column j of the (B,N) moment equals the plain (B,) moment restricted to column j."""
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     generator = GammaMixture(
-        n_dist=n_dist, conc_mean=2, conc_std=1, rate_mean=1, rate_std=1, num_laggauss=num_laggauss
+        n_dist=n_dist, conc_mean=2, conc_std=1, rate_mean=1, rate_std=1, num_quad=num_quad
     )
     params = torch.randn(batchsize, generator.num_params)
     ext = torch.rand(batchsize, N, 1) + 0.5  # external arg-grid, distinct per (B, N)

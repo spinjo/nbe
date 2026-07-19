@@ -6,7 +6,7 @@ import torch
 from beans.mlp import MLP
 from beans.particle import LearnedParticle, ParticleState
 
-GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_laggauss=32)
+GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
 TINY_MLP = partial(MLP, hidden_channels=8, hidden_layers=2, activation="tanh")
 
 
@@ -117,9 +117,11 @@ def test_eta_channel_has_nonzero_jacobian(is_boson):
     assert J[:, 1:].abs().sum() > 0  # generator channels
 
 
-def test_eta_channel_used_through_mlp():
-    """y2f through a real MLP head (force_mlp): the eta-correction channel (final-layer row 0) carries
-    gradient -- it scales y^2*f."""
+def test_corr_and_shape_channels_both_gradient_through_mlp():
+    """y2f through a real MLP head (force_mlp): corr = log_norm(params) - log(n_dist) is DERIVED from
+    every logit channel (index 0 of each (n_dist, 3) triplet), not a separate row -- both the logit
+    channels (feeding corr AND the mixture shape via log_softmax) and the rate/conc channels carry
+    gradient through the loss."""
     particle = _particle(n_dist=4, force_mlp=True, net=TINY_MLP)
     rho, y, *consts = _prepared(particle, Ns=8)
     theta = _theta(particle)
@@ -130,9 +132,11 @@ def test_eta_channel_used_through_mlp():
     grads, _ = torch.func.vmap(torch.func.grad_and_value(fn), in_dims=(None, 0, 0, 0, 0))(
         theta, rho, y, *consts
     )
-    last = f"net.mlp.{len(particle.net.mlp) - 1}"  # final Linear: row 0 feeds the eta channel
-    assert grads[f"{last}.weight"][:, 0, :].abs().sum() > 0  # eta channel
-    assert grads[f"{last}.weight"][:, 1:, :].abs().sum() > 0  # generator channels
+    last = f"net.mlp.{len(particle.net.mlp) - 1}"  # final Linear: out_channels = 3*n_dist rows
+    w = grads[f"{last}.weight"]  # (Ns, 3*n_dist, in_channels)
+    assert w[:, 0::3, :].abs().sum() > 0  # logit channels
+    assert w[:, 1::3, :].abs().sum() > 0  # rate channels
+    assert w[:, 2::3, :].abs().sum() > 0  # conc channels
 
 
 def test_op_value_and_jac_on_real_particle(get_flat_funcs):

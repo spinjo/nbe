@@ -109,7 +109,7 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
     @torch.no_grad()
     def _direction(self, i, op, r, weights, deflate=None, w_grad=None):
         """Update direction (theta-pytree) plus step-control diagnostics. deflate (Ns,) or (Ns, k):
-        W-metric directions Schur-eliminated from the GN solve (the factored-out coordinates; see
+        W-metric directions Schur-eliminated from the GN solve (the pinned coordinates; see
         solvers). w_grad: optional separate residual (gradient) weighting; None -> use `weights`."""
         extra = dict.fromkeys(self._STEP_CONTROL_KEYS)
         if self.direction == "gradient":
@@ -130,26 +130,33 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         return self.solver.unflatten(delta_flat), extra
 
     @torch.no_grad()
-    def step(self, closure, apply=True):
+    def step(self, closure, apply=True, frozen=None):
         """One optimization step over all particles.
 
-        closure: zero-arg, returns a per-particle list of ``(rho, y, target, weights)`` optionally
-        extended with ``deflate`` ((Ns,) or (Ns, k) W-metric directions Schur-eliminated from the GN).
-        Called once; the line search re-evaluates only the loss.
-        apply=False reports diagnostics (loss, solver spectrum) without moving theta (step_scale is
-        None). Returns per-particle lists keyed by "loss", "step_scale", and DIAGNOSTIC_KEYS (None
-        when a feature is off).
+        closure: zero-arg, returns per-particle ``(rho, y, target, weights[, deflate, w_grad, w_fn])``
+        (see optional-item comments below). Called once; the line search only re-evaluates the loss.
+        apply=False reports diagnostics without moving theta (step_scale is None).
+        frozen: optional per-particle bool list; a frozen particle is left untouched and reports None
+        diagnostics, keeping the returned lists index-aligned with the batch.
+        Returns dict keyed by "loss", "step_scale", DIAGNOSTIC_KEYS.
         """
         batch = closure()
         info = {k: [] for k in ("loss", "step_scale", *self.DIAGNOSTIC_KEYS)}
         for i, item in enumerate(batch):
+            if frozen is not None and frozen[i]:  # held species: leave theta, emit None diagnostics
+                info["loss"].append(None)
+                info["step_scale"].append(None)
+                for k in self.DIAGNOSTIC_KEYS:
+                    info[k].append(None)
+                continue
             rho, y, target, weights = item[:4]
             deflate = item[4] if len(item) > 4 else None
-            # optional 6th element: separate gradient/objective weighting. None -> metric and gradient
-            # share `weights` (bit-identical to the no-split path). When given, the objective (pre/
-            # line-search loss) uses w_grad so the accepted step tracks the w_grad fixed point.
+            # optional 6th element: separate gradient/objective weighting; None -> share `weights`.
             w_grad = item[5] if len(item) > 5 else None
             w_obj = weights if w_grad is None else w_grad
+            # optional 7th element: fresh-weight closure w_fn(values) -> weights, re-evaluated by the
+            # line search at each candidate; None -> line search compares under the frozen w_obj.
+            w_fn = item[6] if len(item) > 6 else None
             op = self._build_op(i, rho, y)
             p_hat = (
                 op.values()
@@ -157,12 +164,12 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
                 else op.value_and_jac(self.chunk_size)[0]
             )
             r = p_hat - target
-            pre = self._half_weighted_sq(r, w_obj).item()
+            pre = self._half_weighted_sq(r, w_obj if w_fn is None else w_fn(p_hat)).item()
             dtheta, extra = self._direction(i, op, r, weights, deflate, w_grad=w_grad)
             if not apply:  # diagnostics-only: leave theta as-is
                 step_scale = None
             elif self.step_control == "line_search":
-                step_scale = self._line_search(i, op, target, w_obj, dtheta, pre)
+                step_scale = self._line_search(i, op, target, w_obj, dtheta, pre, w_fn=w_fn)
             else:
                 self._apply(i, dtheta)
                 step_scale = self.lr
@@ -174,15 +181,19 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         return info
 
     @torch.no_grad()
-    def _line_search(self, i, op, target, weights, dtheta, pre):
+    def _line_search(self, i, op, target, weights, dtheta, pre, w_fn=None):
         """Halve the step until the weighted loss does not increase; return that scale, or 0.0.
-        Writes theta in place (not via _apply, which would double-scale with lr)."""
+        Writes theta in place (not via _apply, which would double-scale with lr). w_fn, when given,
+        re-evaluates the objective weighting at each candidate's own values() instead of the frozen
+        `weights`."""
         snap = {n: self._params[i][n].detach().clone() for n in self._names[i]}
         scale = self.lr
         for _ in range(self.max_backtracks):
             for n in self._names[i]:
                 self._params[i][n].copy_(snap[n]).add_(dtheta[n], alpha=scale)
-            post = self._half_weighted_sq(op.values() - target, weights).item()
+            vals = op.values()
+            w = weights if w_fn is None else w_fn(vals)
+            post = self._half_weighted_sq(vals - target, w).item()
             if math.isfinite(post) and post <= pre:
                 return scale
             scale *= 0.5

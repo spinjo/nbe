@@ -3,12 +3,13 @@
 import math
 from types import SimpleNamespace
 
+import pytest
 import torch
 
-from beans.bath import Bath, CollisionTerm
+from beans.bath import Bath, CollisionStepTerm, CollisionTerm
 from beans.particle import EquilibriumParticle, LearnedParticle
 
-GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_laggauss=32)
+GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
 
 
 class _ConstAmpCollision(CollisionTerm):
@@ -24,9 +25,10 @@ class _ConstAmpCollision(CollisionTerm):
 class _PosLambdaCollision(_ConstAmpCollision):
     """Force Lambda = +1 so integrand = det >= 0."""
 
-    def get_Lambda(self, p):
+    def get_Lambda(self, p, with_kappa=False):
         o = torch.ones(p.shape[:-2], dtype=p.dtype, device=p.device)  # (Ns, N)
-        return o, o, torch.zeros_like(o)
+        kappa = torch.zeros_like(o) if with_kappa else None
+        return o, o, torch.zeros_like(o), kappa
 
 
 class _MockBath(Bath):
@@ -100,7 +102,7 @@ def test_reduce_mc_stable_for_large_mean():
     ref = (delta.var(-1, correction=1) / n).sqrt()  # exact two-pass reference
     torch.testing.assert_close(std_two, ref, rtol=1e-12, atol=0)
 
-    # the removed one-pass pooled form is badly wrong on this data -> justifies keeping the list
+    # one-pass pooled form (s2 - s1^2/n) is badly wrong on this data -> justifies the two-pass list
     s1, s2 = delta.sum(-1), delta.square().sum(-1)
     var_one = (s2 - s1 * s1 / n) / (n - 1)
     var_ref = delta.var(-1, correction=1)
@@ -128,7 +130,7 @@ def test_accumulate_shapes_and_consistency():
     single-chunk mean within a few combined sigma (independent draws of the same estimator)."""
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
-    ns, nsamples, K = 8, 128, 16
+    ns, nsamples, K = 8, 128, 4
 
     p = _learned_particle()
     bath = _MockBath([p], collision_cls=_PosLambdaCollision)
@@ -308,7 +310,7 @@ def test_tail_diagnostics_shape_and_ranges():
     production step-term path (called independently, same MockBath instance)."""
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
-    ns, nsamples = 8, 2000
+    ns, nsamples = 8, 256
 
     p = _learned_particle()
     bath = _MockBath([p], collision_cls=_PosLambdaCollision)
@@ -337,3 +339,42 @@ def test_pareto_k_light_tail_vs_heavy_tail():
     k_heavy = Bath._pareto_k(heavy)
     assert k_light < 0.3
     assert k_heavy > k_light + 0.3
+
+
+def test_collision_step_term_cat_concatenates_and_reduces_share():
+    """CollisionStepTerm.cat joins independent outer batches (the stepper's accumulate_batchsize)
+    field-by-field. A single spike-dominated chunk has share = max|s|/sum|s| ~ 1; concatenating
+    `nbatch` such chunks dilutes it to ~1/nbatch -- the outer-batch variance reducer, at the term level."""
+    torch.set_default_dtype(torch.float64)
+    Ns, nbatch = 8, 4
+
+    def spike_chunk():
+        st = torch.zeros(Ns)
+        st[0] = 100.0  # one dominant sample per chunk
+        o = torch.ones(Ns)
+        return CollisionStepTerm(step_term=st, std=1e-3 * o, c_over_h=st, kappa=0.5 * o)
+
+    chunks = [spike_chunk() for _ in range(nbatch)]
+    joined = CollisionStepTerm.cat(chunks)
+
+    for field in ("step_term", "std", "c_over_h", "kappa"):
+        assert getattr(joined, field).shape == (nbatch * Ns,)
+        expected = torch.cat([getattr(c, field) for c in chunks])
+        assert torch.equal(getattr(joined, field), expected)
+
+    share_one = 100.0 / float(chunks[0].step_term.abs().sum())
+    share_joined = float(joined.step_term.abs().max()) / float(joined.step_term.abs().sum())
+    assert share_one > 0.99  # single chunk: one draw dominates
+    assert share_joined == pytest.approx(share_one / nbatch, rel=1e-9)  # concat cuts it ~1/nbatch
+
+
+def test_collision_step_term_cat_single_is_identity_and_preserves_none_kappa():
+    """A single chunk returns unchanged (byte identity -> accumulate_batchsize=1 is the single-draw
+    path), and a None kappa (with_kappa=False collisions) stays None through the concatenation."""
+    torch.set_default_dtype(torch.float64)
+    o = torch.ones(5)
+    term = CollisionStepTerm(step_term=2.0 * o, std=o, c_over_h=2.0 * o, kappa=None)
+    assert CollisionStepTerm.cat([term]) is term  # single chunk: exact identity
+    pooled = CollisionStepTerm.cat([term, term])
+    assert pooled.kappa is None  # None-preserving
+    assert pooled.step_term.shape == (10,)

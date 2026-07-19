@@ -1,0 +1,79 @@
+# Shared x-march defaults: the stepper / Picard / collision / telemetry / pretrain knobs every
+# stepping experiment composes (phi4 / phi4_n / neff / best). Non-stepping configs (detbal) do NOT
+# include this. Canonical explanations live here once; derived configs override only their diffs.
+# The march RANGE (logx_min/logx_max or best's t_max) is experiment-specific and stays in each config.
+
+# x-evolution step-size machinery. For H!=0 experiments the clock is logx=log(m(x)/T); best's static
+# box (H=0) reuses the same fields verbatim with dlogx meaning dt.
+evolution:
+ dlogx: 0.2               # initial step; pi adapts it between dlogx_min and dlogx_max
+ integrator: bdf2         # implicit: crank_nicolson (2nd, A-stable) | implicit_euler (1st, L-stable) | bdf2 (2nd, L-stable); explicit: explicit_euler (1st) | ab2 (2nd). Pins need implicit (explicit spikes/leaks number).
+ step_control: pi         # pi (embedded-error adaptive; needs crank_nicolson, bdf2 or ab2) | fixed
+ dlogx_min: 0.02          # dlogx floor (also the reject-and-retry floor)
+ dlogx_max: 0.075         # dlogx ceiling
+ shrink: 0.5              # retry: shrink dlogx on a rejected step (pi only; inert under fixed)
+ max_retries: 4           # retry: max reject-and-retry attempts per step
+ max_holds: 5             # consecutive held (rolled-back) slots before the march hard-fails
+ cfl_guard: null          # reject a step whose Fisher-Rao length (relative move of g=y^2*f) exceeds this -> retry smaller. null -> off
+ error_norm:              # local-error scale sc = atol + rtol*|g| + c_mc*sigma_MC; also the reported fres
+  atol: 1e-6             # absolute tolerance band for the per-step local error in g=y^2*f
+  rtol: 1e-3             # relative tolerance band (vs |g|) -- the physical accuracy knob
+  c_mc: 2.0             # noise-interlock factor: folds c_mc*sigma_e into the error scale
+ pi:                      # embedded-error controller (used only when step_control=pi)
+  tol: 1.0               # normalized WRMS accept threshold (physical tol set by error_norm.rtol)
+  beta: 0.9              # safety factor
+  kI: 0.7                # integral gain
+  kP: 0.4                # proportional gain
+  rho_min: 0.5           # min step ratio per accept
+  rho_grow: 1.5          # growth cap per accept
+  dlogx_floor: null      # MC-noise floor on dlogx; null -> use dlogx_min
+  err_floor: 0.0         # floor the control signal; >0 kills frozen-tail dt whiplash on sub-tol noise
+
+# Picard inner loop per x-step (4-flag exit: noop / healthy -> accept, stall / cap -> reject)
+picard:
+ max_iters: 30
+ chi2_acc: 1.2           # accept at the MC noise floor when robust (median) reduced chi^2 <= this
+ eta_plateau: 0.05       # min relative redchi2 improvement that counts as progress
+ patience: 3             # iters without progress -> accept (healthy) at the expressivity-floor plateau
+ div_factor: 5.0         # reject (stall) when redchi2 grows past this x its start -> dlogx too large
+ div_fres: 1.0           # reject (stall) when fres grows past this x its start
+ snr_min: 1.0            # advisory: median |C/H|/std below which drift is sub-resolution
+ n_tol: null             # accept once abundance stops moving between Picard iterates (implicit only); null -> use redchi2 criteria above
+ use_patankar: true      # false -> plain Picard instead of the semi-implicit (Patankar) solve
+ hk_freeze: 100.0        # above this h*kappa: hold shape, move only the (T, mu) pins, drop species flux from the EM sink. null/0 -> off. safe range 100-200, cliff at 250
+
+# collision step term y^2*(C/H)
+collision:
+ nsamples: 250            # inner MC samples per outer point; a COST knob, not an n-conservation lever (that's training.batchsize)
+ accumulate_nsamples: 1   # average this many independent inner-MC chunks per eval: effective nsamples*accumulate_nsamples, std down by sqrt, at one chunk's peak memory. INNER-MC memory lever; for OUTER batch use training.batchsize
+ weight_rel_floor: 1e-4   # relative floor on the per-sample redchi2 std denominator (telemetry/accept)
+ madnis:                  # optional MadNIS importance-sampling flow for the collision integral
+  enabled: false          # collision.madnis.enabled=true to switch on
+  bin_count: 10
+  subnet_hidden_dim: 32
+  subnet_layers: 3
+  loss: variance          # variance | kl
+  cache_sample: false     # stash (v, log q) per chunk for the score hook (O(Ns*N*D) memory)
+  training:
+   mode: gd                # gd (Adam) | natgrad | null (sampling only)
+   lr: 1e-3                # gd (Adam) step size; natgrad uses ~1.0 but is unstable on this objective
+   train_samples: 512      # per-update subsample of the (Ns*N) chunk
+   init_seed: null         # seed the (madspace-unseeded) hidden-layer reinit for reproducible runs
+   line_search: true       # natgrad only: backtrack on the true loss
+   max_backtracks: 30      # natgrad line-search backtrack cap
+   solver:                 # natgrad only: Np~10^4 >> train_samples -- gram+diag_shift, not naive+rcond
+    name: gram
+    diag_shift: 1e-5
+    rcond: null
+
+# conservation telemetry: species-0 + joint cross-species invariant fluxes (see beans/ode/monitor.py)
+telemetry:
+ enabled: true
+ stride: 0                # >0: run the strided richardson/shadow probes every Nth step (extra forward)
+ log_stride: 50           # >0: print a periodic conservation audit line every Nth committed step
+
+# pretrain quality gate at x0: the march preserves the boundary condition, so refuse a bad IC fit
+pretrain:
+ gate_tol: 1e-3           # reject the x0 IC if the relative pretrain residual exceeds this
+ gate_strict: true        # true -> raise on a bad IC; false -> warn and march anyway
+ gate_retries: 2          # gate FAIL re-enters the equilibrium fit (fresh ES window) this many times

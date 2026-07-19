@@ -1,9 +1,11 @@
+import math
+
 import torch
 
 from beans.mlp import MLP
 from beans.particle import LearnedParticle, _DirectParams
 
-GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_laggauss=32)
+GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
 
 
 def _mlp_net(in_channels, out_channels):
@@ -31,8 +33,9 @@ def _particle(n_dist=8, **kwargs):
 
 
 def test_num_rho0_builds_direct_parameter():
-    """num_rho=0 -> _DirectParams wrapping one (3*n_dist + 1,) nn.Parameter: a leading eta-correction
-    channel (init 0 -> eta_bare = eta_equi) plus the 3*n_dist generator params."""
+    """num_rho=0 -> _DirectParams wrapping one (3*n_dist,) nn.Parameter: the Gamma-mixture logits/rate/
+    conc. corr = log_norm(params) - log(n_dist) is DERIVED from the logits (zeroed at init -> eta_bare
+    = eta_equi), not a separate parameter."""
     torch.set_default_dtype(torch.float64)
     n_dist = 8
     particle = _particle(n_dist=n_dist)
@@ -40,15 +43,17 @@ def test_num_rho0_builds_direct_parameter():
     assert isinstance(particle.net, _DirectParams)
     p = particle.net.generator_params
     assert isinstance(p, torch.nn.Parameter)
-    assert p.shape == (3 * n_dist + 1,)
-    assert p[0] == 0.0  # eta-correction channel init 0
+    assert p.shape == (3 * n_dist,)
+    _, corr = particle._split_params(p)
+    torch.testing.assert_close(corr, torch.zeros(()), atol=1e-9, rtol=0)  # zeroed at init
     assert "net.generator_params" in dict(particle.named_parameters())
-    assert not torch.allclose(p[1:], p[1])  # generator components not all identical
+    assert not torch.allclose(p, p[0])  # generator components not all identical
 
 
 def test_prepare_direct_params():
     """prepare runs through _DirectParams; with corr=0 the boson eta_density == partner's (norm == 1).
-    The prepared state holds the eta-stripped generator params."""
+    The prepared state's gen_params IS the full generator_params buffer (corr is derived, not a
+    separate channel to strip)."""
     torch.set_default_dtype(torch.float64)
     particle = _particle()
     rho = torch.zeros(1, 0)
@@ -58,9 +63,9 @@ def test_prepare_direct_params():
         particle.eta_density, particle.equilibrium_partner.eta_density, rtol=0, atol=0
     )
     assert isinstance(particle._state.gen_params, torch.Tensor)
-    torch.testing.assert_close(  # gen params = the param sans the leading eta channel
+    torch.testing.assert_close(
         particle._state.gen_params,
-        particle.net.generator_params[1:].expand(1, -1),
+        particle.net.generator_params.expand(1, -1),
         rtol=0,
         atol=0,
     )
@@ -75,7 +80,7 @@ def test_prepare_reads_live_param():
     particle.prepare(rho)
     torch.testing.assert_close(
         particle._state.gen_params,
-        particle.net.generator_params[1:].expand(1, -1),
+        particle.net.generator_params.expand(1, -1),
         rtol=0,
         atol=0,
     )
@@ -88,7 +93,7 @@ def test_prepare_reads_live_param():
     particle.prepare(rho)
     torch.testing.assert_close(
         particle._state.gen_params,
-        particle.net.generator_params[1:].expand(1, -1),
+        particle.net.generator_params.expand(1, -1),
         rtol=0,
         atol=0,
     )
@@ -205,3 +210,97 @@ def test_energy_shift():
         ebar = float(p.get_energy_density().mean()) / float(p.get_number_density().mean())
     assert ebar < e0 / n0
     assert_forward_matches_get_f()
+
+
+def test_energy_shift_boson_exact_identity():
+    """apply_energy_shift(b) on a boson multiplies fit_quantity pointwise by exactly exp(-b*z),
+    z=(E-m)/T: corr = log_norm(params) - log(n_dist) and the reweight's own normalization shift move
+    by the identical amount and cancel exactly (see LearnedParticle.energy_reweight_response)."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(1)
+    p = LearnedParticle(
+        num_rho=0,
+        mass=1.0,
+        is_boson=True,
+        temperature=1.0,
+        dofs=1,
+        generator_kwargs=dict(n_dist=8, **GEN_KWARGS),
+    )
+    rho = torch.zeros(4, 0)
+    p.set_logx(0.0)
+    p.prepare(rho)
+    y = torch.linspace(0.1, 8, 20).unsqueeze(0).expand(4, -1)
+    g_old = p.fit_quantity(rho, y)[0].detach().clone()
+    E = p.get_energy(y)[0]
+    z = (E - float(p.mass.reshape(-1)[0])) / p.temperature
+
+    b = 0.3
+    p.apply_energy_shift(b)
+    p.prepare(rho)
+    g_new = p.fit_quantity(rho, y)[0].detach()
+    torch.testing.assert_close(g_new, g_old * torch.exp(-b * z), rtol=1e-10, atol=1e-12)
+
+
+def test_eta_log_shift_scales_fit_quantity_exactly():
+    """apply_eta_log_shift(delta) scales fit_quantity by exactly exp(delta), for both boson and
+    fermion -- corr is a uniform logit shift (softmax-invariant on the mixture shape), so it factors
+    out of f_bare exactly regardless of which parametrization carries it."""
+    torch.set_default_dtype(torch.float64)
+    for is_boson in (True, False):
+        torch.manual_seed(2)
+        p = LearnedParticle(
+            num_rho=0,
+            mass=1.0,
+            is_boson=is_boson,
+            temperature=1.0,
+            dofs=1,
+            generator_kwargs=dict(n_dist=8, **GEN_KWARGS),
+        )
+        rho = torch.zeros(4, 0)
+        p.set_logx(0.0)
+        p.prepare(rho)
+        y = torch.linspace(0.1, 8, 20).unsqueeze(0).expand(4, -1)
+        f_bare_old = (
+            p._get_f_bare(y)[0].detach().clone()
+        )  # eta_bare*mixture, pre-Pauli for fermions
+
+        delta = 0.4
+        p.apply_eta_log_shift(delta)
+        p.prepare(rho)
+        f_bare_new = p._get_f_bare(y)[0].detach()
+        torch.testing.assert_close(f_bare_new, f_bare_old * math.exp(delta), rtol=1e-10, atol=1e-12)
+
+
+def test_migrate_legacy_generator_params_round_trip():
+    """Old direct-params format: a leading channel c (eta correction) + the (3*n_dist,) mixture
+    buffer. Migrating reproduces the SAME normalized mixture (log_softmax is invariant to the uniform
+    logit shift) and moves corr by exactly c -- an exact round-trip of the old two-part
+    eta_bare = eta_equi*exp(c)*mixture(new_params) into the new single-buffer parametrization."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(3)
+    p = LearnedParticle(
+        num_rho=0,
+        mass=1.0,
+        is_boson=True,
+        temperature=1.0,
+        dofs=1,
+        generator_kwargs=dict(n_dist=8, **GEN_KWARGS),
+    )
+    new_params = p.net.generator_params.detach().clone()  # corr == 0 at init
+    c = 0.73
+    old = torch.cat([torch.tensor([c]), new_params])
+
+    migrated = LearnedParticle.migrate_legacy_generator_params(old)
+    assert migrated.shape == new_params.shape
+
+    inner = p.generator.generator
+    lw_new, conc_new, rate_new = inner._unpack_params(new_params)
+    lw_mig, conc_mig, rate_mig = inner._unpack_params(migrated)
+    torch.testing.assert_close(lw_mig, lw_new, rtol=0, atol=1e-12)  # softmax-invariant shift
+    torch.testing.assert_close(conc_mig, conc_new, rtol=0, atol=1e-12)
+    torch.testing.assert_close(rate_mig, rate_new, rtol=0, atol=1e-12)
+
+    corr_new = float(p.generator.log_norm(new_params)) - math.log(inner.n_dist)
+    corr_mig = float(p.generator.log_norm(migrated)) - math.log(inner.n_dist)
+    assert abs(corr_new) < 1e-9  # fresh init -> corr 0
+    assert abs(corr_mig - c) < 1e-9  # migration reproduces the old eta_bare exactly

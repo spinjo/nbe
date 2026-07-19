@@ -20,9 +20,15 @@ from beans.generator import (
     z_to_unit_scaled,
     z_to_unit_weibull,
 )
-from beans.laggauss import get_nodes_weights
+from beans.quadrature import get_nodes_weights, resolve_use_hermgauss
+from beans.stratified import StratifiedLaw, _rows_identical
 
 UNIT_MAP_KINDS = ("exp", "scaled_exp", "weibull")
+
+# g_measure selects which g_p(y) = y^2*E(y)^(p-1)*f(y) is fitted/sampled: eta(p=0)->2*eta,
+# number(p=1, default)->n, energy(p=2)->rho. Physics is p-invariant; p only reweights the
+# natgrad metric and outer-sampling variance.
+G_MEASURE_POWERS = {"eta": 0, "number": 1, "energy": 2}
 
 
 def _pad_like(t: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
@@ -41,7 +47,11 @@ class ParticleState:
 
 
 class _DirectParams(Module):
-    """One (out,) Parameter broadcast over the (Ns,) rho batch; forward has no rho dependence."""
+    """One (out,) Parameter broadcast over the (Ns,) rho batch; forward has no rho dependence.
+
+    `learn_eta` has no effect here -- it's read elsewhere (stepper.py, EquilibriumParticle) as the
+    pin gate marker for whichever channel the number/energy pins move (mixture logits
+    for LearnedParticle, (T, mu) for EquilibriumParticle)."""
 
     def __init__(
         self,
@@ -51,24 +61,11 @@ class _DirectParams(Module):
     ):
         super().__init__()
         assert num_params > 0, "num_params must be positive"
-        params = init_scale * torch.randn(num_params)
-        if learn_eta:
-            params = torch.cat(
-                [params.new_zeros(1), params]
-            )  # eta-correction channel first, init 0
         self.learn_eta = learn_eta
-        self.generator_params = Parameter(params)
+        self.generator_params = Parameter(init_scale * torch.randn(num_params))
 
     def forward(self, rho: torch.Tensor) -> torch.Tensor:
         return self.generator_params.expand(rho.shape[0], -1)
-
-    @torch.no_grad()
-    def shift_eta_channel(self, delta: float):
-        # add delta to the eta-correction channel (output 0) -> scales eta_bare by exp(delta); used by
-        # the stepper's eta-channel block solve
-        if not self.learn_eta:
-            raise RuntimeError("shift_eta_channel needs learn_eta=True (no eta-correction channel)")
-        self.generator_params[0] += delta
 
 
 class DegenerateProposalError(RuntimeError):
@@ -116,6 +113,7 @@ class AbstractParticle(Module):
         chem_pot: float = 0.0,
         scale: float = 1,
         unit_map: str = "exp",
+        g_measure: str = "number",
     ):
         super().__init__()
         self._mass = mass
@@ -125,6 +123,12 @@ class AbstractParticle(Module):
         self._is_boson = is_boson
         self.sign = 1 if is_boson else -1
         self._dofs = dofs
+
+        assert g_measure in G_MEASURE_POWERS, (
+            f"g_measure must be one of {tuple(G_MEASURE_POWERS)}, got {g_measure!r}"
+        )
+        self.g_measure = g_measure
+        self.e_power = G_MEASURE_POWERS[g_measure]  # p in {0, 1, 2}
 
         assert scale >= 0
         self.scale = scale
@@ -212,6 +216,61 @@ class AbstractParticle(Module):
         y = y.clamp(min=self.y_min)
         return self._log_C_eta(y, self.get_energy(y))
 
+    def g_weight(self, y: torch.Tensor):
+        # y^2 * E(y)^(p-1), the y-dependent (theta-independent) factor turning f into g_p.
+        # p=1 is the plain y^2 identity (no energy factor at all).
+        y2 = y**2
+        if self.e_power == 1:
+            return y2
+        E = self.get_energy(y).clamp(min=self.tiny)
+        return y2 / E if self.e_power == 0 else y2 * E
+
+    def f_from_g(self, g: torch.Tensor, y: torch.Tensor):
+        # inverse of g_weight: f = g / (y^2 * E^(p-1))
+        return g / self.g_weight(y).clamp(min=self.tiny)
+
+    def equilibrium_g(self, y: torch.Tensor):
+        # equilibrium_y2f generalized to the active g_measure -- the pretrain/validation target.
+        return self.g_weight(y) * self._equilibrium_f(y)
+
+    def sampling_energy_norm(self, power: int):
+        # <E^power> under the base sampling density q propto y^2 f / E, via the density ratio
+        # g_power/(2*eta). Generic fallback; LearnedParticle overrides per-power for exactness.
+        if power == 0:
+            return (
+                self.get_eta_density()
+                .reshape(-1)
+                .new_ones(self.get_eta_density().reshape(-1).shape)
+            )
+        eta = self.get_eta_density().reshape(-1).clamp(min=self.tiny)
+        if power == 1:
+            return self.get_number_density().reshape(-1) / (2 * eta)
+        if power == 2:
+            return self.get_energy_density().reshape(-1) / (2 * eta)
+        raise ValueError(f"sampling_energy_norm supports power in {{0,1,2}}, got {power!r}")
+
+    def mean_sampling_energy(self):
+        # <E> under the outer sampling density q propto y^2 f / E; = number_density / (2 eta_density)
+        # (dofs/2pi^2 cancels). Normalizer of the energy-tilted outer law q' propto y^2 f (power=1).
+        return self.sampling_energy_norm(1)
+
+    def outer_log_prob(self, y: torch.Tensor, power: int | None = None):
+        # log density of the E^power-tilted outer sampler q_power propto y^2 E^(power-1) f (power=None
+        # -> self.e_power); power=0 reduces to get_log_prob exactly. CONTRACT: a subclass overriding
+        # sample()/get_log_prob() must override sample_outer()/outer_log_prob()/stratified_law()
+        # consistently, else the draw/density surfaces disagree.
+        p = self.e_power if power is None else power
+        if p == 0:
+            return self.get_log_prob(y)
+        mE = _pad_like(self.sampling_energy_norm(p), y).clamp(min=self.tiny)
+        return self.get_log_prob(y) + p * self.get_energy(y).clamp(min=self.y_min).log() - mE.log()
+
+    def stratified_law(self, measure: str) -> StratifiedLaw | None:
+        # declares q(z) = M(z)*w(z)/Z in kin/T space for beans.stratified.sample_stratified;
+        # None (default) -> not stratifiable, iid fallback. Same override contract as
+        # sample_outer/outer_log_prob above.
+        return None
+
     def _z_to_unit(self, z: torch.Tensor):
         # dispatch on self.unit_map; the dynamic kinds pad prepare()'s params to broadcast with z.
         if self.unit_map == "exp":
@@ -268,7 +327,8 @@ class AbstractParticle(Module):
         return 1.0 / (((energy - self.chem_pot) / self.temperature).exp() - self.sign)
 
     def equilibrium_y2f(self, y: torch.Tensor):
-        return y**2 * self._equilibrium_f(y)
+        # alias == equilibrium_g at the default g_measure="number" (p=1)
+        return self.equilibrium_g(y)
 
     def equilibrium_density(self, y: torch.Tensor, exact_eta: bool = False):
         # exact closed-form density (Bose k-series too inaccurate at small y/T)
@@ -315,13 +375,19 @@ class LearnedParticle(AbstractParticle):
 
         self.num_rho = num_rho
         self.force_mlp = force_mlp and num_rho == 0  # force_mlp is a num_rho==0 concept
-        out_channels = 1 + inner_generator.num_params  # +1 eta-correction channel
+        out_channels = (
+            inner_generator.num_params
+        )  # corr lives IN the logits (log_norm), no +1 channel
         if num_rho == 0 and not self.force_mlp:
             self.net = _DirectParams(
                 inner_generator.num_params,
                 generator_init_scale,
                 learn_eta=True,
             )
+            with torch.no_grad():  # zero corr at init
+                gp = self.net.generator_params
+                delta = float(inner_generator.log_norm(gp)) - math.log(inner_generator.n_dist)
+                gp.copy_(inner_generator.shift_log_norm(gp, -delta))
         elif self.force_mlp:
             self.net = net(in_channels=0, out_channels=out_channels)
         else:
@@ -343,8 +409,12 @@ class LearnedParticle(AbstractParticle):
         self.equilibrium_partner.set_logx(logx)  # so eta_equi tracks x too
 
     def _split_params(self, params: torch.Tensor):
-        # generator params, then leading eta-correction channel
-        return params[..., 1:], params[..., 0]
+        # corr is a DERIVED scalar, not a separate channel: corr = log_norm(params) - log(n_dist)
+        # (logsumexp of the raw mixture logits minus its zero-init reference). GammaMixture.reweight
+        # shifts log_norm by exactly +log Z(b), so corr automatically carries reweight's normalization.
+        inner = self.generator.generator
+        corr = self.generator.log_norm(params) - math.log(inner.n_dist)
+        return params, corr
 
     @staticmethod
     def _eta_bare(eta_equi: torch.Tensor, eta_log_corr: torch.Tensor, max: float = 20):
@@ -362,15 +432,18 @@ class LearnedParticle(AbstractParticle):
         """Pure per-sample y^2*f for natgrad: rho (num_rho,), y/mass_T/eta_equi scalars -> scalar.
 
         theta enters only via module params (functional_call substitutes them); net must stay
-        per-sample-safe (no BatchNorm / dim-0 reductions); batched = vmap. eta is trained via the
-        correction channel, eta_bare = eta_equi*exp(corr). The energy reweight exp(-b*E) that pins the
-        temperature lives in the generator params (apply_energy_shift), so forward needs no extra
-        factor -- it is already baked into the mixture shape."""
+        per-sample-safe (no BatchNorm / dim-0 reductions); batched = vmap. eta_bare = eta_equi*exp(corr),
+        corr derived from the mixture logits (_split_params)."""
         gen_params, eta_log_corr = self._split_params(self.net(rho.unsqueeze(0)).squeeze(0))
         eta_bare = self._eta_bare(eta_equi, eta_log_corr)
         f_bare = self._f_bare(gen_params, mass_T, eta_bare, y)
         f = f_bare if self.is_boson else f_bare / (1 + f_bare)
-        return y**2 * f
+        if self.e_power == 1:  # byte-identical fast path (no energy factor at all)
+            return y**2 * f
+        # per-sample E via the vmap-safe _energy(y, mass_T), NOT get_energy/self.mass (whole-batch state,
+        # unsafe under vmap's per-sample trace)
+        E = self._energy(y, mass_T).clamp(min=self.tiny)
+        return (y**2 / E if self.e_power == 0 else y**2 * E) * f
 
     def _energy(self, y, mass_T):
         # mass_T = m/T, aligned to y like _pad_like: 0-d scalar -> vmap path, 1-D y pairs diagonally
@@ -415,55 +488,45 @@ class LearnedParticle(AbstractParticle):
 
     @torch.no_grad()
     def apply_eta_log_shift(self, delta: float):
-        # shift the eta-correction channel by delta (scales eta_bare by exp(delta)); the stepper's
-        # eta-channel block solve uses this. Only the direct-params net supports it today.
-        shift = getattr(self.net, "shift_eta_channel", None)
-        if shift is None:
+        # shift corr (== log_norm(params) - log(n_dist)) by delta via a uniform logit shift (scales
+        # eta_bare by exp(delta), softmax-invariant on the normalized mixture weights -- see
+        # GammaMixture.shift_log_norm). Direct-params net only (needs the raw generator_params buffer).
+        gp = getattr(self.net, "generator_params", None)
+        if gp is None:
             raise NotImplementedError(
-                f"eta block-solve needs net.shift_eta_channel; {type(self.net).__name__} lacks it "
-                "(supported by the direct-params net; extend the net's output-0 bias for MLPs)"
+                f"corr shift needs net.generator_params; {type(self.net).__name__} lacks it "
+                "(supported by the direct-params net only)"
             )
-        shift(delta)
+        gp[:] = self.generator.shift_log_norm(gp, delta)
 
     @torch.no_grad()
     def apply_energy_shift(self, b: float):
-        # Cool/heat by the exact exp(-beta*E) energy reweight (b = beta*T) as a REPARAMETRIZATION of the
-        # mixture (generator.reweight: rate+=b, log-weights shifted, conc fixed), so sample/log_prob/
-        # moments all see it consistently. b>0 cools. The overall normalization shift is left to the
-        # number/scale pin (corr); the number-neutral kinetic shape is what changes, so the temperature
-        # pin uses this as its DOF. Direct-params net only (needs the raw generator_params buffer).
+        # Cool/heat by the exact exp(-beta*E) reweight (b=beta*T) as a REPARAMETRIZATION of the mixture
+        # buffer (generator.reweight), so sample/log_prob/moments stay consistent. b>0 cools.
+        # Direct-params net only (needs the raw generator_params buffer).
         gp = getattr(self.net, "generator_params", None)
         if gp is None:
             raise NotImplementedError(
                 f"energy reweight reparametrization needs net.generator_params; "
                 f"{type(self.net).__name__} lacks it (direct-params net only)"
             )
-        off = 1 if getattr(self.net, "learn_eta", False) else 0  # skip the leading eta channel
-        gp[off:] = self.generator.reweight(gp[off:], b)
+        gp[:] = self.generator.reweight(gp, b)
 
     @torch.no_grad()
     def energy_reweight_response(
         self, rho: torch.Tensor, y: torch.Tensor, g: torch.Tensor, b: float
     ):
         # predict y^2*f after apply_energy_shift(b) without mutating params (the stepper's fermion
-        # temperature-pin root-finder). The reweight multiplies f_bare by exp(-b*z + const), z=(E-m)/T0,
-        # const = -log Z(b), Z(b) = sum_i w_i (r_i/(r_i+b))^{c_i} the Gamma-mixture MGF. The 1/Z does
-        # not cancel in the fermion mean f=f_bare/(1+f_bare), so it enters here (no closed form).
+        # energy-pin root-finder). log(f_bare) shifts by exactly -b*z (z=(E-m)/T0); rho is unused,
+        # kept for the shared particle-type interface.
+        # CONTRACT: g (in) and the return value are always in NUMBER units (y^2*f), independent of
+        # self.g_measure -- callers (stepper pins) boundary-convert to number units before calling.
         y = y.reshape(-1)
         g = g.reshape(-1)
         E = self.get_energy(y).reshape(-1)
         z = (E - float(self.mass.reshape(-1)[0])) / self.temperature
 
-        inner = self.generator.generator  # GammaMixture; use the live (current) mixture params
-        gen_params, _ = self._split_params(self.net(rho))
-        log_w, conc, rate = inner._unpack_params(gen_params)
-        lw, c, r = log_w[0], conc[0], rate[0]  # rows identical at one control point
-        new_rate = (r + b).clamp(min=inner._rate_min)  # same floor generator.reweight applies
-        log_Z = torch.logsumexp(
-            lw + c * (r / new_rate).log(), dim=-1
-        )  # log sum_i w_i (r/(r+b))^{c_i}
-
-        log_ratio = (-b * z - log_Z).clamp(max=100)
+        log_ratio = (-b * z).clamp(max=100)
         if self.is_boson:
             f_bare = g / y**2
             return y**2 * f_bare * log_ratio.exp()
@@ -507,6 +570,18 @@ class LearnedParticle(AbstractParticle):
         norm = self._fermion_norm(gen_params, mass_T, eta_bare.unsqueeze(-1))
         self._state = ParticleState(gen_params, mass_T, eta_bare, norm)
 
+    @staticmethod
+    def migrate_legacy_generator_params(old: torch.Tensor) -> torch.Tensor:
+        """Old direct-params format: a leading eta-correction channel c, then the (3*n_dist,)
+        Gamma-mixture buffer. New format has no leading channel (corr is derived, see _split_params);
+        migrate by stripping channel 0 and adding its value uniformly to every logit channel (index
+        i%3==0 in the (n_dist, 3) layout) -- softmax-invariant, so log_norm (hence corr) shifts by
+        exactly c, an exact round-trip."""
+        c = float(old[0])
+        new = old[1:].clone()
+        new[0::3] += c
+        return new
+
     def export_state(self):
         out = {}
         gen = self.generator.generator
@@ -544,12 +619,12 @@ class LearnedParticle(AbstractParticle):
             return self.generator.square_moment(s.gen_params, s.mass_T)
         return self._physical_moment(lambda y: y**2)
 
-    def loop_moment(self, g_func, extra_dims, num_laggauss=None):
+    def loop_moment(self, g_func, extra_dims, num_quad=None):
         # E_gen[g] for the NLO loop integral; g_func(y) broadcasts over extra_dims external
         # phase-space axes. Uses the generator proposal (not the physical-f reweight).
         s = self._state
         return self.generator.general_moment(
-            s.gen_params, g_func, s.mass_T, num_laggauss=num_laggauss, extra_dims=extra_dims
+            s.gen_params, g_func, s.mass_T, num_quad=num_quad, extra_dims=extra_dims
         )
 
     def get_eta_density(self):
@@ -607,6 +682,108 @@ class LearnedParticle(AbstractParticle):
         log_probs = self.get_log_prob(samples)
         return samples, log_probs
 
+    def sampling_energy_norm(self, power: int):
+        # boson: exact closed form <E^power> (power=1: m_eff + T*power_moment(1); power=2:
+        # m_eff^2 + square_moment). fermion falls through to the generic base-density-ratio fallback.
+        if not self.is_boson or power == 0:
+            return super().sampling_energy_norm(power)
+        s = self._state
+        m_eff = (s.mass_T * self.temperature).reshape(-1)
+        if power == 1:
+            return m_eff + self.temperature * self.generator.generator.power_moment(
+                s.gen_params, 1
+            ).reshape(-1)
+        if power == 2:
+            return m_eff**2 + self.generator.square_moment(s.gen_params, s.mass_T)
+        raise ValueError(f"sampling_energy_norm supports power in {{0,1,2}}, got {power!r}")
+
+    def sample_outer(self, nsamples: int, power: int | None = None):
+        """E^power-tilted outer draw: y ~ q_power propto y^2 E^(power-1) f (power=None -> self.e_power),
+        vs sample()'s base q propto y^2 f / E (power=0). Exact for power in {1,2}: q_power = q*E^power/
+        <E^power> is a closed Gamma mixture (tilt_energy), so no rejection beyond the fermion Pauli
+        step. Returns (y, log_q) like sample()."""
+        p = self.e_power if power is None else power
+        if p == 0:
+            return self.sample(nsamples)
+        s = self._state
+        inner = self.generator.generator
+        lw, conc, rate, _ = self.generator.tilt_energy(s.gen_params, s.mass_T, power=p)
+
+        def _draw(n):
+            z = inner._sample(lw, conc, rate, n)
+            return self.generator._y_from_kin_T(z, self.generator._align_mass_T(s.mass_T, z))
+
+        if self.is_boson:
+            samples = _draw(nsamples)
+        else:
+            accept_floor = 1.0 / (self.fermion_sampling_factor * 200)
+            norm_min = None if s.norm is None else float(s.norm.detach().min())
+            if norm_min is not None and norm_min < accept_floor:
+                self._warn_once(
+                    f"Fermion sample_outer() mean acceptance {norm_min:.2e} < {accept_floor:.2e} "
+                    "(degenerate occupancy f->1); rejection sampling may exhaust its rounds."
+                )
+            n_try = int(math.ceil(self.fermion_sampling_factor * nsamples))
+
+            def propose():
+                samples_bare = _draw(n_try)
+                unweighting_factor = 1 / (1 + self._get_f_bare(samples_bare))
+                accept = unweighting_factor > torch.rand_like(unweighting_factor)
+                return samples_bare, accept
+
+            samples = _rejection_sample(nsamples, propose)
+
+        samples = samples.detach()
+        return samples, self.outer_log_prob(samples, power=p)
+
+    def stratified_law(self, measure: str) -> StratifiedLaw | None:
+        # boson: w==1 (bare mixture IS the law). fermion: same mixture weighted by the Pauli
+        # acceptance 1/(1+f_bare); eta_bare rides along in extra_row_tensors since it can vary per row.
+        # Direct-params particles share gen_params, and if mass_T/eta_bare are also uniform every row's
+        # law is identical -- slice to row 0 (n_rows carries the true count through for the sampler).
+        s = self._state
+        if s is None:
+            return None
+        inner = self.generator.generator
+        mass_T = s.mass_T.reshape(-1)
+        n_rows = mass_T.shape[0]
+        gen_params, eta_bare = s.gen_params, s.eta_bare
+        if (
+            self.num_rho == 0
+            and not self.force_mlp
+            and all(_rows_identical(t) for t in (mass_T, eta_bare))
+        ):
+            gen_params, mass_T, eta_bare = gen_params[:1], mass_T[:1], eta_bare[:1]
+        temperature = mass_T.new_full(mass_T.shape, float(self.temperature))
+        power = G_MEASURE_POWERS.get(measure)
+        if power is None:
+            raise ValueError(f"unknown stratified measure {measure!r}")
+        if power == 0:
+            log_weights, conc, rate = inner._unpack_params(gen_params)
+        else:
+            log_weights, conc, rate, _ = self.generator.tilt_energy(gen_params, mass_T, power=power)
+        if self.is_boson:
+            return StratifiedLaw(
+                log_weights, conc, rate, temperature, mass_T, y_min=self.y_min, n_rows=n_rows
+            )
+
+        def weight_fn(z):
+            y = self.generator._y_from_kin_T(z, self.generator._align_mass_T(mass_T, z))
+            f_bare = self._f_bare(gen_params, mass_T, _pad_like(eta_bare, y), y)
+            return 1.0 / (1.0 + f_bare)
+
+        return StratifiedLaw(
+            log_weights,
+            conc,
+            rate,
+            temperature,
+            mass_T,
+            weight_fn=weight_fn,
+            y_min=self.y_min,
+            extra_row_tensors=(eta_bare,),
+            n_rows=n_rows,
+        )
+
     def _state_inputs(self, y: torch.Tensor):
         # prepared (gen_params, mass_T, eta_bare) shaped to broadcast with y
         s = self._state
@@ -647,7 +824,9 @@ class EquilibriumParticle(AbstractParticle):
         learn_chemical_potential: bool = False,
         num_rho: int = 0,
         n_dist: int = 100,
-        num_laggauss: int = 16,
+        num_quad: int = 16,
+        quadrature: str = "adaptive",
+        mT_crit: float = 0.1,
         fermion_sampling_factor: float = 2,
         rejection_sampling_factor: float = 2,
         **kwargs,
@@ -656,7 +835,18 @@ class EquilibriumParticle(AbstractParticle):
         if self.is_boson:
             assert self.chem_pot <= 0.0, "For chem_pot>=0 the moment series diverges"
 
-        self.num_laggauss = num_laggauss
+        self.num_quad = num_quad
+        self.quadrature = quadrature
+        self.mT_crit = mT_crit
+        # fermion-moment quadrature rule: "laggauss", "hermgauss", or "adaptive" (by mass/T vs
+        # mT_crit), resolved ONCE here from construction-time mass/T. A species whose T sweeps across
+        # the crossover should set "hermgauss" explicitly. Boson moments are closed-form (Bessel).
+        m_over_T = float(torch.as_tensor(self._mass).abs().max()) / float(
+            torch.as_tensor(self._temperature).abs().max()
+        )
+        self._use_hermgauss = bool(
+            resolve_use_hermgauss(quadrature, mass_T=m_over_T, mT_crit=mT_crit)
+        )
         self.rejection_sampling_factor = rejection_sampling_factor
         self.learn_temperature = True if learn_chemical_potential else learn_temperature
         self.learn_chemical_potential = learn_chemical_potential
@@ -677,9 +867,8 @@ class EquilibriumParticle(AbstractParticle):
 
         # A learnable (T, mu) EquilibriumParticle is a cheap LearnedParticle variant: the same natgrad
         # fit surface (forward / natgrad_constants / fit_quantity) drives the optimizer + ODEStepper
-        # with only 1-2 trainable params. num_rho==0 -> direct nn.Parameter (T_raw, and mu_raw when
-        # learning chem pot), init 0 so the boundary starts at (T0, mu~0). The net's learn_eta flag is
-        # the stepper's factor-out gate; apply_eta_log_shift / apply_energy_shift own the transmission.
+        # with only 1-2 trainable params. num_rho==0 -> direct nn.Parameter, init 0 so the boundary
+        # starts at (T0, mu~0). The net's learn_eta flag is the stepper's pin gate.
         self.equilibrium_partner = None
         if self.learnable:
             out_channels = 2 if learn_chemical_potential else 1
@@ -708,7 +897,9 @@ class EquilibriumParticle(AbstractParticle):
                 chem_pot=self.chem_pot,
                 scale=self.scale,
                 n_dist=n_dist,
-                num_laggauss=num_laggauss,
+                num_quad=num_quad,
+                quadrature=quadrature,
+                mT_crit=mT_crit,
                 fermion_sampling_factor=fermion_sampling_factor,
                 rejection_sampling_factor=rejection_sampling_factor,
             )
@@ -720,6 +911,8 @@ class EquilibriumParticle(AbstractParticle):
         self.pressure_density = None
         self.Fdeg = None
         self.mix = None
+        self.mix_number = None  # k-categorical for the E^1-tilted outer sampler (sample_outer)
+        self.mix_energy = None  # k-categorical for the E^2-tilted outer sampler (sample_outer)
         self._temperature_per_rho = None  # used iff learn_temperature
         self._chem_pot_per_rho = None  # used iff learn_chemical_potential
 
@@ -727,6 +920,22 @@ class EquilibriumParticle(AbstractParticle):
     # rejection sampler start to degrade (empirically ~0.1% moment error by deg~8; escalate + warn).
     _DEGENERATE_DEG = 6.0
     _DEGENERATE_NLAG = 128  # exact to deg~30; cached, under laggauss NUM_MAX (186 for fp64)
+
+    @staticmethod
+    def _energy_tilt_terms(mass: torch.Tensor, Tk: torch.Tensor, sigma: torch.Tensor, power: int):
+        """Exact E^power tilt of the rejection sampler's Gamma(2,1)/Gamma(3/2,1) zeta-envelope mixture
+        (E = mass + Tk*zeta), via binomial expansion into 2*(power+1) Gamma components.
+
+        Returns (concs: list[float], comp_w: Tensor stacked on the last axis); comp_w.sum(-1) is the
+        exact E[E^power]_env normalizer, comp_w the unnormalized per-component envelope proposal."""
+        terms_w, terms_c = [], []
+        for pi_b, c_b in ((1 - sigma, 2.0), (sigma, 1.5)):
+            rising = 1.0
+            for j in range(power + 1):
+                terms_w.append(pi_b * math.comb(power, j) * rising * mass ** (power - j) * Tk**j)
+                terms_c.append(c_b + j)
+                rising = rising * (c_b + j)
+        return terms_c, torch.stack(terms_w, dim=-1).clamp(min=0)
 
     def _warn_degenerate(self, deg: float, context: str):
         self._warn_once(
@@ -815,9 +1024,26 @@ class EquilibriumParticle(AbstractParticle):
         if self.is_boson:
             full_mass = self.mass.unsqueeze(-1)  # = m_eff* (self-consistent) or vacuum mass
             mu_T = chem_pot / temperature
-            zk1 = bessel_zk1(self.k * full_mass / temperature)
-            log_weights = self.k * mu_T + zk1.clamp(min=self.tiny).log() - 2 * self.k.log()
+            arg = self.k * full_mass / temperature  # a_k = k*m/T
+            # log_weights is the raw (pre-acceptance) k-categorical, built so that after
+            # _rejection_sample's k-dependent acceptance the accepted k-marginal is propto eta_k.
+            sqrt_piarg2 = (math.pi * arg / 2).clamp(min=0).sqrt()
+            log_weights = self.k * mu_T - arg - 2 * self.k.log() + torch.log1p(sqrt_piarg2)
             self.mix = D.Categorical(logits=log_weights, validate_args=False)
+            # mix_number: reweight log_weights by the E^1-tilted envelope's mass norm_env = E[E]_env,
+            # so the accepted k-marginal under sample_outer's number-tilted draw is propto number_k.
+            sigma = sqrt_piarg2 / (1 + sqrt_piarg2)
+            norm_env = full_mass + (temperature / self.k) * (2 - 0.5 * sigma)
+            self.mix_number = D.Categorical(
+                logits=log_weights + norm_env.clamp(min=self.tiny).log(), validate_args=False
+            )
+            # mix_energy: same construction one power up (E^2 tilt); norm_env2 = E[E^2]_env via
+            # _energy_tilt_terms.
+            _, comp_w2 = self._energy_tilt_terms(full_mass, temperature / self.k, sigma, 2)
+            norm_env2 = comp_w2.sum(-1)
+            self.mix_energy = D.Categorical(
+                logits=log_weights + norm_env2.clamp(min=self.tiny).log(), validate_args=False
+            )
 
     def set_logx(self, logx: float):
         super().set_logx(logx)
@@ -837,7 +1063,10 @@ class EquilibriumParticle(AbstractParticle):
             f = 1.0 / torch.expm1(arg.clamp(min=self.tiny))
         else:
             f = torch.sigmoid(-arg)  # Fermi-Dirac 1/(exp(arg)+1)
-        return y**2 * f
+        if self.e_power == 1:  # byte-identical fast path (no energy factor at all)
+            return y**2 * f
+        E = energy.clamp(min=self.tiny)  # already vmap-safe (built from the per-sample mass arg)
+        return (y**2 / E if self.e_power == 0 else y**2 * E) * f
 
     def natgrad_constants(self, rho: torch.Tensor):
         # theta-independent per-sample constant: the (x-set, network-independent) effective mass.
@@ -856,11 +1085,9 @@ class EquilibriumParticle(AbstractParticle):
     def apply_eta_log_shift(self, delta: float):
         """Number pin via the chemical-potential channel; delta is the stepper's log-fugacity shift.
 
-        Fermion: f -> a*f/(1-f+a*f) with a=exp(delta), realized by mu -> mu + T*delta (no condensate
-        clamp) -- closed-form, matching the stepper's IS-number solve.
-        Boson: fugacity-scaling would push mu past the condensate; instead scale the number density by
-        exp(delta), solved by bisection on the raw mu channel (n increasing in mu). Both need
-        learn_chemical_potential; shift -> 0 at the fixed point, so this only affects the Picard path."""
+        Fermion: closed-form mu -> mu + T*delta. Boson: fugacity-scaling would push mu past the
+        condensate, so instead bisect the raw mu channel to scale the number density by exp(delta).
+        Both need learn_chemical_potential; shift -> 0 at the fixed point (Picard-path only)."""
         if not self.learn_chemical_potential:
             raise NotImplementedError(
                 "EquilibriumParticle number pin needs learn_chemical_potential (a mu channel)"
@@ -915,7 +1142,7 @@ class EquilibriumParticle(AbstractParticle):
 
     @torch.no_grad()
     def apply_energy_shift(self, b: float):
-        # Temperature pin: cool/heat by the exp(-b*E) reweight, realized on the T DOF as T -> T/(1+b)
+        # Energy pin: cool/heat by the exp(-b*E) reweight, realized on the T DOF as T -> T/(1+b)
         # (b>0 cools). The mu channel (number pin) re-fixes n afterward each Picard iter; b -> 0 at the
         # fixed point. Needs learn_temperature (the T channel; always true when learning chem pot).
         if not self.learn_temperature or b <= -1.0:
@@ -927,12 +1154,12 @@ class EquilibriumParticle(AbstractParticle):
         self, rho: torch.Tensor, y: torch.Tensor, g: torch.Tensor, b: float
     ):
         # predict y^2*f AFTER apply_energy_shift(b) (T -> T/(1+b), mu fixed), WITHOUT mutating params.
-        # For a fermion the FD occupancy is a pure logit scaling: arg=(E-mu)/T -> arg*(1+b), i.e.
-        # logit(f) -> (1+b)*logit(f); the boson temperature pin uses the closed-form exp(-b*z) path and
-        # never reaches this predictor.
+        # Fermion FD occupancy is a pure logit scaling: logit(f) -> (1+b)*logit(f); boson never reaches
+        # this predictor (uses the closed-form exp(-b*z) path instead).
+        # CONTRACT: g (in) and the return value are always in NUMBER units (y^2*f).
         if self.is_boson:
             raise NotImplementedError(
-                "boson temperature pin uses the closed-form exp(-b*z) path, not energy_reweight_response"
+                "boson energy pin uses the closed-form exp(-b*z) path, not energy_reweight_response"
             )
         y = y.reshape(-1)
         g = g.reshape(-1)
@@ -962,15 +1189,15 @@ class EquilibriumParticle(AbstractParticle):
             # Degenerate fermion (deg = (mu-m)/T large): the Fermi surface sits at zeta~deg, off the
             # Laguerre nodes' exp(-zeta) support -> escalate node count (16 loses ~0.1% by deg~8; 128
             # exact to deg~30). No node count fixes the exp(deg) overflow past deg~709.
-            n_lag = self.num_laggauss
+            n_lag = self.num_quad
             deg = float((mu_T - mass_T).max())
             if deg > self._DEGENERATE_DEG:
-                n_lag = max(self.num_laggauss, self._DEGENERATE_NLAG)
+                n_lag = max(self.num_quad, self._DEGENERATE_NLAG)
                 self._warn_degenerate(
                     deg, "moment quadrature escalated; may overflow past (mu-m)/T~700"
                 )
             lg_nodes, lg_weights = get_nodes_weights(
-                n_lag, dtype=mass_T.dtype, device=mass_T.device
+                n_lag, dtype=mass_T.dtype, device=mass_T.device, use_hermgauss=self._use_hermgauss
             )
             zeta = lg_nodes.unsqueeze(0)
             lg_weights = lg_weights.unsqueeze(0)
@@ -1084,6 +1311,151 @@ class EquilibriumParticle(AbstractParticle):
         samples = samples.detach()
         log_probs = self.get_log_prob(samples)
         return samples, log_probs
+
+    def sample_outer(self, nsamples: int, power: int | None = None):
+        """E^power-tilted outer draw: y ~ q_power propto y^2 E^(power-1) f (power=None -> self.e_power),
+        vs sample()'s base q propto y^2 f / E (power=0). Acceptance A and the Pauli step are UNCHANGED
+        by the tilt; only the k-categorical (self.mix_number/mix_energy) and the zeta envelope
+        (_energy_tilt_terms) change. Returns (y, log_q)."""
+        p = self.e_power if power is None else power
+        if p == 0:
+            return self.sample(nsamples)
+        mass = self.get_mass().unsqueeze(-1)
+        temperature = self.get_temperature().unsqueeze(-1)
+        mass_T = mass / temperature
+        mu_T = self.get_chemical_potential().unsqueeze(-1) / temperature
+
+        if not self.is_boson:
+            deg = float((mu_T - mass_T).max())
+            if deg > self._DEGENERATE_DEG:
+                self._warn_degenerate(
+                    deg, "MB rejection sampler acceptance ~exp(-deg), may exhaust rounds"
+                )
+
+        batchsize = self.rho.shape[0]
+        device = self.rho.device
+        dtype = self.rho.dtype
+        mix = {1: self.mix_number, 2: self.mix_energy}.get(p) if self.is_boson else None
+
+        def propose():
+            n_try = self.rejection_sampling_factor * nsamples
+            n_try = n_try * self.fermion_sampling_factor if not self.is_boson else n_try
+            n_try = int(math.ceil(n_try))
+
+            if self.is_boson:
+                k_idx = mix.sample((n_try,)).transpose(0, 1)
+                k_val = (k_idx + 1).to(dtype=dtype)
+            else:
+                k_val = torch.ones(batchsize, n_try, device=device, dtype=dtype)
+            arg = k_val * mass_T
+
+            sqrt_piarg2 = (math.pi * arg / 2).clamp(min=0).sqrt()
+            sigma = sqrt_piarg2 / (1 + sqrt_piarg2)  # Gamma(3/2) share of the untilted envelope
+            Tk = temperature / k_val
+            concs_list, comp_w = self._energy_tilt_terms(mass, Tk, sigma, p)
+            comp = D.Categorical(probs=comp_w, validate_args=False).sample()  # (batch, n_try)
+            concs_t = mass.new_tensor(concs_list)
+            zeta = torch._standard_gamma(concs_t[comp])  # rate 1
+
+            zeta, arg = zeta.clamp(min=self.eps), arg.clamp(min=self.eps)
+            A = (zeta + 2 * arg).sqrt() / (zeta.sqrt() + (2 * arg).sqrt())  # unchanged by the tilt
+            accept = torch.rand_like(A) < A
+            if not self.is_boson:
+                pauli = torch.sigmoid(zeta + mass_T - mu_T)
+                accept = accept & (torch.rand_like(pauli) < pauli)
+
+            kin_T = zeta / k_val
+            y = temperature * (kin_T * (kin_T + 2 * mass_T)).sqrt()
+            return y, accept
+
+        samples = _rejection_sample(nsamples, propose).detach()
+        return samples, self.outer_log_prob(samples, power=p)
+
+    def stratified_law(self, measure: str) -> StratifiedLaw | None:
+        # Every equilibrium law is, in z=kin/T space, a per-k envelope Gamma mixture times a shared
+        # acceptance weight A(z) (k-independent once written in z=zeta/k). Fermion adds the Pauli
+        # factor sigmoid(z+a-mu_T). Massless boson: A==1 -> w=None (exact closed form). Direct (T, mu)
+        # particles share one law across every row -- slice to row 0 (n_rows carries the true count).
+        if self.rho is None:
+            return None
+        mass = self.get_mass().unsqueeze(-1)
+        temperature = self.get_temperature().unsqueeze(-1)
+        mass_T = mass / temperature
+        mu_T = self.get_chemical_potential().unsqueeze(-1) / temperature
+        n_rows = mass.shape[0]
+        Ns = n_rows
+        if self.num_rho == 0:  # direct (T, mu) params -> every row shares them
+            mass, temperature, mass_T, mu_T, Ns = mass[:1], temperature[:1], mass_T[:1], mu_T[:1], 1
+
+        power = G_MEASURE_POWERS.get(measure)
+        if power is None:
+            raise ValueError(f"unknown stratified measure {measure!r}")
+
+        if self.is_boson:
+            k_vec = self.k.expand(Ns, -1)  # (Ns, n_dist)
+            arg = k_vec * mass_T
+            log_pi = {0: self.mix, 1: self.mix_number, 2: self.mix_energy}[power].logits
+            if Ns == 1:
+                log_pi = log_pi[:1]
+        else:
+            k_vec = mass.new_ones(Ns, 1)
+            arg = mass_T
+            log_pi = torch.zeros_like(k_vec)  # trivial (single, k==1) marginal
+
+        sqrt_piarg2 = (math.pi * arg / 2).clamp(min=0).sqrt()
+        sigma = sqrt_piarg2 / (1 + sqrt_piarg2)
+        n_k = k_vec.shape[-1]
+
+        if power == 0:
+            log_p = torch.stack([torch.log1p(-sigma), sigma.clamp(min=self.tiny).log()], dim=-1)
+            concs = mass.new_tensor([2.0, 1.5])
+        else:
+            Tk = temperature / k_vec
+            concs_list, comp_w = self._energy_tilt_terms(mass, Tk, sigma, power)
+            # (Ns, n_k, 2*(power+1)) -- matches sample_outer's comp_w construction
+            norm_k = comp_w.sum(-1).clamp(min=self.tiny)
+            log_p = (comp_w / norm_k.unsqueeze(-1)).clamp(min=self.tiny).log()
+            concs = mass.new_tensor(concs_list)
+        n_c = concs.shape[0]
+        log_weights = (log_pi.unsqueeze(-1) + log_p).reshape(Ns, -1)
+        conc = concs.view(1, 1, n_c).expand(Ns, n_k, n_c).reshape(Ns, -1)
+        rate = k_vec.unsqueeze(-1).expand(Ns, n_k, n_c).reshape(Ns, -1)
+
+        a_row, mu_T_row, temperature_row = (
+            mass_T.reshape(-1),
+            mu_T.reshape(-1),
+            temperature.reshape(-1),
+        )
+        massless = bool(
+            (a_row.abs() < 1e-20).all()
+        )  # get_mass floors an exact 0 to ~1e-31, not 0.0
+
+        weight_fn = None
+        if not massless and self.is_boson:
+
+            def weight_fn(z):
+                a = _pad_like(a_row, z)
+                return (z + 2 * a).sqrt() / (z.sqrt() + (2 * a).sqrt())
+        elif not self.is_boson:
+
+            def weight_fn(z):
+                mu = _pad_like(mu_T_row, z)
+                if massless:
+                    return torch.sigmoid(z - mu)
+                a = _pad_like(a_row, z)
+                A = (z + 2 * a).sqrt() / (z.sqrt() + (2 * a).sqrt())
+                return A * torch.sigmoid(z + a - mu)
+
+        return StratifiedLaw(
+            log_weights,
+            conc,
+            rate,
+            temperature_row,
+            a_row,
+            weight_fn=weight_fn,
+            y_min=self.y_min,
+            n_rows=n_rows,
+        )
 
     def get_log_prob(self, y: torch.Tensor):
         y = y.clamp(min=self.y_min)

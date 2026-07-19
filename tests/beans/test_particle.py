@@ -5,10 +5,15 @@ from beans.mlp import MLP
 from beans.particle import LearnedParticle
 
 
-@pytest.mark.parametrize("mass", [0.0, 1.0])
-@pytest.mark.parametrize("is_boson", [True, False])
-@pytest.mark.parametrize("dofs", [1, 3])
-@pytest.mark.parametrize("temperature", [1e0, 1e-2, 1e2])
+@pytest.mark.parametrize(
+    "mass,is_boson,dofs,temperature",
+    [
+        (0.0, True, 1, 1e0),  # massless boson, baseline T
+        (1.0, False, 3, 1e0),  # massive fermion, multi-dim dofs
+        (1.0, True, 1, 1e-2),  # massive boson, low T
+        (0.0, False, 1, 1e2),  # massless fermion, high T
+    ],
+)
 def test_shapes(mass, is_boson, dofs, temperature, batchsize=16, nsamples=100):
     """Call basic functions and check that shapes match"""
     torch.set_default_dtype(torch.float64)

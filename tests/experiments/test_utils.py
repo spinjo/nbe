@@ -1,6 +1,6 @@
 """run_march's resample-retry loop, sel_* selection accounting, and the format_step_line/
-log_step_events helpers (STEPPING_LOGGING_PLAN.md §9 Task C). Fakes only -- no real stepper/
-collision machinery, per the standing no-heavy-e2e preference."""
+log_step_events helpers. Fakes only -- no real stepper/collision machinery, per the standing
+no-heavy-e2e preference."""
 
 import math
 
@@ -25,7 +25,9 @@ class _Cfg(dict):
 
 
 def _ev(**kw):
-    base = dict(step_control="fixed", max_retries=4, dlogx_min=0.0, shrink=0.5, cfl_guard=None)
+    base = dict(
+        step_control="fixed", max_retries=4, dlogx_min=0.0, shrink=0.5, cfl_guard=None, max_holds=5
+    )
     base.update(kw)
     return _Cfg(base)
 
@@ -247,28 +249,6 @@ def test_pi_resamples_once_at_floor_without_on_reject():
     assert controller.dlogx == pytest.approx(0.01)  # untouched by the resample
 
 
-def test_jump_exhausts_resamples_and_holds():
-    # regression test for the confirmed live bug: pre-fix, rolled_back never checked reason=="jump",
-    # so a fired-and-exhausted jump gate would silently commit (flag stays "healthy").
-    stepper = FakeStepper([_rec(False, "healthy", reason="jump") for _ in range(3)])
-    controller = FakeFixedController(dlogx=1.0)
-    (logx_new, dlogx, last, retries, events), _traj = _run_one_slot(
-        stepper, controller, _ev(jump_guard={"max_resamples": 2})
-    )
-    assert last["rolled_back"] is True
-    assert events.jump == 2
-    assert controller.on_reject_calls == 0
-
-
-def test_jump_never_calls_on_reject_under_pi():
-    stepper = FakeStepper([_rec(False, "healthy", reason="jump"), _rec(True, "healthy")])
-    controller = FakePIController(dlogx=1.0, dlogx_floor=0.01)
-    _yielded, _traj = _run_one_slot(
-        stepper, controller, _ev(step_control="pi", dlogx_min=0.01, jump_guard={"max_resamples": 2})
-    )
-    assert controller.on_reject_calls == 0
-
-
 def test_sel_accounting_commit_case():
     rejected = {"inj_n": 1.0, "inj_n_se": 0.1, "inj_E": 2.0, "inj_E_se": 0.2}
     final = {"inj_n": 0.5, "inj_n_se": 0.05, "inj_E": 1.0, "inj_E_se": 0.1}
@@ -322,7 +302,7 @@ def test_monitor_none_default_never_crashes():
 
 
 def test_events_floor_and_pin_skip():
-    # converged=False, flag=healthy, no cfl/jump -> commits at the floor (not held); reason=None so
+    # converged=False, flag=healthy, no cfl -> commits at the floor (not held); reason=None so
     # max_retries=0 means the loop breaks immediately without a retry attempt.
     stepper = FakeStepper([_rec(False, "healthy", eta_diag={"skipped": True})])
     controller = FakeFixedController(dlogx=1.0)
@@ -339,7 +319,7 @@ def test_yield_shape_and_field_names():
     controller = FakeFixedController(dlogx=1.0)
     (logx_new, dlogx, last, retries, events), _traj = _run_one_slot(stepper, controller, _ev())
     assert retries._fields == ("shrink", "resample")
-    assert events._fields == ("stall", "cap", "jump", "resample", "pin_skip", "floor")
+    assert events._fields == ("stall", "cap", "resample", "pin_skip", "floor")
 
 
 def test_format_step_line_matches_example_fields():

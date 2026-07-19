@@ -1,17 +1,8 @@
-"""Shared stepping.pdf builder for experiments/{best,phi4,phi4_n} -- STEPPING_LOGGING_PLAN.md §6.
-Consumes march_steps/march_history/march_totals/monitor_history (experiments-side structures);
-beans/ stays plotting-free. Page order = triage order: (1) conservation meters, (2) budget
-attribution ("money" plots), (3) monitor z-traces, (4) march cost, (5) solver health, (6) per-
-iteration spaghetti. A page whose data is entirely absent is skipped silently (no empty page).
-
-`steps_per_species` is always a list of one march_steps list per marched species: best/phi4
-(single species) pass `[march_steps]`; phi4_n passes its already-list-of-lists march_steps as-is.
-Multi-species-ness is `len(steps_per_species) > 1` -- no separate flag needed. `iters`/`fres`/
-`cfl`/`drift_z`/`err`/`pin_frac` are identical across species (one joint Picard loop per committed
-step), so pages 4/5 read species 0 only; page 1 (n/n0, e/e0, n/n_eq) is the one per-species page.
-
-Money/z-trace pages need `monitor_history` (`self.monitor.history() if self.monitor else None`)
-and are skipped outright when it's None (telemetry.enabled=false at run-time).
+"""Shared stepping.pdf builder for experiments/{best,phi4,phi4_n}. Consumes march_steps/
+march_history/march_totals/monitor_history; beans/ stays plotting-free. `steps_per_species` is one
+march_steps list per species (best/phi4 pass `[march_steps]`; phi4_n passes its list-of-lists
+as-is). A page whose data is entirely absent is skipped silently; money/z-trace pages also need
+`monitor_history` and are skipped when it's None (telemetry.enabled=false).
 """
 
 import math
@@ -77,6 +68,20 @@ def _cumsum(history):
     for t, v, _se in history:
         total += v
         ts.append(t)
+        vals.append(total)
+    return ts, vals
+
+
+def _cumsum_from_steps(steps, key):
+    # like _cumsum but sourced directly from march_steps (per-step, no _se) -- res_n/res_E's shadow-
+    # pin magnitude never reaches monitor_history, only the actually-applied gn/pin do.
+    ts, vals, total = [], [], 0.0
+    for s in steps:
+        v = s.get(key)
+        if v is None:
+            continue
+        total += v
+        ts.append(_clock(s))
         vals.append(total)
     return ts, vals
 
@@ -176,6 +181,11 @@ def _page_budget(file, steps_per_species, totals, monitor_history, *, clock_labe
         ax.plot(t_gn, sum_gn, "-", lw=1, label=r"$\Sigma$ gn")
         ax.plot(t_gn, sum_pin, "-", lw=1, label=r"$\Sigma$ pin")
         ax.plot(t_gn, closure, "--", lw=1, color="k", label=r"$\Sigma$(gn+pin) closure")
+        t_res, sum_res = _cumsum_from_steps(steps_per_species[0], f"res_{c}")
+        if t_res:
+            # cumulative shadow pin: what a pin would apply this step even when pins are off (or, with
+            # pins on, the fresh-target noise-walk null reference the applied pin already absorbs)
+            ax.plot(t_res, sum_res, ":", lw=1, color="0.5", label=r"$\Sigma$ res (shadow pin)")
         if m_t:
             ax.plot(m_t, m_v, "r:", lw=1.5, label=rf"measured ${c}/{c}_0-1$")
         ax.axhline(0.0, color="k", lw=0.5, ls="--")
@@ -228,7 +238,7 @@ def _page_ztrace(file, monitor_history, *, clock_label, log_clock, n_conserved=T
         plt.close(fig)
 
 
-_REASON_ORDER = ["drift", "n-conv", "mc-floor", "plateau", "diverged", "max-iters", "jump", "cfl"]
+_REASON_ORDER = ["drift", "n-conv", "mc-floor", "plateau", "diverged", "max-iters", "cfl"]
 
 
 def _page_flag_timeline(file, pts, *, clock_label, log_clock):
@@ -325,6 +335,12 @@ def _page_health(
         ("drift_z", "drift_z: median per-sample |C/H|/std", True, snr_min),
         ("err", "err: embedded local error / tol (PI signal)", True, pi_tol),
         ("pin_frac", "pin_frac: residual overlap with pin direction (W-cosine)", False, None),
+        (
+            "pin_frac_E",
+            "pin_frac_E: residual overlap with energy pin direction (W-cosine)",
+            False,
+            None,
+        ),
     ):
         pts = [(_clock(s), s[key]) for s in steps if s.get(key) is not None]
         if logy:
@@ -380,7 +396,7 @@ def _page_health(
             )
 
 
-# DROP grad_norm/loss: line_search can't produce them (STEPPING_LOGGING_PLAN.md §2 settled verdict)
+# DROP grad_norm/loss: line_search can't produce them
 _ITER_METRICS = [
     ("fres", "fres: normalized fit residual (1 = noise/tol floor)", True, 1.0),
     ("dn_iter", r"$|\Delta n / n|$ per iter", True, None),
@@ -436,6 +452,68 @@ def _page_iterations(file, steps_per_species, march_history, *, clock_label, log
         plt.close(fig)
 
 
+_ITER_SPECIES_METRICS = [
+    ("step_scale_by", "line-search step scale"),
+    ("rank_by", "solver rank"),
+]
+
+
+def _page_iterations_by_species(file, steps_per_species, march_history, *, clock_label, log_clock):
+    # per-species twin of _page_iterations for the *_by lists: one axis per marched species so the
+    # neutrino/EM split is visible (the folded step_scale mean = the spurious "1/3", rank min = the
+    # EM scalar's flat "1"). One line per committed step, coloured by the march clock.
+    if not march_history:
+        return
+    steps0 = steps_per_species[0]
+    paired = [(_clock(s), h) for s, h in zip(steps0, march_history, strict=True) if h]
+    if not paired:
+        return
+    nsp = max(
+        (len(e[k]) for _, h in paired for e in h for k, _ in _ITER_SPECIES_METRICS if e.get(k)),
+        default=0,
+    )
+    if nsp <= 1:
+        return  # single species -> the folded scalar page already tells the whole story
+    clocks = [c for c, _ in paired]
+    if log_clock and max(clocks) > min(clocks) > 0:
+        norm = LogNorm(vmin=min(clocks), vmax=max(clocks))
+    elif not log_clock and max(clocks) > min(clocks):
+        norm = Normalize(vmin=min(clocks), vmax=max(clocks))
+    else:
+        norm = None
+    cmap = plt.get_cmap("viridis")
+
+    def color(c):
+        return cmap(norm(c)) if norm else cmap(0.5)
+
+    for key, label in _ITER_SPECIES_METRICS:
+        fig, axes = plt.subplots(nsp, 1, sharex=True, figsize=(6, 2.2 * nsp), squeeze=False)
+        drew = False
+        for sp in range(nsp):
+            ax = axes[sp, 0]
+            for c, h in paired:
+                pts = [
+                    (e["iter"], e[key][sp])
+                    for e in h
+                    if e.get(key) and len(e[key]) > sp and e[key][sp] is not None
+                ]
+                if pts:
+                    ax.plot([i for i, _ in pts], [v for _, v in pts], "-o", ms=3, color=color(c))
+                    drew = True
+            ax.set_ylabel(f"species {sp}")
+        if not drew:
+            plt.close(fig)
+            continue
+        axes[-1, 0].set_xlabel("Picard iteration")
+        axes[0, 0].set_title(f"{label} (per species)")
+        if norm:
+            sm = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
+            sm.set_array([])
+            fig.colorbar(sm, ax=list(axes[:, 0]), label=clock_label)
+        fig.savefig(file, format="pdf", bbox_inches="tight")
+        plt.close(fig)
+
+
 def plot_stepping(
     file,
     steps_per_species,
@@ -454,13 +532,9 @@ def plot_stepping(
     phi4_n's march_totals, else None. `n_conserved`/`e_conserved`: caller-supplied physics
     knowledge (species-changing processes don't conserve per-species n/E) -- this module only
     formats the label, stays physics-agnostic otherwise."""
-    guard = cfg.evolution.get("cfl_guard", None)
-    snr_min = cfg.get("picard", {}).get("snr_min", None)
-    pi_tol = (
-        float(cfg.evolution.pi.tol)
-        if cfg.evolution.get("step_control") == "pi" and cfg.evolution.get("pi")
-        else None
-    )
+    guard = cfg.evolution.cfl_guard
+    snr_min = cfg.picard.snr_min
+    pi_tol = float(cfg.evolution.pi.tol) if cfg.evolution.step_control == "pi" else None
     _page_conservation(
         file,
         steps_per_species,
@@ -493,5 +567,8 @@ def plot_stepping(
         pi_tol=pi_tol,
     )
     _page_iterations(
+        file, steps_per_species, march_history, clock_label=clock_label, log_clock=log_clock
+    )
+    _page_iterations_by_species(
         file, steps_per_species, march_history, clock_label=clock_label, log_clock=log_clock
     )

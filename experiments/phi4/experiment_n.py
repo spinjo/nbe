@@ -1,7 +1,6 @@
 """phi4_n freeze-out experiment: N coupled species marched jointly (multi-particle twin of Phi4SingleExperiment)."""
 
 import math
-import os
 import random
 
 import torch
@@ -26,6 +25,8 @@ from experiments.logger import LOGGER
 from experiments.phi4.plots import plotter
 from experiments.utils import (
     StepEvents,
+    _eta_scalar,
+    _log_debug_step,
     bath_number_changing,
     build_stepper,
     enforce_pretrain_gate,
@@ -37,49 +38,9 @@ from experiments.utils import (
 )
 
 
-def _eta_scalar(eta, key):
-    """Species-0 scalar from eta_diag's per-species list; eta_diag is None when factor-out is off."""
-    if eta is None:
-        return None
-    v = eta.get(key)
-    return v[0] if v is not None else None
-
-
-def _log_debug_step(logger, last):
-    """DEBUG companion line: drift_z, pin_n/E, pin_frac, gn_n/E (species-0), plus a madnis flow-
-    trainer fragment (last Picard iteration's fold) when training is on; skipped entirely when both
-    eta_diag and madnis diagnostics are absent (an all-n/a line is noise)."""
-    eta = last.get("eta_diag")
-    m = (last.get("history") or [{}])[-1]
-    madnis_loss_pre = m.get("madnis_loss_pre")
-    # don't skip the line just because ess is the only thing to report
-    if eta is None and madnis_loss_pre is None and not last.get("ess"):
-        return
-    dz = last.get("drift_z")
-
-    def fmt(v):
-        return f"{v:+.2e}" if v is not None else "n/a"
-
-    parts = []
-    if eta is not None:
-        parts.append(
-            f"drift_z={f'{dz:.2f}' if dz is not None else 'n/a'} "
-            f"pin_n={fmt(_eta_scalar(eta, 'pin_n'))} pin_E={fmt(_eta_scalar(eta, 'pin_E'))} "
-            f"pin_frac={eta['pin_frac']:+.2f} gn_n={fmt(_eta_scalar(eta, 'gn_n'))} "
-            f"gn_E={fmt(_eta_scalar(eta, 'gn_E'))}"
-        )
-    ess = last.get("ess")
-    if ess:  # smallest per-species effective sample size the solve saw
-        parts.append(f"ess={min(ess):.0f}")
-    if madnis_loss_pre is not None:
-        parts.append(
-            f"madnis_loss={madnis_loss_pre:.3e}->{fmt(m.get('madnis_loss_post'))} "
-            f"scale={fmt(m.get('madnis_step_scale'))} rank={m.get('madnis_rank')}"
-        )
-    logger.debug("    " + " ".join(parts))
-
-
 class Phi4NExperiment(BaseExperiment):
+    _plotter = staticmethod(plotter)
+
     def init_physics_pre(self):
         # clone cfg.particle0 num_particles times, each with a seeded-Gaussian temperature
         m = self.cfg.model
@@ -102,7 +63,7 @@ class Phi4NExperiment(BaseExperiment):
             self.cfg.bath,
             particles=self.particles,
             use_gpu=self.cfg.gpus != 0,
-            madnis=self.cfg.collision.get("madnis", None),
+            madnis=self.cfg.collision.madnis,
         )
         self.rho0 = torch.zeros(1, self.particles[0].num_rho, device=self.device)
 
@@ -140,8 +101,9 @@ class Phi4NExperiment(BaseExperiment):
             p.set_logx(self.logx0)
             p.prepare(self.rho0)
             y = self.val_grids[ip]
-            pred = y**2 * p.get_f(y.unsqueeze(0)).squeeze(0)
-            val_loss += 0.5 * ((pred - p.equilibrium_y2f(y)) ** 2).sum().item()
+            # g_measure units (g_weight == y^2 at p=1) to match p.equilibrium_g under eta/energy.
+            pred = p.g_weight(y) * p.get_f(y.unsqueeze(0)).squeeze(0)
+            val_loss += 0.5 * ((pred - p.equilibrium_g(y)) ** 2).sum().item()
         self.val_loss.append(val_loss)
         self.val_metrics["step"].append(step)
         return val_loss
@@ -199,14 +161,14 @@ class Phi4NExperiment(BaseExperiment):
             f"({len(self.particles)} species, integrator={self.cfg.evolution.integrator}, "
             f"dlogx={self.cfg.evolution.dlogx}, step_control={self.cfg.evolution.step_control})"
         )
-        tel = self.cfg.get("telemetry", {})
+        tel = self.cfg.telemetry
         monitor = (
             ConservationMonitor(
                 LOGGER,
-                log_stride=tel.get("log_stride", 0),
+                log_stride=tel.log_stride,
                 number_changing=bath_number_changing(self.bath),
             )
-            if tel.get("enabled", False)
+            if tel.enabled
             else None
         )
         self.monitor = monitor
@@ -221,11 +183,9 @@ class Phi4NExperiment(BaseExperiment):
             rho0=self.rho0,
             monitor=monitor,
         )
-        audit_since = StepEvents(0, 0, 0, 0, 0, 0)
+        audit_since = StepEvents(0, 0, 0, 0, 0)
         audited_step = -1
-        counts = dict(
-            healthy=0, noop=0, stall_held=0, resamples=0, jumps=0, pin_skips=0, floor_commits=0
-        )
+        counts = dict(healthy=0, noop=0, stall_held=0, resamples=0, pin_skips=0, floor_commits=0)
         logx_new = n_ratio = e_ratio = None
         for logx_new, dlogx, last, retries, events in march:
             # per-species evolution curve at the committed step (re-prepare at B=1; run_step left B=Ns)
@@ -239,6 +199,9 @@ class Phi4NExperiment(BaseExperiment):
             gn_n0, gn_E0 = _eta_scalar(eta, "gn_n"), _eta_scalar(eta, "gn_E")
             pin_n0, pin_E0 = _eta_scalar(eta, "pin_n"), _eta_scalar(eta, "pin_E")
             pin_frac0 = eta.get("pin_frac") if eta is not None else None
+            pin_frac_E0 = eta.get("pin_frac_E") if eta is not None else None
+            res_n0 = eta.get("res_n") if eta is not None else None
+            res_E0 = eta.get("res_E") if eta is not None else None
 
             ratios, cons, ns, es = [], [], [], []
             for ip, p in enumerate(self.particles):
@@ -270,6 +233,9 @@ class Phi4NExperiment(BaseExperiment):
                         "pin_n": pin_n0 if ip == 0 else None,
                         "pin_E": pin_E0 if ip == 0 else None,
                         "pin_frac": pin_frac0 if ip == 0 else None,
+                        "pin_frac_E": pin_frac_E0 if ip == 0 else None,
+                        "res_n": res_n0 if ip == 0 else None,
+                        "res_E": res_E0 if ip == 0 else None,
                         "n_over_n0": cons[-1],
                         "n_over_neq": ratios[-1],  # the freeze-out relic (physics result)
                     }
@@ -320,7 +286,6 @@ class Phi4NExperiment(BaseExperiment):
             elif last["flag"] == "noop":
                 counts["noop"] += 1
             counts["resamples"] += retries.resample
-            counts["jumps"] += events.jump
             counts["pin_skips"] += events.pin_skip
             counts["floor_commits"] += events.floor
             audit_since = StepEvents(*(a + b for a, b in zip(audit_since, events, strict=True)))
@@ -330,7 +295,7 @@ class Phi4NExperiment(BaseExperiment):
                         monitor.audit_line(logx_new, n_ratio, e_ratio, dict(audit_since._asdict()))
                     )
                     audited_step = monitor.step
-                    audit_since = StepEvents(0, 0, 0, 0, 0, 0)
+                    audit_since = StepEvents(0, 0, 0, 0, 0)
         if monitor is not None and monitor.step > 0 and monitor.step != audited_step:
             LOGGER.info(monitor.audit_line(logx_new, n_ratio, e_ratio, dict(audit_since._asdict())))
         if monitor is not None:
@@ -341,7 +306,7 @@ class Phi4NExperiment(BaseExperiment):
         LOGGER.info(
             f"Finished marching {len(self.march_logx)} steps "
             f"(healthy={counts['healthy']} noop={counts['noop']} stall-held={counts['stall_held']} "
-            f"resamples={counts['resamples']} jumps={counts['jumps']} pin-skips={counts['pin_skips']} "
+            f"resamples={counts['resamples']} pin-skips={counts['pin_skips']} "
             f"floor-commits={counts['floor_commits']})"
         )
         _committed = counts["healthy"] + counts["noop"]
@@ -433,29 +398,38 @@ class Phi4NExperiment(BaseExperiment):
         restore(self.logx0, self.rho0)  # leave the species at the boundary
         return out
 
+    def plot_training(self):
+        self._render_plots(
+            dict(
+                train_loss=self.train_loss,
+                val_loss=self.val_loss,
+                train_lr=self.train_lr,
+                train_metrics=self.train_metrics,
+                march_logx=self.march_logx,
+                march_history=self.march_history,
+                monitor_history=self.monitor.history() if self.monitor else None,
+                march_steps=self.march_steps,
+                march_totals=self.march_totals,
+                setpoints=self._eval_setpoints(),
+                multi=True,
+            ),
+            "Creating training plots",
+        )
+
     def plot(self):
-        plot_path = os.path.join(self.cfg.run_dir, f"plots_{self.cfg.run_idx}")
-        os.makedirs(plot_path, exist_ok=True)
-        LOGGER.info(f"Creating plots in {plot_path}")
         m = self.cfg.model
         n = len(self.particles)
-        plot_dict = dict(
-            train_loss=self.train_loss,
-            val_loss=self.val_loss,
-            train_lr=self.train_lr,
-            train_metrics=self.train_metrics,
-            march_logx=self.march_logx,
-            march_history=self.march_history,
-            monitor_history=self.monitor.history() if self.monitor else None,
-            march_steps=self.march_steps,
-            march_totals=self.march_totals,
-            setpoints=self._eval_setpoints(),
-            eval_x=self.eval_x,
-            xdependence=self.xdependence,
-            # thermalization-rate check: per-species boundary T0, plus a conjectured decay rate
-            # (overlaid against the empirical fit for comparison, not assumed correct)
-            t0_species=[p.temperature for p in self.particles],
-            thermalize_rate_theory=math.sqrt(n) * m.coupling_mean**2 * m.mP / m.temperature_mean,
-            multi=True,
+        self._render_plots(
+            dict(
+                eval_x=self.eval_x,
+                xdependence=self.xdependence,
+                # thermalization-rate check: per-species boundary T0, plus a conjectured decay rate
+                # (overlaid against the empirical fit for comparison, not assumed correct)
+                t0_species=[p.temperature for p in self.particles],
+                thermalize_rate_theory=math.sqrt(n)
+                * m.coupling_mean**2
+                * m.mP
+                / m.temperature_mean,
+                multi=True,
+            )
         )
-        plotter(self.cfg, plot_path, plot_dict)

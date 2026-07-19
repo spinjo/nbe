@@ -1,7 +1,6 @@
-"""Shared distribution.pdf / density.pdf page builder (learned vs reference, three panels),
-extracted from experiments/phi4/plots.py so best/neff render the identical style: top panel =
-learned (red) vs reference (black dashed) with a per-page clock tag, bottom two = log-scale
-absolute and relative deviation with fixed decade gridlines and a fixed (1e-7, 1e1) window.
+"""Shared distribution.pdf / density.pdf page builder: top panel = learned (red) vs reference
+(black dashed) with a per-page clock tag, bottom two = log-scale absolute/relative deviation with
+fixed decade gridlines and a fixed (1e-7, 1e1) window.
 
 `setpoints` maps clock value -> vals dict (or -> {ip: vals} when multi); vals carries the grid
 under `grid_key` plus the learned/reference curves under caller-named keys."""

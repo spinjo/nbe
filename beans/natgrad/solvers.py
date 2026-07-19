@@ -4,10 +4,8 @@ import torch
 
 
 def _robust_eigh(M):
-    """torch.linalg.eigh(M) for a symmetric PSD M, guarded against LAPACK non-convergence on a
-    near-degenerate spectrum. On failure, retry with an escalating relative diagonal jitter: it lifts
-    every eigenvalue equally, nudging only the tiny/degenerate tail eigh chokes on (which the rcond
-    filter discards anyway) and leaving the well-determined directions untouched. Rarely fires."""
+    """torch.linalg.eigh(M) for symmetric PSD M, guarded against LAPACK non-convergence: on failure,
+    retry with escalating relative diagonal jitter (lifts every eigenvalue equally). Rarely fires."""
     try:
         return torch.linalg.eigh(M)
     except torch.linalg.LinAlgError:
@@ -36,11 +34,8 @@ def _diagnostics(sigma, rank, rank_ceiling):
 
 
 def _smooth_factor(x, rtol_smooth):
-    """NetKet pinv_smooth sixth-power soft filter, ``1 / (1 + (rtol_smooth / x)**6)``.
-
-    ``x`` is the eigenvalue spectrum normalised to its max -- ``(sigma / sigma_max)**2`` -- so it is
-    consistent across all solvers (the SVD route squares its singular values first). ``x=0`` gives 0,
-    matching the hard mask.
+    """NetKet pinv_smooth sixth-power soft filter, ``1 / (1 + (rtol_smooth / x)**6)``; ``x`` is the
+    eigenvalue spectrum normalised to its max, ``(sigma / sigma_max)**2``. ``x=0`` gives 0.
     """
     return 1.0 / (1.0 + (rtol_smooth / x) ** 6)
 
@@ -48,10 +43,9 @@ def _smooth_factor(x, rtol_smooth):
 def _filtered_inverse(evals, rcond, diag_shift, rtol_smooth):
     """Regularised inverse of an eigenvalue spectrum (evals >= 0), shared by all solvers.
 
-    Applies, in order: ``rcond`` hard-drops eval_i < rcond*eval_max (nullspace / zero-spectrum
-    guard), ``diag_shift`` adds relative Tikhonov damping lambda = diag_shift*eval_max, and
-    ``rtol_smooth`` applies the soft filter on top. Returns ``(inv, keep)`` with
-    inv_i = keep_i / (eval_i + lambda) * smooth_i.
+    Applies in order: ``rcond`` hard-drops eval_i < rcond*eval_max, ``diag_shift`` adds relative
+    Tikhonov damping lambda = diag_shift*eval_max, ``rtol_smooth`` soft-filters the result. Returns
+    ``(inv, keep)`` with inv_i = keep_i / (eval_i + lambda) * smooth_i.
     """
     emax = evals.max().clamp_min(torch.finfo(evals.dtype).tiny)  # guard an all-zero spectrum (0/0)
     keep = evals > (rcond or 0.0) * emax  # rcond None -> no hard cutoff (rely on diag_shift)
@@ -103,19 +97,13 @@ class _SpectralSolver:
         self._op = None
 
     def _weighted_J_rhs(self, op, r, weights, chunk_size, deflate=None, w_grad=None):
-        """Assemble J (Ns, Np) and rhs = -r, both sqrt(weight)-scaled when weights are given.
+        """Assemble J (Ns, Np) and rhs = -r, sqrt(weight)-scaled when weights are given.
 
-        deflate (Ns,) or (Ns, k): rank-k Schur deflation of the W-metric directions (columns) out of
-        rhs AND every column of J, so the returned system solves on their orthogonal complement -- the
-        factored-out coordinates are removed from the shape GN and resolved separately by the exact 1-D
-        solves. In whitened space this is the exact reduction of the joint min ||[U|J_s] d - r||^2_W to
-        min ||P(J_s d_s - r)||^2_W.
-
-        w_grad (Ns,), optional: a SEPARATE residual (gradient) weighting so the solve realizes
-        (J^T diag(weights) J) d = J^T diag(w_grad) r -- the metric is whitened by `weights` while the
-        RHS uses `w_grad`. Whitened, rhs = -(w_grad / sqrt(weights)) * r. Default (w_grad is weights)
-        recovers rhs = -(sqrt(weights) * r) exactly. Used by the cap-metric weighting (metric=capped,
-        gradient=pure Fisher), which keeps the pure-Fisher fixed point while conditioning the metric."""
+        deflate (Ns,) or (Ns, k): projects those directions out of rhs and every J column (Schur
+        deflation), so the solve runs on their orthogonal complement. w_grad (Ns,), optional:
+        separate residual weighting so the solve realizes (J^T diag(weights) J) d = J^T diag(w_grad) r;
+        default w_grad=weights recovers the plain weighted rhs.
+        """
         J = op.assemble(chunk_size=chunk_size)  # (Ns, Np)
         if weights is not None:
             sw = weights.sqrt()

@@ -24,21 +24,15 @@ class FixedStep(StepController):
 
 
 class PIController(StepController):
-    """PI step control off the embedded local-error estimate (CN's RK2(1) pair). Reads
-    last_result["err"] (WRMS, the control signal); rho = beta*(tol/err)^(kI/(p+1)) *
-    (err_prev/err)^(kP/(p+1)), clamped to [rho_min, rho_grow].
+    """PI step control off the embedded local-error estimate. Reads last_result["err"] (WRMS, the
+    control signal); rho = beta*(tol/err)^(kI/(p+1)) * (err_prev/err)^(kP/(p+1)), clamped to
+    [rho_min, rho_grow]. p is the advancing scheme's `order` (2 for CN and BDF2).
 
-    p is wired from the advancing scheme's `order` (2 for CN and BDF2): the embedded estimate is the
-    local error of the 1st-order member of the pair (~h^2), and this codebase controls on p = the
-    scheme order, so p=2 is deliberate for both 2nd-order schemes.
+    dlogx is clamped at dlogx_floor (the MC-noise floor): below it, refining dlogx is futile and the
+    fix is more nsamples.
 
-    dlogx is clamped at dlogx_floor (the MC-noise floor, eq. 61): below it, refining dlogx is futile
-    and the answer is more nsamples, so the floor binding is logged rather than chased.
-
-    err is floored at err_floor (default 0.0 = off) before the control law. In a frozen sector the
-    embedded error is pure noise jittering many decades below tol; the kP ratio term (err_prev/err)
-    then whiplashes dt for no reason. Flooring both err and the stored err_prev at err_floor collapses
-    that jitter while leaving genuinely controlled regimes (err ~ tol) untouched."""
+    err is floored at err_floor (default 0.0 = off) before the control law, to stop noise jitter in a
+    frozen sector from whiplashing dt via the kP ratio term."""
 
     def __init__(
         self,

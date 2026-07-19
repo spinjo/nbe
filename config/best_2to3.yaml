@@ -1,6 +1,6 @@
 # BEST Fig 4: phi phi <-> phi phi phi (2C2+3C3 cannibal), thermalization-in-a-box (H=0), sigmoid IC.
 #   venv/bin/python run.py --config-name=best_2to3 exp_type=best_2to3 seed=0
-# Inherits config/best_2to2.yaml and overrides only the number-changing bath + heavier 3-body MC budget.
+# Inherits best_2to2 and overrides only the number-changing bath + heavier 3-body MC budget.
 
 defaults:
  - best_2to2
@@ -19,31 +19,18 @@ bath:
  mass0: ${model.mass0}
 
 collision:
- nsamples: 2000           # BEST uses neval=1e7 for the 3-body process (vs 1e6 for 2->2); the 9-dim MC
-                          # has higher variance, so raise the inner-sample budget accordingly
- accumulate: 3            # effective 6000 inner samples: the 9-dim 2->3 MC is noisier than 2->2, and
-                          # more samples cut the Picard-non-contractive stalls (see the user note; also
-                          # de-noises the stepped n(t)/e(t) -- [[integrator-stepcontrol-study]])
- weight_rel_floor: 1e-4    # relative floor on the per-sample redchi2 std denominator (telemetry/accept)
+ nsamples: 2000           # the 9-dim 2->3 MC is noisier than 2->2 (BEST uses neval=1e7 vs 1e6)
+ accumulate_nsamples: 3   # effective 6000 inner samples: cuts the Picard-non-contractive stalls
 
-# H=0 static box: no logx clock. batchsize is lowered from best_2to2's 1200 so the heavier 5-leg,
-# 3-body-madspace collision fits in ~6 GB (B x nsamples x n_legs).
+# H=0 static box: batchsize lowered for the heavier 5-leg 3-body collision (4x costlier per outer point than 2->2);
+# the seed-fragile leak fix was diagnosed on elastic 2->2, not here.
 training:
  batchsize: 300
+ accumulate_batchsize: 1  # single outer draw (the default); the leak fix is a 2->2 concern
 
+# implicit_euler + fixed step is robust on the noisy 9-dim 3-body MC (bdf2+pi floor-locks, ab2 freezes).
+# conc_floor=0.5 is inherited; the 2->3 soft-final f(y->0) blow-up is handled in BestCollisionTerm.get_Lambda instead.
 evolution:
- integrator: implicit_euler   # DELIBERATE override of best_2to2's default (bdf2+pi): raising MC precision
-                              # (collision.nsamples/accumulate below) lets bdf2+pi escape its dlogx
-                              # floor-lock on best_2to2, but on this noisier 9-dim 3-body MC it stayed
-                              # permanently floor-locked through a t=300 diagnostic march even at
-                              # accumulate=6 (2x this config's own default) -- confirmed, not yet fixed.
-                              # implicit_euler + FIXED step remains the robust, proven choice here;
-                              # ab2 (explicit) freezes outright. Revisit bdf2+pi if/when more MC precision
-                              # or a longer tuning pass is available.
+ integrator: implicit_euler
  step_control: fixed
  dlogx: 50.0                  # fixed dt (~cfl 3% on the 2->3 rate at the IC); ~2000 steps to t_max=1e5
-
-# The 2->3 soft-final f(y->0) blow-up is handled in BestCollisionTerm.get_Lambda (a momentum floor on
-# the f-evaluation), NOT by conc_floor: raising conc_floor bounds f too but makes the sigmoid pretrain
-# fragile (natgrad collapses into a degenerate mixture ~half the time). So keep best_2to2's reliable
-# conc_floor=0.5 (inherited) -- no particle override needed here.

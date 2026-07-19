@@ -1,8 +1,7 @@
-"""Online training of a CollisionTerm's MadNIS flow: gd (Adam) or natgrad,
-variance or forward-KL loss, mirroring the distribution-function NaturalGradientOptimizer's Fisher/
-Gauss-Newton logic. The flow is overparametrized (Np ~ 10^4) where the DF direct-params are
-underparametrized (~30), so it gets its own gram+diag_shift solver regime, never the DF's naive
-solver -- see beans/natgrad/solvers.py and the mlp-head conditioning finding it reuses verbatim.
+"""Online training of a CollisionTerm's MadNIS flow: gd (Adam) or natgrad, variance or forward-KL
+loss, mirroring NaturalGradientOptimizer's Fisher/Gauss-Newton logic. The flow is overparametrized
+(Np ~ 10^4) vs. the DF's direct-params (~30), so it uses its own gram+diag_shift solver regime
+(see beans/natgrad/solvers.py), never the DF's naive solver.
 """
 
 from __future__ import annotations
@@ -23,13 +22,11 @@ _SOLVER_CLASSES = {
 
 class FlowScoreJacobian:
     """Per-sample parameter score S[i,:] = d/dtheta log g_theta(v_i) for a CollisionTerm's inverse
-    flow, via the direct-runtime-VJP primitive: one ``term._flow_inv.runtime.call_with_grad``, then
-    one raw ``call_backward`` per training row with a row-isolated cotangent. This bypasses
-    ``AutogradWrapper``'s per-call overhead entirely -- no ``retain_graph``, no read-then-zero
-    ``.grad`` (``call_backward`` returns values, it does not mutate ``.grad``).
+    flow, via one ``call_with_grad`` plus one raw ``call_backward`` per training row with a
+    row-isolated cotangent -- bypasses ``AutogradWrapper``'s per-call overhead and retain_graph.
 
-    Duck-types the ``assemble``/``unflatten`` surface ``GramEighSolver`` (and friends) already
-    consume for the distribution-function fit -- no solver changes needed.
+    Duck-types the ``assemble``/``unflatten`` surface ``GramEighSolver`` (and friends) consume for
+    the distribution-function fit.
     """
 
     def __init__(self, term, v):
@@ -56,10 +53,9 @@ class FlowScoreJacobian:
         return self.term.get_madnis_score(self.v)
 
     def assemble(self, chunk_size=None):
-        """S (n_train, Np); chunk_size is accepted for the solver's call signature but unused here --
-        the loop axis is training ROWS (params are shared across them, so no direction can be folded
-        across rows the way FunctionModule.jacobian() folds output directions across a
-        batch); each row's contribution can only be isolated with a cotangent of zero elsewhere.
+        """S (n_train, Np). chunk_size is accepted for solver-signature compat but unused -- params
+        are shared across rows, so each row's contribution is isolated via a zero-elsewhere cotangent
+        rather than folded like FunctionModule.jacobian().
         """
         runtime = self.term._flow_inv.runtime
         with torch.enable_grad():  # robust to an ambient no_grad caller
@@ -113,11 +109,11 @@ class FlowTrainer:
             raise ValueError(f"madnis loss must be variance|kl, got {loss!r}")
         self.term = term
         self.loss_name = loss
-        self.mode = training_cfg.get("mode")
+        self.mode = training_cfg.mode
         if self.mode not in ("gd", "natgrad"):
             raise ValueError(f"madnis training.mode must be gd|natgrad, got {self.mode!r}")
-        self.train_samples = training_cfg.get("train_samples", 512)
-        self.lr = training_cfg.get("lr", 1e-3 if self.mode == "gd" else 1.0)
+        self.train_samples = training_cfg.train_samples
+        self.lr = training_cfg.lr
         if self.mode == "gd" and self.lr > 0.1:
             raise ValueError(
                 f"madnis training.lr={self.lr} looks like a natgrad-scale value for mode='gd' "
@@ -126,14 +122,14 @@ class FlowTrainer:
         if self.mode == "gd":
             self.optimizer = torch.optim.Adam(term._flow_inv.parameters(), lr=self.lr)
         else:
-            solver_cfg = training_cfg.get("solver", {})
-            solver_cls = _SOLVER_CLASSES[solver_cfg.get("name", "gram")]
+            solver_cfg = training_cfg.solver
+            solver_cls = _SOLVER_CLASSES[solver_cfg.name]
             self.solver = solver_cls(
-                rcond=solver_cfg.get("rcond"),
-                diag_shift=solver_cfg.get("diag_shift"),
+                rcond=solver_cfg.rcond,
+                diag_shift=solver_cfg.diag_shift,
             )
-            self.line_search = training_cfg.get("line_search", True)
-            self.max_backtracks = training_cfg.get("max_backtracks", 30)
+            self.line_search = training_cfg.line_search
+            self.max_backtracks = training_cfg.max_backtracks
 
     def _loss(self, log_g, c, log_q_bar):
         if self.loss_name == "kl":

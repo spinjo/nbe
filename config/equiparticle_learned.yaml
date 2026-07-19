@@ -1,8 +1,5 @@
-# Trainable EquilibriumParticle: a cheap LearnedParticle variant with only (T, mu) as free params.
-# num_rho=0 -> direct nn.Parameter (log(T/T0), mu/T0), driven by the same natgrad optimizer + ODEStepper
-# (forward / natgrad_constants / fit_quantity) and the same factor-out pins (apply_eta_log_shift /
-# apply_energy_shift). Inherits equiparticle (hence abstractparticle -> carries an unused `net` partial;
-# harmless at num_rho=0). Used by the *_equi experiment configs.
+# Trainable EquilibriumParticle: (T, mu) as free params via direct nn.Parameter (num_rho=0), driven by
+# the same natgrad optimizer/ODEStepper and pins as LearnedParticle. Used by the *_equi experiment configs.
 defaults:
  - equiparticle
 

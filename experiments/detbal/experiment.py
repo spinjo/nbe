@@ -12,6 +12,8 @@ from experiments.logger import LOGGER
 
 
 class DetailedBalanceExperiment(BaseExperiment):
+    _plotter = staticmethod(plotter)
+
     def init_physics_pre(self):
         pass
 
@@ -45,8 +47,9 @@ class DetailedBalanceExperiment(BaseExperiment):
         for p in self.particles:
             p.prepare(rho_cp)
             y = get_z_test().to(self.device) * p.temperature  # (G,)
-            pred = y**2 * p.get_f(y.unsqueeze(0)).squeeze(0)
-            val_loss += 0.5 * ((pred - p.equilibrium_y2f(y)) ** 2).sum().item()
+            # g_measure units (g_weight == y^2 at p=1) to match p.equilibrium_g under eta/energy.
+            pred = p.g_weight(y) * p.get_f(y.unsqueeze(0)).squeeze(0)
+            val_loss += 0.5 * ((pred - p.equilibrium_g(y)) ** 2).sum().item()
 
         self.val_loss.append(val_loss)
         self.val_metrics["step"].append(step)
@@ -112,11 +115,7 @@ class DetailedBalanceExperiment(BaseExperiment):
             with open(cache_path, "w") as f:
                 json.dump(self.particles[0].export_state(), f, indent=2)
 
-    def plot(self):
-        plot_path = os.path.join(self.cfg.run_dir, f"plots_{self.cfg.run_idx}")
-        os.makedirs(plot_path, exist_ok=True)
-        LOGGER.info(f"Creating plots in {plot_path}")
-
+    def _plot_dict(self):
         plot_dict = dict()
         if self.cfg.train:
             plot_dict["train_loss_grad"] = self.train_loss_grad
@@ -130,7 +129,15 @@ class DetailedBalanceExperiment(BaseExperiment):
             plot_dict["val_tracker"] = self.val_tracker
             plot_dict["train_metrics"] = self.train_metrics
             plot_dict["val_metrics"] = self.val_metrics
-        plotter(self.cfg, plot_path, plot_dict)
+        return plot_dict
+
+    def plot_training(self):
+        # cheap to (re-)render (no trajectory walk / collision integral): called again by plot()
+        # after evaluate() completes, to pick up the extra "final" validate() checkpoint.
+        self._render_plots(self._plot_dict())
+
+    def plot(self):
+        self._render_plots(self._plot_dict())
 
     def _init_metrics(self):
         if self.cfg.training.mode == "natgrad":

@@ -3,21 +3,24 @@ mode: natgrad                # gd | natgrad
 lr: 1.0                      # full Gauss-Newton step at 1.0
 iterations: 1500
 batchsize: 1000              # Ns: MC y-support points sampled each step
+accumulate_batchsize: 1     # x-march only: outer batches concatenated into each GN step (effective batch =
+                             # batchsize*accumulate_batchsize); unbiased variance reducer, use only when the
+                             # fit/GN (not collision) is the memory bottleneck -- prefer raising batchsize.
 nsamples: 1000               # per-validate() collision-diagnostic budget
+pretrain_batchsize: null     # override Ns during the x0 equilibrium pretrain; null -> use batchsize
 
 validate_interval: 100
 es_patience: 10
 es_min_delta: 0.0            # min relative val improvement to reset ES patience
 
-# factor_number / factor_temperature: the "factor out the collision-unconstrained moments" preconditioner
-# for the x-march. Each enabled coordinate is deflated from the shape Gauss-Newton solve and pinned by an
-# exact 1-D solve at the post-step state (no stale weights, no shape/scale double-update).
-#   factor_number      = pin n via the corr scale
-#   factor_temperature = pin <E> via the exp(-beta*E) energy reweight (boson only)
-# Both on -> rank-2 deflation (pin n AND <E>); the two decouple (mean energy per particle depends only on
-# the reweight, number only on the scale). Both off -> raw shape GN.
-factor_number: true
-factor_temperature: true
+# x-march outer-draw / preconditioner knobs (read by build_stepper). Pins deflate the collision-unconstrained
+# moments from the shape GN solve and fix them by an exact 1-D solve; both on -> rank-2 (n AND <E>).
+pin_number: true             # pin n via the corr scale
+pin_energy: true             # pin <E> via the exp(-beta*E) energy reweight (boson only)
+stratified: false            # draw the outer batch by exact stratified inverse-CDF instead of iid -- same
+                             # density, lower estimator variance; composes with any g_measure and particle class.
+g_measure: number            # which moment g_p(y) = y^2*E(y)^(p-1)*f is fitted & sampled: eta(p=0) |
+                             # number(p=1) | energy(p=2); a training choice (physics is p-invariant).
 
 weight_decay: 0
 clip_grad_norm: null
@@ -36,10 +39,9 @@ natgrad:
   solver:                    # for an MLP head (Np >> Ns) use training=natgrad_gram/_assembled/_truncated
     name: naive              # gram | naive | assembled | truncated
     rcond: 1e-12             # drop eigenvalues below rcond*max
-    rtol_smooth: null        # soft inverse-spectrum filter; null = hard rcond cutoff (avoid as the main
-                             # regularizer: even 1e-3 over-filters and the pretrain fails its gate)
-    diag_shift: null         # relative Tikhonov damping (lambda = diag_shift*emax); the robust regularizer
-                             # for a rank-deficient J (MLP head) -- ~1e-6. null/naive is fine for direct params
+    rtol_smooth: null        # soft inverse-spectrum filter; null = hard rcond cutoff (avoid as main regularizer)
+    diag_shift: 1e-8         # relative Tikhonov damping (lambda = diag_shift*emax); tiny by design, just
+                             # enough to tame the near-null tail. Raise to ~1e-6 for a rank-deficient MLP head.
     eps1: 0.0                # naive only: scale-invariant shift S += diag(eps1*diag(S))
     k: null                  # truncated only: rank cap
     power_iterations: 2      # truncated only: randomized-SVD power iterations

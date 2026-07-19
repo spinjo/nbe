@@ -5,7 +5,7 @@ import torch
 from beans.particle import LearnedParticle
 from experiments.phi4.bath import _lagged_self_energy_eta
 
-GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_laggauss=32)
+GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
 
 
 def _boson(mass, n_dist=8):
@@ -72,7 +72,7 @@ def test_massless_thermal_mass_value():
 
 def test_partner_solves_self_consistent_thermal_mass():
     """The equilibrium partner with a self-energy func solves m^2 = m_vac^2 + coupling*eta_eq(m)
-    analytically (Fix A): decoupled from the network, exact at convergence."""
+    analytically: decoupled from the network, exact at convergence."""
     torch.set_default_dtype(torch.float64)
     coupling = 0.7
     p = _boson(1.0)

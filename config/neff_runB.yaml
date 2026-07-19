@@ -1,0 +1,35 @@
+# Run B (fixed-background N_eff, step 2): + neutrino, processes=self, nu->EM coupling OFF.
+# Expected N_eff = 3 EXACTLY (any deviation is pure neutrino-solver error); T_EM sector is noise-free here.
+#   venv/bin/python run.py --config-name=neff_runB exp_type=neff
+defaults:
+ - neff
+ - _self_
+
+exp_name: neff_runB
+
+model:
+ processes: self
+ background:
+  coupling: false
+  em_only: false
+
+# precision meter: a small FIXED dlogx from a deep start. Variable-step bdf2 evaluates its source only
+# at the new endpoint -> a +T_EM overshoot bias that fakes the meter. Override step_control=pi to stride.
+evolution:
+ logx_min: -4.605            # x0 = 1e-2 (2012.02726 / FortEPiaNO x_in=0.01, T_phys ~ 51 MeV); the deeply
+                            # coupled neutrino is frozen on its equilibrium IC, capturing ~all e+- entropy
+ logx_max: 5.0               # x ~ 148; T_EM/T0 asymptotic by logx~4.4
+ step_control: fixed
+ dlogx: 0.01                # fixed grid; -5 -> 5 is 1000 steps
+ dlogx_max: 1.5              # inert under fixed; kept for the pi override
+
+electron_particle:
+ quadrature: hermgauss       # resolves the rho_e-3P_e=2m^2 eta_e sqrt(zeta) branch; laguerre is insufficient here
+ num_quad: 64
+
+collision:
+ nsamples: 256               # neutrino is frozen for the whole march (coupling off, processes=self conserves
+                            # rho_nu); N_eff meter depends only on the noise-free T_EM solve, so this is nsamples-independent
+
+telemetry:
+ em_closure: true            # null check: Q_fitted-Q ~ 0

@@ -1,6 +1,7 @@
 # phi4_n: N species marched jointly, each a trainable equilibrium (T, mu) particle (cheap variant).
 #   venv/bin/python run.py --config-name=phi4_n_equi exp_type=phi4_n seed=0
 # init_physics_pre clones particle0 (the equilibrium_learned template) into num_particles species.
+# Pins ON -- the unified equilibrium-particle setting (see phi4_1_equi.yaml).
 defaults:
  - phi4_n_base
  - equiparticle_learned@particle0
@@ -8,9 +9,6 @@ defaults:
 
 exp_name: phi4_n_equi
 
-# pins ON -- the unified equilibrium-particle setting (see phi4_1_equi.yaml for the rationale/tradeoff).
-# Pins-off A/B (cleaner here on the massless gate, but fails freeze-out):
-#   ... training.factor_number=false training.factor_temperature=false
 training:
- factor_number: true
- factor_temperature: true
+ pin_number: true
+ pin_energy: true

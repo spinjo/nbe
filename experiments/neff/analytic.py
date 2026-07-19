@@ -1,11 +1,8 @@
-"""Exact decoupled-EM-sector reference for the neff fixed-background runs (validation only, NOT the
-production code path). With the nu-coupling off, comoving EM entropy s_EM = (rho_EM + P_EM)/T is
-conserved, so T_EM(x) solves s_gamma(T) + s_e(T, m_e(x)) = s_EM(x0) -- a machine-precision root-find
-whose asymptote is the exact (11/4)^(1/3) (electrons fully annihilated -> only the photon carries the
-EM entropy). This is the curve the marched T_EM is *measured against* (accuracy must emerge, not be
-imposed); the shared moment routine EquilibriumParticle._get_equi_moments means its systematic error
-cancels against the marched solve, so max|T_EM - T_ref| isolates the integrator's discretization error.
-"""
+"""Exact decoupled-EM-sector reference for the neff fixed-background runs (validation only, not the
+production code path). With nu-coupling off, comoving EM entropy s_EM = (rho_EM + P_EM)/T is conserved,
+so T_EM(x) solves s_gamma(T) + s_e(T, m_e(x)) = s_EM(x0) via machine-precision root-find; the asymptote
+is exact (11/4)^(1/3). Shares EquilibriumParticle._get_equi_moments with the marched solve so systematic
+error cancels: max|T_EM - T_ref| isolates the integrator's discretization error."""
 
 import math
 
@@ -17,8 +14,10 @@ from beans.particle import EquilibriumParticle
 T_EM_ASYMPTOTE = (11.0 / 4.0) ** (1.0 / 3.0)  # 1.401017...
 
 
-def make_electron(me, mass0, dofs_e, n_dist=100, num_laggauss=16):
-    """A fixed-T fermion whose _get_equi_moments provides rho_e/P_e/eta_e at arbitrary (T, m)."""
+def make_electron(me, mass0, dofs_e, n_dist=100, num_quad=32, quadrature="hermgauss"):
+    """A fixed-T fermion whose _get_equi_moments provides rho_e/P_e/eta_e at arbitrary (T, m). The
+    reference must share the marched electron's quadrature so max|T_EM-T_ref| isolates the integrator
+    (not a residual quadrature mismatch between the two)."""
     return EquilibriumParticle(
         mass=me,
         is_boson=False,
@@ -26,7 +25,8 @@ def make_electron(me, mass0, dofs_e, n_dist=100, num_laggauss=16):
         dofs=dofs_e,
         mass0=mass0,
         n_dist=n_dist,
-        num_laggauss=num_laggauss,
+        num_quad=num_quad,
+        quadrature=quadrature,
     )
 
 
@@ -50,12 +50,12 @@ def em_entropy(electron, T, m):
 
 
 def em_temperature_entropy(
-    logx, *, logx0, me, mass0, dofs_e, T0=1.0, n_dist=100, num_laggauss=16, electron=None, tol=1e-14
+    logx, *, logx0, me, mass0, dofs_e, T0=1.0, n_dist=100, num_quad=32, electron=None, tol=1e-14
 ):
     """Exact T_EM(logx) from entropy conservation s(T, m_e(x)) = s(T0, m_e(x0)). Monotone in T, so a
     log-T bisection on [T0, 1.5 T0]. `electron` can be reused across calls to avoid rebuilding."""
     if electron is None:
-        electron = make_electron(me, mass0, dofs_e, n_dist=n_dist, num_laggauss=num_laggauss)
+        electron = make_electron(me, mass0, dofs_e, n_dist=n_dist, num_quad=num_quad)
     m0 = math.exp(logx0) * me / mass0
     S0 = em_entropy(electron, T0, m0)
     m = math.exp(logx) * me / mass0

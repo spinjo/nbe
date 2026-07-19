@@ -20,11 +20,28 @@ from beans.natgrad import (
     NaturalGradientOptimizer,
     TruncatedSVDSolver,
 )
+from beans.particle import G_MEASURE_POWERS, LearnedParticle
 from experiments.distributed import broadcast_module_
 from experiments.logger import FORMATTER, LOGGER, MEMORY_HANDLER, RankFilter
 
 # True to debug autograd issues (slow)
 torch.autograd.set_detect_anomaly(False)
+
+
+def _migrate_legacy_particle_state(state_dict, current_state_dict):
+    """Old LearnedParticle direct-params checkpoints carried a leading eta-correction channel later
+    folded into corr (see LearnedParticle._split_params / migrate_legacy_generator_params). Patch any
+    net.generator_params entry whose loaded length is exactly one more than the freshly-instantiated
+    particles expect (the EquilibriumParticle (T[, mu]) buffers are unaffected -- their shape never
+    changed, so they never mismatch here) before load_state_dict."""
+    for key, tensor in state_dict.items():
+        if not key.endswith("generator_params"):
+            continue
+        cur = current_state_dict.get(key)
+        if cur is not None and tensor.shape[-1] == cur.shape[-1] + 1:
+            LOGGER.info(f"Migrating legacy generator_params checkpoint entry {key}")
+            state_dict[key] = LearnedParticle.migrate_legacy_generator_params(tensor)
+    return state_dict
 
 
 class BaseExperiment:
@@ -78,6 +95,9 @@ class BaseExperiment:
             self.train()
             self._save_state()
 
+        if self.cfg.train and self.cfg.plot and self.cfg.save and self.is_master:
+            self.plot_training()  # write train-derived plots now, before evaluate() can OOM and lose them
+
         if self.cfg.evaluate:
             self.evaluate()  # collective when it touches the collision; workers join, master records
 
@@ -98,6 +118,19 @@ class BaseExperiment:
 
     def init_particles(self):
         self.particles = instantiate(self.cfg.particles)
+
+        # g_measure (which moment g_p = y^2*E^(p-1)*f is fitted & sampled) is a training-metric choice,
+        # not a species property -- physics is p-invariant. Stamp the one training value onto every
+        # particle at construction so all species share one metric. Fixed for the run: it feeds the
+        # ctor-time defaults elsewhere only via these two attrs, and is never mutated afterwards.
+        g_measure = self.cfg.training.g_measure
+        assert g_measure in G_MEASURE_POWERS, (
+            f"training.g_measure must be one of {tuple(G_MEASURE_POWERS)}, got {g_measure!r}"
+        )
+        for particle in self.particles:
+            particle.g_measure = g_measure
+            particle.e_power = G_MEASURE_POWERS[g_measure]
+
         num_parameters = sum(p.numel() for p in self.particles.parameters() if p.requires_grad)
         LOGGER.info(f"Instantiated particle list with {num_parameters} learnable parameters")
 
@@ -110,16 +143,14 @@ class BaseExperiment:
                     "particles"
                 ]
                 LOGGER.info(f"Loading particles from {state_path}")
+                state_dict = _migrate_legacy_particle_state(state_dict, self.particles.state_dict())
                 self.particles.load_state_dict(state_dict)
             except FileNotFoundError as err:
                 raise ValueError(f"Cannot load particles from {state_path}") from err
 
         self.particles.to(self.device, dtype=self.dtype)
-        # NOTE: no DistributedDataParallel wrap. The natural-gradient optimizer never calls
-        # .backward(); it differentiates via torch.func.functional_call/vmap over named_parameters(),
-        # so DDP's gradient-hook all-reduce is dead and its `module.` prefix breaks the optimizer's
-        # param plumbing. Multi-GPU here is data-parallel over the collision integral with a
-        # master-only solve (see beans/ode/stepper.py); params are kept in sync by broadcast.
+        # No DistributedDataParallel wrap: the natural-gradient optimizer never calls .backward(), so
+        # DDP's hook-based all-reduce is dead weight; multi-GPU syncs params via broadcast instead.
 
     def _init(self):
         run_name = self._init_experiment()
@@ -374,7 +405,7 @@ class BaseExperiment:
         # early stopping: progress (resets patience) requires improving the best by > es_min_delta RELATIVE
         smallest_val_loss = 1e10
         patience = 0
-        es_min_delta = float(self.cfg.training.get("es_min_delta", 0.0))
+        es_min_delta = float(self.cfg.training.es_min_delta)
 
         LOGGER.info(
             f"Starting to train for {self.cfg.training.iterations} iterations "
@@ -520,6 +551,17 @@ class BaseExperiment:
 
     @torch.no_grad()
     def evaluate(self):
+        raise NotImplementedError()
+
+    def _render_plots(self, plot_dict, msg="Creating plots"):
+        """Shared plot scaffold: resolve the run's plot dir, log, and hand off to the experiment's
+        `_plotter` (each subclass sets `_plotter = staticmethod(<module>.plotter)`)."""
+        plot_path = os.path.join(self.cfg.run_dir, f"plots_{self.cfg.run_idx}")
+        os.makedirs(plot_path, exist_ok=True)
+        LOGGER.info(f"{msg} in {plot_path}")
+        self._plotter(self.cfg, plot_path, plot_dict)
+
+    def plot_training(self):
         raise NotImplementedError()
 
     def plot(self):

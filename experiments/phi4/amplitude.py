@@ -1,6 +1,7 @@
 import math
 
 import torch
+from omegaconf import OmegaConf
 
 
 def get_amp_NLO(p, process_type, couplings, particles, idxa, idxb, mu2, cfg_NLO=None):
@@ -174,17 +175,17 @@ def master_cut1_signed(particle_a, particle_b, Pabs, P0, guard=1e-6, eps=1e-50, 
         result = torch.where(small_P, torch.zeros_like(result), result)
         return result
 
-    cfg_NLO = {} if cfg_NLO is None else cfg_NLO
-    strategy = cfg_NLO.get("strategy", "laggauss")
+    cfg_NLO = OmegaConf.create(cfg_NLO or {"strategy": "laggauss", "num_quad": 32, "mc_samples": 1})
+    strategy = cfg_NLO.strategy
     if strategy == "laggauss":
-        num_laggauss = cfg_NLO.get("num_laggauss", 32)
+        num_quad = cfg_NLO.num_quad
         # extra_dims = external phase-space axes between Ns and the trailing singleton
         extra_dims = Pabs.ndim - 2
-        integral_real = particle_a.loop_moment(integrand_real, extra_dims, num_laggauss)
-        integral_imaginary = particle_a.loop_moment(integrand_imaginary, extra_dims, num_laggauss)
+        integral_real = particle_a.loop_moment(integrand_real, extra_dims, num_quad)
+        integral_imaginary = particle_a.loop_moment(integrand_imaginary, extra_dims, num_quad)
         log_prob = 0.0
     elif strategy == "mc":
-        mc_samples = cfg_NLO.get("mc_samples", 1)
+        mc_samples = cfg_NLO.mc_samples
         num_samples = mc_samples * int(math.prod(P0.shape[1:-1]))
         samples, log_prob = particle_a.sample(num_samples)
         samples = samples.reshape(*P0.shape[:-1], mc_samples)

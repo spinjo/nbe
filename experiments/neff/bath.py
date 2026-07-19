@@ -1,14 +1,16 @@
 """Collision operator for the Neff system: a learned neutrino + trained EM-sector equilibrium particles
-(electron + photon sharing one temperature DOF), coupled by weak processes. The shared T_EM is marched
-by an exact per-step 1-D energy-balance solve (em_freeze / em_step_update); the photon is a real bath
-particle, so the base Bath.get_hubble sums the correct total (no analytic photon term needed)."""
+(electron + photon sharing one temperature DOF), coupled by weak processes. T_EM marches as one more
+species (EMParticle): get_collision_step_term(ip=_em_ip) returns the eq. 243 source (rho_e - 3 P_e) - Q,
+driving log(T_EM/T0) via the standard natgrad solve. The photon is a real bath particle;
+EMParticle.get_energy_density stays electron-only to avoid double counting."""
 
 import math
 
 import torch
 
-from beans.bath import Bath, CollisionTerm
+from beans.bath import Bath, CollisionStepTerm, CollisionTerm
 from beans.kinematics import minkowski_inner
+from beans.particle import G_MEASURE_POWERS
 from experiments.logger import LOGGER
 
 
@@ -17,26 +19,34 @@ class NeffNoMixing(Bath):
         self,
         me=0.5110,
         GF=1.1664e-11,
+        sin2w=0.231,
         *args,
         processes="self",
         em_coupling=False,
-        em_solve_tol=1e-12,
+        nu_self_same_flavour=True,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
+        self.nu_self_same_flavour = bool(
+            nu_self_same_flavour
+        )  # same-flavour vs distinct-flavour nu self-interaction strength (see NeutrinoSelfInteraction)
         assert processes in ["none", "self", "elastic", "all"], (
             f"processes={processes} not supported"
         )
         self.processes = processes
         self.me = me
-        self.couplings = {"me": me, "GF": GF}
-        self.em_coupling = bool(em_coupling)  # subtract flux_E*rho_nu in the T_EM solve (Run C)
-        self.em_solve_tol = em_solve_tol  # log-T bisection tolerance for the stepper hook
-        # two-endpoint rho_EM history for the BDF2 balance, advanced ONLY on a committed step
-        # (em_commit); None -> self-start (implicit Euler). Rollback-safe: a held/rejected step never
-        # commits, and em_freeze recomputes rho_EM_n from the restored electron T each attempt.
-        self._em_rho_nm1 = None  # rho_EM at logx_{n-1} (the committed step before last)
-        self._em_coupling_prev = 0.0  # committed coupling_source at logx_n (CN old-endpoint weight)
+        self.couplings = {"me": me, "GF": GF, "sin2w": sin2w}
+        self.em_coupling = bool(
+            em_coupling
+        )  # include the nu->EM energy flux Q in the T_EM source (Run C)
+        # em_marched: EM species wired in as ip=_em_ip (set by the experiment). _nu_flux caches each
+        # neutrino's drho_nu/dlogx (+SE) per Picard iterate so the EM source can subtract Q from it.
+        self.em_marched = False
+        self._em_ip = 0  # the electron / EM species' bath index
+        self._nu_flux = {}
+        self._frozen_nu = (
+            set()
+        )  # bath ips frozen this step (stepper-set); excluded from Q (holds -> 0)
         self.electron = self.particles[0]  # electron is always bath particle 0
         # the photon is the unique boson (electron/neutrino are fermions); None in configs without one
         self.photon = next((p for p in self.particles if p.is_boson), None)
@@ -45,26 +55,66 @@ class NeffNoMixing(Bath):
             self.process_list = []
             self.process_list_by_particle = {i: [] for i in range(len(self.particles))}
         else:
+            # Two flavour species (PDF Table 1/B.8-B.11): nu_e (idx 1, CC+NC), nu_x=mu+tau (idx 2, NC
+            # only); bath layout [e=0, nu_e=1, nu_x=2, photon=3]. Cross-flavour nu_e<->nu_x scattering
+            # (B.10/B.11) transfers energy between species; a collision term only evolves its first
+            # incoming leg, so it needs a mirrored (1,2)/(2,1) pair.
             kwargs = {"particles": self.particles, **self.couplings}
-            nue_nue = NeutrinoElectronScattering(**kwargs)
-            nunu_ee = NeutrinoElectronAnnihilation(**kwargs)
-            nunu_nunu = NeutrinoSelfInteraction(**kwargs)
-            self.process_list = [nunu_nunu]
+            gV = -0.5 + 2.0 * sin2w
+            gA = -0.5
+            ge1 = gV + gA  # g_{e,1}
+            ge2 = gV**2 + gA**2  # g_{e,2}
+            C_e = ge2 + 2.0 * (1.0 + ge1)  # C_alpha with delta_{alpha,e}=1  (nu_e)
+            C_x = ge2  # C_alpha with delta=0  (nu_mu, nu_tau)
+            # Scattering carries an explicit Lambda factor 2 (Table 1): nu scatters off BOTH e^- and
+            # e^+. dofs never enters the collision integrand, so multiplicity is the only place it lives.
+            nue_scat = NeutrinoElectronScattering(
+                idxs_in=(1, 0), idxs_out=(1, 0), multiplicity=2.0, C_alpha=C_e, delta=1.0, **kwargs
+            )
+            nue_ann = NeutrinoElectronAnnihilation(
+                idxs_in=(1, 1), idxs_out=(0, 0), delta=1.0, **kwargs
+            )
+            nue_self = NeutrinoSelfInteraction(
+                idxs_in=(1, 1), idxs_out=(1, 1), same_flavour=self.nu_self_same_flavour, **kwargs
+            )
+            nux_scat = NeutrinoElectronScattering(
+                idxs_in=(2, 0), idxs_out=(2, 0), multiplicity=2.0, C_alpha=C_x, delta=0.0, **kwargs
+            )
+            nux_ann = NeutrinoElectronAnnihilation(
+                idxs_in=(2, 2), idxs_out=(0, 0), delta=0.0, **kwargs
+            )
+            nux_self = NeutrinoSelfInteraction(
+                idxs_in=(2, 2), idxs_out=(2, 2), same_flavour=self.nu_self_same_flavour, **kwargs
+            )
+            # Cross-flavour nu_e<->nu_x (mirrored so both species evolve): flavour_weight counts the
+            # partner flavours each observed leg sees (nu_e: {mu,tau}=2; nu_x: {e}=1) -- Table 1 factors.
+            nue_cross = NeutrinoCrossScattering(
+                idxs_in=(1, 2), idxs_out=(1, 2), flavour_weight=2.0, **kwargs
+            )
+            nux_cross = NeutrinoCrossScattering(
+                idxs_in=(2, 1), idxs_out=(2, 1), flavour_weight=1.0, **kwargs
+            )
+            procs_e = [nue_self, nue_cross]
+            procs_x = [nux_self, nux_cross]
             if processes in ["elastic", "all"]:
-                self.process_list += [nue_nue]
+                procs_e += [nue_scat]
+                procs_x += [nux_scat]
             if processes == "all":
-                self.process_list += [nunu_ee]
-            self.process_list_by_particle = {0: [], 1: self.process_list}
+                procs_e += [nue_ann]
+                procs_x += [nux_ann]
+            self.process_list = procs_e + procs_x
+            self.process_list_by_particle = {0: [], 1: procs_e, 2: procs_x, 3: []}
 
+        # neutrino species = bath indices with a nonempty process list (the EM sink sums their fluxes)
+        self._nu_ips = [i for i, v in self.process_list_by_particle.items() if v]
         LOGGER.info(f"Initialized {len(self.process_list)} processes: {self.process_list}")
 
-    # --- EM sector: exact per-step T_EM solve of the integrated energy balance ---------------------
-    # d(rho_EM)/dlogx = (rho_e - 3 P_e) - coupling_source, with rho_EM = rho_gamma + rho_e and
-    # rho_e - 3 P_e = 2 m_e(x)^2 eta_e (exact, particle.py). Written into the shared T DOF; the photon
-    # rides the same parameter. coupling_source (the nu->EM energy transfer flux_E * rho_nu) is 0 for
-    # Runs A/B; Run C passes the current-iterate flux from the stepper hook (em_coupling=True).
+    # --- EM sector source = eq. 243 energy balance ---------------------------------------------------
+    # d(rho_EM)/dlogx = (rho_e - 3 P_e) - Q, rho_EM = rho_e + rho_gamma, rho_e - 3 P_e = 2 m_e(x)^2 eta_e
+    # (exact); Q = sum_j drho_nu_j/dlogx (0 for Runs A/B, active for Run C).
     def _em_moments(self, T, m):
-        # (rho_e, P_e, rho_gamma) as floats at scalar comoving temperature T and electron mass m
+        # (rho_e, P_e, rho_gamma) as floats at scalar comoving T, electron mass m; used by the closure
+        # telemetry / analytic reference only (the marched source reads live moments below).
         gp = self.electron.net.generator_params
         Tt = torch.tensor([[T]], device=gp.device, dtype=gp.dtype)
         mt = torch.tensor([[m]], device=gp.device, dtype=gp.dtype)
@@ -75,175 +125,174 @@ class NeffNoMixing(Bath):
         rho_gamma = math.pi**2 / 15 * T**4
         return float(rho_e), float(P_e), rho_gamma
 
-    def em_freeze(self, logx_minus, logx_new):
-        # capture the committed old-endpoint state (T_old + baseline rho_EM and analytic source). Runs
-        # every attempt from the restored/warm-started params, so rollback-safe (no surviving EM state).
-        T_old = float(self.electron.get_temperature().reshape(-1)[0])
-        x_old = math.exp(logx_minus)
-        m_old = x_old * self.me / self.mass0
-        rho_e, P_e, rho_g = self._em_moments(T_old, m_old)
-        self._em_T_old = T_old
-        self._em_rho_old = rho_e + rho_g
-        self._em_src_old = rho_e - 3 * P_e  # = 2 m_e^2 eta_e
+    @staticmethod
+    def _ratio_flux(h, num_per, den_per):
+        # F = sum(h num)/sum(h den) with a linearized ratio-estimator SE (mirror of stepper._ratio_flux)
+        u = h * num_per
+        v = h * den_per
+        den = v.sum()
+        if den.abs() < 1e-300:
+            return 0.0, 0.0
+        F = u.sum() / den
+        se = (u - F * v).pow(2).sum().sqrt() / den.abs()
+        return float(F), float(se)
 
-    def em_step_update(self, logx_minus, logx_new, coeffs, coupling_source=0.0, tol=1e-12):
-        # solve the scheme-consistent integrated balance (schemes.EMBalance coeffs) for T_new by
-        # bisection on log T (T_EM rises monotonically toward (11/4)^(1/3) T0), then write it:
-        #   rho_EM(T_new) = c_n*rho_EM_n + c_nm1*rho_EM_{n-1}
-        #                   + h*( w_old*(src_old - coupling_old) + w_new*(src_new(T) - coupling_new) )
-        dlogx = logx_new - logx_minus
-        x_new = math.exp(logx_new)
-        m_new = x_new * self.me / self.mass0
-        T0 = self.electron.temperature
-        c_n, c_nm1, w_old, w_new = coeffs
-        if c_nm1 != 0.0 and self._em_rho_nm1 is None:  # no history yet -> implicit-Euler self-start
-            c_n, c_nm1, w_old, w_new = 1.0, 0.0, 0.0, 1.0
-        rho_nm1 = self._em_rho_nm1 if c_nm1 != 0.0 else 0.0
-        hist = c_n * self._em_rho_old + c_nm1 * rho_nm1
-        # coupling endpoint follows the scheme's live-source endpoint (new endpoint when w_new>0,
-        # old endpoint for explicit Euler) so the freshly measured flux always lands in a
-        # nonzero-weighted slot.
-        if w_new != 0.0:
-            coupling_old, coupling_new = self._em_coupling_prev, coupling_source
-        else:
-            coupling_old, coupling_new = coupling_source, 0.0
-        src_terms_old = w_old * (self._em_src_old - coupling_old)
+    def _resolve_measure(self, p):
+        # the OUTER measure is the particle's own g_measure (matches the stepper's _draw_outer)
+        return p.g_measure
 
-        def g(T):
-            rho_e, P_e, rho_g = self._em_moments(T, m_new)
-            src_new = rho_e - 3 * P_e
-            rhs = hist + dlogx * (src_terms_old + w_new * (src_new - coupling_new))
-            return (rho_e + rho_g) - rhs
+    def _cache_nu_flux(self, ip, y, term):
+        # neutrino energy flow drho_nu/dlogx (+ SE) from the SAME outer samples / step term the neutrino
+        # fit consumes, so the energy the EM sink removes equals what the neutrino absorbs (per step,
+        # same MC realization): flux_E = sum(E step/q)/sum(E g/q); drho_nu/dlogx = flux_E * rho_nu.
+        p = self.particles[ip]
+        y = y.reshape(-1)
+        E = p.get_energy(y).reshape(-1)
+        # q must match the resolved outer measure (density the OUTER y were drawn from), else the ratio
+        # picks up a spurious factor of E (get_log_prob is q propto y^2 f/E; under a tilt, q_power propto
+        # y^2 E^(power-1) f = outer_log_prob). Resolved from the particle's own g_measure.
+        power = G_MEASURE_POWERS[self._resolve_measure(p)]
+        q = (
+            (p.get_log_prob(y) if power == 0 else p.outer_log_prob(y, power=power))
+            .reshape(-1)
+            .exp()
+        )
+        g = y**2 * p.get_f(y).reshape(-1)  # live y^2*f, NUMBER units (the IS integrand for rho)
+        # term.step_term is in the particle's NATIVE g_measure units (y^2*E^(power-1)*C/H); boundary-
+        # convert to number units (power=1 fast path: no-op) before pairing it with the number-units g
+        # above, per the pin/telemetry convention in ode/stepper.py.
+        step = term.step_term.reshape(-1)
+        if power != 1:
+            step = step * E.clamp(min=p.tiny) ** (1 - power)
+        flux_E, se_frac = self._ratio_flux(E, step / q, g / q)
+        rho_nu = float(p.get_energy_density().mean())
+        self._nu_flux[ip] = (flux_E * rho_nu, se_frac * abs(rho_nu))
 
-        lo, hi = 0.9 * self._em_T_old, 1.5 * T0  # bracket about [0.9 T_old, 1.5 T0]
-        g_lo, g_hi = g(lo), g(hi)
-        if (
-            g_lo >= 0.0
-        ):  # root at/below lo: a >10% single-step T_EM drop. In the smooth Runs A/B T_EM
-            # rises monotonically, so this only fires on MC / coupling noise -- clamp to lo, but warn.
-            LOGGER.warning(
-                f"EM T_EM solve hit the lower bracket at logx={logx_new:.4f} "
-                f"(T_new<={lo / self._em_T_old:.3f}*T_old, a >10% single-step drop); clamped to {lo:.4g}"
-            )
-            T_new = lo
-        elif g_hi <= 0.0:  # solve saturates the upper bracket: warn, do not silently return 1.5*T0
-            LOGGER.warning(
-                f"EM T_EM solve saturated the upper bracket at logx={logx_new:.4f} "
-                f"(T_new>={hi / T0:.3f}*T0); the energy balance did not close within [0.9 T_old, 1.5 T0]"
-            )
-            T_new = hi
-        else:
-            u_lo, u_hi = math.log(lo), math.log(hi)
-            for _ in range(200):
-                u_mid = 0.5 * (u_lo + u_hi)
-                if g(math.exp(u_mid)) < 0.0:
-                    u_lo = u_mid
-                else:
-                    u_hi = u_mid
-                if u_hi - u_lo < tol:
-                    break
-            T_new = math.exp(0.5 * (u_lo + u_hi))
+    def set_frozen_neutrinos(self, frozen_ips):
+        # stepper hands over the frozen-neutrino bath ips before assembling the EM source (see
+        # _em_step_term); a frozen neutrino's held flux is excluded from Q.
+        self._frozen_nu = set(frozen_ips)
 
-        with torch.no_grad():
-            self.electron.net.generator_params[0] = math.log(T_new / T0)
-        self.electron.prepare(self.electron.rho)
-        if self.photon is not None:
-            self.photon.prepare(self.photon.rho)
-        # stash the committed-endpoint moments for the closure telemetry (read by the experiment on
-        # committed steps only; the last call before a yielded step is the accepted iterate).
-        rho_e, P_e, rho_g = self._em_moments(T_new, m_new)
-        rho_EM_new = rho_e + rho_g
-        # BDF2 Milne-style local-error predictor for T_EM (matches schemes.BDF2.build) so the
-        # controller sees EM error at the same level as the neutrino; None when there's no
-        # two-solution history.
-        rho_EM_pred = None
-        if c_nm1 != 0.0:
-            w = (1.0 - w_new) / (2.0 * w_new - 1.0)  # invert c=(1+w)/(1+2w); matches em_balance's w
-            rho_EM_pred = self._em_rho_old + w * (self._em_rho_old - self._em_rho_nm1)
-        self._em_last = {
-            "src_new": rho_e - 3 * P_e,  # = 2 m_e^2 eta_e, the W integrand at x_new
-            "coupling_source": coupling_source,  # flux_E*rho_nu, the Q integrand (0 for Runs A/B)
-            "rho_EM": rho_EM_new,  # trained rho_EM at the committed endpoint
-            "rho_EM_pred": rho_EM_pred,  # linear-extrapolation predictor (None if no history)
-        }
-        return T_new
+    def get_collision_step_term(self, y1, nsamples, ip=0, accumulate=1):
+        if self.em_marched and ip == self._em_ip:  # EM species: return the energy-balance source
+            return self._em_step_term(y1)
+        term = super().get_collision_step_term(y1, nsamples, ip=ip, accumulate=accumulate)
+        if self.em_coupling and ip in self._nu_ips:  # cache this species' flux for the EM sink
+            self._cache_nu_flux(ip, y1, term)
+        return term
 
-    def em_commit(self):
-        # advance the two-endpoint rho_EM history on an ACCEPTED step (called by run_march, in lockstep
-        # with the stepper's own old_solution/dlogx_prev carry): this step's rho_EM_n (captured by
-        # em_freeze from the committed old-endpoint T) becomes next step's rho_EM_{n-1}. The step size
-        # itself is not carried here -- the balance reads dlogx_prev from the stepper (same lockstep).
-        self._em_rho_nm1 = self._em_rho_old
-        self._em_coupling_prev = self._em_last["coupling_source"]
+    def _em_step_term(self, y1):
+        # source = (rho_e - 3 P_e) - Q, a per-outer-slot scalar broadcast to y1's Ns dummy nodes; std
+        # from the MC part (Q) only -- the analytic (rho_e - 3 P_e) contributes zero variance.
+        e = self.electron
+        src = float(e.get_energy_density().mean()) - 3.0 * float(e.get_pressure_density().mean())
+        Q, var = 0.0, 0.0
+        if self.em_coupling:
+            for ip in self._nu_ips:
+                if (
+                    ip in self._frozen_nu
+                ):  # held neutrino absorbs 0 -> the sink removes 0 (consistent)
+                    continue
+                q_j, se_j = self._nu_flux.get(ip, (0.0, 0.0))
+                Q += q_j
+                var += se_j * se_j
+        ones = y1.reshape(-1).new_ones(y1.reshape(-1).shape[0])
+        step_t = float(src - Q) * ones
+        std_t = math.sqrt(var) * ones
+        # stash the source channels for the closure telemetry (em_closure debug; read on committed steps
+        # only, where the last _em_step_term call is the accepted iterate).
+        self._em_last = {"src_new": src, "coupling_source": Q}
+        return CollisionStepTerm(step_term=step_t, std=std_t, c_over_h=step_t)
 
 
 class NeffCollisionTerm(CollisionTerm):
-    def __init__(self, *args, me, GF, **kwargs):
+    def __init__(self, *args, me, GF, sin2w=0.231, **kwargs):
         super().__init__(*args, **kwargs)
         self.me = me
         self.GF = GF
+        # electron weak couplings to the Z (PDF B.8/B.9); flavour-independent
+        gV = -0.5 + 2.0 * sin2w
+        gA = -0.5
+        self.gA = gA
+        self.ge1 = gV + gA  # g_{e,1}
+        self.gt1 = gV - gA  # \tilde g_{e,1}
 
     def _comoving_couplings(self):
-        # The collision integral is evaluated in COMOVING momenta (y = a*p_phys, a = x/mass0), so every
-        # dimensionful coupling in the amplitude must be comoving too, else |M|^2 picks up a spurious
-        # power of a. The amplitude is a dimensionless physical scalar |M|^2(p_phys, me, GF); expressed
-        # in comoving invariants Y_ij = minkowski(y_i, y_j) = a^2 (p_i.p_j)_phys it is
-        #   |M|^2 = 8 GF^2 (mass0/x)^4 (Y14 Y23 + Y12 Y34 - (a me)^2 Y13) = 8 GF_com^2 (... - me_com^2 ...)
-        # with GF_com = GF (mass0/x)^2 and me_com = a me = x me/mass0 (the framework's comoving mass).
+        # Collision integral runs in COMOVING momenta (y = a*p_phys, a = x/mass0); every dimensionful
+        # coupling must be comoving too -- GF_com = GF (mass0/x)^2, me_com = a*me = x*me/mass0 -- else
+        # |M|^2 picks up a spurious power of a.
         e = self.particles[0]  # electron is always bath particle 0
         a = math.exp(e._logx) / e.mass0
         return self.GF**2 / a**4, (a * self.me) ** 2  # (GF_com^2, me_com^2)
 
 
 class NeutrinoElectronScattering(NeffCollisionTerm):
-    def __init__(self, **kwargs):
-        super().__init__(
-            idxs_in=(1, 0),
-            idxs_out=(1, 0),
-            **kwargs,
-        )
+    # nu_alpha e^± -> nu_alpha e^±  (PDF B.9). Legs: p1=nu_in, p2=e_in, p3=nu_out, p4=e_out
+    # (nu massless, e mass m_e). The flavour split lives here: C_alpha = g_{e,2} + 2 delta_{a,e}(1+g_{e,1}).
+    def __init__(self, *, C_alpha, delta, **kwargs):
+        super().__init__(**kwargs)
+        self.C = C_alpha
+        self.delta = delta
 
     def get_amplitude(self, p):
-        p1, p2, p3, p4 = p.unbind(dim=-2)
+        p1, p2, p3, _ = p.unbind(dim=-2)
         p1_p2 = minkowski_inner(p1, p2)
         p1_p3 = minkowski_inner(p1, p3)
-        p1_p4 = minkowski_inner(p1, p4)
-        p2_p3 = minkowski_inner(p2, p3)
-        p3_p4 = minkowski_inner(p3, p4)
 
         gf2, me2 = self._comoving_couplings()
-        amplitude = 8 * gf2 * (p1_p4 * p2_p3 + p1_p2 * p3_p4 - me2 * p1_p3)
+        s = me2 + 2.0 * p1_p2  # (p1+p2)^2, p1 massless, p2^2 = me2
+        t = -2.0 * p1_p3  # (p1-p3)^2, both neutrinos massless
+        C, gt1, gA = self.C, self.gt1, self.gA
+        # PDF B.9 has a typo: leading term 2C^2 -> 2C (tree |M|^2 is linear in C_alpha ~ g^2, not
+        # quadratic). Fixed here; 2C_alpha = (g_{e,1}+2d)^2 + gt_{e,1}^2 recovers the textbook
+        # manifestly-positive nu-e amplitude.
+        amplitude = (
+            8.0
+            * gf2
+            * (
+                2.0 * C * s**2
+                + 2.0 * s * (gt1**2 * t - 2.0 * C * me2)
+                + gt1**2 * t**2
+                + 4.0 * gt1 * (self.delta + gA) * t * me2
+                + 2.0 * C * me2**2
+            )
+        )
         return amplitude, 0.0
 
 
 class NeutrinoElectronAnnihilation(NeffCollisionTerm):
-    def __init__(self, **kwargs):
-        super().__init__(
-            idxs_in=(1, 1),
-            idxs_out=(0, 0),
-            **kwargs,
-        )
+    # nu nu <-> e^+ e^-  (PDF B.8). Legs as coded: p1,p2=nu (massless), p3,p4=e (mass m_e). CC-split
+    # like B.9: c_L = g_{e,1} + 2 delta so nu_e (delta=1) is CC-enhanced, nu_x (delta=0) NC-only;
+    # c_R = gt_{e,1} = gV - gA is delta-invariant.
+    def __init__(self, *, delta, **kwargs):
+        super().__init__(**kwargs)
+        self.delta = delta
 
     def get_amplitude(self, p):
-        p1, p2, p3, p4 = p.unbind(dim=-2)
-        p1_p2 = minkowski_inner(p1, p2)
-        p1_p3 = minkowski_inner(p1, p3)
-        p1_p4 = minkowski_inner(p1, p4)
-        p2_p3 = minkowski_inner(p2, p3)
-        p2_p4 = minkowski_inner(p2, p4)
+        p1, p2, p3, _ = p.unbind(dim=-2)
+        p1_p2 = minkowski_inner(p1, p2)  # nu-nu pair (massless) -> s/2
+        p1_p3 = minkowski_inner(p1, p3)  # nu-e
 
         gf2, me2 = self._comoving_couplings()
-        amplitude = 8 * gf2 * (p1_p4 * p2_p3 + p1_p3 * p2_p4 + me2 * p1_p2)
+        s = 2.0 * p1_p2  # (p1+p2)^2, massless neutrino pair
+        t = me2 - 2.0 * p1_p3  # (p1-p3)^2, p1 massless, p3^2 = me2
+        u = 2.0 * me2 - s - t  # on-shell s+t+u = 2 me^2
+        cL = self.ge1 + 2.0 * self.delta
+        cR = self.gt1
+        # crossed B.9 master: the s/u swap of the scattering form
+        amplitude = (
+            8.0 * gf2 * (cL**2 * (u - me2) ** 2 + cR**2 * (t - me2) ** 2 + 2.0 * me2 * cL * cR * s)
+        )
         return amplitude, 0.0
 
 
 class NeutrinoSelfInteraction(NeffCollisionTerm):
-    def __init__(self, **kwargs):
-        super().__init__(
-            idxs_in=(1, 1),
-            idxs_out=(1, 1),
-            **kwargs,
-        )
+    # nu_a nu_a <-> nu_a nu_a, same flavour (PDF B.11, (1+delta_aa)^2=4): |M|^2 = 32 G_F^2 s^2. Energy-
+    # conserving within the species; sets the re-thermalization rate (spectral distortion / Pauli-
+    # blocking). same_flavour=False gives the distinct-flavour 1/4-strength variant.
+    def __init__(self, *, same_flavour=True, **kwargs):
+        super().__init__(**kwargs)
+        self._self_coeff = 128.0 if same_flavour else 32.0
 
     def get_amplitude(self, p):
         p1, p2, p3, p4 = p.unbind(dim=-2)
@@ -251,5 +300,23 @@ class NeutrinoSelfInteraction(NeffCollisionTerm):
         p3_p4 = minkowski_inner(p3, p4)
 
         gf2, _ = self._comoving_couplings()  # massless self-interaction: only the GF rescale
-        amplitude = 32 * gf2 * p1_p2 * p3_p4
+        amplitude = self._self_coeff * gf2 * p1_p2 * p3_p4
+        return amplitude, 0.0
+
+
+class NeutrinoCrossScattering(NeffCollisionTerm):
+    # nu_alpha nu_beta <-> nu_alpha nu_beta, alpha != beta (PDF B.11 nu-nu 8 G_F^2 s^2 + B.10 nu-antinu
+    # 8 G_F^2 (s+t)^2, distinct-flavour). flavour_weight = number of partner flavours the observed leg
+    # sees (2 for nu_e's {mu,tau}; 1 for nu_x's {e}), balancing e<->x energy transfer.
+    def __init__(self, *, flavour_weight, **kwargs):
+        super().__init__(**kwargs)
+        self.flavour_weight = flavour_weight
+
+    def get_amplitude(self, p):
+        p1, p2, p3, _ = p.unbind(dim=-2)
+        s = 2.0 * minkowski_inner(p1, p2)  # (p1+p2)^2, massless pair
+        t = -2.0 * minkowski_inner(p1, p3)  # (p1-p3)^2, both massless
+
+        gf2, _ = self._comoving_couplings()  # massless: only the GF rescale
+        amplitude = 8.0 * gf2 * self.flavour_weight * (s**2 + (s + t) ** 2)
         return amplitude, 0.0

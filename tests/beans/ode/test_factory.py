@@ -24,7 +24,16 @@ def _cfg(integrator, step_control="fixed"):
                 "dlogx": 0.1,
                 "dlogx_min": 0.01,
                 "dlogx_max": 0.5,
-                "pi": {"tol": 1e-3},
+                "pi": {
+                    "tol": 1e-3,
+                    "beta": 0.9,
+                    "kI": 0.7,
+                    "kP": 0.4,
+                    "rho_min": 0.5,
+                    "rho_grow": 1.5,
+                    "dlogx_floor": None,
+                    "err_floor": 0.0,
+                },
             }
         }
     )

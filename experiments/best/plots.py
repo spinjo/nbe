@@ -1,19 +1,8 @@
-"""BEST Fig 3 / Fig 4 reproduction plots. Mirrors the phi4_1 experiment's outputs so the two are
-directly comparable:
-  - pretraining.pdf  : sigmoid-IC pretrain loss + natgrad diagnostics (same layout as phi4).
-  - stepping.pdf     : per-ODE-step + per-Picard-iteration march diagnostics vs physical time t (phi4's
-                       stepping.pdf, with the freeze-out clock x replaced by t and the relic panel by E).
-  - results.pdf      : the paper's Fig 3/4 -- distribution snapshots (with the post-hoc Bose-Einstein
-                       endpoint fit) + N/N0, E/E0 vs t, in two blocks: the paper's [0, 2e4] window
-                       first, then the same pages over the full configured t range.
-  - distribution.pdf / density.pdf : phi4's three-panel learned-vs-reference pages per snapshot t;
-                       the reference is the BE endpoint (the t->inf target, NOT a same-t truth).
-  - xdependence.pdf  : phi4's feature-vs-clock pages on a linear t axis (fitted (T, mu) approach to
-                       the BE endpoint, conservation meters, collision rates incl. per-process sizes).
-
-The Bose-Einstein fit is a DIAGNOSTIC overlay only; beans never trains toward it (see
-BEST_BENCHMARK_PLAN.md sec. 6). For the number-changing Fig 4 (best_2to3) the snapshot panel plots
-p^2 f(p) and the BE fit is pinned to mu=0 (chemical equilibrium), matching the paper."""
+"""BEST Fig 3 / Fig 4 reproduction plots: pretraining, stepping, results (distribution snapshots +
+N/N0, E/E0 vs t), distribution/density (learned vs. Bose-Einstein endpoint fit), and xdependence
+(feature-vs-t) pages. Mirrors the phi4_1 experiment's output layout. The BE fit is a DIAGNOSTIC
+overlay only -- beans never trains toward it; for the number-changing Fig 4 (best_2to3) it is pinned
+to mu=0 (chemical equilibrium), matching the paper."""
 
 import math
 
@@ -37,9 +26,8 @@ _N_DIST = 100  # Bose k-series terms (matches beans.particle.EquilibriumParticle
 
 def _be_moments(T, mu, mass=1.0):
     """(number_density, energy_density) of a single-dof boson gas at (T, mu, mass) via the exact Bose
-    k-series (mirrors beans.particle.EquilibriumParticle._get_equi_moments's boson branch); mu is
-    allowed up to mass (BEST's Fig 3 endpoint has mu~0.63 for mass=1, a legitimate fixed-N boson
-    equilibrium that EquilibriumParticle's constructor forbids -- see the mu<=0 assert there)."""
+    k-series (mirrors beans.particle.EquilibriumParticle._get_equi_moments's boson branch). Unlike
+    EquilibriumParticle, mu is allowed up to mass (needed for BEST's fixed-N Fig 3 endpoint)."""
     T = torch.as_tensor(T, dtype=torch.float64)
     mu = torch.as_tensor(mu, dtype=torch.float64)
     mass = torch.as_tensor(mass, dtype=torch.float64)
@@ -109,7 +97,7 @@ def plotter(cfg, plot_path, plot_dict):
         _plot_pretraining(plot_path, plot_dict)
     if plot_dict.get("march_steps"):
         _plot_stepping(cfg, plot_path, plot_dict)
-    if cfg.evaluation.get("plot_results", True) and plot_dict.get("setpoints"):
+    if cfg.evaluation.plot_results and plot_dict.get("setpoints"):
         f_be, be_label = _be_endpoint(cfg, plot_dict)
         _plot_results(cfg, plot_path, plot_dict, f_be, be_label)
         _plot_distributions(plot_path, plot_dict, f_be, be_label)
@@ -143,7 +131,7 @@ def _plot_pretraining(plot_path, plot_dict):
 
 
 def _plot_stepping(cfg, plot_path, plot_dict):
-    number_changing = "2to3" in str(cfg.get("exp_type", ""))  # n is NOT conserved for 2->3
+    number_changing = "2to3" in str(cfg.exp_type)  # n is NOT conserved for 2->3
     with PdfPages(f"{plot_path}/stepping.pdf") as file:
         plot_stepping(
             file,
@@ -181,10 +169,9 @@ def _nearest_keys(available, targets):
 
 def _be_endpoint(cfg, plot_dict):
     """(f_be, label) on the shared snapshot grid: the BE distribution fixed by the conserved
-    boundary (N, E) at t=0 -- any drift away from them along the march is solver/integrator error,
-    not a change in the target attractor. Fig 4 (2<->3, number-changing) pins mu=0 (chemical
-    equilibrium). Returns (None, None) when the fit fails or there are no setpoints."""
-    number_changing = "2to3" in str(cfg.get("exp_type", ""))
+    boundary (N, E) at t=0. Fig 4 (2<->3, number-changing) pins mu=0 (chemical equilibrium).
+    Returns (None, None) when the fit fails or there are no setpoints."""
+    number_changing = "2to3" in str(cfg.exp_type)
     setpoints = plot_dict["setpoints"]
     ts = sorted(setpoints)
     if not ts:
@@ -212,7 +199,7 @@ def _plot_results(cfg, plot_path, plot_dict, f_be, be_label):
     # 4 pages/block: f(p)+BE fit, p^2 f(p) linear/log, N/N0-E/E0 vs t. Block 1 = paper's [0,2e4]
     # window, block 2 = full configured range. p^2 f(p) (not f(p)) is where the MC actually carries
     # weight; best_2to2/best_2to3 share this layout.
-    number_changing = "2to3" in str(cfg.get("exp_type", ""))
+    number_changing = "2to3" in str(cfg.exp_type)
     setpoints = plot_dict["setpoints"]
     if not setpoints:
         return
@@ -374,7 +361,7 @@ def _plot_xdependence(cfg, plot_path, plot_dict):
     if not t or not xd:
         return
     xd = {k: v for k, v in xd.items() if k != "hubble"}  # H=0 box: the recorded H==1 placeholder
-    number_changing = "2to3" in str(cfg.get("exp_type", ""))
+    number_changing = "2to3" in str(cfg.exp_type)
     labels = {
         "coll_over_h": r"$\langle |C| \rangle$ (net rate)",
         "gain_over_h": r"$\langle \Gamma_+ \rangle$ (gain rate)",
@@ -405,13 +392,9 @@ def _plot_xdependence(cfg, plot_path, plot_dict):
 
 
 def _plot_collision(plot_path, plot_dict):
-    # BEST Fig 2 (right/massive panel) style, page 1: |C[f](p)| vs |p| (log-log), one point series per
-    # MC budget (evaluation.nsamples_collision) plus the semi-analytical solid line (red); below it the
-    # linear MC/analytical ratio (paper's "Vegas/Analytical" panel, hline at 1) and a log-scale
-    # |ratio-1| panel to resolve precision past what the linear panel's fixed window can show. Falls
-    # back to the top panel alone if no analytic curve is present (e.g. a stale cached collision_data
-    # dict). Page 2: the signed net rate on a linear y-axis, for physical scale/direction intuition that
-    # the log-|C| panel above hides.
+    # BEST Fig 2 style. Page 1: |C[f](p)| vs |p| (log-log) per MC budget, plus the semi-analytical
+    # curve and MC/analytical ratio panels (falls back to just the top panel if no analytic curve is
+    # present). Page 2: the signed net rate on a linear y-axis.
     data = plot_dict["collision_data"]
     analytic = data.get("analytic")
     ns_sorted = sorted(k for k in data if k != "analytic")
@@ -465,9 +448,10 @@ def _plot_collision(plot_path, plot_dict):
         if analytic is not None:
             ax.plot(analytic["y"], analytic["net"].abs(), "r-", lw=1, label="semi-analytical")
             ax_ratio.axhline(1.0, color="k", lw=0.5, ls="--")
-            ax_ratio.set_ylim(0.5, 1.5)  # matches besthep's own compare_rates.py Vegas/Analytical
-            # panel range; near C[f]'s zero crossings the ratio scatters widely (both MC and analytic
-            # pass through ~0 there, matching the paper's own Fig 2 caption).
+            ax_ratio.set_ylim(
+                0.5, 1.5
+            )  # matches besthep's Vegas/Analytical panel range; near C[f]'s
+            # zero crossings the ratio scatters widely (both MC and analytic pass through ~0 there).
             ax_ratio.set_ylabel("MC / analytical")
             ax_logratio.set_yscale("log")
             ax_logratio.set_xlabel(r"$|p|$")
@@ -483,8 +467,7 @@ def _plot_collision(plot_path, plot_dict):
         fig.savefig(file, format="pdf", bbox_inches="tight")
         plt.close(fig)
 
-        # page 2: signed net rate, linear y-axis -- shows the actual physical scale and gain/loss
-        # direction that the log-|C| panel above (by construction) discards.
+        # page 2: signed net rate, linear y-axis (scale/direction hidden by the log-|C| panel above).
         fig2, ax2 = plt.subplots(figsize=(6, 4.5))
         for i, ns in enumerate(ns_sorted):
             d = data[ns]

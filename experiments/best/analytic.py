@@ -1,20 +1,9 @@
 """BEST paper Sec. IV semi-analytical 2->2 collision-rate benchmark (constant |M|^2, equal masses
-m1=m2=m3=m4), following Ala-Mattinen et al., Phys. Rev. D 105, 123005 (2022), Appendix A -- the same
-reduction BEST's own reference implementation of this benchmark uses. The angle-integrated kinematic
-function is evaluated on a dense fixed cos(theta) grid + trapezoidal rule rather than the reference's
-adaptive scipy.quad: -a(cos theta) is linear in cos theta and only touches zero at the p1==p_a edge (see
-_kinematic_F), so there is no interior singularity an adaptive scheme is needed to resolve there.
-
-The outer 2D momentum-magnitude integral has one axis (p_a, called p3 in both branches below) that IS
-singular: as p_a -> p1, the cos(theta)-integral's endpoint (cos->1, where a->0) develops an
-ever-sharper spike, giving F(p1, p_a, ...) an integrable ~sqrt(|p_a - p1|)-type kink at p_a = p1. A
-plain fixed log-grid + trapezoidal rule (the paper's own prescription, and what BEST's reference
-implementation uses) only converges to this at O(sqrt(h)) -- slow and non-monotonic in the grid size.
-Fixed here by substituting t = sign(p_a - p1) * sqrt(|p_a - p1|) (so p_a = p1 + sign(t)*t^2, Jacobian
-dp_a = 2|t| dt) for that one axis: the sqrt-kink becomes an analytic (in fact polynomial, once
-combined with the Jacobian) function of t, so plain trapezoidal in t recovers the normal O(h^2) rate.
-The other outer axis (p_b: p4 for the backward branch, p2 for the forward branch) has no such
-singularity and stays on the paper's plain log-grid + trapezoidal."""
+m1=m2=m3=m4), following Ala-Mattinen et al., Phys. Rev. D 105, 123005 (2022), Appendix A. The
+cos(theta) integral uses a dense fixed grid + trapezoidal rule (no singularity there). The outer p_a
+axis (p3 in both branches) has an integrable ~sqrt(|p_a-p1|) kink at p_a=p1, handled via the
+substitution t = sign(p_a-p1)*sqrt(|p_a-p1|) so plain trapezoidal in t recovers O(h^2) convergence;
+see `_substitution_grid`. Computes the net collision rate C(p1) on a p1 grid."""
 
 import math
 
@@ -24,10 +13,8 @@ import torch
 def _kinematic_F(p1, p_a, p_b, gamma, Q, cos_grid, coupling2, tiny):
     """cos(theta)-integrated kinematic function (paper Eq. 23) for the angle between p1 and p_a; p_b is
     the third grid variable (enters only through the prefactor). p1, p_a, p_b, gamma must already
-    broadcast to a common shape; cos_grid is 1D (n_cos,) and is appended as a trailing axis, integrated
-    out before return. The kinematic `b` (unrelated to p_b) only enters squared via the discriminant, so
-    its overall sign is immaterial -- an implicit sign flip between the backward/forward callers here
-    (relative to the reference formulas) is therefore safe."""
+    broadcast to a common shape; cos_grid is 1D (n_cos,) and is integrated out before return. The
+    kinematic `b` (unrelated to p_b) enters only squared, so its sign is immaterial."""
     p1_, pa_, pb_, g_ = (t.unsqueeze(-1) for t in (p1, p_a, p_b, gamma))
     cos = cos_grid.reshape(1, 1, 1, -1)
     kappa = p1_**2 + pa_**2
@@ -87,18 +74,10 @@ def analytic_collision_2to2(
     |M|^2=coupling^2, equal-mass (m1=m2=m3=m4=mass) 2->2 process -- same sign convention as
     beans.bath.CollisionBreakdown.net, so directly comparable to the MC estimate.
 
-    `particle` is re-`prepare`d internally per p1-chunk at batch size len(chunk) (any prior prepared
-    state, e.g. from an MC sweep on the same particle, is overwritten and NOT restored -- callers that
-    need a specific batch size afterward must re-prepare). `rho0` is the (1, num_rho) control point.
-
-    Chunks the p1 dimension (p1_chunk) to bound memory: the raw angular-integral tensor per chunk is
-    (chunk, n_sub, n_F, n_cos), so with the defaults a chunk of 2 is ~64M elements (~256MB), independent
-    of how large p1_grid gets.
-
-    n_F=200 matches BEST's own Fig 2-generating script (`scripts/compare_rates.py`, n_grid=200) for the
-    non-singular outer axis (p4 backward / p2 forward). n_sub is the resolution of the OTHER outer axis
-    (p3, shared by both branches), which uses the t-substitution described in the module docstring
-    instead of a plain log grid.
+    `particle` is re-`prepare`d internally per p1-chunk at batch size len(chunk); any prior prepared
+    state is overwritten and NOT restored. `rho0` is the (1, num_rho) control point. p1_chunk bounds
+    memory (raw angular-integral tensor per chunk is (chunk, n_sub, n_F, n_cos)). n_F is the plain
+    log-grid resolution (p4 backward / p2 forward); n_sub is the t-substitution axis resolution (p3).
     """
     device, dtype = p1_grid.device, p1_grid.dtype
     tiny = particle.tiny

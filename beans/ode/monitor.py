@@ -1,52 +1,33 @@
-"""Online conservation-invariant telemetry for the x-march (M1-M4).
+"""Online conservation-invariant telemetry for the x-march.
 
-For elastic 2->2 the collision's number flux int s dy and energy flux int E s dy are EXACTLY zero, so
-every per-step IS estimate of them is a mean-zero probe: a persistent one-signed component is a
-solver/integrator bias, flagged long before it shows in n/n0. The stepper computes the per-step
-records (see ODEStepper._telemetry / _eta_telemetry); this object accumulates them across the march
-and reports.
+For elastic 2->2 the collision's number and energy flux integrals are exactly zero, so per-step IS
+estimates of them are mean-zero probes: a persistent one-signed component flags a solver/integrator
+bias before it shows up in n/n0. The stepper computes per-step records (ODEStepper._telemetry /
+_eta_telemetry); this object accumulates them across the march and reports drift significance.
 
-Channels tracked per step (all fractional, so directly comparable to log(n/n0)):
-  fresh flux  F  = <h s / q> / <h g / q>     (h=1 number, h=E energy) -- the estimator probe (M1)
-  applied inj    = <h (t - g_minus)/q> / <h g/q>  -- what the integrator's target actually injects
-  gn_n/E         = post-GN - pre-GN IS-moment of the fit, summed per step (the solve's own motion;
-                   ~0 under exact factor-out deflation)
-  pin_n/E        = post-pin - post-GN IS-moment -- what the exact 1-D pins inject
-  budget_n/E     = exact-quadrature dn/dE minus accumulated gn+pin fractions -- closure consistency
-                   check (should shrink ~sqrt(steps)), not a bias probe
-  old-stage      = <h s_old,interp / q> / <h g/q> -- multistep old node, true value 0 (M4)
-  jackknife n/E  = mean(a*_half) - a*_full -- ratio-bias estimate of the number/energy reweight scale
-                   (M2); SE is a 1-dof scale estimate (Cauchy-like), see empirical_t below
-  richardson     = <(s_N - s_2N)/q>/<g/q>    -- inner-MC 1/N bias probe (M3, strided)
-  shadow flux    = fresh flux on an independent batch/inner draw (M4, strided)
-  joint flux/inj/gn/pin = same, with numerator+denominator (or sums) concatenated across every
-                   marched species before the ratio -- true 0 for any process that conserves the
-                   invariant ACROSS species. Cross-species transfer (e.g. elastic A+B->A+B moving
-                   energy between species) makes the per-species channels nonzero by construction;
-                   only the joint channels probe it. For exactly one marched species, joint reduces to
-                   a no-op concatenation and is numerically identical to the species-0 channel.
-  sel_n/E        = selection-bias accounting: Sigma(rejected attempt - accepted replacement) for every
-                   resample/shrink retry and hold; fed only via update_selection() -- stays unpopulated
-                   (n=0) until a resample-retry loop exists to supply real deltas.
+Channels (all fractional, comparable to log(n/n0)):
+  flux        fresh-stage number/energy flux estimator -- the raw bias probe
+  inj         what the integrator's target actually injects
+  gn_n/E      GN-solve motion (post-GN - pre-GN moment); ~0 under exact pin deflation
+  pin_n/E     what the exact 1-D pins inject (post-pin - post-GN moment)
+  budget_n/E  exact-quadrature drift minus accumulated gn+pin -- closure check, not a bias probe
+  old         multistep old-stage (FSAL/BDF2 carry) probe; true value 0, but MA(1) not independent
+  jack        ratio-bias estimate of the number/energy reweight scale (half-vs-full moment gap)
+  richardson  inner-MC 1/N bias probe, strided
+  shadow      fresh flux on an independent batch/inner draw, strided
+  joint_*     flux/inj/gn/pin concatenated across every marched species before the ratio -- the only
+              channels that catch cross-species transfer; reduce to the species-0 channel for N=1
+  sel_n/E     selection-bias accounting from resample/shrink retries, fed via update_selection()
+  committed   actual per-step exact-quadrature drift (n_new/n_old-1, e_new/e_old-1)
 
-A CUSUM S_k = sum z of the per-step z-scores tests one-sidedness: under unbiased MC S_k is a random
-walk (S_k/sqrt(k) ~ N(0,1)); a one-signed bias grows S_k/sqrt(k) like sqrt(k). The accumulated-flux
-significance sum(inj)/sqrt(sum inj_se^2) (`total_z`) is the direct "is the march leaking" statistic.
-flux/inj/gn/pin are martingale-difference sequences under H0 (true value 0 at any realized state, not
-just a hypothetical true equilibrium), so CUSUM/total_z stay valid despite the warm-started,
-history-dependent states they're computed at. Exception: `old_*` reuses the previous step's realized
-stage (the FSAL/BDF2 carry) rather than a fresh draw, so its sequence is MA(1), not independent -- read
-its total_z/cusum_sig as approximate.
-
-Not every channel has a trustworthy SE: gn/pin/budget are checkpoint-decomposition/exact-quadrature
-moments (not ratio estimators), so no per-step SE exists and their total_z/cusum_sig are identically 0.
-jack's SE is a 1-dof half-vs-full scale estimate, making its z Cauchy-like (no finite variance for a
-CUSUM). `empirical_t` (sum/(sample_std*sqrt(n)) from the retained per-step history, SE-free) is the
-primary significance statistic, and the only one available for gn/pin/budget.
-
-The z-score/CUSUM statistics self-normalize by their own accumulated variance, so a numerical blowup
-(e.g. heavy-tailed collision MC) can inflate value and error bar together and still read as a small
-z -- _Series.blown_up is a raw-magnitude check independent of any z-score."""
+Significance: a CUSUM of per-step z-scores tests one-sidedness (random walk under H0, grows like
+sqrt(k) under a one-signed bias); `total_z` is the accumulated-flux significance. flux/inj/gn/pin
+are martingale-difference sequences under H0 at any realized state, so CUSUM/total_z stay valid
+despite warm-started, history-dependent states. Channels without a per-step SE (gn/pin/budget/
+committed) use `empirical_t` instead (SE-free, from the retained history); jack's SE is a 1-dof
+scale estimate (Cauchy-like), so empirical_t is primary there too. `_Series.blown_up` is a raw-
+magnitude sanity check independent of any z-score, since the self-normalizing statistics can mask
+a numerical blowup."""
 
 import math
 
@@ -167,9 +148,8 @@ class ConservationMonitor:
         ("pin", "joint_pin"),
     )
     # channels the verdict rule scans; old (MA(1) FSAL carry) and budget/rich (closure checks, not
-    # bias hypotheses) are excluded, though still shown in the summary table. shadow IS scanned
-    # (fresh independent-batch probe catches drift the in-batch flux channel can miss). Strided,
-    # so n==0 -> silently skipped when telemetry_stride is off.
+    # bias hypotheses) are excluded, though still shown in the summary table. n==0 channels are
+    # silently skipped (e.g. shadow/rich when telemetry_stride is off).
     _VERDICT_CHANNELS = ("flux", "inj", "gn", "pin", "jack", "sel", "shadow", "committed")
     # number channels whose H0 (zero true flux) is void when the process changes number -- exempted
     # from the one-sidedness alarm under number_changing (still reported in the table). committed_n is
@@ -193,10 +173,9 @@ class ConservationMonitor:
         self.old = {c: _Series() for c in ("n", "E")}  # multistep old-stage audit
         self.shadow = {c: _Series() for c in ("n", "E")}  # independent-batch shadow
         self.jack = {c: _Series() for c in ("n", "E")}  # number/energy ratio jackknife bias
-        # committed: the actual per-step exact-quadrature drift (n_new/n_old-1, e_new/e_old-1) the
-        # trajectory accumulates. The flux/inj probes read the collision integral; this reads what was
-        # COMMITTED, so it catches a slow solver-driven walk the flux probe misses (e.g. a one-signed
-        # energy drift under a 2->2 process, whose true flux is exactly 0). SE-free -> empirical_t.
+        # committed: actual per-step exact-quadrature drift (n_new/n_old-1, e_new/e_old-1). Unlike
+        # flux/inj (which read the collision integral), this catches a slow solver-driven walk even
+        # when the true flux is exactly 0. SE-free -> empirical_t.
         self.committed = {c: _Series() for c in ("n", "E")}
         self.rich = _Series()  # inner-MC Richardson bias (n-only)
         # joint (cross-species) variants: probe inter-species transfer the species-0 series miss
@@ -219,9 +198,7 @@ class ConservationMonitor:
         run_step_explicit, the same dict run_march yields as `last`) at march-time `t`.
 
         Skips without advancing the step counter if rec is None or rec["rolled_back"] is truthy --
-        a held/rolled-back step's telemetry reflects a diverged, never-applied attempt and would
-        contaminate the drift series. Rejected-attempt moments belong in sel_n/sel_E via
-        update_selection() instead."""
+        a held/rolled-back attempt's telemetry belongs in sel_n/sel_E via update_selection() instead."""
         if rec is None or rec.get("rolled_back"):
             return
         self.step += 1
@@ -283,9 +260,9 @@ class ConservationMonitor:
         """Ingest one rejected attempt's selection-bias contribution: the (rejected -
         accepted-replacement) moment delta, computed by the caller's resample-retry loop.
 
-        A rejected attempt can be a diverged Picard iterate with an O(1e80) moment; winsorize the
-        stored value at _SANITY_ABS so downstream sd/z arithmetic can't overflow, but hand the raw
-        magnitude to the blowup latch so the [event] blowup warning still fires."""
+        Winsorizes the stored value at _SANITY_ABS (a diverged Picard iterate can be O(1e80)) so
+        downstream sd/z arithmetic can't overflow, but still feeds the raw magnitude to the blowup
+        latch."""
         for c, (delta, se) in (("n", (n_delta, n_se)), ("E", (E_delta, E_se))):
             raw = abs(delta)
             clipped = max(-_SANITY_ABS, min(_SANITY_ABS, delta)) if math.isfinite(delta) else 0.0

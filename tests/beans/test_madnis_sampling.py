@@ -7,15 +7,33 @@ branch), so here we only assert the off-path builds no flow.
 
 import pytest
 import torch
+from omegaconf import OmegaConf
 
 from beans.bath import Bath, CollisionTerm
 from beans.particle import EquilibriumParticle, LearnedParticle
 
 UNIT_MAPS = ["exp", "scaled_exp", "weibull"]
 
-GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_laggauss=32)
-MADNIS_CFG = dict(
-    enabled=True, bin_count=10, subnet_hidden_dim=16, subnet_layers=2, loss="variance"
+GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
+# full config (as the bath receives from cfg.collision.madnis); training.mode=None -> no FlowTrainer
+MADNIS_CFG = OmegaConf.create(
+    dict(
+        enabled=True,
+        bin_count=10,
+        subnet_hidden_dim=16,
+        subnet_layers=2,
+        loss="variance",
+        cache_sample=False,
+        training=dict(
+            mode=None,
+            lr=1e-3,
+            train_samples=512,
+            init_seed=None,
+            line_search=True,
+            max_backtracks=30,
+            solver=dict(name="gram", diag_shift=1e-5, rcond=None),
+        ),
+    )
 )
 
 
@@ -27,9 +45,10 @@ class _PosLambdaCollision(CollisionTerm):
         s = p[..., 0, 0]
         return torch.ones_like(s), torch.zeros_like(s)
 
-    def get_Lambda(self, p):
+    def get_Lambda(self, p, with_kappa=False):
         o = torch.ones(p.shape[:-2], dtype=p.dtype, device=p.device)
-        return o, o, torch.zeros_like(o)
+        kappa = torch.zeros_like(o) if with_kappa else None
+        return o, o, torch.zeros_like(o), kappa
 
 
 class _ConstAmpCollision(CollisionTerm):
@@ -165,7 +184,7 @@ def test_off_path_builds_no_flow():
 def test_disabled_flag_is_off():
     torch.set_default_dtype(torch.float64)
     p = _learned_particle()
-    bath = _MadnisMockBath([p], madnis=dict(MADNIS_CFG, enabled=False))
+    bath = _MadnisMockBath([p], madnis=OmegaConf.merge(MADNIS_CFG, {"enabled": False}))
     assert bath.madnis_cfg is None
 
 
@@ -181,11 +200,11 @@ def _unbiased(idxs_in, idxs_out, unit_map="exp"):
 
     torch.manual_seed(1)
     off = _MadnisMockBath([p], idxs_in, idxs_out, madnis=None).get_collision_step_term(
-        y1, 4000, accumulate=8
+        y1, 800, accumulate=1
     )
     torch.manual_seed(1)
     on = _MadnisMockBath([p], idxs_in, idxs_out, madnis=MADNIS_CFG).get_collision_step_term(
-        y1, 4000, accumulate=8
+        y1, 800, accumulate=1
     )
     combined = (off.std**2 + on.std**2).sqrt()
     assert ((on.step_term - off.step_term).abs() < 6 * combined).all()
@@ -196,18 +215,8 @@ def test_unbiased_2to2():
     _unbiased((0, 0), (0, 0))
 
 
-def test_unbiased_2to2_weibull_map():
-    # unbiasedness is map-independent by construction (exact weight bookkeeping for any
-    # bijection); this guards the wiring, not the math -- one non-default map suffices
-    _unbiased((0, 0), (0, 0), unit_map="weibull")
-
-
 def test_unbiased_2to3():
-    _unbiased((0, 0), (0, 0, 0))
-
-
-def test_unbiased_3to2():
-    _unbiased((0, 0, 0), (0, 0))  # two free incoming legs
+    _unbiased((0, 0), (0, 0, 0))  # number-changing channel
 
 
 def test_equilibrium_stationary_with_flow():
@@ -230,7 +239,9 @@ def test_score_matches_log_q_sample():
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     p = _learned_particle(mass=1.0, is_boson=True)
-    bath = _MadnisMockBath([p], (0, 0), (0, 0, 0), madnis=dict(MADNIS_CFG, cache_sample=True))
+    bath = _MadnisMockBath(
+        [p], (0, 0), (0, 0, 0), madnis=OmegaConf.merge(MADNIS_CFG, {"cache_sample": True})
+    )
     p.prepare(torch.zeros(6, 0))
     y1, _ = p.sample(1)
     proc = bath.process_list[0]

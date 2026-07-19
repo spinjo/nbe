@@ -5,8 +5,8 @@ Kept light (no march / no heavy e2e): tiny flows, small batches, reuses the mock
 from test_madnis_sampling.py.
 """
 
-import pytest
 import torch
+from omegaconf import OmegaConf
 
 from beans.natgrad import FlowScoreJacobian
 from beans.natgrad.solvers import GramEighSolver
@@ -20,7 +20,9 @@ TRAIN_CFG = dict(
     mode="natgrad",
     lr=1.0,
     train_samples=64,
+    init_seed=None,
     line_search=False,
+    max_backtracks=30,
     solver=dict(name="gram", diag_shift=1e-5, rcond=None),
 )
 
@@ -31,8 +33,8 @@ def _flow_proc(mode="natgrad", loss="variance", **train_overrides):
     p.prepare(
         torch.zeros(1, 0)
     )  # sets p.mass; shape[0]=1 broadcasts against any get_madnis_score batch
-    train_cfg = dict(TRAIN_CFG, mode=mode, **train_overrides)
-    cfg = dict(MADNIS_CFG, loss=loss, training=train_cfg)
+    train_cfg = OmegaConf.merge(TRAIN_CFG, {"mode": mode, **train_overrides})
+    cfg = OmegaConf.merge(MADNIS_CFG, {"loss": loss, "training": train_cfg})
     bath = _MadnisMockBath([p], (0, 0), (0, 0, 0), madnis=cfg)
     bath._ensure_madnis(torch.device("cpu"))
     return bath.process_list[0]
@@ -42,11 +44,10 @@ def _flow_proc(mode="natgrad", loss="variance", **train_overrides):
 
 
 def test_flow_score_jacobian_matches_naive_autograd_reference():
-    """Decisive check against a plain per-row .backward(gradient=one_hot, retain_graph=True) reference
-    through get_madnis_score's NORMAL (grad-enabled) forward path -- exact, not approximate. Finite
-    differences are NOT used here: this coupling flow's rational-quadratic splines make even
-    single-parameter FD unreliable at eps scales that resolve gradients (confirmed while building this
-    test), a known artifact of testing spline-based flows this way, not a bug in the mechanism."""
+    """Checks FlowScoreJacobian against a plain per-row .backward(gradient=one_hot, retain_graph=True)
+    reference through get_madnis_score's NORMAL (grad-enabled) forward path -- exact, not approximate.
+    Finite differences are not used: this flow's rational-quadratic splines make single-parameter FD
+    unreliable at eps scales that resolve gradients, not a bug in the mechanism."""
     proc = _flow_proc()
     torch.manual_seed(0)
     n_train = 5
@@ -133,44 +134,16 @@ def test_natgrad_fixed_point_constant_weight_gives_near_zero_step():
         torch.testing.assert_close(gp[n].detach(), before[n], rtol=0, atol=1e-10)
 
 
-# --------------------------------------------------------------------------- loss decreases
-
-
-def _true_loss(trainer, proc, v, log_q_bar, hat_w):
-    c = hat_w.abs() if trainer.loss_name == "kl" else hat_w.square()
-    with torch.no_grad():
-        return float(trainer._loss(proc.get_madnis_score(v), c, log_q_bar))
-
-
-@pytest.mark.parametrize("mode", ["gd", "natgrad"])
-@pytest.mark.parametrize("loss", ["variance", "kl"])
-def test_loss_decreases_over_training_steps(mode, loss):
-    lr = 1e-2 if mode == "gd" else 0.3
-    proc = _flow_proc(mode=mode, loss=loss, lr=lr, line_search=(mode == "natgrad"))
-    torch.manual_seed(5)
-    n_train = 64
-    v = torch.rand(n_train, proc._madnis_D)
-    log_q_bar = proc.get_madnis_score(v).detach()
-    # synthetic peaked target: large weight on samples near the batch's first coordinate ~ 0.5
-    hat_w = torch.exp(-20 * (v[:, 0] - 0.5) ** 2).detach() + 0.05
-
-    losses = []
-    for _ in range(30):
-        losses.append(_true_loss(proc._flow_trainer, proc, v, log_q_bar, hat_w))
-        proc._flow_trainer.step((v, log_q_bar, hat_w))
-    losses.append(_true_loss(proc._flow_trainer, proc, v, log_q_bar, hat_w))
-    assert losses[-1] < losses[0]
-
-
 # --------------------------------------------------------------------------- alignment / off-path
+# The multi-step training-loss-decreases convergence check lives in
+# scripts/madnis_training_driver.py (manual driver, not the unit suite -- no-heavy-e2e rule).
 
 
 def test_train_stash_hat_w_matches_integrand_at_stashed_indices():
     """Exact alignment check: independently reconstruct the subsample `idx` (same seed, same
     torch.randint call as sample_phase_space's R6 draw) without reading any of proc's internals, then
-    recompute hat_w from `integrand` alone via the production (post-R5) formula and compare exactly.
-    This is the property that actually broke in e2e (the narrowed_i_rest_particles bug) -- a
-    shape/finiteness-only check would not have caught it."""
+    recompute hat_w from `integrand` alone via the production formula and compare exactly -- a
+    shape/finiteness-only check would not catch a misaligned index."""
     proc = _flow_proc(mode="natgrad", train_samples=32)
     p = proc.particles[0]
     p.prepare(torch.zeros(6, 0))
@@ -224,7 +197,9 @@ def test_training_enabled_does_not_change_this_calls_integrand():
 
     bath_off = _MadnisMockBath([p], (0, 0), (0, 0, 0), madnis=MADNIS_CFG)
     bath_off._ensure_madnis(torch.device("cpu"))
-    bath_on = _MadnisMockBath([p], (0, 0), (0, 0, 0), madnis=dict(MADNIS_CFG, training=TRAIN_CFG))
+    bath_on = _MadnisMockBath(
+        [p], (0, 0), (0, 0, 0), madnis=OmegaConf.merge(MADNIS_CFG, {"training": TRAIN_CFG})
+    )
     bath_on._ensure_madnis(torch.device("cpu"))
 
     # force identical flow params across the two independently-initialized flows
@@ -249,8 +224,8 @@ def test_training_enabled_does_not_change_this_calls_integrand():
 
 
 def test_det_fwd_inv_roundtrip_survives_a_training_update():
-    """fwd/inv share global-param storage (Phase 1 finding) -- confirm an IN-PLACE natgrad update to
-    _flow_inv's params is seen by _flow_fwd too: det_fwd(u)*det_inv(fwd(u)) == 1 still holds post-update."""
+    """fwd/inv share global-param storage -- confirm an IN-PLACE natgrad update to _flow_inv's params
+    is seen by _flow_fwd too: det_fwd(u)*det_inv(fwd(u)) == 1 still holds post-update."""
     proc = _flow_proc(mode="natgrad", loss="variance", line_search=False, lr=0.5)
     torch.manual_seed(10)
     n_train = 24

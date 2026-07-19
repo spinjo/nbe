@@ -206,6 +206,51 @@ def test_rkeg_general_moment_batched_matches_vmap(mass_T_val):
     torch.testing.assert_close(out, ref)
 
 
+def test_general_moment_use_hermgauss_tensor_selects_per_element():
+    """A per-batch-element bool mask picks Laguerre or Hermite independently per row -- the moment
+    equals each row's single-rule moment (the compute-both-then-where mechanism)."""
+    torch.manual_seed(0)
+    gm = _gamma(6)
+    params = 0.3 * torch.randn(4, gm.num_params)
+
+    def g_func(y):
+        return y.clamp(min=gm.y_min).sqrt()  # sqrt(zeta) branch -> the rule actually matters
+
+    lag = gm.general_moment(params, g_func, use_hermgauss=False)
+    herm = gm.general_moment(params, g_func, use_hermgauss=True)
+    assert (lag - herm).abs().max() > 1e-6  # the two rules genuinely differ on this integrand
+
+    mask = torch.tensor([False, True, True, False])
+    mixed = gm.general_moment(params, g_func, use_hermgauss=mask)
+    expected = torch.where(mask, herm, lag)
+    torch.testing.assert_close(mixed, expected, rtol=0, atol=0)
+
+
+def test_rkeg_adaptive_quadrature_matches_static_per_mass():
+    """RKEG quadrature='adaptive' resolves mass_T vs mT_crit into a per-element mask: a light and a
+    heavy species batched together each get the rule a static generator of that mass would."""
+    torch.manual_seed(0)
+    adaptive = GammaMixture(n_dist=6, quadrature="adaptive", mT_crit=1.0, **GEN_KWARGS)
+    lag = GammaMixture(n_dist=6, quadrature="laggauss", **GEN_KWARGS)
+    herm = GammaMixture(n_dist=6, quadrature="hermgauss", **GEN_KWARGS)
+    T = 1.3
+    rk_ad = RelativeKineticEnergyGenerator(adaptive, temperature=T)
+    rk_lag = RelativeKineticEnergyGenerator(lag, temperature=T)
+    rk_herm = RelativeKineticEnergyGenerator(herm, temperature=T)
+
+    params = 0.3 * torch.randn(2, adaptive.num_params)
+    mass_T = torch.tensor([0.1, 5.0])  # below / above mT_crit -> laguerre / hermite
+
+    def g_func(y):
+        return y.clamp(min=1e-30).sqrt()
+
+    out = rk_ad.general_moment(params, g_func, mass_T)
+    exp0 = rk_lag.general_moment(params[:1], g_func, mass_T[:1])
+    exp1 = rk_herm.general_moment(params[1:], g_func, mass_T[1:])
+    torch.testing.assert_close(out[:1], exp0, rtol=0, atol=0)
+    torch.testing.assert_close(out[1:], exp1, rtol=0, atol=0)
+
+
 def test_rkeg_general_moment_grad_finite():
     """vmap(grad) through the quadrature (the fermion-norm tape) is finite."""
     torch.manual_seed(0)
