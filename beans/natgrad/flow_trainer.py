@@ -170,10 +170,19 @@ class FlowTrainer:
                     loss = self._loss(log_g, c, log_q_bar)
                     self.optimizer.zero_grad()
                     loss.backward()
+                    gnorm = math.sqrt(
+                        sum(
+                            float(p.grad.detach().pow(2).sum())
+                            for grp in self.optimizer.param_groups
+                            for p in grp["params"]
+                            if p.grad is not None
+                        )
+                    )
                     self.optimizer.step()
                 return {
                     "loss_pre": float(loss.detach()),
                     "loss_post": None,
+                    "gnorm": gnorm,
                     "step_scale": self.lr,
                     "sigma_min": None,
                     "sigma_max": None,
@@ -190,6 +199,7 @@ class FlowTrainer:
             self.solver.factorize(op, -c_centered, weights=None)
             pre = float(self._loss(op.log_g, c, log_q_bar))
             delta_flat = self.solver.apply_pinv(self.solver.rhs)
+            gnorm = float(delta_flat.detach().norm())  # applied update-direction norm
             delta = op.unflatten(delta_flat)
 
             if self.line_search:
@@ -202,5 +212,5 @@ class FlowTrainer:
                 step_scale = self.lr
             post = float(self._loss(op.values(), c, log_q_bar))
         diag = dict(self.solver.diagnostics())
-        diag.update(loss_pre=pre, loss_post=post, step_scale=step_scale)
+        diag.update(loss_pre=pre, loss_post=post, gnorm=gnorm, step_scale=step_scale)
         return diag

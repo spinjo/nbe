@@ -33,26 +33,17 @@ def _diagnostics(sigma, rank, rank_ceiling):
     return sigma_max, sigma_min, int(rank_ceiling - rank)
 
 
-def _smooth_factor(x, rtol_smooth):
-    """NetKet pinv_smooth sixth-power soft filter, ``1 / (1 + (rtol_smooth / x)**6)``; ``x`` is the
-    eigenvalue spectrum normalised to its max, ``(sigma / sigma_max)**2``. ``x=0`` gives 0.
-    """
-    return 1.0 / (1.0 + (rtol_smooth / x) ** 6)
-
-
-def _filtered_inverse(evals, rcond, diag_shift, rtol_smooth):
+def _filtered_inverse(evals, rcond, diag_shift):
     """Regularised inverse of an eigenvalue spectrum (evals >= 0), shared by all solvers.
 
     Applies in order: ``rcond`` hard-drops eval_i < rcond*eval_max, ``diag_shift`` adds relative
-    Tikhonov damping lambda = diag_shift*eval_max, ``rtol_smooth`` soft-filters the result. Returns
-    ``(inv, keep)`` with inv_i = keep_i / (eval_i + lambda) * smooth_i.
+    Tikhonov damping lambda = diag_shift*eval_max. Returns ``(inv, keep)`` with
+    inv_i = keep_i / (eval_i + lambda).
     """
     emax = evals.max().clamp_min(torch.finfo(evals.dtype).tiny)  # guard an all-zero spectrum (0/0)
     keep = evals > (rcond or 0.0) * emax  # rcond None -> no hard cutoff (rely on diag_shift)
     lam = (diag_shift or 0.0) * emax  # None/0 -> no damping
     inv = torch.where(keep, 1.0 / (evals + lam), torch.zeros_like(evals))
-    if rtol_smooth is not None:
-        inv = inv * _smooth_factor(evals / emax, rtol_smooth)
     return inv, keep
 
 
@@ -66,25 +57,17 @@ class _SpectralSolver:
     ----------
     rcond : float, optional
         Drop eigenvalues below rcond*eval_max (nullspace / zero-spectrum guard).
-    rtol_smooth : float, optional
-        Soft NetKet-style filter on the inverse spectrum; None = hard rcond cutoff only.
     diag_shift : float, optional
         Relative Tikhonov damping lambda = diag_shift*eval_max; None = off.
-    eps1 : float, optional
-        Scale-invariant shift S += diag(eps1*diag(S)) (NaiveEighSolver / param space only).
     k : int, optional
         Top-k rank cap (TruncatedSVDSolver only); None = full rank.
     power_iterations : int, optional
         Randomized-SVD power iterations (TruncatedSVDSolver only).
     """
 
-    def __init__(
-        self, rcond=1e-12, rtol_smooth=None, diag_shift=None, eps1=0.0, k=None, power_iterations=2
-    ):
+    def __init__(self, rcond=1e-12, diag_shift=None, k=None, power_iterations=2):
         self.rcond = rcond
-        self.rtol_smooth = rtol_smooth
         self.diag_shift = diag_shift
-        self.eps1 = eps1 or 0.0
         self.k = k
         self.power_iterations = power_iterations
         self.sigma = None
@@ -96,19 +79,16 @@ class _SpectralSolver:
         self._rhs = None  # weighted residual rhs = -(sw*r)
         self._op = None
 
-    def _weighted_J_rhs(self, op, r, weights, chunk_size, deflate=None, w_grad=None):
+    def _weighted_J_rhs(self, op, r, weights, chunk_size, deflate=None):
         """Assemble J (Ns, Np) and rhs = -r, sqrt(weight)-scaled when weights are given.
 
         deflate (Ns,) or (Ns, k): projects those directions out of rhs and every J column (Schur
-        deflation), so the solve runs on their orthogonal complement. w_grad (Ns,), optional:
-        separate residual weighting so the solve realizes (J^T diag(weights) J) d = J^T diag(w_grad) r;
-        default w_grad=weights recovers the plain weighted rhs.
+        deflation), so the solve runs on their orthogonal complement.
         """
         J = op.assemble(chunk_size=chunk_size)  # (Ns, Np)
         if weights is not None:
             sw = weights.sqrt()
-            wg = weights if w_grad is None else w_grad
-            J, rhs = sw[:, None] * J, -(wg / sw) * r
+            J, rhs = sw[:, None] * J, -sw * r
             U = sw[:, None] * deflate if deflate is not None else None
         else:
             J, rhs, U = J, -r, deflate
@@ -148,9 +128,9 @@ class _SpectralSolver:
     def unflatten(self, flat):
         return self._op.unflatten(flat)
 
-    def solve(self, op, r, weights=None, chunk_size=None, w_grad=None):
+    def solve(self, op, r, weights=None, chunk_size=None):
         """Factorize and return the regularised step dtheta (theta pytree)."""
-        self.factorize(op, r, weights=weights, chunk_size=chunk_size, w_grad=w_grad)
+        self.factorize(op, r, weights=weights, chunk_size=chunk_size)
         return self.unflatten(self.apply_pinv(self._rhs))
 
 
@@ -160,10 +140,10 @@ class AssembledSVDSolver(_SpectralSolver):
     Avoids forming J^T J / J J^T, so the spectrum is resolved without squaring the condition number.
     """
 
-    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None, w_grad=None):
-        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate, w_grad)
+    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None):
+        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate)
         U, S, Vh = torch.linalg.svd(J, full_matrices=False)  # S descending
-        inv, keep = _filtered_inverse(S * S, self.rcond, self.diag_shift, self.rtol_smooth)
+        inv, keep = _filtered_inverse(S * S, self.rcond, self.diag_shift)
         self._J, self._rhs, self._op = J, rhs, op
         self._U, self._Vh, self._S_inv = U, Vh, S * inv  # S*inv = sigma/(sigma^2+lambda)
         self.sigma = S
@@ -181,13 +161,13 @@ class TruncatedSVDSolver(_SpectralSolver):
     above rcond, else truncation changes the update.
     """
 
-    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None, w_grad=None):
-        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate, w_grad)
+    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None):
+        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate)
         q = min((self.k or min(J.shape)) + 5, min(J.shape))  # +5 oversampling for accuracy
         U, S, V = torch.svd_lowrank(
             J, q=q, niter=self.power_iterations
         )  # J ~ U diag(S) V^T, descending
-        inv, keep = _filtered_inverse(S * S, self.rcond, self.diag_shift, self.rtol_smooth)
+        inv, keep = _filtered_inverse(S * S, self.rcond, self.diag_shift)
         self._J, self._rhs, self._op = J, rhs, op
         self._U, self._V, self._S_inv = U, V, S * inv  # S*inv = sigma/(sigma^2+lambda)
         self.sigma = S
@@ -204,12 +184,12 @@ class GramEighSolver(_SpectralSolver):
     Squares the condition number kappa(J)^2 vs AssembledSVDSolver.
     """
 
-    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None, w_grad=None):
-        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate, w_grad)
+    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None):
+        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate)
         K = J @ J.T
         evals, evecs = _robust_eigh(K)  # ascending
         evals = evals.clamp_min(0)
-        inv, keep = _filtered_inverse(evals, self.rcond, self.diag_shift, self.rtol_smooth)
+        inv, keep = _filtered_inverse(evals, self.rcond, self.diag_shift)
         self._J, self._rhs, self._op = J, rhs, op
         self._evecs, self._inv = evecs, inv
         self.sigma = evals.sqrt().flip(0)  # singular values of J, descending
@@ -221,20 +201,36 @@ class GramEighSolver(_SpectralSolver):
         return self._J.T @ x  # J^T T^+ rhs (param-space)
 
 
+class GradientSolver(_SpectralSolver):
+    """Plain (weighted) gradient direction dtheta = J^T rhs = -J^T(w r): no inverse, no regularizer.
+
+    Conditioning-free fallback; has no natural step scale, so run as fixed-lr SGD (step_control=none;
+    see training=natgrad_gradient). rcond/diag_shift/k are accepted (uniform ctor) but unused;
+    diagnostics are None.
+    """
+
+    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None):
+        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate)
+        self._J, self._rhs, self._op = J, rhs, op
+        self.sigma, self.rank = None, None  # no spectrum -> None diagnostics
+        self._record_diagnostics(min(J.shape))
+
+    def apply_pinv(self, rhs):
+        return self._J.T @ rhs
+
+
 class NaiveEighSolver(_SpectralSolver):
     """Pseudo-inverse via eigh of S = J^T J (Np x Np, GPU-resident); the original SR/NG inversion (Sorella 1998).
 
     Cheap when Np << Ns; squares kappa(J)^2 like GramEighSolver.
     """
 
-    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None, w_grad=None):
-        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate, w_grad)
+    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None):
+        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate)
         S = J.T @ J  # (Np, Np)
-        if self.eps1:  # scale-invariant shift S + diag(eps1*diag(S)), on top of diag_shift
-            S = S + torch.diag(self.eps1 * S.diagonal())
         evals, evecs = _robust_eigh(S)  # ascending
         evals = evals.clamp_min(0)
-        inv, keep = _filtered_inverse(evals, self.rcond, self.diag_shift, self.rtol_smooth)
+        inv, keep = _filtered_inverse(evals, self.rcond, self.diag_shift)
         self._J, self._rhs, self._op = J, rhs, op
         self._evecs, self._inv = evecs, inv
         self.sigma = evals.sqrt().flip(0)  # singular values of J, descending

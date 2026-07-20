@@ -12,8 +12,8 @@ import math
 
 import torch
 
-from beans.quadrature import get_nodes_weights
 from beans.particle import EquilibriumParticle
+from beans.quadrature import get_nodes_weights
 
 
 class EMParticle(EquilibriumParticle):
@@ -33,8 +33,7 @@ class EMParticle(EquilibriumParticle):
         self.register_buffer("_em_nodes", nodes)
         self.register_buffer("_em_weights", weights)
         # opt the EM species out of the pin channels: T is the fit target, so a
-        # number/energy pin on it would be circular. Every pin path gates on net.learn_eta.
-        self.net.learn_eta = False
+        # number/energy pin on it would be circular. Every pin path gates on p.supports_pins.
         self.supports_pins = False
 
     def _photon_energy(self, T):

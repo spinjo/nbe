@@ -19,6 +19,7 @@ from experiments.neff.bath import (
     NeutrinoCrossScattering,
     NeutrinoElectronAnnihilation,
     NeutrinoElectronScattering,
+    NeutrinoFlavourAnnihilation,
     NeutrinoSelfInteraction,
 )
 from experiments.neff.particle import EMParticle
@@ -116,7 +117,9 @@ def test_amplitude_comoving_invariance():
         NeutrinoElectronAnnihilation(
             idxs_in=(1, 1), idxs_out=(0, 0), particles=parts, me=ME, GF=1e-3, delta=1.0
         ),
-        NeutrinoSelfInteraction(idxs_in=(1, 1), idxs_out=(1, 1), particles=parts, me=ME, GF=1e-3),
+        NeutrinoSelfInteraction(
+            idxs_in=(1, 1), idxs_out=(1, 1), particles=parts, me=ME, GF=1e-3, n_flavours=1
+        ),
     ]
     torch.manual_seed(0)
     p_phys = torch.randn(5, 4, 4)  # arbitrary physical four-momenta (amplitude is pure algebra)
@@ -202,6 +205,128 @@ def test_cross_scattering_amplitude_and_flavour_weight():
     a2, _ = cross2.get_amplitude(p)
     assert (a1 >= -1e-9).all()
     torch.testing.assert_close(a2, 2.0 * a1, rtol=1e-10, atol=1e-12)
+
+
+def test_escat_amplitude_sums_electron_and_positron_targets():
+    # the electron species bundles e^- and e^+ into one f, so the fed scattering weight must be
+    # A(e^-) + A(e^+) with the L<->R swap on positrons -- NOT 2 A(e^-) (equal only for gL = gR).
+    parts = torch.nn.ModuleList(
+        [
+            EquilibriumParticle(
+                mass=ME, is_boson=False, temperature=1.0, dofs=DOFS_E, mass0=MASS0, n_dist=100
+            ),
+            EquilibriumParticle(
+                mass=0.0, is_boson=False, temperature=1.0, dofs=2, mass0=MASS0, n_dist=100
+            ),
+        ]
+    )
+    parts[0].set_logx(math.log(MASS0))  # a = 1: comoving couplings = physical
+    sin2w = 0.231
+    gV, gA = -0.5 + 2.0 * sin2w, -0.5
+    ge1, ge2, gt1 = gV + gA, gV**2 + gA**2, gV - gA
+    gf2, me2 = (1e-3) ** 2, ME**2
+    torch.manual_seed(1)
+    p = torch.randn(64, 4, 4)
+    p1, p2, p3, _ = p.unbind(dim=-2)
+    s = me2 + 2.0 * (p1[..., 0] * p2[..., 0] - (p1[..., 1:] * p2[..., 1:]).sum(-1))
+    t = -2.0 * (p1[..., 0] * p3[..., 0] - (p1[..., 1:] * p3[..., 1:]).sum(-1))
+    u = 2.0 * me2 - s - t
+
+    def single_target(gL, gR):  # textbook nu e^- amplitude; e^+ swaps gL <-> gR
+        return (
+            8.0 * gf2 * (gL**2 * (s - me2) ** 2 + gR**2 * (u - me2) ** 2 + 2.0 * gL * gR * me2 * t)
+        )
+
+    for delta in (1.0, 0.0):
+        C = ge2 + 2.0 * delta * (1.0 + ge1)
+        gL, gR = ge1 + 2.0 * delta, gt1
+        term = NeutrinoElectronScattering(
+            idxs_in=(1, 0), idxs_out=(1, 0), particles=parts, me=ME, GF=1e-3, C_alpha=C, delta=delta
+        )
+        amp, _ = term.get_amplitude(p)
+        ref = single_target(gL, gR) + single_target(gR, gL)
+        torch.testing.assert_close(amp, ref, rtol=1e-10, atol=1e-12)
+        # 2 A(e^-) must NOT reproduce the target sum (gL != gR)
+        assert not torch.allclose(amp, 2.0 * single_target(gL, gR), rtol=1e-3)
+
+
+def test_nunu_weight_table():
+    # every nu-nu sector channel is 8 G_F^2 (a_s s^2 + a_u u^2); check the mode-summed weight table
+    # (units 8 G_F^2, per observed leg) and that the u^2 term uses the (p1 p4)(p2 p3) pairing.
+    parts = torch.nn.ModuleList(
+        [
+            EquilibriumParticle(
+                mass=0.0, is_boson=False, temperature=1.0, dofs=2, mass0=MASS0, n_dist=100
+            ),
+            EquilibriumParticle(
+                mass=0.0, is_boson=False, temperature=1.0, dofs=4, mass0=MASS0, n_dist=100
+            ),
+        ]
+    )
+    parts[0].set_logx(math.log(MASS0))  # a = 1
+    kw = dict(particles=parts, me=ME, GF=1e-3)
+    gf2 = (1e-3) ** 2
+    terms = [
+        (NeutrinoSelfInteraction(idxs_in=(0, 0), idxs_out=(0, 0), n_flavours=1, **kw), 2.0, 4.0),
+        (NeutrinoSelfInteraction(idxs_in=(1, 1), idxs_out=(1, 1), n_flavours=2, **kw), 3.0, 6.0),
+        (
+            NeutrinoCrossScattering(idxs_in=(0, 1), idxs_out=(0, 1), flavour_weight=2.0, **kw),
+            2.0,
+            2.0,
+        ),
+        (
+            NeutrinoCrossScattering(idxs_in=(1, 0), idxs_out=(1, 0), flavour_weight=1.0, **kw),
+            1.0,
+            1.0,
+        ),
+        (
+            NeutrinoFlavourAnnihilation(idxs_in=(0, 0), idxs_out=(1, 1), flavour_weight=2.0, **kw),
+            0.0,
+            2.0,
+        ),
+        (
+            NeutrinoFlavourAnnihilation(idxs_in=(1, 1), idxs_out=(0, 0), flavour_weight=1.0, **kw),
+            0.0,
+            1.0,
+        ),
+    ]
+    p = _boosted_massless_2to2(1.7, torch.linspace(0.3, 2.8, 16), beta_x=0.4)
+    p1, p2, p3, p4 = p.unbind(dim=-2)
+
+    def dot(a, b):
+        return a[..., 0] * b[..., 0] - (a[..., 1:] * b[..., 1:]).sum(-1)
+
+    s2 = (2.0 * dot(p1, p2)) ** 2
+    u2 = 4.0 * dot(p1, p4) * dot(p2, p3)  # u^2 = 4 (p1 p4)(p2 p3), massless conserving kinematics
+    for term, a_s, a_u in terms:
+        assert (term.a_s, term.a_u) == (a_s, a_u)
+        amp, _ = term.get_amplitude(p)
+        torch.testing.assert_close(amp, 8.0 * gf2 * (a_s * s2 + a_u * u2), rtol=1e-9, atol=1e-12)
+
+
+def test_fcann_detailed_balance_pointwise():
+    # flavour-changing annihilation across the species split: at a COMMON temperature massless FD is
+    # the same f for both species, so Lambda vanishes pointwise on energy-conserving kinematics.
+    parts = torch.nn.ModuleList(
+        [
+            EquilibriumParticle(
+                mass=0.0, is_boson=False, temperature=1.0, dofs=2, mass0=MASS0, n_dist=100
+            ),
+            EquilibriumParticle(
+                mass=0.0, is_boson=False, temperature=1.0, dofs=4, mass0=MASS0, n_dist=100
+            ),
+        ]
+    )
+    for pp in parts:
+        pp.set_logx(math.log(MASS0))
+        pp.prepare(torch.zeros(1, 0))
+    fcann = NeutrinoFlavourAnnihilation(
+        idxs_in=(0, 0), idxs_out=(1, 1), particles=parts, me=ME, GF=1e-3, flavour_weight=2.0
+    )
+    p = _boosted_massless_2to2(1.3, torch.linspace(0.3, 2.8, 24), beta_x=0.5)
+    Lambda, pls, mns, _kappa = fcann.get_Lambda(p)
+    assert torch.allclose(Lambda, torch.zeros_like(Lambda), atol=1e-12)
+    assert (pls > 0).all() and (mns > 0).all()
 
 
 def test_cross_scattering_detailed_balance_pointwise():

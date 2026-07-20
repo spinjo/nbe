@@ -2,7 +2,7 @@ _target_: beans.particle.LearnedParticle
 
 num_rho: 0   # 0 -> direct nn.Parameter (no MLP); >0 -> rho-dependent MLP head
 force_mlp: false   # at num_rho=0, use an MLP on a fixed input instead of direct params
-fermion_sampling_factor: 2
+pauli_oversample: 2
 
 generator_kwargs:
  n_dist: 50

@@ -54,12 +54,3 @@ class PerSampleJacobian:
     def assemble(self, chunk_size=None):
         """J (Ns, Np) only; the solver entry point."""
         return self.value_and_jac(chunk_size)[1]
-
-    def matvec(self, v):
-        """J @ v: theta pytree -> (Ns,), in one jvp."""
-        return torch.func.jvp(self._batched, (self.theta,), (v,))[1]
-
-    def rmatvec(self, u):
-        """J^T @ u: (Ns,) -> theta pytree; the sample sum is the vjp itself."""
-        _, vjp_fn = torch.func.vjp(self._batched, self.theta)
-        return vjp_fn(u)[0]

@@ -47,21 +47,15 @@ class ParticleState:
 
 
 class _DirectParams(Module):
-    """One (out,) Parameter broadcast over the (Ns,) rho batch; forward has no rho dependence.
-
-    `learn_eta` has no effect here -- it's read elsewhere (stepper.py, EquilibriumParticle) as the
-    pin gate marker for whichever channel the number/energy pins move (mixture logits
-    for LearnedParticle, (T, mu) for EquilibriumParticle)."""
+    """One (out,) Parameter broadcast over the (Ns,) rho batch; forward has no rho dependence."""
 
     def __init__(
         self,
         num_params: int,
         init_scale: float,
-        learn_eta: bool = False,
     ):
         super().__init__()
         assert num_params > 0, "num_params must be positive"
-        self.learn_eta = learn_eta
         self.generator_params = Parameter(init_scale * torch.randn(num_params))
 
     def forward(self, rho: torch.Tensor) -> torch.Tensor:
@@ -111,7 +105,6 @@ class AbstractParticle(Module):
         dofs: int = 1,
         mass0: float = 1.0,
         chem_pot: float = 0.0,
-        scale: float = 1,
         unit_map: str = "exp",
         g_measure: str = "number",
     ):
@@ -124,14 +117,16 @@ class AbstractParticle(Module):
         self.sign = 1 if is_boson else -1
         self._dofs = dofs
 
+        # pin gate: True on species whose eta channel the number/energy pins act on (set by the
+        # direct-params subclasses below). MLP heads, non-learnable / reference partners, and the
+        # neff EM node (T is the fit target) stay False.
+        self.supports_pins = False
+
         assert g_measure in G_MEASURE_POWERS, (
             f"g_measure must be one of {tuple(G_MEASURE_POWERS)}, got {g_measure!r}"
         )
         self.g_measure = g_measure
-        self.e_power = G_MEASURE_POWERS[g_measure]  # p in {0, 1, 2}
-
-        assert scale >= 0
-        self.scale = scale
+        self.g_power = G_MEASURE_POWERS[g_measure]  # p in {0, 1, 2}
 
         assert unit_map in UNIT_MAP_KINDS, (
             f"unit_map must be one of {UNIT_MAP_KINDS}, got {unit_map!r}"
@@ -220,10 +215,10 @@ class AbstractParticle(Module):
         # y^2 * E(y)^(p-1), the y-dependent (theta-independent) factor turning f into g_p.
         # p=1 is the plain y^2 identity (no energy factor at all).
         y2 = y**2
-        if self.e_power == 1:
+        if self.g_power == 1:
             return y2
         E = self.get_energy(y).clamp(min=self.tiny)
-        return y2 / E if self.e_power == 0 else y2 * E
+        return y2 / E if self.g_power == 0 else y2 * E
 
     def f_from_g(self, g: torch.Tensor, y: torch.Tensor):
         # inverse of g_weight: f = g / (y^2 * E^(p-1))
@@ -256,10 +251,10 @@ class AbstractParticle(Module):
 
     def outer_log_prob(self, y: torch.Tensor, power: int | None = None):
         # log density of the E^power-tilted outer sampler q_power propto y^2 E^(power-1) f (power=None
-        # -> self.e_power); power=0 reduces to get_log_prob exactly. CONTRACT: a subclass overriding
+        # -> self.g_power); power=0 reduces to get_log_prob exactly. CONTRACT: a subclass overriding
         # sample()/get_log_prob() must override sample_outer()/outer_log_prob()/stratified_law()
         # consistently, else the draw/density surfaces disagree.
-        p = self.e_power if power is None else power
+        p = self.g_power if power is None else power
         if p == 0:
             return self.get_log_prob(y)
         mE = _pad_like(self.sampling_energy_norm(p), y).clamp(min=self.tiny)
@@ -353,7 +348,7 @@ class LearnedParticle(AbstractParticle):
         num_rho: int = 0,
         force_mlp: bool = False,
         generator_init_scale: float = 0.1,
-        fermion_sampling_factor: float = 2,
+        pauli_oversample: float = 2,
         generator_kwargs={},
         **kwargs,
     ):
@@ -365,10 +360,9 @@ class LearnedParticle(AbstractParticle):
             dofs=self.dofs,
             mass0=self.mass0,
             chem_pot=self.chem_pot,
-            scale=self.scale,
         )
         if not self.is_boson:
-            self.fermion_sampling_factor = fermion_sampling_factor
+            self.pauli_oversample = pauli_oversample
 
         inner_generator = GammaMixture(**generator_kwargs)
         self.generator = RelativeKineticEnergyGenerator(inner_generator, self.temperature)
@@ -379,10 +373,12 @@ class LearnedParticle(AbstractParticle):
             inner_generator.num_params
         )  # corr lives IN the logits (log_norm), no +1 channel
         if num_rho == 0 and not self.force_mlp:
+            self.supports_pins = (
+                True  # direct-params DF: number/energy pins act on the mixture logits
+            )
             self.net = _DirectParams(
                 inner_generator.num_params,
                 generator_init_scale,
-                learn_eta=True,
             )
             with torch.no_grad():  # zero corr at init
                 gp = self.net.generator_params
@@ -438,12 +434,12 @@ class LearnedParticle(AbstractParticle):
         eta_bare = self._eta_bare(eta_equi, eta_log_corr)
         f_bare = self._f_bare(gen_params, mass_T, eta_bare, y)
         f = f_bare if self.is_boson else f_bare / (1 + f_bare)
-        if self.e_power == 1:  # byte-identical fast path (no energy factor at all)
+        if self.g_power == 1:  # byte-identical fast path (no energy factor at all)
             return y**2 * f
         # per-sample E via the vmap-safe _energy(y, mass_T), NOT get_energy/self.mass (whole-batch state,
         # unsafe under vmap's per-sample trace)
         E = self._energy(y, mass_T).clamp(min=self.tiny)
-        return (y**2 / E if self.e_power == 0 else y**2 * E) * f
+        return (y**2 / E if self.g_power == 0 else y**2 * E) * f
 
     def _energy(self, y, mass_T):
         # mass_T = m/T, aligned to y like _pad_like: 0-d scalar -> vmap path, 1-D y pairs diagonally
@@ -660,7 +656,7 @@ class LearnedParticle(AbstractParticle):
         else:
             # norm = mean Pauli acceptance; a tiny min => degenerate occupancy (f->1) and the
             # fixed-round rejection loop can run dry. Warn before it does.
-            accept_floor = 1.0 / (self.fermion_sampling_factor * 200)  # ~ 1/(factor * max_rounds)
+            accept_floor = 1.0 / (self.pauli_oversample * 200)  # ~ 1/(factor * max_rounds)
             norm_min = None if s.norm is None else float(s.norm.detach().min())
             if norm_min is not None and norm_min < accept_floor:
                 self._warn_once(
@@ -668,7 +664,7 @@ class LearnedParticle(AbstractParticle):
                     "(degenerate occupancy f->1); rejection sampling may exhaust its rounds."
                 )
 
-            n_try = int(math.ceil(self.fermion_sampling_factor * nsamples))
+            n_try = int(math.ceil(self.pauli_oversample * nsamples))
 
             def propose():
                 samples_bare = self.generator.sample(s.gen_params, s.mass_T, n_try)
@@ -698,11 +694,11 @@ class LearnedParticle(AbstractParticle):
         raise ValueError(f"sampling_energy_norm supports power in {{0,1,2}}, got {power!r}")
 
     def sample_outer(self, nsamples: int, power: int | None = None):
-        """E^power-tilted outer draw: y ~ q_power propto y^2 E^(power-1) f (power=None -> self.e_power),
+        """E^power-tilted outer draw: y ~ q_power propto y^2 E^(power-1) f (power=None -> self.g_power),
         vs sample()'s base q propto y^2 f / E (power=0). Exact for power in {1,2}: q_power = q*E^power/
         <E^power> is a closed Gamma mixture (tilt_energy), so no rejection beyond the fermion Pauli
         step. Returns (y, log_q) like sample()."""
-        p = self.e_power if power is None else power
+        p = self.g_power if power is None else power
         if p == 0:
             return self.sample(nsamples)
         s = self._state
@@ -716,14 +712,14 @@ class LearnedParticle(AbstractParticle):
         if self.is_boson:
             samples = _draw(nsamples)
         else:
-            accept_floor = 1.0 / (self.fermion_sampling_factor * 200)
+            accept_floor = 1.0 / (self.pauli_oversample * 200)
             norm_min = None if s.norm is None else float(s.norm.detach().min())
             if norm_min is not None and norm_min < accept_floor:
                 self._warn_once(
                     f"Fermion sample_outer() mean acceptance {norm_min:.2e} < {accept_floor:.2e} "
                     "(degenerate occupancy f->1); rejection sampling may exhaust its rounds."
                 )
-            n_try = int(math.ceil(self.fermion_sampling_factor * nsamples))
+            n_try = int(math.ceil(self.pauli_oversample * nsamples))
 
             def propose():
                 samples_bare = _draw(n_try)
@@ -827,8 +823,8 @@ class EquilibriumParticle(AbstractParticle):
         num_quad: int = 16,
         quadrature: str = "adaptive",
         mT_crit: float = 0.1,
-        fermion_sampling_factor: float = 2,
-        rejection_sampling_factor: float = 2,
+        pauli_oversample: float = 2,
+        envelope_oversample: float = 2,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -847,7 +843,7 @@ class EquilibriumParticle(AbstractParticle):
         self._use_hermgauss = bool(
             resolve_use_hermgauss(quadrature, mass_T=m_over_T, mT_crit=mT_crit)
         )
-        self.rejection_sampling_factor = rejection_sampling_factor
+        self.envelope_oversample = envelope_oversample
         self.learn_temperature = True if learn_chemical_potential else learn_temperature
         self.learn_chemical_potential = learn_chemical_potential
         self.learnable = self.learn_temperature or self.learn_chemical_potential
@@ -863,12 +859,12 @@ class EquilibriumParticle(AbstractParticle):
             k = torch.arange(1, n_dist + 1).double().unsqueeze(0)
             self.register_buffer("k", k)
         else:
-            self.fermion_sampling_factor = fermion_sampling_factor
+            self.pauli_oversample = pauli_oversample
 
         # A learnable (T, mu) EquilibriumParticle is a cheap LearnedParticle variant: the same natgrad
         # fit surface (forward / natgrad_constants / fit_quantity) drives the optimizer + ODEStepper
         # with only 1-2 trainable params. num_rho==0 -> direct nn.Parameter, init 0 so the boundary
-        # starts at (T0, mu~0). The net's learn_eta flag is the stepper's pin gate.
+        # starts at (T0, mu~0). supports_pins marks the (T, mu) channel as a pin target.
         self.equilibrium_partner = None
         if self.learnable:
             out_channels = 2 if learn_chemical_potential else 1
@@ -882,7 +878,7 @@ class EquilibriumParticle(AbstractParticle):
                     self.net = net
                 else:
                     self.net = _DirectParams(out_channels, init_scale=0.0)
-                    self.net.learn_eta = True
+                    self.supports_pins = True
             else:
                 assert net is not None, "learnable EquilibriumParticle with num_rho>0 needs a net"
                 self.net = net(in_channels=num_rho, out_channels=out_channels)
@@ -895,13 +891,12 @@ class EquilibriumParticle(AbstractParticle):
                 dofs=self.dofs,
                 mass0=self.mass0,
                 chem_pot=self.chem_pot,
-                scale=self.scale,
                 n_dist=n_dist,
                 num_quad=num_quad,
                 quadrature=quadrature,
                 mT_crit=mT_crit,
-                fermion_sampling_factor=fermion_sampling_factor,
-                rejection_sampling_factor=rejection_sampling_factor,
+                pauli_oversample=pauli_oversample,
+                envelope_oversample=envelope_oversample,
             )
 
         # state set by prepare()
@@ -1063,10 +1058,10 @@ class EquilibriumParticle(AbstractParticle):
             f = 1.0 / torch.expm1(arg.clamp(min=self.tiny))
         else:
             f = torch.sigmoid(-arg)  # Fermi-Dirac 1/(exp(arg)+1)
-        if self.e_power == 1:  # byte-identical fast path (no energy factor at all)
+        if self.g_power == 1:  # byte-identical fast path (no energy factor at all)
             return y**2 * f
         E = energy.clamp(min=self.tiny)  # already vmap-safe (built from the per-sample mass arg)
-        return (y**2 / E if self.e_power == 0 else y**2 * E) * f
+        return (y**2 / E if self.g_power == 0 else y**2 * E) * f
 
     def natgrad_constants(self, rho: torch.Tensor):
         # theta-independent per-sample constant: the (x-set, network-independent) effective mass.
@@ -1275,8 +1270,8 @@ class EquilibriumParticle(AbstractParticle):
         gamma_32 = D.Gamma(self._gamma_32_conc, self._gamma_32_rate, validate_args=False)
 
         def propose():
-            n_try = self.rejection_sampling_factor * nsamples
-            n_try = n_try * self.fermion_sampling_factor if not self.is_boson else n_try
+            n_try = self.envelope_oversample * nsamples
+            n_try = n_try * self.pauli_oversample if not self.is_boson else n_try
             n_try = int(math.ceil(n_try))
 
             if self.is_boson:
@@ -1313,11 +1308,11 @@ class EquilibriumParticle(AbstractParticle):
         return samples, log_probs
 
     def sample_outer(self, nsamples: int, power: int | None = None):
-        """E^power-tilted outer draw: y ~ q_power propto y^2 E^(power-1) f (power=None -> self.e_power),
+        """E^power-tilted outer draw: y ~ q_power propto y^2 E^(power-1) f (power=None -> self.g_power),
         vs sample()'s base q propto y^2 f / E (power=0). Acceptance A and the Pauli step are UNCHANGED
         by the tilt; only the k-categorical (self.mix_number/mix_energy) and the zeta envelope
         (_energy_tilt_terms) change. Returns (y, log_q)."""
-        p = self.e_power if power is None else power
+        p = self.g_power if power is None else power
         if p == 0:
             return self.sample(nsamples)
         mass = self.get_mass().unsqueeze(-1)
@@ -1338,8 +1333,8 @@ class EquilibriumParticle(AbstractParticle):
         mix = {1: self.mix_number, 2: self.mix_energy}.get(p) if self.is_boson else None
 
         def propose():
-            n_try = self.rejection_sampling_factor * nsamples
-            n_try = n_try * self.fermion_sampling_factor if not self.is_boson else n_try
+            n_try = self.envelope_oversample * nsamples
+            n_try = n_try * self.pauli_oversample if not self.is_boson else n_try
             n_try = int(math.ceil(n_try))
 
             if self.is_boson:

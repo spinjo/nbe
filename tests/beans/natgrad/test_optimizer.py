@@ -4,6 +4,7 @@ from torch.nn import Parameter
 
 from beans.natgrad import (
     AssembledSVDSolver,
+    GradientSolver,
     NaturalGradientOptimizer,
 )
 
@@ -21,7 +22,6 @@ def test_closure_called_exactly_once(make_const_case):
     case = make_const_case()
     opt = NaturalGradientOptimizer(
         [case["particle"]],
-        direction="gauss_newton",
         solver=AssembledSVDSolver(),
         lr=1.0,
         step_control="line_search",
@@ -52,12 +52,13 @@ def test_grad_equiv(make_const_case):
     grad = param.grad.detach().clone()
 
     lr = 0.05
-    opt = NaturalGradientOptimizer([particle], direction="gradient", lr=lr)
+    opt = NaturalGradientOptimizer([particle], solver=GradientSolver(), lr=lr)
     before = param.detach().clone()
     info = opt.step(lambda: [(rho, y, target, None)])
     delta = param.detach() - before
     torch.testing.assert_close(delta, -lr * grad)
-    assert info["sigma_min"][0] is None and info["rank"][0] is None  # gd: no solver diagnostics
+    # GradientSolver: J^T rhs, no spectrum -> None spectral diagnostics
+    assert info["sigma_min"][0] is None and info["rank"][0] is None
 
 
 # ---- requires_grad filter ----------------------------------------------------------------------
@@ -72,7 +73,6 @@ def test_frozen_param_excluded_and_not_stepped(make_const_case):
 
     opt = NaturalGradientOptimizer(
         [particle],
-        direction="gauss_newton",
         solver=AssembledSVDSolver(),
         step_control="line_search",
     )
@@ -112,8 +112,6 @@ def test_constructor_validation(make_const_case):
     args = ([case["particle"]],)
     with pytest.raises(ValueError):
         NaturalGradientOptimizer(*args, step_control="bogus")
-    with pytest.raises(ValueError):
-        NaturalGradientOptimizer(*args, direction="bogus")
 
 
 # ---- step control: norm constraint ------------------------------------------------------------
@@ -125,7 +123,6 @@ def test_norm_constraint_caps_applied_metric_norm(make_const_case):
     C = 1e-4
     opt = NaturalGradientOptimizer(
         [case["particle"]],
-        direction="gauss_newton",
         solver=AssembledSVDSolver(),
         lr=1.0,
         step_control="norm_constraint",
@@ -146,21 +143,19 @@ def test_norm_constraint_caps_applied_metric_norm(make_const_case):
 
 
 def test_batch_item_without_w_fn_matches_shorter_tuple(make_const_case):
-    """A 6-element item (rho, y, target, weights, deflate, w_grad) with w_fn absent is bit-identical
-    to the plain 4-element item -- adding the optional slots (deflate=None, w_grad=None) must not
-    change behavior on its own."""
+    """A 6-element item (rho, y, target, weights, deflate, w_fn) with all optional slots None is
+    bit-identical to the plain 4-element item -- adding the optional slots (deflate=None, w_fn=None)
+    must not change behavior on its own."""
     ca, cb = make_const_case(seed=3), make_const_case(seed=3)
     ft = _target(ca)
     opt_a = NaturalGradientOptimizer(
         [ca["particle"]],
-        direction="gauss_newton",
         solver=AssembledSVDSolver(),
         lr=1.0,
         step_control="line_search",
     )
     opt_b = NaturalGradientOptimizer(
         [cb["particle"]],
-        direction="gauss_newton",
         solver=AssembledSVDSolver(),
         lr=1.0,
         step_control="line_search",
@@ -182,7 +177,6 @@ def test_fresh_line_search_rejects_overshoot_frozen_accepts(make_const_case):
 
     opt_frozen = NaturalGradientOptimizer(
         [ca["particle"]],
-        direction="gauss_newton",
         solver=AssembledSVDSolver(),
         lr=1.0,
         step_control="line_search",
@@ -192,13 +186,12 @@ def test_fresh_line_search_rejects_overshoot_frozen_accepts(make_const_case):
 
     opt_fresh = NaturalGradientOptimizer(
         [cb["particle"]],
-        direction="gauss_newton",
         solver=AssembledSVDSolver(),
         lr=1.0,
         step_control="line_search",
         max_backtracks=40,
     )
-    info_fresh = opt_fresh.step(lambda: [(cb["rho"], cb["y"], target, weights, None, None, w_fn)])
+    info_fresh = opt_fresh.step(lambda: [(cb["rho"], cb["y"], target, weights, None, w_fn)])
 
     assert info_frozen["step_scale"][0] == 1.0  # frozen: accepts the raw overshooting step
     assert info_fresh["step_scale"][0] == 0.0  # fresh: correctly rejects it at every scale
@@ -210,7 +203,6 @@ def test_norm_constraint_inactive_matches_plain_step(make_const_case):
     ft = _target(ca, shift=1e-4)  # tiny residual -> well under budget
     nc = NaturalGradientOptimizer(
         [ca["particle"]],
-        direction="gauss_newton",
         solver=AssembledSVDSolver(),
         lr=1.0,
         step_control="norm_constraint",
@@ -218,7 +210,6 @@ def test_norm_constraint_inactive_matches_plain_step(make_const_case):
     )
     plain = NaturalGradientOptimizer(
         [cb["particle"]],
-        direction="gauss_newton",
         solver=AssembledSVDSolver(),
         lr=1.0,
         step_control="none",

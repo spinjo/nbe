@@ -15,6 +15,7 @@ from tqdm.auto import tqdm
 import experiments.logger as logger_module
 from beans.natgrad import (
     AssembledSVDSolver,
+    GradientSolver,
     GramEighSolver,
     NaiveEighSolver,
     NaturalGradientOptimizer,
@@ -129,7 +130,7 @@ class BaseExperiment:
         )
         for particle in self.particles:
             particle.g_measure = g_measure
-            particle.e_power = G_MEASURE_POWERS[g_measure]
+            particle.g_power = G_MEASURE_POWERS[g_measure]
 
         num_parameters = sum(p.numel() for p in self.particles.parameters() if p.requires_grad)
         LOGGER.info(f"Instantiated particle list with {num_parameters} learnable parameters")
@@ -292,6 +293,7 @@ class BaseExperiment:
         "assembled": AssembledSVDSolver,
         "naive": NaiveEighSolver,
         "truncated": TruncatedSVDSolver,
+        "gradient": GradientSolver,  # plain (unregularized) gradient direction, conditioning probe
     }
 
     def _init_optimizer(self):
@@ -307,17 +309,25 @@ class BaseExperiment:
         elif mode == "natgrad":
             natgrad_cfg = self.cfg.training.natgrad
             solver_cfg = natgrad_cfg.solver
+            retired = {k for k in ("rtol_smooth", "eps1") if k in solver_cfg}
+            if retired:
+                raise ValueError(
+                    f"natgrad.solver {sorted(retired)} removed (rcond+diag_shift are the only "
+                    "regularizers); drop these keys from the config"
+                )
+            if "direction" in natgrad_cfg:
+                raise ValueError(
+                    "natgrad.direction removed; the update direction is the solver's -- select the "
+                    "plain-gradient probe via natgrad.solver.name=gradient"
+                )
             solver = self._SOLVER_CLASSES[solver_cfg.name](
                 rcond=solver_cfg.rcond,
-                rtol_smooth=solver_cfg.rtol_smooth,
                 diag_shift=solver_cfg.diag_shift,
-                eps1=solver_cfg.eps1,
                 k=solver_cfg.k,
                 power_iterations=solver_cfg.power_iterations,
             )
             self.optimizer = NaturalGradientOptimizer(
                 self.particles,
-                direction=natgrad_cfg.direction,
                 solver=solver,
                 lr=self.cfg.training.lr,
                 chunk_size=natgrad_cfg.chunk_size,

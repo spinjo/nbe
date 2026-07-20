@@ -66,22 +66,6 @@ def _get_case(name, request, **kwargs):
     return request.getfixturevalue(name)(**kwargs)
 
 
-@pytest.mark.parametrize(
-    "case_name", ["make_const_case", "make_mlp_case", "make_const_input_mlp_case"]
-)
-def test_adjoint_identity(case_name, request, get_flat_funcs):
-    """<J v, u> == <v, J^T u> across the three case factories (one adjoint check per Jtheta shape)"""
-    case = _get_case(case_name, request, Na=4, Ns=7)
-    op = _build_op(case, get_flat_funcs)
-    theta, _, _ = get_flat_funcs(case["particle"])
-    v = {n: torch.randn_like(p) for n, p in theta.items()}
-    u = torch.randn(case["Ns"])
-    lhs = (op.matvec(v) * u).sum()
-    rmv = op.rmatvec(u)
-    rhs = sum((v[n] * rmv[n]).sum() for n in v)
-    torch.testing.assert_close(lhs, rhs)
-
-
 @pytest.mark.parametrize("case_name", ["make_mlp_case", "make_const_input_mlp_case"])
 def test_assemble_matches_jacrev(case_name, request, get_flat_funcs):
     """assemble() == brute-force autograd Jacobian of the batched map (the chain rule through the net)"""

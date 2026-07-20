@@ -23,13 +23,9 @@ class NeffNoMixing(Bath):
         *args,
         processes="self",
         em_coupling=False,
-        nu_self_same_flavour=True,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
-        self.nu_self_same_flavour = bool(
-            nu_self_same_flavour
-        )  # same-flavour vs distinct-flavour nu self-interaction strength (see NeutrinoSelfInteraction)
         assert processes in ["none", "self", "elastic", "all"], (
             f"processes={processes} not supported"
         )
@@ -66,36 +62,52 @@ class NeffNoMixing(Bath):
             ge2 = gV**2 + gA**2  # g_{e,2}
             C_e = ge2 + 2.0 * (1.0 + ge1)  # C_alpha with delta_{alpha,e}=1  (nu_e)
             C_x = ge2  # C_alpha with delta=0  (nu_mu, nu_tau)
-            # Scattering carries an explicit Lambda factor 2 (Table 1): nu scatters off BOTH e^- and
-            # e^+. dofs never enters the collision integrand, so multiplicity is the only place it lives.
+            # Convention: get_amplitude returns the full COLLISION-TERM weight for the observed leg --
+            # the physical |M|^2 summed over every partner/final mode the merged species bundles
+            # (e = {e^-, e^+}; nu_e = {nu_e, nubar_e}; nu_x = {nu_mu, nu_tau + bars}), including the
+            # 1/2 for identical final-state pairs. The framework applies no symmetry factors (ordered
+            # final legs), and multiplicity stays 1 everywhere.
             nue_scat = NeutrinoElectronScattering(
-                idxs_in=(1, 0), idxs_out=(1, 0), multiplicity=2.0, C_alpha=C_e, delta=1.0, **kwargs
+                idxs_in=(1, 0), idxs_out=(1, 0), C_alpha=C_e, delta=1.0, **kwargs
             )
             nue_ann = NeutrinoElectronAnnihilation(
                 idxs_in=(1, 1), idxs_out=(0, 0), delta=1.0, **kwargs
             )
-            nue_self = NeutrinoSelfInteraction(
-                idxs_in=(1, 1), idxs_out=(1, 1), same_flavour=self.nu_self_same_flavour, **kwargs
-            )
             nux_scat = NeutrinoElectronScattering(
-                idxs_in=(2, 0), idxs_out=(2, 0), multiplicity=2.0, C_alpha=C_x, delta=0.0, **kwargs
+                idxs_in=(2, 0), idxs_out=(2, 0), C_alpha=C_x, delta=0.0, **kwargs
             )
             nux_ann = NeutrinoElectronAnnihilation(
                 idxs_in=(2, 2), idxs_out=(0, 0), delta=0.0, **kwargs
             )
-            nux_self = NeutrinoSelfInteraction(
-                idxs_in=(2, 2), idxs_out=(2, 2), same_flavour=self.nu_self_same_flavour, **kwargs
+            # nu-nu sector (density-matrix eqs. 206-208 / 225-226, diagonal limit): every channel is
+            # 8 G_F^2 (a_s s^2 + a_u u^2). Per-mode weights in these units:
+            #   nu nu -> nu nu          same flavour 2 (= 1/2 |M|^2, identical final pair), distinct 1
+            #   nu nubar -> nu nubar    same flavour 4 (incl. s/t interference), distinct 1
+            #   nu nubar -> nu' nubar'  (flavour-changing annihilation) 1 per final flavour
+            # Mode sums over each species' bundle:
+            #   self (nf flavours):  a_s = 2+(nf-1), a_u = 4+(nf-1)+(nf-1)  ->  (2,4) nu_e, (3,6) nu_x
+            #   cross scattering:    (w, w),  w = partner flavours seen (nu_e: {mu,tau}=2; nu_x: {e}=1)
+            #   fc-annihilation:     (0, w),  w = final flavours (mirrored (1,1)->(2,2) / (2,2)->(1,1))
+            nue_self = NeutrinoSelfInteraction(
+                idxs_in=(1, 1), idxs_out=(1, 1), n_flavours=1, **kwargs
             )
-            # Cross-flavour nu_e<->nu_x (mirrored so both species evolve): flavour_weight counts the
-            # partner flavours each observed leg sees (nu_e: {mu,tau}=2; nu_x: {e}=1) -- Table 1 factors.
+            nux_self = NeutrinoSelfInteraction(
+                idxs_in=(2, 2), idxs_out=(2, 2), n_flavours=2, **kwargs
+            )
             nue_cross = NeutrinoCrossScattering(
                 idxs_in=(1, 2), idxs_out=(1, 2), flavour_weight=2.0, **kwargs
             )
             nux_cross = NeutrinoCrossScattering(
                 idxs_in=(2, 1), idxs_out=(2, 1), flavour_weight=1.0, **kwargs
             )
-            procs_e = [nue_self, nue_cross]
-            procs_x = [nux_self, nux_cross]
+            nue_fcann = NeutrinoFlavourAnnihilation(
+                idxs_in=(1, 1), idxs_out=(2, 2), flavour_weight=2.0, **kwargs
+            )
+            nux_fcann = NeutrinoFlavourAnnihilation(
+                idxs_in=(2, 2), idxs_out=(1, 1), flavour_weight=1.0, **kwargs
+            )
+            procs_e = [nue_self, nue_cross, nue_fcann]
+            procs_x = [nux_self, nux_cross, nux_fcann]
             if processes in ["elastic", "all"]:
                 procs_e += [nue_scat]
                 procs_x += [nux_scat]
@@ -227,8 +239,12 @@ class NeffCollisionTerm(CollisionTerm):
 
 
 class NeutrinoElectronScattering(NeffCollisionTerm):
-    # nu_alpha e^± -> nu_alpha e^±  (PDF B.9). Legs: p1=nu_in, p2=e_in, p3=nu_out, p4=e_out
-    # (nu massless, e mass m_e). The flavour split lives here: C_alpha = g_{e,2} + 2 delta_{a,e}(1+g_{e,1}).
+    # nu_alpha e^- -> nu_alpha e^-  PLUS  nu_alpha e^+ -> nu_alpha e^+ (the electron species bundles
+    # e^-, e^+ into one f). Legs: p1=nu_in, p2=e_in, p3=nu_out, p4=e_out (nu massless, e mass m_e).
+    # Per target: |M|^2 = 8 G_F^2 [gL^2 (s-m^2)^2 + gR^2 (u-m^2)^2 + 2 gL gR m^2 t] with
+    # gL = g_{e,1}+2 delta_{a,e}, gR = gt_{e,1}; the e^+ amplitude is the L<->R swap. The target sum
+    # symmetrizes gL^2, gR^2 -> (gL^2+gR^2)/2 = C_alpha = g_{e,2} + 2 delta_{a,e}(1+g_{e,1}) on both
+    # square terms; the m^2 t cross term is swap-invariant.
     def __init__(self, *, C_alpha, delta, **kwargs):
         super().__init__(**kwargs)
         self.C = C_alpha
@@ -242,21 +258,9 @@ class NeutrinoElectronScattering(NeffCollisionTerm):
         gf2, me2 = self._comoving_couplings()
         s = me2 + 2.0 * p1_p2  # (p1+p2)^2, p1 massless, p2^2 = me2
         t = -2.0 * p1_p3  # (p1-p3)^2, both neutrinos massless
-        C, gt1, gA = self.C, self.gt1, self.gA
-        # PDF B.9 has a typo: leading term 2C^2 -> 2C (tree |M|^2 is linear in C_alpha ~ g^2, not
-        # quadratic). Fixed here; 2C_alpha = (g_{e,1}+2d)^2 + gt_{e,1}^2 recovers the textbook
-        # manifestly-positive nu-e amplitude.
-        amplitude = (
-            8.0
-            * gf2
-            * (
-                2.0 * C * s**2
-                + 2.0 * s * (gt1**2 * t - 2.0 * C * me2)
-                + gt1**2 * t**2
-                + 4.0 * gt1 * (self.delta + gA) * t * me2
-                + 2.0 * C * me2**2
-            )
-        )
+        u = 2.0 * me2 - s - t  # on-shell s+t+u = 2 me^2
+        gLgR = (self.ge1 + 2.0 * self.delta) * self.gt1
+        amplitude = 16.0 * gf2 * (self.C * ((s - me2) ** 2 + (u - me2) ** 2) + 2.0 * gLgR * me2 * t)
         return amplitude, 0.0
 
 
@@ -286,31 +290,12 @@ class NeutrinoElectronAnnihilation(NeffCollisionTerm):
         return amplitude, 0.0
 
 
-class NeutrinoSelfInteraction(NeffCollisionTerm):
-    # nu_a nu_a <-> nu_a nu_a, same flavour (PDF B.11, (1+delta_aa)^2=4): |M|^2 = 32 G_F^2 s^2. Energy-
-    # conserving within the species; sets the re-thermalization rate (spectral distortion / Pauli-
-    # blocking). same_flavour=False gives the distinct-flavour 1/4-strength variant.
-    def __init__(self, *, same_flavour=True, **kwargs):
-        super().__init__(**kwargs)
-        self._self_coeff = 128.0 if same_flavour else 32.0
-
-    def get_amplitude(self, p):
-        p1, p2, p3, p4 = p.unbind(dim=-2)
-        p1_p2 = minkowski_inner(p1, p2)
-        p3_p4 = minkowski_inner(p3, p4)
-
-        gf2, _ = self._comoving_couplings()  # massless self-interaction: only the GF rescale
-        amplitude = self._self_coeff * gf2 * p1_p2 * p3_p4
-        return amplitude, 0.0
-
-
-class NeutrinoCrossScattering(NeffCollisionTerm):
-    # nu_alpha nu_beta <-> nu_alpha nu_beta, alpha != beta (PDF B.11 nu-nu 8 G_F^2 s^2 + B.10 nu-antinu
-    # 8 G_F^2 (s+t)^2, distinct-flavour). flavour_weight = number of partner flavours the observed leg
-    # sees (2 for nu_e's {mu,tau}; 1 for nu_x's {e}), balancing e<->x energy transfer.
-    def __init__(self, *, flavour_weight, **kwargs):
-        super().__init__(**kwargs)
-        self.flavour_weight = flavour_weight
+class NuNuInteraction(NeffCollisionTerm):
+    # Common nu-nu sector kinematics (all legs massless): weight = 8 G_F^2 (a_s s^2 + a_u u^2) with
+    # s = (p1+p2)^2, u = (p1-p4)^2 = -(s+t). Subclasses set the mode-summed (a_s, a_u); see the
+    # weight table at the wiring site (NeffNoMixing.__init__).
+    a_s = 0.0
+    a_u = 0.0
 
     def get_amplitude(self, p):
         p1, p2, p3, _ = p.unbind(dim=-2)
@@ -318,5 +303,38 @@ class NeutrinoCrossScattering(NeffCollisionTerm):
         t = -2.0 * minkowski_inner(p1, p3)  # (p1-p3)^2, both massless
 
         gf2, _ = self._comoving_couplings()  # massless: only the GF rescale
-        amplitude = 8.0 * gf2 * self.flavour_weight * (s**2 + (s + t) ** 2)
+        amplitude = 8.0 * gf2 * (self.a_s * s**2 + self.a_u * (s + t) ** 2)
         return amplitude, 0.0
+
+
+class NeutrinoSelfInteraction(NuNuInteraction):
+    # all channels internal to one merged nf-flavour species: same/distinct-flavour nu nu (incl. the
+    # identical-final-pair 1/2), same/distinct-flavour nu nubar (incl. s/t interference), and the
+    # within-species flavour-changing annihilation. Energy-conserving within the species; sets the
+    # re-thermalization rate (spectral distortion / Pauli-blocking).
+    def __init__(self, *, n_flavours, **kwargs):
+        super().__init__(**kwargs)
+        self.n_flavours = int(n_flavours)
+        self.a_s = float(n_flavours + 1)
+        self.a_u = 2.0 * float(n_flavours + 1)
+
+
+class NeutrinoCrossScattering(NuNuInteraction):
+    # elastic nu_alpha nu_beta / nu_alpha nubar_beta scattering across the species split, alpha != beta:
+    # (a_s, a_u) = (w, w). flavour_weight w = number of partner flavours the observed leg sees (2 for
+    # nu_e's {mu,tau}; 1 for nu_x's {e}); the mirrored (1,2)/(2,1) pair balances e<->x energy transfer.
+    def __init__(self, *, flavour_weight, **kwargs):
+        super().__init__(**kwargs)
+        self.flavour_weight = flavour_weight
+        self.a_s = self.a_u = float(flavour_weight)
+
+
+class NeutrinoFlavourAnnihilation(NuNuInteraction):
+    # flavour-changing nu_alpha nubar_alpha -> nu_beta nubar_beta across the species split, beta !=
+    # alpha: (a_s, a_u) = (0, w). flavour_weight w = number of final flavours (nu_e -> {mu,tau}: 2;
+    # nu_x -> {e}: 1); the mirrored (1,1)->(2,2)/(2,2)->(1,1) pair moves number+energy between the
+    # nu species (sector totals conserved).
+    def __init__(self, *, flavour_weight, **kwargs):
+        super().__init__(**kwargs)
+        self.flavour_weight = flavour_weight
+        self.a_u = float(flavour_weight)

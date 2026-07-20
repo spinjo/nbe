@@ -47,12 +47,6 @@ class DenseOp:
     def assemble(self, chunk_size=None):
         return self.J
 
-    def matvec(self, v):
-        return self.J @ v
-
-    def rmatvec(self, u):
-        return self.J.T @ u
-
     def flatten(self, tree):
         return tree
 

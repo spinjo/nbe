@@ -26,9 +26,8 @@ collision:
 # the seed-fragile leak fix was diagnosed on elastic 2->2, not here.
 training:
  batchsize: 300
- accumulate_batchsize: 1  # single outer draw (the default); the leak fix is a 2->2 concern
 
-# implicit_euler + fixed step is robust on the noisy 9-dim 3-body MC (bdf2+pi floor-locks, ab2 freezes).
+# implicit_euler + fixed step is robust on the noisy 9-dim 3-body MC (bdf2+pi floor-locks here).
 # conc_floor=0.5 is inherited; the 2->3 soft-final f(y->0) blow-up is handled in BestCollisionTerm.get_Lambda instead.
 evolution:
  integrator: implicit_euler

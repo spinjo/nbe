@@ -8,8 +8,8 @@ from hydra.utils import instantiate
 from omegaconf import OmegaConf
 
 from beans.ode import ParameterTrajectory
-from beans.ode.monitor import ConservationMonitor
 from beans.pretrain import equilibrium_pretrain_closure
+from beans.telemetry import Telemetry
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.plots import get_z_test
 from experiments.distributed import broadcast_
@@ -24,14 +24,9 @@ from experiments.eval_utils import (
 from experiments.logger import LOGGER
 from experiments.phi4.plots import plotter
 from experiments.utils import (
-    StepEvents,
-    _eta_scalar,
-    _log_debug_step,
-    bath_number_changing,
     build_stepper,
     enforce_pretrain_gate,
-    format_step_line,
-    log_step_events,
+    log_step,
     make_controller,
     make_scheme,
     run_march,
@@ -79,14 +74,9 @@ class Phi4NExperiment(BaseExperiment):
         self.logx_max = float(self.cfg.evolution.logx_max)
 
         self.march_logx = []
-        self.march_history = []  # per-Picard-iteration records (iteration-wise stepping plots)
-        self.march_steps = [
-            [] for _ in range(n)
-        ]  # per-species scalar-summary records (step-wise plots)
-        self.march_totals = []  # aggregate (summed-over-species) conservation records (step-wise plot)
         self.n_start = None  # per-species boundary abundance n(x0) for the conservation test
         self.e_start = None  # per-species boundary energy density e(x0) for the total-energy test
-        self.monitor = None  # ConservationMonitor once _march() runs, when telemetry.enabled
+        self.telemetry = None  # Telemetry collector, built once _march() runs
         self.eval_x = []
         self.xdependence = [{} for _ in range(n)]
 
@@ -152,8 +142,17 @@ class Phi4NExperiment(BaseExperiment):
 
     def _march(self):
         # the stepper evolves ALL species jointly (ip=None)
+        self.telemetry = Telemetry(
+            len(self.particles), clock_label=r"$x$ (freeze-out clock)", log_clock=True
+        )
         self.stepper = build_stepper(
-            self.cfg, self.particles, self.bath, self.optimizer, self.scheme, rho0=self.rho0
+            self.cfg,
+            self.particles,
+            self.bath,
+            self.optimizer,
+            self.scheme,
+            rho0=self.rho0,
+            telemetry=self.telemetry,
         )
 
         LOGGER.info(
@@ -161,17 +160,6 @@ class Phi4NExperiment(BaseExperiment):
             f"({len(self.particles)} species, integrator={self.cfg.evolution.integrator}, "
             f"dlogx={self.cfg.evolution.dlogx}, step_control={self.cfg.evolution.step_control})"
         )
-        tel = self.cfg.telemetry
-        monitor = (
-            ConservationMonitor(
-                LOGGER,
-                log_stride=tel.log_stride,
-                number_changing=bath_number_changing(self.bath),
-            )
-            if tel.enabled
-            else None
-        )
-        self.monitor = monitor
         tol = float(self.cfg.evolution.pi.tol) if self.cfg.evolution.step_control == "pi" else None
         march = run_march(
             self.stepper,
@@ -181,28 +169,15 @@ class Phi4NExperiment(BaseExperiment):
             logx0=self.logx0,
             logx_max=self.logx_max,
             rho0=self.rho0,
-            monitor=monitor,
+            telemetry=self.telemetry,
         )
-        audit_since = StepEvents(0, 0, 0, 0, 0)
-        audited_step = -1
-        counts = dict(healthy=0, noop=0, stall_held=0, resamples=0, pin_skips=0, floor_commits=0)
-        logx_new = n_ratio = e_ratio = None
-        for logx_new, dlogx, last, retries, events in march:
+        held = committed = floor_commits = 0
+        for logx_new, dlogx, last, _retries, events in march:
             # per-species evolution curve at the committed step (re-prepare at B=1; run_step left B=Ns)
             for p in self.particles:
                 p.set_logx(logx_new)
                 p.prepare(self.rho0)
             self.march_logx.append(logx_new)
-            self.march_history.append(last.get("history", []))
-
-            eta = last.get("eta_diag")  # species-0 only, by construction (stepper.py)
-            gn_n0, gn_E0 = _eta_scalar(eta, "gn_n"), _eta_scalar(eta, "gn_E")
-            pin_n0, pin_E0 = _eta_scalar(eta, "pin_n"), _eta_scalar(eta, "pin_E")
-            pin_frac0 = eta.get("pin_frac") if eta is not None else None
-            pin_frac_E0 = eta.get("pin_frac_E") if eta is not None else None
-            res_n0 = eta.get("res_n") if eta is not None else None
-            res_E0 = eta.get("res_E") if eta is not None else None
-
             ratios, cons, ns, es = [], [], [], []
             for ip, p in enumerate(self.particles):
                 n = p.get_number_density().mean().item()
@@ -211,108 +186,29 @@ class Phi4NExperiment(BaseExperiment):
                 cons.append(n / self.n_start[ip])
                 ns.append(n)
                 es.append(p.get_energy_density().mean().item())
-                self.march_steps[ip].append(
-                    {
-                        "x": math.exp(logx_new),
-                        "iters": last["iters"],
-                        "retries_shrink": retries.shrink,
-                        "retries_resample": retries.resample,
-                        "dlogx": dlogx,
-                        "fres": last["fres"],
-                        "err": last.get("err"),
-                        "cfl": last.get("cfl"),
-                        "drift_z": last.get("drift_z"),
-                        "flag": last["flag"],
-                        "reason": last.get("reason"),
-                        "converged": last["converged"],
-                        "rolled_back": last.get("rolled_back", False),
-                        "dn": last.get("dn"),  # verbatim per-species list, shared (one joint step)
-                        "dE": last.get("dE"),
-                        "gn_n": gn_n0 if ip == 0 else None,
-                        "gn_E": gn_E0 if ip == 0 else None,
-                        "pin_n": pin_n0 if ip == 0 else None,
-                        "pin_E": pin_E0 if ip == 0 else None,
-                        "pin_frac": pin_frac0 if ip == 0 else None,
-                        "pin_frac_E": pin_frac_E0 if ip == 0 else None,
-                        "res_n": res_n0 if ip == 0 else None,
-                        "res_E": res_E0 if ip == 0 else None,
-                        "n_over_n0": cons[-1],
-                        "n_over_neq": ratios[-1],  # the freeze-out relic (physics result)
-                    }
-                )
             # aggregate conservation: species-changing processes ("all") only conserve the TOTAL
-            # number/energy, so per-species n/n0 is a meter for self/elastic only
+            # number/energy, so per-species n/n0 is a meter for self/elastic only.
             n_ratio = sum(ns) / sum(self.n_start)
             e_ratio = sum(es) / sum(self.e_start)
-            dn_total = sum(last["dn"]) if last.get("dn") is not None else None
-            dE_total = sum(last["dE"]) if last.get("dE") is not None else None
-            self.march_totals.append(
-                {
-                    "x": math.exp(logx_new),
-                    "n_total_over_n0": n_ratio,
-                    "e_total_over_e0": e_ratio,
-                    "dn_total": dn_total,
-                    "dE_total": dE_total,
-                }
-            )
-
+            self.telemetry.rec("n_over_n0", n_ratio)
+            self.telemetry.rec("e_over_e0", e_ratio)
+            self.telemetry.rec("dt", dlogx)
+            self.telemetry.rec_species("n_over_n0_species", cons)
+            self.telemetry.rec_species("n_over_neq_species", ratios)  # per-species freeze-out relic
             cons_s = " ".join(f"{c:.5f}" for c in cons)
             ratios_s = " ".join(f"{r:.5f}" for r in ratios)
-            line = format_step_line(
-                f"logx={logx_new:.3f}",
-                dt=dlogx,
-                iters=last["iters"],
-                flag=last["flag"],
-                reason=last.get("reason"),
-                n_ratio=n_ratio,
-                e_ratio=e_ratio,
-                fres=last["fres"],
-                dn=dn_total,
-                dE=dE_total,
-                cfl=last.get("cfl"),
-                err=last.get("err"),
-                extra=f"n/n0=[{cons_s}] n/n_eq=[{ratios_s}]",
-            )
-            log_step_events(LOGGER, line, last, tol=tol)
-            _log_debug_step(LOGGER, last)
-            if (
-                monitor is not None
-            ):  # update() itself skips held/rolled-back steps (rec["rolled_back"])
-                monitor.update(last, t=logx_new)
+            extra = f"n/n0=[{cons_s}] n/n_eq=[{ratios_s}]"
+            log_step(LOGGER, self.telemetry, f"logx={logx_new:.3f}", last, extra=extra, tol=tol)
+            self.telemetry.end_step(math.exp(logx_new))
             if last.get("rolled_back"):
-                counts["stall_held"] += 1
-            elif last["flag"] == "healthy":
-                counts["healthy"] += 1
-            elif last["flag"] == "noop":
-                counts["noop"] += 1
-            counts["resamples"] += retries.resample
-            counts["pin_skips"] += events.pin_skip
-            counts["floor_commits"] += events.floor
-            audit_since = StepEvents(*(a + b for a, b in zip(audit_since, events, strict=True)))
-            if monitor is not None and monitor.log_stride > 0 and monitor.step > 0:
-                if monitor.step % monitor.log_stride == 0 and monitor.step != audited_step:
-                    LOGGER.info(
-                        monitor.audit_line(logx_new, n_ratio, e_ratio, dict(audit_since._asdict()))
-                    )
-                    audited_step = monitor.step
-                    audit_since = StepEvents(0, 0, 0, 0, 0)
-        if monitor is not None and monitor.step > 0 and monitor.step != audited_step:
-            LOGGER.info(monitor.audit_line(logx_new, n_ratio, e_ratio, dict(audit_since._asdict())))
-        if monitor is not None:
-            try:  # a telemetry printer must never destroy run output (state save runs after this)
-                monitor.summary()
-            except Exception:
-                LOGGER.exception("conservation telemetry summary failed; continuing to save/plots")
-        LOGGER.info(
-            f"Finished marching {len(self.march_logx)} steps "
-            f"(healthy={counts['healthy']} noop={counts['noop']} stall-held={counts['stall_held']} "
-            f"resamples={counts['resamples']} pin-skips={counts['pin_skips']} "
-            f"floor-commits={counts['floor_commits']})"
-        )
-        _committed = counts["healthy"] + counts["noop"]
-        if _committed and counts["floor_commits"] / _committed > 0.5:
+                held += 1
+            else:
+                committed += 1
+                floor_commits += events.floor
+        LOGGER.info(f"Finished marching {len(self.march_logx)} steps ({held} held)")
+        if committed and floor_commits / committed > 0.5:
             LOGGER.warning(
-                f"{counts['floor_commits']}/{_committed} committed steps were FLOOR-COMMITs "
+                f"{floor_commits}/{committed} committed steps were FLOOR-COMMITs "
                 "(accepted despite err>tol): the march completed by tolerance relaxation, not "
                 "convergence -- treat per-species accuracy with care."
             )
@@ -406,10 +302,7 @@ class Phi4NExperiment(BaseExperiment):
                 train_lr=self.train_lr,
                 train_metrics=self.train_metrics,
                 march_logx=self.march_logx,
-                march_history=self.march_history,
-                monitor_history=self.monitor.history() if self.monitor else None,
-                march_steps=self.march_steps,
-                march_totals=self.march_totals,
+                telemetry=self.telemetry,
                 setpoints=self._eval_setpoints(),
                 multi=True,
             ),

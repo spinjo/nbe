@@ -2,8 +2,6 @@ mode: gd
 
 iterations: 10000
 batchsize: 10000
-accumulate_batchsize: 1     # x-march only: outer batches concatenated per GN step (effective batch =
-                             # batchsize*accumulate_batchsize); unbiased variance reducer, prefer raising batchsize.
 nsamples: 10000
 nsamples_y1: 1
 pretrain_batchsize: null
@@ -22,6 +20,7 @@ clip_grad_norm: null
 # x-march outer-draw / preconditioner knobs (read by build_stepper); see training/natgrad.yaml for key semantics.
 pin_number: true
 pin_energy: true
+debias_pin: false            # jackknife-debias the energy pin target (see training/natgrad.yaml)
 stratified: false
 g_measure: number            # fitted/sampled moment g_p = y^2*E^(p-1)*f: eta(p=0)|number(p=1)|energy(p=2);
                              # training-metric choice, physics is p-invariant. See training/natgrad.yaml.

@@ -8,9 +8,9 @@ from omegaconf import open_dict
 
 from beans.natgrad import NaturalGradientOptimizer
 from beans.ode import ParameterTrajectory
-from beans.ode.monitor import ConservationMonitor
 from beans.particle import EquilibriumParticle
 from beans.pretrain import equilibrium_pretrain_closure
+from beans.telemetry import Telemetry
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.plots import get_z_test
 from experiments.distributed import broadcast_
@@ -28,17 +28,11 @@ from experiments.neff.analytic import (
     make_electron,
     neff_from_densities,
 )
-from experiments.neff.bath import NeutrinoCrossScattering
 from experiments.neff.plots import PROC_LABELS_BY_CLASS, plotter
 from experiments.utils import (
-    StepEvents,
-    _eta_scalar,
-    _log_debug_step,
-    bath_number_changing,
     build_stepper,
     enforce_pretrain_gate,
-    format_step_line,
-    log_step_events,
+    log_step,
     make_controller,
     make_scheme,
     run_march,
@@ -139,13 +133,11 @@ class NeffNoMixingExperiment(BaseExperiment):
         self.logx_max = float(self.cfg.evolution.logx_max)
 
         self.march_logx = []
-        self.march_history = []  # per-Picard-iteration records (iteration-wise stepping plots)
-        self.march_steps = []  # phi4-shaped flat list (single species; see plots() derivation)
         self.eval_x, self.xdependence = [], {}
         self.eval_T_ref_ratio = []  # entropy-reference T_EM/T0 on the eval walk (Runs A/B only)
         self.n_start = None  # boundary abundance n(x0) for the conservation test
         self.e_start = None  # boundary energy density e(x0) for the e/e0 conservation test
-        self.monitor = None  # ConservationMonitor once _march() runs, when telemetry.enabled
+        self.telemetry = None  # Telemetry collector, built once _march() runs
         # T_EM march vs the exact entropy reference (Fig. 2 reproduction); march_neff = N_eff(x)
         self.em_logx, self.march_T_EM, self.march_T_EM_ratio, self.march_T_ref = [], [], [], []
         self.march_neff = []
@@ -153,7 +145,7 @@ class NeffNoMixingExperiment(BaseExperiment):
         # closure telemetry (debug, off by default -- read-only diagnostics, not the physics path):
         # W = int(rho_e-3P_e)dlogx, Q = int(flux_E*rho_nu)dlogx, Q_fitted = delta rho_nu (trained);
         # em_closure = rho_EM_trained - (rho_EM,0 + W - Q); q_leak = Q_fitted - Q.
-        self._em_closure_on = bool(self.cfg.telemetry.em_closure)
+        self._em_closure_on = bool(self.cfg.em_closure.enabled)
         self.march_W, self.march_Q, self.march_Qfit = [], [], []
         self.em_closure, self.q_leak = [], []
         self.em_closure_logx = []  # x-axis for the closure series (committed steps only)
@@ -228,7 +220,6 @@ class NeffNoMixingExperiment(BaseExperiment):
         marched = [self.electron]
         opt = NaturalGradientOptimizer(
             marched,
-            direction=self.optimizer.direction,
             solver=self.optimizer.solver,
             lr=self.optimizer.param_groups[0]["lr"],
             chunk_size=self.optimizer.chunk_size,
@@ -266,9 +257,17 @@ class NeffNoMixingExperiment(BaseExperiment):
                     logx_new, float(self.electron.get_temperature().reshape(-1)[0])
                 )
         dev = [abs(t - r) for t, r in zip(self.march_T_EM, self.march_T_ref, strict=True)]
+        # asymptote dN_eff: N_eff ~ 1/T_EM^4 so dN_eff/N ~ -4 dT/T; at N=3 -> dN_eff ~ -12 (ratio - 1.40102)/1.40102.
+        # ratio-vs-ASYMPTOTE mixes B1 (finite-x0 IC) with any residual finite-logx_max electron tail; ratio-vs-
+        # T_ref[-1] (exact entropy bisection, same IC) isolates the integrator/solver (B2).
+        r_asym = self.march_T_EM_ratio[-1]
+        dneff_asym = -12.0 * (r_asym - T_EM_ASYMPTOTE) / T_EM_ASYMPTOTE
+        dT_fin = self.march_T_EM[-1] - self.march_T_ref[-1]
+        dneff_solver = -12.0 * dT_fin / self.march_T_ref[-1]
         LOGGER.info(
             f"EM-only march done ({len(self.em_logx)} steps): "
-            f"T_EM/T0={self.march_T_EM_ratio[-1]:.6f} (expected {T_EM_ASYMPTOTE:.5f}); "
+            f"T_EM/T0={r_asym:.8f} (expected {T_EM_ASYMPTOTE:.8f}) -> dN_eff_asym={dneff_asym:+.2e}; "
+            f"final(T_EM-T_ref)={dT_fin:+.2e} -> dN_eff_solver={dneff_solver:+.2e}; "
             f"max|T_EM - T_ref|={max(dev):.3e} (entropy-reference / EoS-consistency floor)"
         )
 
@@ -310,13 +309,15 @@ class NeffNoMixingExperiment(BaseExperiment):
         old = self.optimizer
         self.optimizer = NaturalGradientOptimizer(
             marched,
-            direction=old.direction,
             solver=old.solver,
             lr=old.param_groups[0]["lr"],
             chunk_size=old.chunk_size,
             max_backtracks=old.max_backtracks,
             step_control=old.step_control,
             norm_constraint_C=old.norm_constraint_C,
+        )
+        self.telemetry = Telemetry(
+            len(marched), clock_label=r"$x$ (freeze-out clock)", log_clock=True
         )
         self.stepper = build_stepper(
             self.cfg,
@@ -325,6 +326,7 @@ class NeffNoMixingExperiment(BaseExperiment):
             self.optimizer,
             self.scheme,
             rho0=self.rho0,
+            telemetry=self.telemetry,
             ip=ips,
         )
 
@@ -333,17 +335,6 @@ class NeffNoMixingExperiment(BaseExperiment):
             f"(integrator={self.cfg.evolution.integrator}, dlogx={self.cfg.evolution.dlogx}, "
             f"step_control={self.cfg.evolution.step_control})"
         )
-        tel = self.cfg.telemetry
-        monitor = (
-            ConservationMonitor(
-                LOGGER,
-                log_stride=tel.log_stride,
-                number_changing=bath_number_changing(self.bath),
-            )
-            if tel.enabled
-            else None
-        )
-        self.monitor = monitor
         tol = float(self.cfg.evolution.pi.tol) if self.cfg.evolution.step_control == "pi" else None
         march = run_march(
             self.stepper,
@@ -353,11 +344,9 @@ class NeffNoMixingExperiment(BaseExperiment):
             logx0=self.logx0,
             logx_max=self.logx_max,
             rho0=self.rho0,
-            monitor=monitor,
+            telemetry=self.telemetry,
         )
-        audit_since = StepEvents(0, 0, 0, 0, 0)
-        audited_step = -1
-        counts = dict(healthy=0, noop=0, stall_held=0, resamples=0, pin_skips=0, floor_commits=0)
+        held = committed = floor_commits = 0
         logx_new = n_ratio = e_ratio = None
         if self._em_closure_on:  # x0 baselines for the trapezoid closure integrals (Sec. 3.2)
             m0 = math.exp(self.logx0) * self.bath.me / self.bath.mass0
@@ -365,7 +354,7 @@ class NeffNoMixingExperiment(BaseExperiment):
             rho_EM0 = rho_e0 + rho_g0
             W = Q = Qfit = 0.0
             prev_src, prev_qsrc, prev_rho_nu = rho_e0 - 3 * P_e0, 0.0, self.e_start
-        for logx_new, dlogx, last, retries, events in march:
+        for logx_new, dlogx, last, _retries, events in march:
             # evolution curve at the committed step (re-prepare at B=1; run_step left B=Ns)
             for nu in self.particles:
                 nu.set_logx(logx_new)
@@ -388,7 +377,7 @@ class NeffNoMixingExperiment(BaseExperiment):
             n_eff = neff_from_densities(e, T_EM, rho_gamma=rho_gamma)
             # T_EM / N_eff curves record COMMITTED steps only: a held slot (rolled_back) restored the old
             # state but carries the attempted logx_new, so recording it would draw a flat-T sawtooth at
-            # spurious x. march_steps below still logs the held attempt (stepping.pdf plots those too).
+            # spurious x. The telemetry below still logs the held attempt (stepping.pdf plots those too).
             if not last.get("rolled_back"):
                 self._record_em_step(logx_new, T_EM, record_ref=not self.bath.em_coupling)
                 self.march_neff.append(n_eff)
@@ -411,98 +400,24 @@ class NeffNoMixingExperiment(BaseExperiment):
                 self.q_leak.append(Qfit - Q)
                 prev_src, prev_qsrc, prev_rho_nu = src_new, qsrc, e
             self.march_logx.append(logx_new)
-            self.march_history.append(last.get("history", []))
-            eta = last.get("eta_diag")
-            self.march_steps.append(
-                {
-                    "x": math.exp(logx_new),
-                    "iters": last["iters"],
-                    "retries_shrink": retries.shrink,
-                    "retries_resample": retries.resample,
-                    "dlogx": dlogx,
-                    "fres": last["fres"],
-                    "err": last.get("err"),
-                    "cfl": last.get("cfl"),
-                    "drift_z": last.get("drift_z"),
-                    "flag": last["flag"],
-                    "reason": last.get("reason"),
-                    "converged": last["converged"],
-                    "rolled_back": last.get("rolled_back", False),
-                    "dn": last.get("dn"),
-                    "dE": last.get("dE"),
-                    "gn_n": _eta_scalar(eta, "gn_n"),
-                    "gn_E": _eta_scalar(eta, "gn_E"),
-                    "pin_n": _eta_scalar(eta, "pin_n"),
-                    "pin_E": _eta_scalar(eta, "pin_E"),
-                    "pin_frac": eta.get("pin_frac") if eta is not None else None,
-                    "pin_frac_E": eta.get("pin_frac_E") if eta is not None else None,
-                    "res_n": eta.get("res_n") if eta is not None else None,
-                    "res_E": eta.get("res_E") if eta is not None else None,
-                    "n": n,
-                    "n_eq": n_eq,
-                    "n_over_n0": n_ratio,
-                    "n_over_neq": n / n_eq,
-                    "e_over_e0": e_ratio,
-                    "T_EM_ratio": T_EM / self.electron.temperature,
-                    "n_eff": n_eff,
-                }
+            self.telemetry.rec("n_over_n0", n_ratio)
+            self.telemetry.rec("e_over_e0", e_ratio)
+            self.telemetry.rec("dt", dlogx)
+            extra = (
+                f"n/n_eq={n / n_eq:.3f} T_EM/T0={T_EM / self.electron.temperature:.4f} "
+                f"N_eff={n_eff:.4f}"
             )
-            line = format_step_line(
-                f"logx={logx_new:.3f}",
-                dt=dlogx,
-                iters=last["iters"],
-                flag=last["flag"],
-                reason=last.get("reason"),
-                n_ratio=n_ratio,
-                e_ratio=e_ratio,
-                fres=last["fres"],
-                dn=(last["dn"][0] if last.get("dn") is not None else None),
-                dE=(last["dE"][0] if last.get("dE") is not None else None),
-                cfl=last.get("cfl"),
-                err=last.get("err"),
-                extra=f"n/n_eq={n / n_eq:.3f} T_EM/T0={T_EM / self.electron.temperature:.4f} "
-                f"N_eff={n_eff:.4f}",
-            )
-            log_step_events(LOGGER, line, last, tol=tol)
-            _log_debug_step(LOGGER, last)
-            if (
-                monitor is not None
-            ):  # update() itself skips held/rolled-back steps (rec["rolled_back"])
-                monitor.update(last, t=logx_new)
+            log_step(LOGGER, self.telemetry, f"logx={logx_new:.3f}", last, extra=extra, tol=tol)
+            self.telemetry.end_step(math.exp(logx_new))
             if last.get("rolled_back"):
-                counts["stall_held"] += 1
-            elif last["flag"] == "healthy":
-                counts["healthy"] += 1
-            elif last["flag"] == "noop":
-                counts["noop"] += 1
-            counts["resamples"] += retries.resample
-            counts["pin_skips"] += events.pin_skip
-            counts["floor_commits"] += events.floor
-            audit_since = StepEvents(*(a + b for a, b in zip(audit_since, events, strict=True)))
-            if monitor is not None and monitor.log_stride > 0 and monitor.step > 0:
-                if monitor.step % monitor.log_stride == 0 and monitor.step != audited_step:
-                    LOGGER.info(
-                        monitor.audit_line(logx_new, n_ratio, e_ratio, dict(audit_since._asdict()))
-                    )
-                    audited_step = monitor.step
-                    audit_since = StepEvents(0, 0, 0, 0, 0)
-        if monitor is not None and monitor.step > 0 and monitor.step != audited_step:
-            LOGGER.info(monitor.audit_line(logx_new, n_ratio, e_ratio, dict(audit_since._asdict())))
-        if monitor is not None:
-            try:  # a telemetry printer must never destroy run output (state save runs after this)
-                monitor.summary()
-            except Exception:
-                LOGGER.exception("conservation telemetry summary failed; continuing to save/plots")
-        LOGGER.info(
-            f"Finished marching {len(self.march_logx)} steps "
-            f"(healthy={counts['healthy']} noop={counts['noop']} stall-held={counts['stall_held']} "
-            f"resamples={counts['resamples']} pin-skips={counts['pin_skips']} "
-            f"floor-commits={counts['floor_commits']})"
-        )
-        _committed = counts["healthy"] + counts["noop"]
-        if _committed and counts["floor_commits"] / _committed > 0.5:
+                held += 1
+            else:
+                committed += 1
+                floor_commits += events.floor
+        LOGGER.info(f"Finished marching {len(self.march_logx)} steps ({held} held)")
+        if committed and floor_commits / committed > 0.5:
             LOGGER.warning(
-                f"{counts['floor_commits']}/{_committed} committed steps were FLOOR-COMMITs "
+                f"{floor_commits}/{committed} committed steps were FLOOR-COMMITs "
                 "(accepted despite err>tol): the march completed by tolerance relaxation, not "
                 "convergence -- treat per-species accuracy with care."
             )
@@ -516,10 +431,19 @@ class NeffNoMixingExperiment(BaseExperiment):
                 dev = max(
                     abs(t - r) for t, r in zip(self.march_T_EM, self.march_T_ref, strict=True)
                 )
-                ref_dev = f"; max|T_EM-T_ref|={dev:.2e}"
+                # B2 (solver/GN-inversion): the FINAL T_EM vs the exact entropy-bisection reference at
+                # the same logx (same finite-x0 IC, so this isolates the integrator, not B1). dN_eff map:
+                # ~ -12*(dT/T). The march-max ref_dev is the worst transient; the final one feeds N_eff.
+                final_ref = self.march_T_ref[-1]
+                dT_fin = self.march_T_EM[-1] - final_ref
+                dneff_B2 = -12.0 * dT_fin / final_ref
+                ref_dev = (
+                    f"; max|T_EM-T_ref|={dev:.2e}; final(T_EM-T_ref)={dT_fin:+.2e}"
+                    f" -> dN_eff_B2={dneff_B2:+.2e}"
+                )
             LOGGER.info(
-                f"Final: N_eff={self.march_neff[-1]:.4f} (expected {expected}); "
-                f"T_EM/T0={self.march_T_EM_ratio[-1]:.5f} (expected {T_EM_ASYMPTOTE:.5f}){ref_dev}"
+                f"Final: N_eff={self.march_neff[-1]:.6f} (expected {expected}); "
+                f"T_EM/T0={self.march_T_EM_ratio[-1]:.7f} (expected {T_EM_ASYMPTOTE:.7f}){ref_dev}"
             )
         if self.march_e_species and self.e_start:
             # per-species heating: e/e0 per dof so nu_e (dofs=2) and nu_x (dofs=4) are comparable
@@ -651,20 +575,21 @@ class NeffNoMixingExperiment(BaseExperiment):
 
     @torch.no_grad()
     def _log_crossflavour_transfer(self, logx, y_s, q_s, per_e, nsamples):
-        # Emergent-conservation meter: energy moved by the cross-flavour nu_e<->nu_x channel (marched
-        # independently per species) should sum to ~0. transfer_i = dofs_i * <y^2 E net_i>/(2 pi^2) on
-        # the shared outer momenta y_s (drawn from nu_e, IS weight 1/q_s).
+        # Emergent-conservation meter: energy moved by the cross-flavour nu_e<->nu_x channels
+        # (elastic cross-scattering + fc-annihilation, marched independently per species) should sum
+        # to ~0. transfer_i = dofs_i * <y^2 E net_i>/(2 pi^2) on the shared outer momenta y_s (drawn
+        # from nu_e, IS weight 1/q_s). Channels selected by leg species: any process touching the
+        # OTHER nu species moves energy across the split.
         if len(self.neutrino_ips) < 2:
             return
 
-        def cross_key(ip):
+        def transfer_keys(ip, other):
             procs = self.bath.process_list_by_particle[ip]
-            cross = [p for p in procs if isinstance(p, NeutrinoCrossScattering)]
-            return repr(cross[0]) if cross else None
+            return [repr(p) for p in procs if other in (*p.idxs_in, *p.idxs_out)]
 
-        key_e = cross_key(self.neutrino_ips[0])
-        key_x = cross_key(self.neutrino_ips[1])
-        if key_e is None or key_x is None:
+        keys_e = transfer_keys(self.neutrino_ips[0], self.neutrino_ips[1])
+        keys_x = transfer_keys(self.neutrino_ips[1], self.neutrino_ips[0])
+        if not keys_e or not keys_x:
             return
         w = y_s**2 * y_s / (2.0 * math.pi**2) / q_s.clamp(min=self.bath.tiny)  # measure * E * 1/q
         try:  # diagnostic only: never let the extra breakdown OOM-crash the eval walk
@@ -676,11 +601,11 @@ class NeffNoMixingExperiment(BaseExperiment):
             LOGGER.info("  cross-flavour transfer: skipped (OOM on the partner-species breakdown)")
             return
         tr = {}
-        for ip, per, key in (
-            (self.neutrino_ips[0], per_e, key_e),
-            (self.neutrino_ips[1], per_x, key_x),
+        for ip, per, keys in (
+            (self.neutrino_ips[0], per_e, keys_e),
+            (self.neutrino_ips[1], per_x, keys_x),
         ):
-            net = per[key].net
+            net = sum(per[key].net for key in keys)
             tr[ip] = self.bath.particles[ip].dofs * float((w * net).mean())
         te, tx = tr[self.neutrino_ips[0]], tr[self.neutrino_ips[1]]
         scale = abs(te) + abs(tx)
@@ -733,9 +658,7 @@ class NeffNoMixingExperiment(BaseExperiment):
                 train_lr=self.train_lr,
                 train_metrics=self.train_metrics,
                 march_logx=self.march_logx,
-                march_history=self.march_history,
-                monitor_history=self.monitor.history() if self.monitor else None,
-                march_steps=self.march_steps,
+                telemetry=self.telemetry,
                 setpoints=self._eval_setpoints(),
                 y2f_snapshots=self._y2f_snapshots(),
                 em_logx=self.em_logx,

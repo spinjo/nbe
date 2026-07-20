@@ -59,16 +59,16 @@ def test_direct_params_trains_eta_via_corr():
     assert particle.net.generator_params.shape == (3 * n_dist,)
 
 
-def test_accumulate_batchsize_wired_and_jump_guard_removed():
-    """The outer-batch accumulate knob (cfg.training.accumulate_batchsize, read by build_stepper)
-    defaults to 1, and the jump_guard block (mode/max_resamples keys) is absent from evolution."""
+def test_accumulate_batchsize_and_jump_guard_removed():
+    """accumulate_batchsize (redundant with batchsize) and the jump_guard block are both removed:
+    neither key survives in any composed config."""
     base = _compose("phi4_1_base")
-    assert "accumulate_batchsize" in base.training and base.training.accumulate_batchsize == 1
+    assert "accumulate_batchsize" not in base.training
     assert "pool" not in base.training
     assert "jump_guard" not in base.evolution
 
     best = _compose("best_2to2")
-    assert best.training.accumulate_batchsize == 1
+    assert "accumulate_batchsize" not in best.training
     assert best.training.batchsize == 2000
     assert "jump_guard" not in best.evolution
 

@@ -80,7 +80,7 @@ def test_get_log_prob_b1_matches_2d(is_boson):
 
 @pytest.mark.parametrize("is_boson", [True, False])
 def test_learned_sample_fractional_factor(is_boson):
-    p = _mlp_particle(is_boson=is_boson, num_rho=0, fermion_sampling_factor=2.5, seed=3)
+    p = _mlp_particle(is_boson=is_boson, num_rho=0, pauli_oversample=2.5, seed=3)
     p.prepare(torch.zeros(1, 0))
     y, _ = p.sample(nsamples=17)
     assert y.shape == (1, 17)
@@ -95,8 +95,8 @@ def test_equilibrium_sample_fractional_factor(is_boson):
         temperature=1.0,
         dofs=1,
         n_dist=20,
-        rejection_sampling_factor=2.5,
-        fermion_sampling_factor=1.5,
+        envelope_oversample=2.5,
+        pauli_oversample=1.5,
     )
     p.prepare(torch.zeros(1, 0))
     y, _ = p.sample(nsamples=17)
@@ -143,7 +143,7 @@ def test_degenerate_learned_fermion_sample_warns():
     p.prepare(torch.zeros(1, 0))
     p.apply_eta_log_shift(15.0)  # force a huge eta scale -> f_bare >> 1 -> tiny acceptance norm
     p.prepare(torch.zeros(1, 0))
-    assert float(p.norm.detach().min()) < 1.0 / (p.fermion_sampling_factor * 200)
+    assert float(p.norm.detach().min()) < 1.0 / (p.pauli_oversample * 200)
     # the warning precedes the documented rejection-sampling exhaustion it exists to pre-explain
     with pytest.warns(UserWarning, match="degenerate occupancy"):
         with pytest.raises(RuntimeError, match="acceptance probability is ~0"):

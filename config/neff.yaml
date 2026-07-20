@@ -37,8 +37,6 @@ model:
  sin2w: 0.231               # weak mixing angle (Escudero 2020 / PDG effective ~0.231); NC couplings scale with this
  mP: 1.221e22              # Planck mass
  processes: self
- nu_self_same_flavour: true # nu nu self-interaction |M|^2 = 32 G_F^2 s^2 (B.11 same-flavour); false ->
-                            # the old 1/4-strength 8 G_F^2 s^2
 
 electron_particle:
  num_quad: 32               # EM source-moment quadrature (separate from the collision MC); hermgauss
@@ -54,7 +52,6 @@ bath:
  mass0: ${model.me}
  processes: ${model.processes}
  em_coupling: ${model.background.coupling}   # include Q = sum_j drho_nu/dlogx in the T_EM source (Run C)
- nu_self_same_flavour: ${model.nu_self_same_flavour}
 
 evolution:
  logx_min: -2.0           # march start
@@ -67,8 +64,8 @@ evolution:
 collision:
  nsamples: 1000
 
-telemetry:
- em_closure: false         # debug: accumulate the W/Q energy-balance closure integrals (Runs B/C)
+em_closure:
+ enabled: false         # debug: accumulate the W/Q energy-balance closure integrals (Runs B/C)
 
 particles:
  _target_: torch.nn.ModuleList

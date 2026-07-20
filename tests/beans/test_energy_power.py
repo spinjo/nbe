@@ -26,9 +26,17 @@ def _fp64():
 
 def _learned(mass, is_boson, g_measure="number", temperature=1.3, n_dist=8, seed=0, **kw):
     torch.manual_seed(seed)
-    p = LearnedParticle(num_rho=0, mass=mass, is_boson=is_boson, temperature=temperature, dofs=1,
-                         unit_map="exp", g_measure=g_measure,
-                         generator_kwargs=dict(n_dist=n_dist, **GEN), **kw)
+    p = LearnedParticle(
+        num_rho=0,
+        mass=mass,
+        is_boson=is_boson,
+        temperature=temperature,
+        dofs=1,
+        unit_map="exp",
+        g_measure=g_measure,
+        generator_kwargs=dict(n_dist=n_dist, **GEN),
+        **kw,
+    )
     p.set_logx(0.0)
     p.prepare(torch.zeros(1, 0))
     return p
@@ -36,28 +44,37 @@ def _learned(mass, is_boson, g_measure="number", temperature=1.3, n_dist=8, seed
 
 def _equi(mass, is_boson, g_measure="number", temperature=1.3, chem_pot=0.0, seed=0, **kw):
     torch.manual_seed(seed)
-    p = EquilibriumParticle(mass=mass, is_boson=is_boson, temperature=temperature, dofs=2,
-                             chem_pot=chem_pot, g_measure=g_measure, **kw)
+    p = EquilibriumParticle(
+        mass=mass,
+        is_boson=is_boson,
+        temperature=temperature,
+        dofs=2,
+        chem_pot=chem_pot,
+        g_measure=g_measure,
+        **kw,
+    )
     p.set_logx(0.0)
     p.prepare(torch.zeros(1, 0))
     return p
 
 
-# --- T9: g_measure / e_power ctor wiring -----------------------------------------------------
+# --- T9: g_measure / g_power ctor wiring -----------------------------------------------------
+
 
 def test_g_measure_ctor_and_default():
     p = _learned(1.0, True)
-    assert p.g_measure == "number" and p.e_power == 1  # default unchanged
+    assert p.g_measure == "number" and p.g_power == 1  # default unchanged
     for measure, power in G_MEASURE_POWERS.items():
-        assert _learned(1.0, True, g_measure=measure).e_power == power
+        assert _learned(1.0, True, g_measure=measure).g_power == power
 
 
 def test_g_measure_rejects_unknown_value():
     with pytest.raises(AssertionError):
-        _learned(1.0, True, g_measure="boltzmann")  # renamed to "eta"; old name must not silently work
+        _learned(1.0, True, g_measure="boltzmann")  # unknown g_measure value must not silently work
 
 
 # --- T1: g_weight / f_from_g / equilibrium_g consistency across p in {0,1,2} -----------------
+
 
 @pytest.mark.parametrize("mass,is_boson", [(0.0, True), (2.0, True), (1.0, False)])
 @pytest.mark.parametrize("measure", MEASURES)
@@ -114,6 +131,7 @@ def test_equilibrium_forward_e_power_factor_consistent_across_measures(mass, is_
 
 # --- T3: outer_log_prob normalization + sample_outer unbiasedness at power=2 -----------------
 
+
 @pytest.mark.parametrize("mass,is_boson", [(2.0, True), (1.5, False)])
 def test_learned_sample_outer_power2_zero_variance(mass, is_boson):
     # q_2 propto y^2*E*f EXACTLY -> (E*g)/q_2 is constant (the "energy-flux -> machine-zero var"
@@ -137,6 +155,7 @@ def test_outer_log_prob_power0_is_get_log_prob():
 # rejection sampler's REAL draws reproduce the claimed density) -- this is the only check that
 # catches a k-marginal acceptance-rate bias, one power down; m/T=0.1 mirrors the regression case.
 
+
 @torch.no_grad()
 def _energy_moment_ratio(p, sampler, N):
     # (mean, se) of E g/q from REAL draws, as a ratio to the analytic energy moment. Single draw.
@@ -147,10 +166,13 @@ def _energy_moment_ratio(p, sampler, N):
     return float(ee.mean()) / e_ana, float(ee.std() / math.sqrt(N)) / e_ana
 
 
-@pytest.mark.parametrize("mass,mu,is_boson", [
-    (0.13, 0.0, True),   # m/T=0.1: the k-marginal acceptance-bias regime, one power up
-    (1.3, 0.65, False),  # fermion (k=1, envelope-only tilt): runs-and-finite coverage
-])
+@pytest.mark.parametrize(
+    "mass,mu,is_boson",
+    [
+        (0.13, 0.0, True),  # m/T=0.1: the k-marginal acceptance-bias regime, one power up
+        (1.3, 0.65, False),  # fermion (k=1, envelope-only tilt): runs-and-finite coverage
+    ],
+)
 def test_equilibrium_energy_measure_massive_sampler_law(mass, mu, is_boson):
     # Real-draws-vs-analytic-moment smoke (power=2): the ACTUAL rejection sampler's E g/q must
     # reproduce the closed-form energy moment. Catches a GROSS k-marginal acceptance-rate bias.
@@ -161,7 +183,9 @@ def test_equilibrium_energy_measure_massive_sampler_law(mass, mu, is_boson):
     assert abs(re - 1) < 6 * se + 1e-9, f"sample() energy moment {re:.5f} +- {se:.5f}"
     sampler2 = lambda n: p.sample_outer(n, power=2)  # noqa: E731
     reo, seo = _energy_moment_ratio(p, sampler2, 40_000)
-    assert abs(reo - 1) < 6 * seo + 1e-9, f"sample_outer(power=2) energy moment {reo:.5f} +- {seo:.5f}"
+    assert abs(reo - 1) < 6 * seo + 1e-9, (
+        f"sample_outer(power=2) energy moment {reo:.5f} +- {seo:.5f}"
+    )
 
 
 def test_equilibrium_energy_tilt_envelope_reduces_to_number_tilt_at_power1():
@@ -192,6 +216,7 @@ def test_equilibrium_energy_tilt_envelope_power0_is_untilted_split():
 
 
 # --- T5: GN-direction oracle (native power=2 == power=1 with folded weights) ------------------
+
 
 def test_gn_direction_oracle_native_vs_folded_weights():
     """The Gauss-Newton normal-equations step under NATIVE power=2 (residual g_2-t_2, weight
@@ -247,6 +272,7 @@ def test_gn_direction_oracle_native_vs_folded_weights():
 
 
 # --- T6: pins at p != 1 land the physical number/energy moment (boundary-conversion contract) --
+
 
 def test_to_number_units_boundary_conversion():
     from beans.ode.stepper import ODEStepper

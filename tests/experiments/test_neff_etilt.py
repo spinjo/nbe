@@ -23,9 +23,18 @@ def _fp64():
 
 # --- EMParticle outer surface is the identity --------------------------------------------
 
+
 def test_emparticle_outer_sampler_is_identity():
-    em = EMParticle(mass=ME, is_boson=False, temperature=1.0, dofs=DOFS_E, mass0=MASS0,
-                    num_quad=64, n_dist=100, photon_dofs=2)
+    em = EMParticle(
+        mass=ME,
+        is_boson=False,
+        temperature=1.0,
+        dofs=DOFS_E,
+        mass0=MASS0,
+        num_quad=64,
+        n_dist=100,
+        photon_dofs=2,
+    )
     em.set_logx(-2.0)
     em.prepare(torch.zeros(1, 0))
     ys, lqs = em.sample(6)

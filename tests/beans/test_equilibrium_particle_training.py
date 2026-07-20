@@ -44,7 +44,7 @@ def test_learnable_has_direct_params_and_partner():
     names = [n for n, t in p.named_parameters() if t.requires_grad]
     assert names == ["net.generator_params"]
     assert p.net.generator_params.numel() == 2
-    assert p.net.learn_eta is True  # the stepper's pin gate
+    assert p.supports_pins is True  # the stepper's pin gate
     assert p.equilibrium_partner is not None  # fixed (T0, mu0) n_eq reference
     assert p.equilibrium_partner.equilibrium_partner is None  # no recursion
 

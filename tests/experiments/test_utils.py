@@ -1,15 +1,12 @@
-"""run_march's resample-retry loop, sel_* selection accounting, and the format_step_line/
-log_step_events helpers. Fakes only -- no real stepper/collision machinery, per the standing
-no-heavy-e2e preference."""
-
-import math
+"""run_march's resample-retry loop, select-bias telemetry accounting, and the log_step helper.
+Fakes only -- no real stepper/collision machinery, per the standing no-heavy-e2e preference."""
 
 import pytest
 
+from beans.telemetry import Telemetry
 from experiments.utils import (
     enforce_pretrain_gate,
-    format_step_line,
-    log_step_events,
+    log_step,
     run_march,
 )
 
@@ -32,16 +29,15 @@ def _ev(**kw):
     return _Cfg(base)
 
 
-def _rec(converged, flag, reason=None, cfl=None, telemetry=None, eta_diag=None):
+def _rec(converged, flag, reason=None, cfl=None, inj=None, pin_skipped=False, solution_carry=None):
     return {
         "converged": converged,
         "flag": flag,
         "reason": reason,
         "cfl": cfl,
-        "node": None,
-        "solution_carry": None,
-        "telemetry": telemetry,
-        "eta_diag": eta_diag,
+        "solution_carry": solution_carry,
+        "telemetry_inj": inj,  # (inj_n, inj_n_se, inj_E, inj_E_se) species-0, or None
+        "pin_skipped": pin_skipped,
         "iters": 1,
         "fres": 1.0,
         "err": None,
@@ -52,11 +48,10 @@ class FakeStepper:
     def __init__(self, results):
         self.results = list(results)
         self.calls = 0
-
-    def prime_node(self, logx0):
-        return None
+        self.call_kwargs = []  # records each run_step call's (old_solutions, dlogx_prevs)
 
     def run_step(self, logx, logx_new, **kw):
+        self.call_kwargs.append(kw)
         r = self.results[self.calls]
         self.calls += 1
         return r
@@ -94,18 +89,12 @@ class FakeTrajectory:
         self.snapshots.append(logx)
 
 
-class FakeMonitor:
-    def __init__(self):
-        self.calls = []
-
-    def update_selection(self, n_delta, n_se, E_delta, E_se, t):
-        self.calls.append((n_delta, n_se, E_delta, E_se, t))
-
-
-def _run_one_slot(stepper, controller, ev, monitor=None):
+def _run_one_slot(stepper, controller, ev, telemetry=None):
     trajectory = FakeTrajectory()
+    if telemetry is not None:
+        telemetry.begin_step()  # the real stepper opens the slot; the fake stepper does not
     march = run_march(
-        stepper, controller, trajectory, ev, logx0=0.0, logx_max=1.0, rho0=None, monitor=monitor
+        stepper, controller, trajectory, ev, logx0=0.0, logx_max=1.0, rho0=None, telemetry=telemetry
     )
     return next(march), trajectory
 
@@ -150,7 +139,7 @@ def test_held_slot_does_not_advance_and_retries_in_place():
     controller = FakeFixedController(dlogx=1.0)
     trajectory = FakeTrajectory()
     march = run_march(
-        stepper, controller, trajectory, _ev(), logx0=0.0, logx_max=1.0, rho0=None, monitor=None
+        stepper, controller, trajectory, _ev(), logx0=0.0, logx_max=1.0, rho0=None, telemetry=None
     )
     yields = list(march)
     assert len(yields) == 2  # one held yield + one committed yield, both for the same slot
@@ -175,7 +164,7 @@ def test_consecutive_holds_exhaust_max_holds_and_stop_gracefully():
         logx0=0.0,
         logx_max=1.0,
         rho0=None,
-        monitor=None,
+        telemetry=None,
     )
     held = 0
     for _logx_new, _dlogx, last, _retries, _events in march:  # exhausts cleanly, no raise
@@ -200,7 +189,7 @@ def test_degenerate_proposal_stops_gracefully():
     controller = FakeFixedController(dlogx=0.4)
     trajectory = FakeTrajectory()
     march = run_march(
-        stepper, controller, trajectory, _ev(), logx0=0.0, logx_max=1.0, rho0=None, monitor=None
+        stepper, controller, trajectory, _ev(), logx0=0.0, logx_max=1.0, rho0=None, telemetry=None
     )
     yields = list(march)  # must not raise
     assert len(yields) == 1  # only the committed slot; the degenerate slot ends the generator
@@ -249,62 +238,65 @@ def test_pi_resamples_once_at_floor_without_on_reject():
     assert controller.dlogx == pytest.approx(0.01)  # untouched by the resample
 
 
-def test_sel_accounting_commit_case():
-    rejected = {"inj_n": 1.0, "inj_n_se": 0.1, "inj_E": 2.0, "inj_E_se": 0.2}
-    final = {"inj_n": 0.5, "inj_n_se": 0.05, "inj_E": 1.0, "inj_E_se": 0.1}
+def test_select_bias_commit_case():
+    # select_bias = sum over rejected attempts of (rejected_inj - committed_inj)
+    rejected = (1.0, 0.1, 2.0, 0.2)
+    final = (0.5, 0.05, 1.0, 0.1)
     stepper = FakeStepper(
         [
-            _rec(False, "stall", reason="diverged", telemetry=rejected),
-            _rec(True, "healthy", telemetry=final),
+            _rec(False, "stall", reason="diverged", inj=rejected),
+            _rec(True, "healthy", inj=final),
         ]
     )
     controller = FakeFixedController(dlogx=1.0)
-    monitor = FakeMonitor()
-    _yielded, _traj = _run_one_slot(stepper, controller, _ev(), monitor=monitor)
-    assert len(monitor.calls) == 1
-    n_delta, n_se, E_delta, E_se, t = monitor.calls[0]
-    assert n_delta == pytest.approx(0.5)
-    assert n_se == pytest.approx(math.sqrt(0.1**2 + 0.05**2))
-    assert E_delta == pytest.approx(1.0)
-    assert E_se == pytest.approx(math.sqrt(0.2**2 + 0.1**2))
+    tel = Telemetry(1)
+    _run_one_slot(stepper, controller, _ev(), telemetry=tel)
+    assert tel.current("select_bias_n") == pytest.approx(0.5)  # 1.0 - 0.5
+    assert tel.current("select_bias_E") == pytest.approx(1.0)  # 2.0 - 1.0
 
 
-def test_sel_accounting_hold_case():
-    rejected = {"inj_n": 1.0, "inj_n_se": 0.1, "inj_E": 2.0, "inj_E_se": 0.2}
-    stepper = FakeStepper(
-        [_rec(False, "cap", reason="max-iters", telemetry=rejected) for _ in range(2)]
-    )
+def test_select_bias_hold_case():
+    rejected = (1.0, 0.1, 2.0, 0.2)
+    stepper = FakeStepper([_rec(False, "cap", reason="max-iters", inj=rejected) for _ in range(2)])
     controller = FakeFixedController(dlogx=1.0)
-    monitor = FakeMonitor()
-    _yielded, _traj = _run_one_slot(stepper, controller, _ev(max_retries=1), monitor=monitor)
-    # the mid-loop retried attempt AND the terminal held attempt both contribute (replacement = null)
-    assert len(monitor.calls) == 2
-    for n_delta, n_se, E_delta, E_se, _t in monitor.calls:
-        assert n_delta == pytest.approx(1.0)
-        assert n_se == pytest.approx(0.1)
-        assert E_delta == pytest.approx(2.0)
-        assert E_se == pytest.approx(0.2)
+    tel = Telemetry(1)
+    _run_one_slot(stepper, controller, _ev(max_retries=1), telemetry=tel)
+    # mid-loop retried attempt + terminal held attempt both contribute (replacement = null move)
+    assert tel.current("select_bias_n") == pytest.approx(2.0)  # 1.0 + 1.0
+    assert tel.current("select_bias_E") == pytest.approx(4.0)  # 2.0 + 2.0
 
 
-def test_sel_accounting_noop_without_telemetry():
+def test_select_bias_zero_without_inj():
     stepper = FakeStepper([_rec(False, "cap", reason="max-iters"), _rec(True, "healthy")])
     controller = FakeFixedController(dlogx=1.0)
-    monitor = FakeMonitor()
-    _yielded, _traj = _run_one_slot(stepper, controller, _ev(), monitor=monitor)
-    assert monitor.calls == []
+    tel = Telemetry(1)
+    _run_one_slot(stepper, controller, _ev(), telemetry=tel)
+    assert tel.current("select_bias_n") == 0.0 and tel.current("select_bias_E") == 0.0
 
 
-def test_monitor_none_default_never_crashes():
+def test_telemetry_none_default_never_crashes():
     stepper = FakeStepper([_rec(False, "stall", reason="diverged"), _rec(True, "healthy")])
     controller = FakeFixedController(dlogx=1.0)
     (logx_new, dlogx, last, retries, events), _traj = _run_one_slot(stepper, controller, _ev())
     assert last["converged"] is True
 
 
+def test_retry_and_held_telemetry_recorded():
+    tel = Telemetry(1)
+    stepper = FakeStepper(
+        [_rec(False, "cap", reason="max-iters"), _rec(False, "cap", reason="max-iters")]
+    )
+    controller = FakeFixedController(dlogx=1.0)
+    _run_one_slot(stepper, controller, _ev(max_retries=1), telemetry=tel)
+    assert tel.current("n_retry_resample") == 1
+    assert tel.current("held") is True
+    assert tel.current("wall_dt") >= 0.0
+
+
 def test_events_floor_and_pin_skip():
     # converged=False, flag=healthy, no cfl -> commits at the floor (not held); reason=None so
     # max_retries=0 means the loop breaks immediately without a retry attempt.
-    stepper = FakeStepper([_rec(False, "healthy", eta_diag={"skipped": True})])
+    stepper = FakeStepper([_rec(False, "healthy", pin_skipped=True)])
     controller = FakeFixedController(dlogx=1.0)
     (logx_new, dlogx, last, retries, events), _traj = _run_one_slot(
         stepper, controller, _ev(max_retries=0)
@@ -314,50 +306,49 @@ def test_events_floor_and_pin_skip():
     assert events.pin_skip == 1
 
 
+def test_solution_history_carry_pairs_correctly_through_commit_hold_commit():
+    """The 2-deep (old_solution, old_solution2)/(dlogx_prev, dlogx_prev2) carry shifts by one slot
+    on each commit; attempts within a held (rolled-back) slot see the carry from the last commit
+    unchanged, and only the commit that finally ends the held slot shifts it again."""
+    stepper = FakeStepper(
+        [
+            _rec(True, "healthy", solution_carry="SA"),  # slot A commits
+            _rec(True, "healthy", solution_carry="SB"),  # slot B commits
+            _rec(False, "stall", reason="diverged"),  # slot C: attempt
+            _rec(False, "stall", reason="diverged"),  # slot C: its 1 stall resample -> held
+            _rec(True, "healthy", solution_carry="SC"),  # slot C: in-place retry commits
+            _rec(True, "healthy", solution_carry="SD"),  # slot D commits
+        ]
+    )
+    controller = FakeFixedController(dlogx=0.3)
+    trajectory = FakeTrajectory()
+    march = run_march(
+        stepper, controller, trajectory, _ev(), logx0=0.0, logx_max=1.2, rho0=None, telemetry=None
+    )
+    list(march)  # drain: 4 commits + 1 held yield
+
+    def _check(i, solutions, dlogxs):
+        kw = stepper.call_kwargs[i]
+        assert kw["old_solutions"] == solutions
+        for got, want in zip(kw["dlogx_prevs"], dlogxs, strict=True):
+            assert got == want if want is None else got == pytest.approx(want)
+
+    _check(0, [None, None], [None, None])  # slot A: no history yet
+    _check(1, ["SA", None], [0.3, None])  # slot B: one commit behind
+    _check(2, ["SB", "SA"], [0.3, 0.3])  # slot C attempt: two commits behind
+    _check(3, ["SB", "SA"], [0.3, 0.3])  # slot C resample retry: hold must not touch the carry
+    _check(
+        4, ["SB", "SA"], [0.3, 0.3]
+    )  # slot C in-place retry that finally commits: still unchanged
+    _check(5, ["SC", "SB"], [0.3, 0.3])  # slot D: shifted only by the commit that ended slot C
+
+
 def test_yield_shape_and_field_names():
     stepper = FakeStepper([_rec(True, "healthy")])
     controller = FakeFixedController(dlogx=1.0)
     (logx_new, dlogx, last, retries, events), _traj = _run_one_slot(stepper, controller, _ev())
     assert retries._fields == ("shrink", "resample")
     assert events._fields == ("stall", "cap", "resample", "pin_skip", "floor")
-
-
-def test_format_step_line_matches_example_fields():
-    line = format_step_line(
-        "t=6.020e+03",
-        dt=10.0,
-        iters=7,
-        flag="healthy",
-        reason="plateau",
-        n_ratio=1.00012,
-        e_ratio=0.99981,
-        dn=1.2e-06,
-        dE=-3.4e-05,
-        cfl=2.1e-04,
-        fres=0.53,
-    )
-    assert line == (
-        "t=6.020e+03 dt=10 it=7 [healthy/plateau] n/n0=1.00012 e/e0=0.99981 "
-        "dn=+1.2e-06 dE=-3.4e-05 cfl=2.1e-04 fres=0.53"
-    )
-
-
-def test_format_step_line_omits_none_fields_and_appends_extra():
-    line = format_step_line(
-        "logx=1.234",
-        dt=5.0,
-        iters=3,
-        flag="noop",
-        reason=None,
-        n_ratio=1.0,
-        e_ratio=1.0,
-        fres=0.9,
-        extra="n/n_eq=0.500",
-    )
-    assert (
-        line == "logx=1.234 dt=5 it=3 [noop/None] n/n0=1.00000 e/e0=1.00000 n/n_eq=0.500 fres=0.9"
-    )
-    assert "dn=" not in line and "dE=" not in line and "cfl=" not in line
 
 
 class _Logger:
@@ -372,23 +363,34 @@ class _Logger:
         self.warnings.append(msg)
 
 
-def test_log_step_events_converged_logs_info():
+def _slot(**step):
+    tel = Telemetry(1)
+    tel.begin_step()
+    for k, v in step.items():
+        tel.rec(k, v)
+    return tel
+
+
+def test_log_step_converged_logs_info():
     logger = _Logger()
-    log_step_events(logger, "line", {"converged": True, "flag": "healthy", "reason": None})
-    assert logger.infos == ["line"]
+    tel = _slot(flag="healthy", n_over_n0=1.0, e_over_e0=1.0)
+    log_step(logger, tel, "t=1", {"converged": True, "flag": "healthy", "reason": None})
+    assert len(logger.infos) == 1 and logger.infos[0].startswith("t=1 ")
     assert logger.warnings == []
 
 
-def test_log_step_events_held_logs_warning():
+def test_log_step_held_logs_warning():
     logger = _Logger()
+    tel = _slot(flag="cap", reason="max-iters", n_over_n0=1.0, e_over_e0=1.0)
     last = {"converged": False, "rolled_back": True, "flag": "cap", "reason": "max-iters"}
-    log_step_events(logger, "line", last)
+    log_step(logger, tel, "t=1", last)
     assert logger.infos == []
-    assert logger.warnings == ["line -- HELD [cap/max-iters]"]
+    assert logger.warnings[0].endswith("-- HELD [cap/max-iters]")
 
 
-def test_log_step_events_floor_commit_logs_info():
+def test_log_step_floor_commit_logs_info():
     logger = _Logger()
+    tel = _slot(flag="healthy", reason="plateau", n_over_n0=1.0, e_over_e0=1.0)
     last = {
         "converged": False,
         "rolled_back": False,
@@ -396,20 +398,16 @@ def test_log_step_events_floor_commit_logs_info():
         "reason": "plateau",
         "err": 1.4,
     }
-    log_step_events(logger, "line", last, tol=1.0)
+    log_step(logger, tel, "t=1", last, tol=1.0)
     assert logger.warnings == []
-    assert logger.infos == ["line -- FLOOR-COMMIT [healthy/plateau] err=1.4>tol=1"]
+    assert logger.infos[0].endswith("-- FLOOR-COMMIT [healthy/plateau] err=1.4>tol=1")
 
 
-def test_log_step_events_pin_skip_warning():
+def test_log_step_pin_skip_warning():
     logger = _Logger()
-    last = {
-        "converged": True,
-        "flag": "healthy",
-        "reason": None,
-        "eta_diag": {"skipped": True},
-    }
-    log_step_events(logger, "line", last)
+    tel = _slot(flag="healthy", n_over_n0=1.0, e_over_e0=1.0)
+    last = {"converged": True, "flag": "healthy", "reason": None, "pin_skipped": True}
+    log_step(logger, tel, "t=1", last)
     assert logger.warnings == ["[event] pin-skip species=0 (no leverage)"]
 
 

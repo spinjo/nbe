@@ -8,9 +8,7 @@ import torch
 from beans.natgrad import NaturalGradientOptimizer
 from beans.ode import (
     BDF2,
-    AdamsBashforth2,
     CrankNicolson,
-    ExplicitEuler,
     FixedStep,
     ImplicitEuler,
     ODEStepper,
@@ -20,8 +18,6 @@ from beans.particle import LearnedParticle
 
 from .conftest import (
     ConstParticle,
-    CountingBath,
-    HeavyTailBath,
     LinearBath,
     MockBath,
     RelapseBath,
@@ -45,7 +41,6 @@ def _stepper(particles, bath, scheme=None, **over):
         chi2_acc=1.2,
         eta_plateau=0.05,
         patience=3,
-        snr_min=0.5,
     )
     kw.update(over)
     return ODEStepper(particles, bath, opt, scheme or ImplicitEuler(), **kw)
@@ -71,17 +66,15 @@ def test_stepper_integrates_constant_ode():
         res = stepper.run_step(logx, logx_new)
         assert res["converged"] and res["flag"] == "healthy"
 
-        # one history record per Picard iteration; val == min redchi2 over them (monotone descent)
-        hist = res["history"]
-        assert len(hist) == res["iters"]
-        for e in hist:
-            assert {"iter", "redchi2", "snr", "fres", "loss", "grad_norm", "step_scale"} <= set(e)
-            assert math.isfinite(e["redchi2"]) and e["loss"] is not None
-            assert math.isfinite(
-                e["fres"]
-            )  # normalized fit residual (the reported stepping metric)
-            assert e["grad_norm"] is None  # line_search exposes no metric_norm_sq
-        assert min(e["redchi2"] for e in hist) == pytest.approx(hist[-1]["redchi2"], abs=1e-9)
+        # one record per Picard iteration; val == min redchi2 (monotone descent)
+        redchi2 = stepper.tel.current_picard("redchi2")
+        fres = stepper.tel.current_picard("fres")
+        assert len(redchi2) == res["iters"] and len(fres) == res["iters"]
+        assert all(math.isfinite(v) for v in redchi2)
+        assert all(math.isfinite(v) for v in fres)
+        # line_search exposes no metric_norm_sq -> the trust-region conditioning curve stays None
+        assert all(v is None for v in stepper.tel.current_picard("tr_norm"))
+        assert min(redchi2) == pytest.approx(redchi2[-1], abs=1e-9)
 
         traj.snapshot(logx_new)
         logx = logx_new
@@ -194,25 +187,6 @@ def test_stepper_integrates_noise_free_species():
     assert toy.theta.item() == pytest.approx(g0 + N * dlogx * c, abs=1e-9)  # solver-floor accurate
 
 
-def test_integrated_drift_z_catches_subresolution_systematic_drift():
-    """A small SYSTEMATIC net drift (below per-sample resolution) is flagged by the batch-integrated
-    significance (it grows ~sqrt(N)), while mean-zero noise stays O(1). This is what stops the noop
-    fast-path from skipping -- and accumulating -- the slow equilibrium tracking through the transition."""
-    torch.set_default_dtype(torch.float64)
-    stepper = _stepper(ConstParticle(0.7), MockBath(const=0.0), snr_min=1.0)
-    N = 400
-    # systematic: constant step_term 0.1 with per-sample std 1.0 -> per-sample z=0.1 (<<1), but the
-    # integrated z = 0.1 / (sqrt(N)/N) = 0.1*sqrt(N) = 2.0 (> snr_min) -> NOT skipped.
-    sysd = [Step(step_term=0.1 * torch.ones(N), std=torch.ones(N), c_over_h=torch.zeros(N))]
-    assert stepper._snr(sysd) < 1.0
-    assert stepper._integrated_drift_z(sysd) == pytest.approx(0.1 * math.sqrt(N), rel=1e-6)
-    assert stepper._integrated_drift_z(sysd) > 1.0
-    # pure mean-zero noise: integrated significance stays O(1) -> the genuine no-op region is preserved
-    torch.manual_seed(0)
-    noise = [Step(step_term=torch.randn(N), std=torch.ones(N), c_over_h=torch.zeros(N))]
-    assert stepper._integrated_drift_z(noise) < 3.0
-
-
 def test_noop_leaves_theta_unmoved():
     """Zero drift -> the warm start already sits at the target (chi^2 ~ 0) -> iteration-0 no-op: accept
     without moving theta (the massless-gate logic)."""
@@ -229,28 +203,6 @@ def test_noop_leaves_theta_unmoved():
     assert toy.theta.item() == pytest.approx(0.7, abs=1e-12)
 
 
-def test_freeze_holds_subresolution_species_and_advances_driver():
-    """Per-species freeze: a species below MC resolution (A, zero drift) is HELD while a resolvable
-    DRIVER species (B) is solved -- the neff EM (live) + neutrino (sub-resolution) split. A stays
-    frozen (unmoved) and the step is healthy."""
-    torch.set_default_dtype(torch.float64)
-    torch.manual_seed(0)
-    g0A, g0B, cB, dlogx, Ns = 0.7, 1.5, 2.0, 0.1, 8
-    toyA, toyB = ConstParticle(g0A), ConstParticle(g0B)
-    particles = [toyA, toyB]
-    # A: zero drift -> snr 0 -> frozen.  B: resolvable drift (tiny std) -> live driver.
-    stepper = _stepper(particles, MockBath(const=[0.0, cB], std=1e-6), batchsize=Ns)
-    for p in particles:
-        p.set_logx(0.0)
-        p.prepare(torch.zeros(1, 0).expand(Ns, -1))
-
-    res = stepper.run_step(0.0, dlogx)
-    assert res["frozen"] == [True, False]  # A held below resolution, B live
-    assert res["converged"] and res["flag"] == "healthy"  # not a whole-step noop (B was driven)
-    assert toyA.theta.item() == pytest.approx(g0A, abs=1e-12)  # frozen: untouched
-    assert toyB.theta.item() == pytest.approx(g0B + dlogx * cB, abs=1e-9)  # driver: solved to floor
-
-
 def test_by_species_fold_keeps_per_species_list():
     """_history_entry's *_by channels expose the raw per-species optimizer lists (None-padded)."""
     assert ODEStepper._by_species({"rank": [11, None, 1]}, "rank") == [11, None, 1]
@@ -258,34 +210,9 @@ def test_by_species_fold_keeps_per_species_list():
     assert ODEStepper._by_species({"rank": None}, "rank") == []
 
 
-def test_telemetry_excludes_frozen_species_from_joint_channels():
-    """A frozen species applies no increment this step, so its (t - g_minus)/q must not pool into
-    the joint_inj / species-0 inj channels. Here A (species 0) is frozen -> its inj is exactly 0;
-    the joint channels see only the live driver B."""
-    torch.set_default_dtype(torch.float64)
-    torch.manual_seed(0)
-    g0A, g0B, cB, dlogx, Ns = 0.7, 1.5, 2.0, 0.1, 8
-    toyA, toyB = ConstParticle(g0A), ConstParticle(g0B)
-    particles = [toyA, toyB]
-    stepper = _stepper(particles, MockBath(const=[0.0, cB], std=1e-6), batchsize=Ns, telemetry=True)
-    for p in particles:
-        p.set_logx(0.0)
-        p.prepare(torch.zeros(1, 0).expand(Ns, -1))
-
-    res = stepper.run_step(0.0, dlogx)
-    assert res["frozen"] == [True, False]
-    tel = res["telemetry"]
-    assert tel is not None
-    # species-0 (frozen A) applies nothing -> inj channels exactly 0 (not the un-applied target)
-    assert tel["inj_n"] == 0.0 and tel["inj_E"] == 0.0
-    # joint channels are still built (from the live species only) and finite
-    for key in ("joint_inj_n", "joint_flux_n", "joint_inj_E", "joint_flux_E"):
-        assert key in tel and math.isfinite(tel[key])
-
-
-def test_all_frozen_is_whole_step_noop():
-    """When EVERY species is below resolution the freeze reduces to the existing all-or-none whole-step
-    noop: nothing is solved, both thetas are untouched."""
+def test_zero_drift_both_species_is_immediate_noop():
+    """When every species sits at its target (zero drift), the warm start is already at the fixed
+    point: iteration-0 mc-floor accept (flag 'noop'), nothing solved, both thetas untouched."""
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     toyA, toyB = ConstParticle(0.7), ConstParticle(1.5)
@@ -296,31 +223,33 @@ def test_all_frozen_is_whole_step_noop():
         p.prepare(torch.zeros(1, 0).expand(8, -1))
 
     res = stepper.run_step(0.0, 0.1)
-    assert res["frozen"] == [True, True] and res["flag"] == "noop" and res["converged"]
+    assert res["flag"] == "noop" and res["converged"]
     assert res["iters"] == 1
+    assert res["frozen"] == [False, False]  # frozen is always all-False (no snr gate)
     assert toyA.theta.item() == pytest.approx(0.7, abs=1e-12)
     assert toyB.theta.item() == pytest.approx(1.5, abs=1e-12)
 
 
-def test_blown_state_guard_rejects_implausible_moment_jump():
-    """A committed step whose number/energy moment jumps implausibly far in one step is rejected as
-    diverged, even though the noisy mc-floor test (normalized by the exploded std) would otherwise
-    accept it. Here a huge constant source drives theta ~21x its start -> reject."""
+def test_cfl_guard_rejects_implausible_moment_jump():
+    """A committed step whose g=y^2*f moves implausibly far in one step is a huge Fisher-Rao length,
+    which cfl_guard rejects as the blow-up backstop. Here a huge constant source drives theta ~21x
+    its start -> reject with reason 'cfl'; with the guard off, nothing backstops it and the noisy
+    mc-floor accepts."""
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     toy = ConstParticle(0.5)
-    # target = g0 + dlogx*const = 0.5 + 0.1*100 = 10.5 -> n_new/n_old = 21x >> exp(_BLOWUP_LOGCAP)=~7.4x
-    stepper = _stepper(toy, MockBath(const=100.0, std=1e-6), batchsize=8)
+    # target = g0 + dlogx*const = 0.5 + 0.1*100 = 10.5 -> a ~21x moment jump: a large Fisher-Rao move
+    stepper = _stepper(toy, MockBath(const=100.0, std=1e-6), batchsize=8, cfl_guard=1e-3)
     toy.set_logx(0.0)
     toy.prepare(torch.zeros(1, 0).expand(8, -1))
 
     res = stepper.run_step(0.0, 0.1)
-    assert not res["converged"] and res["flag"] == "stall" and res["reason"] == "diverged"
+    assert not res["converged"] and res["reason"] == "cfl"
 
-    # control: a modest step (2x < 7.4x cap) is NOT flagged blown -> accepted normally.
+    # control: same jump with the guard off -> no backstop, accepted.
     torch.manual_seed(0)
     toy2 = ConstParticle(0.5)
-    stepper2 = _stepper(toy2, MockBath(const=5.0, std=1e-6), batchsize=8)  # target 1.0 -> 2x
+    stepper2 = _stepper(toy2, MockBath(const=100.0, std=1e-6), batchsize=8, cfl_guard=None)
     toy2.set_logx(0.0)
     toy2.prepare(torch.zeros(1, 0).expand(8, -1))
     res2 = stepper2.run_step(0.0, 0.1)
@@ -370,7 +299,7 @@ def test_plateau_accepts_at_expressivity_floor():
     res = stepper.run_step(0.0, 0.1)
     assert res["flag"] == "healthy" and res["converged"]
     assert (
-        res["history"][-1]["redchi2"] > stepper.chi2_acc
+        stepper.tel.current_picard("redchi2")[-1] > stepper.chi2_acc
     )  # plateaued above the MC noise floor (expressivity-limited)
     assert res["iters"] >= 2  # descended, then plateaued for `patience` iters
 
@@ -443,43 +372,28 @@ def test_low_fres_growth_not_flagged_diverged():
     assert res_on["reason"] != "diverged"
 
 
-def test_fsal_node_returned_and_threaded():
-    """The committed step exposes result['node'] (the live collision at the converged iterate)."""
-    torch.set_default_dtype(torch.float64)
-    torch.manual_seed(0)
-    toy = ConstParticle(1.0)
-    bath = LinearBath(toy, lam=0.5)
-    stepper = _stepper(toy, bath, scheme=CrankNicolson())
-    toy.set_logx(0.0)
-    toy.prepare(torch.zeros(1, 0).expand(8, -1))
-
-    node = stepper.prime_node(0.0)
-    assert node is not None and len(node) == 1  # CN needs an old node, primed at the boundary
-    res = stepper.run_step(0.0, 0.1, old_node=node)
-    assert res["converged"] and res["node"] is not None
-    assert res["err"] is not None and math.isfinite(res["err"])  # CN exposes the embedded estimate
-    # the returned node carries s_{n+1} = lambda*theta at the converged theta
-    old = res["node"][0].query(torch.zeros(8))
-    assert old.step_term.mean().item() == pytest.approx(0.5 * toy.theta.item(), rel=1e-6)
-
-
 def _integrate_linear(scheme, lam, h, n_steps, g0=1.0, Ns=8):
     toy = ConstParticle(g0)
     stepper = _stepper(toy, LinearBath(toy, lam), scheme=scheme, batchsize=Ns, max_iters=80)
     toy.set_logx(0.0)
     toy.prepare(torch.zeros(1, 0).expand(Ns, -1))
-    node = stepper.prime_node(0.0)
-    old_solution, dlogx_prev = None, None  # BDF2 g_{n-1} carry (inert for CN/Euler)
+    # 2-deep solution-history carry (inert for ImplicitEuler; BDF2 uses only the first slot; CN
+    # uses both once it reaches full history depth).
+    old_solution, old_solution2 = None, None
+    dlogx_prev, dlogx_prev2 = None, None
     logx = 0.0
     for _ in range(n_steps):
         res = stepper.run_step(
-            logx, logx + h, old_node=node, old_solution=old_solution, dlogx_prev=dlogx_prev
+            logx,
+            logx + h,
+            old_solutions=[old_solution, old_solution2],
+            dlogx_prevs=[dlogx_prev, dlogx_prev2],
         )
         assert res["converged"], f"linear ODE step did not converge ({res['flag']})"
-        if res["node"] is not None:
-            node = res["node"]
         if res["solution_carry"] is not None:
+            old_solution2 = old_solution
             old_solution = res["solution_carry"]
+        dlogx_prev2 = dlogx_prev
         dlogx_prev = h
         logx += h
     return toy.theta.item()
@@ -521,8 +435,8 @@ def test_bdf2_is_second_order():
 
 
 def test_bdf2_solution_carry_and_embedded_error():
-    """BDF2 needs no FSAL prime; it returns a solution_carry every step, self-starts as Euler (no
-    embedded error on step 1), then exposes a finite err from step 2 using the carried g_{n-1}."""
+    """BDF2 returns a solution_carry every step, self-starts as Euler (no embedded error on step 1),
+    then exposes a finite err from step 2 using the carried g_{n-1}."""
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     toy = ConstParticle(1.0)
@@ -530,14 +444,64 @@ def test_bdf2_solution_carry_and_embedded_error():
     toy.set_logx(0.0)
     toy.prepare(torch.zeros(1, 0).expand(8, -1))
 
-    assert stepper.prime_node(0.0) is None  # BDF2 needs no old collision field
     r1 = stepper.run_step(0.0, 0.1)  # self-start (no g_{n-1}) -> implicit Euler
     assert r1["converged"] and r1["err"] is None
     assert r1["solution_carry"] is not None and len(r1["solution_carry"]) == 1
     r2 = stepper.run_step(
-        0.1, 0.2, old_solution=r1["solution_carry"], dlogx_prev=0.1
+        0.1, 0.2, old_solutions=[r1["solution_carry"]], dlogx_prevs=[0.1]
     )  # BDF2 proper
     assert r2["converged"] and r2["err"] is not None and math.isfinite(r2["err"])
+
+
+def test_crank_nicolson_self_start_chain_reaches_full_history():
+    """CN's 3-rung self-start (Euler -> BDF2 -> full 3-snapshot CN) all converge in sequence, and by
+    the 3rd step (2 carried snapshots available) the target routes through the full formula."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    toy = ConstParticle(1.0)
+    stepper = _stepper(toy, LinearBath(toy, lam=0.5), scheme=CrankNicolson())
+    toy.set_logx(0.0)
+    toy.prepare(torch.zeros(1, 0).expand(8, -1))
+
+    r1 = stepper.run_step(0.0, 0.1)  # rung 1: no history -> implicit Euler
+    assert r1["converged"] and r1["err"] is None
+    r2 = stepper.run_step(0.1, 0.2, old_solutions=[r1["solution_carry"]], dlogx_prevs=[0.1])
+    assert r2["converged"] and r2["err"] is not None  # rung 2: BDF2-equivalent
+    r3 = stepper.run_step(
+        0.2,
+        0.3,
+        old_solutions=[r2["solution_carry"], r1["solution_carry"]],
+        dlogx_prevs=[0.1, 0.1],
+    )
+    assert r3["converged"] and r3["err"] is not None and math.isfinite(r3["err"])  # full history
+
+
+def test_error_norm_excludes_all_species_when_all_shape_frozen():
+    """When every species is shape-frozen (live_idx == [], NOT None), err must judge NO species
+    (trivially 0), not fall back to judging every species as if no mask were set at all -- which
+    would spuriously reject the step against `tol` on a residual the fit was never asked to control."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    g0, dlogx = 0.7, 0.1
+    toy = ConstParticle(g0)
+    stepper = _stepper(
+        toy,
+        MockBath(const=2.0, std=1e-6, kappa=5.0e3),
+        scheme=BDF2(),
+        shape_freeze_hk=100.0,
+        tol=1e-3,
+    )
+    toy.set_logx(0.0)
+    toy.prepare(torch.zeros(1, 0).expand(8, -1))
+
+    r1 = stepper.run_step(0.0, dlogx)  # self-start: no embedded error yet
+    assert stepper.tel.current_species("shape_frozen") == [True]
+    r2 = stepper.run_step(
+        dlogx, 2 * dlogx, old_solutions=[r1["solution_carry"]], dlogx_prevs=[dlogx]
+    )
+    assert stepper.tel.current_species("shape_frozen") == [True]
+    assert r2["err"] == pytest.approx(0.0)
+    assert r2["converged"]
 
 
 def _count_optimizer_steps(stepper):
@@ -551,87 +515,6 @@ def _count_optimizer_steps(stepper):
 
     stepper.optimizer.step = wrapped
     return calls
-
-
-def test_explicit_euler_is_first_order():
-    """Global-error Richardson check on g'=lambda*g: explicit Euler ~ O(h) (one collision + one GN
-    step per x-step, stage evaluated at the previous solution)."""
-    torch.set_default_dtype(torch.float64)
-    torch.manual_seed(0)
-    lam, T = 0.5, 0.4
-    exact = math.exp(lam * T)
-
-    def err(h):
-        return abs(_integrate_linear(ExplicitEuler(), lam, h, round(T / h)) - exact)
-
-    e1, e2 = err(0.1), err(0.05)
-    assert 1.7 < e1 / e2 < 2.4  # 1st order: error halves
-
-
-def test_ab2_is_second_order():
-    """Global-error Richardson check on g'=lambda*g: AB2 ~ O(h^2) (one explicit-Euler self-start step
-    aside, itself O(h^2) globally). Also strictly beats explicit Euler at equal step."""
-    torch.set_default_dtype(torch.float64)
-    torch.manual_seed(0)
-    lam, T = 0.5, 0.4
-    exact = math.exp(lam * T)
-
-    def err(scheme, h):
-        return abs(_integrate_linear(scheme, lam, h, round(T / h)) - exact)
-
-    eA1, eA2 = err(AdamsBashforth2(), 0.1), err(AdamsBashforth2(), 0.05)
-    eE1 = err(ExplicitEuler(), 0.1)
-    assert 3.3 < eA1 / eA2 < 4.7  # 2nd order: error quarters
-    assert eA1 < eE1  # AB2 strictly more accurate than 1st-order explicit Euler at the same step
-
-
-def test_ab2_self_start_node_carry_and_embedded_error():
-    """AB2 needs no boundary prime; it self-starts as explicit Euler (no embedded error, but carries the
-    fresh stage as its own old node), then exposes a finite err from step 2 using that carried s_{n-1}.
-    It keeps no previous-SOLUTION carry (unlike BDF2)."""
-    torch.set_default_dtype(torch.float64)
-    torch.manual_seed(0)
-    toy = ConstParticle(1.0)
-    stepper = _stepper(toy, LinearBath(toy, lam=0.5), scheme=AdamsBashforth2())
-    toy.set_logx(0.0)
-    toy.prepare(torch.zeros(1, 0).expand(8, -1))
-
-    assert stepper.prime_node(0.0) is None  # AB2 seeds its own old node from step 1's stage
-    r1 = stepper.run_step(0.0, 0.1)  # self-start (no s_{n-1}) -> explicit Euler
-    assert r1["converged"] and r1["err"] is None and r1["iters"] == 1
-    assert r1["node"] is not None and len(r1["node"]) == 1  # fresh stage carried forward
-    assert r1["solution_carry"] is None
-    r2 = stepper.run_step(0.1, 0.2, old_node=r1["node"], dlogx_prev=0.1)  # AB2 proper
-    assert r2["converged"] and r2["err"] is not None and math.isfinite(r2["err"])
-    assert r2["node"] is not None and r2["solution_carry"] is None
-
-
-def test_explicit_single_gn_step():
-    """The explicit path takes EXACTLY one GN step when there is drift, and ZERO on a noop (frozen
-    y/target/collision -> a 2nd GN iteration would get no new information)."""
-    torch.set_default_dtype(torch.float64)
-    torch.manual_seed(0)
-
-    # real drift -> healthy: one apply=True GN step
-    toy = ConstParticle(1.0)
-    s1 = _stepper(toy, LinearBath(toy, lam=0.5), scheme=ExplicitEuler())
-    toy.set_logx(0.0)
-    toy.prepare(torch.zeros(1, 0).expand(8, -1))
-    calls = _count_optimizer_steps(s1)
-    r1 = s1.run_step(0.0, 0.1)
-    assert r1["flag"] == "healthy" and r1["converged"]
-    assert calls == [True]  # exactly one GN step, and it applied
-
-    # zero drift -> noop: the optimizer is never called, theta unmoved
-    toy2 = ConstParticle(0.7)
-    s2 = _stepper(toy2, MockBath(const=0.0), scheme=ExplicitEuler())
-    toy2.set_logx(0.0)
-    toy2.prepare(torch.zeros(1, 0).expand(8, -1))
-    calls2 = _count_optimizer_steps(s2)
-    r2 = s2.run_step(0.0, 0.1)
-    assert r2["flag"] == "noop" and r2["converged"]
-    assert calls2 == []  # no GN step at all
-    assert toy2.theta.item() == pytest.approx(0.7, abs=1e-12)
 
 
 class _WeightP:  # minimal particle double exposing q = exp(log_prob) and g = fit_quantity
@@ -693,7 +576,7 @@ def test_natgrad_constants_batched():
 
 
 def _eta_particle(seed=0, Ns=64, is_boson=True, mass=2.0):
-    """A prepared massive LearnedParticle with the eta/scale channel live (learn_eta=True). It keeps
+    """A prepared massive LearnedParticle with the eta/scale channel live (supports_pins=True). It keeps
     the default g_measure="number", so the outer draw density (_sampling_density) is outer_log_prob
     at power=1 -- the density the pin tests below reference directly as `q`."""
     torch.manual_seed(seed)
@@ -904,7 +787,7 @@ def test_pin_batch_carries_deflate_directions():
         return _stepper(p, MockBath(const=0.0), **over)._eta_batch(rho_s, [y], [g_t], [w], [q])[0]
 
     num = batch(pin_number=True, pin_energy=False)
-    assert len(num) == 7 and tuple(num[4].shape) == (Ns, 1)  # number direction only
+    assert len(num) == 6 and tuple(num[4].shape) == (Ns, 1)  # number direction only
 
     both = batch(pin_number=True, pin_energy=True)
     assert tuple(both[4].shape) == (Ns, 2)  # number + energy directions
@@ -913,32 +796,10 @@ def test_pin_batch_carries_deflate_directions():
     assert off[4] is None  # trick off -> no deflation
 
 
-def test_checkpoint_decomposition_arithmetic_identity():
-    """dn/dE (exact quadrature) decompose exactly into gn_frac + pin_frac + budget, since all three are
-    normalized against the SAME fixed n_old/e_old denominator by construction."""
-    torch.set_default_dtype(torch.float64)
-    torch.manual_seed(0)
-    p, _ = _eta_particle(Ns=8)
-    s = _stepper(p, MockBath(const=0.3), pin_number=True, pin_energy=True)
-    p.set_logx(0.0)
-    p.prepare(torch.zeros(8, 0))
-
-    res = s.run_step(0.0, 0.05)
-    assert res["eta_diag"] is not None
-    assert res["budget_n"] is not None and res["budget_E"] is not None
-    ed = res["eta_diag"]
-    assert res["dn"][0] == pytest.approx(
-        ed["gn_n"][0] + ed["pin_n"][0] + res["budget_n"][0], abs=1e-9
-    )
-    assert res["dE"][0] == pytest.approx(
-        ed["gn_E"][0] + ed["pin_E"][0] + res["budget_E"][0], abs=1e-9
-    )
-
-
-def test_shadow_diagnostics_populated_when_pin_off():
-    """With both pin_number and pin_energy off, no pin ever applies (pin_n/pin_E stay 0, theta is
-    never touched by _pin_number/_pin_energy), but the gn checkpoint + eta_diag telemetry is still
-    computed every step, and budget_n/budget_E == dn - gn (pin contributes 0) rather than None."""
+def test_pin_load_and_solve_motion_recorded_when_pin_off():
+    """With both pin_number and pin_energy off, no pin ever applies (pin motion stays 0, theta is
+    never touched by _pin_number/_pin_energy), but the gn checkpoint + pin-load telemetry is still
+    computed every step: solve_mot is finite, pin_n/pin_E are 0, and pin_load_n/E are finite."""
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     p, _ = _eta_particle(Ns=8)
@@ -946,41 +807,19 @@ def test_shadow_diagnostics_populated_when_pin_off():
     p.set_logx(0.0)
     p.prepare(torch.zeros(8, 0))
 
-    res = s.run_step(0.0, 0.05)
-    eta = res["eta_diag"]
-    assert eta is not None
-    assert eta["pin_n"] == [0.0] and eta["pin_E"] == [0.0]
-    assert math.isfinite(eta["res_n"]) and math.isfinite(eta["res_E"])
-    assert math.isfinite(eta["pin_frac"]) and math.isfinite(eta["pin_frac_E"])
-    assert res["budget_n"] is not None and res["budget_E"] is not None
-    assert res["budget_n"][0] == pytest.approx(res["dn"][0] - eta["gn_n"][0], abs=1e-9)
-    assert res["budget_E"][0] == pytest.approx(res["dE"][0] - eta["gn_E"][0], abs=1e-9)
-    # _pin_number/_pin_energy are gated on the individual pin_number/pin_energy bools (not the
-    # _pin_on OR), so with both off they never run -- pin_shift_n/E stay 0 and skipped stays False.
-    assert eta["pin_shift_n"] == 0.0 and eta["pin_shift_E"] == 0.0
-    assert eta["skipped"] is False
+    s.run_step(0.0, 0.05)
+    tel = s.tel
+    assert tel.current_species("pin_n") == [0.0] and tel.current_species("pin_E") == [0.0]
+    assert math.isfinite(tel.current_species("solve_mot_n")[0])
+    assert math.isfinite(tel.current("pin_load_n")) and math.isfinite(tel.current("pin_load_E"))
+    # _pin_number/_pin_energy gate on the individual bools (not the _pin_on OR), so with both off
+    # they never run -- the applied corr/reweight shifts stay 0 and no pin-skip fires.
+    assert s._eta_dcorr[0] == 0.0 and s._eta_dbeta[0] == 0.0
+    assert s._eta_skipped[0] is False
 
 
-def test_history_gn_pin_only_on_pin_iterations():
-    """Per-iteration history: the final (accepting/rejecting) Picard iteration never runs the
-    pin solve -> its gn_n/pin_n are None; any prior iteration (which by construction still had
-    flag=None) DOES run it -> non-None."""
-    torch.set_default_dtype(torch.float64)
-    torch.manual_seed(0)
-    p, _ = _eta_particle(Ns=8)
-    s = _stepper(p, SplitBath(a=1.0, std=1e-2), pin_number=True, pin_energy=True, patience=3)
-    p.set_logx(0.0)
-    p.prepare(torch.zeros(8, 0))
-
-    res = s.run_step(0.0, 0.1)
-    hist = res["history"]
-    assert res["iters"] >= 2
-    assert hist[-1]["gn_n"] is None and hist[-1]["pin_n"] is None
-    assert any(e["gn_n"] is not None for e in hist[:-1])
-
-
-def test_gn_pin_zero_for_species_without_learn_eta():
-    """A species with no eta/scale channel (learn_eta False, e.g. a plain ConstParticle) never
+def test_gn_pin_zero_for_species_without_supports_pins():
+    """A species with no eta/scale channel (supports_pins False, e.g. a plain ConstParticle) never
     participates in the checkpoint decomposition -- its gn_n/pin_n stay exactly 0.0."""
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
@@ -993,7 +832,7 @@ def test_gn_pin_zero_for_species_without_learn_eta():
         p.prepare(torch.zeros(8, 0))
 
     s.run_step(0.0, 0.05)
-    assert s._gn_n[0] == 0.0 and s._pin_n[0] == 0.0  # species 0 (ConstParticle): no learn_eta
+    assert s._gn_n[0] == 0.0 and s._pin_n[0] == 0.0  # species 0 (ConstParticle): no supports_pins
 
 
 def test_error_norm_is_max_over_species_not_pooled():
@@ -1022,8 +861,8 @@ def test_error_norm_is_max_over_species_not_pooled():
 def test_reduced_chi2_worst_species_and_noisefree_residual():
     """Worst-species mc-floor exit: the joint reduced chi^2 is the MAX over species. A noise-free
     species (std ~ 0) has no MC floor to divide by, so its convergence is judged by the FIT RESIDUAL
-    vs sc = atol + rtol|g|: ~0 when the fit already matches the target (does not block), but LARGE for
-    an unsolved warm start (must NOT read as converged)."""
+    vs sc = noisefree_atol + noisefree_rtol|g|: ~0 when the fit already matches the target (does not
+    block), but LARGE for an unsolved warm start (must NOT read as converged)."""
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     a, b = ConstParticle(0.7), ConstParticle(0.7)
@@ -1049,111 +888,25 @@ def test_reduced_chi2_worst_species_and_noisefree_residual():
     # the step keeps solving to the SOLVER floor instead of accepting a frozen moment at the rtol scale.
     g_unsolved = [0.7 * torch.ones(Ns), (0.7 + 0.35) * torch.ones(Ns)]
     by2 = stepper._reduced_chi2_by_species(rho_s, ys, g_unsolved, stds)
-    sc = stepper.atol + stepper._NOISEFREE_RTOL * (0.7 + 0.35)  # tight: solver floor, not rtol
+    sc = stepper.noisefree_atol + stepper.noisefree_rtol * (
+        0.7 + 0.35
+    )  # tight: solver floor, not rtol
     assert by2[1] == pytest.approx((0.35 / sc) ** 2, rel=1e-9)
     assert by2[1] > stepper.chi2_acc  # not at the floor -> the mc-floor exit will NOT accept yet
 
 
-def test_per_species_drift_z_no_cross_species_cancellation():
-    """Per-species noop discriminant: two species with opposite-sign systematic drift are each
-    individually significant, so the step is NOT a noop. A species-POOLED drift-z would cancel the
-    two means to ~0 and spuriously skip a step both species are genuinely evolving."""
-    torch.set_default_dtype(torch.float64)
-    stepper = _stepper(
-        [ConstParticle(0.7), ConstParticle(0.7)], MockBath(const=[0.0, 0.0]), snr_min=1.0
-    )
-    N = 400
-    up = Step(step_term=+0.1 * torch.ones(N), std=torch.ones(N), c_over_h=torch.zeros(N))
-    down = Step(step_term=-0.1 * torch.ones(N), std=torch.ones(N), c_over_h=torch.zeros(N))
-    by = stepper._integrated_drift_z_by_species([up, down])
-    assert by[0] == pytest.approx(0.1 * math.sqrt(N), rel=1e-6)  # each species significant
-    assert by[1] == pytest.approx(0.1 * math.sqrt(N), rel=1e-6)
-    assert min(by) > 1.0  # neither species is sub-resolution -> not a joint noop
-    # a pooled mean across species cancels to ~0 (spurious noop):
-    pooled_mean = torch.cat([up.step_term, down.step_term]).mean().abs()
-    assert pooled_mean < 1e-9
-
-
-def test_snr_is_min_over_species():
-    """Reported SNR = the LEAST-resolved species (slowest horse). One well-resolved species does not
-    lift a co-marched sub-resolution species out of the noop region."""
+def test_snr_by_species_is_per_species():
+    """The per-species SNR diagnostic (|C/H|/std) resolves each species independently -- one
+    well-resolved species does not lift a co-marched sub-resolution species' reported value; the
+    recorded curve keeps both so the least-resolved species is visible."""
     torch.set_default_dtype(torch.float64)
     stepper = _stepper([ConstParticle(0.7), ConstParticle(0.7)], MockBath(const=[0.0, 0.0]))
     N = 64
     loud = Step(step_term=5.0 * torch.ones(N), std=torch.ones(N), c_over_h=torch.zeros(N))
     quiet = Step(step_term=0.01 * torch.ones(N), std=torch.ones(N), c_over_h=torch.zeros(N))
     by = stepper._snr_by_species([loud, quiet])
-    assert stepper._snr([loud, quiet]) == pytest.approx(min(by), rel=1e-12)
-    assert stepper._snr([loud, quiet]) < 0.1  # driven by the quiet species
-
-
-# -- outer-batch accumulation (accumulate_batchsize) -------------------------------------------
-
-
-@pytest.mark.parametrize("nbatch", [1, 3, 4])
-def test_accumulate_batchsize_concatenates_to_k_Ns(nbatch):
-    """Each committed step draws `accumulate_batchsize` independent outer batches, runs the collision
-    on each at B=Ns (fixed inner-MC memory), and concatenates them into ONE (nbatch*Ns) GN solve."""
-    Ns = 8
-    toy = ConstParticle(1.0)
-    bath = CountingBath(const=1.0, std=1e-3)  # high SNR -> not a noop, so the GN step actually runs
-    s = _stepper(
-        toy, bath, scheme=ExplicitEuler(), batchsize=Ns, accumulate_batchsize=nbatch, nsamples=4
-    )
-
-    captured = {}
-    real_step = s.optimizer.step
-
-    def spy(closure, **kw):
-        batch = closure()
-        captured["rho_len"] = batch[0][0].shape[0]  # item = (rho, y, target, weights, ...)
-        captured["y_len"] = batch[0][1].reshape(-1).shape[0]
-        return real_step(lambda: batch, **kw)
-
-    s.optimizer.step = spy
-    toy.set_logx(0.0)
-    toy.prepare(torch.zeros(1, 0).expand(Ns, -1))
-    res = s.run_step(0.0, 0.1)
-
-    assert res["converged"] and res["flag"] == "healthy"
-    assert bath.calls == nbatch  # one collision per chunk (single species, explicit = one stage)
-    assert bath.ylens == [Ns] * nbatch  # every chunk collided at B=Ns
-    assert captured["y_len"] == nbatch * Ns  # the fit batch is the concatenation
-    assert captured["rho_len"] == nbatch * Ns  # rho widened to match (prepared at nbatch*Ns)
-
-
-def test_accumulate_batchsize_is_unbiased_and_cuts_variance_on_heavy_tail():
-    """Guards against a one-signed leak from discarding heavy-tail draws: the committed abundance move
-    is the batch mean of a heavy-tailed per-sample flux. Concatenating `accumulate_batchsize`
-    independent outer batches must leave its EXPECTATION unchanged (unbiased -- the same
-    importance-sampling estimator, just more samples) while cutting its VARIANCE ~1/nbatch."""
-
-    def committed_dn(nbatch, seed):
-        torch.manual_seed(seed)
-        toy = ConstParticle(1.0)
-        s = _stepper(
-            toy,
-            HeavyTailBath(scale=0.3),
-            scheme=ExplicitEuler(),
-            batchsize=8,
-            accumulate_batchsize=nbatch,
-        )
-        toy.set_logx(0.0)
-        toy.prepare(torch.zeros(1, 0).expand(8, -1))
-        return s.run_step(0.0, 0.1)["dn"][0]
-
-    M = 80
-    d1 = [committed_dn(1, k) for k in range(M)]
-    d4 = [committed_dn(4, k) for k in range(1000, 1000 + M)]
-    m1, v1 = sum(d1) / M, sum((d - sum(d1) / M) ** 2 for d in d1) / M
-    m4, v4 = sum(d4) / M, sum((d - sum(d4) / M) ** 2 for d in d4) / M
-
-    # unbiased: the heavy tail is symmetric (mean 0), so both estimates sit within a few standard
-    # errors of 0 and of each other -- pooling did NOT shift the mean.
-    assert abs(m1) < 4 * math.sqrt(v1 / M)
-    assert abs(m4) < 4 * math.sqrt(v4 / M)
-    # variance reduced substantially (ideal 1/pool = 1/4); loose bound absorbs the finite-M scatter.
-    assert v4 < 0.5 * v1
+    assert by[0] == pytest.approx(5.0, rel=1e-9)  # loud species
+    assert min(by) < 0.1  # driven by the quiet species
 
 
 def test_low_ess_warns_once_to_raise_batchsize(caplog):
@@ -1162,7 +915,7 @@ def test_low_ess_warns_once_to_raise_batchsize(caplog):
     import logging
 
     toy = ConstParticle(1.0)
-    s = _stepper(toy, MockBath(const=1.0), scheme=ExplicitEuler(), batchsize=100)
+    s = _stepper(toy, MockBath(const=1.0), scheme=ImplicitEuler(), batchsize=100)
 
     with caplog.at_level(logging.WARNING, logger="beans.ode.stepper"):
         s._warn_low_ess([3.0, 80.0])  # min 3 << 0.1*100 -> warns
@@ -1172,7 +925,7 @@ def test_low_ess_warns_once_to_raise_batchsize(caplog):
     assert "batchsize" in warnings[0].message
 
     caplog.clear()
-    s2 = _stepper(toy, MockBath(const=1.0), scheme=ExplicitEuler(), batchsize=100)
+    s2 = _stepper(toy, MockBath(const=1.0), scheme=ImplicitEuler(), batchsize=100)
     with caplog.at_level(logging.WARNING, logger="beans.ode.stepper"):
         s2._warn_low_ess([50.0, 90.0])  # all >= 0.1*100 -> healthy, no warning
     assert not [r for r in caplog.records if "ESS" in r.message]

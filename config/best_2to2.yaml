@@ -22,7 +22,6 @@ bath:
 
 training:
  batchsize: 2000          # Ns outer samples; raising it lifts ESS on the heavy-tailed 2->2 flux and cuts the seed-fragile energy leak (unbiased)
- accumulate_batchsize: 1      # single outer draw; fit/GN isn't memory-bound here, so widen batchsize directly instead of chunking
  validate_interval: 25
  es_patience: 8
  es_min_delta: 3e-2

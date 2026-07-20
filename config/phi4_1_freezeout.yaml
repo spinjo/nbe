@@ -33,7 +33,6 @@ picard:
  max_iters: 25
  patience: 5             # let each implicit step reach its fixed point before accepting
  eta_plateau: 0.03
- snr_min: 1.0
 
 evaluation:
  nsamples: 250           # lighter collision budget for the per-x |C/H| diagnostic walk

@@ -17,7 +17,8 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
     ``natgrad_constants(rho)``; theta is its requires_grad ``named_parameters()``. Each step builds a
     ``PerSampleJacobian``, forms the update direction, and applies it to the live parameters.
 
-    direction "gauss_newton"|"gradient"; step_control "none"|"line_search"|"norm_constraint" (caps
+    The update direction is the ``solver``'s (Gauss-Newton for the spectral solvers, plain gradient
+    for ``GradientSolver``); step_control "none"|"line_search"|"norm_constraint" (caps
     ||J.dtheta||^2 at norm_constraint_C).
     """
 
@@ -30,7 +31,6 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         self,
         particles,
         *,
-        direction="gauss_newton",
         solver=None,
         lr=1.0,
         chunk_size=None,
@@ -53,9 +53,6 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         self._numel = [
             sum(sh.numel() for sh in shapes) for shapes in self._shapes
         ]  # Np per particle
-        if direction not in ("gauss_newton", "gradient"):
-            raise ValueError(f"unknown direction {direction!r}")
-        self.direction = direction
         self.chunk_size = chunk_size
         self.max_backtracks = max_backtracks
         self.solver = solver or GramEighSolver()
@@ -107,18 +104,12 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         )
 
     @torch.no_grad()
-    def _direction(self, i, op, r, weights, deflate=None, w_grad=None):
+    def _direction(self, i, op, r, weights, deflate=None):
         """Update direction (theta-pytree) plus step-control diagnostics. deflate (Ns,) or (Ns, k):
         W-metric directions Schur-eliminated from the GN solve (the pinned coordinates; see
-        solvers). w_grad: optional separate residual (gradient) weighting; None -> use `weights`."""
+        solvers)."""
         extra = dict.fromkeys(self._STEP_CONTROL_KEYS)
-        if self.direction == "gradient":
-            wr = r if weights is None else (weights if w_grad is None else w_grad) * r
-            return op.rmatvec(-wr), extra
-
-        self.solver.factorize(
-            op, r, weights=weights, chunk_size=self.chunk_size, deflate=deflate, w_grad=w_grad
-        )
+        self.solver.factorize(op, r, weights=weights, chunk_size=self.chunk_size, deflate=deflate)
         delta_flat = self.solver.apply_pinv(self.solver.rhs)
 
         if self.step_control == "norm_constraint":
@@ -133,7 +124,7 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
     def step(self, closure, apply=True, frozen=None):
         """One optimization step over all particles.
 
-        closure: zero-arg, returns per-particle ``(rho, y, target, weights[, deflate, w_grad, w_fn])``
+        closure: zero-arg, returns per-particle ``(rho, y, target, weights[, deflate, w_fn])``
         (see optional-item comments below). Called once; the line search only re-evaluates the loss.
         apply=False reports diagnostics without moving theta (step_scale is None).
         frozen: optional per-particle bool list; a frozen particle is left untouched and reports None
@@ -151,21 +142,15 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
                 continue
             rho, y, target, weights = item[:4]
             deflate = item[4] if len(item) > 4 else None
-            # optional 6th element: separate gradient/objective weighting; None -> share `weights`.
-            w_grad = item[5] if len(item) > 5 else None
-            w_obj = weights if w_grad is None else w_grad
-            # optional 7th element: fresh-weight closure w_fn(values) -> weights, re-evaluated by the
+            w_obj = weights
+            # optional 6th element: fresh-weight closure w_fn(values) -> weights, re-evaluated by the
             # line search at each candidate; None -> line search compares under the frozen w_obj.
-            w_fn = item[6] if len(item) > 6 else None
+            w_fn = item[5] if len(item) > 5 else None
             op = self._build_op(i, rho, y)
-            p_hat = (
-                op.values()
-                if self.direction == "gradient"
-                else op.value_and_jac(self.chunk_size)[0]
-            )
+            p_hat = op.value_and_jac(self.chunk_size)[0]
             r = p_hat - target
             pre = self._half_weighted_sq(r, w_obj if w_fn is None else w_fn(p_hat)).item()
-            dtheta, extra = self._direction(i, op, r, weights, deflate, w_grad=w_grad)
+            dtheta, extra = self._direction(i, op, r, weights, deflate)
             if not apply:  # diagnostics-only: leave theta as-is
                 step_scale = None
             elif self.step_control == "line_search":

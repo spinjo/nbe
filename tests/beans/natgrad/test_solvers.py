@@ -37,13 +37,13 @@ def test_rank_deficient_finite_and_diagnostics(solver, dense_op):
 @pytest.mark.parametrize(
     "solver",
     [
-        AssembledSVDSolver(rtol_smooth=1e-6),
-        GramEighSolver(rcond=1e-12, rtol_smooth=1e-6),
-        NaiveEighSolver(rcond=1e-12, rtol_smooth=1e-6),
+        AssembledSVDSolver(),
+        GramEighSolver(rcond=1e-12),
+        NaiveEighSolver(rcond=1e-12),
     ],
 )
-def test_smooth_filter_zero_spectrum_stays_finite(solver, dense_op):
-    """An all-zero J: the soft filter returns a finite zero step, not a 0/0 NaN"""
+def test_zero_spectrum_stays_finite(solver, dense_op):
+    """An all-zero J: the emax clamp returns a finite zero step, not a 0/0 NaN"""
     dtheta = solver.solve(dense_op(torch.zeros(5, 3)), torch.randn(5))
     assert torch.isfinite(dtheta).all()
     torch.testing.assert_close(dtheta, torch.zeros(3))
@@ -121,32 +121,6 @@ def test_weighting_applied_once(solver, dense_op):
     torch.testing.assert_close(weighted, prescaled, atol=1e-8, rtol=1e-7)
 
 
-@pytest.mark.parametrize("solver", _solvers())
-def test_w_grad_none_is_identical(solver, dense_op):
-    """w_grad=None (metric and gradient share `weights`) is byte-identical to omitting it."""
-    torch.manual_seed(3)
-    J, r, w = torch.randn(9, 4), torch.randn(9), torch.rand(9) + 0.5
-    base = solver.solve(dense_op(J), r, weights=w)
-    same = solver.solve(dense_op(J), r, weights=w, w_grad=w)  # explicit w_grad == metric weights
-    torch.testing.assert_close(base, same, atol=0, rtol=0)
-
-
-@pytest.mark.parametrize("solver", _solvers())
-def test_w_grad_split_solves_metric_gradient_normal_equations(solver, dense_op):
-    """Full-rank J: solving with metric `weights` and residual `w_grad` gives dtheta satisfying the
-    split normal equations (J^T diag(weights) J) dtheta = -J^T diag(w_grad) r -- a generic capability
-    to condition on one metric while taking the gradient under another weighting."""
-    torch.manual_seed(4)
-    J = torch.randn(10, 4)
-    r = torch.randn(10)
-    w = torch.rand(10) + 0.5  # metric
-    wg = torch.rand(10) + 0.5  # gradient weighting, independent of w
-    dtheta = solver.solve(dense_op(J), r, weights=w, w_grad=wg)
-    lhs = J.T @ (w * (J @ dtheta))
-    rhs = -(J.T @ (wg * r))
-    torch.testing.assert_close(lhs, rhs, atol=1e-7, rtol=0)
-
-
 def _damped_solvers(rcond, diag_shift):
     return [
         AssembledSVDSolver(rcond=rcond, diag_shift=diag_shift),
@@ -209,18 +183,6 @@ def test_truncated_default_full_rank_matches_assembled(dense_op):
     full = AssembledSVDSolver().solve(dense_op(J), r)
     trunc = TruncatedSVDSolver().solve(dense_op(J), r)
     torch.testing.assert_close(trunc, full, atol=1e-7, rtol=1e-7)
-
-
-def test_naive_eps1_damped_normal_equations(dense_op):
-    """eps1 is a scale-invariant LM shift: (J^T J + eps1*diag(J^T J)) dtheta = -J^T r"""
-    torch.manual_seed(0)
-    J = torch.randn(10, 4)
-    r = torch.randn(10)
-    dtheta = NaiveEighSolver(rcond=0.0, eps1=1e-2).solve(dense_op(J), r)
-    S = J.T @ J
-    torch.testing.assert_close(
-        (S + torch.diag(1e-2 * S.diagonal())) @ dtheta, -(J.T @ r), atol=1e-7, rtol=1e-7
-    )
 
 
 @pytest.mark.parametrize("solver", _solvers())

@@ -7,10 +7,9 @@ import matplotlib
 matplotlib.use("Agg")
 
 from matplotlib.backends.backend_pdf import PdfPages
-from omegaconf import OmegaConf
 
+from beans.telemetry import Telemetry
 from experiments.distribution_plots import plot_three_panel
-from experiments.stepping_plots import plot_stepping
 from experiments.xdependence_plots import plot_xdependence
 
 
@@ -88,41 +87,64 @@ def test_three_panel_single_and_multi(tmp_path):
         assert file.get_pagecount() == 2
 
 
-def _step(t, fres, converged, **kw):
-    return {
-        "t": t,
-        "dt": 1.0,
-        "fres": fres,
-        "converged": converged,
-        "iters": 3,
-        "retries_shrink": 0,
-        "retries_resample": 0,
-        "flag": "healthy",
-        "reason": None,
-        "n_over_n0": 1.0,
-        "e_over_e0": 1.0,
-        **kw,
-    }
+def _make_telemetry(n_slots=4):
+    tel = Telemetry(1, clock_label="t", log_clock=False)
+    for i in range(n_slots):
+        tel.begin_step()
+        tel.rec("n_over_n0", 1.0 - 1e-3 * i)
+        tel.rec("e_over_e0", 1.0 - 2e-3 * i)
+        tel.rec("dt", 1.0)
+        tel.rec("fres", 2.0 if i != 1 else 5.0)
+        tel.rec("err", 0.5)
+        tel.rec("iters", 3)
+        tel.rec("cfl", 1e-2)
+        tel.rec("wall_dt", 0.1)
+        tel.rec("flag", "healthy")
+        tel.rec("reason", "mc-floor")
+        tel.rec("converged", i != 1)  # slot 1 not converged -> red-cross overlay
+        tel.rec("rate_n", 1e-4)
+        tel.rec("shadow_n", 1.1e-4)
+        tel.rec("jack_n", 1e-9)
+        tel.rec("select_bias_n", 0.0)
+        tel.rec("select_bias_E", 0.0)
+        tel.rec("pin_load_n", 0.1)
+        tel.rec("pin_load_E", 0.2)
+        tel.rec("n_retry_shrink", 0)
+        tel.rec("n_retry_resample", 0)
+        tel.rec("held", False)
+        tel.rec_species("ess", [3.0])
+        tel.rec_species("tail_k", [0.3])
+        tel.rec_species("snr", [2.0])
+        tel.rec_species("max_share", [0.2])
+        tel.rec_species("drift_n", [-1e-3])
+        tel.rec_species("drift_E", [-2e-3])
+        tel.rec_species("solve_mot_n", [1e-3])
+        tel.rec_species("pin_n", [1e-4])
+        tel.rec_species("hkappa", [50.0])
+        for k in range(3):
+            tel.rec_iter("fres", 1.0 / (k + 1))
+            tel.rec_iter("cond", 10.0 * (k + 1))
+            tel.rec_iter("step_scale", 1.0)
+        tel.end_step(float(i + 1))
+    return tel
 
 
-def test_stepping_fres_page_with_not_converged_crosses(tmp_path):
-    """plot_stepping renders a march with a converged=False step (the red-cross overlay) without
-    error; the fres page exists among the produced pages."""
-    cfg = OmegaConf.create(
-        {"evolution": {"cfl_guard": None, "step_control": "fixed"}, "picard": {"snr_min": 1.0}}
-    )
-    steps = [_step(1.0, 2.0, True), _step(2.0, 5.0, False), _step(3.0, 1.0, True)]
+def test_stepping_pages_render_with_not_converged_crosses(tmp_path):
+    """Telemetry.plot renders a march with a converged=False step (the red-cross overlay) without
+    error, producing the one-quantity-per-page list of plots."""
+    tel = _make_telemetry()
     out = tmp_path / "stepping.pdf"
     with PdfPages(out) as file:
-        plot_stepping(
-            file,
-            [steps],
-            clock_label="t",
-            log_clock=False,
-            cfg=cfg,
-            n_conserved=False,  # exercises the number-changing label branches too
-            e_conserved=True,
-        )
-        # conservation n/n0 + e/e0, dt, iters, retries, flag timeline, fres = 7 pages minimum
+        tel.plot(file, refs={"batchsize": 100, "pi_tol": 1.0})
+        # one standalone plot per quantity across all classes -> many pages
         assert file.get_pagecount() >= 7
     assert out.stat().st_size > 0
+
+
+def test_telemetry_npz_written_and_reloadable(tmp_path):
+    tel = _make_telemetry()
+    path = tmp_path / "run.npz"
+    tel.save_npz(str(path))
+    back = Telemetry.load_npz(str(path))
+    assert back.n_steps() == tel.n_steps()
+    assert back.get("fres") == tel.get("fres")

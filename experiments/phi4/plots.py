@@ -8,14 +8,14 @@ from matplotlib.backends.backend_pdf import PdfPages
 
 from experiments.distribution_plots import YREF, iter_setpoints, plot_three_panel, setpoint_tag
 from experiments.plots import plot_training_metric
-from experiments.stepping_plots import plot_stepping
+from experiments.utils import stepping_refs
 from experiments.xdependence_plots import plot_xdependence
 
 
 def plotter(cfg, plot_path, plot_dict):
     if cfg.train and plot_dict.get("train_loss"):
         _plot_pretraining(plot_path, plot_dict)
-    if any(plot_dict.get("march_history") or []) or plot_dict.get("march_steps"):
+    if plot_dict.get("telemetry") is not None:
         _plot_stepping(cfg, plot_path, plot_dict)
     if plot_dict.get("setpoints"):
         _plot_setpoints(plot_path, plot_dict)
@@ -41,29 +41,14 @@ def _plot_pretraining(plot_path, plot_dict):
                 plot_training_metric(file=file, metrics=[vals], metric_label=key, labels=[key])
 
 
-# --- stepping: per-ODE-step diagnostics (shared with best/phi4_n, see experiments/stepping_plots.py)
+# --- stepping: per-ODE-step diagnostics via Telemetry.plot (also persists run.npz) ---------------
 
 
 def _plot_stepping(cfg, plot_path, plot_dict):
-    steps = plot_dict.get("march_steps") or []
-    multi = plot_dict.get("multi", False)
-    steps_per_species = steps if multi else [steps]
-    # processes="all" moves number/energy between species, so per-species n/n0, e/e0 are physics,
-    # not a solver-error meter, there.
-    species_changing = multi and cfg.model.processes == "all"
+    tel = plot_dict["telemetry"]
+    tel.save_npz(f"{plot_path}/run.npz")
     with PdfPages(f"{plot_path}/stepping.pdf") as file:
-        plot_stepping(
-            file,
-            steps_per_species,
-            clock_label=r"$x$ (freeze-out clock)",
-            log_clock=True,
-            cfg=cfg,
-            totals=plot_dict.get("march_totals"),
-            march_history=plot_dict.get("march_history"),
-            monitor_history=plot_dict.get("monitor_history"),
-            n_conserved=not species_changing,
-            e_conserved=not species_changing,
-        )
+        tel.plot(file, refs=stepping_refs(cfg))
 
 
 # --- setpoint distributions ------------------------------------------------------------------------

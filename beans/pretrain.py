@@ -11,7 +11,7 @@ def equilibrium_pretrain_closure(particles, rho0, batchsize):
         batch = []
         for p in particles:
             p.prepare(rho0)
-            power = p.e_power
+            power = p.g_power
             y, _ = p.sample(batchsize) if power == 0 else p.sample_outer(batchsize, power=power)
             y = y.squeeze(0).detach()  # (Ns,)
             rho = rho0.expand(y.shape[0], -1)

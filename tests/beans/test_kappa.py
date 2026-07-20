@@ -51,7 +51,10 @@ def test_kappa_affine_identity_boson():
     torch.set_default_dtype(torch.float64)
     ns, nsamples, seed = 6, 400, 12345
 
-    pA, pB = _boson(), _boson()  # distinct objects: perturbing A leaves B (the sampled legs) untouched
+    pA, pB = (
+        _boson(),
+        _boson(),
+    )  # distinct objects: perturbing A leaves B (the sampled legs) untouched
     bath = _AsymBath([pA, pB])
     rho = torch.zeros(ns, pA.num_rho)
     for p in (pA, pB):
@@ -131,10 +134,12 @@ def test_scheme_kappa_none_is_plain():
     N, h = 4, 0.1
     g_minus = torch.linspace(1.0, 2.0, N)
     live = _MockStep(torch.full((N,), 0.3), torch.full((N,), 0.05))
-    old = _MockStep(torch.full((N,), 0.2), torch.full((N,), 0.04))
     for sch, kw in [
         (ImplicitEuler(), {}),
-        (CrankNicolson(), dict(old=old)),
+        (
+            CrankNicolson(),
+            dict(g_minus2=g_minus - 0.1, dlogx_prev=h, g_minus3=g_minus - 0.2, dlogx_prev2=h),
+        ),
         (BDF2(), dict(g_minus2=g_minus - 0.1, dlogx_prev=h)),
     ]:
         plain = sch.build(g_minus, live, dlogx=h, **kw)

@@ -7,18 +7,20 @@
 # box (H=0) reuses the same fields verbatim with dlogx meaning dt.
 evolution:
  dlogx: 0.2               # initial step; pi adapts it between dlogx_min and dlogx_max
- integrator: bdf2         # implicit: crank_nicolson (2nd, A-stable) | implicit_euler (1st, L-stable) | bdf2 (2nd, L-stable); explicit: explicit_euler (1st) | ab2 (2nd). Pins need implicit (explicit spikes/leaks number).
- step_control: pi         # pi (embedded-error adaptive; needs crank_nicolson, bdf2 or ab2) | fixed
+ integrator: bdf2         # crank_nicolson (2nd, solution-history, A(79deg)-stable, damped at stiff infinity, C*=1/6) | implicit_euler (1st, L-stable) | bdf2 (2nd, L-stable).
+ step_control: pi         # pi (embedded-error adaptive; needs crank_nicolson or bdf2) | fixed
  dlogx_min: 0.02          # dlogx floor (also the reject-and-retry floor)
  dlogx_max: 0.075         # dlogx ceiling
  shrink: 0.5              # retry: shrink dlogx on a rejected step (pi only; inert under fixed)
  max_retries: 4           # retry: max reject-and-retry attempts per step
  max_holds: 5             # consecutive held (rolled-back) slots before the march hard-fails
- cfl_guard: null          # reject a step whose Fisher-Rao length (relative move of g=y^2*f) exceeds this -> retry smaller. null -> off
+ cfl_guard: 0.5           # reject a step whose Fisher-Rao length (relative move of g=y^2*f) exceeds this -> retry smaller (also the blow-up backstop). null -> off; experiments tighten it (best 0.05, phi4 0.03)
  error_norm:              # local-error scale sc = atol + rtol*|g| + c_mc*sigma_MC; also the reported fres
   atol: 1e-6             # absolute tolerance band for the per-step local error in g=y^2*f
   rtol: 1e-3             # relative tolerance band (vs |g|) -- the physical accuracy knob
   c_mc: 2.0             # noise-interlock factor: folds c_mc*sigma_e into the error scale
+  noisefree_atol: 1e-12 # convergence scale for a noise-free species (std~0, e.g. neff EM): sc = noisefree_atol + noisefree_rtol*|g|
+  noisefree_rtol: 1e-10 # kept off atol/rtol so a noise-free GN solve converges to ~machine each step instead of stalling at ~atol
  pi:                      # embedded-error controller (used only when step_control=pi)
   tol: 1.0               # normalized WRMS accept threshold (physical tol set by error_norm.rtol)
   beta: 0.9              # safety factor
@@ -37,10 +39,9 @@ picard:
  patience: 3             # iters without progress -> accept (healthy) at the expressivity-floor plateau
  div_factor: 5.0         # reject (stall) when redchi2 grows past this x its start -> dlogx too large
  div_fres: 1.0           # reject (stall) when fres grows past this x its start
- snr_min: 1.0            # advisory: median |C/H|/std below which drift is sub-resolution
  n_tol: null             # accept once abundance stops moving between Picard iterates (implicit only); null -> use redchi2 criteria above
  use_patankar: true      # false -> plain Picard instead of the semi-implicit (Patankar) solve
- hk_freeze: 100.0        # above this h*kappa: hold shape, move only the (T, mu) pins, drop species flux from the EM sink. null/0 -> off. safe range 100-200, cliff at 250
+ shape_freeze_hk: 100.0        # above this h*kappa: hold shape, move only the (T, mu) pins, drop species flux from the EM sink. null/0 -> off. safe range 100-200, cliff at 250
 
 # collision step term y^2*(C/H)
 collision:
@@ -66,11 +67,7 @@ collision:
     diag_shift: 1e-5
     rcond: null
 
-# conservation telemetry: species-0 + joint cross-species invariant fluxes (see beans/ode/monitor.py)
-telemetry:
- enabled: true
- stride: 0                # >0: run the strided richardson/shadow probes every Nth step (extra forward)
- log_stride: 50           # >0: print a periodic conservation audit line every Nth committed step
+# Telemetry (per-step / per-Picard metric curves -> stepping.pdf + run.npz) is always on (beans/telemetry.py).
 
 # pretrain quality gate at x0: the march preserves the boundary condition, so refuse a bad IC fit
 pretrain:

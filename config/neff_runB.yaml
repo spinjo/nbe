@@ -16,8 +16,10 @@ model:
 # precision meter: a small FIXED dlogx from a deep start. Variable-step bdf2 evaluates its source only
 # at the new endpoint -> a +T_EM overshoot bias that fakes the meter. Override step_control=pi to stride.
 evolution:
- logx_min: -4.605            # x0 = 1e-2 (2012.02726 / FortEPiaNO x_in=0.01, T_phys ~ 51 MeV); the deeply
-                            # coupled neutrino is frozen on its equilibrium IC, capturing ~all e+- entropy
+ logx_min: -7.0             # x0 = 9.1e-4, deeper than FortEPiaNO's x_in=0.01: at larger x0 the electron
+                            # isn't yet fully relativistic, biasing the T_EM asymptote low; the finite-x0
+                            # IC error scales x0^2, so logx_min=-7 makes it negligible for ~240 extra cheap
+                            # deep-relativistic steps.
  logx_max: 5.0               # x ~ 148; T_EM/T0 asymptotic by logx~4.4
  step_control: fixed
  dlogx: 0.01                # fixed grid; -5 -> 5 is 1000 steps
@@ -31,5 +33,5 @@ collision:
  nsamples: 256               # neutrino is frozen for the whole march (coupling off, processes=self conserves
                             # rho_nu); N_eff meter depends only on the noise-free T_EM solve, so this is nsamples-independent
 
-telemetry:
- em_closure: true            # null check: Q_fitted-Q ~ 0
+em_closure:
+ enabled: true            # null check: Q_fitted-Q ~ 0

@@ -5,9 +5,7 @@ from omegaconf import OmegaConf
 
 from beans.ode import (
     BDF2,
-    AdamsBashforth2,
     CrankNicolson,
-    ExplicitEuler,
     FixedStep,
     ImplicitEuler,
     PIController,
@@ -43,17 +41,21 @@ def test_make_scheme_resolves_all_integrators():
     assert isinstance(make_scheme(_cfg("implicit_euler")), ImplicitEuler)
     assert isinstance(make_scheme(_cfg("crank_nicolson")), CrankNicolson)
     assert isinstance(make_scheme(_cfg("bdf2")), BDF2)
-    assert isinstance(make_scheme(_cfg("explicit_euler")), ExplicitEuler)
-    assert isinstance(make_scheme(_cfg("ab2")), AdamsBashforth2)
+
+
+def test_removed_explicit_integrators_raise():
+    for name in ("explicit_euler", "ab2"):
+        with pytest.raises(ValueError, match="removed"):
+            make_scheme(_cfg(name))
 
 
 def test_pi_needs_embedded_error():
-    # explicit_euler has no embedded estimate -> pi rejected; ab2 does -> pi accepted
+    # implicit_euler has no embedded estimate -> pi rejected; bdf2 does -> pi accepted
     with pytest.raises(ValueError, match="embedded error"):
-        make_controller(_cfg("explicit_euler", "pi"), ExplicitEuler())
-    ctrl = make_controller(_cfg("ab2", "pi"), AdamsBashforth2())
+        make_controller(_cfg("implicit_euler", "pi"), ImplicitEuler())
+    ctrl = make_controller(_cfg("bdf2", "pi"), BDF2())
     assert isinstance(ctrl, PIController) and ctrl.p == 2
 
 
-def test_fixed_controller_for_explicit():
-    assert isinstance(make_controller(_cfg("explicit_euler", "fixed"), ExplicitEuler()), FixedStep)
+def test_fixed_controller_for_implicit():
+    assert isinstance(make_controller(_cfg("implicit_euler", "fixed"), ImplicitEuler()), FixedStep)

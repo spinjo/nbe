@@ -84,63 +84,6 @@ class MockBath:
         return {}
 
 
-class SpikeBath:
-    """Heavy-tailed collision step term: one outlier sample per drawn batch carries a large value, the
-    rest ~0, so a single MC draw dominates the batch (share ~1). Concatenating `accumulate_batchsize`
-    independent such batches dilutes that dominance to ~1/nbatch -- the outer-batch variance reducer."""
-
-    def __init__(self, spike: float = 1000.0, std: float = 1e-3):
-        self.spike = float(spike)
-        self._std = float(
-            std
-        )  # tight per-sample std so the lone spike is a resolved (non-noop) move
-
-    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1):
-        flat = y.reshape(-1)
-        st = torch.zeros_like(flat)
-        st[0] = self.spike  # a single dominant sample (per drawn chunk)
-        o = torch.ones_like(st)
-        return Step(step_term=st, std=self._std * o, c_over_h=st)
-
-    def madnis_training_step(self):
-        return {}
-
-
-class CountingBath(MockBath):
-    """MockBath that records the per-call outer-batch length and total call count -- lets a pooled
-    step assert the collision ran once per chunk at B=Ns (fixed inner-MC memory) while the fit widens."""
-
-    def __init__(self, const, std: float = 1e-3, kappa: float = None):
-        super().__init__(const, std=std, kappa=kappa)
-        self.calls = 0
-        self.ylens = []
-
-    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1):
-        self.calls += 1
-        self.ylens.append(int(y.reshape(-1).shape[0]))
-        return super().get_collision_step_term(y, nsamples, ip=ip, accumulate=accumulate)
-
-
-class HeavyTailBath:
-    """Per-sample step term drawn i.i.d. from a heavy-tailed law (cubed standard normal, mean 0). The
-    committed abundance move is the batch mean of this noise, so concatenating `accumulate_batchsize`
-    independent outer batches cuts its variance ~1/nbatch WITHOUT shifting its expectation."""
-
-    def __init__(self, scale: float = 0.3, std: float = 1e-3):
-        self.scale = float(scale)
-        self._std = float(std)
-
-    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1):
-        flat = y.reshape(-1)
-        z = torch.randn(flat.shape[0], device=flat.device, dtype=flat.dtype)
-        st = self.scale * z**3
-        o = torch.ones_like(st)
-        return Step(step_term=st, std=self._std * o, c_over_h=st)
-
-    def madnis_training_step(self):
-        return {}
-
-
 class LinearBath:
     """dg/dlogx = lambda*g: the step term is lambda*theta read at the live iterate (so the implicit
     solve is the analytic recurrence for g'=lambda*g). Tiny std -> the inner solve is always tight."""

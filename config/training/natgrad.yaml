@@ -3,9 +3,6 @@ mode: natgrad                # gd | natgrad
 lr: 1.0                      # full Gauss-Newton step at 1.0
 iterations: 1500
 batchsize: 1000              # Ns: MC y-support points sampled each step
-accumulate_batchsize: 1     # x-march only: outer batches concatenated into each GN step (effective batch =
-                             # batchsize*accumulate_batchsize); unbiased variance reducer, use only when the
-                             # fit/GN (not collision) is the memory bottleneck -- prefer raising batchsize.
 nsamples: 1000               # per-validate() collision-diagnostic budget
 pretrain_batchsize: null     # override Ns during the x0 equilibrium pretrain; null -> use batchsize
 
@@ -17,6 +14,9 @@ es_min_delta: 0.0            # min relative val improvement to reset ES patience
 # moments from the shape GN solve and fix them by an exact 1-D solve; both on -> rank-2 (n AND <E>).
 pin_number: true             # pin n via the corr scale
 pin_energy: true             # pin <E> via the exp(-beta*E) energy reweight (boson only)
+debias_pin: true             # subtract the leading O(1/B) self-normalized ratio bias from the energy pin's
+                             # target <E>_t=sum(E t/q)/sum(t/q) via a delete-half jackknife; genuine estimator
+                             # accuracy fix, not a clamp.
 stratified: false            # draw the outer batch by exact stratified inverse-CDF instead of iid -- same
                              # density, lower estimator variance; composes with any g_measure and particle class.
 g_measure: number            # which moment g_p(y) = y^2*E(y)^(p-1)*f is fitted & sampled: eta(p=0) |
@@ -32,16 +32,13 @@ plateau_factor: 0.5          # plateau: lr *= factor on a stalled val_loss
 plateau_patience: 5          # plateau: validations without val_loss improvement
 
 natgrad:
-  direction: gauss_newton    # gauss_newton | gradient
   chunk_size: null           # caps the assemble() vmap tape; raise if Ns is large
   step_control: line_search  # none | line_search | norm_constraint
   norm_constraint_C: 1.0e-3  # norm_constraint only: trust-region budget on ||J.dtheta||^2
   solver:                    # for an MLP head (Np >> Ns) use training=natgrad_gram/_assembled/_truncated
-    name: naive              # gram | naive | assembled | truncated
+    name: naive              # gram | naive | assembled | truncated | gradient (unregularized probe)
     rcond: 1e-12             # drop eigenvalues below rcond*max
-    rtol_smooth: null        # soft inverse-spectrum filter; null = hard rcond cutoff (avoid as main regularizer)
     diag_shift: 1e-8         # relative Tikhonov damping (lambda = diag_shift*emax); tiny by design, just
                              # enough to tame the near-null tail. Raise to ~1e-6 for a rank-deficient MLP head.
-    eps1: 0.0                # naive only: scale-invariant shift S += diag(eps1*diag(S))
     k: null                  # truncated only: rank cap
     power_iterations: 2      # truncated only: randomized-SVD power iterations

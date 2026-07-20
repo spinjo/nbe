@@ -15,7 +15,7 @@ from scipy.optimize import brentq, fsolve
 from beans.bessel import bessel_z2k2, bessel_zk1
 from experiments.distribution_plots import plot_three_panel
 from experiments.plots import plot_training_metric
-from experiments.stepping_plots import plot_stepping
+from experiments.utils import stepping_refs
 from experiments.xdependence_plots import plot_xdependence
 
 # the paper's Fig 3/4 window; block 1 of results.pdf always ends here even when the march runs on
@@ -95,7 +95,7 @@ def setpoint_vals(particle, y):
 def plotter(cfg, plot_path, plot_dict):
     if cfg.train and plot_dict.get("train_loss"):
         _plot_pretraining(plot_path, plot_dict)
-    if plot_dict.get("march_steps"):
+    if plot_dict.get("telemetry") is not None:
         _plot_stepping(cfg, plot_path, plot_dict)
     if cfg.evaluation.plot_results and plot_dict.get("setpoints"):
         f_be, be_label = _be_endpoint(cfg, plot_dict)
@@ -126,24 +126,14 @@ def _plot_pretraining(plot_path, plot_dict):
                 plot_training_metric(file=file, metrics=[vals], metric_label=key, labels=[key])
 
 
-# --- stepping: per-ODE-step diagnostics vs physical time t (shared with phi4/phi4_n via
-# experiments/stepping_plots.py) ----------------------------------------------------------------
+# --- stepping: per-ODE-step diagnostics (shared Telemetry.plot; also persists run.npz) ----------
 
 
 def _plot_stepping(cfg, plot_path, plot_dict):
-    number_changing = "2to3" in str(cfg.exp_type)  # n is NOT conserved for 2->3
+    tel = plot_dict["telemetry"]
+    tel.save_npz(f"{plot_path}/run.npz")
     with PdfPages(f"{plot_path}/stepping.pdf") as file:
-        plot_stepping(
-            file,
-            [plot_dict.get("march_steps") or []],
-            clock_label=r"$t$ (physical time)",
-            log_clock=False,
-            cfg=cfg,
-            march_history=plot_dict.get("march_history"),
-            monitor_history=plot_dict.get("monitor_history"),
-            n_conserved=not number_changing,
-            e_conserved=True,  # energy conserved in both 2to2 and 2to3
-        )
+        tel.plot(file, refs=stepping_refs(cfg))
 
 
 # --- results: the paper's Fig 3/4 pages, paper window first, then the full range -------------------
@@ -203,7 +193,13 @@ def _plot_results(cfg, plot_path, plot_dict, f_be, be_label):
     setpoints = plot_dict["setpoints"]
     if not setpoints:
         return
-    steps = plot_dict.get("march_steps") or []
+    # conservation-meter series (t, n/n0, e/e0) reconstructed from the telemetry curves
+    tel = plot_dict.get("telemetry")
+    steps = []
+    if tel is not None:
+        for t, n, e in zip(tel.clock, tel.get("n_over_n0"), tel.get("e_over_e0"), strict=False):
+            if n is not None:
+                steps.append({"t": t, "n_over_n0": n, "e_over_e0": e})
     t_max = float(cfg.evolution.t_max)
     targets1, targets2 = block_targets(t_max)
     cmap = plt.get_cmap("viridis")

@@ -13,7 +13,7 @@ from matplotlib.backends.backend_pdf import PdfPages
 from experiments.distribution_plots import plot_three_panel
 from experiments.neff.analytic import T_EM_ASYMPTOTE
 from experiments.plots import plot_training_metric
-from experiments.stepping_plots import plot_stepping
+from experiments.utils import stepping_refs
 from experiments.xdependence_plots import plot_xdependence
 
 _YREF = [1e0, 1e-2, 1e-4, 1e-6]  # grid lines on the log relative-deviation panel
@@ -22,15 +22,18 @@ _YREF = [1e0, 1e-2, 1e-4, 1e-6]  # grid lines on the log relative-deviation pane
 # repr -> label map from these at eval time)
 PROC_LABELS_BY_CLASS = {
     "NeutrinoSelfInteraction": r"$\nu\nu \leftrightarrow \nu\nu$",
+    "NeutrinoCrossScattering": r"$\nu_\alpha\nu_\beta \leftrightarrow \nu_\alpha\nu_\beta$",
+    "NeutrinoFlavourAnnihilation": r"$\nu_\alpha\bar\nu_\alpha \leftrightarrow \nu_\beta\bar\nu_\beta$",
     "NeutrinoElectronScattering": r"$\nu e \leftrightarrow \nu e$",
     "NeutrinoElectronAnnihilation": r"$\nu\bar\nu \leftrightarrow e^+e^-$",
 }
 
 
 def conservation_flags(cfg):
-    """(n_conserved, e_conserved) for the marched neutrino: self-interactions conserve both within
-    the nu sector; nu-e scattering moves energy to the EM sector (physics, not error); annihilation
-    moves number too."""
+    """(n_conserved, e_conserved) for the SECTOR-SUMMED neutrino moments: the nu-nu sector
+    (self, cross, fc-annihilation) conserves both totals (fc-annihilation only redistributes
+    between species); nu-e scattering moves energy to the EM sector (physics, not error);
+    nu nubar <-> e+ e- annihilation moves number too."""
     processes = str(cfg.model.processes)
     return processes in ("none", "self", "elastic"), processes in ("none", "self")
 
@@ -38,7 +41,7 @@ def conservation_flags(cfg):
 def plotter(cfg, plot_path, plot_dict):
     if cfg.train and plot_dict.get("train_loss"):
         _plot_pretraining(plot_path, plot_dict)
-    if plot_dict.get("march_steps"):
+    if plot_dict.get("telemetry") is not None:
         _plot_stepping(cfg, plot_path, plot_dict)
     _plot_results(cfg, plot_path, plot_dict)
     if plot_dict.get("eval_x"):
@@ -67,19 +70,10 @@ def _plot_pretraining(plot_path, plot_dict):
 
 
 def _plot_stepping(cfg, plot_path, plot_dict):
-    n_conserved, e_conserved = conservation_flags(cfg)
+    tel = plot_dict["telemetry"]
+    tel.save_npz(f"{plot_path}/run.npz")
     with PdfPages(f"{plot_path}/stepping.pdf") as file:
-        plot_stepping(
-            file,
-            [plot_dict.get("march_steps") or []],
-            clock_label=r"$x$ (freeze-out clock)",
-            log_clock=True,
-            cfg=cfg,
-            march_history=plot_dict.get("march_history"),
-            monitor_history=plot_dict.get("monitor_history"),
-            n_conserved=n_conserved,
-            e_conserved=e_conserved,
-        )
+        tel.plot(file, refs=stepping_refs(cfg))
         _pages_closure(file, plot_dict)
 
 
@@ -92,7 +86,7 @@ def _plot_results(cfg, plot_path, plot_dict):
         plot_dict.get("march_neff")
         or plot_dict.get("em_logx")
         or (plot_dict.get("y2f_snapshots") or {}).get("snaps")
-        or plot_dict.get("march_steps")
+        or plot_dict.get("telemetry") is not None
     ):
         return
     with PdfPages(f"{plot_path}/results.pdf") as file:
@@ -218,7 +212,16 @@ def _page_spectral_evolution(file, plot_dict):
 def _page_conservation(file, cfg, plot_dict):
     # neutrino n/n0 and e/e0 vs x, final values in the legend; committed steps only (held slots
     # restored the old state, plotting them would draw sawteeth at spurious x)
-    steps = [s for s in plot_dict.get("march_steps") or [] if not s.get("rolled_back")]
+    tel = plot_dict.get("telemetry")
+    steps = []
+    if tel is not None:
+        held = tel.get("held")
+        for i, x in enumerate(tel.clock):
+            if held and i < len(held) and held[i]:
+                continue
+            n, e = tel.get("n_over_n0"), tel.get("e_over_e0")
+            if i < len(n) and n[i] is not None:
+                steps.append({"x": x, "n_over_n0": n[i], "e_over_e0": e[i]})
     if not steps:
         return
     n_conserved, e_conserved = conservation_flags(cfg)
@@ -310,20 +313,33 @@ def _pages_closure(file, plot_dict):
     if not plot_dict.get("em_closure"):
         return
     x = [math.exp(lx) for lx in plot_dict.get("em_closure_logx") or plot_dict["march_logx"]]
-    drift = plot_dict["em_closure"]
-    leak = plot_dict["q_leak"]
-    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(5, 4), sharex=True)
-    ax1.set_xscale("log")
-    ax1.axhline(0.0, color="k", ls="--", lw=0.5)
-    ax1.plot(x, drift, "-o", ms=3, color="C0")
-    ax1.set_ylabel(r"$\rho_\mathrm{EM} - [\rho_\mathrm{EM,0} + W - Q]$")
-    ax2.set_xscale("log")
-    ax2.axhline(0.0, color="k", ls="--", lw=0.5)
-    ax2.plot(x, leak, "-o", ms=3, color="C1")
-    ax2.set_ylabel(r"$Q_\mathrm{fitted} - Q$")
-    ax2.set_xlabel(r"$x$")
-    fig.savefig(file, format="pdf", bbox_inches="tight")
-    plt.close()
+    # one standalone plot per page (matches Telemetry.plot's one-quantity-per-page layout)
+    for y, color, ylabel, subtitle in (
+        (
+            plot_dict["em_closure"],
+            "C0",
+            r"$\rho_\mathrm{EM} - [\rho_\mathrm{EM,0} + W - Q]$",
+            "EM-solve integration drift (~0 to scheme order)",
+        ),
+        (
+            plot_dict["q_leak"],
+            "C1",
+            r"$Q_\mathrm{fitted} - Q$",
+            "neutrino energy leak: fit's Δρ_ν vs the collision-flux fed to the EM solve",
+        ),
+    ):
+        fig, ax = plt.subplots(figsize=(7.0, 4.0))
+        ax.set_xscale("log")
+        ax.grid(True, which="major", alpha=0.25)
+        ax.axhline(0.0, color="k", ls="--", lw=0.5)
+        ax.plot(x, y, "-", lw=1.4, color=color)
+        ax.set_ylabel(ylabel)
+        ax.set_xlabel(r"$x$")
+        fig.suptitle("EM closure", fontsize=12, fontweight="bold")
+        ax.set_title(subtitle, fontsize=9)
+        fig.tight_layout()
+        file.savefig(fig)
+        plt.close(fig)
 
 
 # --- distribution/density: three-panel pages vs equilibrium at T_0 ---------------------------------

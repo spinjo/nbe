@@ -38,20 +38,6 @@ class CollisionStepTerm:
         # >=0; the diagonal Jacobian for the semi-implicit (Patankar) solve. Unweighted (a rate on f).
     )
 
-    @staticmethod
-    def cat(terms):
-        """Concatenate per-outer-sample step terms from independent outer batches into one
-        (pool*Ns,) term; a single chunk returns unchanged. kappa stays None if any chunk's is None."""
-        if len(terms) == 1:
-            return terms[0]
-        kappa = None if terms[0].kappa is None else torch.cat([t.kappa for t in terms])
-        return CollisionStepTerm(
-            step_term=torch.cat([t.step_term for t in terms]),
-            std=torch.cat([t.std for t in terms]),
-            c_over_h=torch.cat([t.c_over_h for t in terms]),
-            kappa=kappa,
-        )
-
 
 @dataclass(frozen=True)
 class CollisionBreakdown:
@@ -255,13 +241,13 @@ class Bath:
 
         y2 = y1.squeeze(-1) ** 2
         # g_p-weight y^2*E1^(p-1): p=1 (default) is the byte-identical y^2-only fast path; p=0/2 fold
-        # in the particle's own e_power (see AbstractParticle.g_weight).
-        e_power = self.particles[ip].e_power
-        if e_power == 1:
+        # in the particle's own g_power (see AbstractParticle.g_weight).
+        g_power = self.particles[ip].g_power
+        if g_power == 1:
             weight = y2
         else:
             E1_flat = E1.reshape(-1).clamp(min=self.tiny)
-            weight = y2 / E1_flat if e_power == 0 else y2 * E1_flat
+            weight = y2 / E1_flat if g_power == 0 else y2 * E1_flat
         # kappa is a rate on f, so (unlike step_term) it carries NO g_p weight -- the weight cancels
         # in d(step_term)/d(g). Clamped >=0: negative (growth) directions fall back to explicit-in-f.
         return CollisionStepTerm(
@@ -270,40 +256,6 @@ class Bath:
             c_over_h=c_over_h,
             kappa=kappa_over_h.clamp(min=0.0),
         )
-
-    @staticmethod
-    def _pareto_k(flat: torch.Tensor, tail_frac: float = 0.2):
-        """Method-of-moments generalized-Pareto shape k_hat = 0.5*(1 - mean^2/var) of the excesses
-        over the top-`tail_frac` |values| threshold (Hosking & Wallis 1987). Cheap tail-health gate:
-        <0.5 comfortable, 0.5-0.7 usable, >0.7 heavy-tailed, >=1 infinite variance."""
-        k = max(int(flat.numel() * tail_frac), 5)
-        tail = flat.abs().topk(min(k, flat.numel())).values.double()
-        excess = (tail - tail.min()).clamp(min=0)
-        m, v = excess.mean(), excess.var(correction=0)
-        if v <= 0:
-            return 0.0
-        return float(0.5 * (1.0 - m * m / v))
-
-    @torch.no_grad()
-    def get_collision_tail_diagnostics(self, y1, nsamples, ip=0):
-        """Tail heaviness of one raw inner-MC chunk, pooled across all outer points: max |share| of
-        the total |integrand|, excess kurtosis, and the generalized-Pareto k_hat of the top ~20%
-        (see _pareto_k). Diagnostic-only, never called from the production step-term path."""
-        y1 = y1.reshape(-1, 1)
-        self._ensure_madnis(y1.device)
-        n_local = self._split_nsamples(nsamples)
-        integrand = 0.0
-        for proc in self.process_list_by_particle[ip]:
-            proc.collision_contribution(n_local, y1=y1, breakdown=False, for_training=False)
-            integrand = integrand + proc.results["integrand"]
-        flat = integrand.reshape(-1).abs()
-        total = flat.sum().clamp(min=self.tiny)
-        mean, std = flat.mean(), flat.std(correction=0).clamp(min=self.tiny)
-        return {
-            "max_share": float((flat.max() / total).item()),
-            "excess_kurtosis": float((((flat - mean) / std) ** 4).mean().item() - 3.0),
-            "pareto_k": self._pareto_k(flat),
-        }
 
     @torch.no_grad()  # detached data; also keeps madspace off the autograd tape
     def get_collision_breakdown(self, y1, nsamples, ip=0, accumulate=1, by_process=False):
