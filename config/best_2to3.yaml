@@ -27,9 +27,7 @@ collision:
 training:
  batchsize: 300
 
-# implicit_euler + fixed step is robust on the noisy 9-dim 3-body MC (bdf2+pi floor-locks here).
+# Stepper: march.yaml crank_nicolson + pi, with best_2to2's dlogx_min=25 grow-only guard.
 # conc_floor=0.5 is inherited; the 2->3 soft-final f(y->0) blow-up is handled in BestCollisionTerm.get_Lambda instead.
 evolution:
- integrator: implicit_euler
- step_control: fixed
- dlogx: 50.0                  # fixed dt (~cfl 3% on the 2->3 rate at the IC); ~2000 steps to t_max=1e5
+ dlogx: 25.0                  # initial dt, matches best_2to2's grow-only floor (was 50, lowered w/ dlogx_min per BEST_TUNING_PLAN.md Phase B1)

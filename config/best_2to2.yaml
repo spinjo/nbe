@@ -28,11 +28,12 @@ training:
 
 evolution:
  t_max: 1.0e5             # full range; results.pdf block 1 keeps the paper's [0, 2e4] Fig 3 window
- dlogx: 50.0              # fixed dt (~cfl <1% at the IC); ~2000 steps to t_max=1e5
- step_control: fixed      # bdf2+pi floor-locks dlogx at this MC precision (10x slower); fixed is faster
- dlogx_min: 5.0
+ dlogx: 25.0              # initial dt; pi grows it from here
+ dlogx_min: 25.0          # grow-only floor (scan12 guard); lowered from 50->25 (BEST_TUNING_PLAN.md Phase B1): halves n/e drift at ~1.6x steps, single-seed evidence
  dlogx_max: 150.0
  cfl_guard: 0.05
+ pi:
+  err_floor: 1e-3         # kill sub-tol MC-noise whiplash rejections on the heavy-tailed 2->2 flux
 
 collision:
  nsamples: 2000           # BEST uses neval=1e6 (Vegas); at 1000 the embedded error is noise-dominated
@@ -41,6 +42,9 @@ collision:
 # pretrain quality gate at t=0: the march preserves this boundary condition
 pretrain:
  gate_tol: 5e-2           # relative L2(y^2 f, y^2 f0); the gamma mixture should fit the sigmoid easily
+ gate_val_tol: 6.7e-5     # geomean(worst-clean=3.0e-5, best-leaky=1.5e-4) over a 10-seed sweep
+                          # (BEST_TUNING_PLAN.md Phase A); ~2.2x margin each side, not the full 3x
+                          # target -- revisit with more seeds. Known-leaky seed=1 val=3.7e-4, well above.
 
 particles:
  _target_: torch.nn.ModuleList

@@ -17,7 +17,6 @@ evolution:
  logx_min: -4.605            # x0 = 1e-2 (2012.02726 / FortEPiaNO x_in=0.01); starting before the |C/H|=1
                             # decoupling crossing (x~0.1) captures the full e+- entropy transfer (N_eff=3.044 signal)
  logx_max: 5.0               # x ~ 148; T_EM/T0 asymptotic by logx~4.4
- step_control: pi            # embedded-error adaptive; the EM sector's error joins the WRMS signal
  dlogx_max: 1.5              # ceiling; shrinks toward dlogx_min in the stiff start + annihilation
 
 electron_particle:

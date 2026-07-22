@@ -28,6 +28,11 @@ from experiments.utils import (
 )
 
 
+def _gate_val_fail(val_final, val_tol):
+    """True if the pretrain val-loss floor gate should reject this basin (val_tol=None -> off)."""
+    return val_tol is not None and val_final >= float(val_tol)
+
+
 class BestThermalizationExperiment(BaseExperiment):
     _plotter = staticmethod(plotter)
 
@@ -113,11 +118,21 @@ class BestThermalizationExperiment(BaseExperiment):
             )
             self.n_start = particle.get_number_density().mean().item()
             self.e_start = particle.get_energy_density().mean().item()
+            val_final = self.val_loss[-1] if self.val_loss else float("nan")
+            val_min = min(self.val_loss) if self.val_loss else float("nan")
+            # the L2-to-f0 residual is blind to bad natgrad basins (seed-fragile secular energy leak,
+            # scan12): both clean and leaky seeds pass it at ~1e-4. The pretrain val loss floor
+            # separates them by ~1-2 orders of magnitude, so gate on it too when a tol is set.
+            val_tol = self.cfg.pretrain.gate_val_tol
+            val_fail = _gate_val_fail(val_final, val_tol)
             desc = (
                 f"Pretrain gate at t=0: relative L2(y^2 f, y^2 f0)={rel:.2%} "
-                f"(tol={float(self.cfg.pretrain.gate_tol):.2%})"
+                f"(tol={float(self.cfg.pretrain.gate_tol):.2%}) "
+                f"val_loss(final={val_final:.3e}, min={val_min:.3e}"
+                + (f", tol={float(val_tol):.3e}" if val_tol is not None else "")
+                + ")"
             )
-            return rel, desc
+            return (math.inf if val_fail else rel), desc
 
         enforce_pretrain_gate(
             self,
