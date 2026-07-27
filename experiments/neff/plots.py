@@ -306,10 +306,10 @@ def _plot_xdependence(plot_path, plot_dict):
 
 
 def _pages_closure(file, plot_dict):
-    # debug closure telemetry (telemetry.em_closure): (a) EM-solve integration drift
-    # rho_EM - [rho_EM,0 + W - Q] (~0 to scheme order), (b) Q_fitted - Q neutrino energy leak (fit's
-    # delta rho_nu vs the collision-flux fed to the EM solve). Committed-step x-axis only (held slots
-    # excluded from the accumulation).
+    # debug closure telemetry (em_closure): (a) EM-solve integration drift rho_EM - [rho_EM,0 + W - Q]
+    # (~0 to scheme order), (b) Q_fitted - Q neutrino energy leak (fit's delta rho_nu vs the
+    # collision-flux fed to the EM solve), (c) Q_raw - Q Picard non-convergence energy. Committed-step
+    # x-axis only (held slots excluded from the accumulation).
     if not plot_dict.get("em_closure"):
         return
     x = [math.exp(lx) for lx in plot_dict.get("em_closure_logx") or plot_dict["march_logx"]]
@@ -327,7 +327,15 @@ def _pages_closure(file, plot_dict):
             r"$Q_\mathrm{fitted} - Q$",
             "neutrino energy leak: fit's Δρ_ν vs the collision-flux fed to the EM solve",
         ),
+        (
+            plot_dict.get("q_picard"),
+            "C2",
+            r"$Q_\mathrm{raw} - Q$",
+            "Picard non-convergence energy: live-iterate flux minus the flux the scheme committed",
+        ),
     ):
+        if not y:
+            continue
         fig, ax = plt.subplots(figsize=(7.0, 4.0))
         ax.set_xscale("log")
         ax.grid(True, which="major", alpha=0.25)

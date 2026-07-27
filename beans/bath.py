@@ -195,6 +195,11 @@ class Bath:
                 proc._train_stash = None
         return diagnostics
 
+    @torch.no_grad()
+    def set_committed_step_term(self, ip, y, step_term):
+        """The scheme's COMMITTED end-of-step term s_eff for particle `ip`, at the outer y the live
+        term was drawn at. Baths coupling species through a flux integrate this. Default: no-op."""
+
     @torch.no_grad()  # detached data; also keeps madspace off the autograd tape
     def get_collision_step_term(self, y1, nsamples, ip=0, accumulate=1):
         """Per-outer-sample step term y^2*(C/H) and its MC std, for particle `ip`.

@@ -144,10 +144,11 @@ class NeffNoMixingExperiment(BaseExperiment):
         self.march_e_species = []  # per-step [e_nu_e, e_nu_x] energy densities (flavour-split heating)
         # closure telemetry (debug, off by default -- read-only diagnostics, not the physics path):
         # W = int(rho_e-3P_e)dlogx, Q = int(flux_E*rho_nu)dlogx, Q_fitted = delta rho_nu (trained);
-        # em_closure = rho_EM_trained - (rho_EM,0 + W - Q); q_leak = Q_fitted - Q.
+        # em_closure = rho_EM_trained - (rho_EM,0 + W - Q); q_leak = Q_fitted - Q; q_picard = Q_raw - Q
+        # (energy the live-iterate flux would have moved but the scheme never committed).
         self._em_closure_on = bool(self.cfg.em_closure.enabled)
         self.march_W, self.march_Q, self.march_Qfit = [], [], []
-        self.em_closure, self.q_leak = [], []
+        self.em_closure, self.q_leak, self.q_picard = [], [], []
         self.em_closure_logx = []  # x-axis for the closure series (committed steps only)
         self._ref_electron = make_electron(
             m.me,
@@ -352,8 +353,13 @@ class NeffNoMixingExperiment(BaseExperiment):
             m0 = math.exp(self.logx0) * self.bath.me / self.bath.mass0
             rho_e0, P_e0, rho_g0 = self.bath._em_moments(float(self.electron.temperature), m0)
             rho_EM0 = rho_e0 + rho_g0
-            W = Q = Qfit = 0.0
-            prev_src, prev_qsrc, prev_rho_nu = rho_e0 - 3 * P_e0, 0.0, self.e_start
+            W = Q = Q_raw = Qfit = 0.0
+            prev_src, prev_qsrc, prev_qsrc_raw, prev_rho_nu = (
+                rho_e0 - 3 * P_e0,
+                0.0,
+                0.0,
+                self.e_start,
+            )
         for logx_new, dlogx, last, _retries, events in march:
             # evolution curve at the committed step (re-prepare at B=1; run_step left B=Ns)
             for nu in self.particles:
@@ -387,10 +393,12 @@ class NeffNoMixingExperiment(BaseExperiment):
             # Its own logx list keeps the closure series aligned (march_logx still keeps held entries).
             if self._em_closure_on and not last.get("rolled_back"):
                 em = self.bath._em_last
-                src_new, qsrc = em["src_new"], em["coupling_source"]
+                src_new = em["src_new"]
+                qsrc, qsrc_raw = em["coupling_source"], em["coupling_source_raw"]
                 rho_EM_tr = float(self.electron.get_energy_density().mean()) + rho_gamma
                 W += 0.5 * (prev_src + src_new) * dlogx
                 Q += 0.5 * (prev_qsrc + qsrc) * dlogx
+                Q_raw += 0.5 * (prev_qsrc_raw + qsrc_raw) * dlogx
                 Qfit += e - prev_rho_nu
                 self.em_closure_logx.append(logx_new)
                 self.march_W.append(W)
@@ -398,7 +406,8 @@ class NeffNoMixingExperiment(BaseExperiment):
                 self.march_Qfit.append(Qfit)
                 self.em_closure.append(rho_EM_tr - (rho_EM0 + W - Q))
                 self.q_leak.append(Qfit - Q)
-                prev_src, prev_qsrc, prev_rho_nu = src_new, qsrc, e
+                self.q_picard.append(Q_raw - Q)
+                prev_src, prev_qsrc, prev_qsrc_raw, prev_rho_nu = src_new, qsrc, qsrc_raw, e
             self.march_logx.append(logx_new)
             self.telemetry.rec("n_over_n0", n_ratio)
             self.telemetry.rec("e_over_e0", e_ratio)
@@ -463,7 +472,8 @@ class NeffNoMixingExperiment(BaseExperiment):
         if self._em_closure_on and self.em_closure:
             LOGGER.info(
                 f"Closure telemetry: |EM-solve drift|_max={max(abs(c) for c in self.em_closure):.3e}; "
-                f"Q_fitted-Q (final)={self.q_leak[-1]:.3e} (neutrino energy leak; ~0 in Run B)"
+                f"Q_fitted-Q (final)={self.q_leak[-1]:.3e} (neutrino energy leak; ~0 in Run B); "
+                f"Q_raw-Q (final)={self.q_picard[-1]:.3e} (Picard non-convergence energy)"
             )
 
     def _init_metrics(self):
@@ -669,6 +679,7 @@ class NeffNoMixingExperiment(BaseExperiment):
                 em_closure=self.em_closure,
                 em_closure_logx=self.em_closure_logx,
                 q_leak=self.q_leak,
+                q_picard=self.q_picard,
                 T0=self.electron.temperature,
             ),
             "Creating training plots",

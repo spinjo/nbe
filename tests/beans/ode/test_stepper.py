@@ -225,7 +225,6 @@ def test_zero_drift_both_species_is_immediate_noop():
     res = stepper.run_step(0.0, 0.1)
     assert res["flag"] == "noop" and res["converged"]
     assert res["iters"] == 1
-    assert res["frozen"] == [False, False]  # frozen is always all-False (no snr gate)
     assert toyA.theta.item() == pytest.approx(0.7, abs=1e-12)
     assert toyB.theta.item() == pytest.approx(1.5, abs=1e-12)
 
@@ -254,36 +253,6 @@ def test_cfl_guard_rejects_implausible_moment_jump():
     toy2.prepare(torch.zeros(1, 0).expand(8, -1))
     res2 = stepper2.run_step(0.0, 0.1)
     assert res2["converged"] and res2["flag"] in ("healthy", "noop")
-
-
-def test_exit_reducers_ignore_frozen_species():
-    """The exit-classification reducers reduce over the LIVE species only: a frozen species with a huge
-    residual must not leak into the worst-species mc-floor / plateau / divergence metrics."""
-    torch.set_default_dtype(torch.float64)
-    stepper = _stepper([ConstParticle(1.0), ConstParticle(1.0)], MockBath(const=0.0))
-    rho = torch.zeros(1, 0).expand(4, -1)
-    ys = [torch.zeros(4), torch.zeros(4)]
-    g_targets = [torch.zeros(4), torch.zeros(4)]
-    stds = [torch.ones(4), torch.ones(4)]
-    g_minuses = [torch.ones(4), torch.ones(4)]
-    weights = [torch.ones(4), torch.ones(4)]
-    p_hats = [torch.zeros(4), 100.0 * torch.ones(4)]  # species 1 wildly off; species 0 perfect
-
-    # all species: species 1's huge residual dominates every reducer
-    assert stepper._reduced_chi2(rho, ys, g_targets, stds, p_hats=p_hats) > 100
-    assert stepper._solve_loss(rho, ys, g_targets, weights, p_hats=p_hats) > 100
-    assert stepper._solve_loss_norm(rho, ys, g_targets, g_minuses, stds, p_hats=p_hats) > 100
-
-    # live_idx=[0]: species 1 frozen out -> all reducers see only the perfect species -> ~0
-    assert stepper._reduced_chi2(
-        rho, ys, g_targets, stds, p_hats=p_hats, live_idx=[0]
-    ) == pytest.approx(0.0)
-    assert stepper._solve_loss(
-        rho, ys, g_targets, weights, p_hats=p_hats, live_idx=[0]
-    ) == pytest.approx(0.0)
-    assert stepper._solve_loss_norm(
-        rho, ys, g_targets, g_minuses, stds, p_hats=p_hats, live_idx=[0]
-    ) == pytest.approx(0.0)
 
 
 def test_plateau_accepts_at_expressivity_floor():
@@ -474,34 +443,6 @@ def test_crank_nicolson_self_start_chain_reaches_full_history():
         dlogx_prevs=[0.1, 0.1],
     )
     assert r3["converged"] and r3["err"] is not None and math.isfinite(r3["err"])  # full history
-
-
-def test_error_norm_excludes_all_species_when_all_shape_frozen():
-    """When every species is shape-frozen (live_idx == [], NOT None), err must judge NO species
-    (trivially 0), not fall back to judging every species as if no mask were set at all -- which
-    would spuriously reject the step against `tol` on a residual the fit was never asked to control."""
-    torch.set_default_dtype(torch.float64)
-    torch.manual_seed(0)
-    g0, dlogx = 0.7, 0.1
-    toy = ConstParticle(g0)
-    stepper = _stepper(
-        toy,
-        MockBath(const=2.0, std=1e-6, kappa=5.0e3),
-        scheme=BDF2(),
-        shape_freeze_hk=100.0,
-        tol=1e-3,
-    )
-    toy.set_logx(0.0)
-    toy.prepare(torch.zeros(1, 0).expand(8, -1))
-
-    r1 = stepper.run_step(0.0, dlogx)  # self-start: no embedded error yet
-    assert stepper.tel.current_species("shape_frozen") == [True]
-    r2 = stepper.run_step(
-        dlogx, 2 * dlogx, old_solutions=[r1["solution_carry"]], dlogx_prevs=[dlogx]
-    )
-    assert stepper.tel.current_species("shape_frozen") == [True]
-    assert r2["err"] == pytest.approx(0.0)
-    assert r2["converged"]
 
 
 def _count_optimizer_steps(stepper):

@@ -41,7 +41,6 @@ picard:
  div_fres: 1.0           # reject (stall) when fres grows past this x its start
  n_tol: null             # accept once abundance stops moving between Picard iterates (implicit only); null -> use redchi2 criteria above
  use_patankar: true      # false -> plain Picard instead of the semi-implicit (Patankar) solve
- shape_freeze_hk: 100.0        # above this h*kappa: hold shape, move only the (T, mu) pins, drop species flux from the EM sink. null/0 -> off. safe range 100-200, cliff at 250
 
 # collision step term y^2*(C/H)
 collision:

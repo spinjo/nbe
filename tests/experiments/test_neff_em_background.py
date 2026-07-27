@@ -7,7 +7,6 @@ import math
 import pytest
 import torch
 
-from beans.bath import CollisionStepTerm
 from beans.particle import EquilibriumParticle
 from experiments.neff.analytic import (
     T_EM_ASYMPTOTE,
@@ -483,8 +482,8 @@ def test_em_step_term_coupling_subtracts_neutrino_flux():
     assert float(term.std.reshape(-1)[0]) == pytest.approx(se, rel=1e-10)  # MC SE from Q only
 
 
-def test_cache_nu_flux_conservation_consistent():
-    # the EM sink removes exactly the energy the neutrino fit absorbs: _cache_nu_flux computes
+def test_nu_flux_of_conservation_consistent():
+    # the EM sink removes exactly the energy the neutrino fit absorbs: _nu_flux_of computes
     # drho_nu/dlogx = flux_E * rho_nu with flux_E = sum(E step/q)/sum(E g/q) from the SAME (E, step, q, g)
     # the neutrino fit consumes. Cross-check the cached value against a direct hand computation.
     nu = EquilibriumParticle(
@@ -497,10 +496,8 @@ def test_cache_nu_flux_conservation_consistent():
     Ns = 32
     y = torch.linspace(0.2, 6.0, Ns)
     step = 0.01 * torch.randn(Ns)  # a synthetic per-sample collision step term
-    term = CollisionStepTerm(step_term=step, std=1e-3 * torch.ones(Ns), c_over_h=step)
-    bath._cache_nu_flux(1, y, term)
-    Q_cached, se_cached = bath._nu_flux[1]
-    # direct reference on the same samples. _cache_nu_flux resolves the measure from nu.g_measure
+    Q_cached, se_cached = bath._nu_flux_of(1, y, step)
+    # direct reference on the same samples. _nu_flux_of resolves the measure from nu.g_measure
     # ("number", power=1): q is the density the fit draws under (y^2 f, via outer_log_prob), NOT
     # get_log_prob (y^2 f/E). step is already number-units (power=1 -> no convert).
     E = nu.get_energy(y).reshape(-1)
@@ -510,3 +507,29 @@ def test_cache_nu_flux_conservation_consistent():
     rho_nu = float(nu.get_energy_density().mean())
     assert Q_cached == pytest.approx(flux_E * rho_nu, rel=1e-9)
     assert se_cached > 0.0  # finite MC standard error
+
+
+def test_committed_step_term_overrides_sink_flux():
+    # the stepper hands back the scheme's committed term s_eff: Q follows it, while the live-iterate
+    # value stays behind in _nu_flux_raw as the Q_raw - Q Picard-gap meter.
+    nu = EquilibriumParticle(
+        mass=0.0, is_boson=False, temperature=1.0, dofs=2, mass0=MASS0, n_dist=100, num_quad=64
+    )
+    em, ph, bath = _build_em_bath(em_coupling=True)
+    bath.particles = torch.nn.ModuleList([em, nu, ph])
+    bath._nu_ips = [1]
+    _prepare([em, nu, ph], -0.5)
+    torch.manual_seed(0)
+    Ns, hk = 32, 500.0
+    y = torch.linspace(0.2, 6.0, Ns)
+    step = 0.01 * torch.randn(Ns).abs()  # one-signed: the damped flux must not merely cancel
+    bath._nu_flux[1] = bath._nu_flux_raw[1] = bath._nu_flux_of(1, y, step)
+    Q_raw = bath._nu_flux_raw[1][0]
+    bath.set_committed_step_term(1, y, step / (1.0 + hk))
+    src = float(em.get_energy_density().mean()) - 3.0 * float(em.get_pressure_density().mean())
+    term = bath.get_collision_step_term(em.sample(Ns)[0], nsamples=Ns, ip=bath._em_ip)
+    Q = bath._nu_flux[1][0]
+    assert Q == pytest.approx(Q_raw / (1.0 + hk), rel=1e-9)  # ratio flux is linear in the step term
+    assert float(term.step_term.reshape(-1)[0]) == pytest.approx(src - Q, rel=1e-10)
+    assert bath._nu_flux_raw[1][0] == Q_raw  # raw value survives for the meter
+    assert bath._em_last["coupling_source_raw"] == pytest.approx(Q_raw, rel=1e-12)

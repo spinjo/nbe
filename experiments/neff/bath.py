@@ -36,13 +36,12 @@ class NeffNoMixing(Bath):
             em_coupling
         )  # include the nu->EM energy flux Q in the T_EM source (Run C)
         # em_marched: EM species wired in as ip=_em_ip (set by the experiment). _nu_flux caches each
-        # neutrino's drho_nu/dlogx (+SE) per Picard iterate so the EM source can subtract Q from it.
+        # neutrino's drho_nu/dlogx (+SE) per Picard iterate for the EM source's Q: the COMMITTED flux
+        # once the stepper hands it back, the live one until then. _nu_flux_raw keeps the live value.
         self.em_marched = False
         self._em_ip = 0  # the electron / EM species' bath index
         self._nu_flux = {}
-        self._frozen_nu = (
-            set()
-        )  # bath ips frozen this step (stepper-set); excluded from Q (holds -> 0)
+        self._nu_flux_raw = {}
         self.electron = self.particles[0]  # electron is always bath particle 0
         # the photon is the unique boson (electron/neutrino are fermions); None in configs without one
         self.photon = next((p for p in self.particles if p.is_boson), None)
@@ -153,7 +152,7 @@ class NeffNoMixing(Bath):
         # the OUTER measure is the particle's own g_measure (matches the stepper's _draw_outer)
         return p.g_measure
 
-    def _cache_nu_flux(self, ip, y, term):
+    def _nu_flux_of(self, ip, y, step):
         # neutrino energy flow drho_nu/dlogx (+ SE) from the SAME outer samples / step term the neutrino
         # fit consumes, so the energy the EM sink removes equals what the neutrino absorbs (per step,
         # same MC realization): flux_E = sum(E step/q)/sum(E g/q); drho_nu/dlogx = flux_E * rho_nu.
@@ -170,27 +169,27 @@ class NeffNoMixing(Bath):
             .exp()
         )
         g = y**2 * p.get_f(y).reshape(-1)  # live y^2*f, NUMBER units (the IS integrand for rho)
-        # term.step_term is in the particle's NATIVE g_measure units (y^2*E^(power-1)*C/H); boundary-
-        # convert to number units (power=1 fast path: no-op) before pairing it with the number-units g
-        # above, per the pin/telemetry convention in ode/stepper.py.
-        step = term.step_term.reshape(-1)
+        # step is in the particle's NATIVE g_measure units (y^2*E^(power-1)*C/H); boundary-convert to
+        # number units (power=1 fast path: no-op) before pairing it with the number-units g above,
+        # per the pin/telemetry convention in ode/stepper.py.
+        step = step.reshape(-1)
         if power != 1:
             step = step * E.clamp(min=p.tiny) ** (1 - power)
         flux_E, se_frac = self._ratio_flux(E, step / q, g / q)
         rho_nu = float(p.get_energy_density().mean())
-        self._nu_flux[ip] = (flux_E * rho_nu, se_frac * abs(rho_nu))
+        return flux_E * rho_nu, se_frac * abs(rho_nu)
 
-    def set_frozen_neutrinos(self, frozen_ips):
-        # stepper hands over the frozen-neutrino bath ips before assembling the EM source (see
-        # _em_step_term); a frozen neutrino's held flux is excluded from Q.
-        self._frozen_nu = set(frozen_ips)
+    def set_committed_step_term(self, ip, y, step_term):
+        # s_eff replaces the live term in Q: the sink removes exactly what the fit absorbs.
+        if self.em_coupling and ip in self._nu_ips:
+            self._nu_flux[ip] = self._nu_flux_of(ip, y, step_term)
 
     def get_collision_step_term(self, y1, nsamples, ip=0, accumulate=1):
         if self.em_marched and ip == self._em_ip:  # EM species: return the energy-balance source
             return self._em_step_term(y1)
         term = super().get_collision_step_term(y1, nsamples, ip=ip, accumulate=accumulate)
         if self.em_coupling and ip in self._nu_ips:  # cache this species' flux for the EM sink
-            self._cache_nu_flux(ip, y1, term)
+            self._nu_flux[ip] = self._nu_flux_raw[ip] = self._nu_flux_of(ip, y1, term.step_term)
         return term
 
     def _em_step_term(self, y1):
@@ -198,22 +197,19 @@ class NeffNoMixing(Bath):
         # from the MC part (Q) only -- the analytic (rho_e - 3 P_e) contributes zero variance.
         e = self.electron
         src = float(e.get_energy_density().mean()) - 3.0 * float(e.get_pressure_density().mean())
-        Q, var = 0.0, 0.0
+        Q, Q_raw, var = 0.0, 0.0, 0.0
         if self.em_coupling:
             for ip in self._nu_ips:
-                if (
-                    ip in self._frozen_nu
-                ):  # held neutrino absorbs 0 -> the sink removes 0 (consistent)
-                    continue
                 q_j, se_j = self._nu_flux.get(ip, (0.0, 0.0))
                 Q += q_j
                 var += se_j * se_j
+                Q_raw += self._nu_flux_raw.get(ip, (0.0, 0.0))[0]
         ones = y1.reshape(-1).new_ones(y1.reshape(-1).shape[0])
         step_t = float(src - Q) * ones
         std_t = math.sqrt(var) * ones
         # stash the source channels for the closure telemetry (em_closure debug; read on committed steps
         # only, where the last _em_step_term call is the accepted iterate).
-        self._em_last = {"src_new": src, "coupling_source": Q}
+        self._em_last = {"src_new": src, "coupling_source": Q, "coupling_source_raw": Q_raw}
         return CollisionStepTerm(step_term=step_t, std=std_t, c_over_h=step_t)
 
 

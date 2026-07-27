@@ -120,21 +120,20 @@ def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, telemetry, i
     stale_noop = {"noop_reltol", "noop_rtol"} & set(cfg.picard.keys())
     if stale_noop:
         raise ValueError(
-            f"picard {sorted(stale_noop)} gate(s) removed (Patankar + shape_freeze_hk replace "
-            "them); drop from the config"
+            f"picard {sorted(stale_noop)} gate(s) removed (the Patankar solve replaces them); "
+            "drop from the config"
         )
-    # not a valid picard key: shape_freeze_hk is the only shape freeze; |C/H|/std stays as a
-    # reported diagnostic only.
+    # not a valid picard key: |C/H|/std stays as a reported diagnostic only.
     if "snr_min" in cfg.picard:
         raise ValueError(
-            "picard.snr_min was removed (the snr/noop freeze is retired; shape_freeze_hk is the only "
-            "freeze); drop it from the config"
+            "picard.snr_min was removed (the snr/noop freeze is retired); drop it from the config"
         )
-    # only picard.shape_freeze_hk is a valid key; reject old aliases.
-    stale_hk = {"shape_freeze_hkappa", "hk_freeze"} & set(cfg.picard.keys())
+    # the hkappa-gated shape freeze is retired (scan13: inert once the sink integrates s_eff).
+    stale_hk = {"shape_freeze_hk", "shape_freeze_hkappa", "hk_freeze"} & set(cfg.picard.keys())
     if stale_hk:
         raise ValueError(
-            f"picard {sorted(stale_hk)} was renamed picard.shape_freeze_hk; update the config"
+            f"picard {sorted(stale_hk)} was removed (the Patankar damping 1/(1+c*h*kappa) is "
+            "continuous and needs no threshold); drop from the config"
         )
     # accumulate_batchsize (outer batches concatenated per GN step) is redundant with batchsize;
     # not a valid training key -- raise training.batchsize directly instead.
@@ -172,7 +171,6 @@ def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, telemetry, i
         div_factor=cfg.picard.div_factor,
         div_fres=cfg.picard.div_fres,
         use_patankar=cfg.picard.use_patankar,
-        shape_freeze_hk=cfg.picard.shape_freeze_hk,
         weight_rel_floor=c.weight_rel_floor,
         pin_number=cfg.training.pin_number,
         pin_energy=cfg.training.pin_energy,
@@ -384,7 +382,7 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0, tel
 
 def stepping_refs(cfg):
     """Guide-line reference values for Telemetry.plot (batchsize, dt floor/ceiling, pi tol, cfl
-    guard, shape-freeze stiffness) pulled from cfg -- telemetry itself never reads cfg."""
+    guard) pulled from cfg -- telemetry itself never reads cfg."""
     ev = cfg.evolution
     return {
         "batchsize": cfg.training.batchsize,
@@ -392,7 +390,6 @@ def stepping_refs(cfg):
         "dlogx_max": ev.dlogx_max,
         "pi_tol": float(ev.pi.tol) if ev.step_control == "pi" else None,
         "cfl_guard": ev.cfl_guard,
-        "shape_freeze_hk": cfg.picard.shape_freeze_hk,
     }
 
 

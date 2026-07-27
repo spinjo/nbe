@@ -292,7 +292,7 @@ class Telemetry:
     def plot(self, pdf, *, refs=None):
         """Render stepping.pdf into the caller-owned PdfPages `pdf`: one standalone plot per page,
         every page the same size/layout. `refs` is an optional dict of reference values for guide
-        lines (batchsize, pi_tol, dlogx_min/max, cfl_guard, shape_freeze_hk); telemetry never reads
+        lines (batchsize, pi_tol, dlogx_min/max, cfl_guard); telemetry never reads
         cfg itself. Implemented in the plotting section below (matplotlib imported lazily so
         `import beans` stays light/headless-safe)."""
         _plot_stepping(self, pdf, refs or {})
@@ -671,10 +671,9 @@ def _plot_stepping(tel, pdf, refs):
     )
     page(
         "Stepper health",
-        "h·κ Patankar stiffness product; large ⇒ the shape is frozen",
-        species_line(
-            "hkappa", ylabel="h·kappa", scale="log", hlines=(refs.get("shape_freeze_hk"),)
-        ),
+        "h·κ Patankar stiffness product (damping 1/(1+c·h·κ)); κ is a smooth rate, so a jump here "
+        "is dt -- a retry shrink or a held slot, not the physics",
+        species_line("hkappa", ylabel="h·kappa", scale="log"),
     )
     _flag_timeline(tel, pdf, plt)
 

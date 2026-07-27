@@ -66,7 +66,17 @@ class ConstParticle(nn.Module):
         return self.sample(n)
 
 
-class MockBath:
+class BathDouble:
+    """Bath surface the stepper touches beyond get_collision_step_term."""
+
+    def madnis_training_step(self):
+        return {}
+
+    def set_committed_step_term(self, ip, y, step_term):
+        pass
+
+
+class MockBath(BathDouble):
     """Constant collision step term. `const` is a scalar or a per-ip list/dict."""
 
     def __init__(self, const, std: float = 1.0, kappa: float = None):
@@ -80,11 +90,8 @@ class MockBath:
         kp = None if self._kappa is None else float(self._kappa) * o
         return Step(step_term=float(c) * o, std=self._std * o, c_over_h=float(c) * o, kappa=kp)
 
-    def madnis_training_step(self):
-        return {}
 
-
-class LinearBath:
+class LinearBath(BathDouble):
     """dg/dlogx = lambda*g: the step term is lambda*theta read at the live iterate (so the implicit
     solve is the analytic recurrence for g'=lambda*g). Tiny std -> the inner solve is always tight."""
 
@@ -99,11 +106,8 @@ class LinearBath:
         st = self.lam * g * o
         return Step(step_term=st, std=self._std * o, c_over_h=st)
 
-    def madnis_training_step(self):
-        return {}
 
-
-class SplitBath:
+class SplitBath(BathDouble):
     """Per-sample step term alternating +a/-a across the batch: a constant model cannot fit it, so the
     reduced chi^2 plateaus above the floor -> the Picard loop stalls (rejects)."""
 
@@ -117,11 +121,8 @@ class SplitBath:
         st = self.a * sign
         return Step(step_term=st, std=self._std * torch.ones_like(st), c_over_h=st)
 
-    def madnis_training_step(self):
-        return {}
 
-
-class RelapseBath:
+class RelapseBath(BathDouble):
     """A per-iteration constant step term (last value of seq held). With large |g|, a jump between
     iterations spikes the Fisher solve-loss (sval) past div_factor*sval0 while the fit residual
     stays far below the noise scale (fres << 1) -- exercises the relative-vs-fres-floor divergence
@@ -137,9 +138,6 @@ class RelapseBath:
         self.calls += 1
         o = torch.ones_like(y)
         return Step(step_term=c * o, std=self._std * o, c_over_h=c * o)
-
-    def madnis_training_step(self):
-        return {}
 
 
 @pytest.fixture(autouse=True)
