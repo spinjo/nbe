@@ -117,9 +117,10 @@ class AbstractParticle(Module):
         self.sign = 1 if is_boson else -1
         self._dofs = dofs
 
-        # pin gate: True on species whose eta channel the number/energy pins act on (set by the
-        # direct-params subclasses below). MLP heads, non-learnable / reference partners, and the
-        # neff EM node (T is the fit target) stay False.
+        # pin gate: True on species whose (n, <E>) the moment channel constrains to the target's
+        # (set by the learnable subclasses below). The moment solve needs only autodiff moment
+        # gradients, so any head qualifies; non-learnable / reference partners stay False, as does any
+        # species whose fit target IS a moment (pinning it would be circular).
         self.supports_pins = False
 
         assert g_measure in G_MEASURE_POWERS, (
@@ -368,14 +369,15 @@ class LearnedParticle(AbstractParticle):
         self.generator = RelativeKineticEnergyGenerator(inner_generator, self.temperature)
 
         self.num_rho = num_rho
+        # kept so reinit_generator_params redraws exactly what __init__ drew
+        self.generator_init_scale = generator_init_scale
         self.force_mlp = force_mlp and num_rho == 0  # force_mlp is a num_rho==0 concept
         out_channels = (
             inner_generator.num_params
         )  # corr lives IN the logits (log_norm), no +1 channel
+        # the moment channel reads only autodiff moment gradients, so every head qualifies
+        self.supports_pins = True
         if num_rho == 0 and not self.force_mlp:
-            self.supports_pins = (
-                True  # direct-params DF: number/energy pins act on the mixture logits
-            )
             self.net = _DirectParams(
                 inner_generator.num_params,
                 generator_init_scale,
@@ -507,6 +509,24 @@ class LearnedParticle(AbstractParticle):
                 f"{type(self.net).__name__} lacks it (direct-params net only)"
             )
         gp[:] = self.generator.reweight(gp, b)
+
+    @torch.no_grad()
+    def reinit_generator_params(self, sub_seed: int | None = None):
+        # redraw generator_params from scratch, mirroring __init__'s own draw (generator_init_scale
+        # *randn, then zero corr) -- in-place so the optimizer's registered Parameter identity survives
+        # a mid-experiment retry. Direct-params net only (needs the raw generator_params buffer).
+        gp = getattr(self.net, "generator_params", None)
+        if gp is None:
+            raise NotImplementedError(
+                f"reinit needs net.generator_params; {type(self.net).__name__} lacks it "
+                "(supported by the direct-params net only)"
+            )
+        if sub_seed is not None:
+            torch.random.manual_seed(sub_seed)
+        gp[:] = self.generator_init_scale * torch.randn_like(gp)
+        inner = self.generator.generator
+        delta = float(self.generator.log_norm(gp)) - math.log(inner.n_dist)
+        gp[:] = self.generator.shift_log_norm(gp, -delta)
 
     @torch.no_grad()
     def energy_reweight_response(
@@ -864,14 +884,13 @@ class EquilibriumParticle(AbstractParticle):
         # A learnable (T, mu) EquilibriumParticle is a cheap LearnedParticle variant: the same natgrad
         # fit surface (forward / natgrad_constants / fit_quantity) drives the optimizer + ODEStepper
         # with only 1-2 trainable params. num_rho==0 -> direct nn.Parameter, init 0 so the boundary
-        # starts at (T0, mu~0). supports_pins marks the (T, mu) channel as a pin target.
+        # starts at (T0, mu~0). supports_pins marks (T, mu) as the moment channel's coordinates --
+        # a shared net is driven by its owner, so only an owned net qualifies.
         self.equilibrium_partner = None
         if self.learnable:
             out_channels = 2 if learn_chemical_potential else 1
             if num_rho == 0:
-                if isinstance(
-                    net, Module
-                ):  # share an existing T DOF (e.g. photon -> electron's net)
+                if isinstance(net, Module):  # share another species' existing T DOF
                     assert net.generator_params.shape[-1] == out_channels, (
                         "shared net's parameter width must match this particle's (T[, mu]) channels"
                     )
@@ -882,6 +901,7 @@ class EquilibriumParticle(AbstractParticle):
             else:
                 assert net is not None, "learnable EquilibriumParticle with num_rho>0 needs a net"
                 self.net = net(in_channels=num_rho, out_channels=out_channels)
+                self.supports_pins = True
             # fixed (T0, mu0) reference partner (the n_eq reference for the pretrain gates and
             # x-dependence plots). Non-learnable, so its own equilibrium_partner stays None (no recursion).
             self.equilibrium_partner = EquilibriumParticle(

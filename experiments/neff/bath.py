@@ -4,6 +4,7 @@ species (EMParticle): get_collision_step_term(ip=_em_ip) returns the eq. 243 sou
 driving log(T_EM/T0) via the standard natgrad solve. The photon is a real bath particle;
 EMParticle.get_energy_density stays electron-only to avoid double counting."""
 
+import contextlib
 import math
 
 import torch
@@ -183,6 +184,15 @@ class NeffNoMixing(Bath):
         # s_eff replaces the live term in Q: the sink removes exactly what the fit absorbs.
         if self.em_coupling and ip in self._nu_ips:
             self._nu_flux[ip] = self._nu_flux_of(ip, y, step_term)
+
+    @contextlib.contextmanager
+    def diagnostic_eval(self):
+        # the flux cache is per-Picard-iterate solve state; a telemetry redraw must leave it alone
+        saved = (dict(self._nu_flux), dict(self._nu_flux_raw))
+        try:
+            yield
+        finally:
+            self._nu_flux, self._nu_flux_raw = saved
 
     def get_collision_step_term(self, y1, nsamples, ip=0, accumulate=1):
         if self.em_marched and ip == self._em_ip:  # EM species: return the energy-balance source

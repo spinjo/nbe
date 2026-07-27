@@ -21,7 +21,7 @@ bath:
  mass0: ${model.mass0}
 
 training:
- batchsize: 2000          # Ns outer samples; raising it lifts ESS on the heavy-tailed 2->2 flux and cuts the seed-fragile energy leak (unbiased)
+ batchsize: 2000          # Ns outer samples; cuts the per-step variance of the 2->2 flux and the seed-fragile energy leak (unbiased)
  validate_interval: 25
  es_patience: 8
  es_min_delta: 3e-2
@@ -45,6 +45,9 @@ pretrain:
  gate_val_tol: 6.7e-5     # geomean(worst-clean=3.0e-5, best-leaky=1.5e-4) over a 10-seed sweep
                           # (BEST_TUNING_PLAN.md Phase A); ~2.2x margin each side, not the full 3x
                           # target -- revisit with more seeds. Known-leaky seed=1 val=3.7e-4, well above.
+ gate_retries: 5          # a bad seed plateaus well short of the gate within the shared default of
+                          # 2; redrawing needs more attempts to find a new basin
+ reinit_on_retry: true    # each retry redraws the particle's weights + a fresh sub-seed
 
 particles:
  _target_: torch.nn.ModuleList
@@ -56,6 +59,7 @@ evaluation:
  nsamples: 2000           # MC collision budget per point of the xdependence.pdf evaluation walk
  t_points: null           # xdependence walk t's; null -> <=48 evenly spaced committed steps
  nsamples_collision: null # MC sample-budget list for the Fig 2 |C[f](p)| benchmark; null = skip
+ collision_npz_dir: null  # dir (relative to base_dir) for the paper npz export; null = skip
  plot_results: true       # set false to skip results/distribution/density.pdf (collision-only configs)
 
 defaults:
@@ -65,7 +69,8 @@ defaults:
  - _self_
 
 # StaticParticle: set_logx is a no-op (no logx clock at H=0). conc_floor=0.5 bounds f(y) as y->0
-# (blind spot of the y^2*f pretrain loss); rate_floor=0.2 forbids overly broad components that blow up the energy-density moment.
+# (blind spot of the y^2*f pretrain loss); rate_floor=0.2 forbids overly broad components that blow up
+# the energy-density moment. Both are offsets under (conc_mean, rate_mean), not clamps.
 particle0:
  _target_: experiments.best.particle.StaticParticle
  generator_kwargs:

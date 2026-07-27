@@ -20,8 +20,8 @@ evolution:
  dlogx_max: 1.5              # ceiling; shrinks toward dlogx_min in the stiff start + annihilation
 
 electron_particle:
- quadrature: adaptive        # per-step from the live m_e/T_EM: laguerre in the massless start -> hermite as
- num_quad: 64            # m/T crosses 1 through annihilation (the sqrt(zeta) source branch)
+ quadrature: hermgauss       # resolves the rho_e-3P_e=2m^2 eta_e sqrt(zeta) branch; laguerre is insufficient
+ num_quad: 64                # here, and the rule is fixed at construction (m/T sweeps the whole march)
 
 em_closure:
  enabled: true            # the real leak measurement: Q_fitted-Q (neutrino energy accuracy meter)

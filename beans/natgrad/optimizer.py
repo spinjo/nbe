@@ -78,6 +78,23 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         return out
 
     @torch.no_grad()
+    def snapshot(self, i):
+        """Clone of particle i's trainable theta, for restore() after a rejected trial move."""
+        return {n: self._params[i][n].detach().clone() for n in self._names[i]}
+
+    @torch.no_grad()
+    def restore(self, i, snap):
+        for n in self._names[i]:
+            self._params[i][n].copy_(snap[n])
+
+    @torch.no_grad()
+    def add_flat(self, i, delta_flat, alpha=1.0):
+        """theta += alpha*delta in place, from a FLAT vector. alpha is a plain scale, not lr: this is
+        for constraint solves (see natgrad.moments), which are not learning steps."""
+        for name, upd in self.unflatten(i, delta_flat).items():
+            self._params[i][name].add_(upd, alpha=alpha)
+
+    @torch.no_grad()
     def _apply(self, i, dtheta):
         """theta_i <- theta_i + lr * dtheta."""
         for n in self._names[i]:
@@ -104,13 +121,15 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         )
 
     @torch.no_grad()
-    def _direction(self, i, op, r, weights, deflate=None):
-        """Update direction (theta-pytree) plus step-control diagnostics. deflate (Ns,) or (Ns, k):
-        W-metric directions Schur-eliminated from the GN solve (the pinned coordinates; see
-        solvers)."""
+    def _direction(self, i, op, r, weights, moments=None):
+        """Update direction (theta-pytree) plus step-control diagnostics. moments: a MomentChannel
+        bound here, while this particle's factorization is the cached one; the returned step is
+        exactly moment-free, leaving those coordinates to the channel's own solve."""
         extra = dict.fromkeys(self._STEP_CONTROL_KEYS)
-        self.solver.factorize(op, r, weights=weights, chunk_size=self.chunk_size, deflate=deflate)
+        self.solver.factorize(op, r, weights=weights, chunk_size=self.chunk_size)
         delta_flat = self.solver.apply_pinv(self.solver.rhs)
+        if moments is not None:
+            delta_flat = moments.bind(self.solver).neutralize(delta_flat)
 
         if self.step_control == "norm_constraint":
             metric_norm_sq = float((self.solver.jvp(delta_flat) ** 2).sum())
@@ -121,10 +140,23 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         return self.solver.unflatten(delta_flat), extra
 
     @torch.no_grad()
+    def relinearize(self, i, rho, y, weights):
+        """Factorize a fresh Jacobian at the LIVE theta and return the solver, for a constraint solve
+        that has walked away from the shape step's linearization (see natgrad.moments). Overwrites
+        the shared solver's cached factorization, so bind what you need before calling it again."""
+        self.solver.factorize(
+            self._build_op(i, rho, y),
+            torch.zeros_like(weights),  # rhs unused: the caller supplies its own right-hand sides
+            weights=weights,
+            chunk_size=self.chunk_size,
+        )
+        return self.solver
+
+    @torch.no_grad()
     def step(self, closure, apply=True, frozen=None):
         """One optimization step over all particles.
 
-        closure: zero-arg, returns per-particle ``(rho, y, target, weights[, deflate, w_fn])``
+        closure: zero-arg, returns per-particle ``(rho, y, target, weights[, moments, w_fn])``
         (see optional-item comments below). Called once; the line search only re-evaluates the loss.
         apply=False reports diagnostics without moving theta (step_scale is None).
         frozen: optional per-particle bool list; a frozen particle is left untouched and reports None
@@ -141,7 +173,7 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
                     info[k].append(None)
                 continue
             rho, y, target, weights = item[:4]
-            deflate = item[4] if len(item) > 4 else None
+            moments = item[4] if len(item) > 4 else None
             w_obj = weights
             # optional 6th element: fresh-weight closure w_fn(values) -> weights, re-evaluated by the
             # line search at each candidate; None -> line search compares under the frozen w_obj.
@@ -150,7 +182,7 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
             p_hat = op.value_and_jac(self.chunk_size)[0]
             r = p_hat - target
             pre = self._half_weighted_sq(r, w_obj if w_fn is None else w_fn(p_hat)).item()
-            dtheta, extra = self._direction(i, op, r, weights, deflate)
+            dtheta, extra = self._direction(i, op, r, weights, moments)
             if not apply:  # diagnostics-only: leave theta as-is
                 step_scale = None
             elif self.step_control == "line_search":
@@ -171,7 +203,7 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         Writes theta in place (not via _apply, which would double-scale with lr). w_fn, when given,
         re-evaluates the objective weighting at each candidate's own values() instead of the frozen
         `weights`."""
-        snap = {n: self._params[i][n].detach().clone() for n in self._names[i]}
+        snap = self.snapshot(i)
         scale = self.lr
         for _ in range(self.max_backtracks):
             for n in self._names[i]:
@@ -182,6 +214,5 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
             if math.isfinite(post) and post <= pre:
                 return scale
             scale *= 0.5
-        for n in self._names[i]:  # no acceptable step: restore theta
-            self._params[i][n].copy_(snap[n])
+        self.restore(i, snap)  # no acceptable step
         return 0.0

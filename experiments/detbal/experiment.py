@@ -4,10 +4,10 @@ import os
 import torch
 
 from beans.natgrad import NaturalGradientOptimizer
-from beans.pretrain import equilibrium_pretrain_closure
+from beans.pretrain import equilibrium_pretrain_closure, validation_grid
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.bath import SingleParticleBath
-from experiments.detbal.plots import get_z_test, plotter
+from experiments.detbal.plots import plotter
 from experiments.logger import LOGGER
 
 
@@ -46,7 +46,7 @@ class DetailedBalanceExperiment(BaseExperiment):
         val_loss = 0.0
         for p in self.particles:
             p.prepare(rho_cp)
-            y = get_z_test().to(self.device) * p.temperature  # (G,)
+            y = validation_grid().to(self.device) * p.temperature  # (G,)
             # g_measure units (g_weight == y^2 at p=1) to match p.equilibrium_g under eta/energy.
             pred = p.g_weight(y) * p.get_f(y.unsqueeze(0)).squeeze(0)
             val_loss += 0.5 * ((pred - p.equilibrium_g(y)) ** 2).sum().item()
@@ -73,7 +73,7 @@ class DetailedBalanceExperiment(BaseExperiment):
         self.val_metrics["collision_std"].append(std)
 
         if self.cfg.evaluation.track_prob:
-            z = get_z_test()
+            z = validation_grid()
             y = z.to(self.device) * particle.temperature  # flat (G,)
             prob_learned = particle.get_log_prob(y.unsqueeze(0)).exp().squeeze(0)
             f_learned = particle.get_f(y.unsqueeze(0)).squeeze(0)

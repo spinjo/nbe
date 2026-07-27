@@ -76,3 +76,5 @@ pretrain:
                           # null = off
  gate_strict: true        # true -> raise on a bad IC; false -> warn and march anyway
  gate_retries: 2          # gate FAIL re-enters the equilibrium fit (fresh ES window) this many times
+ reinit_on_retry: false   # retry re-initializes the particle's weights + a fresh sub-seed instead of
+                          # continuing to train the same (possibly stuck) basin in place

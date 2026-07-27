@@ -12,6 +12,7 @@ evolution:
 
 evaluation:
  nsamples_collision: [1000, 10000, 100000, 1000000]  # MC budgets to sweep for the Fig 2 benchmark
+ collision_npz_dir: paper   # paper/beans_collision_*.npz, overwritten on every run
  plot_results: false                             # no march here, so results.pdf is a degenerate page
 
 exp_name: best_2to2_collision

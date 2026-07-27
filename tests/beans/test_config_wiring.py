@@ -73,6 +73,15 @@ def test_accumulate_batchsize_and_jump_guard_removed():
     assert "jump_guard" not in best.evolution
 
 
+def test_collision_npz_dir_off_by_default_on_for_the_paper_config():
+    """Only best_2to2_collision exports the paper npz files; a plain best_2to2 march must not
+    write into paper/."""
+    assert _compose("best_2to2").evaluation.collision_npz_dir is None
+    collision = _compose("best_2to2_collision")
+    assert collision.evaluation.collision_npz_dir == "paper"
+    assert collision.evaluation.nsamples_collision
+
+
 def test_force_mlp_override_builds_net_at_num_rho0():
     """force_mlp=true is config-reachable: an MLP head is built at num_rho=0 with in_channels=0"""
     from beans.mlp import MLP

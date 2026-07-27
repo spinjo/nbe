@@ -88,7 +88,7 @@ def test_three_panel_single_and_multi(tmp_path):
 
 
 def _make_telemetry(n_slots=4):
-    tel = Telemetry(1, clock_label="t", log_clock=False)
+    tel = Telemetry(1, clock_label="t", log_clock=False, batchsize=100)
     for i in range(n_slots):
         tel.begin_step()
         tel.rec("n_over_n0", 1.0 - 1e-3 * i)
@@ -103,8 +103,17 @@ def _make_telemetry(n_slots=4):
         tel.rec("reason", "mc-floor")
         tel.rec("converged", i != 1)  # slot 1 not converged -> red-cross overlay
         tel.rec("rate_n", 1e-4)
+        tel.rec("rate_n_se", 2e-6)
         tel.rec("shadow_n", 1.1e-4)
+        tel.rec("shadow_n_se", 3e-6)  # with rate_n_se: feeds the derived gap-z / rel-se pages
         tel.rec("jack_n", 1e-9)
+        tel.rec("rate_E", 2e-4)  # both channels, so the E-side pages are covered too
+        tel.rec("rate_E_se", 4e-6)
+        tel.rec("shadow_E", 2.1e-4)
+        tel.rec("shadow_E_se", 5e-6)
+        tel.rec("jack_E", 2e-9)
+        tel.rec("mom_len", 1e-3)
+        tel.rec("n_over_neq", 1.02)
         tel.rec("select_bias_n", 0.0)
         tel.rec("select_bias_E", 0.0)
         tel.rec("pin_load_n", 0.1)
@@ -112,7 +121,8 @@ def _make_telemetry(n_slots=4):
         tel.rec("n_retry_shrink", 0)
         tel.rec("n_retry_resample", 0)
         tel.rec("held", False)
-        tel.rec_species("ess", [3.0])
+        tel.rec_species("ess", [96.0])
+        tel.rec_species("fit_ess", [3.0])
         tel.rec_species("tail_k", [0.3])
         tel.rec_species("snr", [2.0])
         tel.rec_species("max_share", [0.2])
@@ -120,11 +130,14 @@ def _make_telemetry(n_slots=4):
         tel.rec_species("drift_E", [-2e-3])
         tel.rec_species("solve_mot_n", [1e-3])
         tel.rec_species("pin_n", [1e-4])
+        tel.rec_species("solve_mot_E", [2e-3])
+        tel.rec_species("pin_E", [2e-4])
         tel.rec_species("hkappa", [50.0])
         for k in range(3):
             tel.rec_iter("fres", 1.0 / (k + 1))
             tel.rec_iter("cond", 10.0 * (k + 1))
             tel.rec_iter("step_scale", 1.0)
+            tel.rec_iter("madnis_gnorm", 1e-2)  # flow-trainer page (absent on non-madnis runs)
         tel.end_step(float(i + 1))
     return tel
 
@@ -135,7 +148,7 @@ def test_stepping_pages_render_with_not_converged_crosses(tmp_path):
     tel = _make_telemetry()
     out = tmp_path / "stepping.pdf"
     with PdfPages(out) as file:
-        tel.plot(file, refs={"batchsize": 100, "pi_tol": 1.0})
+        tel.plot(file, refs={"pi_tol": 1.0})  # batchsize guides come from the Telemetry itself
         # one standalone plot per quantity across all classes -> many pages
         assert file.get_pagecount() >= 7
     assert out.stat().st_size > 0

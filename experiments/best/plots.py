@@ -390,10 +390,12 @@ def _plot_xdependence(cfg, plot_path, plot_dict):
 def _plot_collision(plot_path, plot_dict):
     # BEST Fig 2 style. Page 1: |C[f](p)| vs |p| (log-log) per MC budget, plus the semi-analytical
     # curve and MC/analytical ratio panels (falls back to just the top panel if no analytic curve is
-    # present). Page 2: the signed net rate on a linear y-axis.
+    # present). Page 2: the signed net rate on a linear y-axis. The in-run diagnostic view; the
+    # publication figure, which adds BEST's own points, is paper/best_collision.py.
     data = plot_dict["collision_data"]
-    analytic = data.get("analytic")
-    ns_sorted = sorted(k for k in data if k != "analytic")
+    analytic = data.get("analytic")  # on-grid: what the ratio panels divide by
+    line = data.get("analytic_dense", analytic)  # denser copy when present: smoother line only
+    ns_sorted = sorted(k for k in data if not isinstance(k, str))  # the MC budgets
     cmap = plt.get_cmap("viridis")
 
     with PdfPages(f"{plot_path}/collision.pdf") as file:
@@ -442,7 +444,7 @@ def _plot_collision(plot_path, plot_dict):
                 )
 
         if analytic is not None:
-            ax.plot(analytic["y"], analytic["net"].abs(), "r-", lw=1, label="semi-analytical")
+            ax.plot(line["y"], line["net"].abs(), "r-", lw=1, label="semi-analytical")
             ax_ratio.axhline(1.0, color="k", lw=0.5, ls="--")
             ax_ratio.set_ylim(
                 0.5, 1.5
@@ -480,7 +482,7 @@ def _plot_collision(plot_path, plot_dict):
                 label=f"nsamples={ns}",
             )
         if analytic is not None:
-            ax2.plot(analytic["y"], analytic["net"], "r-", lw=1, label="semi-analytical")
+            ax2.plot(line["y"], line["net"], "r-", lw=1, label="semi-analytical")
         ax2.axhline(0.0, color="k", lw=0.5, ls="--")
         ax2.set_xscale("log")
         ax2.set_xlabel(r"$|p|$")

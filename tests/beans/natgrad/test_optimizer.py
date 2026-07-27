@@ -143,8 +143,8 @@ def test_norm_constraint_caps_applied_metric_norm(make_const_case):
 
 
 def test_batch_item_without_w_fn_matches_shorter_tuple(make_const_case):
-    """A 6-element item (rho, y, target, weights, deflate, w_fn) with all optional slots None is
-    bit-identical to the plain 4-element item -- adding the optional slots (deflate=None, w_fn=None)
+    """A 6-element item (rho, y, target, weights, moments, w_fn) with all optional slots None is
+    bit-identical to the plain 4-element item -- adding the optional slots (moments=None, w_fn=None)
     must not change behavior on its own."""
     ca, cb = make_const_case(seed=3), make_const_case(seed=3)
     ft = _target(ca)

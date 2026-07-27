@@ -4,6 +4,8 @@ import math
 
 import torch
 
+from beans.pretrain import pretrain_support
+
 
 def f0(y, p0=3.0, w=2.0):
     return 1.0 / (1.0 + ((y - p0) / w).exp())
@@ -11,13 +13,13 @@ def f0(y, p0=3.0, w=2.0):
 
 @torch.no_grad()
 def warm_start_eta(particle, rho0, batchsize):
-    """One closed-form boson eta-rescale a* = <g,t>/<g,g> (a scale pin like the march's number solve,
-    ODEStepper._pin_number), applied ONCE before pretraining starts to correct corr's initial scale
-    (inits to the mu=0,T=1 BE reference, off by ~10x from the sigmoid IC's normalization)."""
+    """One closed-form boson eta-rescale a* = <g,t>/<g,g> (a scale pin like the march's number
+    constraint, ODEStepper._moment_solve), applied ONCE before pretraining starts to correct corr's
+    initial scale (inits to the mu=0,T=1 BE reference, off by ~10x from the sigmoid IC's
+    normalization)."""
     particle.prepare(rho0)
-    y, _ = particle.sample(batchsize)
-    y = y.squeeze(0).detach()
-    rho = rho0.expand(y.shape[0], -1)
+    y = pretrain_support(particle, rho0, batchsize)
+    rho = rho0.expand(batchsize, -1)
     g = particle.fit_quantity(rho, y).detach()
     # target in the particle's g_measure units (== y^2*f0 at the default p=1) so the eta-rescale
     # <g,t>/<g,g> is unit-consistent with the g-weighted fit_quantity g.
@@ -36,9 +38,8 @@ def sigmoid_pretrain_closure(particles, rho0, batchsize):
         batch = []
         for p in particles:
             p.prepare(rho0)
-            y, _ = p.sample(batchsize)  # (1, Ns)
-            y = y.squeeze(0).detach()  # (Ns,)
-            rho = rho0.expand(y.shape[0], -1)
+            y = pretrain_support(p, rho0, batchsize)
+            rho = rho0.expand(batchsize, -1)
             # regress the g-weighted fit_quantity onto the g-weighted sigmoid IC (g_weight == y^2 at
             # the default p=1, so byte-identical there); a number-units y^2*f0 target would pull the
             # fit to f0*E^(1-p) under g_measure eta/energy and fail the number-units gate.

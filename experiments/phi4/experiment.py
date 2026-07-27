@@ -6,10 +6,9 @@ import torch
 from hydra.utils import instantiate
 
 from beans.ode import ParameterTrajectory
-from beans.pretrain import equilibrium_pretrain_closure
+from beans.pretrain import equilibrium_pretrain_closure, validation_grid
 from beans.telemetry import Telemetry
 from experiments.base_experiment import BaseExperiment
-from experiments.detbal.plots import get_z_test
 from experiments.distributed import broadcast_
 from experiments.eval_utils import (
     collision_breakdown_features,
@@ -23,6 +22,7 @@ from experiments.logger import LOGGER
 from experiments.phi4.plots import plotter
 from experiments.utils import (
     build_stepper,
+    committed_clock,
     enforce_pretrain_gate,
     log_step,
     make_controller,
@@ -58,7 +58,7 @@ class Phi4SingleExperiment(BaseExperiment):
         self.scheme = make_scheme(self.cfg)
         self.controller = make_controller(self.cfg, self.scheme)
         T = particle.temperature
-        self.val_grid = get_z_test(self.cfg.evaluation.grid_size).to(self.device) * T
+        self.val_grid = validation_grid(self.cfg.evaluation.grid_size).to(self.device) * T
         self.logx0 = float(self.cfg.evolution.logx_min)
         self.logx_max = float(self.cfg.evolution.logx_max)
 
@@ -122,14 +122,18 @@ class Phi4SingleExperiment(BaseExperiment):
         enforce_pretrain_gate(
             self,
             evaluate,
-            lambda: BaseExperiment.train(self),
             fail_hint="boundary condition did not reach equilibrium; refusing to march a bad "
             "initial condition",
         )
 
     def _march(self):
         particle = self.particles[0]
-        self.telemetry = Telemetry(1, clock_label=r"$x$ (freeze-out clock)", log_clock=True)
+        self.telemetry = Telemetry(
+            1,
+            clock_label=r"$x$ (freeze-out clock)",
+            log_clock=True,
+            batchsize=self.cfg.training.batchsize,
+        )
         self.stepper = build_stepper(
             self.cfg,
             particle,
@@ -159,13 +163,16 @@ class Phi4SingleExperiment(BaseExperiment):
         )
         held = committed = floor_commits = 0
         for logx_new, dlogx, last, _retries, events in march:
+            held_slot = bool(last.get("rolled_back"))
             # evolution curve at the committed step (re-prepare at B=1; run_step left B=G)
             particle.set_logx(logx_new)
             particle.prepare(self.rho0)
             n = particle.get_number_density().mean().item()
             n_eq = particle.equilibrium_partner.get_number_density().mean().item()
             e = particle.get_energy_density().mean().item()
-            self.march_logx.append(logx_new)
+            if not held_slot:  # a held slot's state sits at logx, not logx_new (see
+                # committed_clock), so recording it would be a wrong n/e, not just a mislabeled one
+                self.march_logx.append(logx_new)
             self.telemetry.rec("n_over_n0", n / self.n_start)
             self.telemetry.rec("e_over_e0", e / self.e_start)
             self.telemetry.rec("n_over_neq", n / n_eq)  # freeze-out relic (physics result)
@@ -178,13 +185,13 @@ class Phi4SingleExperiment(BaseExperiment):
                 extra=f"n/n_eq={n / n_eq:.3f}",
                 tol=tol,
             )
-            self.telemetry.end_step(math.exp(logx_new))
-            if last.get("rolled_back"):
+            self.telemetry.end_step(math.exp(committed_clock(logx_new, dlogx, held_slot)))
+            if held_slot:
                 held += 1
             else:
                 committed += 1
                 floor_commits += events.floor
-        LOGGER.info(f"Finished marching {len(self.march_logx)} steps ({held} held)")
+        LOGGER.info(f"Finished marching {committed} committed steps ({held} held)")
         if committed and floor_commits / committed > 0.5:
             LOGGER.warning(
                 f"{floor_commits}/{committed} committed steps were FLOOR-COMMITs "
@@ -257,7 +264,7 @@ class Phi4SingleExperiment(BaseExperiment):
         if not getattr(self, "trajectory", None) or not self.trajectory.logxs:
             return {}
         restore = restore_fn(self.cfg, self.trajectory)
-        z = get_z_test(self.cfg.evaluation.grid_size).to(self.device)
+        z = validation_grid(self.cfg.evaluation.grid_size).to(self.device)
         particle = self.particles[0]
         out = {}
         for logx in setpoint_logxs(self.cfg, self.trajectory):

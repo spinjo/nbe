@@ -2,6 +2,7 @@
 
 from .flow_trainer import FlowScoreJacobian, FlowTrainer
 from .jacobian import PerSampleJacobian
+from .moments import MomentChannel
 from .optimizer import NaturalGradientOptimizer
 from .solvers import (
     AssembledSVDSolver,
@@ -13,6 +14,7 @@ from .solvers import (
 
 __all__ = [
     "PerSampleJacobian",
+    "MomentChannel",
     "NaturalGradientOptimizer",
     "AssembledSVDSolver",
     "GradientSolver",

@@ -1,5 +1,6 @@
 """Madspace-free doubles for the ODE-stepper tests."""
 
+import contextlib
 from collections import namedtuple
 
 import pytest
@@ -74,6 +75,10 @@ class BathDouble:
 
     def set_committed_step_term(self, ip, y, step_term):
         pass
+
+    @contextlib.contextmanager
+    def diagnostic_eval(self):
+        yield
 
 
 class MockBath(BathDouble):

@@ -13,6 +13,8 @@
 # Folders
 venv/
 runs/
+outputs/
+scratchpad_runs/
 notebooks/
 
 # Others

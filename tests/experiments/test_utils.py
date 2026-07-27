@@ -5,8 +5,10 @@ import pytest
 
 from beans.telemetry import Telemetry
 from experiments.utils import (
+    committed_clock,
     enforce_pretrain_gate,
     log_step,
+    reinit_pretrain_particles,
     run_march,
 )
 
@@ -455,3 +457,73 @@ def test_pretrain_gate_non_strict_warns_and_returns():
     enforce_pretrain_gate(exp, _gate_evaluate([0.5]), lambda: None, fail_hint="bad IC")
     assert exp.pretrain_gate_passed is False
     assert exp.pretrain_gate_rel == pytest.approx(0.5)
+
+
+def test_committed_clock_held_slot_uses_the_prior_position():
+    assert committed_clock(5.0, 2.0, held_slot=True) == pytest.approx(3.0)
+
+
+def test_committed_clock_committed_slot_uses_the_new_position():
+    assert committed_clock(5.0, 2.0, held_slot=False) == pytest.approx(5.0)
+
+
+class _FakeParticle:
+    def __init__(self, unsupported=False):
+        self.unsupported = unsupported
+        self.seeds = []
+
+    def reinit_generator_params(self, sub_seed):
+        if self.unsupported:
+            raise NotImplementedError
+        self.seeds.append(sub_seed)
+
+
+def test_reinit_pretrain_particles_seeds_each_particle_distinctly():
+    exp = _Cfg(rank=0, cfg=_Cfg(seed=7), particles=[_FakeParticle(), _FakeParticle()])
+    reinit_pretrain_particles(exp, attempt=1)
+    assert exp.particles[0].seeds == [7 + 10_000]
+    assert exp.particles[1].seeds == [7 + 10_000 + 97]
+
+
+def test_reinit_pretrain_particles_skips_unsupported_particles():
+    class _NoReinit:
+        pass
+
+    exp = _Cfg(rank=0, cfg=_Cfg(seed=7), particles=[_NoReinit(), _FakeParticle(unsupported=True)])
+    reinit_pretrain_particles(exp, attempt=1)  # neither particle raises out of this call
+
+
+def test_pretrain_gate_default_retrain_reinits_particles_when_flagged(monkeypatch):
+    import experiments.utils as utils_module
+
+    calls = []
+    monkeypatch.setattr(utils_module.BaseExperiment, "train", lambda self: calls.append(self))
+
+    exp = _Cfg(
+        rank=0,
+        cfg=_Cfg(
+            seed=7,
+            pretrain=_Cfg(gate_tol=0.1, gate_strict=True, gate_retries=1, reinit_on_retry=True),
+        ),
+        particles=[_FakeParticle()],
+    )
+    enforce_pretrain_gate(exp, _gate_evaluate([0.5, 0.05]), fail_hint="bad IC")
+    assert calls == [exp]
+    assert exp.particles[0].seeds == [7 + 10_000]  # attempt=1, particle index 0
+
+
+def test_pretrain_gate_default_retrain_skips_reinit_when_off(monkeypatch):
+    import experiments.utils as utils_module
+
+    monkeypatch.setattr(utils_module.BaseExperiment, "train", lambda self: None)
+
+    exp = _Cfg(
+        rank=0,
+        cfg=_Cfg(
+            seed=7,
+            pretrain=_Cfg(gate_tol=0.1, gate_strict=True, gate_retries=1, reinit_on_retry=False),
+        ),
+        particles=[_FakeParticle()],
+    )
+    enforce_pretrain_gate(exp, _gate_evaluate([0.5, 0.05]), fail_hint="bad IC")
+    assert exp.particles[0].seeds == []

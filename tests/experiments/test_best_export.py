@@ -1,0 +1,73 @@
+"""The paper npz contract for the BEST Fig-2 collision curves: filenames, key sets and the grid.
+Pure round-trip on synthetic data -- no experiment is constructed, per the standing no-heavy-e2e
+preference."""
+
+import json
+import math
+
+import numpy as np
+import pytest
+import torch
+
+from experiments.best.experiment import BestThermalizationExperiment
+from experiments.best.export import write_collision_npz
+
+BASELINE_NPZ = "paper/best_baseline.npz"
+
+
+def _curve(n, scale):
+    return {
+        "y": torch.linspace(0.1, 50.0, n),
+        "net": scale * torch.ones(n),
+        "net_std": 0.1 * scale * torch.ones(n),
+    }
+
+
+def test_collision_npz_records_roundtrip(tmp_path):
+    """One file per curve; MC files carry C_std, the analytic file does not (deterministic
+    quadrature); per-curve meta identifies the kind and the budget."""
+    data = {1000: _curve(5, 1.0), 10000: _curve(5, 2.0), "analytic": _curve(5, 3.0)}
+    meta_common = {"n_grid": 5, "run_name": "test_0000"}
+    meta_by_key = {"analytic": {"n_F": 200}, 1000: {"accumulate": 1}}
+
+    paths = write_collision_npz(str(tmp_path), data, meta_common, meta_by_key)
+    assert {p.rsplit("/", 1)[-1] for p in paths} == {
+        "beans_collision_n1000.npz",
+        "beans_collision_n10000.npz",
+        "beans_collision_analytic.npz",
+    }
+
+    mc = np.load(tmp_path / "beans_collision_n10000.npz")
+    assert set(mc.files) == {"p", "C", "C_std", "meta"}
+    assert np.allclose(mc["C"], 2.0) and np.allclose(mc["C_std"], 0.2)
+    mc_meta = json.loads(str(mc["meta"]))
+    assert mc_meta["kind"] == "beans_mc" and mc_meta["nsamples"] == 10000
+    assert mc_meta["run_name"] == "test_0000" and "accumulate" not in mc_meta
+
+    ana = np.load(tmp_path / "beans_collision_analytic.npz")
+    assert set(ana.files) == {"p", "C", "meta"}  # no C_std by design
+    ana_meta = json.loads(str(ana["meta"]))
+    assert ana_meta["kind"] == "beans_analytic" and ana_meta["n_F"] == 200
+    assert np.allclose(ana["p"], np.linspace(0.1, 50.0, 5))
+
+
+def test_collision_grid_matches_best_baseline():
+    """beans' collision grid must land element-wise on BEST's, so paper/best_collision.py never
+    interpolates. Tolerance is 1 ulp: torch's 10**linspace and numpy's logspace differ there."""
+    assert BestThermalizationExperiment._COLLISION_N_GRID == 100
+    beans = (
+        10
+        ** torch.linspace(
+            math.log10(BestThermalizationExperiment._COLLISION_P_MIN),
+            math.log10(BestThermalizationExperiment._COLLISION_P_MAX),
+            BestThermalizationExperiment._COLLISION_N_GRID,
+            dtype=torch.float64,  # the experiment runs under use_float64
+        )
+    ).numpy()
+
+    try:
+        best = np.load(BASELINE_NPZ)["p"]
+    except FileNotFoundError:
+        pytest.skip(f"{BASELINE_NPZ} not present (run paper/best_baseline.py)")
+    assert best.shape == beans.shape
+    assert np.allclose(beans, best, rtol=1e-12, atol=0.0)

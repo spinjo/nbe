@@ -10,13 +10,27 @@ validate_interval: 100
 es_patience: 10
 es_min_delta: 0.0            # min relative val improvement to reset ES patience
 
-# x-march outer-draw / preconditioner knobs (read by build_stepper). Pins deflate the collision-unconstrained
-# moments from the shape GN solve and fix them by an exact 1-D solve; both on -> rank-2 (n AND <E>).
-pin_number: true             # pin n via the corr scale
-pin_energy: true             # pin <E> via the exp(-beta*E) energy reweight (boson only)
+# x-march outer-draw / preconditioner knobs (read by build_stepper). Pins constrain the collision-
+# unconstrained moments: the shape GN step is made exactly moment-free and the moments are resolved
+# by a rank-k solve on the autodiff moment gradients (beans/natgrad/moments.py), so the mechanism is
+# parametrization-agnostic (direct params, MLP head, equilibrium (T, mu) alike).
+pin_number: true             # pin the IS number moment n = sum(g/q) to the target's
+pin_energy: true             # pin the INTENSIVE mean energy <E> = e/n to the target's
 debias_pin: true             # subtract the leading O(1/B) self-normalized ratio bias from the energy pin's
                              # target <E>_t=sum(E t/q)/sum(t/q) via a delete-half jackknife; genuine estimator
                              # accuracy fix, not a clamp.
+moment_iters: 6              # chord-Newton residual refreshes per solve (Jacobian frozen at the shape GN's
+                             # factorization, so each is one forward -- no extra assemble)
+moment_tol: 1.0e-8           # relative moment residual for early exit; decades below <E>_t's own O(1/B)
+                             # sampling uncertainty, so tighter buys nothing.
+moment_cfl: 1.0              # cap on one moment move's relative Fisher-Rao length sqrt(r^T G^-1 r / <g,g>_W).
+                             # An absolute backstop (1.0 == a move the size of the fit), not a throttle:
+                             # backtracking does the safeguarding.
+moment_on_noop: true         # also run the moment solve when Picard exits `noop` (no shape step applied, but
+                             # logx still advances). Rejected exits (stall/cap) never run it either way.
+moment_rcond: 1.0e-6         # eigenfilter on the k x k moment GRAM, NOT natgrad.solver.rcond (which filters
+                             # F). det G ~ n^2*Var(E), so it cuts on relative energy spread: a flat spectrum
+                             # drops the energy row and the number pin still lands.
 stratified: false            # draw the outer batch by exact stratified inverse-CDF instead of iid -- same
                              # density, lower estimator variance; composes with any g_measure and particle class.
 g_measure: number            # which moment g_p(y) = y^2*E(y)^(p-1)*f is fitted & sampled: eta(p=0) |

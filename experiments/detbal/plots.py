@@ -441,7 +441,3 @@ def plotter(cfg, plot_path, plot_dict):
             with imageio.get_writer(mp4_path, fps=fps) as writer:
                 for im in reversed(images):
                     writer.append_data(np.asarray(im.convert("RGB")))
-
-
-def get_z_test(n=1000):
-    return 10 ** torch.linspace(-2, 2, n)

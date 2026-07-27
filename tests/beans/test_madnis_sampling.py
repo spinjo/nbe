@@ -254,6 +254,23 @@ def test_score_matches_log_q_sample():
     assert torch.isfinite(score.exp()).all() and (score.exp() > 0).all()
 
 
+def test_exp_unit_map_truncates_far_tail():
+    """unit_map="exp" is u = 1-exp(-z), so every z past -log(eps) ~ 36 collapses onto the same u: the
+    y <-> u round trip loses the value entirely there, whatever the distribution. Any consumer that
+    re-derives y from u (the MadNIS score) then disagrees with what was sampled, which is why that test
+    runs on the maps that scale z by the mixture's own width. Those have ceilings too, just further out
+    and distribution-dependent -- this pins the fixed one."""
+    torch.set_default_dtype(torch.float64)
+    p = _learned_particle(mass=1.0, is_boson=True, unit_map="exp")
+    p.prepare(torch.zeros(1, 0))
+    for z, lossy in ((10.0, False), (40.0, True)):  # z = kinetic energy / T
+        y = torch.tensor([[z * (z + 2.0)]]).sqrt()
+        u, _ = p.map_to_unit(y)
+        y_back, _ = p.map_from_unit(u)
+        rel = float(((y_back - y) / y).abs().max())
+        assert (rel > 1e-3) if lossy else (rel < 1e-12), f"z={z}: rel={rel:.3e}"
+
+
 def test_cache_off_by_default():
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)

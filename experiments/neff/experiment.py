@@ -9,10 +9,9 @@ from omegaconf import open_dict
 from beans.natgrad import NaturalGradientOptimizer
 from beans.ode import ParameterTrajectory
 from beans.particle import EquilibriumParticle
-from beans.pretrain import equilibrium_pretrain_closure
+from beans.pretrain import equilibrium_pretrain_closure, validation_grid
 from beans.telemetry import Telemetry
 from experiments.base_experiment import BaseExperiment
-from experiments.detbal.plots import get_z_test
 from experiments.distributed import broadcast_
 from experiments.eval_utils import (
     collision_breakdown_features,
@@ -31,6 +30,7 @@ from experiments.neff.analytic import (
 from experiments.neff.plots import PROC_LABELS_BY_CLASS, plotter
 from experiments.utils import (
     build_stepper,
+    committed_clock,
     enforce_pretrain_gate,
     log_step,
     make_controller,
@@ -128,7 +128,7 @@ class NeffNoMixingExperiment(BaseExperiment):
         self.scheme = make_scheme(self.cfg)
         self.controller = make_controller(self.cfg, self.scheme)
         T = nu_e.temperature
-        self.val_grid = get_z_test(self.cfg.evaluation.grid_size).to(self.device) * T
+        self.val_grid = validation_grid(self.cfg.evaluation.grid_size).to(self.device) * T
         self.logx0 = float(self.cfg.evolution.logx_min)
         self.logx_max = float(self.cfg.evolution.logx_max)
 
@@ -231,8 +231,17 @@ class NeffNoMixingExperiment(BaseExperiment):
         trajectory = ParameterTrajectory(
             torch.nn.ModuleList([self.electron]), particles=[self.electron, self.photon]
         )
+        # Run A has no stepping plots (plot_training reads self.telemetry, left None here); the
+        # collector exists because the stepper always records into one.
         stepper = build_stepper(
-            self.cfg, marched, self.bath, opt, self.scheme, rho0=self.rho0, ip=[self.bath._em_ip]
+            self.cfg,
+            marched,
+            self.bath,
+            opt,
+            self.scheme,
+            rho0=self.rho0,
+            telemetry=Telemetry(len(marched), clock_label="x", log_clock=True),
+            ip=[self.bath._em_ip],
         )
         self.electron.set_logx(self.logx0)
         self.electron.prepare(self.rho0)
@@ -297,7 +306,6 @@ class NeffNoMixingExperiment(BaseExperiment):
         enforce_pretrain_gate(
             self,
             evaluate,
-            lambda: BaseExperiment.train(self),
             fail_hint="boundary condition did not reach equilibrium; refusing to march a bad "
             "initial condition",
         )
@@ -306,6 +314,9 @@ class NeffNoMixingExperiment(BaseExperiment):
         # stepper marches both neutrino species (bath ips 1,2) plus the EM sector (EMParticle, bath ip 0).
         marched = [*self.particles, self.electron]  # [nu_e, nu_x, EMParticle]
         ips = [*self.neutrino_ips, self.bath._em_ip]  # [1, 2, 0]
+        # the EM sink reads every neutrino's committed flux of the CURRENT Picard iterate, so it must
+        # be the last species the stepper assembles (see NeffNoMixing._em_step_term)
+        assert ips[-1] == self.bath._em_ip, "EM species must be marched last"
         # optimizer was built over neutrinos only at setup; rebuild over marched so EM temperature steps too.
         old = self.optimizer
         self.optimizer = NaturalGradientOptimizer(
@@ -318,7 +329,10 @@ class NeffNoMixingExperiment(BaseExperiment):
             norm_constraint_C=old.norm_constraint_C,
         )
         self.telemetry = Telemetry(
-            len(marched), clock_label=r"$x$ (freeze-out clock)", log_clock=True
+            len(marched),
+            clock_label=r"$x$ (freeze-out clock)",
+            log_clock=True,
+            batchsize=self.cfg.training.batchsize,
         )
         self.stepper = build_stepper(
             self.cfg,
@@ -361,6 +375,7 @@ class NeffNoMixingExperiment(BaseExperiment):
                 self.e_start,
             )
         for logx_new, dlogx, last, _retries, events in march:
+            held_slot = bool(last.get("rolled_back"))
             # evolution curve at the committed step (re-prepare at B=1; run_step left B=Ns)
             for nu in self.particles:
                 nu.set_logx(logx_new)
@@ -381,17 +396,17 @@ class NeffNoMixingExperiment(BaseExperiment):
             T_EM = float(self.electron.get_temperature().reshape(-1)[0])
             rho_gamma = float(self.photon.get_energy_density().mean())
             n_eff = neff_from_densities(e, T_EM, rho_gamma=rho_gamma)
-            # T_EM / N_eff curves record COMMITTED steps only: a held slot (rolled_back) restored the old
+            # T_EM / N_eff / march_logx curves record COMMITTED steps only: a held slot restored the old
             # state but carries the attempted logx_new, so recording it would draw a flat-T sawtooth at
             # spurious x. The telemetry below still logs the held attempt (stepping.pdf plots those too).
-            if not last.get("rolled_back"):
+            if not held_slot:
+                self.march_logx.append(logx_new)
                 self._record_em_step(logx_new, T_EM, record_ref=not self.bath.em_coupling)
                 self.march_neff.append(n_eff)
                 self.march_e_species.append(e_by_species)
             # closure accumulation runs ONLY on committed steps: a held slot didn't advance logx and
             # its _em_last is the rejected attempt's stale state, so including it would double-count W/Q.
-            # Its own logx list keeps the closure series aligned (march_logx still keeps held entries).
-            if self._em_closure_on and not last.get("rolled_back"):
+            if self._em_closure_on and not held_slot:
                 em = self.bath._em_last
                 src_new = em["src_new"]
                 qsrc, qsrc_raw = em["coupling_source"], em["coupling_source_raw"]
@@ -408,7 +423,6 @@ class NeffNoMixingExperiment(BaseExperiment):
                 self.q_leak.append(Qfit - Q)
                 self.q_picard.append(Q_raw - Q)
                 prev_src, prev_qsrc, prev_qsrc_raw, prev_rho_nu = src_new, qsrc, qsrc_raw, e
-            self.march_logx.append(logx_new)
             self.telemetry.rec("n_over_n0", n_ratio)
             self.telemetry.rec("e_over_e0", e_ratio)
             self.telemetry.rec("dt", dlogx)
@@ -417,13 +431,13 @@ class NeffNoMixingExperiment(BaseExperiment):
                 f"N_eff={n_eff:.4f}"
             )
             log_step(LOGGER, self.telemetry, f"logx={logx_new:.3f}", last, extra=extra, tol=tol)
-            self.telemetry.end_step(math.exp(logx_new))
-            if last.get("rolled_back"):
+            self.telemetry.end_step(math.exp(committed_clock(logx_new, dlogx, held_slot)))
+            if held_slot:
                 held += 1
             else:
                 committed += 1
                 floor_commits += events.floor
-        LOGGER.info(f"Finished marching {len(self.march_logx)} steps ({held} held)")
+        LOGGER.info(f"Finished marching {committed} committed steps ({held} held)")
         if committed and floor_commits / committed > 0.5:
             LOGGER.warning(
                 f"{floor_commits}/{committed} committed steps were FLOOR-COMMITs "
@@ -630,7 +644,7 @@ class NeffNoMixingExperiment(BaseExperiment):
         # learned-vs-equilibrium neutrino distribution (+ Phi fits) at each x setpoint, keyed by x
         if not getattr(self, "trajectory", None) or not self.trajectory.logxs:
             return {}
-        z = get_z_test(self.cfg.evaluation.grid_size).to(self.device)
+        z = validation_grid(self.cfg.evaluation.grid_size).to(self.device)
         neutrino = self.particles[0]
         out = {}
         for logx in setpoint_logxs(self.cfg, self.trajectory):

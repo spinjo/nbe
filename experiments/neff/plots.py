@@ -98,8 +98,8 @@ def _plot_results(cfg, plot_path, plot_dict):
 
 def _page_neff(file, plot_dict):
     # N_eff(x) with reference lines (3 = coupling off; 3.034 = no-QED/no-mixing collision-only value,
-    # coupling on). em_logx (committed steps only) is the matching axis -- march_neff/T_EM skip held
-    # slots that march_logx keeps, so pairing with march_logx would misalign the lengths.
+    # coupling on). em_logx is the normal axis; march_logx is a committed-steps-only fallback (both
+    # skip held slots, so either pairs cleanly with march_neff/T_EM).
     neff = plot_dict.get("march_neff")
     if not neff:
         return

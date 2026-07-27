@@ -79,29 +79,13 @@ class _SpectralSolver:
         self._rhs = None  # weighted residual rhs = -(sw*r)
         self._op = None
 
-    def _weighted_J_rhs(self, op, r, weights, chunk_size, deflate=None):
-        """Assemble J (Ns, Np) and rhs = -r, sqrt(weight)-scaled when weights are given.
-
-        deflate (Ns,) or (Ns, k): projects those directions out of rhs and every J column (Schur
-        deflation), so the solve runs on their orthogonal complement.
-        """
+    def _weighted_J_rhs(self, op, r, weights, chunk_size):
+        """Assemble J (Ns, Np) and rhs = -r, sqrt(weight)-scaled when weights are given."""
         J = op.assemble(chunk_size=chunk_size)  # (Ns, Np)
-        if weights is not None:
-            sw = weights.sqrt()
-            J, rhs = sw[:, None] * J, -sw * r
-            U = sw[:, None] * deflate if deflate is not None else None
-        else:
-            J, rhs, U = J, -r, deflate
-        if U is not None:  # project span(U) out of rhs and each column of J (whitened Euclidean)
-            if U.ndim == 1:
-                U = U.unsqueeze(-1)
-            # pinv of the small (k x k) Gram is rank-safe: collinear/degenerate deflate directions
-            # collapse cleanly (a zero column projects nothing; a near-collinear pair keeps its span)
-            Ut = U.transpose(-2, -1)
-            Ginv = torch.linalg.pinv(Ut @ U)
-            rhs = rhs - U @ (Ginv @ (Ut @ rhs))
-            J = J - U @ (Ginv @ (Ut @ J))
-        return J, rhs
+        if weights is None:
+            return J, -r
+        sw = weights.sqrt()
+        return sw[:, None] * J, -sw * r
 
     def _record_diagnostics(self, rank_ceiling):
         self.sigma_max, self.sigma_min, self.n_truncated = _diagnostics(
@@ -125,6 +109,10 @@ class _SpectralSolver:
         """J @ delta_flat (R^Ns); the metric norm (norm_constraint step control), without forming S."""
         return self._J @ delta_flat
 
+    def vjp(self, vec):
+        """J^T @ vec (R^Np); the transpose companion to jvp (moment gradients, see natgrad.moments)."""
+        return self._J.T @ vec
+
     def unflatten(self, flat):
         return self._op.unflatten(flat)
 
@@ -140,8 +128,8 @@ class AssembledSVDSolver(_SpectralSolver):
     Avoids forming J^T J / J J^T, so the spectrum is resolved without squaring the condition number.
     """
 
-    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None):
-        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate)
+    def factorize(self, op, r, weights=None, chunk_size=None):
+        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size)
         U, S, Vh = torch.linalg.svd(J, full_matrices=False)  # S descending
         inv, keep = _filtered_inverse(S * S, self.rcond, self.diag_shift)
         self._J, self._rhs, self._op = J, rhs, op
@@ -161,8 +149,8 @@ class TruncatedSVDSolver(_SpectralSolver):
     above rcond, else truncation changes the update.
     """
 
-    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None):
-        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate)
+    def factorize(self, op, r, weights=None, chunk_size=None):
+        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size)
         q = min((self.k or min(J.shape)) + 5, min(J.shape))  # +5 oversampling for accuracy
         U, S, V = torch.svd_lowrank(
             J, q=q, niter=self.power_iterations
@@ -184,8 +172,8 @@ class GramEighSolver(_SpectralSolver):
     Squares the condition number kappa(J)^2 vs AssembledSVDSolver.
     """
 
-    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None):
-        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate)
+    def factorize(self, op, r, weights=None, chunk_size=None):
+        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size)
         K = J @ J.T
         evals, evecs = _robust_eigh(K)  # ascending
         evals = evals.clamp_min(0)
@@ -209,8 +197,8 @@ class GradientSolver(_SpectralSolver):
     diagnostics are None.
     """
 
-    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None):
-        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate)
+    def factorize(self, op, r, weights=None, chunk_size=None):
+        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size)
         self._J, self._rhs, self._op = J, rhs, op
         self.sigma, self.rank = None, None  # no spectrum -> None diagnostics
         self._record_diagnostics(min(J.shape))
@@ -225,8 +213,8 @@ class NaiveEighSolver(_SpectralSolver):
     Cheap when Np << Ns; squares kappa(J)^2 like GramEighSolver.
     """
 
-    def factorize(self, op, r, weights=None, chunk_size=None, deflate=None):
-        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size, deflate)
+    def factorize(self, op, r, weights=None, chunk_size=None):
+        J, rhs = self._weighted_J_rhs(op, r, weights, chunk_size)
         S = J.T @ J  # (Np, Np)
         evals, evecs = _robust_eigh(S)  # ascending
         evals = evals.clamp_min(0)

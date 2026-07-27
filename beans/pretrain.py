@@ -1,7 +1,24 @@
 """Pretrain particles to the equilibrium g_p at one control point rho0 (the x0 initial condition).
 
-Draws from the particle's OWN g_measure-matched outer law (power=0 -> sample(), else sample_outer),
-so the pretrain objective's sampling density and fit target always agree."""
+Support points are drawn log-uniformly over the fit window in z = y/T. That measure is theta-
+independent, so the objective is a fixed functional Gauss-Newton can descend, and it is the same
+measure the validation grid and the pretrain gate score on."""
+
+import torch
+
+Z_DECADES = (-2.0, 2.0)  # log10(y/T) window that the pretrain fits and the validation grid spans
+
+
+def validation_grid(n=1000):
+    """Deterministic log-spaced z = y/T grid over the fit window (validation / snapshot support)."""
+    return torch.logspace(*Z_DECADES, n)
+
+
+def pretrain_support(particle, rho0, batchsize):
+    """(Ns,) log-uniform y over the fit window, in the particle's own temperature units."""
+    lo, hi = Z_DECADES
+    u = torch.rand(batchsize, device=rho0.device, dtype=rho0.dtype)
+    return particle.temperature * 10 ** (lo + (hi - lo) * u)
 
 
 def equilibrium_pretrain_closure(particles, rho0, batchsize):
@@ -11,10 +28,8 @@ def equilibrium_pretrain_closure(particles, rho0, batchsize):
         batch = []
         for p in particles:
             p.prepare(rho0)
-            power = p.g_power
-            y, _ = p.sample(batchsize) if power == 0 else p.sample_outer(batchsize, power=power)
-            y = y.squeeze(0).detach()  # (Ns,)
-            rho = rho0.expand(y.shape[0], -1)
+            y = pretrain_support(p, rho0, batchsize)
+            rho = rho0.expand(batchsize, -1)
             batch.append((rho, y, p.equilibrium_g(y), None))
         return batch
 

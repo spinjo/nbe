@@ -1,5 +1,6 @@
 import math
 
+import pytest
 import torch
 
 from beans.mlp import MLP
@@ -304,3 +305,54 @@ def test_migrate_legacy_generator_params_round_trip():
     corr_mig = float(p.generator.log_norm(migrated)) - math.log(inner.n_dist)
     assert abs(corr_new) < 1e-9  # fresh init -> corr 0
     assert abs(corr_mig - c) < 1e-9  # migration reproduces the old eta_bare exactly
+
+
+def test_reinit_generator_params_same_seed_is_deterministic():
+    """Same sub_seed -> the exact same redraw (a retry loop must be reproducible given a seed)."""
+    torch.set_default_dtype(torch.float64)
+    p = _particle()
+    before = p.net.generator_params.detach().clone()
+
+    p.reinit_generator_params(sub_seed=42)
+    first = p.net.generator_params.detach().clone()
+    assert not torch.allclose(first, before)  # actually redrawn
+
+    p.reinit_generator_params(sub_seed=42)
+    second = p.net.generator_params.detach().clone()
+    torch.testing.assert_close(
+        first, second, rtol=0, atol=0
+    )  # deterministic given the same sub_seed
+
+
+def test_reinit_generator_params_different_seeds_differ():
+    """Different sub_seeds -> genuinely different basins, not the same redraw twice."""
+    torch.set_default_dtype(torch.float64)
+    p = _particle()
+
+    p.reinit_generator_params(sub_seed=1)
+    first = p.net.generator_params.detach().clone()
+    p.reinit_generator_params(sub_seed=2)
+    second = p.net.generator_params.detach().clone()
+    assert not torch.allclose(first, second)
+
+
+def test_reinit_generator_params_zeroes_corr_and_keeps_parameter_identity():
+    """Mirrors __init__'s own contract: corr == 0 right after a reinit, and the Parameter OBJECT (not
+    just its value) is preserved in-place, since a live optimizer holds a reference to it."""
+    torch.set_default_dtype(torch.float64)
+    p = _particle()
+    gp_before = p.net.generator_params
+
+    p.reinit_generator_params(sub_seed=7)
+    assert p.net.generator_params is gp_before  # same object, mutated in place
+
+    _, corr = p._split_params(p.net.generator_params)
+    torch.testing.assert_close(corr, torch.zeros(()), atol=1e-9, rtol=0)
+
+
+def test_reinit_generator_params_raises_on_mlp_head():
+    """force_mlp has no net.generator_params buffer to redraw -- direct-params net only."""
+    torch.set_default_dtype(torch.float64)
+    particle = _particle(force_mlp=True, net=_mlp_net)
+    with pytest.raises(NotImplementedError):
+        particle.reinit_generator_params(sub_seed=1)

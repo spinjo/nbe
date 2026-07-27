@@ -13,6 +13,7 @@ from beans.ode import (
     PIController,
 )
 from beans.particle import DegenerateProposalError
+from experiments.base_experiment import BaseExperiment
 from experiments.logger import LOGGER
 
 # Yielded per committed/held march slot. StepEvents fields are per-slot, not cumulative --
@@ -175,6 +176,11 @@ def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, telemetry, i
         pin_number=cfg.training.pin_number,
         pin_energy=cfg.training.pin_energy,
         debias_pin=cfg.training.debias_pin,
+        moment_iters=cfg.training.moment_iters,
+        moment_tol=cfg.training.moment_tol,
+        moment_cfl=cfg.training.moment_cfl,
+        moment_rcond=cfg.training.moment_rcond,
+        moment_on_noop=cfg.training.moment_on_noop,
         stratified=cfg.training.stratified,
         tol=tol,
         atol=en.atol,
@@ -188,11 +194,35 @@ def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, telemetry, i
     )
 
 
-def enforce_pretrain_gate(exp, evaluate, retrain, *, fail_hint):
+def reinit_pretrain_particles(exp, attempt):
+    """Redraw exp.particles' generator_params for pretrain-gate retry `attempt` (>=1), the bad-seed
+    rescue behind pretrain.reinit_on_retry. Deterministic sub-seed per (rank, attempt, particle
+    index); in-place, so the natgrad optimizer's captured Parameter identity survives. Particles
+    without a reinit-able generator (MLP heads, EquilibriumParticle/EMParticle) are skipped."""
+    base_seed = exp.cfg.seed if exp.cfg.seed is not None else 0
+    for ip, particle in enumerate(exp.particles):
+        reinit = getattr(particle, "reinit_generator_params", None)
+        if reinit is None:
+            continue
+        sub_seed = int(base_seed) + exp.rank + 10_000 * attempt + 97 * ip
+        try:
+            reinit(sub_seed)
+        except NotImplementedError:
+            continue
+        LOGGER.info(
+            f"  reinit particle[{ip}] weights (sub_seed={sub_seed}) before gate retry {attempt}"
+        )
+
+
+def enforce_pretrain_gate(exp, evaluate, retrain=None, *, fail_hint):
     """Shared pretrain-gate verdict with retry (phi4 / phi4_n / best / neff). `evaluate` recomputes
-    the gate residual and returns (rel, desc); on FAIL, `retrain` re-enters the equilibrium fit (same
-    params/optimizer, fresh early-stopping window) up to pretrain.gate_retries times. `evaluate` must
-    be deterministic across ranks (same retry count) in distributed mode."""
+    the gate residual and returns (rel, desc); on FAIL, re-enters the equilibrium fit (same
+    params/optimizer, fresh early-stopping window) up to pretrain.gate_retries times.
+
+    `retrain` defaults to None: re-run BaseExperiment.train(exp), first reinitializing the particles
+    (reinit_pretrain_particles) when pretrain.reinit_on_retry is set. Pass an explicit closure only
+    for extra pre-retrain setup (best's sigmoid warm_start_eta rescale). `evaluate` must be
+    deterministic across ranks (same retry count) in distributed mode."""
     pre = exp.cfg.pretrain
     tol = float(pre.gate_tol)
     retries = int(pre.gate_retries)
@@ -210,7 +240,12 @@ def enforce_pretrain_gate(exp, evaluate, retrain, *, fail_hint):
                 f"{msg} -- re-entering the equilibrium fit "
                 f"(gate retry {attempt + 1}/{retries}, fresh early-stopping window)"
             )
-            retrain()
+            if retrain is not None:
+                retrain()
+            else:
+                if pre.reinit_on_retry:
+                    reinit_pretrain_particles(exp, attempt + 1)
+                BaseExperiment.train(exp)
         elif pre.gate_strict:
             raise RuntimeError(
                 f"{msg} -- {fail_hint} (set pretrain.gate_strict=false to march anyway)."
@@ -381,16 +416,22 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0, tel
 
 
 def stepping_refs(cfg):
-    """Guide-line reference values for Telemetry.plot (batchsize, dt floor/ceiling, pi tol, cfl
-    guard) pulled from cfg -- telemetry itself never reads cfg."""
+    """Guide-line reference values for Telemetry.plot (dt floor/ceiling, pi tol, cfl guard) pulled
+    from cfg -- telemetry itself never reads cfg."""
     ev = cfg.evolution
     return {
-        "batchsize": cfg.training.batchsize,
         "dlogx_min": ev.dlogx_min,
         "dlogx_max": ev.dlogx_max,
         "pi_tol": float(ev.pi.tol) if ev.step_control == "pi" else None,
         "cfl_guard": ev.cfl_guard,
     }
+
+
+def committed_clock(x_new, dx, held_slot):
+    """The true (not attempted) position of a slot yielded by run_march: a held slot didn't advance,
+    so its attempted endpoint x_new is spurious both as a telemetry.end_step clock and for any
+    physics value computed there -- callers keep held slots out of their own results curves."""
+    return x_new - dx if held_slot else x_new
 
 
 def log_step(logger, telemetry, clock_str, last, *, extra="", tol=None):

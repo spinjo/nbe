@@ -15,25 +15,34 @@ Slot lifecycle:
   end_step(clock)         # experiment call, once per yielded slot: commits the scratch and pads
                           # every known curve to keep all curves index-aligned to `clock`
 
-Curves auto-register on first `rec`; there is no fixed schema (the metric names in TELEMETRY_PLAN
-are convention). Held slots ARE committed (with held=True) so curves stay aligned and the flag
-timeline still shows them.
+Curves auto-register on first `rec`; there is no fixed schema (the metric names are convention).
+Held slots ARE committed (with held=True) so curves stay aligned and the flag timeline still
+shows them.
 """
 
 import math
 
 import torch
 
-# fractional-drift values are O(1); a stored magnitude beyond this is a numerical blowup. The
-# selection-bias ingest winsorizes at this so downstream sd/plot arithmetic can't overflow.
-_SANITY_ABS = 1e3
+
+def _as_weights(weights):
+    w = torch.as_tensor(weights).reshape(-1).double()
+    return w[torch.isfinite(w)]
+
+
+def ess(weights):
+    """Effective sample size (sum|w|)^2 / sum w^2 of an estimand's per-sample terms (the stepper
+    passes the collision-flux weights s/q). A vector proportional to its own sampling density has a
+    batch-independent ess and measures nothing."""
+    w = _as_weights(weights).abs()
+    s = float(w.sum())
+    return s * s / float((w * w).sum()) if (w.numel() and s > 0) else float("nan")
 
 
 def max_share(weights):
     """Largest single-sample weight fraction max(w)/sum(w) of an importance-sampling weight vector
     ("one draw carries X% of the estimate"). Companion to ess/pareto_k from the same weights."""
-    w = torch.as_tensor(weights).reshape(-1).double().abs()
-    w = w[torch.isfinite(w)]
+    w = _as_weights(weights).abs()
     s = float(w.sum())
     return float(w.max()) / s if (w.numel() and s > 0) else float("nan")
 
@@ -59,11 +68,11 @@ def _gpdfit(x):
 
 
 def pareto_k(weights, tail_frac=0.2):
-    """PSIS Pareto-k (khat) of the importance weights w = 1/(q*g): fit a generalized Pareto to the
+    """PSIS Pareto-k (khat) of an importance-sampling weight vector: fit a generalized Pareto to the
     upper tail. k <~ 0.5 reliable, 0.5-0.7 marginal, > 0.7 the IS estimator is unreliable (a fat
-    tail one ess can miss). Returns nan when the batch is too small to fit."""
-    w = torch.as_tensor(weights).reshape(-1).double()
-    w = w[torch.isfinite(w)]
+    tail one ess can miss). Same weight contract as `ess`. Returns nan when the batch is too small
+    to fit."""
+    w = _as_weights(weights)
     n = w.numel()
     if n < 20:
         return float("nan")
@@ -83,10 +92,12 @@ class Telemetry:
     """Per-march metric-curve collector (see module docstring). Stores step scalars, per-species
     step vectors, and per-Picard ragged trajectories; nothing else."""
 
-    def __init__(self, n_species, *, clock_label="clock", log_clock=False):
+    def __init__(self, n_species, *, clock_label="clock", log_clock=False, batchsize=None):
         self.n_species = int(n_species)
         self.clock_label = clock_label
         self.log_clock = log_clock
+        # reference scale for the ess curves; None -> raw counts and no guide lines
+        self.batchsize = int(batchsize) if batchsize else None
         self.clock = []
         self.step = {}  # name -> [scalar|None, ...]  (len == len(clock))
         self.species = {}  # name -> [ [per-species...]|None, ... ]
@@ -193,9 +204,12 @@ class Telemetry:
             parts.append(f"dn={dn:+.1e}")
         if dE is not None:
             parts.append(f"dE={dE:+.1e}")
-        ess = [e for e in (sp.get("ess") or []) if e is not None]
-        if ess:
-            parts.append(f"ess={min(ess):.0f}")
+        ess_vals = [e for e in (sp.get("ess") or []) if e is not None]
+        if ess_vals:
+            worst = min(ess_vals)
+            parts.append(
+                f"ess={100 * worst / self.batchsize:.0f}%" if self.batchsize else f"ess={worst:.0f}"
+            )
         if s.get("err") is not None:
             parts.append(f"err={s['err']:.2g}")
         if s.get("fres") is not None:
@@ -224,6 +238,7 @@ class Telemetry:
             "meta/n_species": np.asarray(self.n_species),
             "meta/clock_label": np.asarray(self.clock_label),
             "meta/log_clock": np.asarray(1 if self.log_clock else 0),
+            "meta/batchsize": np.asarray(self.batchsize or 0),
         }
         n = len(self.clock)
         for name, col in self.step.items():
@@ -243,8 +258,9 @@ class Telemetry:
                     arr[i, j] = self._to_float(v)
             out[f"spec/{name}"] = arr
         for name, col in self.picard.items():
-            lens = np.asarray([len(traj) for traj in col], dtype=np.int64)
-            flat = [self._to_float(v) for traj in col for v in traj]
+            # a slot that recorded nothing for this curve holds None, not []
+            lens = np.asarray([len(traj or ()) for traj in col], dtype=np.int64)
+            flat = [self._to_float(v) for traj in col for v in (traj or ())]
             out[f"picard/{name}_vals"] = np.asarray(flat, dtype=np.float64)
             out[f"picard/{name}_lens"] = lens
         np.savez_compressed(path, **out)
@@ -259,7 +275,8 @@ class Telemetry:
         n_species = int(data["meta/n_species"])
         clock_label = str(data["meta/clock_label"])
         log_clock = bool(int(data["meta/log_clock"]))
-        tel = cls(n_species, clock_label=clock_label, log_clock=log_clock)
+        batchsize = int(data["meta/batchsize"]) if "meta/batchsize" in data.files else None
+        tel = cls(n_species, clock_label=clock_label, log_clock=log_clock, batchsize=batchsize)
         tel.clock = [None if math.isnan(c) else float(c) for c in data["clock"]]
         n = len(tel.clock)
         for key in data.files:
@@ -287,14 +304,14 @@ class Telemetry:
                 tel.picard[name] = col
         return tel
 
-    # --- plotting (implemented in _plot.py-style body below) ----------------------------------
+    # --- plotting -----------------------------------------------------------------------------
 
     def plot(self, pdf, *, refs=None):
         """Render stepping.pdf into the caller-owned PdfPages `pdf`: one standalone plot per page,
         every page the same size/layout. `refs` is an optional dict of reference values for guide
-        lines (batchsize, pi_tol, dlogx_min/max, cfl_guard); telemetry never reads
-        cfg itself. Implemented in the plotting section below (matplotlib imported lazily so
-        `import beans` stays light/headless-safe)."""
+        lines (pi_tol, dlogx_min/max, cfl_guard; the batch guides come from self.batchsize), so
+        telemetry never reads cfg itself. Implemented in the plotting section below (matplotlib
+        imported lazily so `import beans` stays light/headless-safe)."""
         _plot_stepping(self, pdf, refs or {})
 
 
@@ -313,8 +330,11 @@ _LW = 1.4
 
 def _xy(clock, vals):
     # (xs, ys) dropping slots whose value is None or NaN, so a sparse curve still plots cleanly.
+    # [] = never recorded; anything else is clock-aligned by end_step, so strict= catches a desync.
+    if not vals:
+        return [], []
     xs, ys = [], []
-    for x, v in zip(clock, vals, strict=False):
+    for x, v in zip(clock, vals, strict=True):
         if v is None:
             continue
         try:
@@ -330,19 +350,46 @@ def _xy(clock, vals):
 def _cumsum(clock, vals):
     # running sum of a per-step curve, skipping None/NaN holes (for the cumulative-drift meters).
     xs, ys, tot = [], [], 0.0
-    for x, v in zip(clock, vals, strict=False):
-        if v is None:
-            continue
-        try:
-            fv = float(v)
-        except (TypeError, ValueError):
-            continue
-        if math.isnan(fv):
-            continue
-        tot += fv
+    for x, y in zip(*_xy(clock, vals), strict=True):
+        tot += y
         xs.append(x)
         ys.append(tot)
     return xs, ys
+
+
+def _derived(tel, fn, *names):
+    """fn(v1, v2, ...) per slot over named step curves; None where an input is missing/NaN or fn is
+    undefined there. [] if any curve is absent."""
+    cols = [tel.get(n) for n in names]
+    if any(not c for c in cols):
+        return []
+    out = []
+    for row in zip(*cols, strict=True):
+        try:
+            vals = [float(v) for v in row]
+        except (TypeError, ValueError):
+            out.append(None)
+            continue
+        if any(math.isnan(v) for v in vals):
+            out.append(None)
+            continue
+        try:
+            out.append(fn(*vals))
+        except (ValueError, ZeroDivisionError):
+            out.append(None)
+    return out
+
+
+def _positive(xs, ys):
+    pts = [(x, y) for x, y in zip(xs, ys, strict=True) if y > 0]
+    return [p[0] for p in pts], [p[1] for p in pts]
+
+
+def _split_signed(xs, ys):
+    # (positive branch, |negative| branch): a log axis readable through zero without symlog.
+    pos = [(x, y) for x, y in zip(xs, ys, strict=True) if y > 0]
+    neg = [(x, -y) for x, y in zip(xs, ys, strict=True) if y < 0]
+    return ([p[0] for p in pos], [p[1] for p in pos]), ([p[0] for p in neg], [p[1] for p in neg])
 
 
 def _draw(ax, xs, ys, *, color="C0", label=None, ls="-"):
@@ -356,13 +403,12 @@ def _draw(ax, xs, ys, *, color="C0", label=None, ls="-"):
     return True
 
 
-def _draw_signed(ax, xs, ys, *, c_pos="C0", c_neg="C3", prefix=""):
-    # log|y| split into a positive and a |negative| line (readable through zero without symlog).
-    pos = [(x, y) for x, y in zip(xs, ys, strict=True) if y > 0]
-    neg = [(x, -y) for x, y in zip(xs, ys, strict=True) if y < 0]
+def _draw_signed(ax, xs, ys, *, c_pos="C0", c_neg="C3", prefix="", ls_neg="-"):
+    # ls_neg dashes the negative branch, for callers that separate the signs by linestyle not colour
+    (px, py), (nx, ny) = _split_signed(xs, ys)
     lp, ln = (f"{prefix} > 0", f"{prefix} < 0") if prefix else ("> 0", "< 0")
-    drew = _draw(ax, [p[0] for p in pos], [p[1] for p in pos], color=c_pos, label=lp)
-    drew |= _draw(ax, [p[0] for p in neg], [p[1] for p in neg], color=c_neg, label=ln)
+    drew = _draw(ax, px, py, color=c_pos, label=lp)
+    drew |= _draw(ax, nx, ny, color=c_neg, label=ln, ls=ls_neg)
     if drew:
         ax.set_yscale("log")
     return drew
@@ -405,18 +451,16 @@ def _plot_stepping(tel, pdf, refs):
         pdf.savefig(fig)
         plt.close(fig)
 
-    def step_line(name, *, ylabel, scale="linear", hlines=(), signed=False):
+    def scalar_page(name, *, ylabel, scale="linear", hlines=(), signed=False, vals=None):
+        # `vals` overrides tel.get(name), for a derived curve
         def draw(ax):
-            xs, ys = _xy(clock, tel.get(name))
+            xs, ys = _xy(clock, tel.get(name) if vals is None else vals)
             if signed:
                 drew = _draw_signed(ax, xs, ys)
             else:
                 if scale == "log":
-                    xy = [(x, y) for x, y in zip(xs, ys, strict=True) if y > 0]
-                    xs2, ys2 = ([p[0] for p in xy], [p[1] for p in xy]) if xy else ([], [])
-                else:
-                    xs2, ys2 = xs, ys
-                drew = _draw(ax, xs2, ys2)
+                    xs, ys = _positive(xs, ys)
+                drew = _draw(ax, xs, ys)
                 if scale == "log" and drew:
                     ax.set_yscale("log")
             _hlines(ax, hlines)
@@ -425,7 +469,7 @@ def _plot_stepping(tel, pdf, refs):
 
         return draw
 
-    def species_line(name, *, ylabel, scale="linear", hlines=(), signed=False):
+    def species_page(name, *, ylabel, scale="linear", hlines=(), signed=False):
         def draw(ax):
             drew = False
             for j in range(ns):
@@ -433,19 +477,32 @@ def _plot_stepping(tel, pdf, refs):
                 lbl = rf"$p_{j}$" if ns > 1 else None
                 if signed:
                     # species colour + solid(+)/dashed(-); label the positive branch by species.
-                    pos = [(x, y) for x, y in zip(xs, ys, strict=True) if y > 0]
-                    neg = [(x, -y) for x, y in zip(xs, ys, strict=True) if y < 0]
-                    d = _draw(
-                        ax, [p[0] for p in pos], [p[1] for p in pos], color=cmap(j), label=lbl
-                    )
-                    d |= _draw(ax, [p[0] for p in neg], [p[1] for p in neg], color=cmap(j), ls="--")
+                    (px, py), (nx, ny) = _split_signed(xs, ys)
+                    d = _draw(ax, px, py, color=cmap(j), label=lbl)
+                    d |= _draw(ax, nx, ny, color=cmap(j), ls="--")
                     drew |= d
                 else:
                     if scale == "log":
-                        xy = [(x, y) for x, y in zip(xs, ys, strict=True) if y > 0]
-                        xs, ys = ([p[0] for p in xy], [p[1] for p in xy]) if xy else ([], [])
+                        xs, ys = _positive(xs, ys)
                     drew |= _draw(ax, xs, ys, color=cmap(j), label=lbl)
             if drew and (scale == "log" or signed):
+                ax.set_yscale("log")
+            _hlines(ax, hlines)
+            ax.set_ylabel(ylabel)
+            return drew
+
+        return draw
+
+    def multi_page(series, *, ylabel, scale="linear", hlines=()):
+        # series = [(label, colour, vals)], vals None -> tel.get(label)
+        def draw(ax):
+            drew = False
+            for lbl, col, vals in series:
+                xs, ys = _xy(clock, tel.get(lbl) if vals is None else vals)
+                if scale == "log":
+                    xs, ys = _positive(xs, ys)
+                drew |= _draw(ax, xs, ys, color=col, label=lbl)
+            if drew and scale == "log":
                 ax.set_yscale("log")
             _hlines(ax, hlines)
             ax.set_ylabel(ylabel)
@@ -457,12 +514,27 @@ def _plot_stepping(tel, pdf, refs):
     page(
         "Outcome",
         "number density relative to its initial value (conservation meter)",
-        step_line("n_over_n0", ylabel=r"$n/n_0$", hlines=(1.0,)),
+        scalar_page("n_over_n0", ylabel=r"$n/n_0$", hlines=(1.0,)),
     )
     page(
         "Outcome",
         "energy density relative to its initial value",
-        step_line("e_over_e0", ylabel=r"$e/e_0$", hlines=(1.0,)),
+        scalar_page("e_over_e0", ylabel=r"$e/e_0$", hlines=(1.0,)),
+    )
+    page(
+        "Outcome",
+        "number density relative to equilibrium (the freeze-out relic)",
+        scalar_page("n_over_neq", ylabel=r"$n/n_{eq}$", scale="log", hlines=(1.0,)),
+    )
+    page(
+        "Outcome",
+        "per-species number density relative to its initial value",
+        species_page("n_over_n0_species", ylabel=r"$n/n_0$", hlines=(1.0,)),
+    )
+    page(
+        "Outcome",
+        "per-species number density relative to equilibrium (per-species relic)",
+        species_page("n_over_neq_species", ylabel=r"$n/n_{eq}$", scale="log", hlines=(1.0,)),
     )
 
     def _cumdrift(name, ylabel):
@@ -487,70 +559,118 @@ def _plot_stepping(tel, pdf, refs):
     )
 
     # === MC variance ===========================================================================
-    batch = refs.get("batchsize")
+    batch = tel.batchsize
     page(
         "MC variance",
-        "effective sample size of the IS weights (how many draws effectively contribute)",
-        species_line(
+        "effective sample size of the collision-flux weights s/q (draws carrying the committed step)",
+        species_page(
             "ess", ylabel="ess", scale="log", hlines=([batch, 0.1 * batch] if batch else ())
         ),
     )
     page(
         "MC variance",
-        "PSIS k̂ tail reliability of the IS weights; k>0.7 ⇒ variance untrustworthy",
-        species_line("tail_k", ylabel="pareto-k", hlines=(0.7,)),
+        "PSIS k̂ tail reliability of the same s/q weights; k>0.7 ⇒ variance untrustworthy",
+        species_page("tail_k", ylabel="pareto-k", hlines=(0.7,)),
     )
     page(
         "MC variance",
         "|C/H| / MC-std of the collision-integral estimate (flux above its noise)",
-        species_line("snr", ylabel="snr", scale="log"),
+        species_page("snr", ylabel="snr", scale="log"),
     )
     page(
         "MC variance",
-        "largest single draw's weight fraction max(w)/Σw",
-        species_line("max_share", ylabel="max weight share"),
+        "largest single draw's share of the flux, max|s/q| / Σ|s/q|",
+        species_page("max_share", ylabel="max weight share"),
+    )
+    page(
+        "MC variance",
+        "ess of the per-sample solve loss w·r²: how many draws set the fit (tail-led by design, "
+        "since the Fisher-Rao objective weights relative error)",
+        species_page(
+            "fit_ess",
+            ylabel="fit_ess",
+            scale="log",
+            hlines=([batch, 0.1 * batch] if batch else ()),
+        ),
     )
 
     # === Flux reproducibility (rate and its independent shadow recomputation) ===================
+    channels = (("n", "C0"), ("E", "C1"))
+    gap_z = {
+        c: _derived(
+            tel,
+            lambda r, s, rse, sse: abs(r - s) / math.hypot(rse, sse),
+            f"rate_{c}",
+            f"shadow_{c}",
+            f"rate_{c}_se",
+            f"shadow_{c}_se",
+        )
+        for c, _ in channels
+    }
+    rel_se = {
+        c: _derived(tel, lambda f, se: se / abs(f), f"rate_{c}", f"rate_{c}_se")
+        for c, _ in channels
+    }
+    page(
+        "Flux reproducibility",
+        "rate vs its independent shadow redraw in units of their combined MC error; ≫2 = the error "
+        "bars understate a heavy tail",
+        multi_page(
+            [(f"gap_z_{c}", col, gap_z[c]) for c, col in channels],
+            ylabel="|rate − shadow| / σ",
+            scale="log",
+            hlines=(2.0,),
+        ),
+    )
+    page(
+        "Flux reproducibility",
+        "relative MC precision of the collision flux, se/|rate| (the meter that responds to batchsize)",
+        multi_page(
+            [(f"rel_se_{c}", col, rel_se[c]) for c, col in channels],
+            ylabel="se / |rate|",
+            scale="log",
+        ),
+    )
     for c, phys in (("n", "number"), ("E", "energy")):
         page(
             "Flux reproducibility",
             f"fitted {phys}-flux estimate (rate); + / − branches on a log axis",
-            step_line(f"rate_{c}", ylabel=f"rate_{c}", signed=True),
+            scalar_page(f"rate_{c}", ylabel=f"rate_{c}", signed=True),
         )
         page(
             "Flux reproducibility",
             f"independent recomputation of the {phys} flux (reproducibility check vs rate)",
-            step_line(f"shadow_{c}", ylabel=f"shadow_{c}", signed=True),
+            scalar_page(f"shadow_{c}", ylabel=f"shadow_{c}", signed=True),
         )
         page(
             "Flux reproducibility",
             f"jackknife ratio-bias of the {phys}-flux IS ratio estimator",
-            step_line(f"jack_{c}", ylabel=f"jack_{c}", signed=True),
+            scalar_page(f"jack_{c}", ylabel=f"jack_{c}", signed=True),
         )
 
     # === Time discretization ===================================================================
     page(
         "Time discretization",
         "step size Δ(logx); guide lines = dlogx_min / dlogx_max",
-        step_line(
+        scalar_page(
             "dt", ylabel="dt", scale="log", hlines=(refs.get("dlogx_min"), refs.get("dlogx_max"))
         ),
     )
     page(
         "Time discretization",
         "embedded local-error estimate / tol (the PI-controller accept/reject quantity)",
-        step_line("err", ylabel="err (embedded / tol)", scale="log", hlines=(refs.get("pi_tol"),)),
+        scalar_page(
+            "err", ylabel="err (embedded / tol)", scale="log", hlines=(refs.get("pi_tol"),)
+        ),
     )
 
     # === Fit quality ===========================================================================
     def _fres(ax):
         fx, fy = _xy(clock, tel.get("fres"))
-        fxy = [(x, y) for x, y in zip(fx, fy, strict=True) if y > 0]
-        if not fxy:
-            ax.set_ylabel("fres (1 = noise/tol floor)")
+        px, py = _positive(fx, fy)
+        if not px:
             return False
-        _draw(ax, [p[0] for p in fxy], [p[1] for p in fxy])
+        _draw(ax, px, py)
         conv = tel.get("converged")
         bad = [
             (x, y)
@@ -568,7 +688,7 @@ def _plot_stepping(tel, pdf, refs):
     page(
         "Fit quality",
         "number of Picard iterations taken this step",
-        step_line("iters", ylabel="Picard iterations"),
+        scalar_page("iters", ylabel="Picard iterations"),
     )
 
     # === Picard trajectories (x = Picard iteration, one polyline per step, coloured by clock) ===
@@ -578,102 +698,113 @@ def _plot_stepping(tel, pdf, refs):
     page(
         "Invariant drift",
         "per-step per-species fractional number drift (solid: >0, dashed: <0)",
-        species_line("drift_n", ylabel="drift_n (dn)", signed=True),
+        species_page("drift_n", ylabel="drift_n (dn)", signed=True),
     )
     page(
         "Invariant drift",
         "per-step per-species fractional energy drift (solid: >0, dashed: <0)",
-        species_line("drift_E", ylabel="drift_E (dE)", signed=True),
+        species_page("drift_E", ylabel="drift_E (dE)", signed=True),
     )
     for c, phys in (("n", "number"), ("E", "energy")):
         page(
             "Invariant drift",
             f"signed {phys}-moment shift from reject-and-resample (bias of discarding draws)",
-            step_line(f"select_bias_{c}", ylabel=f"select_bias_{c}", signed=True),
+            scalar_page(f"select_bias_{c}", ylabel=f"select_bias_{c}", signed=True),
         )
-
-    def _pin_load(ax):
-        drew = False
-        for c, col in (("n", "C0"), ("E", "C1")):
-            xs, ys = _xy(clock, tel.get(f"pin_load_{c}"))
-            drew |= _draw(ax, xs, ys, color=col, label=f"pin_load_{c}")
-        ax.set_ylabel("pin load (W-cosine)")
-        return drew
 
     page(
         "Invariant drift",
         "how hard the conservation pin (Lagrange constraint) is pulling",
-        _pin_load,
+        multi_page(
+            [("pin_load_n", "C0", None), ("pin_load_E", "C1", None)],
+            ylabel="pin load (W-cosine)",
+        ),
     )
 
     # === Pin tracking ==========================================================================
-    def _solve_mot(ax):
-        drew = False
-        for j in range(ns):
-            xs, ys = _xy(clock, tel.get_species_line("solve_mot_n", j))
-            pos = [(x, y) for x, y in zip(xs, ys, strict=True) if y > 0]
-            neg = [(x, -y) for x, y in zip(xs, ys, strict=True) if y < 0]
-            lbl = rf"$p_{j}$" if ns > 1 else "solve_mot > 0"
-            drew |= _draw(ax, [p[0] for p in pos], [p[1] for p in pos], color=cmap(j), label=lbl)
-            drew |= _draw(ax, [p[0] for p in neg], [p[1] for p in neg], color=cmap(j), ls="--")
-            px, py = _xy(clock, tel.get_species_line("pin_n", j))
-            pp = [(x, abs(y)) for x, y in zip(px, py, strict=True) if y != 0]
-            if pp:
-                ax.plot([p[0] for p in pp], [p[1] for p in pp], ":", lw=1, color=cmap(j), alpha=0.6)
-        if drew:
-            ax.set_yscale("log")
-        ax.set_ylabel("solve_mot_n / pin_n")
-        return drew
+    def _solve_mot(c):
+        def draw(ax):
+            drew = False
+            for j in range(ns):
+                xs, ys = _xy(clock, tel.get_species_line(f"solve_mot_{c}", j))
+                (sx, sy), (nx, ny) = _split_signed(xs, ys)
+                lbl = rf"$p_{j}$" if ns > 1 else "solve_mot > 0"
+                drew |= _draw(ax, sx, sy, color=cmap(j), label=lbl)
+                drew |= _draw(ax, nx, ny, color=cmap(j), ls="--")
+                px, py = _xy(clock, tel.get_species_line(f"pin_{c}", j))
+                pp = [(x, abs(y)) for x, y in zip(px, py, strict=True) if y != 0]
+                if pp:
+                    ax.plot(
+                        [p[0] for p in pp], [p[1] for p in pp], ":", lw=1, color=cmap(j), alpha=0.6
+                    )
+            if drew:
+                ax.set_yscale("log")
+            ax.set_ylabel(f"solve_mot_{c} / pin_{c}")
+            return drew
 
+        return draw
+
+    for c, phys in (("n", "number"), ("E", "energy")):
+        page(
+            "Pin tracking",
+            f"solved {phys} method-of-templates flux vs pinned value (dotted); "
+            "solid: >0, dashed: <0",
+            _solve_mot(c),
+        )
     page(
         "Pin tracking",
-        "solved method-of-templates flux vs pinned value (dotted); solid: >0, dashed: <0",
-        _solve_mot,
+        "Fisher-Rao length of the moment channel's move (physics-scale correction vs runaway)",
+        scalar_page("mom_len", ylabel="mom_len", scale="log"),
     )
 
     if ns > 1:
 
-        def _joint(ax):
-            drew = False
-            for name, col in (
-                ("joint_solve_mot_n", "C0"),
-                ("joint_pin_n", "C1"),
-                ("joint_rate_n", "C2"),
-            ):
-                xs, ys = _xy(clock, tel.get(name))
-                drew |= _draw_signed(ax, xs, ys, c_pos=col, c_neg=col, prefix=name)
-            ax.set_ylabel("joint (cross-species)")
-            return drew
+        def _joint(c):
+            def draw(ax):
+                drew = False
+                for name, col in (
+                    (f"joint_solve_mot_{c}", "C0"),
+                    (f"joint_pin_{c}", "C1"),
+                    (f"joint_rate_{c}", "C2"),
+                ):
+                    xs, ys = _xy(clock, tel.get(name))
+                    # one colour per series, so the sign must be carried by the linestyle
+                    drew |= _draw_signed(ax, xs, ys, c_pos=col, c_neg=col, prefix=name, ls_neg="--")
+                ax.set_ylabel(f"joint {c} (cross-species)")
+                return drew
 
-        page(
-            "Pin tracking", "cross-species joint flux / pin / rate (solid: >0, dashed: <0)", _joint
-        )
+            return draw
+
+        for c, phys in (("n", "number"), ("E", "energy")):
+            page(
+                "Pin tracking",
+                f"cross-species joint {phys} flux / pin / rate (solid: >0, dashed: <0)",
+                _joint(c),
+            )
 
     # === Stepper health ========================================================================
-    def _retries(ax):
-        drew = False
-        for name, col in (("n_retry_shrink", "C0"), ("n_retry_resample", "C1")):
-            xs, ys = _xy(clock, tel.get(name))
-            drew |= _draw(ax, xs, ys, color=col, label=name)
-        ax.set_ylabel("retries")
-        return drew
-
-    page("Stepper health", "reject-and-retry counts (shrink dt / resample the MC draw)", _retries)
+    page(
+        "Stepper health",
+        "reject-and-retry counts (shrink dt / resample the MC draw)",
+        multi_page(
+            [("n_retry_shrink", "C0", None), ("n_retry_resample", "C1", None)], ylabel="retries"
+        ),
+    )
     page(
         "Stepper health",
         "Fisher-Rao step length (distribution-space CFL); guide = cfl_guard",
-        step_line("cfl", ylabel="cfl", scale="log", hlines=(refs.get("cfl_guard"),)),
+        scalar_page("cfl", ylabel="cfl", scale="log", hlines=(refs.get("cfl_guard"),)),
     )
     page(
         "Stepper health",
         "wall-clock seconds spent on the slot",
-        step_line("wall_dt", ylabel="wall-clock / slot (s)", scale="log"),
+        scalar_page("wall_dt", ylabel="wall-clock / slot (s)", scale="log"),
     )
     page(
         "Stepper health",
         "h·κ Patankar stiffness product (damping 1/(1+c·h·κ)); κ is a smooth rate, so a jump here "
         "is dt -- a retry shrink or a held slot, not the physics",
-        species_line("hkappa", ylabel="h·kappa", scale="log"),
+        species_page("hkappa", ylabel="h·kappa", scale="log"),
     )
     _flag_timeline(tel, pdf, plt)
 
@@ -682,9 +813,20 @@ _PICARD_SPAGHETTI = [
     ("fres", "fres (fit residual)", True),
     ("cond", "linear-solve condition number", True),
     ("rank_kept", "retained rank of the Fisher design", False),
+    ("rank_trunc", "truncated directions of the Fisher design", False),
     ("step_scale", "line-search step scale", False),
     ("redchi2", "robust reduced chi^2", True),
     ("sval", "Fisher solve loss", True),
+    # recorded only under step_control="norm_constraint"; _picard_pages skips absent metrics
+    ("tr_norm", "trust-region metric norm of the step", True),
+    ("tr_scale", "trust-region scale applied", False),
+    ("tr_capped", "trust-region cap active (1 = capped)", False),
+    # recorded only when a collision flow is enabled
+    ("madnis_loss_pre", "madnis flow loss before the step", True),
+    ("madnis_loss_post", "madnis flow loss after the step", True),
+    ("madnis_gnorm", "madnis flow gradient norm", True),
+    ("madnis_step_scale", "madnis flow line-search step scale", False),
+    ("madnis_rank", "madnis flow retained rank", False),
 ]
 
 
@@ -706,10 +848,10 @@ def _picard_pages(tel, pdf, plt, LogNorm, Normalize):
     for key, label, logy in metrics:
         fig, ax = plt.subplots(figsize=_FIGSIZE)
         drew = False
-        for c, traj in zip(clock, tel.get_picard(key), strict=False):
+        for c, traj in zip(clock, tel.get_picard(key), strict=True):
             pts = [
                 (i, v)
-                for i, v in enumerate(traj)
+                for i, v in enumerate(traj or ())  # a slot that recorded nothing holds None
                 if v is not None and not (isinstance(v, float) and math.isnan(v))
             ]
             if logy:
@@ -744,15 +886,18 @@ def _flag_timeline(tel, pdf, plt):
     # Event scatter: markers are the point here (not per-point dots on a curve), so they stay.
     clock = tel.clock
     flags, reasons = tel.get("flag"), tel.get("reason")
+    if not flags or not reasons:
+        return
+    held = tel.get("held") or [None] * len(clock)
     pts = []
-    for x, f, r in zip(clock, flags, reasons, strict=False):
+    for x, f, r, h in zip(clock, flags, reasons, held, strict=True):
         if f is None:
             continue
-        pts.append((x, f"{f}/{r or '-'}"))
+        pts.append((x, f"{f}/{r or '-'}", bool(h)))
     if not pts:
         return
     cats = sorted(
-        {c for _, c in pts},
+        {c for _, c, _ in pts},
         key=lambda c: (
             _REASON_ORDER.index(c.split("/", 1)[1])
             if c.split("/", 1)[1] in _REASON_ORDER
@@ -764,12 +909,26 @@ def _flag_timeline(tel, pdf, plt):
     fig, ax = plt.subplots(figsize=_FIGSIZE)
     if tel.log_clock:
         ax.set_xscale("log")
-    ax.scatter([p[0] for p in pts], [y[p[1]] for p in pts], s=10, color="C0")
+    # held slots are committed for curve alignment but did not advance the clock; ring them
+    for keep, kw in (
+        (False, {"s": 10, "color": "C0"}),
+        (True, {"s": 34, "fc": "none", "ec": "C3"}),
+    ):
+        sel = [p for p in pts if p[2] is keep]
+        if sel:
+            ax.scatter(
+                [p[0] for p in sel],
+                [y[p[1]] for p in sel],
+                label="held" if keep else None,
+                **kw,
+            )
     ax.set_yticks(range(len(cats)))
     ax.set_yticklabels(cats, fontsize=7)
     ax.grid(True, which="major", axis="x", alpha=0.25)
     ax.set_xlabel(tel.clock_label)
     ax.set_ylabel("[flag/reason]")
+    if ax.get_legend_handles_labels()[1]:
+        ax.legend(frameon=False, fontsize=8)
     fig.suptitle("Stepper health", fontsize=12, fontweight="bold")
     ax.set_title("exit flag / reason per step", fontsize=9)
     fig.tight_layout()

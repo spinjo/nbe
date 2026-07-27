@@ -200,6 +200,13 @@ class Bath:
         """The scheme's COMMITTED end-of-step term s_eff for particle `ip`, at the outer y the live
         term was drawn at. Baths coupling species through a flux integrate this. Default: no-op."""
 
+    @contextlib.contextmanager
+    def diagnostic_eval(self):
+        """Marks collision evaluations made for telemetry only, off the solve path (e.g. a shadow
+        redraw). Any per-iterate state a derived bath caches inside get_collision_step_term must not
+        survive the block. Default: no-op."""
+        yield
+
     @torch.no_grad()  # detached data; also keeps madspace off the autograd tape
     def get_collision_step_term(self, y1, nsamples, ip=0, accumulate=1):
         """Per-outer-sample step term y^2*(C/H) and its MC std, for particle `ip`.

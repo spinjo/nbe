@@ -1,12 +1,12 @@
 """Telemetry collection-class unit tests: slot lifecycle, curve alignment, step_line, npz
-round-trip, and the pareto_k / max_share helpers."""
+round-trip, and the ess / pareto_k / max_share / _derived helpers."""
 
 import math
 
 import pytest
 import torch
 
-from beans.telemetry import Telemetry, max_share, pareto_k
+from beans.telemetry import Telemetry, _derived, ess, max_share, pareto_k
 
 
 def _one_slot(tel, clock, **step):
@@ -69,7 +69,7 @@ def test_step_line_omits_absent_fields():
     assert "n/n0=0.99612" in line and "e/e0=0.99488" in line
     assert "[healthy/mc-floor]" in line
     assert "N_eff=3.04" in line
-    assert "ess=3" in line  # min over species
+    assert "ess=3" in line  # min over species; raw count when no batchsize is known
     assert "dn=-1.2e-05" in line
     assert "fres=0.31" in line
     # a slot with no err recorded omits the field
@@ -82,8 +82,20 @@ def test_step_line_omits_absent_fields():
     assert "[noop/-]" in line2  # None reason renders as '-'
 
 
+def test_step_line_renders_ess_as_a_batch_percentage():
+    """With a known batch the ess field renders as a percentage, so it is comparable across runs
+    with different batch sizes."""
+    tel = Telemetry(n_species=2, batchsize=2000)
+    tel.begin_step()
+    tel.rec("flag", "healthy")
+    tel.rec("n_over_n0", 1.0)
+    tel.rec("e_over_e0", 1.0)
+    tel.rec_species("ess", [1960.0, 2000.0])
+    assert "ess=98%" in tel.step_line("t=0")  # min over species, as a fraction of the batch
+
+
 def test_npz_roundtrip(tmp_path):
-    tel = Telemetry(n_species=2, clock_label="x", log_clock=True)
+    tel = Telemetry(n_species=2, clock_label="x", log_clock=True, batchsize=64)
     tel.begin_step()
     tel.rec("fres", 0.5)
     tel.rec("flag", "healthy")
@@ -92,11 +104,12 @@ def test_npz_roundtrip(tmp_path):
     tel.rec_species("drift_n", [1e-3, -2e-3])
     tel.rec_iter("step_scale", 1.0)
     tel.rec_iter("step_scale", 0.5)
+    tel.rec_iter("cond", 3.0)
     tel.end_step(0.1)
     tel.begin_step()
     tel.rec("fres", 0.2)  # no flag this slot -> string hole
     tel.rec("held", True)
-    tel.rec_iter("step_scale", 1.0)
+    tel.rec_iter("step_scale", 1.0)  # `cond` absent this slot -> the picard column holds None
     tel.end_step(0.2)
 
     path = tmp_path / "run.npz"
@@ -106,12 +119,31 @@ def test_npz_roundtrip(tmp_path):
     assert back.n_species == 2
     assert back.clock_label == "x"
     assert back.log_clock is True
+    assert back.batchsize == 64
     assert back.clock == [0.1, 0.2]
     assert back.get("fres") == [0.5, 0.2]
     assert back.get("flag") == ["healthy", None]  # string hole preserved
     assert back.get("held") == [0.0, 1.0]  # bools -> 0/1 float
     assert back.get_species("drift_n")[0] == [1e-3, -2e-3]
     assert back.get_picard("step_scale") == [[1.0, 0.5], [1.0]]
+    assert back.get_picard("cond") == [[3.0], []]  # a None trajectory saves/loads as empty
+
+
+def test_ess():
+    assert ess([1.0] * 100) == pytest.approx(100.0)  # uniform -> every draw counts
+    assert ess([1e6] + [1.0] * 99) == pytest.approx(1.0, abs=1e-3)  # one draw carries it all
+    assert ess([2.0, 2.0, 0.0, 0.0]) == pytest.approx(2.0)  # zero weights don't count
+    assert math.isnan(ess([]))
+    assert math.isnan(ess([0.0, 0.0]))
+
+
+def test_derived_propagates_holes():
+    tel = Telemetry(n_species=1)
+    _one_slot(tel, 0.0, a=4.0, b=2.0)
+    _one_slot(tel, 1.0, a=9.0)  # b missing -> hole
+    _one_slot(tel, 2.0, a=1.0, b=0.0)  # division by zero -> hole, not a crash
+    assert _derived(tel, lambda x, y: x / y, "a", "b") == [2.0, None, None]
+    assert _derived(tel, lambda x: x, "missing") == []  # a curve never recorded
 
 
 def test_max_share():

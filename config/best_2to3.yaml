@@ -28,6 +28,7 @@ training:
  batchsize: 300
 
 # Stepper: march.yaml crank_nicolson + pi, with best_2to2's dlogx_min=25 grow-only guard.
-# conc_floor=0.5 is inherited; the 2->3 soft-final f(y->0) blow-up is handled in BestCollisionTerm.get_Lambda instead.
+# The conc floor is inherited; the 2->3 soft-final f(y->0) blow-up is handled in
+# BestCollisionTerm.get_Lambda instead.
 evolution:
  dlogx: 25.0                  # initial dt, matches best_2to2's grow-only floor (was 50, lowered w/ dlogx_min per BEST_TUNING_PLAN.md Phase B1)
