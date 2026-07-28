@@ -6,6 +6,10 @@ turns the EM energy balance (eq. 243) into a plain Boltzmann step for the one ``
 solved by the standard Picard / natgrad / PI machinery. The photon stays a separate bath particle;
 ``get_energy_density`` returns the electron energy only (no double count), while the fit target carries
 both.
+
+With ``qed_order > 0`` the finite-T QED EoS corrections of ``beans/qed.py`` are added to the whole EM
+bath through the electron: to the fit quantity (which QED-corrects the T <-> rho_EM inversion) and to
+the energy/pressure moments (which QED-corrects the trace source and the Hubble rate).
 """
 
 import math
@@ -13,11 +17,14 @@ import math
 import torch
 
 from beans.particle import EquilibriumParticle
+from beans.qed import QED_ORDERS, make_qed_nodes, qed_correction
 from beans.quadrature import get_nodes_weights
 
 
 class EMParticle(EquilibriumParticle):
-    def __init__(self, *args, photon_dofs: int = 2, **kwargs):
+    def __init__(
+        self, *args, photon_dofs: int = 2, qed_order: int = 0, qed_num_quad_2d: int = 32, **kwargs
+    ):
         kwargs.setdefault("learn_temperature", True)
         super().__init__(*args, **kwargs)
         assert not self.is_boson, "EMParticle wraps the (fermionic) electron"
@@ -35,6 +42,19 @@ class EMParticle(EquilibriumParticle):
         # opt the EM species out of the pin channels: T is the fit target, so a
         # number/energy pin on it would be circular. Every pin path gates on p.supports_pins.
         self.supports_pins = False
+        # finite-T QED EoS corrections (beans/qed.py): off by default, so qed_order=0 reproduces the
+        # ideal-gas EM sector exactly. The 2D log-kernel nodes are run constants; persistent=False
+        # keeps state_dict() unchanged so existing checkpoints still load.
+        self._qed_order = int(qed_order)
+        assert self._qed_order in QED_ORDERS, f"qed_order={qed_order} not in {QED_ORDERS}"
+        if self._qed_order:
+            assert self.dofs == 4, "beans/qed.py bakes in the e+- dofs=4 moment prefactor"
+            for name, buf in zip(
+                ("_qed_z01", "_qed_uz", "_qed_t", "_qed_tw"),
+                make_qed_nodes(qed_num_quad_2d),
+                strict=True,
+            ):
+                self.register_buffer(name, buf, persistent=False)
 
     def _photon_energy(self, T):
         # massless boson energy density: dofs * pi^2/30 * T^4 (dofs=2 -> pi^2/15 * T^4)
@@ -54,8 +74,53 @@ class EMParticle(EquilibriumParticle):
         pressure = (w * sqrt * zeta * (zeta + 2 * mass_T) * pauli).sum(-1) * common * T**4 / 3
         return 3 * pressure + 2 * mass**2 * eta
 
+    def qed_eos(self, T, mass):
+        # (rho_QED, P_QED) for the whole EM bath, attached to the electron (the photon stays pure);
+        # zeros at qed_order=0, where the node buffers do not exist.
+        if not self._qed_order:
+            zero = torch.zeros_like(T)
+            return zero, zero
+        return qed_correction(
+            T,
+            mass,
+            self._qed_order,
+            self._em_nodes,
+            self._em_weights,
+            self._qed_z01,
+            self._qed_uz,
+            self._qed_t,
+            self._qed_tw,
+        )
+
+    def qed_eos_reference(self):
+        """`qed_eos` as a standalone (T, mass) callable, or None when the corrections are off.
+
+        The entropy reference (experiments/neff/analytic.py) needs the march's own nodes and order so
+        that max|T_EM - T_ref| keeps measuring the integrator rather than the QED shift. It builds its
+        own scalar tensors, so hop them onto this particle's device."""
+        if not self._qed_order:
+            return None
+        dev = self._em_nodes.device
+        return lambda T, mass: self.qed_eos(T.to(dev), mass.to(dev))
+
     def _rho_em(self, T, mass):
-        return self._electron_energy(T, mass) + self._photon_energy(T)
+        rho = self._electron_energy(T, mass) + self._photon_energy(T)
+        if self._qed_order:
+            # the natgrad T <-> rho_EM inversion is an exact Newton solve on an autodiff Jacobian,
+            # so correcting the fit quantity is all that is needed -- no drho_QED/dT by hand.
+            rho = rho + self.qed_eos(T, mass)[0]
+        return rho
+
+    def prepare(self, rho: torch.Tensor):
+        super().prepare(rho)
+        if self._qed_order:
+            # keeps the moment accessors in step with _rho_em: the EM energy-balance source
+            # (NeffNoMixing._em_step_term) and the Hubble rho_total both read them. eta/number stay
+            # ideal -- the QED piece is not a 2 m^2 eta trace. Shapes are per-rho (n,) like the
+            # stored moments; an (n,1) would broadcast the densities out to (n,n).
+            rho_qed, P_qed = self.qed_eos(self.get_temperature(), self.mass)
+            self.energy_density = self.energy_density + rho_qed
+            self.pressure_density = self.pressure_density + P_qed
 
     # --- natgrad fit surface: g := rho_EM(T(theta)), a single moment (per-sample scalar; y unused) ---
     def forward(self, rho: torch.Tensor, y: torch.Tensor, mass: torch.Tensor):

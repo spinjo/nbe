@@ -32,6 +32,12 @@ model:
  background:                # EM sector energy-balance solve
   coupling: false           # include the nu->EM energy flux Q in the T_EM source (Run C)
   em_only: false            # Run A: march T_EM alone (electron + photon), no neutrino
+  qed_order: 0              # finite-T QED EoS corrections: 0=off, 2=O(e^2), 3=O(e^2)+O(e^3).
+                            # 0 reproduces the ideal-gas EM sector (every archived benchmark is no-QED)
+  qed_num_quad_2d: 32       # nodes per axis for the 2D log-kernel L_e integrals -- the cost driver
+                            # (an N x N field per (T,m) eval). Measured rel. error of the full order-3
+                            # EoS: N=16 2e-5, N=24 9e-7, N=32 2e-8, N=64 8e-11; the correction is ~1e-3
+                            # of rho_EM and moves N_eff by ~1e-2, so N=32 is ~1e6 inside what N_eff needs
  me: 0.5110                 # electron mass (also mass0, the x-clock reference scale)
  GF: 1.1664e-11             # Fermi constant
  sin2w: 0.231               # weak mixing angle (Escudero 2020 / PDG effective ~0.231); NC couplings scale with this

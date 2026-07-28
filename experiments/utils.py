@@ -86,12 +86,15 @@ def make_controller(cfg, scheme):
     raise NotImplementedError(f"step_control {ev.step_control!r} not implemented")
 
 
-def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, telemetry, ip=None):
+def build_stepper(
+    cfg, particles, bath, optimizer, scheme, *, rho0, telemetry, ip=None, rho_sampler=None
+):
     """ODEStepper wired from cfg (shared by phi4 / phi4_n / neff). The embedded-error acceptance gate
     (err, the blow-up + accuracy guard) needs the CN local-error estimate, so tol is passed only when
     step_control=pi; other modes accept on the exit flag alone (no embedded estimate available). The
     error-norm scale (atol/rtol/c_mc) also drives the reported fres metric, so it is read for all modes.
-    `telemetry` is the experiment's per-march Telemetry collector (always on)."""
+    `telemetry` is the experiment's per-march Telemetry collector (always on). `rho_sampler` gives
+    each outer sample its own control point; None -> the single-control-point march at rho0."""
     c = cfg.collision
     ev = cfg.evolution
     en = ev.error_norm
@@ -104,6 +107,12 @@ def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, telemetry, i
         )
     gated = ev.step_control == "pi"
     tol = ev.pi.tol if gated else None
+    # the flow trainer narrows the i_rest particles to a single rho row (bath.narrowed_i_rest_particles)
+    if rho_sampler is not None and rho_sampler.enabled and c.madnis.enabled:
+        raise ValueError(
+            "collision.madnis.enabled does not compose with a rho-conditional march "
+            "(the flow trainer requires one control point per batch); set one of them off"
+        )
     # Picard damping was removed; fail loudly on stale config keys.
     removed = {
         "damping",
@@ -181,6 +190,8 @@ def build_stepper(cfg, particles, bath, optimizer, scheme, *, rho0, telemetry, i
         moment_cfl=cfg.training.moment_cfl,
         moment_rcond=cfg.training.moment_rcond,
         moment_on_noop=cfg.training.moment_on_noop,
+        moment_rho_order=cfg.training.moment_rho_order,
+        rho_sampler=rho_sampler,
         stratified=cfg.training.stratified,
         tol=tol,
         atol=en.atol,

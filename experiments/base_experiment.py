@@ -94,6 +94,7 @@ class BaseExperiment:
             self._init_optimizer()
             self._init_scheduler()
             self.train()
+            self._attach_pretrain_curves()
             self._save_state()
 
         if self.cfg.train and self.cfg.plot and self.cfg.save and self.is_master:
@@ -394,8 +395,12 @@ class BaseExperiment:
             self.train_loss_grad,
             self.train_loss,
             self.val_loss,
+            self.val_mae,  # every validate() records it via _record_validation
+            self.train_time,  # cumulative training seconds per iteration
             self.grad_norm_train,
         ) = (
+            [],
+            [],
             [],
             [],
             [],
@@ -441,6 +446,7 @@ class BaseExperiment:
             loss = self._step(step)
             pbar.set_description(f"Loss = {loss:>10.2e}")
             train_time += time.time() - t0
+            self.train_time.append(train_time)  # training only; validation is not a production cost
 
             if step == 0 or (step + 1) % self.cfg.training.validate_interval == 0:
                 t0 = time.time()
@@ -485,6 +491,21 @@ class BaseExperiment:
         )
         broadcast_module_(self.particles)  # hand the pretrained params to the workers for the march
 
+    def _attach_pretrain_curves(self):
+        """Hand the pretrain history to the run's Telemetry, so telemetry.npz carries it too."""
+        tel = getattr(self, "telemetry", None)
+        if tel is None:
+            return
+        tel.set_aux("pretrain_train_loss", self.train_loss)
+        tel.set_aux("pretrain_val_loss", self.val_loss)
+        tel.set_aux("pretrain_val_mae", self.val_mae)
+        tel.set_aux("pretrain_val_step", self.val_metrics.get("step", []))
+        tel.set_aux("pretrain_train_time", self.train_time)
+        tel.set_aux("pretrain_lr", self.train_lr)
+        grid = getattr(self, "val_grid", None)  # val_loss is a half-sum, so mse = 2*val_loss/size
+        if grid is not None:
+            tel.set_aux("pretrain_val_grid_size", [len(grid)])
+
     def _step(self, step):
         closure = self.make_closure()
         if self.cfg.training.mode == "natgrad":
@@ -526,6 +547,23 @@ class BaseExperiment:
     @torch.no_grad()
     def validate(self, step):
         raise NotImplementedError()
+
+    @staticmethod
+    def _residual_metrics(*residuals):
+        """(0.5*sum r^2, mean|r|) pooled over every residual tensor -- one validation point's pair."""
+        n = sum(r.numel() for r in residuals)
+        return (
+            0.5 * sum(float((r**2).sum()) for r in residuals),
+            sum(float(r.abs().sum()) for r in residuals) / max(n, 1),
+        )
+
+    def _record_validation(self, step, val_loss, val_mae):
+        """Commit one validation point and return the loss (early stopping / the scheduler read it).
+        The MAE is stored separately because a sum of squares cannot recover it."""
+        self.val_loss.append(val_loss)
+        self.val_mae.append(val_mae)
+        self.val_metrics["step"].append(step)
+        return val_loss
 
     def _save_config(self, filename):
         if not self.cfg.save or not self.is_master:

@@ -68,7 +68,14 @@ class Phi4SingleExperiment(BaseExperiment):
         # collision conserves comoving number exactly, so the excursion is a pure solver-error meter)
         self.n_start = None
         self.e_start = None
-        self.telemetry = None  # Telemetry collector, built once _march() runs
+        self.boundary = None  # post-pretrain export (mixture.npz), filled by train()
+        # not in _march(): the pretrain curves need somewhere to land when the march is empty
+        self.telemetry = Telemetry(
+            1,
+            clock_label=r"$x$ (freeze-out clock)",
+            log_clock=True,
+            batchsize=self.cfg.training.batchsize,
+        )
 
     def make_closure(self):
         # pretrain may use a smaller batch than the march (training.pretrain_batchsize)
@@ -85,10 +92,9 @@ class Phi4SingleExperiment(BaseExperiment):
         # g_measure units (g_weight == y^2 at p=1) to match the g-weighted equilibrium_g target;
         # a bare y^2 factor makes the early-stop meter nonsense under g_measure eta/energy.
         pred = particle.g_weight(y) * particle.get_f(y.unsqueeze(0)).squeeze(0)
-        val_loss = 0.5 * ((pred - particle.equilibrium_g(y)) ** 2).sum().item()
-        self.val_loss.append(val_loss)
-        self.val_metrics["step"].append(step)
-        return val_loss
+        return self._record_validation(
+            step, *self._residual_metrics(pred - particle.equilibrium_g(y))
+        )
 
     def train(self):
         particle = self.particles[0]
@@ -99,6 +105,15 @@ class Phi4SingleExperiment(BaseExperiment):
         super().train()  # equilibrium fit at x0 (the boundary condition)
         self._check_pretrain_gate()
         self.trajectory.snapshot(self.logx0)  # after the gate: a gate retry retrains the params
+        self.boundary = particle.export_mixture(  # the fit, before the march touches it
+            self.val_grid,
+            meta={
+                "exp_name": self.cfg.exp_name,
+                "run_name": self.cfg.run_name,
+                "logx": self.logx0,
+                "seed": self.cfg.seed,
+            },
+        )
         particle.use_equilibrium_self_energy = False  # march: in-medium lagged occupation
         self._march()  # the march reuses the pretrain optimizer settings unchanged
 
@@ -128,12 +143,6 @@ class Phi4SingleExperiment(BaseExperiment):
 
     def _march(self):
         particle = self.particles[0]
-        self.telemetry = Telemetry(
-            1,
-            clock_label=r"$x$ (freeze-out clock)",
-            log_clock=True,
-            batchsize=self.cfg.training.batchsize,
-        )
         self.stepper = build_stepper(
             self.cfg,
             particle,
@@ -282,6 +291,7 @@ class Phi4SingleExperiment(BaseExperiment):
                 train_metrics=self.train_metrics,
                 march_logx=self.march_logx,
                 telemetry=self.telemetry,
+                boundary=self.boundary,
                 setpoints=self._eval_setpoints(),
                 multi=False,
             ),

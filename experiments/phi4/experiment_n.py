@@ -86,17 +86,15 @@ class Phi4NExperiment(BaseExperiment):
     @torch.no_grad()
     def validate(self, step):
         self.particles.eval()
-        val_loss = 0.0
+        residuals = []
         for ip, p in enumerate(self.particles):
             p.set_logx(self.logx0)
             p.prepare(self.rho0)
             y = self.val_grids[ip]
             # g_measure units (g_weight == y^2 at p=1) to match p.equilibrium_g under eta/energy.
             pred = p.g_weight(y) * p.get_f(y.unsqueeze(0)).squeeze(0)
-            val_loss += 0.5 * ((pred - p.equilibrium_g(y)) ** 2).sum().item()
-        self.val_loss.append(val_loss)
-        self.val_metrics["step"].append(step)
-        return val_loss
+            residuals.append(pred - p.equilibrium_g(y))
+        return self._record_validation(step, *self._residual_metrics(*residuals))
 
     def train(self):
         for p in self.particles:

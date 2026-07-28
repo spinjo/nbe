@@ -1,6 +1,7 @@
 import torch
 from numpy.polynomial.hermite import hermgauss as _np_hermgauss
 from numpy.polynomial.laguerre import laggauss as _np_laggauss
+from numpy.polynomial.legendre import leggauss as _np_leggauss
 
 _CACHE = {}
 
@@ -35,6 +36,25 @@ def get_nodes_weights(num: int, dtype=torch.float64, device=None, use_hermgauss:
             nodes, weights = _np_laggauss(min(num, NUM_MAX[dtype]))
         nodes = torch.as_tensor(nodes)
         weights = torch.as_tensor(weights)
+        if dtype is not None:
+            nodes, weights = nodes.to(dtype=dtype), weights.to(dtype=dtype)
+        if device is not None:
+            nodes, weights = nodes.to(device=device), weights.to(device=device)
+        _CACHE[key] = (nodes, weights)
+    return _CACHE[key]
+
+
+def get_legendre_nodes_weights(num: int, dtype=torch.float64, device=None):
+    """(nodes, weights) of shape (num,) for sum(weights * g(nodes)) ~ INT_0^1 g(x) dx.
+
+    Plain Gauss-Legendre on the unit interval, for finite-range integrands with no e^{-x} weight
+    (the QED log integrals of beans/qed.py). Cached tensors are shared -- callers must not mutate.
+    """
+    key = ("legendre", int(num), dtype, torch.device(device) if device is not None else None)
+    if key not in _CACHE:
+        x, w = _np_leggauss(num)
+        nodes = torch.as_tensor(0.5 * (x + 1.0))
+        weights = torch.as_tensor(0.5 * w)
         if dtype is not None:
             nodes, weights = nodes.to(dtype=dtype), weights.to(dtype=dtype)
         if device is not None:

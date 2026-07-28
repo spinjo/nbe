@@ -1,5 +1,5 @@
 """Single-run stepping telemetry: collect every per-step / per-Picard metric curve, format the
-per-step log line, render stepping.pdf, and persist run.npz.
+per-step log line, render stepping.pdf, and persist telemetry.npz.
 
 One instance per march, owned by the experiment and passed to ODEStepper + run_march. The class is
 GENERIC w.r.t. conservation (it never knows or labels which quantities are conserved) and single-run
@@ -14,6 +14,9 @@ Slot lifecycle:
   rec_iter(name, value)   # append one value to this slot's Picard trajectory for `name` (scalar)
   end_step(clock)         # experiment call, once per yielded slot: commits the scratch and pads
                           # every known curve to keep all curves index-aligned to `clock`
+
+Curves on their own iteration axis (the pretrain loss history) go through set_aux(), outside the
+clock alignment.
 
 Curves auto-register on first `rec`; there is no fixed schema (the metric names are convention).
 Held slots ARE committed (with held=True) so curves stay aligned and the flag timeline still
@@ -35,8 +38,14 @@ def ess(weights):
     passes the collision-flux weights s/q). A vector proportional to its own sampling density has a
     batch-independent ess and measures nothing."""
     w = _as_weights(weights).abs()
+    if not w.numel():
+        return float("nan")
+    peak = float(w.max())
+    if not peak > 0.0:
+        return float("nan")
+    w = w / peak  # ess is scale-invariant; rescaling stops w*w underflowing on tiny frozen weights
     s = float(w.sum())
-    return s * s / float((w * w).sum()) if (w.numel() and s > 0) else float("nan")
+    return s * s / float((w * w).sum())
 
 
 def max_share(weights):
@@ -102,6 +111,7 @@ class Telemetry:
         self.step = {}  # name -> [scalar|None, ...]  (len == len(clock))
         self.species = {}  # name -> [ [per-species...]|None, ... ]
         self.picard = {}  # name -> [ [per-iter scalar...], ... ]  (one trajectory per slot)
+        self.aux = {}  # name -> [scalar, ...]  (own axis, not clock-aligned)
         self._reset_scratch()
 
     def _reset_scratch(self):
@@ -124,6 +134,10 @@ class Telemetry:
 
     def rec_iter(self, name, value):
         self._spic.setdefault(name, []).append(value)
+
+    def set_aux(self, name, values):
+        """Store a whole curve at once on its own axis, outside the slot lifecycle. Last-write-wins."""
+        self.aux[name] = list(values)
 
     def end_step(self, clock):
         """Commit the open scratch as one slot at march-time `clock`, back-padding any newly-seen
@@ -162,6 +176,9 @@ class Telemetry:
     def get_picard(self, name):
         return self.picard.get(name, [])
 
+    def get_aux(self, name):
+        return self.aux.get(name, [])
+
     def current(self, name):
         """The open (not-yet-committed) slot's step scalar for `name` (None if unset)."""
         return self._sstep.get(name)
@@ -175,7 +192,7 @@ class Telemetry:
         return self._spic.get(name, [])
 
     def has(self, name):
-        return name in self.step or name in self.species or name in self.picard
+        return name in self.step or name in self.species or name in self.picard or name in self.aux
 
     # --- logging ------------------------------------------------------------------------------
 
@@ -230,7 +247,8 @@ class Telemetry:
         """Persist every curve to a single npz. Scalar step curves -> float64 with NaN holes;
         string curves (flag/reason) -> int16 codes + a `legend/<name>` string array; per-species
         curves -> (n_steps, n_species) NaN-padded; per-Picard curves -> flat `<name>_vals` +
-        per-slot `<name>_lens`. Strictly single-run."""
+        per-slot `<name>_lens`; set_aux curves -> `aux/<name>` on their own axis. Strictly
+        single-run."""
         import numpy as np
 
         out = {
@@ -263,6 +281,8 @@ class Telemetry:
             flat = [self._to_float(v) for traj in col for v in (traj or ())]
             out[f"picard/{name}_vals"] = np.asarray(flat, dtype=np.float64)
             out[f"picard/{name}_lens"] = lens
+        for name, col in self.aux.items():
+            out[f"aux/{name}"] = np.asarray([self._to_float(v) for v in col], dtype=np.float64)
         np.savez_compressed(path, **out)
 
     @classmethod
@@ -302,6 +322,10 @@ class Telemetry:
                     col.append(flat[pos : pos + int(length)])
                     pos += int(length)
                 tel.picard[name] = col
+            elif key.startswith("aux/"):
+                tel.aux[key[len("aux/") :]] = [
+                    None if math.isnan(v) else float(v) for v in data[key]
+                ]
         return tel
 
     # --- plotting -----------------------------------------------------------------------------
@@ -312,6 +336,7 @@ class Telemetry:
         lines (pi_tol, dlogx_min/max, cfl_guard; the batch guides come from self.batchsize), so
         telemetry never reads cfg itself. Implemented in the plotting section below (matplotlib
         imported lazily so `import beans` stays light/headless-safe)."""
+        _plot_pretrain(self, pdf)  # before _plot_stepping, which returns early on an empty clock
         _plot_stepping(self, pdf, refs or {})
 
 
@@ -418,6 +443,38 @@ def _hlines(ax, values):
     for h in values:
         if h is not None:
             ax.axhline(float(h), color="k", ls="--", lw=0.5)
+
+
+def _plot_pretrain(tel, pdf):
+    # pretrain loss history on the iteration axis; val is the deterministic-grid metric of the same
+    # fit the MC train loss estimates, so both share the y-scale
+    import matplotlib.pyplot as plt
+
+    train, val, val_step = (
+        tel.get_aux("pretrain_train_loss"),
+        tel.get_aux("pretrain_val_loss"),
+        tel.get_aux("pretrain_val_step"),
+    )
+    if not train and not val:
+        return
+    fig, ax = plt.subplots(figsize=_FIGSIZE)
+    val_x = [int(s) for s in val_step] if len(val_step) == len(val) else list(range(len(val)))
+    drew = False
+    for xs, ys, col, lbl in ((range(len(train)), train, "C0", "train"), (val_x, val, "C1", "val")):
+        drew |= _draw(ax, *_positive(*_xy(list(xs), ys)), color=col, label=lbl)
+    if not drew:
+        plt.close(fig)
+        return
+    ax.set_yscale("log")
+    ax.grid(True, which="major", alpha=0.25)
+    ax.set_xlabel("pretrain iteration")
+    ax.set_ylabel(r"$\frac{1}{2}\sum w\,(g - g_\mathrm{equi})^2$")
+    ax.legend(frameon=False, fontsize=8)
+    fig.suptitle("Pretrain", fontsize=12, fontweight="bold")
+    ax.set_title("equilibrium fit loss at the x0 boundary condition", fontsize=9)
+    fig.tight_layout()
+    pdf.savefig(fig)
+    plt.close(fig)
 
 
 def _plot_stepping(tel, pdf, refs):

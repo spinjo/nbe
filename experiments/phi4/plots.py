@@ -17,6 +17,8 @@ def plotter(cfg, plot_path, plot_dict):
         _plot_pretraining(plot_path, plot_dict)
     if plot_dict.get("telemetry") is not None:
         _plot_stepping(cfg, plot_path, plot_dict)
+    if plot_dict.get("boundary"):
+        _save_mixture_npz(plot_path, plot_dict)
     if plot_dict.get("setpoints"):
         _plot_setpoints(plot_path, plot_dict)
     if plot_dict.get("eval_x"):
@@ -41,14 +43,21 @@ def _plot_pretraining(plot_path, plot_dict):
                 plot_training_metric(file=file, metrics=[vals], metric_label=key, labels=[key])
 
 
-# --- stepping: per-ODE-step diagnostics via Telemetry.plot (also persists run.npz) ---------------
+# --- stepping: per-ODE-step diagnostics via Telemetry.plot (also persists telemetry.npz) ---------
 
 
 def _plot_stepping(cfg, plot_path, plot_dict):
     tel = plot_dict["telemetry"]
-    tel.save_npz(f"{plot_path}/run.npz")
+    tel.save_npz(f"{plot_path}/telemetry.npz")
     with PdfPages(f"{plot_path}/stepping.pdf") as file:
         tel.plot(file, refs=stepping_refs(cfg))
+
+
+# --- boundary condition: LearnedParticle.export_mixture, the data sibling of mixture.pdf ----------
+
+
+def _save_mixture_npz(plot_path, plot_dict):
+    np.savez_compressed(f"{plot_path}/mixture.npz", **plot_dict["boundary"])
 
 
 # --- setpoint distributions ------------------------------------------------------------------------

@@ -156,7 +156,7 @@ def test_stepping_pages_render_with_not_converged_crosses(tmp_path):
 
 def test_telemetry_npz_written_and_reloadable(tmp_path):
     tel = _make_telemetry()
-    path = tmp_path / "run.npz"
+    path = tmp_path / "telemetry.npz"
     tel.save_npz(str(path))
     back = Telemetry.load_npz(str(path))
     assert back.n_steps() == tel.n_steps()

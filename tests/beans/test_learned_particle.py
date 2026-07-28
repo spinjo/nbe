@@ -1,6 +1,7 @@
+import json
 import math
 
-import pytest
+import numpy as np
 import torch
 
 from beans.mlp import MLP
@@ -350,9 +351,90 @@ def test_reinit_generator_params_zeroes_corr_and_keeps_parameter_identity():
     torch.testing.assert_close(corr, torch.zeros(()), atol=1e-9, rtol=0)
 
 
-def test_reinit_generator_params_raises_on_mlp_head():
-    """force_mlp has no net.generator_params buffer to redraw -- direct-params net only."""
+def test_reinit_generator_params_redraws_an_mlp_head_in_place():
+    """An MLP head has no generator_params buffer, so the redraw goes through the net's own layer
+    reinit -- the pretrain gate's bad-basin rescue (pretrain.reinit_on_retry) must work there too.
+    In place, so the optimizer's captured Parameter identity survives."""
     torch.set_default_dtype(torch.float64)
     particle = _particle(force_mlp=True, net=_mlp_net)
-    with pytest.raises(NotImplementedError):
-        particle.reinit_generator_params(sub_seed=1)
+    live = particle.net.output_layer.weight  # the (H, 0) first-layer weight has nothing to redraw
+    before = live.detach().clone()
+    particle.reinit_generator_params(sub_seed=1)
+    assert live is particle.net.output_layer.weight
+    assert not torch.equal(before, live)
+    after = live.detach().clone()
+    particle.reinit_generator_params(sub_seed=1)  # same sub-seed -> same draw
+    assert torch.equal(after, live)
+
+
+def test_apply_eta_log_shift_on_an_mlp_head_shifts_corr_at_every_rho():
+    """The uniform-logit shift has a head-agnostic form: the output bias' logit channels. It must
+    move log_norm by exactly delta at EVERY control point, which is what warm_start_eta needs on a
+    rho-conditional head."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    particle = LearnedParticle(
+        net=_mlp_net,
+        num_rho=1,
+        mass=0.0,
+        is_boson=True,
+        temperature=1.0,
+        dofs=1,
+        generator_kwargs=dict(n_dist=8, **GEN_KWARGS),
+    )
+    rho = torch.linspace(-1.0, 1.0, 4).unsqueeze(-1)
+    particle.prepare(rho)
+    n_before = particle.get_number_density().detach().clone()
+    delta = 0.37
+    particle.apply_eta_log_shift(delta)
+    particle.prepare(rho)
+    ratio = particle.get_number_density().detach() / n_before
+    assert torch.allclose(ratio, torch.full_like(ratio, math.exp(delta)), rtol=1e-10)
+
+
+def _stat_particle(is_boson, mass, n_dist=8):
+    """_particle with the statistics/mass it hardcodes made explicit."""
+    return LearnedParticle(
+        num_rho=0,
+        mass=mass,
+        mass0=1.0,
+        is_boson=is_boson,
+        temperature=1.0,
+        dofs=1,
+        generator_kwargs=dict(n_dist=n_dist, **GEN_KWARGS),
+    )
+
+
+def test_get_f_components_sums_to_get_f_for_both_statistics():
+    """The per-component split is exact: f_bare is linear in the mixture, and the fermion Pauli factor
+    1/(1+f_bare) is a shared scalar per y, so the components sum to get_f in both cases."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    y = torch.logspace(-2, 2, 64)
+    for is_boson in (True, False):
+        for mass in (0.0, 1.0):
+            p = _stat_particle(is_boson, mass)
+            p.set_logx(0.0)
+            p.prepare(torch.zeros(1, p.num_rho))
+            comps = p.get_f_components(y.unsqueeze(0))
+            assert comps.shape == (1, len(y), 8)
+            assert torch.allclose(comps.sum(-1), p.get_f(y.unsqueeze(0)), rtol=1e-12)
+
+
+def test_export_mixture_arrays_are_self_consistent():
+    """mixture.npz contract: g_components rows sum to g_learned, the components are weight-sorted, and
+    meta round-trips as JSON."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    y = torch.logspace(-2, 2, 32)
+    p = _stat_particle(is_boson=False, mass=1.0)
+    p.set_logx(0.0)
+    p.prepare(torch.zeros(1, p.num_rho))
+
+    out = p.export_mixture(y, meta={"run_name": "unit"})
+    assert out["g_components"].shape == (8, len(y))
+    assert np.allclose(out["g_components"].sum(0), out["g_learned"], rtol=1e-12)
+    assert np.all(np.diff(out["weights"]) <= 0)  # descending, as export_state orders it
+    meta = json.loads(out["meta"])
+    assert meta["run_name"] == "unit"
+    assert meta["is_boson"] is False and meta["m_over_T"] == 1.0 and meta["n_dist"] == 8

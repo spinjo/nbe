@@ -28,6 +28,10 @@ moment_cfl: 1.0              # cap on one moment move's relative Fisher-Rao leng
                              # backtracking does the safeguarding.
 moment_on_noop: true         # also run the moment solve when Picard exits `noop` (no shape step applied, but
                              # logx still advances). Rejected exits (stall/cap) never run it either way.
+moment_rho_order: 1          # K Legendre coefficients of a moment's error curve over the rho prior that
+                             # the pin matches; a plain IS sum over an iid rho batch pins only the PRIOR
+                             # AVERAGE. 1 == the unweighted single-control-point pin. K>1 needs
+                             # moment_rcond lowered (the high-k rows carry less leverage).
 moment_rcond: 1.0e-6         # eigenfilter on the k x k moment GRAM, NOT natgrad.solver.rcond (which filters
                              # F). det G ~ n^2*Var(E), so it cuts on relative energy spread: a flat spectrum
                              # drops the energy row and the number pin still lands.

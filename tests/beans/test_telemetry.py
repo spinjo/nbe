@@ -111,8 +111,9 @@ def test_npz_roundtrip(tmp_path):
     tel.rec("held", True)
     tel.rec_iter("step_scale", 1.0)  # `cond` absent this slot -> the picard column holds None
     tel.end_step(0.2)
+    tel.set_aux("pretrain_val_loss", [1e-2, 1e-4, 1e-6])  # own axis, not clock-aligned
 
-    path = tmp_path / "run.npz"
+    path = tmp_path / "telemetry.npz"
     tel.save_npz(str(path))
     back = Telemetry.load_npz(str(path))
 
@@ -127,6 +128,7 @@ def test_npz_roundtrip(tmp_path):
     assert back.get_species("drift_n")[0] == [1e-3, -2e-3]
     assert back.get_picard("step_scale") == [[1.0, 0.5], [1.0]]
     assert back.get_picard("cond") == [[3.0], []]  # a None trajectory saves/loads as empty
+    assert back.get_aux("pretrain_val_loss") == [1e-2, 1e-4, 1e-6]  # 3 entries vs 2 clock slots
 
 
 def test_ess():

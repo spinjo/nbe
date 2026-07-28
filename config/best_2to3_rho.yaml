@@ -1,0 +1,27 @@
+# BEST Fig 4, coupling-CONDITIONAL: the 2<->3 cannibal over a log-uniform coupling prior.
+#   venv/bin/python run.py --config-name=best_2to3_rho exp_type=best_2to3 seed=0
+# best_2to3's bath + MC budget on top of best_2to2_rho's conditional head/window/solver.
+
+defaults:
+ - best_2to2_rho
+ - _self_
+
+exp_type: best_2to3
+exp_name: best_2to3_rho
+
+bath:
+ _target_: experiments.best.bath.Cannibal2to3
+ coupling: ${model.coupling}
+ mP: 1.0
+ mass0: ${model.mass0}
+
+collision:
+ nsamples: 2000           # the 9-dim 2->3 MC is noisier than 2->2 (BEST uses neval=1e7 vs 1e6)
+ accumulate_nsamples: 3
+
+# best_2to3 runs Ns=300; with an iid rho draw those points must cover a 2-D (y, rho) function, and
+# they also carry the moment pins' sampling error. 1000 is the smallest batch that keeps the per-
+# coupling pin targets at roughly best_2to3's own single-point precision -- and it is ~3.3x the step
+# cost on the 5-leg collision, so time a few steps before committing to a sweep.
+training:
+ batchsize: 1000

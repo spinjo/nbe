@@ -71,7 +71,7 @@ def _plot_pretraining(plot_path, plot_dict):
 
 def _plot_stepping(cfg, plot_path, plot_dict):
     tel = plot_dict["telemetry"]
-    tel.save_npz(f"{plot_path}/run.npz")
+    tel.save_npz(f"{plot_path}/telemetry.npz")
     with PdfPages(f"{plot_path}/stepping.pdf") as file:
         tel.plot(file, refs=stepping_refs(cfg))
         _pages_closure(file, plot_dict)

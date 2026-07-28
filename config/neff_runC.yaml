@@ -18,6 +18,11 @@ evolution:
                             # decoupling crossing (x~0.1) captures the full e+- entropy transfer (N_eff=3.044 signal)
  logx_max: 5.0               # x ~ 148; T_EM/T0 asymptotic by logx~4.4
  dlogx_max: 1.5              # ceiling; shrinks toward dlogx_min in the stiff start + annihilation
+ error_norm:
+  rtol: 1e-4                 # runC is the one config whose pi controller actually binds (2% of steps at
+                            # dlogx_max), so rtol IS its accuracy knob. scan18: 1e-3 -> 1e-4 moves N_eff
+                            # 3.0332 -> 3.0320, matching the converged 3.0319 to 1e-4, at 36 -> 81 min.
+                            # The residual gap to 3.0349 is physics, not stepping.
 
 electron_particle:
  quadrature: hermgauss       # resolves the rho_e-3P_e=2m^2 eta_e sqrt(zeta) branch; laguerre is insufficient

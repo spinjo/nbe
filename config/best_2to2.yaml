@@ -9,6 +9,13 @@ exp_name: best_2to2
 model:
  is_boson: true
  coupling: 1.0            # BEST examples/2to2m1.py: coupling=1.0, |M|^2=coupling^2 flat
+ log_coupling_width: 0.0  # half-width in decades OF coupling^2 of the log-uniform coupling prior:
+                          # log10(lambda^2/coupling^2) ~ U(-w, +w), so w=1 -> lambda in [0.316, 3.16].
+                          # >0 conditions the network on the coupling (num_rho=1, MLP head, use
+                          # training=natgrad_gram); 0 = fixed coupling, direct params. |M|^2 is a flat
+                          # rate factor, so lambda is exactly the time rescale t -> lambda^2*t: lower
+                          # evolution.{dlogx,dlogx_min} by 10^-w to resolve the fastest arm, and read
+                          # the collapse in coupling.pdf as a reference-free accuracy meter.
  mass: 1.0
  mass0: 1.0
  temperature: 1.0         # a momentum unit here, not the gas temperature
@@ -16,7 +23,7 @@ model:
 
 bath:
  _target_: experiments.best.bath.Elastic2to2
- coupling: ${model.coupling}
+ coupling: ${model.coupling}   # rho_prior is passed in code (init_physics_post), not from config
  mP: 1.0                  # unused (StaticBox.get_hubble is pinned to 1)
  mass0: ${model.mass0}
 
@@ -27,10 +34,14 @@ training:
  es_min_delta: 3e-2
 
 evolution:
- t_max: 1.0e5             # full range; results.pdf block 1 keeps the paper's [0, 2e4] Fig 3 window
- dlogx: 25.0              # initial dt; pi grows it from here
- dlogx_min: 25.0          # grow-only floor (scan12 guard); lowered from 50->25 (BEST_TUNING_PLAN.md Phase B1): halves n/e drift at ~1.6x steps, single-seed evidence
- dlogx_max: 150.0
+ t_max: 2.0e4             # the paper's Fig 3/4 window (arXiv:2603.28848); results.pdf snapshots it
+                          # at the paper's (0, 5e3, 1e4, 1.5e4, 2e4)
+ dlogx: 25.0              # initial dt; the pi controller is inert here (96% of steps sit at dlogx_max
+                          # with err ~1e-3 of tol=1.0), so dlogx_max is the de-facto accuracy knob
+ dlogx_min: 5.0           # reject-and-retry floor; keeps the 5x shrink headroom the old 25/150 pair had
+ dlogx_max: 25.0          # scan18 dt scan at fixed t_max/B: 150->25 cuts the number leak 6.3e-3->9.5e-4
+                          # (p=1.06) and the energy leak 5.8e-4->1.5e-5 (p=2.03), at ~5x the wall time.
+                          # error_norm.rtol does NOT reach this: c_mc*sigma_MC swamps the error scale.
  cfl_guard: 0.05
  pi:
   err_floor: 1e-3         # kill sub-tol MC-noise whiplash rejections on the heavy-tailed 2->2 flux
@@ -42,9 +53,11 @@ collision:
 # pretrain quality gate at t=0: the march preserves this boundary condition
 pretrain:
  gate_tol: 5e-2           # relative L2(y^2 f, y^2 f0); the gamma mixture should fit the sigmoid easily
- gate_val_tol: 6.7e-5     # geomean(worst-clean=3.0e-5, best-leaky=1.5e-4) over a 10-seed sweep
-                          # (BEST_TUNING_PLAN.md Phase A); ~2.2x margin each side, not the full 3x
-                          # target -- revisit with more seeds. Known-leaky seed=1 val=3.7e-4, well above.
+ gate_val_tol: 3e-5       # the fit is bimodal: clean seeds land at 9e-7 (worst 3e-6) and blown ones at
+                          # ~1e2, so any cut in that 4-decade gap classifies identically -- not a tuned
+                          # edge. gate_tol alone does not catch the blown basin (it reads 0.35%).
+                          # NOTE this grades the unweighted in-window grid loss, not the 1/t-weighted
+                          # functional the fit now minimizes; see PRETRAIN_TAIL_LEAK_FINDINGS.md.
  gate_retries: 5          # a bad seed plateaus well short of the gate within the shared default of
                           # 2; redrawing needs more attempts to find a new basin
  reinit_on_retry: true    # each retry redraws the particle's weights + a fresh sub-seed
@@ -55,6 +68,10 @@ particles:
   - ${particle0}
 
 evaluation:
+ num_couplings: 1         # log-spaced coupling values. coupling.pdf reports them STRICTLY INSIDE the
+                          # prior (its edges are the least-supported control points); the pretrain gate
+                          # uses the same count across the full span, since it gates on the worst one.
+                          # Keep it odd so both grids contain the reference point rho=0.
  grid_size: 1000          # deterministic y-grid for pretrain validation + snapshot plots
  nsamples: 2000           # MC collision budget per point of the xdependence.pdf evaluation walk
  t_points: null           # xdependence walk t's; null -> <=48 evenly spaced committed steps

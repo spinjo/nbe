@@ -1,3 +1,4 @@
+import json
 import math
 import warnings
 from dataclasses import dataclass
@@ -488,14 +489,20 @@ class LearnedParticle(AbstractParticle):
     def apply_eta_log_shift(self, delta: float):
         # shift corr (== log_norm(params) - log(n_dist)) by delta via a uniform logit shift (scales
         # eta_bare by exp(delta), softmax-invariant on the normalized mixture weights -- see
-        # GammaMixture.shift_log_norm). Direct-params net only (needs the raw generator_params buffer).
+        # GammaMixture.shift_log_norm).
         gp = getattr(self.net, "generator_params", None)
-        if gp is None:
+        if gp is not None:  # direct params: shift the raw buffer
+            gp[:] = self.generator.shift_log_norm(gp, delta)
+            return
+        # MLP head: the same uniform logit shift lives in the output bias' logit channels (0::3 of
+        # the flat (n_dist, 3) layout), which offsets log_norm by delta at EVERY rho at once.
+        out = getattr(self.net, "output_layer", None)
+        if out is None or out.bias is None:
             raise NotImplementedError(
-                f"corr shift needs net.generator_params; {type(self.net).__name__} lacks it "
-                "(supported by the direct-params net only)"
+                f"corr shift needs net.generator_params or net.output_layer; "
+                f"{type(self.net).__name__} has neither"
             )
-        gp[:] = self.generator.shift_log_norm(gp, delta)
+        out.bias[0::3] += delta
 
     @torch.no_grad()
     def apply_energy_shift(self, b: float):
@@ -512,15 +519,18 @@ class LearnedParticle(AbstractParticle):
 
     @torch.no_grad()
     def reinit_generator_params(self, sub_seed: int | None = None):
-        # redraw generator_params from scratch, mirroring __init__'s own draw (generator_init_scale
-        # *randn, then zero corr) -- in-place so the optimizer's registered Parameter identity survives
-        # a mid-experiment retry. Direct-params net only (needs the raw generator_params buffer).
+        # redraw the head from scratch, mirroring __init__'s own draw -- in-place so the optimizer's
+        # registered Parameter identity survives a mid-experiment retry.
         gp = getattr(self.net, "generator_params", None)
         if gp is None:
-            raise NotImplementedError(
-                f"reinit needs net.generator_params; {type(self.net).__name__} lacks it "
-                "(supported by the direct-params net only)"
-            )
+            reinit = getattr(self.net, "reinit", None)  # MLP head: redraw every layer
+            if reinit is None:
+                raise NotImplementedError(
+                    f"reinit needs net.generator_params or net.reinit; "
+                    f"{type(self.net).__name__} has neither"
+                )
+            reinit(sub_seed)
+            return
         if sub_seed is not None:
             torch.random.manual_seed(sub_seed)
         gp[:] = self.generator_init_scale * torch.randn_like(gp)
@@ -616,6 +626,43 @@ class LearnedParticle(AbstractParticle):
             ]
             out[f"rho={i_rho}"] = entry
         return out
+
+    @torch.no_grad()
+    def export_mixture(self, y: torch.Tensor, meta=None):
+        """export_state's array-valued sibling, np.savez-ready (B=1): g_p, its analytic target and
+        per-component split on `y`, plus the weight-sorted mixture. `meta` adds provenance fields."""
+        assert self.rho.shape[0] == 1, f"export_mixture expects B=1, got B={self.rho.shape[0]}"
+        yb = y.reshape(1, -1)
+        g_weight = self.g_weight(y)
+        g_learned = g_weight * self.get_f(yb).squeeze(0)
+        g_components = g_weight.unsqueeze(-1) * self.get_f_components(yb).squeeze(0)
+        log_weights, conc, rate = self.generator.generator._unpack_params(self._state.gen_params)
+        weights = log_weights.exp().squeeze(0)
+        _, idx = torch.sort(-weights)  # descending weight, as export_state orders it
+        info = {
+            "is_boson": bool(self.is_boson),
+            "mass": self.get_mass().mean().item(),
+            "m_over_T": self.get_mass().mean().item() / self.temperature,
+            "temperature": self.temperature,
+            "dofs": self.dofs,
+            "chem_pot": float(self.chem_pot),
+            "n_dist": int(weights.shape[-1]),
+            "g_measure": self.g_measure,
+            "g_power": int(self.g_power),
+            **(meta or {}),
+        }
+        return {
+            "y": y.detach().cpu().numpy(),
+            "z": (y / self.temperature).detach().cpu().numpy(),
+            "g_learned": g_learned.detach().cpu().numpy(),
+            "g_true": self.equilibrium_g(y).detach().cpu().numpy(),
+            "g_components": g_components[:, idx].T.detach().cpu().numpy(),  # (n_dist, len(y))
+            "weights": weights[idx].detach().cpu().numpy(),
+            "conc": conc.squeeze(0)[idx].detach().cpu().numpy(),
+            "rate": rate.squeeze(0)[idx].detach().cpu().numpy(),
+            "eta_density": self._state.eta_bare.detach().cpu().numpy(),
+            "meta": json.dumps(info),
+        }
 
     def _physical_moment(self, g_func: callable):
         # E_p_bare[g*w] with w = 1/(1+f_bare); converts bare-measure moments to physical-f (w==1 boson).
@@ -822,6 +869,16 @@ class LearnedParticle(AbstractParticle):
         if not self.is_boson:
             return f_bare / (1 + f_bare)
         return f_bare
+
+    def get_f_components(self, y: torch.Tensor):
+        """Additive terms of get_f: (..., n_dist), exact since f_bare is linear in the mixture and
+        the fermion Pauli factor 1/(1+f_bare) is common to every term."""
+        gen_params, mass_T, eta_bare = self._state_inputs(y)
+        log_prob = self.generator.log_prob_components(gen_params, y.clamp(min=self.y_min), mass_T)
+        f_comp = self._f_bare_params(log_prob, y.unsqueeze(-1), mass_T, eta_bare.unsqueeze(-1))
+        if not self.is_boson:
+            return f_comp / (1 + f_comp.sum(dim=-1, keepdim=True))
+        return f_comp
 
     def _get_eta_density_bare(self):
         return self._state.eta_bare

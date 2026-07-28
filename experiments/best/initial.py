@@ -4,46 +4,43 @@ import math
 
 import torch
 
-from beans.pretrain import pretrain_support
+from beans.pretrain import pretrain_batch
 
 
 def f0(y, p0=3.0, w=2.0):
     return 1.0 / (1.0 + ((y - p0) / w).exp())
 
 
+def _sigmoid_target(particle):
+    # target in the particle's g_measure units (== y^2*f0 at the default p=1) so it is unit-consistent
+    # with fit_quantity; a number-units y^2*f0 target would pull the fit to f0*E^(1-p) under g_measure
+    # eta/energy and fail the number-units gate.
+    return lambda y: particle.g_weight(y) * f0(y)
+
+
 @torch.no_grad()
-def warm_start_eta(particle, rho0, batchsize):
+def warm_start_eta(particle, rho0, batchsize, rho_sampler=None):
     """One closed-form boson eta-rescale a* = <g,t>/<g,g> (a scale pin like the march's number
     constraint, ODEStepper._moment_solve), applied ONCE before pretraining starts to correct corr's
     initial scale (inits to the mu=0,T=1 BE reference, off by ~10x from the sigmoid IC's
-    normalization)."""
-    particle.prepare(rho0)
-    y = pretrain_support(particle, rho0, batchsize)
-    rho = rho0.expand(batchsize, -1)
-    g = particle.fit_quantity(rho, y).detach()
-    # target in the particle's g_measure units (== y^2*f0 at the default p=1) so the eta-rescale
-    # <g,t>/<g,g> is unit-consistent with the g-weighted fit_quantity g.
-    t = particle.g_weight(y) * f0(y)
-    num, den = float((g * t).sum()), float((g * g).sum())
+    normalization). Taken under the same Fisher-Rao inner product the fit itself minimizes; the shift
+    is uniform in rho, so one rescale serves the whole prior (f0 is rho-independent)."""
+    rho, y, t, w = pretrain_batch(particle, rho0, batchsize, _sigmoid_target(particle), rho_sampler)
+    g = particle.fit_quantity(rho, y).reshape(-1).detach()
+    t = t.reshape(-1)
+    num, den = float((w * g * t).sum()), float((w * g * g).sum())
     if den > 0.0 and num > 0.0:
         particle.apply_eta_log_shift(math.log(num / den))
 
 
-def sigmoid_pretrain_closure(particles, rho0, batchsize):
-    """Zero-arg closure -> per-particle [(rho, y, y^2*f0(y), None)] for optimizer.step (mirrors
+def sigmoid_pretrain_closure(particles, rho0, batchsize, rho_sampler=None):
+    """Zero-arg closure -> per-particle [(rho, y, y^2*f0(y), w)] for optimizer.step (mirrors
     beans/pretrain.py::equilibrium_pretrain_closure but regresses onto the sigmoid IC, not the BE
     occupancy -- the boundary condition here is BEST's non-thermal f0, not equilibrium)."""
 
     def closure():
-        batch = []
-        for p in particles:
-            p.prepare(rho0)
-            y = pretrain_support(p, rho0, batchsize)
-            rho = rho0.expand(batchsize, -1)
-            # regress the g-weighted fit_quantity onto the g-weighted sigmoid IC (g_weight == y^2 at
-            # the default p=1, so byte-identical there); a number-units y^2*f0 target would pull the
-            # fit to f0*E^(1-p) under g_measure eta/energy and fail the number-units gate.
-            batch.append((rho, y, p.g_weight(y) * f0(y), None))
-        return batch
+        return [
+            pretrain_batch(p, rho0, batchsize, _sigmoid_target(p), rho_sampler) for p in particles
+        ]
 
     return closure

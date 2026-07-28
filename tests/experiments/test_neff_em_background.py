@@ -359,7 +359,7 @@ GF = 1.1664e-11
 MP = 1.221e22
 
 
-def _make_em_particle(num_quad=64):
+def _make_em_particle(num_quad=64, qed_order=0):
     em = EMParticle(
         mass=ME,
         is_boson=False,
@@ -369,6 +369,7 @@ def _make_em_particle(num_quad=64):
         num_quad=num_quad,
         n_dist=100,
         photon_dofs=2,
+        qed_order=qed_order,
     )
     return em
 
@@ -427,6 +428,73 @@ def test_emparticle_fit_quantity_matches_reference():
     y, _ = em.sample(1)
     got = float(em.fit_quantity(em.rho, y).reshape(-1)[0])
     assert got == pytest.approx(ref, rel=1e-4)
+
+
+# --- finite-T QED EoS corrections (beans/qed.py) -------------------------------------------------
+def _em_fit_value(em):
+    y, _ = em.sample(1)
+    return float(em.fit_quantity(em.rho, y).reshape(-1)[0])
+
+
+def test_qed_order_zero_leaves_the_em_sector_untouched():
+    # the default must be bit-for-bit the pre-QED code: every archived neff benchmark is no-QED.
+    logx = -0.3
+    base, off = _make_em_particle(64), _make_em_particle(64, qed_order=0)
+    _prepare([base, off], logx)
+    assert _em_fit_value(off) == _em_fit_value(base)
+    assert float(off.get_energy_density()) == float(base.get_energy_density())
+    assert float(off.get_pressure_density()) == float(base.get_pressure_density())
+
+
+@pytest.mark.parametrize("qed_order", [2, 3])
+def test_qed_fit_quantity_and_moments_agree(qed_order):
+    # the fit quantity (_rho_em, vmap path) and the moment accessors (prepare -> _get_equi_moments)
+    # are independent code paths; the correction must land in BOTH, exactly once each. At T0=1,
+    # rho_EM = rho_e(+QED) + pi^2/15.
+    em = _make_em_particle(64, qed_order=qed_order)
+    _prepare([em], -0.3)
+    ref = float(em.get_energy_density()) + math.pi**2 / 15.0
+    assert _em_fit_value(em) == pytest.approx(ref, rel=1e-6)
+
+
+@pytest.mark.parametrize("qed_order", [0, 3])
+def test_qed_preserves_moment_shapes(qed_order):
+    # the stored moments are per-rho (B,); an (B,1) correction would silently broadcast them to
+    # (B,B) and blow up get_hubble's rho_total (caught the hard way on a Run C march).
+    em = _make_em_particle(32, qed_order=qed_order)
+    for batch in (1, 8):
+        em.set_logx(-0.3)
+        em.prepare(torch.zeros(batch, 0))
+        assert em.get_energy_density().shape == (batch,)
+        assert em.get_pressure_density().shape == (batch,)
+
+
+@pytest.mark.parametrize("qed_order, dneff", [(2, 1.057e-2), (3, 9.626e-3)])
+def test_entropy_reference_tracks_the_qed_eos(qed_order, dneff):
+    # the corrections are part of the equilibrium plasma's entropy, so the reference must carry them
+    # too -- otherwise a qed_order>0 march "deviates" from T_ref by the whole QED signal and the
+    # solver meters (max|T_EM - T_ref|) read the physics instead of the discretization error.
+    # Independent of the march: entropy bisection vs the natgrad energy solve, agreeing on dN_eff.
+    el = make_electron(ME, MASS0, DOFS_E, num_quad=64)
+    kw = dict(logx0=-8.0, me=ME, mass0=MASS0, dofs_e=DOFS_E, num_quad=64, electron=el)
+    assert _make_em_particle(64).qed_eos_reference() is None  # off -> pure ideal-gas root-find
+    qed = _make_em_particle(64, qed_order=qed_order).qed_eos_reference()
+    T_qed = em_temperature_entropy(4.0, **kw, qed=qed)
+    got = -12.0 * (T_qed - T_EM_ASYMPTOTE) / T_EM_ASYMPTOTE
+    assert got == pytest.approx(dneff, rel=1e-3)
+
+
+@pytest.mark.parametrize("qed_order", [2, 3])
+def test_qed_lowers_the_em_energy_and_pressure(qed_order):
+    # the O(e^2) correction is negative (it is what shifts N_eff up by ~0.01) and is a per-mille
+    # effect on the EM sector at x ~ 1.
+    logx = -0.3
+    off, on = _make_em_particle(64), _make_em_particle(64, qed_order=qed_order)
+    _prepare([off, on], logx)
+    d_rho = float(on.get_energy_density()) - float(off.get_energy_density())
+    d_P = float(on.get_pressure_density()) - float(off.get_pressure_density())
+    assert d_rho < 0.0 and d_P < 0.0
+    assert 1e-5 < abs(d_rho) / float(off.get_energy_density()) < 1e-2
 
 
 def test_emparticle_fit_quantity_monotone_and_differentiable():

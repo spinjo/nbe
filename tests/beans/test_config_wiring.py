@@ -6,6 +6,8 @@ from hydra import compose, initialize_config_dir
 from hydra.core.global_hydra import GlobalHydra
 from hydra.utils import instantiate
 
+from beans.mlp import MLP
+
 CONFIG_DIR = str(Path(__file__).resolve().parents[2] / "config")
 
 
@@ -80,6 +82,47 @@ def test_collision_npz_dir_off_by_default_on_for_the_paper_config():
     collision = _compose("best_2to2_collision")
     assert collision.evaluation.collision_npz_dir == "paper"
     assert collision.evaluation.nsamples_collision
+
+
+def test_coupling_prior_off_by_default_and_wired_in_the_rho_configs():
+    """log_coupling_width is the single on/off knob: 0 in the shipped BEST configs (so the direct
+    params head and the unconditional march are unchanged), 1 in the _rho variants, which must also
+    carry the companion settings the conditional head needs."""
+    base = _compose("best_2to2", overrides=["exp_type=best_2to2"])
+    assert base.model.log_coupling_width == 0.0
+    assert base.evaluation.num_couplings == 1
+    assert base.training.moment_rho_order == 1  # phi_0 == 1: the legacy single-point pin
+
+    rho = _compose("best_2to2_rho", overrides=["exp_type=best_2to2"])
+    assert rho.model.log_coupling_width > 0.0
+    assert rho.evaluation.num_couplings > 1
+    assert rho.evaluation.num_couplings % 2 == 1  # odd -> both grids contain the reference rho=0
+    assert rho.training.moment_rho_order > 1
+    # the pretrain basin gate must stay ARMED on a multi-hour conditional run
+    assert rho.pretrain.gate_val_tol is not None
+    # Np >> Ns on an MLP head: the default `naive` solver would form an (Np, Np) matrix
+    assert rho.training.natgrad.solver.name == "gram"
+    # the 2K x 2K moment Gram needs a looser eigenfilter than the 2x2 (n, <E>) pair
+    assert float(rho.training.moment_rcond) < float(base.training.moment_rcond)
+    # both keep the paper's window; only the LOW end moves, so the fastest coupling -- whose whole
+    # transient is over by t_max/10^w -- is still resolved instead of crossed in one step
+    assert rho.evolution.t_max == base.evolution.t_max
+    assert rho.evolution.dlogx_min < base.evolution.dlogx_min
+    assert rho.evolution.dlogx < base.evolution.dlogx
+
+
+def test_rho_prior_selects_the_head():
+    """The knob reaches the model through LogUniformRho.num_rho (set onto particle0 by the
+    experiment's init_physics_pre), so width>0 must give exactly one rho channel."""
+    from beans.conditioning import LogUniformRho
+
+    assert LogUniformRho(0.0).num_rho == 0
+    assert LogUniformRho(1.0).num_rho == 1
+    cfg = _compose("best_2to2_rho", overrides=["exp_type=best_2to2"])
+    cfg.particle0.num_rho = LogUniformRho(float(cfg.model.log_coupling_width)).num_rho
+    particle = instantiate(cfg.particle0)
+    assert particle.num_rho == 1
+    assert isinstance(particle.net, MLP) and particle.net._in_channels == 1
 
 
 def test_force_mlp_override_builds_net_at_num_rho0():

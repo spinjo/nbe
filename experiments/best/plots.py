@@ -4,6 +4,7 @@ N/N0, E/E0 vs t), distribution/density (learned vs. Bose-Einstein endpoint fit),
 overlay only -- beans never trains toward it; for the number-changing Fig 4 (best_2to3) it is pinned
 to mu=0 (chemical equilibrium), matching the paper."""
 
+import json
 import math
 
 import matplotlib.pyplot as plt
@@ -14,12 +15,10 @@ from scipy.optimize import brentq, fsolve
 
 from beans.bessel import bessel_z2k2, bessel_zk1
 from experiments.distribution_plots import plot_three_panel
+from experiments.logger import LOGGER
 from experiments.plots import plot_training_metric
 from experiments.utils import stepping_refs
 from experiments.xdependence_plots import plot_xdependence
-
-# the paper's Fig 3/4 window; block 1 of results.pdf always ends here even when the march runs on
-PAPER_T_MAX = 2.0e4
 
 _N_DIST = 100  # Bose k-series terms (matches beans.particle.EquilibriumParticle default)
 
@@ -92,15 +91,37 @@ def setpoint_vals(particle, y):
     }
 
 
+# --- coupling axis --------------------------------------------------------------------------------
+# Every page except coupling.pdf/pretrain_by_coupling.pdf renders at the reference control point rho=0
+# (lambda == model.coupling), so a conditional run stays comparable to an unconditional one.
+
+
+def _couplings(plot_dict):
+    return list(plot_dict.get("couplings") or [])
+
+
+def _ref_index(couplings):
+    """Index of the reference control point rho=0 in the (symmetric, odd-n) grid."""
+    return len(couplings) // 2
+
+
+def _lam_label(lam):
+    return rf"$\lambda$ = {lam:.3g}"
+
+
 def plotter(cfg, plot_path, plot_dict):
     if cfg.train and plot_dict.get("train_loss"):
         _plot_pretraining(plot_path, plot_dict)
+        if len(_couplings(plot_dict)) > 1:
+            _plot_boundary_by_coupling(cfg, plot_path, plot_dict)
     if plot_dict.get("telemetry") is not None:
         _plot_stepping(cfg, plot_path, plot_dict)
+    if len(_couplings(plot_dict)) > 1 and plot_dict.get("march_n_lam"):
+        _plot_coupling(cfg, plot_path, plot_dict)
     if cfg.evaluation.plot_results and plot_dict.get("setpoints"):
-        f_be, be_label = _be_endpoint(cfg, plot_dict)
-        _plot_results(cfg, plot_path, plot_dict, f_be, be_label)
-        _plot_distributions(plot_path, plot_dict, f_be, be_label)
+        be_fit, be_label = _be_fit(cfg, plot_dict)
+        _plot_results(cfg, plot_path, plot_dict, be_fit, be_label)
+        _plot_distributions(cfg, plot_path, plot_dict, be_fit, be_label)
     if plot_dict.get("eval_t"):
         _plot_xdependence(cfg, plot_path, plot_dict)
     if plot_dict.get("collision_data"):
@@ -126,25 +147,22 @@ def _plot_pretraining(plot_path, plot_dict):
                 plot_training_metric(file=file, metrics=[vals], metric_label=key, labels=[key])
 
 
-# --- stepping: per-ODE-step diagnostics (shared Telemetry.plot; also persists run.npz) ----------
+# --- stepping: per-ODE-step diagnostics (shared Telemetry.plot; also persists telemetry.npz) ----
 
 
 def _plot_stepping(cfg, plot_path, plot_dict):
     tel = plot_dict["telemetry"]
-    tel.save_npz(f"{plot_path}/run.npz")
+    tel.save_npz(f"{plot_path}/telemetry.npz")
     with PdfPages(f"{plot_path}/stepping.pdf") as file:
         tel.plot(file, refs=stepping_refs(cfg))
 
 
-# --- results: the paper's Fig 3/4 pages, paper window first, then the full range -------------------
+# --- results: the paper's Fig 3/4 pages over the paper's [0, t_max] window --------------------------
 
 
-def block_targets(t_max):
-    """(block-1, block-2) snapshot times: the paper's Fig 3/4 t's within [0, min(2e4, t_max)], and
-    5 evenly spaced over the full [0, t_max] when the march runs past the paper window."""
-    block1 = [t for t in (0.0, 5e3, 1e4, 1.5e4, 2e4) if t <= min(t_max, PAPER_T_MAX) + 1e-9]
-    block2 = [i * t_max / 4 for i in range(5)] if t_max > PAPER_T_MAX + 1e-9 else []
-    return block1, block2
+def snapshot_times(t_max):
+    """5 evenly spaced snapshot t's; at t_max=2e4 the paper's (0, 5e3, 1e4, 1.5e4, 2e4)."""
+    return [i * float(t_max) / 4 for i in range(5)]
 
 
 def _nearest_keys(available, targets):
@@ -157,42 +175,38 @@ def _nearest_keys(available, targets):
     return out
 
 
-def _be_endpoint(cfg, plot_dict):
-    """(f_be, label) on the shared snapshot grid: the BE distribution fixed by the conserved
-    boundary (N, E) at t=0. Fig 4 (2<->3, number-changing) pins mu=0 (chemical equilibrium).
-    Returns (None, None) when the fit fails or there are no setpoints."""
-    number_changing = "2to3" in str(cfg.exp_type)
-    setpoints = plot_dict["setpoints"]
-    ts = sorted(setpoints)
-    if not ts:
-        return None, None
-    y_grid = setpoints[ts[-1]]["y"]
+def _be_fit(cfg, plot_dict):
+    """((T, mu), label) of the BE endpoint fixed by the conserved boundary (N, E) at t=0. Fig 4
+    (2<->3, number-changing) pins mu=0 (chemical equilibrium). (None, None) if the fit fails."""
     mass = float(cfg.model.mass)
     n_end, e_end = plot_dict["n_start"], plot_dict["e_start"]
-    E = torch.sqrt(y_grid**2 + mass**2)
-    if number_changing:
+    if "2to3" in str(cfg.exp_type):
         fit_T = fit_be_temperature(e_end, mass=mass)
         if fit_T is None:
             return None, None
-        return 1.0 / (torch.exp(E / fit_T) - 1.0).clamp(
-            min=1e-300
-        ), rf"BE($T$={fit_T:.2f}, $\mu$=0)"
+        return (fit_T, 0.0), rf"BE($T$={fit_T:.2f}, $\mu$=0)"
     fit = fit_be_two_param(n_end, e_end, mass=mass)
     if fit is None:
         return None, None
-    T, mu = fit
-    f_be = 1.0 / (torch.exp((E - mu) / T) - 1.0).clamp(min=1e-300)
-    return f_be, rf"BE($T$={T:.2f}, $\mu$={mu:.2f})"
+    return fit, rf"BE($T$={fit[0]:.2f}, $\mu$={fit[1]:.2f})"
 
 
-def _plot_results(cfg, plot_path, plot_dict, f_be, be_label):
-    # 4 pages/block: f(p)+BE fit, p^2 f(p) linear/log, N/N0-E/E0 vs t. Block 1 = paper's [0,2e4]
-    # window, block 2 = full configured range. p^2 f(p) (not f(p)) is where the MC actually carries
-    # weight; best_2to2/best_2to3 share this layout.
+def _be_f(be_fit, y, mass):
+    """The BE endpoint distribution on an arbitrary |p| grid. numpy, not torch: under a CUDA
+    default-device context a torch factory call would put the result on the device."""
+    T, mu = be_fit
+    y = np.asarray(y, dtype=float)
+    return 1.0 / np.maximum(np.expm1((np.sqrt(y**2 + mass**2) - mu) / T), 1e-300)
+
+
+def _plot_results(cfg, plot_path, plot_dict, be_fit, be_label):
+    # 4 pages: f(p)+BE fit, p^2 f(p) linear/log, N/N0-E/E0 vs t. p^2 f(p) (not f(p)) is where the MC
+    # actually carries weight; best_2to2/best_2to3 share this layout.
     number_changing = "2to3" in str(cfg.exp_type)
     setpoints = plot_dict["setpoints"]
     if not setpoints:
         return
+    conditional = len(_couplings(plot_dict)) > 1
     # conservation-meter series (t, n/n0, e/e0) reconstructed from the telemetry curves
     tel = plot_dict.get("telemetry")
     steps = []
@@ -200,19 +214,20 @@ def _plot_results(cfg, plot_path, plot_dict, f_be, be_label):
         for t, n, e in zip(tel.clock, tel.get("n_over_n0"), tel.get("e_over_e0"), strict=False):
             if n is not None:
                 steps.append({"t": t, "n_over_n0": n, "e_over_e0": e})
-    t_max = float(cfg.evolution.t_max)
-    targets1, targets2 = block_targets(t_max)
+    ts = _nearest_keys(sorted(setpoints), snapshot_times(cfg.evolution.t_max))
+    mass = float(cfg.model.mass)
     cmap = plt.get_cmap("viridis")
 
-    def _distribution_page(file, ts, *, use_y2f, ylabel, logy, note=None):
+    def _distribution_page(file, *, use_y2f, ylabel, logy, note=None):
         # one page: the relaxing distribution snapshots (colored by t) + the BE endpoint overlay.
         fig, ax = plt.subplots(figsize=(6, 4.5))
         for i, t in enumerate(ts):
             vals = setpoints[t]
             curve = vals["y2f"] if use_y2f else vals["f"]
             ax.plot(vals["y"], curve, color=cmap(i / max(len(ts) - 1, 1)), label=f"t = {t:.2g}")
-        if f_be is not None:
-            y_grid = setpoints[ts[-1]]["y"]
+        if be_fit is not None:
+            y_grid = np.asarray(setpoints[ts[-1]]["y"], dtype=float)
+            f_be = _be_f(be_fit, y_grid, mass)
             ax.plot(y_grid, y_grid**2 * f_be if use_y2f else f_be, "k--", lw=1, label=be_label)
         if logy:
             ax.set_yscale("log")
@@ -225,50 +240,46 @@ def _plot_results(cfg, plot_path, plot_dict, f_be, be_label):
         fig.savefig(file, format="pdf", bbox_inches="tight")
         plt.close(fig)
 
-    def _conservation_page(file, t_cut):
-        sel = [s for s in steps if t_cut is None or s["t"] <= t_cut + 1e-9]
+    def _conservation_page(file):
         fig, ax_c = plt.subplots(figsize=(6, 4.5))
-        if sel:
-            t = [s["t"] for s in sel]
-            n_lab = rf"$N / N_0$ (final {sel[-1]['n_over_n0']:.4f})"
+        if steps:
+            t = [s["t"] for s in steps]
+            n_lab = rf"$N / N_0$ (final {steps[-1]['n_over_n0']:.4f})"
             if number_changing:
                 n_lab += " [not conserved by 2<->3: physics + error]"
-            ax_c.plot(t, [s["n_over_n0"] for s in sel], "-o", ms=2, label=n_lab)
+            ax_c.plot(t, [s["n_over_n0"] for s in steps], "-o", ms=2, label=n_lab)
             ax_c.plot(
                 t,
-                [s["e_over_e0"] for s in sel],
+                [s["e_over_e0"] for s in steps],
                 "-o",
                 ms=2,
-                label=rf"$E / E_0$ (final {sel[-1]['e_over_e0']:.4f})",
+                label=rf"$E / E_0$ (final {steps[-1]['e_over_e0']:.4f})",
             )
         ax_c.axhline(1.0, color="k", lw=0.5, ls="--")
         ax_c.set_xlabel(r"$t$ (physical time)")
         ax_c.set_ylabel("conserved quantity / initial value")
+        if conditional:
+            # unlike every other curve on this page, these come from the marched batch, whose rows
+            # span the whole prior -- see coupling.pdf for the coupling-resolved version
+            ax_c.set_title(r"averaged over the coupling prior", fontsize=8)
         ax_c.legend(frameon=False, fontsize=8)
         fig.tight_layout()
         fig.savefig(file, format="pdf", bbox_inches="tight")
         plt.close(fig)
 
-    def _block(file, targets, *, t_cut, note):
-        ts = _nearest_keys(sorted(setpoints), targets)
+    note = "exact theory endpoint: T=2.74663, n/n0=0.900272" if number_changing else None
+    with PdfPages(f"{plot_path}/results.pdf") as file:
         # page 1: f(p), the occupation number the paper plots (log-y).
-        _distribution_page(file, ts, use_y2f=False, ylabel=r"$f(p)$", logy=True, note=note)
+        _distribution_page(file, use_y2f=False, ylabel=r"$f(p)$", logy=True, note=note)
         # page 2: p^2 f(p), the MC sampling density -- where the run carries statistical weight.
         _distribution_page(
-            file, ts, use_y2f=True, ylabel=r"$p^2 f(p)$  (MC sampling density)", logy=False
+            file, use_y2f=True, ylabel=r"$p^2 f(p)$  (MC sampling density)", logy=False
         )
         # page 3: p^2 f(p) on a log-y axis -- BEST Fig 4's bottom-left panel style; resolves the
         # low-|p| Bose pile-up and the tail decades that the linear page compresses.
-        _distribution_page(file, ts, use_y2f=True, ylabel=r"$p^2 f(p)$", logy=True)
-        # page 4: the conserved-quantity meters over the block's window.
-        _conservation_page(file, t_cut)
-
-    with PdfPages(f"{plot_path}/results.pdf") as file:
-        _block(file, targets1, t_cut=min(t_max, PAPER_T_MAX), note=None)
-        if targets2:
-            # block 2 (full range); for 2to3 annotate the exact theory endpoint on the f(p) page
-            note = "exact theory endpoint: T=2.74663, n/n0=0.900272" if number_changing else None
-            _block(file, targets2, t_cut=None, note=note)
+        _distribution_page(file, use_y2f=True, ylabel=r"$p^2 f(p)$", logy=True)
+        # page 4: the conserved-quantity meters.
+        _conservation_page(file)
 
 
 # --- distribution/density: phi4's three-panel pages vs the BE endpoint -----------------------------
@@ -285,20 +296,20 @@ _PD_LABELS = (
 )
 
 
-def _plot_distributions(plot_path, plot_dict, f_be, be_label):
+def _plot_distributions(cfg, plot_path, plot_dict, be_fit, be_label):
     # The reference is the BE ENDPOINT (constant across pages), not a same-t truth: at early t the
     # deviation panels measure distance-from-equilibrium (physics); by the last setpoint they measure
     # endpoint accuracy.
-    if f_be is None:
+    if be_fit is None:
         return
-    setpoints = plot_dict["setpoints"]
     true_label = be_label + r" ($t\to\infty$ target)"
-    f_be = np.asarray(f_be)
+    mass = float(cfg.model.mass)
     sp_f, sp_p = {}, {}
-    for t, vals in setpoints.items():
+    for t, vals in plot_dict["setpoints"].items():
         y = np.asarray(vals["y"])
+        f_be = np.asarray(_be_f(be_fit, y, mass))
         prob_be = y**2 * f_be
-        prob_be = prob_be / np.trapezoid(prob_be, y)  # BE endpoint as a normalized sampling density
+        prob_be = prob_be / np.trapezoid(prob_be, y)  # BE endpoint as a normalized density
         sp_f[t] = {"y": y, "learned": np.asarray(vals["f"]), "true": f_be}
         sp_p[t] = {"y": y, "learned": np.asarray(vals["prob"]), "true": prob_be}
     with PdfPages(f"{plot_path}/distribution.pdf") as file:
@@ -356,7 +367,8 @@ def _plot_xdependence(cfg, plot_path, plot_dict):
     xd = plot_dict.get("xdependence")
     if not t or not xd:
         return
-    xd = {k: v for k, v in xd.items() if k != "hubble"}  # H=0 box: the recorded H==1 placeholder
+    # H=0 box, so drop the recorded H==1 placeholder
+    series = [{k: v for k, v in feats.items() if k != "hubble"} for feats in xd]
     number_changing = "2to3" in str(cfg.exp_type)
     labels = {
         "coll_over_h": r"$\langle |C| \rangle$ (net rate)",
@@ -375,12 +387,171 @@ def _plot_xdependence(cfg, plot_path, plot_dict):
         plot_xdependence(
             file,
             t,
-            [xd],
+            series,
             clock_label=r"$t$ (physical time)",
             log_clock=False,
             feature_order=_XDEP_ORDER,
             labels=labels,
         )
+
+
+# --- coupling: the per-lambda march curves, and their collapse under the exact time rescaling ------
+
+
+def _collapse_dev(x, curve, t_ref, ref):
+    """max |curve - ref(x)| over the SHARED rescaled-clock window. Outside [t_ref[0], t_ref[-1]] the
+    reference has no data and np.interp clamps flat, so points there measure the clamp, not the fit."""
+    m = (x >= t_ref[0]) & (x <= t_ref[-1])
+    if m.sum() < 2:
+        return float("nan")
+    return float(np.max(np.abs(curve[m] - np.interp(x[m], t_ref, ref))))
+
+
+def _plot_coupling(cfg, plot_path, plot_dict):
+    """coupling.pdf: each relaxing meter vs t, then vs lambda^2*t.
+
+    |M|^2 = coupling^2 is a flat rate factor, so f(t; lambda) == f(lambda^2*t; 1) exactly and the
+    rescaled page's spread IS the conditional fit's error, with no reference run. A meter has to
+    relax to carry that: T_fit does in both experiments, N/N0 only for 2<->3."""
+    lams = _couplings(plot_dict)
+    t = np.asarray(plot_dict.get("march_t") or [], dtype=float)
+    if len(lams) < 2 or t.size == 0:
+        return
+    number_changing = "2to3" in str(cfg.exp_type)
+    i_ref = _ref_index(lams)
+    lam2 = (np.asarray(lams, dtype=float) / lams[i_ref]) ** 2  # rate factor vs the reference
+    cmap = plt.get_cmap("viridis")
+    n_lab = (
+        r"$N / N_0$ (2<->3 depletion)"
+        if number_changing
+        else r"$N / N_0$ (conserved: solver error)"
+    )
+    meters = []  # (curves (n_steps, n_couplings), name, ylabel, collapses)
+    densities = [
+        ("march_n_lam", "n_start_lam", "n_over_n0", n_lab, number_changing),
+        # energy is conserved by BOTH baths, so its collapse page would be flat by construction
+        ("march_e_lam", "e_start_lam", "e_over_e0", r"$E / E_0$ (conserved)", False),
+    ]
+    for rows_key, start_key, name, label, collapses in densities:
+        rows, start = plot_dict.get(rows_key), plot_dict.get(start_key)
+        if rows and start is not None:
+            curves = np.asarray(rows, float) / np.asarray(start, float)
+            meters.append((curves, name, label, collapses))
+    if plot_dict.get("march_T_lam"):
+        meters.append(
+            (np.asarray(plot_dict["march_T_lam"], float), "T_fit", r"$T_\mathrm{fit}$", True)
+        )
+    if not meters:
+        return
+
+    def _page(file, curves, ylabel, *, rescaled, name=None):
+        n = min(len(t), curves.shape[0])
+        if rescaled:
+            fig, (ax, ax_r) = plt.subplots(
+                2, 1, figsize=(6, 5.5), sharex=True, gridspec_kw={"height_ratios": [3, 1]}
+            )
+        else:
+            fig, ax = plt.subplots(figsize=(6, 4.5))
+            ax_r = None
+        ref, devs = curves[:n, i_ref], []
+        for k, lam in enumerate(lams):
+            x = t[:n] * lam2[k] if rescaled else t[:n]
+            color = cmap(k / max(len(lams) - 1, 1))
+            ax.plot(x, curves[:n, k], color=color, lw=1, label=_lam_label(lam))
+            if ax_r is not None:
+                ax_r.plot(x, np.abs(curves[:n, k] - np.interp(x, t[:n], ref)), color=color, lw=1)
+                devs.append((lam, _collapse_dev(x, curves[:n, k], t[:n], ref)))
+        if devs:
+            LOGGER.info(
+                f"Collapse {name}: max |dev. from ref| = "
+                + " ".join(f"{lam:.3g}:{d:.2e}" for lam, d in devs)
+            )
+        ax.set_xscale("log")  # the prior spans 10^(2w) in rate; a linear clock hides the fast arms
+        ax.set_ylabel(ylabel)
+        ax.legend(frameon=False, fontsize=7)
+        ax.set_title(
+            "collapse onto the exact time rescaling" if rescaled else "relaxation per coupling",
+            fontsize=9,
+        )
+        if ax_r is not None:
+            ax_r.set_yscale("log")
+            ax_r.set_ylabel("|dev. from ref|")
+            ax_r.set_xlabel(r"$\lambda^2 t$ (rescaled clock)")
+        else:
+            ax.set_xlabel(r"$t$ (physical time)")
+        fig.tight_layout()
+        fig.savefig(file, format="pdf", bbox_inches="tight")
+        plt.close(fig)
+
+    with PdfPages(f"{plot_path}/coupling.pdf") as file:
+        for curves, name, ylabel, collapses in meters:
+            _page(file, curves, ylabel, rescaled=False)
+            if collapses:
+                _page(file, curves, ylabel, rescaled=True, name=name)
+    # the curves themselves, so the figure can be rebuilt without re-running the march
+    meta = dict(
+        exp_type=str(cfg.exp_type),
+        exp_name=str(cfg.exp_name),
+        seed=int(cfg.seed),
+        mass=float(cfg.model.mass),
+        coupling=float(cfg.model.coupling),
+        log_coupling_width=float(cfg.model.log_coupling_width),
+        t_max=float(cfg.evolution.t_max),
+        # the MC budget behind the curves: a paper artifact must carry it, the shipped values are
+        # not the only ones this config gets run at
+        batchsize=int(cfg.training.batchsize),
+        nsamples=int(cfg.collision.nsamples),
+        accumulate_nsamples=int(cfg.collision.accumulate_nsamples),
+    )
+    starts = {
+        f"{k}0": np.asarray(plot_dict[f"{k}_start_lam"], dtype=float)
+        for k in ("n", "e")
+        if plot_dict.get(f"{k}_start_lam") is not None
+    }
+    np.savez(
+        f"{plot_path}/coupling.npz",
+        couplings=np.asarray(lams, dtype=float),
+        lam2=lam2,
+        t=t,
+        meta=json.dumps(meta),
+        **starts,
+        **{name: curves for curves, name, _, _ in meters},
+    )
+
+
+# --- pretrain boundary condition across the coupling grid (f0 is coupling-independent) -------------
+
+
+def _plot_boundary_by_coupling(cfg, plot_path, plot_dict):
+    """The t=0 boundary condition f0 does not depend on the coupling, so a conditional net must fit
+    it at EVERY control point. The gate rejects on the worst one; this page shows the whole curve,
+    on the full-span grid, so the degradation toward the prior's edges is visible."""
+    lams = list(plot_dict.get("gate_couplings") or []) or _couplings(plot_dict)
+    rel = plot_dict.get("gate_rel_by_coupling") or []
+    val = plot_dict.get("gate_val_by_coupling") or []
+    if len(lams) < 2 or len(rel) != len(lams):
+        return
+    with PdfPages(f"{plot_path}/pretrain_by_coupling.pdf") as file:
+        fig, ax = plt.subplots(figsize=(6, 4))
+        ax.plot(lams, rel, "-o", ms=3, color="C0", label=r"rel. $L_2(p^2 f, p^2 f_0)$")
+        ax.axhline(float(cfg.pretrain.gate_tol), color="C0", ls="--", lw=0.8, label="gate_tol")
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.set_xlabel(r"$\lambda$")
+        ax.set_ylabel("relative boundary residual")
+        handles = ax.get_lines()
+        if val:  # the val loss lives on its own decade range, so it needs the right-hand axis
+            ax_r = ax.twinx()
+            handles += ax_r.plot(lams, val, "-s", ms=3, color="C1", label="pretrain val loss")
+            val_tol = cfg.pretrain.gate_val_tol
+            if val_tol is not None:
+                ax_r.axhline(float(val_tol), color="C1", ls="--", lw=0.8)
+            ax_r.set_yscale("log")
+            ax_r.set_ylabel("pretrain val loss", color="C1")
+        ax.legend(handles=handles, frameon=False, fontsize=8, loc="best")
+        fig.tight_layout()
+        fig.savefig(file, format="pdf", bbox_inches="tight")
+        plt.close(fig)
 
 
 # --- collision: BEST Fig 2 |C[f](p)| MC benchmark at t=0, swept over nsamples_collision, vs the ------

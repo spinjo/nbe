@@ -47,6 +47,11 @@ TRUE_STYLE = dict(color="red", lw=1.2, ls="-", zorder=5)
 # figure that no longer matches the rest of the paper.
 FONTSIZE = 15
 FIGSIZE = (5.5, 6.5)
+# Fixed margins and no bbox_inches="tight": tight cropping sizes each page to its own labels, so two
+# pages set side by side would come out different widths with misaligned axes. best_evolution.py
+# repeats PAGE/MARGINS verbatim to sit next to page 1.
+PAGE = (FIGSIZE[0], 0.7 * FIGSIZE[1])
+MARGINS = dict(left=0.185, right=0.98, top=0.96, bottom=0.15)
 matplotlib.rcParams.update(
     {
         "font.family": "serif",
@@ -175,11 +180,17 @@ def _legend(ax, analytic_handle, analytic_label, loc="lower left"):
     )
 
 
+def _save(fig, file):
+    fig.subplots_adjust(**MARGINS)
+    fig.savefig(file, format="pdf")
+    plt.close(fig)
+
+
 def plot_collision(best, analytic, mc, file):
     fig, (ax, ax_ratio, ax_logratio) = plt.subplots(
         3,
         1,
-        figsize=(FIGSIZE[0], 0.7 * FIGSIZE[1]),
+        figsize=PAGE,
         sharex=True,
         height_ratios=[1.7, 1, 1],
         gridspec_kw={"hspace": 0.0},  # panels share edges; the locators below keep labels apart
@@ -231,13 +242,12 @@ def plot_collision(best, analytic, mc, file):
     ax_logratio.set_ylabel(r"$|\Delta C| / C_\mathrm{true}$")
     ax_logratio.yaxis.set_major_locator(LogLocator(base=10.0, numticks=4))
 
-    fig.savefig(file, format="pdf", bbox_inches="tight")
-    plt.close(fig)
+    _save(fig, file)
 
 
 def plot_signed(best, analytic, mc, file):
     """The signed rate on a linear axis: the log-|C| page hides both scale and direction."""
-    fig, ax = plt.subplots(figsize=(FIGSIZE[0], 4.5))
+    fig, ax = plt.subplots(figsize=(PAGE[0], 4.5))
     for curve, style in _series(mc, best):
         ax.errorbar(curve["p"], curve["C"], yerr=curve["C_std"], label=curve["label"], **style)
     (line,) = ax.plot(analytic["dense"]["p"], analytic["dense"]["C"], **TRUE_STYLE)
@@ -250,8 +260,7 @@ def plot_signed(best, analytic, mc, file):
     # if there is headroom opened above the peak for it
     ax.set_ylim(top=SIGNED_HEADROOM * np.abs(analytic["dense"]["C"]).max())
     _legend(ax, line, analytic["label"], loc="upper right")
-    fig.savefig(file, format="pdf", bbox_inches="tight")
-    plt.close(fig)
+    _save(fig, file)
 
 
 def _moment(y, f):

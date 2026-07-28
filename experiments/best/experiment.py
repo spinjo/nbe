@@ -8,9 +8,11 @@ import os
 import subprocess
 import time
 
+import numpy as np
 import torch
 from hydra.utils import instantiate
 
+from beans.conditioning import LogUniformRho
 from beans.ode import ParameterTrajectory
 from beans.pretrain import validation_grid
 from beans.telemetry import Telemetry
@@ -18,7 +20,7 @@ from experiments.base_experiment import BaseExperiment
 from experiments.best.analytic import analytic_collision_2to2
 from experiments.best.export import write_collision_npz
 from experiments.best.initial import f0, sigmoid_pretrain_closure, warm_start_eta
-from experiments.best.plots import PROC_LABELS, block_targets, plotter, setpoint_vals
+from experiments.best.plots import PROC_LABELS, plotter, setpoint_vals, snapshot_times
 from experiments.distributed import broadcast_
 from experiments.eval_utils import collision_breakdown_features, phi_fit, record_feature
 from experiments.logger import LOGGER
@@ -49,16 +51,34 @@ class BestThermalizationExperiment(BaseExperiment):
         p0.mass = m.mass
         p0.mass0 = m.mass0
         p0.temperature = m.temperature
+        # width is in decades of coupling^2, the flat rate factor; >0 turns on the rho input and the
+        # MLP head, 0 keeps the direct params
+        self.rho_prior = LogUniformRho(float(m.log_coupling_width))
+        p0.num_rho = self.rho_prior.num_rho
 
     def init_physics_post(self):
         particle = self.particles[0]
         self.bath = instantiate(
             self.cfg.bath,
             particles=self.particles,
+            rho_prior=self.rho_prior,
             use_gpu=self.cfg.gpus != 0,
             madnis=self.cfg.collision.madnis,
         )
         self.rho0 = torch.zeros(1, particle.num_rho, device=self.device)
+        # eval_rho is interior (the prior's edges are its least-supported points, so a reported curve
+        # there measures the edge); gate_rho spans it fully, because the gate rejects on the worst
+        # point and the march draws rho over the whole prior. Disabled prior -> both are rho0.
+        n_lam = int(self.cfg.evaluation.num_couplings)
+        assert not self.rho_prior.enabled or n_lam % 2 == 1, (
+            f"evaluation.num_couplings must be odd so both grids contain rho=0, got {n_lam}"
+        )
+        self.eval_rho = self.rho_prior.grid(n_lam, interior=True, device=self.device).to(
+            self.rho0.dtype
+        )
+        self.gate_rho = self.rho_prior.grid(n_lam, device=self.device).to(self.rho0.dtype)
+        self.eval_couplings = self._couplings(self.eval_rho)
+        self.gate_couplings = self._couplings(self.gate_rho)
 
         self.trajectory = ParameterTrajectory(particle)
         self.scheme = make_scheme(self.cfg)
@@ -73,37 +93,91 @@ class BestThermalizationExperiment(BaseExperiment):
         # dlog(m/T). t_max is best/'s own field (the march always starts at t0=0).
 
         self.march_t, self.march_n, self.march_e = [], [], []
+        # one (K,) row per committed step -> coupling.pdf
+        self.march_n_lam, self.march_e_lam, self.march_T_lam = [], [], []
+        self.n_start_lam = self.e_start_lam = None
+        self.gate_rel_by_coupling, self.gate_val_by_coupling = [], []
         self.n_start = None
         self.e_start = None
         self.telemetry = None  # Telemetry collector, built once _march() runs
-        self.eval_t, self.xdependence = [], {}
+        self.eval_t, self.xdependence = [], []
+
+    def _couplings(self, rho):
+        """The coupling each rho row stands for: |M|^2 = coupling^2 * scale(rho)."""
+        s = self.rho_prior.scale(rho)
+        s = [float(s)] * rho.shape[0] if not torch.is_tensor(s) else [float(v) for v in s]
+        return [float(self.cfg.model.coupling) * v**0.5 for v in s]
 
     def make_closure(self):
         bs = self.cfg.training.pretrain_batchsize or self.cfg.training.batchsize
-        return sigmoid_pretrain_closure(self.particles, self.rho0, bs)
+        return sigmoid_pretrain_closure(self.particles, self.rho0, bs, self.rho_prior)
+
+    @torch.no_grad()
+    def _boundary_metrics(self):
+        """Per gate control point: (relative L2 of y^2 f vs y^2 f0, g-weighted val loss, g-weighted
+        val MAE) on the deterministic grid; leaves the particle prepared at rho0. f0 is
+        coupling-independent, so a conditional net must reproduce the same boundary condition at
+        every rho."""
+        particle = self.particles[0]
+        particle.set_logx(0.0)
+        y = self.val_grid
+        f_ref = f0(y)
+        target = y**2 * f_ref
+        denom = target.square().sum().sqrt().clamp(min=1e-300)
+        rels, vals, maes = [], [], []
+        for i in range(self.gate_rho.shape[0]):
+            particle.prepare(self.gate_rho[i : i + 1])
+            f = particle.get_f(y.unsqueeze(0)).squeeze(0)
+            # early-stop meter in the particle's g_measure units (g_weight == y^2 at p=1), so it
+            # tracks the g-weighted training objective; the L2 gate stays in number units.
+            # Inside the loop: g_weight reads self.mass, which is (B,) from the live prepare.
+            gw = particle.g_weight(y)
+            rels.append(float(((y**2 * f - target) ** 2).sum().sqrt() / denom))
+            val, mae = self._residual_metrics(gw * f - gw * f_ref)
+            vals.append(val)
+            maes.append(mae)
+        particle.prepare(self.rho0)
+        return rels, vals, maes
+
+    @torch.no_grad()
+    def _meters_by_coupling(self, with_fit=False):
+        """(n, e, T_fit) over the eval coupling grid at the live state, by exact quadrature; leaves
+        the particle prepared at rho0. T_fit is the BE-fit temperature, None unless asked."""
+        particle = self.particles[0]
+        particle.prepare(self.eval_rho)
+        n = particle.get_number_density().detach().cpu().numpy().copy()
+        e = particle.get_energy_density().detach().cpu().numpy().copy()
+        T = None
+        if with_fit:
+            # (K, G): the particle is prepared at K rows, so its per-row mass needs a grid with the
+            # same row axis
+            y = (
+                self._snapshot_grid(self._MARCH_GRID_SIZE)
+                .unsqueeze(0)
+                .expand(self.eval_rho.shape[0], -1)
+            )
+            f, energy = particle.get_f(y), particle.get_energy(y)
+            T = [
+                phi_fit(f[i], energy[i], 1.0, particle.sign, form="log")["temperature"]
+                for i in range(f.shape[0])
+            ]
+        particle.prepare(self.rho0)
+        return n, e, T
 
     @torch.no_grad()
     def validate(self, step):
+        # WORST control point, not the mean: the boundary condition has to hold at every one, and
+        # gate_val_tol applies the same reduction. Identical at num_couplings=1.
         self.particles.eval()
-        particle = self.particles[0]
-        particle.set_logx(0.0)
-        particle.prepare(self.rho0)
-        y = self.val_grid
-        # early-stop meter in the particle's g_measure units (g_weight == y^2 at p=1), so it tracks
-        # the g-weighted training objective; the acceptance gate below stays in number units.
-        gw = particle.g_weight(y)
-        pred = gw * particle.get_f(y.unsqueeze(0)).squeeze(0)
-        target = gw * f0(y)
-        val_loss = 0.5 * ((pred - target) ** 2).sum().item()
-        self.val_loss.append(val_loss)
-        self.val_metrics["step"].append(step)
-        return val_loss
+        _, vals, maes = self._boundary_metrics()
+        i = int(np.argmax(vals))
+        return self._record_validation(step, vals[i], maes[i])
 
     def train(self):
         particle = self.particles[0]
         particle.set_logx(0.0)
         bs = self.cfg.training.pretrain_batchsize or self.cfg.training.batchsize
-        warm_start_eta(particle, self.rho0, bs)
+        warm_start_eta(particle, self.rho0, bs, self.rho_prior)
         super().train()  # sigmoid fit at t=0 (the boundary condition)
         self._check_pretrain_gate()
         self.trajectory.snapshot(self.t0)  # after the gate: a gate retry retrains the params
@@ -115,26 +189,33 @@ class BestThermalizationExperiment(BaseExperiment):
         def evaluate():
             particle = self.particles[0]
             particle.set_logx(0.0)
+            # the boundary condition must hold at EVERY control point, so gate on the worst one
+            self.gate_rel_by_coupling, self.gate_val_by_coupling, _ = self._boundary_metrics()
+            rel = max(self.gate_rel_by_coupling)
             particle.prepare(self.rho0)
-            y = self.val_grid
-            pred = y**2 * particle.get_f(y.unsqueeze(0)).squeeze(0)
-            target = y**2 * f0(y)
-            rel = float(
-                ((pred - target) ** 2).sum().sqrt() / target.square().sum().sqrt().clamp(min=1e-300)
-            )
             self.n_start = particle.get_number_density().mean().item()
             self.e_start = particle.get_energy_density().mean().item()
-            val_final = self.val_loss[-1] if self.val_loss else float("nan")
+            self.n_start_lam, self.e_start_lam, _ = self._meters_by_coupling()
+            # both gates read the SAME freshly measured state: val_loss[-1] is up to
+            # validate_interval iterations stale, and a retry must be judged on the basin it landed
+            # in, not on wherever the last validation tick happened to fall.
+            val_now = max(self.gate_val_by_coupling)
             val_min = min(self.val_loss) if self.val_loss else float("nan")
             # the L2-to-f0 residual is blind to bad natgrad basins (seed-fragile secular energy leak,
             # scan12): both clean and leaky seeds pass it at ~1e-4. The pretrain val loss floor
             # separates them by ~1-2 orders of magnitude, so gate on it too when a tol is set.
             val_tol = self.cfg.pretrain.gate_val_tol
-            val_fail = _gate_val_fail(val_final, val_tol)
+            val_fail = _gate_val_fail(val_now, val_tol)
+            lam_worst = self.gate_couplings[int(np.argmax(self.gate_rel_by_coupling))]
+            worst = (
+                ""
+                if not self.rho_prior.enabled
+                else f" worst over {len(self.gate_couplings)} couplings (lambda={lam_worst:.3g})"
+            )
             desc = (
-                f"Pretrain gate at t=0: relative L2(y^2 f, y^2 f0)={rel:.2%} "
+                f"Pretrain gate at t=0: relative L2(y^2 f, y^2 f0)={rel:.2%}{worst} "
                 f"(tol={float(self.cfg.pretrain.gate_tol):.2%}) "
-                f"val_loss(final={val_final:.3e}, min={val_min:.3e}"
+                f"val_loss(now={val_now:.3e}, hist_min={val_min:.3e}"
                 + (f", tol={float(val_tol):.3e}" if val_tol is not None else "")
                 + ")"
             )
@@ -180,6 +261,7 @@ class BestThermalizationExperiment(BaseExperiment):
             rho0=self.rho0,
             telemetry=self.telemetry,
             ip=0,
+            rho_sampler=self.rho_prior,
         )
         LOGGER.info(
             f"Marching t: {self.t0:.3g} -> {self.t_max:.3g} "
@@ -212,6 +294,11 @@ class BestThermalizationExperiment(BaseExperiment):
                 self.march_t.append(t_new)
                 self.march_n.append(n)
                 self.march_e.append(e)
+                if self.rho_prior.enabled:  # per-coupling meters for coupling.pdf
+                    n_lam, e_lam, T_lam = self._meters_by_coupling(with_fit=True)
+                    self.march_n_lam.append(n_lam)
+                    self.march_e_lam.append(e_lam)
+                    self.march_T_lam.append(T_lam)
             self.telemetry.rec("n_over_n0", n / self.n_start)
             self.telemetry.rec("e_over_e0", e / self.e_start)
             self.telemetry.rec("dt", dt)
@@ -257,11 +344,13 @@ class BestThermalizationExperiment(BaseExperiment):
         self.collision_data = self._eval_collision()
         self._save_collision_npz(time.time() - t_collision)
 
-    def _snapshot_grid(self):
+    _MARCH_GRID_SIZE = 128  # per-step BE fit: 2 parameters, run on every committed step
+
+    def _snapshot_grid(self, n_grid=None):
         # |p| grid for the snapshot/fit evaluations: [1e-2, 30] (the physically relevant regime;
         # p^2 f weight is negligible beyond -- the fit window's max of 100 is an empty tail
         # here). Log-spaced to resolve the low-p Bose pile-up.
-        n_grid = self.cfg.evaluation.grid_size
+        n_grid = self.cfg.evaluation.grid_size if n_grid is None else n_grid
         return (10 ** torch.linspace(-2, math.log10(30.0), n_grid)).to(self.device)
 
     @torch.no_grad()
@@ -269,7 +358,7 @@ class BestThermalizationExperiment(BaseExperiment):
         """phi4-style feature walk over the trajectory: fitted (T, mu) approach to the BE endpoint,
         conservation meters, moments, and the MC collision rates incl. per-process sizes."""
         if not getattr(self, "trajectory", None) or not self.trajectory.logxs:
-            return [], {}
+            return [], []
         particle = self.particles[0]
         t_points = self.cfg.evaluation.t_points
         if t_points:
@@ -282,16 +371,17 @@ class BestThermalizationExperiment(BaseExperiment):
         Ns = self.cfg.training.batchsize
         nsamples = int(self.cfg.evaluation.nsamples)
         y_grid = self._snapshot_grid()
-        eval_t, feats = [], {}
+        eval_t, feats = [], {}  # at rho0 only; the coupling axis comes off the march, not this walk
         LOGGER.info("Evaluation walk (t, T_fit, mu_fit, N/N0, E/E0, |C|):")
         for target in targets:
             t = self.trajectory.restore_nearest(target, self.rho0)
             if eval_t and t <= eval_t[-1]:  # neighboring targets snapped to the same state
                 continue
+            eval_t.append(t)
             n = particle.get_number_density().mean().item()
             e = particle.get_energy_density().mean().item()
-            # T=1 is best/'s momentum unit (there is no gas temperature until it thermalizes); the
-            # fitted (T, mu) converge to the BE endpoint values as the box thermalizes
+            # T=1 is best/'s momentum unit (there is no gas temperature until it thermalizes);
+            # the fitted (T, mu) converge to the BE endpoint values as the box thermalizes
             fit = phi_fit(
                 particle.get_f(y_grid.unsqueeze(0)).squeeze(0),
                 particle.get_energy(y_grid),
@@ -313,7 +403,6 @@ class BestThermalizationExperiment(BaseExperiment):
             particle.prepare(self.rho0.expand(Ns, -1))
             y_s = broadcast_(particle.sample(1)[0].reshape(-1).detach())  # shared across ranks
             bd, per = self.bath.get_collision_breakdown(y_s, nsamples, ip=0, by_process=True)
-            eval_t.append(t)
             for k, v in point.items():
                 record_feature(feats, k, v)
             collision_breakdown_features(
@@ -321,11 +410,12 @@ class BestThermalizationExperiment(BaseExperiment):
             )
             LOGGER.info(
                 f"  t={t:.3e}  T_fit={fit['temperature']:.4f}  "
-                f"mu_fit={fit['chem_potential']:+.4f}  N/N0={n / self.n_start:.4f}  "
-                f"E/E0={e / self.e_start:.4f}  |C|={bd.net.abs().mean().item():.2e}"
+                f"mu_fit={fit['chem_potential']:+.4f}  "
+                f"N/N0={point['n_over_n_start']:.4f}  "
+                f"E/E0={point['e_over_e_start']:.4f}  |C|={bd.net.abs().mean().item():.2e}"
             )
         self.trajectory.restore_nearest(self.t0, self.rho0)  # leave the particle at the boundary
-        return eval_t, feats
+        return eval_t, [feats]
 
     # BEST Fig 2 (right/massive panel), reported on a subrange of the paper's grid
     # (arXiv:2603.28848 Sec. V.A runs q in [0.1, 50]): beyond y ~ 20 the rate is ~1e-11 of its peak
@@ -371,6 +461,7 @@ class BestThermalizationExperiment(BaseExperiment):
                 math.log10(self._COLLISION_P_MIN), math.log10(self._COLLISION_P_MAX), n_grid
             )
         ).to(self.device)
+        # at rho0, which is what the semi-analytical overlay and the npz meta are stamped with
         particle.prepare(self.rho0.expand(n_grid, -1))  # B = n_grid
         chunk_nsamples = int(self.cfg.collision.nsamples)
         out = {}
@@ -450,6 +541,10 @@ class BestThermalizationExperiment(BaseExperiment):
             n_grid=self._COLLISION_N_GRID,
             mass=float(self.cfg.model.mass),
             coupling=float(self.cfg.model.coupling),
+            log_coupling_width=float(self.cfg.model.log_coupling_width),
+            # every curve here is at rho=0 alone, i.e. `coupling` above; the run's other control
+            # points are recorded for provenance only (coupling.npz is the coupling-resolved view)
+            run_eval_couplings=list(self.eval_couplings),
             multiplicity=self.bath.process_list_by_particle[0][0].multiplicity,
             f0="1/(1+exp((p-3)/2))",
             M_squared="coupling**2",
@@ -501,16 +596,14 @@ class BestThermalizationExperiment(BaseExperiment):
 
     @torch.no_grad()
     def _eval_setpoints(self):
-        # learned distribution at the results.pdf snapshot times: the paper's Fig 3/4 t's (block 1)
-        # plus the full-range block-2 targets (restore_nearest snaps each to the closest committed
-        # step; the plotter re-derives the same per-block target lists from cfg)
+        # learned distribution at the results.pdf snapshot times, at rho0; restore_nearest snaps each
+        # target to the closest committed step and the plotter re-derives the same list from cfg
         if not getattr(self, "trajectory", None) or not self.trajectory.logxs:
             return {}
         particle = self.particles[0]
         z = self._snapshot_grid()
-        targets1, targets2 = block_targets(self.t_max)
         out = {}
-        for target in sorted(set(targets1) | set(targets2)):
+        for target in snapshot_times(self.t_max):
             t = self.trajectory.restore_nearest(target, self.rho0)  # returns the snapped time
             out[t] = setpoint_vals(particle, z)
         self.trajectory.restore_nearest(self.t0, self.rho0)  # leave the particle at the boundary
@@ -528,6 +621,15 @@ class BestThermalizationExperiment(BaseExperiment):
                 setpoints=self._eval_setpoints(),
                 n_start=self.n_start,
                 e_start=self.e_start,
+                couplings=self.eval_couplings,
+                march_n_lam=self.march_n_lam,
+                march_e_lam=self.march_e_lam,
+                march_T_lam=self.march_T_lam,
+                n_start_lam=self.n_start_lam,
+                e_start_lam=self.e_start_lam,
+                gate_couplings=self.gate_couplings,
+                gate_rel_by_coupling=self.gate_rel_by_coupling,
+                gate_val_by_coupling=self.gate_val_by_coupling,
             ),
             "Creating training plots",
         )
@@ -538,5 +640,6 @@ class BestThermalizationExperiment(BaseExperiment):
                 eval_t=self.eval_t,
                 xdependence=self.xdependence,
                 collision_data=getattr(self, "collision_data", {}),
+                couplings=self.eval_couplings,
             )
         )

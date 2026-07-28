@@ -127,6 +127,8 @@ class NeffNoMixing(Bath):
     def _em_moments(self, T, m):
         # (rho_e, P_e, rho_gamma) as floats at scalar comoving T, electron mass m; used by the closure
         # telemetry / analytic reference only (the marched source reads live moments below).
+        # IDEAL PART ONLY: this calls _get_equi_moments directly, so it excludes any finite-T QED EoS
+        # correction the marched electron carries (model.background.qed_order > 0).
         gp = self.electron.net.generator_params
         Tt = torch.tensor([[T]], device=gp.device, dtype=gp.dtype)
         mt = torch.tensor([[m]], device=gp.device, dtype=gp.dtype)

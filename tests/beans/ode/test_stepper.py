@@ -810,8 +810,8 @@ def test_moment_channel_works_with_mlp_head():
     rs = torch.zeros(Ns, 0)
     p.prepare(rs)
     assert p.supports_pins and not hasattr(p.net, "generator_params")
-    with pytest.raises(NotImplementedError):  # the analytic path is genuinely unavailable here
-        p.apply_eta_log_shift(0.1)
+    with pytest.raises(NotImplementedError):  # the mixture reweight has no head-agnostic form
+        p.apply_energy_shift(0.1)
 
     q = p.outer_log_prob(y, power=1).reshape(-1).exp().detach()
     E = p.get_energy(y).reshape(-1).detach()
@@ -1031,23 +1031,32 @@ def test_snr_by_species_is_per_species():
     assert min(by) < 0.1  # driven by the quiet species
 
 
-def test_low_ess_warns_once_to_raise_batchsize(caplog):
+def test_low_ess_warns_once_with_tail_k(caplog):
     """When the fit-weight ESS collapses far below the outer batch, the stepper logs an advisory to
-    raise batchsize -- rate-limited to one per march, and silent when the ESS is healthy."""
+    widen the proposal tail (NOT to raise batchsize, which backfires at tail_k>=1), reports the worst
+    tail_k alongside -- rate-limited to one per march, and silent when the ESS is healthy."""
     import logging
 
     toy = ConstParticle(1.0)
     s = _stepper(toy, MockBath(const=1.0), scheme=ImplicitEuler(), batchsize=100)
 
     with caplog.at_level(logging.WARNING, logger="beans.ode.stepper"):
-        s._warn_low_ess([3.0, 80.0])  # min 3 << 0.1*100 -> warns
-        s._warn_low_ess([1.0])  # already warned this march -> silent (rate-limited)
+        s._warn_low_ess([3.0, 80.0], [1.4, float("nan")])  # min 3 << 0.1*100 -> warns
+        s._warn_low_ess([1.0], [0.2])  # already warned this march -> silent (rate-limited)
     warnings = [r for r in caplog.records if "ESS" in r.message]
     assert len(warnings) == 1
-    assert "batchsize" in warnings[0].message
+    assert "tail coverage" in warnings[0].message
+    assert "tail_k=1.40" in warnings[0].message  # nan skipped, worst finite k reported
+    assert "Raise training.batchsize" not in warnings[0].message
 
     caplog.clear()
     s2 = _stepper(toy, MockBath(const=1.0), scheme=ImplicitEuler(), batchsize=100)
     with caplog.at_level(logging.WARNING, logger="beans.ode.stepper"):
-        s2._warn_low_ess([50.0, 90.0])  # all >= 0.1*100 -> healthy, no warning
+        s2._warn_low_ess([50.0, 90.0], [0.1, 0.1])  # all >= 0.1*100 -> healthy, no warning
     assert not [r for r in caplog.records if "ESS" in r.message]
+
+    caplog.clear()
+    s3 = _stepper(toy, MockBath(const=1.0), scheme=ImplicitEuler(), batchsize=100)
+    with caplog.at_level(logging.WARNING, logger="beans.ode.stepper"):
+        s3._warn_low_ess([3.0], [float("nan")])  # no fittable tail -> still warns, k=nan
+    assert "tail_k=nan" in [r for r in caplog.records if "ESS" in r.message][0].message

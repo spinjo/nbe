@@ -19,7 +19,7 @@ class Elastic2to2(StaticBox):
     from |M|^2's symmetry convention: it's BEST's count of phi on the pinned side (besthep.py's
     _compute_rates_vegas/_compute_rates_all_species), independent of how |M|^2 is defined."""
 
-    def __init__(self, coupling, *args, **kwargs):
+    def __init__(self, coupling, *args, rho_prior=None, **kwargs):
         super().__init__(*args, **kwargs)
         assert len(self.particles) == 1
         proc = BestCollisionTerm(
@@ -27,6 +27,7 @@ class Elastic2to2(StaticBox):
             idxs_out=(0, 0),
             particles=self.particles,
             coupling=coupling,
+            rho_prior=rho_prior,
             multiplicity=2.0,
         )
         self.process_list = [proc]
@@ -38,7 +39,7 @@ class Cannibal2to3(StaticBox):
     Eq. 7): C2 = observed on the 2-side (idxs_in=(0,0), idxs_out=(0,0,0), multiplicity 2), C3 = observed
     on the 3-side (idxs_in=(0,0,0), idxs_out=(0,0), multiplicity 3). Both share |M|^2=coupling^2."""
 
-    def __init__(self, coupling, *args, **kwargs):
+    def __init__(self, coupling, *args, rho_prior=None, **kwargs):
         super().__init__(*args, **kwargs)
         assert len(self.particles) == 1
         c2 = BestCollisionTerm(
@@ -46,6 +47,7 @@ class Cannibal2to3(StaticBox):
             idxs_out=(0, 0, 0),
             particles=self.particles,
             coupling=coupling,
+            rho_prior=rho_prior,
             multiplicity=2.0,
         )
         c3 = BestCollisionTerm(
@@ -53,6 +55,7 @@ class Cannibal2to3(StaticBox):
             idxs_out=(0, 0),
             particles=self.particles,
             coupling=coupling,
+            rho_prior=rho_prior,
             multiplicity=3.0,
         )
         self.process_list = [c2, c3]

@@ -244,6 +244,12 @@ class GammaMixture(Module):
         z = y.clamp(min=self.y_min).unsqueeze(-1)
         return self._mixture_log_prob(z, log_weights, conc, rate)
 
+    def log_prob_components(self, params: torch.Tensor, y: torch.Tensor):
+        """Additive terms of log_prob: (..., n_dist), logsumexp over the last axis == log_prob."""
+        log_weights, conc, rate = self._align_unpacked(params, y)
+        z = y.clamp(min=self.y_min).unsqueeze(-1)
+        return log_weights + self._gamma_log_prob(z, conc, rate)
+
     def sample(self, params: torch.Tensor, nsamples: int):
         log_weights, conc, rate = self._unpack_params(params)
         y = self._sample(log_weights, conc, rate, nsamples)
@@ -368,6 +374,13 @@ class RelativeKineticEnergyGenerator(Module):
             y.clamp(min=self.generator.y_min) / self.temperature, mass_T
         )
         return self.generator.log_prob(params, kin_T) + log_jac
+
+    def log_prob_components(self, params: torch.Tensor, y: torch.Tensor, mass_T: torch.Tensor):
+        mass_T = self._align_mass_T(mass_T, y)
+        kin_T, log_jac = self._kin_from_y_T(
+            y.clamp(min=self.generator.y_min) / self.temperature, mass_T
+        )
+        return self.generator.log_prob_components(params, kin_T) + log_jac.unsqueeze(-1)
 
     def general_moment(
         self,

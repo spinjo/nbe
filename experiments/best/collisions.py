@@ -14,12 +14,21 @@ class BestCollisionTerm(CollisionTerm):
     raise the base get_Lambda's per-leg |p| floor (self.f_eval_floor) to soft_floor so f is read at its
     flat physical value there; 2->2/3->2 legs never go soft, so this is a no-op for them."""
 
-    def __init__(self, *args, coupling=1.0, soft_floor=1e-2, **kwargs):
+    def __init__(self, *args, coupling=1.0, rho_prior=None, soft_floor=1e-2, **kwargs):
         super().__init__(*args, **kwargs)
         self.coupling = coupling
+        # makes |M|^2 = coupling^2 * scale(rho) per-row; read off the LIVE prepared particle, so a
+        # row's coupling and its f are the same physical point by construction
+        self.rho_prior = rho_prior
         self.soft_floor = soft_floor
         self.f_eval_floor = max(self.eps, soft_floor)
 
+    def coupling_sq(self):
+        """coupling^2 per outer row: a float without a prior, else a (B, 1) column."""
+        if self.rho_prior is None or not self.rho_prior.enabled:
+            return self.coupling**2
+        return self.coupling**2 * self.rho_prior.scale(self.particles[0].rho).reshape(-1, 1)
+
     def get_amplitude(self, p):
         s = p[..., 0, 0]  # (B, N) shape carrier
-        return self.coupling**2 * torch.ones_like(s), 0.0
+        return self.coupling_sq() * torch.ones_like(s), 0.0

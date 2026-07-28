@@ -81,6 +81,8 @@ class NeffNoMixingExperiment(BaseExperiment):
             e._target_ = "experiments.neff.particle.EMParticle"
             e.learn_temperature = True
             e.photon_dofs = m.photon.dofs
+            e.qed_order = m.background.qed_order
+            e.qed_num_quad_2d = m.background.qed_num_quad_2d
 
     def init_physics_post(self):
         nu_e, nu_x = self.particles[0], self.particles[1]
@@ -158,6 +160,9 @@ class NeffNoMixingExperiment(BaseExperiment):
             num_quad=self.cfg.electron_particle.num_quad,
             quadrature=self.cfg.electron_particle.quadrature,
         )
+        # keep the entropy reference on the same EoS as the march; None when QED is off, so the
+        # bisection stays a pure ideal-gas root-find
+        self._ref_qed = self.electron.qed_eos_reference()
 
     def make_closure(self):
         return equilibrium_pretrain_closure(self.particles, self.rho0, self.cfg.training.batchsize)
@@ -171,15 +176,17 @@ class NeffNoMixingExperiment(BaseExperiment):
         y = self.val_grid
         # g_measure units (g_weight == y^2 at p=1) to match the g-weighted equilibrium_g target.
         pred = particle.g_weight(y) * particle.get_f(y.unsqueeze(0)).squeeze(0)
-        val_loss = 0.5 * ((pred - particle.equilibrium_g(y)) ** 2).sum().item()
-        self.val_loss.append(val_loss)
-        self.val_metrics["step"].append(step)
-        return val_loss
+        return self._record_validation(
+            step, *self._residual_metrics(pred - particle.equilibrium_g(y))
+        )
 
     def train(self):
         if self.em_only:  # Run A: no neutrino / pretrain / natgrad -- just march the EM temperature
-            # empty training-metric lists (plot() reads them; there is no pretrain here)
+            # empty training-metric lists (plot() and _attach_pretrain_curves read them; there is no
+            # pretrain here) -- the same set BaseExperiment.train would have created
             self.train_lr, self.train_loss, self.val_loss = [], [], []
+            self.val_mae, self.train_time, self.train_loss_grad = [], [], []
+            self.grad_norm_train = []
             self.train_metrics, self.val_metrics = self._init_metrics(), self._init_metrics()
             self._march_em_only()
             return
@@ -208,6 +215,7 @@ class NeffNoMixingExperiment(BaseExperiment):
                     n_dist=self.cfg.electron_particle.n_dist,
                     num_quad=self.cfg.electron_particle.num_quad,
                     electron=self._ref_electron,
+                    qed=self._ref_qed,
                 )
             )
 
@@ -572,6 +580,7 @@ class NeffNoMixingExperiment(BaseExperiment):
                         n_dist=self.cfg.electron_particle.n_dist,
                         num_quad=self.cfg.electron_particle.num_quad,
                         electron=self._ref_electron,
+                        qed=self._ref_qed,
                     )
                     / self.electron.temperature
                 )

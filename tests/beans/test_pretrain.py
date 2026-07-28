@@ -5,6 +5,7 @@ from beans.particle import LearnedParticle
 from beans.pretrain import (
     Z_DECADES,
     equilibrium_pretrain_closure,
+    fisher_rao_weights,
     pretrain_support,
     validation_grid,
 )
@@ -37,42 +38,71 @@ def test_validation_grid_spans_the_fit_window():
     torch.testing.assert_close(dlog, dlog[0].expand_as(dlog))
 
 
-def test_pretrain_support_is_log_uniform_over_the_window():
-    """The draw is log-uniform on [10^lo, 10^hi]*T -- the same measure validation_grid spans."""
+def test_pretrain_support_returns_its_own_sampling_density():
+    """The draw is the particle's own outer law, and q is the density it was drawn from."""
     torch.manual_seed(0)
     p = _particle()
     rho0 = torch.zeros(1, p.num_rho)
-    y = pretrain_support(p, rho0, 200_000)
-    lo, hi = Z_DECADES
-    assert y.shape == (200_000,)
-    assert (y >= 10.0**lo).all() and (y <= 10.0**hi).all()
-    # uniform in log10(y): quartiles land on the window's quartiles
-    q = y.log10().quantile(torch.tensor([0.25, 0.5, 0.75]))
-    want = torch.tensor([lo + 0.25 * (hi - lo), lo + 0.5 * (hi - lo), lo + 0.75 * (hi - lo)])
-    torch.testing.assert_close(q, want, atol=2e-2, rtol=0)
+    p.prepare(rho0)
+    y, q = pretrain_support(p, 2000)
+    assert y.shape == (2000,) and q.shape == (2000,)
+    torch.testing.assert_close(q, p.outer_log_prob(y).reshape(-1).exp())
 
 
-def test_pretrain_support_scales_with_temperature_and_ignores_theta():
-    """The support is a FIXED measure: it depends on the particle only through its temperature, so
-    training cannot move it (that theta-dependence is what makes a self-sampled draw a moving
-    objective)."""
+def test_pretrain_support_follows_the_model():
+    """The support is DYNAMICAL: it tracks wherever training puts the model's mass, so no region of
+    the line is left unsampled by construction (a fixed window leaves everything outside it free)."""
     p = _particle(temperature=2.5)
     rho0 = torch.zeros(1, p.num_rho)
+    p.prepare(rho0)
 
     torch.manual_seed(0)
-    y_before = pretrain_support(p, rho0, 1000)
-    with torch.no_grad():  # an arbitrary, large move of the fitted parameters
+    y_before, _ = pretrain_support(p, 4000)
+    with torch.no_grad():  # a large move of the fitted parameters
         p.net.generator_params.add_(torch.randn_like(p.net.generator_params))
+    p.prepare(rho0)
     torch.manual_seed(0)
-    y_after = pretrain_support(p, rho0, 1000)
-    torch.testing.assert_close(y_after, y_before, rtol=0, atol=0)
+    y_after, _ = pretrain_support(p, 4000)
+    assert abs(float(y_after.median() / y_before.median()) - 1.0) > 0.05
 
-    lo, hi = Z_DECADES
-    assert (y_before >= 2.5 * 10.0**lo).all() and (y_before <= 2.5 * 10.0**hi).all()
+
+def test_fisher_rao_weights_cancel_the_draw_density():
+    """w = 1/(q*t) exactly, up to the mean-1 normalization: the q-sampled sum sum_i w_i r_i^2 is then
+    an estimate of the fixed functional int r^2/t dy, whatever proposal q the draw came from."""
+    torch.manual_seed(0)
+    q = torch.rand(500) + 0.5
+    t = torch.rand(500) + 0.5
+    w = fisher_rao_weights(q, t)
+    torch.testing.assert_close(w.mean(), torch.tensor(1.0))
+    wqt = w * q * t
+    torch.testing.assert_close(wqt, wqt[0].expand_as(wqt))
+
+
+def test_fisher_rao_weight_floor_bounds_the_relative_error_regime():
+    """Flooring t at rel_floor*max(t) keeps 1/t relative-error weighting where the target is
+    resolvable and turns into plain L2 below it, so the objective stays finite in the far tail."""
+    q = torch.ones(4)
+    t = torch.tensor([1.0, 1e-4, 1e-8, 1e-12])
+    w = fisher_rao_weights(q, t, rel_floor=1e-8)
+    torch.testing.assert_close(w[3], w[2])  # both at the floor -> the same weight
+    torch.testing.assert_close(w[1] / w[0], torch.tensor(1e4))  # above the floor -> still 1/t
+    unfloored = fisher_rao_weights(q, t, rel_floor=0.0)
+    torch.testing.assert_close(w[3] / w[0], torch.tensor(1e8))
+    torch.testing.assert_close(unfloored[3] / unfloored[0], torch.tensor(1e12))
+
+
+def test_fisher_rao_weights_survive_an_underflowing_product():
+    """q and t both decay exponentially, so q*t underflows in the tail; the log-space build keeps the
+    ratios exact where a direct 1/(q*t) would divide by zero."""
+    q = torch.tensor([1e-30, 1e-200, 1e-300])
+    t = torch.tensor([1e-30, 1e-200, 1e-300])
+    w = fisher_rao_weights(q, t, rel_floor=0.0)  # q*t spans 1e-60..1e-600, past fp64's min normal
+    assert torch.isfinite(w).all() and (w[1:] > 0).all()
+    torch.testing.assert_close(w[2] / w[1], torch.tensor(1e200))
 
 
 def test_equilibrium_closure_targets_equilibrium_g_on_its_own_support():
-    """The closure emits (rho, y, equilibrium_g(y), None) per particle, rho broadcast to the batch."""
+    """The closure emits (rho, y, equilibrium_g(y), w) per particle, rho broadcast to the batch."""
     torch.manual_seed(0)
     particles = [_particle(), _particle(mass=1.0)]
     rho0 = torch.zeros(1, particles[0].num_rho)
@@ -80,7 +110,8 @@ def test_equilibrium_closure_targets_equilibrium_g_on_its_own_support():
 
     assert len(batch) == 2
     for p, (rho, y, target, weights) in zip(particles, batch, strict=True):
-        assert weights is None
         assert y.shape == (64,) and rho.shape == (64, p.num_rho)
+        assert weights.shape == (64,) and torch.isfinite(weights).all()
         p.prepare(rho0)
         torch.testing.assert_close(target, p.equilibrium_g(y))
+        torch.testing.assert_close(weights, fisher_rao_weights(p.outer_log_prob(y).exp(), target))
