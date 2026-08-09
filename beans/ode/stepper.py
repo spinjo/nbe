@@ -1040,11 +1040,7 @@ class ODEStepper:
                     else None
                 )
                 if dn_iter is not None and de_iter is not None:
-                    state_conv = (
-                        state_conv + 1
-                        if max(dn_iter, de_iter) < self.state_tol
-                        else 0
-                    )
+                    state_conv = state_conv + 1 if max(dn_iter, de_iter) < self.state_tol else 0
                 e_prev = e_now
             # One outer batch (B=Ns) per species, from the resolved measure.
             ys, g_targets, stds, errs, g_minuses, live_steps = [], [], [], [], [], []

@@ -71,21 +71,21 @@ def test_rho_nu_is_diagonal_and_tracks_the_marched_species():
 def test_degenerate_flavours_have_no_off_diagonals_but_a_distortion_creates_them():
     bath, _, diag, y = _build()
     _degenerate(diag)  # what the shared pretrain leaves at x0: identical flavours, dF = 0
-    R, I = bath.closure.matrices(y)
-    off = ~torch.eye(3, dtype=torch.bool).expand_as(R)
-    assert float(R[off].abs().max()) == 0.0 and float(I.abs().max()) == 0.0
+    real, imag = bath.closure.matrices(y)
+    off = ~torch.eye(3, dtype=torch.bool).expand_as(real)
+    assert float(real[off].abs().max()) == 0.0 and float(imag.abs().max()) == 0.0
     _heat(diag[1], 0.05)
-    R, _ = bath.closure.matrices(y)
-    assert float(R[off].abs().max()) > 0.0
+    real, _ = bath.closure.matrices(y)
+    assert float(real[off].abs().max()) > 0.0
 
 
 def test_kernel_offdiag_switch_controls_what_the_kernels_see():
     bath, _, diag, y = _build(kernel_offdiag=False)
     _degenerate(diag)
     _heat(diag[1], 0.05)
-    R, I = bath.closure.matrices(y)
-    off = ~torch.eye(3, dtype=torch.bool).expand_as(R)
-    assert float(R[off].abs().max()) == 0.0 and float(I.abs().max()) == 0.0
+    real, imag = bath.closure.matrices(y)
+    off = ~torch.eye(3, dtype=torch.bool).expand_as(real)
+    assert float(real[off].abs().max()) == 0.0 and float(imag.abs().max()) == 0.0
 
 
 # --- the step term ---------------------------------------------------------------------------------

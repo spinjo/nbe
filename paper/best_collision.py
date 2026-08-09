@@ -346,7 +346,7 @@ def _sigma_bar(curve):
     return _moment(curve["p"], curve["C_std"]) / _moment(curve["p"], np.abs(curve["C"]))
 
 
-def _pull_line(mc, best, mask=slice(None)):
+def _pull_line(mc, best, mask):
     """One line comparing the finest NBE budget with BEST, in units of the two quoted errors added
     in quadrature. Needs no reference curve, so it is the same statement on both processes. `mask`
     restricts it to the sizable points, where the two solvers disagreeing would mean something."""

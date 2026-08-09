@@ -98,28 +98,28 @@ def to_matrices(g: torch.Tensor):
     return torch.stack(rows_r, dim=-2), torch.stack(rows_i, dim=-2)
 
 
-def from_matrices(R: torch.Tensor, I: torch.Tensor):
+def from_matrices(real: torch.Tensor, imag: torch.Tensor):
     """Inverse of `to_matrices`; lossless for symmetric R / antisymmetric I."""
     return torch.stack(
         [
-            R[..., 0, 0],
-            R[..., 1, 1],
-            R[..., 2, 2],
-            R[..., 0, 1],
-            R[..., 0, 2],
-            R[..., 1, 2],
-            I[..., 0, 1],
-            I[..., 0, 2],
-            I[..., 1, 2],
+            real[..., 0, 0],
+            real[..., 1, 1],
+            real[..., 2, 2],
+            real[..., 0, 1],
+            real[..., 0, 2],
+            real[..., 1, 2],
+            imag[..., 0, 1],
+            imag[..., 0, 2],
+            imag[..., 1, 2],
         ],
         dim=-1,
     )
 
 
-def tilde(R: torch.Tensor, I: torch.Tensor):
+def tilde(real: torch.Tensor, imag: torch.Tensor):
     """Fermionic tilded matrices (eq. 113, lower sign): Rt = 1 - R, It = -I."""
-    eye = torch.eye(3, dtype=R.dtype, device=R.device).expand_as(R)
-    return eye - R, -I
+    eye = torch.eye(3, dtype=real.dtype, device=real.device).expand_as(real)
+    return eye - real, -imag
 
 
 def commutator(A: torch.Tensor, B: torch.Tensor):
@@ -186,8 +186,8 @@ def osc_step(g: torch.Tensor, H: torch.Tensor, hubble: torch.Tensor):
 
     Acts identically on f and on g = y^2 f: the common y^2 commutes with the flavour algebra.
     """
-    R, I = to_matrices(g)
-    return from_matrices(commutator(H, I), -commutator(H, R)) / hubble[..., None]
+    real, imag = to_matrices(g)
+    return from_matrices(commutator(H, imag), -commutator(H, real)) / hubble[..., None]
 
 
 def omega_matrix(H: torch.Tensor, hubble: torch.Tensor):
@@ -466,10 +466,10 @@ def attractor(Hh: torch.Tensor, f_diag: torch.Tensor, D: torch.Tensor | None = N
     h, delta, dF = _pair_terms(Hh, f_diag)
     tiny = torch.finfo(Hh.dtype).tiny
     den = (delta * delta if D is None else delta * delta + D * D).clamp(min=tiny)
-    R = -h * dF * delta / den
-    I = torch.zeros_like(R) if D is None else -h * dF * D / den
+    real = -h * dF * delta / den
+    imag = torch.zeros_like(real) if D is None else -h * dF * D / den
     eye = torch.eye(3, dtype=Hh.dtype, device=Hh.device)
-    return R * (1.0 - eye), I * (1.0 - eye)
+    return real * (1.0 - eye), imag * (1.0 - eye)
 
 
 def osc_pair_rate(Hh: torch.Tensor, f_diag: torch.Tensor, D: torch.Tensor):
@@ -616,8 +616,8 @@ def reduce_generator(W: torch.Tensor, slots):
 
 
 def psd_clamp(
-    R: torch.Tensor,
-    I: torch.Tensor,
+    real: torch.Tensor,
+    imag: torch.Tensor,
     f_diag: torch.Tensor,
     cap: float = 1.0,
     with_frac: bool = False,
@@ -642,9 +642,9 @@ def psd_clamp(
     `with_frac` is opt-in because reading the fraction is a device sync, and the kernels' entry point
     (`AdiabaticClosure.matrices`) runs per leg per process per chunk; only telemetry asks for it.
     """
-    tiny = torch.finfo(R.dtype).tiny
+    tiny = torch.finfo(real.dtype).tiny
     d = f_diag.clamp(min=0.0, max=1.0)
-    mag = (R * R + I * I).sqrt()
+    mag = (real * real + imag * imag).sqrt()
     bound = cap * (d.unsqueeze(-1) * d.unsqueeze(-2)).sqrt()
     scale = (bound / mag.clamp(min=tiny)).clamp(max=1.0)
     room = cap * torch.minimum(d, 1.0 - d)  # (..., 3): what row a can carry and stay physical
@@ -654,12 +654,12 @@ def psd_clamp(
     scale = scale * torch.minimum(row.unsqueeze(-1), row.unsqueeze(-2))
     frac = None
     if with_frac:
-        n = R.shape[-1]
-        off = 1.0 - torch.eye(n, dtype=R.dtype, device=R.device)  # the diagonal carries no state
-        frac = float(((scale < 1.0).to(R.dtype) * off).sum()) / (
+        n = real.shape[-1]
+        off = 1.0 - torch.eye(n, dtype=real.dtype, device=real.device)  # diagonal carries no state
+        frac = float(((scale < 1.0).to(real.dtype) * off).sum()) / (
             scale[..., 0, 0].numel() * n * (n - 1)
         )
-    return R * scale, I * scale, frac
+    return real * scale, imag * scale, frac
 
 
 class AdiabaticClosure:

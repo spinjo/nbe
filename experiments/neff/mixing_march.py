@@ -94,9 +94,9 @@ class FlavourSector:
 
         F's eigenvalues live in [0, 1], so Cauchy-Schwarz bounds every off-diagonal by the geometric
         mean of its two diagonals. The signed representation does not enforce it, so meter it."""
-        R, I = self.matrices(y)
-        d = R.diagonal(dim1=-2, dim2=-1).clamp(min=0.0)
-        mag = (R**2 + I**2).sqrt()
+        real, imag = self.matrices(y)
+        d = real.diagonal(dim1=-2, dim2=-1).clamp(min=0.0)
+        mag = (real**2 + imag**2).sqrt()
         bound = (d.unsqueeze(-1) * d.unsqueeze(-2)).sqrt()
         pairs = [(a, b) for a, b, _ in mx.COMPONENTS if a != b]
         worst = 0.0

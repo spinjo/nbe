@@ -35,11 +35,11 @@ def _pack_unpack_roundtrip(F):
 
 def test_pack_roundtrip_is_lossless_for_hermitian_states():
     F = _random_state()
-    R, I = _pack_unpack_roundtrip(F)
-    assert torch.allclose(R, F.real)
-    assert torch.allclose(I, F.imag)
-    assert torch.allclose(R, R.transpose(-1, -2))
-    assert torch.allclose(I, -I.transpose(-1, -2))
+    real, imag = _pack_unpack_roundtrip(F)
+    assert torch.allclose(real, F.real)
+    assert torch.allclose(imag, F.imag)
+    assert torch.allclose(real, real.transpose(-1, -2))
+    assert torch.allclose(imag, -imag.transpose(-1, -2))
 
 
 def test_component_names_and_diagonals():

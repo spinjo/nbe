@@ -75,8 +75,8 @@ def test_the_merged_species_reads_one_occupancy_into_two_flavour_slots():
     assert not torch.equal(f[:, 0], f[:, 1])
     assert torch.equal(bath.closure.species_f(f), torch.stack([f[:, 0], f[:, 1]], dim=-1))
     # ...so the mu-tau coherence is identically zero and never reaches the kernels or the PSD guard
-    R, I = mx.attractor(bath.closure.h_eff_over_hubble(y), f)
-    assert float(R[:, 1, 2].abs().max()) == 0.0 and float(I[:, 1, 2].abs().max()) == 0.0
+    real, imag = mx.attractor(bath.closure.h_eff_over_hubble(y), f)
+    assert float(real[:, 1, 2].abs().max()) == 0.0 and float(imag[:, 1, 2].abs().max()) == 0.0
 
 
 def test_rho_nu_is_per_flavour_not_per_species():

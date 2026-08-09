@@ -182,9 +182,16 @@ class NeffNoMixing(NeffBathBase):
         **kwargs,
     ):
         super().__init__(me, GF, sin2w, *args, **kwargs)
-        assert processes in ["none", "self", "sc", "elastic", "all", "weak", "no_fcann", "no_cross"], (
-            f"processes={processes} not supported"
-        )
+        assert processes in [
+            "none",
+            "self",
+            "sc",
+            "elastic",
+            "all",
+            "weak",
+            "no_fcann",
+            "no_cross",
+        ], f"processes={processes} not supported"
         self.processes = processes
 
         if processes == "none":  # EM-only (Run A): no collisions at all

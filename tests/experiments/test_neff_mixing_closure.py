@@ -37,15 +37,15 @@ def test_attractor_zeroes_the_damped_oscillation_balance():
     # F*_ab must solve -i(Delta F_ab + h dF) - D F_ab = 0 for every pair
     Hh, f, D9 = _state()
     D = mx.damping_matrix(D9)
-    R, I = mx.attractor(Hh, f, D)
+    real, imag = mx.attractor(Hh, f, D)
     for a, b, part in mx.COMPONENTS:
         if a == b or part != "R":
             continue
         delta = Hh[:, a, a] - Hh[:, b, b]
         dF = f[:, b] - f[:, a]
-        res_re = -(delta * -I[:, a, b]) - D[:, a, b] * R[:, a, b]  # Re[-i(...)] = Im-part
-        res_im = -(delta * R[:, a, b] + Hh[:, a, b] * dF) - D[:, a, b] * I[:, a, b]
-        scale = (R[:, a, b].abs() + I[:, a, b].abs()).clamp(min=1e-300) * delta.abs()
+        res_re = -(delta * -imag[:, a, b]) - D[:, a, b] * real[:, a, b]  # Re[-i(...)] = Im-part
+        res_im = -(delta * real[:, a, b] + Hh[:, a, b] * dF) - D[:, a, b] * imag[:, a, b]
+        scale = (real[:, a, b].abs() + imag[:, a, b].abs()).clamp(min=1e-300) * delta.abs()
         assert float((res_re.abs() / scale).max()) < 1e-12
         assert float((res_im.abs() / scale).max()) < 1e-12
 
@@ -57,12 +57,13 @@ def test_attractor_agrees_with_the_validated_osc_step_algebra_when_a_pair_decoup
     Hh, f, D9 = _state()
     Hh[:, 0, 2] = Hh[:, 2, 0] = Hh[:, 1, 2] = Hh[:, 2, 1] = 0.0
     D = mx.damping_matrix(D9)
-    R, I = mx.attractor(Hh, f, D)
-    rhs = mx.osc_step(mx.from_matrices(R + torch.diag_embed(f), I), Hh, torch.ones(Hh.shape[0]))
+    real, imag = mx.attractor(Hh, f, D)
+    g = mx.from_matrices(real + torch.diag_embed(f), imag)
+    rhs = mx.osc_step(g, Hh, torch.ones(Hh.shape[0]))
     for k, (a, b, part) in enumerate(mx.COMPONENTS):
         if a == b:
             continue
-        want = D[:, a, b] * (R if part == "R" else I)[:, a, b]
+        want = D[:, a, b] * (real if part == "R" else imag)[:, a, b]
         # rtol is loose only because osc_step forms Delta*I as a difference of two O(H_aa) terms,
         # and here H_aa/D ~ 1e3: the cancellation is in the reference algebra, not in the closure
         assert torch.allclose(rhs[:, k], want, rtol=1e-6, atol=1e-300)
@@ -77,13 +78,14 @@ def test_pairwise_closure_residual_is_first_order_in_the_mixing_strength():
         d = Hh.diagonal(dim1=-2, dim2=-1)
         Hh = scale * (Hh - torch.diag_embed(d)) + torch.diag_embed(d)
         D = mx.damping_matrix(D9)
-        R, I = mx.attractor(Hh, f, D)
-        rhs = mx.osc_step(mx.from_matrices(R + torch.diag_embed(f), I), Hh, torch.ones(f.shape[0]))
+        real, imag = mx.attractor(Hh, f, D)
+        g = mx.from_matrices(real + torch.diag_embed(f), imag)
+        rhs = mx.osc_step(g, Hh, torch.ones(f.shape[0]))
         num, den = 0.0, 0.0
         for k, (a, b, part) in enumerate(mx.COMPONENTS):
             if a == b:
                 continue
-            want = D[:, a, b] * (R if part == "R" else I)[:, a, b]
+            want = D[:, a, b] * (real if part == "R" else imag)[:, a, b]
             num = max(num, float((rhs[:, k] - want).abs().max()))
             den = max(den, float(want.abs().max()))
         return num / den
@@ -95,11 +97,11 @@ def test_pairwise_closure_residual_is_first_order_in_the_mixing_strength():
 
 def test_symmetries_of_the_attractor():
     Hh, f, D9 = _state()
-    R, I = mx.attractor(Hh, f, mx.damping_matrix(D9))
-    assert torch.allclose(R, R.transpose(-1, -2))  # R symmetric
-    assert torch.allclose(I, -I.transpose(-1, -2))  # I antisymmetric
-    assert float(R.diagonal(dim1=-2, dim2=-1).abs().max()) == 0.0
-    assert float(I.diagonal(dim1=-2, dim2=-1).abs().max()) == 0.0
+    real, imag = mx.attractor(Hh, f, mx.damping_matrix(D9))
+    assert torch.allclose(real, real.transpose(-1, -2))  # R symmetric
+    assert torch.allclose(imag, -imag.transpose(-1, -2))  # I antisymmetric
+    assert float(real.diagonal(dim1=-2, dim2=-1).abs().max()) == 0.0
+    assert float(imag.diagonal(dim1=-2, dim2=-1).abs().max()) == 0.0
 
 
 def test_oscillation_source_is_trace_free_and_matches_the_algebra():
@@ -109,8 +111,8 @@ def test_oscillation_source_is_trace_free_and_matches_the_algebra():
     # trace conservation: exact up to summation roundoff (the pair terms cancel identically)
     assert float(S.sum(-1).abs().max()) < 1e-14 * float(S.abs().max())
     # and S IS the diagonal block of the oscillation RHS evaluated at the attractor
-    R, I = mx.attractor(Hh, f, D)
-    g = mx.from_matrices(R + torch.diag_embed(f), I)
+    real, imag = mx.attractor(Hh, f, D)
+    g = mx.from_matrices(real + torch.diag_embed(f), imag)
     rhs = mx.osc_step(g, Hh, torch.ones(Hh.shape[0]))
     assert torch.allclose(S, rhs[:, list(mx.DIAG_COMPONENTS)], rtol=1e-10, atol=1e-16)
 
@@ -151,10 +153,11 @@ def test_psd_clamp_binds_at_small_splittings_and_reports_it():
     # a near-degenerate pair drives the perturbative attractor past the Cauchy-Schwarz bound
     Hh = torch.tensor([[[1.0, 1.0, 0.0], [1.0, 1.0 + 1e-6, 0.0], [0.0, 0.0, 50.0]]])
     f = torch.tensor([[0.5, 0.1, 0.3]])
-    R, I = mx.attractor(Hh, f)
-    assert float((R**2 + I**2).sqrt()[0, 0, 1]) > math.sqrt(0.5 * 0.1)  # unclamped: PSD violated
-    assert mx.psd_clamp(R, I, f)[2] is None  # the fraction is a device sync: opt-in only
-    Rc, Ic, frac = mx.psd_clamp(R, I, f, with_frac=True)
+    real, imag = mx.attractor(Hh, f)
+    mag0 = (real**2 + imag**2).sqrt()
+    assert float(mag0[0, 0, 1]) > math.sqrt(0.5 * 0.1)  # unclamped: PSD violated
+    assert mx.psd_clamp(real, imag, f)[2] is None  # the fraction is a device sync: opt-in only
+    Rc, Ic, frac = mx.psd_clamp(real, imag, f, with_frac=True)
     assert frac > 0.0
     # BOTH bounds hold afterwards: pairwise Cauchy-Schwarz and the Gershgorin row sum that actually
     # buys PSD. Here the row sum is the binding one (it is the stricter of the two).
@@ -222,8 +225,8 @@ def test_vacuum_domination_is_the_documented_failure_mode():
     eye = torch.eye(3)
     assert float((h.abs() / delta.abs().clamp(min=1e-300) * (1 - eye)).max()) > 0.3
 
-    R, I = mx.attractor(Hh, f)
-    _, _, frac = mx.psd_clamp(R, I, f, with_frac=True)
+    real, imag = mx.attractor(Hh, f)
+    _, _, frac = mx.psd_clamp(real, imag, f, with_frac=True)
     assert frac > 0.0  # the guard is what stands between this regime and a non-PSD state
     D = mx.damping_matrix(torch.rand(len(y), mx.N_COMPONENTS))
     S = mx.osc_source(Hh, f, D)
@@ -235,8 +238,8 @@ def test_no_oscillation_leaves_the_state_exactly_diagonal():
     # and its source vanish identically (the V1 null)
     Hh, f, D9 = _state()
     Hh = torch.diag_embed(Hh.diagonal(dim1=-2, dim2=-1))
-    R, I = mx.attractor(Hh, f, mx.damping_matrix(D9))
-    assert float(R.abs().max()) == 0.0 and float(I.abs().max()) == 0.0
+    real, imag = mx.attractor(Hh, f, mx.damping_matrix(D9))
+    assert float(real.abs().max()) == 0.0 and float(imag.abs().max()) == 0.0
     assert float(mx.osc_source(Hh, f, mx.damping_matrix(D9)).abs().max()) == 0.0
 
 
