@@ -55,6 +55,9 @@ class ODEStepper:
         max_iters,
         accumulate_nsamples=1,
         n_tol=None,
+        state_tol=None,
+        fixed_iters=None,
+        min_iters=0,
         chi2_acc=1.2,
         eta_plateau=0.05,
         patience=3,
@@ -69,6 +72,7 @@ class ODEStepper:
         moment_cfl=1.0,
         moment_rcond=1e-6,
         moment_on_noop=True,
+        moment_on_exit=False,
         moment_rho_order=1,
         rho_sampler=None,
         tol=None,
@@ -116,6 +120,20 @@ class ODEStepper:
         # the per-sample shape residual stays noisy). Accept once |dn|/n < n_tol for `patience` iters.
         # None -> off (shape-based exit only).
         self.n_tol = n_tol
+        # state_tol: NOISE-INDEPENDENT acceptance -- the (n, E) fixed point. Accept once the max
+        # relative (n, E) movement across species between Picard iterates stays < state_tol for
+        # `patience` iters. Thresholds live in state units (not sigma units), so the exit cannot
+        # chase a favorable noise draw; the moments are integrals, well-determined below sigma.
+        self.state_tol = state_tol
+        # fixed_iters: fully deterministic budget -- run exactly this many iterates, accept
+        # unconditionally. NO accept/reject/plateau/divergence decision ever conditions on a noise
+        # realization (the selection-bias-free control arm; runaways still hit the post-loop
+        # err/cfl guards).
+        self.fixed_iters = fixed_iters
+        # min_iters: floor before ANY accept fires (mc-floor/plateau/n-conv/state-conv). Kills the
+        # it=0 "noop" class where a single consistent-within-sigma draw exits without absorbing
+        # anything, and de-biases early exits by letting the contraction settle first.
+        self.min_iters = min_iters
         self.max_iters = max_iters
         self.chi2_acc = (
             chi2_acc  # MC-noise-floor acceptance bound (~1 == bulk residual at MC noise)
@@ -147,6 +165,11 @@ class ODEStepper:
         self.moment_cfl = moment_cfl  # Fisher-Rao cap on one moment move (see MomentChannel.step)
         self.moment_rcond = moment_rcond  # relative eigenfilter on the k x k moment Gram, NOT on F
         self.moment_on_noop = moment_on_noop  # run the moment solve on a noop exit too (see _step)
+        # moment_on_exit: run the moment solve on the accepted TERMINAL iterate as well. Without it
+        # the exit iterate pushes its committed flux to the EM sink (_push_committed_flux) while the
+        # nu state keeps the previous iterate's moments -- the two sides of the energy books see
+        # different fluxes on every step's last iterate.
+        self.moment_on_exit = moment_on_exit
         # K Legendre coefficients of a moment's error curve over the prior that the pin matches; a
         # plain IS sum over many control points would pin only the prior average. K=1 == that sum.
         self.moment_rho_order = int(moment_rho_order)
@@ -249,6 +272,25 @@ class ODEStepper:
         lp = particle.get_log_prob(y) if power == 0 else particle.outer_log_prob(y, power=power)
         return lp.reshape(-1).exp().detach()
 
+    @staticmethod
+    def _weight_quantity(particle, g, y):
+        # the particle's POSITIVE weight quantity (AbstractParticle.weight_quantity); toy doubles
+        # without the hook fall back to g itself, the pre-hook behaviour
+        fn = getattr(particle, "weight_quantity", None)
+        return g if fn is None else fn(g, y)
+
+    @staticmethod
+    def _limits_step(particle) -> bool:
+        # does this species' error / move gate the step size? (AbstractParticle.limits_step)
+        fn = getattr(particle, "limits_step", None)
+        return True if fn is None else bool(fn())
+
+    @staticmethod
+    def _moment_floor(particle, kind: str) -> float:
+        # positive floor for the relative n/E meters; 0 (unchanged |n| normalization) by default
+        fn = getattr(particle, f"{kind}_floor", None)
+        return 0.0 if fn is None else float(fn())
+
     @torch.no_grad()
     def _fisher_weight(self, m):
         # Fisher-Rao GN weight w = 1/(q*g), shared by the shape GN and the pins: the eta-channel
@@ -277,10 +319,12 @@ class ODEStepper:
     def _weights_and_pre_gn(self, particle, rho_s, y, q=None):
         # Like _weights, but also returns (g, q) -- the pre-GN IS-moment inputs -- from the same
         # forward pass, so the pre-GN checkpoint costs zero extra fit_quantity calls.
+        # weight_quantity is a pure passthrough for every ordinary species; a SIGNED one substitutes
+        # its positive envelope, keeping w = 1/(q*.) (and every downstream sum of it) positive.
         if q is None:
             q = self._sampling_density(particle, y)
         g = particle.fit_quantity(rho_s, y).reshape(-1).detach()
-        return self._fisher_weight(q * g), g, q
+        return self._fisher_weight(q * self._weight_quantity(particle, g, y)), g, q
 
     @torch.no_grad()
     def _weights(self, particle, rho_s, y, q=None):
@@ -360,9 +404,9 @@ class ODEStepper:
         return worst
 
     @torch.no_grad()
-    def _fresh_fisher(self, q, g):
+    def _fresh_fisher(self, p, q, g, y):
         # 1/(q*g) recomputed at the post-step g so the pin channel and the shape GN see one metric.
-        return self._fisher_weight(q * g)
+        return self._fisher_weight(q * self._weight_quantity(p, g, y))
 
     @torch.no_grad()
     def _to_number_units(self, p, y, g):
@@ -468,7 +512,7 @@ class ODEStepper:
         # Re-bind the channel on a fresh Jacobian + Fisher weight at the live theta. q is
         # theta-independent within the iteration (the draw is fixed), so only g and J move.
         g = p.fit_quantity(rho_s, y).reshape(-1).detach()
-        w = self._fresh_fisher(q, g)
+        w = self._fresh_fisher(p, q, g, y)
         rows = self._moment_rows(p, y, q, w, targets, phi=self._rho_features(rho_s))
         solver = self.optimizer.relinearize(j, rho_s, y, w)
         return MomentChannel(rows, float((w * g * g).sum()), rcond=self.moment_rcond).bind(solver)
@@ -558,8 +602,8 @@ class ODEStepper:
         the `weights` frozen at the pre-step state, fixing the stale-weight bias during a fast
         transient (q is theta-independent within the iteration, so this is free)."""
 
-        def w_fn(q):
-            return lambda g_: 1.0 / (q * g_).clamp(min=self.eps)
+        def w_fn(p, q, y):
+            return lambda g_: 1.0 / (q * self._weight_quantity(p, g_, y)).clamp(min=self.eps)
 
         batch, channels, targets = [], [], []
         phi = self._rho_features(rho_s)
@@ -586,7 +630,7 @@ class ODEStepper:
             )
             channels.append(ch)
             targets.append(tg)
-            batch.append((rho_s, ys[j], g_targets[j].detach(), w, ch, w_fn(q)))
+            batch.append((rho_s, ys[j], g_targets[j].detach(), w, ch, w_fn(p, q, y)))
         return batch, channels, targets
 
     def _sync_pin_diag(self):
@@ -627,7 +671,7 @@ class ODEStepper:
         y = ys[j].reshape(-1)
         g_native = p.fit_quantity(rho_s, y).reshape(-1).detach()
         q = self._sampling_density(p, y)
-        w = self._fresh_fisher(q, g_native)  # NATIVE Fisher weight (stays pure at any g_measure)
+        w = self._fresh_fisher(p, q, g_native, y)  # NATIVE Fisher weight (pure at any g_measure)
         targets = self._moment_targets(p, y, q, g_targets[j])
         if targets is None:
             return None, None
@@ -650,7 +694,7 @@ class ODEStepper:
     @torch.no_grad()
     def _push_committed_flux(self, ip, y, live, g_target, g_live, kappa):
         # Semi-implicit identity (g_target - history)/(c*h) = s - kappa*(g_target - g_live) = s_eff,
-        # the flux the scheme COMMITS; == s at the fixed point and at kappa -> 0. A sector coupled
+        # the flux the scheme COMMITS; == s at the fixed point and at kappa -> 0. A bath coupled
         # through this species' flux must integrate s_eff, not the live term (see schemes.py).
         if kappa is None:
             return
@@ -671,6 +715,8 @@ class ODEStepper:
             return None
         worst = 0.0
         for j in range(len(errs)):
+            if not self._limits_step(self.particles[j]):
+                continue
             g_minus, std = g_minuses[j], stds[j]
             sc = self.atol + self.rtol * g_minus.reshape(-1).abs() + self.c_mc * std.reshape(-1)
             worst = max(worst, float(((errs[j].reshape(-1) / sc) ** 2).mean().sqrt()))
@@ -684,6 +730,8 @@ class ODEStepper:
         # generic, n-free "distance the fit moved". Max over species.
         worst = 0.0
         for j, p in enumerate(self.particles):
+            if not self._limits_step(p):
+                continue
             g_new = (p.fit_quantity(rho_s, ys[j]) if p_hats is None else p_hats[j]).reshape(-1)
             dg = g_new - g_minuses[j].reshape(-1)
             w = weights[j].reshape(-1)
@@ -731,7 +779,10 @@ class ODEStepper:
         independent outer redraw -- the sole extra collision eval per step, feeding the plot-time
         is_stable discriminator). No extra collision evals beyond the single shadow redraw."""
         tel = self.tel
-        qs = [self._sampling_density(p, ys[jj].reshape(-1)) for jj, p in enumerate(self.particles)]
+        qs = [
+            self._sampling_density(self.particles[jj], ys[jj].reshape(-1))
+            for jj in range(len(self.particles))
+        ]
         Es = [p.get_energy(ys[jj].reshape(-1)).reshape(-1) for jj, p in enumerate(self.particles)]
 
         j, p = 0, self.particles[0]
@@ -873,6 +924,8 @@ class ODEStepper:
         "diverged": 5,
         "max-iters": 6,
         "cfl": 8,
+        "state-conv": 9,
+        "fixed-iters": 10,
     }
     _REASON_BY_CODE = {v: k for k, v in _REASON_CODES.items()}
 
@@ -936,6 +989,7 @@ class ODEStepper:
         sval_hist, sval0 = [], None  # windowed plateau tracker (see the exit block)
         theta_moved = False  # last iteration wrote theta -> the post-loop reads need a re-prepare
         n_prev, n_conv, dn_iter = None, 0, None  # n-movement tracker (drives the n_tol exit)
+        e_prev, state_conv = None, 0  # (n, E)-movement tracker (drives the state_tol exit)
         # per-species sums over Picard iterations of this step's gn (true solve motion) / pin
         # (pin transmission) IS-moment deltas
         gn_n_sum = [0.0] * len(self.particles)
@@ -959,14 +1013,39 @@ class ODEStepper:
             # Picard iterate (a low-noise integral). Drives the n_tol convergence exit AND the
             # stepping.pdf per-iter curve; the abundance moment is cheap next to the collision MC.
             n_now = [float(p.get_number_density().mean()) for p in self.particles]
+            # number_floor is 0 for every ordinary species (|n| normalization, unchanged); a SIGNED
+            # species whose n crosses zero returns its envelope abundance, else |dn|/|n| diverges
+            # and the max-over-species n-conv exit becomes unreachable for the WHOLE bath.
+            n_floor = [self._moment_floor(p, "number") for p in self.particles]
             dn_iter = (
-                max(abs(a - b) / max(abs(a), self.eps) for a, b in zip(n_now, n_prev, strict=True))
+                max(
+                    abs(a - b) / max(abs(a), fl, self.eps)
+                    for a, b, fl in zip(n_now, n_prev, n_floor, strict=True)
+                )
                 if n_prev is not None
                 else None
             )
             if self.n_tol is not None and dn_iter is not None:
                 n_conv = n_conv + 1 if dn_iter < self.n_tol else 0
             n_prev = n_now
+            if self.state_tol is not None:
+                e_now = [float(p.get_energy_density().mean()) for p in self.particles]
+                e_floor = [self._moment_floor(p, "energy") for p in self.particles]
+                de_iter = (
+                    max(
+                        abs(a - b) / max(abs(a), fl, self.eps)
+                        for a, b, fl in zip(e_now, e_prev, e_floor, strict=True)
+                    )
+                    if e_prev is not None
+                    else None
+                )
+                if dn_iter is not None and de_iter is not None:
+                    state_conv = (
+                        state_conv + 1
+                        if max(dn_iter, de_iter) < self.state_tol
+                        else 0
+                    )
+                e_prev = e_now
             # One outer batch (B=Ns) per species, from the resolved measure.
             ys, g_targets, stds, errs, g_minuses, live_steps = [], [], [], [], [], []
             for j, p in enumerate(self.particles):
@@ -1020,7 +1099,8 @@ class ODEStepper:
 
             weights_list, qs_list, gs_list, pre_gn = [], [], [], []
             for j, p in enumerate(self.particles):
-                w_j, g_pre_j, q_j = self._weights_and_pre_gn(p, rho_s, ys[j])
+                q_draw = self._sampling_density(p, ys[j])
+                w_j, g_pre_j, q_j = self._weights_and_pre_gn(p, rho_s, ys[j], q=q_draw)
                 weights_list.append(w_j)
                 qs_list.append(q_j)
                 gs_list.append(g_pre_j.reshape(-1))
@@ -1053,16 +1133,26 @@ class ODEStepper:
             # Classify the exit on the smooth solve loss `sval` (descends cleanly, flattens at the
             # fixed point); redchi2 (`val`) stays noisy at the expressivity floor in freeze-out. Reject
             # only on divergence (non-contractive Picard -> sval grows past div_factor*sval0) or the cap.
-            if self.n_tol is not None and n_conv >= self.patience:
+            can_accept = used >= self.min_iters  # accept criteria gated; divergence reject is not
+            if self.fixed_iters is not None:
+                # deterministic budget: the ONLY exit is the iteration count -- no decision ever
+                # conditions on a noise realization (selection-bias-free control mode)
+                flag, reason = (
+                    ("healthy", "fixed-iters") if used >= self.fixed_iters else (None, None)
+                )
+            elif self.n_tol is not None and can_accept and n_conv >= self.patience:
                 # abundance stopped moving between iterates -> converged, robust to shape-residual noise
                 flag, reason = "healthy", "n-conv"
-            elif val <= self.chi2_acc:  # residual reached the MC noise floor -> converged
+            elif self.state_tol is not None and can_accept and state_conv >= self.patience:
+                # (n, E) fixed point reached in STATE units (sigma-independent acceptance)
+                flag, reason = "healthy", "state-conv"
+            elif val <= self.chi2_acc and can_accept:  # residual reached the MC noise floor
                 flag, reason = ("noop" if it == 0 else "healthy"), "mc-floor"
             elif it >= 1 and mse > self.div_fres and sval > self.div_factor * sval0:
                 # non-contractive; the fres floor excludes a warm start already at the fixed point
                 # (sval0 at the MC/machine floor makes relative growth spurious there)
                 flag, reason = "stall", "diverged"
-            elif plateaued:
+            elif plateaued and can_accept:
                 # plateaued without reaching the MC floor: accept as the expressivity floor
                 flag, reason = "healthy", "plateau"
             else:
@@ -1079,7 +1169,11 @@ class ODEStepper:
             apply_now = flag is None
             # A noop applied no shape step at all, so without this its one-signed moment drift would
             # be dropped while logx still advances; rejected exits (stall/cap) must not move theta.
-            did_pin = apply_now or (self.moment_on_noop and flag == "noop")
+            did_pin = (
+                apply_now
+                or (self.moment_on_noop and flag == "noop")
+                or (self.moment_on_exit and flag == "healthy")
+            )
             info = (
                 (self.optimizer.step(lambda b=batch: b, apply=apply_now) or {})
                 if is_master()
@@ -1128,8 +1222,16 @@ class ODEStepper:
             cfl = self._cfl_step(rho_s, ys, g_minuses, weights_list)
             n_new = [float(p.get_number_density().mean()) for p in self.particles]
             e_new = [float(p.get_energy_density().mean()) for p in self.particles]
-            dn = [(a - b) / max(abs(b), self.eps) for a, b in zip(n_new, n_old, strict=True)]
-            dE = [(a - b) / max(abs(b), self.eps) for a, b in zip(e_new, e_old, strict=True)]
+            n_fl = [self._moment_floor(p, "number") for p in self.particles]
+            e_fl = [self._moment_floor(p, "energy") for p in self.particles]
+            dn = [
+                (a - b) / max(abs(b), fl, self.eps)
+                for a, b, fl in zip(n_new, n_old, n_fl, strict=True)
+            ]
+            dE = [
+                (a - b) / max(abs(b), fl, self.eps)
+                for a, b, fl in zip(e_new, e_old, e_fl, strict=True)
+            ]
         if accepted:
             err = self._error_norm(errs, g_minuses, stds)
             # A noop (drift below MC resolution) is trivially accurate -- never reject it on a noisy err.

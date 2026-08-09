@@ -9,7 +9,14 @@ interpolation) -- plus the step sizes dlogx_prev, dlogx_prev2 that produced them
 
 Semi-implicit (Patankar): if `kappa` (relaxation rate -d(s)/d(g) >= 0) and `g_live` are given,
 the implicit target becomes g_target = [history + c*h*(s_live + kappa*g_live)] / (1 + c*h*kappa);
-same fixed point as the plain scheme. `kappa=None` = plain.
+same fixed point as the plain scheme. `kappa=None` = plain. A COUPLED SECTOR passes kappa as a
+(Ns, m, m) relaxation MATRIX K over its m stacked species (g is then (Ns, m)); the division becomes
+one batched linear solve and nothing else changes. Only the L-stable schemes carry that branch.
+
+No production path currently passes a matrix kappa -- the neutrino-mixing sector that motivated it
+is parked (see experiments/neff/mixing_march.py). The branch is kept because it is inert for a
+scalar kappa (byte-identical fast path), independently tested, and the entry point the full mixing
+approach needs back. Its `l_stable` companion below is what refuses CrankNicolson for a sector.
 
 std is always the PLAIN scheme std (never divided by the Patankar denominator): downstream gates
 (chi2, solve-loss, PI) are calibrated against the plain noise scale, the noise damping lives in
@@ -17,14 +24,32 @@ g_target only. err (the embedded local-error estimate) is g_target minus a noise
 it inherits the Patankar damping through g_target -- intentional, keeps err/std comparable across
 schemes."""
 
+import torch
+
+
+def _relax_apply(kappa, g):
+    # kappa*g for a scalar rate (Ns,), K @ g for a coupled sector's relaxation MATRIX (Ns, m, m)
+    if kappa.ndim < 3:
+        return kappa * g
+    return (kappa @ g.unsqueeze(-1)).squeeze(-1)
+
+
+def _relax_solve(kappa, rhs, coef):
+    # (1 + coef*kappa)^-1 rhs. The matrix branch is one batched linear solve; K's field of values
+    # has Re >= 0 (the rotational part is antisymmetric in the trace basis), so 1 + coef*K is
+    # uniformly invertible.
+    if kappa.ndim < 3:
+        return rhs / (1.0 + coef * kappa)
+    eye = torch.eye(kappa.shape[-1], dtype=kappa.dtype, device=kappa.device)
+    return torch.linalg.solve(eye + coef * kappa, rhs.unsqueeze(-1)).squeeze(-1)
+
 
 def _implicit_euler_target(g_minus, live, dlogx, kappa, g_live):
     """g_{n+1} = g_n + h*s_{n+1}, with the optional Patankar rearrangement (see module docstring).
     Shared by ImplicitEuler and the first self-start rung of BDF2/CrankNicolson."""
     if kappa is not None and g_live is not None:
-        denom = 1.0 + dlogx * kappa
-        g_target = (g_minus + dlogx * (live.step_term + kappa * g_live)) / denom
-        return g_target, dlogx * live.std, None
+        rhs = g_minus + dlogx * (live.step_term + _relax_apply(kappa, g_live))
+        return _relax_solve(kappa, rhs, dlogx), dlogx * live.std, None
     return g_minus + dlogx * live.step_term, dlogx * live.std, None
 
 
@@ -41,10 +66,10 @@ def _bdf2_target(g_minus, g_minus2, live, dlogx, dlogx_prev, kappa, g_live):
         c * dlogx * live.std
     )  # only the live collision term is noisy; PLAIN (see module docstring)
     if kappa is not None and g_live is not None:
-        denom = 1.0 + c * dlogx * kappa
-        g_target = (
-            a * g_minus + b * g_minus2 + c * dlogx * (live.step_term + kappa * g_live)
-        ) / denom
+        rhs = (
+            a * g_minus + b * g_minus2 + c * dlogx * (live.step_term + _relax_apply(kappa, g_live))
+        )
+        g_target = _relax_solve(kappa, rhs, c * dlogx)
         return g_target, std, g_target - g_pred
     g_target = a * g_minus + b * g_minus2 + c * dlogx * live.step_term
     err = g_target - g_pred  # Milne local-error estimate; std == target std
@@ -52,6 +77,9 @@ def _bdf2_target(g_minus, g_minus2, live, dlogx, dlogx_prev, kappa, g_live):
 
 
 class IntegratorScheme:
+    # L-stable: |R(z)| -> 0 as Re(z) -> -inf, AND |R(i w)| < 1 on the imaginary axis. A coupled
+    # sector whose relaxation matrix ROTATES needs this -- see CrankNicolson's docstring.
+    l_stable = True
     needs_prev_solution = False  # whether the stepper must supply the previous solution g_{n-1}
     n_prev_solutions = 0  # how many committed snapshots (g_{n-1}, g_{n-2}, ...) the scheme consumes
     has_embedded_error = False  # whether build() returns a non-None embedded error (enables pi)
@@ -107,8 +135,14 @@ class CrankNicolson(IntegratorScheme):
     cA = r1*(2*r2+1)/(r2+1), cB = -r1*(r2+1), cC = r1*r2^2/(r2+1) (cA+cB+cC == 0 exactly).
 
     Self-starts one rung per missing snapshot: no g_{n-1} -> implicit Euler; g_{n-1} but no g_{n-2}
-    -> BDF2 (via _bdf2_target, bit-for-bit identical to BDF2.build on the same inputs)."""
+    -> BDF2 (via _bdf2_target, bit-for-bit identical to BDF2.build on the same inputs).
 
+    NOT L-stable: the trapezoidal amplification is |R(i w)| = 1, so a purely rotational mode is
+    neither resolved nor damped -- it rings at the aliased frequency and every MC kick into it
+    accumulates as a random walk. Fine for the scalar (real, decaying) kappa, disqualifying for a
+    coupled sector's rotating K."""
+
+    l_stable = False
     needs_prev_solution = True
     n_prev_solutions = 2
     has_embedded_error = True
@@ -142,6 +176,11 @@ class CrankNicolson(IntegratorScheme):
         std = half * live.std  # only the live collision term is noisy; PLAIN (see module docstring)
         g_pred = g_minus + r1 * (g_minus - g_minus2)  # noise-free linear predictor, as BDF2
         if kappa is not None and g_live is not None:
+            assert kappa.ndim < 3, (
+                "CrankNicolson has no matrix-relaxation branch: |R(i w)| = 1 leaves a rotating "
+                "sector's committed states ringing undamped, so a coupled sector pins the scheme "
+                "to the L-stable BDF2 (NEFF_MIXING_PLAN.md §4.1)"
+            )
             denom = 1.0 + half * kappa  # own-f term is (h/2)*s_{n+1}; rearrange only that stage's f
             g_target = (hist + half * (live.step_term + kappa * g_live)) / denom
             return g_target, std, g_target - g_pred

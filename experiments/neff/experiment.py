@@ -1,7 +1,10 @@
 """Neff freeze-out: a learned neutrino marched in logx, coupled to a fixed-T equilibrium electron."""
 
 import math
+import os
+import time
 
+import numpy as np
 import torch
 from hydra.utils import instantiate
 from omegaconf import open_dict
@@ -21,17 +24,20 @@ from experiments.eval_utils import (
     xdependence_point,
 )
 from experiments.logger import LOGGER
+from experiments.neff import mixing as mx
 from experiments.neff.analytic import (
     T_EM_ASYMPTOTE,
     em_temperature_entropy,
     make_electron,
     neff_from_densities,
 )
+from experiments.neff.export import march_npz_arrays, write_march_npz
 from experiments.neff.plots import PROC_LABELS_BY_CLASS, plotter
 from experiments.utils import (
     build_stepper,
     committed_clock,
     enforce_pretrain_gate,
+    git_sha,
     log_step,
     make_controller,
     make_scheme,
@@ -41,6 +47,7 @@ from experiments.utils import (
 
 class NeffNoMixingExperiment(BaseExperiment):
     _plotter = staticmethod(plotter)
+    SPECIES_LABELS = ("nu_e", "nu_x")  # self.particles order; names the paper npz's rho_nu columns
 
     def init_physics_pre(self):
         m = self.cfg.model
@@ -85,7 +92,9 @@ class NeffNoMixingExperiment(BaseExperiment):
             e.qed_num_quad_2d = m.background.qed_num_quad_2d
 
     def init_physics_post(self):
-        nu_e, nu_x = self.particles[0], self.particles[1]
+        nu_e = self.particles[
+            0
+        ]  # the first marched neutrino sets rho0's width and the y-grid scale
         m = self.cfg.model
         self.em_only = bool(m.background.em_only)
         # EM sector: a learnable-T electron + a massless photon sharing the SAME temperature DOF
@@ -105,13 +114,17 @@ class NeffNoMixingExperiment(BaseExperiment):
             num_quad=self.cfg.electron_particle.num_quad,
         ).to(self.device, dtype=self.dtype)
 
-        # bath layout: photon LAST so the collision indices (electron=0, nu_e=1, nu_x=2) stay valid.
+        # SECTOR species: marched alongside self.particles but carrying no energy of their own (the
+        # signed flavour off-diagonals under mixing). Empty here; NeffMixingExperiment fills them.
+        self.sector_particles, self.sector_ips = [], []
+        # bath layout: photon LAST so the collision indices (electron=0, neutrinos 1..) stay valid.
         if self.em_only:
             bath_particles = torch.nn.ModuleList([self.electron, self.photon])
             self.neutrino_ips = []
         else:
-            bath_particles = torch.nn.ModuleList([self.electron, nu_e, nu_x, self.photon])
-            self.neutrino_ips = [1, 2]  # the two neutrino species' indices in the bath list
+            middle = self.init_sector(list(self.particles))
+            bath_particles = torch.nn.ModuleList([self.electron, *middle, self.photon])
+            self.neutrino_ips = [1 + i for i in range(len(self.particles))]
         self.bath = instantiate(
             self.cfg.bath,
             particles=bath_particles,
@@ -121,11 +134,12 @@ class NeffNoMixingExperiment(BaseExperiment):
         self.bath.em_marched = True  # get_collision_step_term(ip=_em_ip) returns the EM source
         self.rho0 = torch.zeros(1, nu_e.num_rho, device=self.device)
 
-        # trajectory snapshots [nu_e, nu_x, electron] (photon shares the electron's T_EM Parameter), so
-        # retry rollback / eval restore carry T_EM too. self.optimizer is built later in _march().
+        # trajectory snapshots [nu_e, nu_x, (sector...), electron] (photon shares the electron's T_EM
+        # Parameter), so retry rollback / eval restore carry T_EM too. self.optimizer is built in _march().
+        marched_modules = [*self.particles, *self.sector_particles, self.electron]
         self.trajectory = ParameterTrajectory(
-            torch.nn.ModuleList([nu_e, nu_x, self.electron]),
-            particles=[nu_e, nu_x, self.electron, self.photon],
+            torch.nn.ModuleList(marched_modules),
+            particles=[*marched_modules, self.photon],
         )
         self.scheme = make_scheme(self.cfg)
         self.controller = make_controller(self.cfg, self.scheme)
@@ -139,6 +153,7 @@ class NeffNoMixingExperiment(BaseExperiment):
         self.eval_T_ref_ratio = []  # entropy-reference T_EM/T0 on the eval walk (Runs A/B only)
         self.n_start = None  # boundary abundance n(x0) for the conservation test
         self.e_start = None  # boundary energy density e(x0) for the e/e0 conservation test
+        self.e_start_species = None  # per-species e(x0): the exact anchor for the heating curves
         self.telemetry = None  # Telemetry collector, built once _march() runs
         # T_EM march vs the exact entropy reference (Fig. 2 reproduction); march_neff = N_eff(x)
         self.em_logx, self.march_T_EM, self.march_T_EM_ratio, self.march_T_ref = [], [], [], []
@@ -163,6 +178,19 @@ class NeffNoMixingExperiment(BaseExperiment):
         # keep the entropy reference on the same EoS as the march; None when QED is off, so the
         # bisection stays a pure ideal-gas root-find
         self._ref_qed = self.electron.qed_eos_reference()
+
+    def init_sector(self, nu_particles):
+        """Hook: return the neutrino block of the bath particle list, having built and registered any
+        extra coupled-sector species (self.sector_particles / self.sector_ips). Default: unchanged."""
+        return nu_particles
+
+    def post_pretrain(self):
+        """Hook: runs after the pretrain gate and before the first trajectory snapshot / the march.
+        Default: nothing."""
+
+    def record_step_telemetry(self):
+        """Hook: extra per-committed-step curves, recorded into the open telemetry slot. Default:
+        nothing."""
 
     def make_closure(self):
         return equilibrium_pretrain_closure(self.particles, self.rho0, self.cfg.training.batchsize)
@@ -190,11 +218,12 @@ class NeffNoMixingExperiment(BaseExperiment):
             self.train_metrics, self.val_metrics = self._init_metrics(), self._init_metrics()
             self._march_em_only()
             return
-        for nu in self.particles:
+        for nu in (*self.particles, *self.sector_particles):
             nu.set_logx(self.logx0)
         self.electron.set_logx(self.logx0)
         super().train()  # equilibrium fit at x0 (the boundary condition) -- fits both species
         self._check_pretrain_gate()
+        self.post_pretrain()
         self.trajectory.snapshot(self.logx0)  # after the gate: a gate retry retrains the params
         self._march()
 
@@ -219,9 +248,45 @@ class NeffNoMixingExperiment(BaseExperiment):
                 )
             )
 
+    def _march_moments(self, logx):
+        """Evolution curve at one march slot: re-prepare every particle at B=1 (run_step left B=Ns) and
+        read the moments off the trained states. Runs on held slots too -- the telemetry logs those."""
+        for nu in (*self.particles, *self.sector_particles):
+            nu.set_logx(logx)
+            nu.prepare(self.rho0)
+        for p in (self.electron, self.photon):
+            p.set_logx(logx)
+            p.prepare(self.rho0)
+        # total neutrino n / e = sum over the two species (each get_*_density includes its dofs)
+        e_species = [nu.get_energy_density().mean().item() for nu in self.particles]
+        e = sum(e_species)
+        # N_eff off the trained states: rho_nu = e (both species), rho_gamma from the photon.
+        T_EM = float(self.electron.get_temperature().reshape(-1)[0])
+        rho_gamma = float(self.photon.get_energy_density().mean())
+        return dict(
+            n=sum(nu.get_number_density().mean().item() for nu in self.particles),
+            n_eq=sum(
+                nu.equilibrium_partner.get_number_density().mean().item() for nu in self.particles
+            ),
+            e=e,
+            e_species=e_species,
+            T_EM=T_EM,
+            rho_gamma=rho_gamma,
+            n_eff=neff_from_densities(e, T_EM, rho_gamma=rho_gamma),
+        )
+
+    def _append_march_curves(self, logx, state):
+        """T_EM / N_eff / march_logx record COMMITTED steps only: a held slot restored the old state but
+        carries the attempted logx, so recording it would draw a flat-T sawtooth at a spurious x."""
+        self.march_logx.append(logx)
+        self._record_em_step(logx, state["T_EM"], record_ref=not self.bath.em_coupling)
+        self.march_neff.append(state["n_eff"])
+        self.march_e_species.append(state["e_species"])
+
     def _march_em_only(self):
         # Run A: march T_EM alone (electron+photon, no neutrino coupling) through the same stepper,
         # validated against the exact entropy reference.
+        t_march = time.time()
         LOGGER.info(
             f"EM-only march logx: {self.logx0:.3f} -> {self.logx_max:.3f} "
             f"(integrator={self.cfg.evolution.integrator}, dlogx={self.cfg.evolution.dlogx})"
@@ -288,23 +353,25 @@ class NeffNoMixingExperiment(BaseExperiment):
             f"final(T_EM-T_ref)={dT_fin:+.2e} -> dN_eff_solver={dneff_solver:+.2e}; "
             f"max|T_EM - T_ref|={max(dev):.3e} (entropy-reference / EoS-consistency floor)"
         )
+        self._save_march_npz(time.time() - t_march)
 
     def _check_pretrain_gate(self):
         # gate on |n/n_eq - 1| at x0 for BOTH species (worst sets the verdict); n_start/e_start are
         # the summed conserved references for the march's n(x)/n(x0) and N_eff tests.
         def evaluate():
-            n_tot = e_tot = 0.0
-            rels = []
+            n_tot = 0.0
+            rels, e_species = [], []
             for particle in self.particles:
                 particle.set_logx(self.logx0)
                 particle.prepare(self.rho0)
                 n = particle.get_number_density().mean().item()
                 n_eq = particle.equilibrium_partner.get_number_density().mean().item()
                 n_tot += n
-                e_tot += particle.get_energy_density().mean().item()
+                e_species.append(particle.get_energy_density().mean().item())
                 rels.append(abs(n / n_eq - 1.0))
             self.n_start = n_tot  # conserved reference for the march's total-n(x)/n(x0) test
-            self.e_start = e_tot
+            self.e_start = sum(e_species)
+            self.e_start_species = e_species
             desc = (
                 f"Pretrain gate at x0: max|n/n_eq-1|={max(rels):.2%} over "
                 f"{len(rels)} species (tol={float(self.cfg.pretrain.gate_tol):.2%})"
@@ -320,8 +387,9 @@ class NeffNoMixingExperiment(BaseExperiment):
 
     def _march(self):
         # stepper marches both neutrino species (bath ips 1,2) plus the EM sector (EMParticle, bath ip 0).
-        marched = [*self.particles, self.electron]  # [nu_e, nu_x, EMParticle]
-        ips = [*self.neutrino_ips, self.bath._em_ip]  # [1, 2, 0]
+        t_march = time.time()
+        marched = [*self.particles, *self.sector_particles, self.electron]
+        ips = [*self.neutrino_ips, *self.sector_ips, self.bath._em_ip]
         # the EM sink reads every neutrino's committed flux of the CURRENT Picard iterate, so it must
         # be the last species the stepper assembles (see NeffNoMixing._em_step_term)
         assert ips[-1] == self.bath._em_ip, "EM species must be marched last"
@@ -382,36 +450,27 @@ class NeffNoMixingExperiment(BaseExperiment):
                 0.0,
                 self.e_start,
             )
+            # per-species closure: which species' books leak (Qfit_i - Q_i), and when (curves)
+            nu_ips = list(self.bath._flux_keys)
+            q_i = {ip: 0.0 for ip in nu_ips}
+            qfit_i = {ip: 0.0 for ip in nu_ips}
+            prev_q_i = {ip: 0.0 for ip in nu_ips}
+            prev_e_i = {
+                ip: float(self.bath.particles[ip].get_energy_density().mean()) for ip in nu_ips
+            }
+            self.q_leak_by_ip = {ip: [] for ip in nu_ips}
+        # the x0 boundary point, so the curves start at the initial condition (T_EM/T0 = 1, rho/rho0 = 1)
+        # rather than one step into the march: the paper figure's normalization is then a recorded state
+        # and not an assumed one. _march_em_only records its x0 point the same way.
+        self._append_march_curves(self.logx0, self._march_moments(self.logx0))
         for logx_new, dlogx, last, _retries, events in march:
             held_slot = bool(last.get("rolled_back"))
-            # evolution curve at the committed step (re-prepare at B=1; run_step left B=Ns)
-            for nu in self.particles:
-                nu.set_logx(logx_new)
-                nu.prepare(self.rho0)
-            self.electron.set_logx(logx_new)
-            self.electron.prepare(self.rho0)
-            self.photon.set_logx(logx_new)
-            self.photon.prepare(self.rho0)
-            # total neutrino n / e = sum over the two species (each get_*_density includes its dofs)
-            e_by_species = [nu.get_energy_density().mean().item() for nu in self.particles]
-            n = sum(nu.get_number_density().mean().item() for nu in self.particles)
-            n_eq = sum(
-                nu.equilibrium_partner.get_number_density().mean().item() for nu in self.particles
-            )
-            e = sum(e_by_species)
+            state = self._march_moments(logx_new)
+            n, n_eq, e = state["n"], state["n_eq"], state["e"]
+            T_EM, rho_gamma, n_eff = state["T_EM"], state["rho_gamma"], state["n_eff"]
             n_ratio, e_ratio = n / self.n_start, e / self.e_start
-            # N_eff off the trained states: rho_nu = e (both species), rho_gamma from the photon.
-            T_EM = float(self.electron.get_temperature().reshape(-1)[0])
-            rho_gamma = float(self.photon.get_energy_density().mean())
-            n_eff = neff_from_densities(e, T_EM, rho_gamma=rho_gamma)
-            # T_EM / N_eff / march_logx curves record COMMITTED steps only: a held slot restored the old
-            # state but carries the attempted logx_new, so recording it would draw a flat-T sawtooth at
-            # spurious x. The telemetry below still logs the held attempt (stepping.pdf plots those too).
             if not held_slot:
-                self.march_logx.append(logx_new)
-                self._record_em_step(logx_new, T_EM, record_ref=not self.bath.em_coupling)
-                self.march_neff.append(n_eff)
-                self.march_e_species.append(e_by_species)
+                self._append_march_curves(logx_new, state)
             # closure accumulation runs ONLY on committed steps: a held slot didn't advance logx and
             # its _em_last is the rejected attempt's stale state, so including it would double-count W/Q.
             if self._em_closure_on and not held_slot:
@@ -430,10 +489,21 @@ class NeffNoMixingExperiment(BaseExperiment):
                 self.em_closure.append(rho_EM_tr - (rho_EM0 + W - Q))
                 self.q_leak.append(Qfit - Q)
                 self.q_picard.append(Q_raw - Q)
+                q_by_ip = em.get("coupling_source_by_ip", {})
+                for ip in q_by_ip:
+                    e_ip = float(self.bath.particles[ip].get_energy_density().mean())
+                    q_i[ip] += 0.5 * (prev_q_i[ip] + q_by_ip[ip]) * dlogx
+                    qfit_i[ip] += e_ip - prev_e_i[ip]
+                    self.q_leak_by_ip[ip].append(qfit_i[ip] - q_i[ip])
+                    prev_q_i[ip], prev_e_i[ip] = q_by_ip[ip], e_ip
                 prev_src, prev_qsrc, prev_qsrc_raw, prev_rho_nu = src_new, qsrc, qsrc_raw, e
+            # n/e sum over self.particles, which under mixing is exactly the DIAGONAL block: the
+            # sector-summed Tr meters of §6.9 (flavour conversion is not a leak, so a per-species
+            # meter would read it as one). Per-species drift stays in the stepper's own curves.
             self.telemetry.rec("n_over_n0", n_ratio)
             self.telemetry.rec("e_over_e0", e_ratio)
             self.telemetry.rec("dt", dlogx)
+            self.record_step_telemetry()
             extra = (
                 f"n/n_eq={n / n_eq:.3f} T_EM/T0={T_EM / self.electron.temperature:.4f} "
                 f"N_eff={n_eff:.4f}"
@@ -453,8 +523,8 @@ class NeffNoMixingExperiment(BaseExperiment):
                 "convergence -- treat per-species accuracy with care."
             )
         if self.march_neff:
-            # collision-only (no-QED/no-mixing) target is 3.034, not the QED-inclusive 3.044.
-            expected = "~3.034" if self.bath.em_coupling else "3.0 exactly"
+            # collision-only (no-QED/no-mixing) target is 3.0349, not the QED-inclusive 3.0434.
+            expected = "~3.035" if self.bath.em_coupling else "3.0 exactly"
             # exact coupling-off T_EM(logx) reference deviation (integrator error, target <1e-5);
             # only recorded when coupling is off (Runs A/B).
             ref_dev = ""
@@ -476,14 +546,12 @@ class NeffNoMixingExperiment(BaseExperiment):
                 f"Final: N_eff={self.march_neff[-1]:.6f} (expected {expected}); "
                 f"T_EM/T0={self.march_T_EM_ratio[-1]:.7f} (expected {T_EM_ASYMPTOTE:.7f}){ref_dev}"
             )
-        if self.march_e_species and self.e_start:
-            # per-species heating: e/e0 per dof so nu_e (dofs=2) and nu_x (dofs=4) are comparable
-            e0 = self.e_start
+        if self.march_e_species and self.e_start_species:
+            # per-species heating: e/e0 against each species' own x0 density, so nu_e (dofs=2) and
+            # nu_x (dofs=4) are comparable
             dofs = [float(nu.dofs) for nu in self.particles]
             e_end = self.march_e_species[-1]
-            # e_start is the summed boundary density; split it by dofs (both start at equilibrium T0)
-            frac = [d / sum(dofs) for d in dofs]
-            ratios = [e_end[i] / (frac[i] * e0) for i in range(len(e_end))]
+            ratios = [e_end[i] / self.e_start_species[i] for i in range(len(e_end))]
             LOGGER.info(
                 "Per-species heating e/e0: "
                 + ", ".join(
@@ -492,11 +560,81 @@ class NeffNoMixingExperiment(BaseExperiment):
                 + "  (nu_e should exceed nu_x)"
             )
         if self._em_closure_on and self.em_closure:
+            per_sp = ", ".join(
+                f"ip{ip}={v[-1]:+.3e}" for ip, v in getattr(self, "q_leak_by_ip", {}).items() if v
+            )
             LOGGER.info(
                 f"Closure telemetry: |EM-solve drift|_max={max(abs(c) for c in self.em_closure):.3e}; "
                 f"Q_fitted-Q (final)={self.q_leak[-1]:.3e} (neutrino energy leak; ~0 in Run B); "
-                f"Q_raw-Q (final)={self.q_picard[-1]:.3e} (Picard non-convergence energy)"
+                f"Q_raw-Q (final)={self.q_picard[-1]:.3e} (Picard non-convergence energy); "
+                f"per-species leak: {per_sp}; "
+                # em_closure(final) ~ -q_leak => the nu and EM STATES are mutually consistent and
+                # the "leak" is the Q flux-integral meter overcounting (phantom flux on exit/hold
+                # slots); em_closure ~ 0 with q_leak < 0 => genuine energy destruction between states
+                f"EM-solve drift (final, signed)={self.em_closure[-1]:+.3e}; "
+                f"state-books residual (q_leak+drift)={self.q_leak[-1] + self.em_closure[-1]:+.3e}"
             )
+        self._save_march_npz(time.time() - t_march)
+
+    def _save_march_npz(self, wall_s):
+        """Paper artefact: the march curves as one npz in evaluation.march_npz_dir (relative to
+        base_dir), in experiments/best/export.py's format. No-op when the key is null."""
+        if not self.cfg.save or not self.is_master:
+            return
+        npz_dir = self.cfg.evaluation.march_npz_dir
+        if not npz_dir or not self.em_logx:
+            return
+        m, ev = self.cfg.model, self.cfg.evolution
+        T0 = self.electron.temperature
+        meta = dict(
+            source=f"beans experiments/neff, config {self.cfg.exp_name}",
+            beans_git_sha=git_sha(),
+            exp_type=str(self.cfg.exp_type),
+            exp_name=self.cfg.exp_name,
+            run_name=os.path.basename(self.cfg.run_dir),
+            run_idx=self.cfg.run_idx,
+            seed=self.cfg.seed,
+            species=list(self.SPECIES_LABELS[: len(self.march_e_species[0])])
+            if self.march_e_species
+            else [],
+            coupling=bool(self.bath.em_coupling),
+            em_only=bool(self.em_only),
+            qed_order=int(m.background.qed_order),
+            processes=str(m.processes),
+            sin2w=float(m.sin2w),
+            me=float(m.me),
+            mass0=float(m.electron.mass0),
+            dofs_e=int(m.electron.dofs),
+            T0=float(T0),
+            logx_min=float(ev.logx_min),
+            logx_max=float(ev.logx_max),
+            integrator=str(ev.integrator),
+            step_control=str(ev.step_control),
+            rtol=float(ev.error_norm.rtol),
+            dlogx=float(ev.dlogx),
+            dlogx_max=float(ev.dlogx_max),
+            nsamples=int(self.cfg.collision.nsamples),
+            batchsize=int(self.cfg.training.batchsize),
+            neff_final=self.march_neff[-1] if self.march_neff else None,
+            T_EM_ratio_final=self.march_T_EM_ratio[-1],
+            dtype=str(torch.get_default_dtype()).removeprefix("torch."),
+            device=str(self.device),
+            wall_s=round(wall_s, 1),
+        )
+        arrays = march_npz_arrays(
+            [math.exp(lx) for lx in self.em_logx],
+            self.march_T_EM_ratio,
+            meta,
+            T_ref_over_T0=[t / T0 for t in self.march_T_ref] or None,
+            neff=self.march_neff or None,
+            rho_nu=self.march_e_species or None,
+            rho_nu0=self.e_start_species,
+            dofs=[float(nu.dofs) for nu in self.particles],
+        )
+        path = write_march_npz(
+            os.path.join(self.cfg.base_dir, npz_dir), self.cfg.evaluation.march_npz_name, arrays
+        )
+        LOGGER.info(f"Wrote march npz {path}")
 
     def _init_metrics(self):
         from beans.natgrad import NaturalGradientOptimizer
@@ -556,10 +694,11 @@ class NeffNoMixingExperiment(BaseExperiment):
             rho_gamma = float(self.photon.get_energy_density().mean())
             # N_eff uses total neutrino energy (both species, summed after prepare at B=1)
             e_tot = 0.0
-            for nu in self.particles:
+            for nu in (*self.particles, *self.sector_particles):
                 nu.set_logx(logx)
                 nu.prepare(self.rho0)
-                e_tot += nu.get_energy_density().mean().item()
+                if nu.in_energy_budget:  # under mixing rho_nu is the TRACE: diagonals only
+                    e_tot += nu.get_energy_density().mean().item()
             n_eff = neff_from_densities(e_tot, T_EM, rho_gamma=rho_gamma)
             point.update(
                 {
@@ -585,24 +724,34 @@ class NeffNoMixingExperiment(BaseExperiment):
                     / self.electron.temperature
                 )
             # re-prepare at B=Ns: all neutrino species (cross-flavour samples the partner as a free leg).
-            for nu in self.particles:
+            for nu in (*self.particles, *self.sector_particles):
                 nu.prepare(self.rho0.expand(Ns, -1))
             self.electron.prepare(self.rho0.expand(Ns, -1))
             y_full, logp = neutrino.sample(1)
             y_s = broadcast_(y_full.reshape(-1).detach())  # shared across ranks
-            q_s = logp.reshape(-1).exp().detach()
-            bd, per = self.bath.get_collision_breakdown(y_s, nsamples, ip=nu_ip, by_process=True)
             self.eval_x.append(x)
             for k, v in point.items():
                 record_feature(feats, k, v)
-            collision_breakdown_features(
-                feats, bd, per_process=per if len(per) > 1 else None, labels=proc_labels
-            )
-            self._log_crossflavour_transfer(logx, y_s, q_s, per, nsamples)
+            # the gain/loss split is per-PROCESS-per-species machinery; a coupled sector evaluates
+            # every member from one matrix draw and declares no per-species process list, so the
+            # breakdown page is simply absent there (NEFF_MIXING_PLAN.md §0.2 F10)
+            c_over_h = None
+            if self.bath.process_list_by_particle[nu_ip]:
+                q_s = logp.reshape(-1).exp().detach()
+                bd, per = self.bath.get_collision_breakdown(
+                    y_s, nsamples, ip=nu_ip, by_process=True
+                )
+                collision_breakdown_features(
+                    feats, bd, per_process=per if len(per) > 1 else None, labels=proc_labels
+                )
+                self._log_crossflavour_transfer(logx, y_s, q_s, per, nsamples)
+                c_over_h = f"{bd.net.abs().mean().item():.2e} +/- {bd.net_std.mean().item():.2e}"
+            else:  # coupled sector: one matrix draw serves every member (see above)
+                live = self.bath.get_collision_step_term(y_s, nsamples, ip=nu_ip)
+                c_over_h = f"{live.c_over_h.abs().mean().item():.2e}"
             LOGGER.info(
                 f"  x={x:.3e}  n/n_eq={point['n_over_n_eq']:6.3f}  "
-                f"T_EM/T0={point['T_EM_ratio']:.4f}  N_eff={n_eff:.4f}  "
-                f"|C/H|={bd.net.abs().mean().item():.2e} +/- {bd.net_std.mean().item():.2e}"
+                f"T_EM/T0={point['T_EM_ratio']:.4f}  N_eff={n_eff:.4f}  |C/H|={c_over_h}"
             )
         self.xdependence = feats
 
@@ -683,6 +832,52 @@ class NeffNoMixingExperiment(BaseExperiment):
         eq = particle.equilibrium_g(y).detach().cpu()
         return {"y": y.detach().cpu(), "snaps": snaps, "equilibrium": eq}
 
+    @torch.no_grad()
+    def _endpoint_spectra(self):
+        # frozen endpoint spectra per species: f_learned vs the (T0, mu) boundary equilibrium at
+        # logx_max, plus the e/e0 and n/n0 heating meters vs the equilibrium partner (npz-ready;
+        # the offline twin is scratchpad_runs/endpoint_distortion.py)
+        if not getattr(self, "trajectory", None) or not self.trajectory.logxs:
+            return {}
+        z = validation_grid(self.cfg.evaluation.grid_size).to(self.device)
+        self.trajectory.restore_nearest(self.logx_max, self.rho0)
+        out = {"z": z.detach().cpu().numpy()}
+        for i, nu in enumerate(self.particles):
+            vals = setpoint_vals(nu, z)
+            out[f"f_learned_{i}"] = vals["f_learned"].numpy()
+            out[f"f_true_{i}"] = vals["f_true"].numpy()
+            eq = nu.equilibrium_partner
+            out[f"e_over_e0_{i}"] = (
+                nu.get_energy_density().mean().item() / eq.get_energy_density().mean().item()
+            )
+            out[f"n_over_n0_{i}"] = (
+                nu.get_number_density().mean().item() / eq.get_number_density().mean().item()
+            )
+        # window-time shape: same spectra at snapshots through the transfer window, so the
+        # mid-march distortion amplitude is recoverable offline (endpoint-only npz cannot
+        # separate a shape lag during the window from a late loss)
+        # closure curves: WHEN the books leak (q_leak accrual vs logx), total + per species
+        if getattr(self, "em_closure_logx", None):
+            out["closure_logx"] = np.array(self.em_closure_logx)
+            out["q_leak_curve"] = np.array(self.q_leak)
+            out["q_picard_curve"] = np.array(self.q_picard)
+            out["em_closure_curve"] = np.array(self.em_closure)
+            for ip, v in getattr(self, "q_leak_by_ip", {}).items():
+                out[f"q_leak_ip{ip}"] = np.array(v)
+        win = [lx for lx in np.linspace(-3.0, self.logx_max, 13)]
+        out["window_logxs"] = np.array(win)
+        for j, lx in enumerate(win):
+            self.trajectory.restore_nearest(lx, self.rho0)
+            for i, nu in enumerate(self.particles):
+                vals = setpoint_vals(nu, z)
+                out[f"win{j}_f_learned_{i}"] = vals["f_learned"].numpy()
+                eq = nu.equilibrium_partner
+                out[f"win{j}_e_over_e0_{i}"] = (
+                    nu.get_energy_density().mean().item() / eq.get_energy_density().mean().item()
+                )
+        self.trajectory.restore_nearest(self.logx0, self.rho0)
+        return out
+
     def plot_training(self):
         self._render_plots(
             dict(
@@ -694,6 +889,7 @@ class NeffNoMixingExperiment(BaseExperiment):
                 telemetry=self.telemetry,
                 setpoints=self._eval_setpoints(),
                 y2f_snapshots=self._y2f_snapshots(),
+                endpoint_spectra=self._endpoint_spectra(),
                 em_logx=self.em_logx,
                 march_T_EM_ratio=self.march_T_EM_ratio,
                 march_T_ref=self.march_T_ref,
@@ -716,3 +912,41 @@ class NeffNoMixingExperiment(BaseExperiment):
                 eval_T_ref_ratio=self.eval_T_ref_ratio,
             )
         )
+
+
+class NeffMixingExperiment(NeffNoMixingExperiment):
+    """`model.mixing=true`: the QKEs of Sec. 5.1 with the V6 adiabatic closure and the V8 two-state
+    reduction.
+
+    ``self.particles`` are the flavour DIAGONALS and nothing else -- ordinary marched species on the
+    standard path (own draw, own scalar Patankar rate, standard pretrain/pins/telemetry). The six
+    off-diagonals are never marched: they are derived from the quasi-static attractor inside the
+    bath, so this class only checks the species spec and adds the closure's meters.
+
+    The layout is the parent's own (nu_e dofs=2, nu_x dofs=4), where nu_x carries the mu and tau
+    flavour slots at f_mu = f_tau (V8 (B)). `NeffMixing` reads its slot map off the dofs and also
+    supports three separate diagonals at dofs 2/2/2, which the unit tests exercise directly; that
+    layout is not offered through the config, because it reinstates the energy leak V8 removes.
+    """
+
+    def init_physics_pre(self):
+        m = self.cfg.model
+        assert not m.get("neutrino_fd", False), "mixing has no Fermi-Dirac cross-check mode"
+        assert not m.background.em_only, "mixing needs the neutrino sector"
+        specs = (m.neutrino, m.neutrino_x)
+        mods = self.cfg.particles.modules
+        assert len(mods) == len(specs), (
+            f"the two-state mixing march wants {len(specs)} particle modules (nu_e, nu_x); "
+            f"got {len(mods)}"
+        )
+        n_slots = sum(int(s.dofs) // 2 for s in specs)
+        assert n_slots == len(mx.DIAG_COMPONENTS), (
+            f"nu_e/nu_x dofs {[int(s.dofs) for s in specs]} carry {n_slots} flavour slots, not the "
+            f"{len(mx.DIAG_COMPONENTS)} the QKEs have (2 dofs per flavour)"
+        )
+        super().init_physics_pre()
+
+    def record_step_telemetry(self):
+        y = self.val_grid.reshape(-1)
+        for key, val in self.bath.mixing_diagnostics(y).items():
+            self.telemetry.rec(key, val)

@@ -28,6 +28,9 @@ moment_cfl: 1.0              # cap on one moment move's relative Fisher-Rao leng
                              # backtracking does the safeguarding.
 moment_on_noop: true         # also run the moment solve when Picard exits `noop` (no shape step applied, but
                              # logx still advances). Rejected exits (stall/cap) never run it either way.
+moment_on_exit: false        # also run it on the accepted TERMINAL iterate: without this the exit iterate's
+                             # committed flux reaches the EM sink while the nu state keeps the previous
+                             # iterate's moments (the two book sides see different fluxes every step).
 moment_rho_order: 1          # K Legendre coefficients of a moment's error curve over the rho prior that
                              # the pin matches; a plain IS sum over an iid rho batch pins only the PRIOR
                              # AVERAGE. 1 == the unweighted single-control-point pin. K>1 needs

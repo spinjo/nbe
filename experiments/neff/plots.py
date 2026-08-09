@@ -43,6 +43,8 @@ def plotter(cfg, plot_path, plot_dict):
         _plot_pretraining(plot_path, plot_dict)
     if plot_dict.get("telemetry") is not None:
         _plot_stepping(cfg, plot_path, plot_dict)
+    if plot_dict.get("endpoint_spectra"):
+        np.savez(f"{plot_path}/endpoint_spectra.npz", **plot_dict["endpoint_spectra"])
     _plot_results(cfg, plot_path, plot_dict)
     if plot_dict.get("eval_x"):
         _plot_xdependence(plot_path, plot_dict)

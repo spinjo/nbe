@@ -115,6 +115,10 @@ class Bath:
         grav = 1 / mP**2
         rho_total = 0.0
         for particle in self.particles:
+            # a signed off-diagonal of a coupled matrix state carries no energy of its own -- the
+            # bath's rho is the TRACE, so it opts out via in_energy_budget
+            if not getattr(particle, "in_energy_budget", True):
+                continue
             rho_total += particle.get_energy_density().view(-1, 1, 1)
         hubble = (8 * math.pi / 3 * grav * rho_total).clamp(min=self.tiny).sqrt()
         return hubble
@@ -500,20 +504,25 @@ class CollisionTerm(Task):
         if with_kappa:
             self.results["integrand_kappa"] = self.multiplicity * amplitude * kappa_Lambda * det
 
-        if for_training and self._train_stash is not None:
-            v_sub, log_q_sub, idx, base_shape = self._train_stash
-            integrand = self.results["integrand"]  # (Ns, N)
-            row_norm = (
-                integrand.abs().mean(dim=-1, keepdim=True).expand(base_shape).reshape(-1)[idx]
-            )
-            # skip noise-floor rows (row mean ~0) so one huge sample can't blow up hat_w
-            degenerate = row_norm <= self.tiny
-            hat_w = torch.where(
-                degenerate,
-                torch.zeros_like(row_norm),
-                integrand.reshape(-1)[idx] / row_norm.clamp(min=self.tiny),
-            )
-            self._train_stash = (v_sub, log_q_sub, hat_w)
+        if for_training:
+            self._finish_train_stash(self.results["integrand"])
+
+    def _finish_train_stash(self, integrand):
+        """Rewrite `sample_phase_space`'s armed 4-tuple as the (v, log_q, hat_w) FlowTrainer.step
+        consumes. Every `collision_contribution` override MUST call this, or madnis training gets a
+        stash it cannot unpack (NEFF_MIXING_PLAN.md §0.7 F-S5)."""
+        if self._train_stash is None or len(self._train_stash) != 4:
+            return
+        v_sub, log_q_sub, idx, base_shape = self._train_stash
+        row_norm = integrand.abs().mean(dim=-1, keepdim=True).expand(base_shape).reshape(-1)[idx]
+        # skip noise-floor rows (row mean ~0) so one huge sample can't blow up hat_w
+        degenerate = row_norm <= self.tiny
+        hat_w = torch.where(
+            degenerate,
+            torch.zeros_like(row_norm),
+            integrand.reshape(-1)[idx] / row_norm.clamp(min=self.tiny),
+        )
+        self._train_stash = (v_sub, log_q_sub, hat_w)
 
     def sample_phase_space(self, nsamples, y1, for_training=True):
         # y1 is the outer momentum (B, 1) broadcast over inner N; p_lab is (B, N, n_in+n_out, 4).
@@ -527,7 +536,7 @@ class CollisionTerm(Task):
         # draw all random variables: free-leg momenta, observed-leg + free-leg angles, final randoms
         ys_rest, log_prob_rest = [], []
         for idx in i_rest:
-            y_k, log_prob_k = self.particles[idx].sample(nsamples=nsamples)
+            y_k, log_prob_k = self.particles[idx].sample_partner(nsamples=nsamples)
             ys_rest.append(y_k)
             log_prob_rest.append(log_prob_k)
 
@@ -662,7 +671,7 @@ class CollisionTerm(Task):
         log_q = det_inv_flat.view(v.shape[:-1]).log()  # |du/dv| = 1/det_fwd
         for j, idx in enumerate(i_rest):
             y_base, ld_from_k = self.particles[idx].map_from_unit(u[..., 3 * j])
-            log_q = log_q + self.particles[idx].get_log_prob(y_base) + ld_from_k
+            log_q = log_q + self.particles[idx].partner_log_prob(y_base) + ld_from_k
         return log_q  # angle & final dims are uniform-base -> contribute 0
 
     def get_Lambda(self, p, with_kappa=False):

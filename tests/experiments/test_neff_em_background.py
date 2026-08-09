@@ -240,7 +240,14 @@ def test_escat_amplitude_sums_electron_and_positron_targets():
         C = ge2 + 2.0 * delta * (1.0 + ge1)
         gL, gR = ge1 + 2.0 * delta, gt1
         term = NeutrinoElectronScattering(
-            idxs_in=(1, 0), idxs_out=(1, 0), particles=parts, me=ME, GF=1e-3, C_alpha=C, delta=delta
+            idxs_in=(1, 0),
+            idxs_out=(1, 0),
+            particles=parts,
+            me=ME,
+            GF=1e-3,
+            sin2w=sin2w,
+            C_alpha=C,
+            delta=delta,
         )
         amp, _ = term.get_amplitude(p)
         ref = single_target(gL, gR) + single_target(gR, gL)
@@ -601,3 +608,100 @@ def test_committed_step_term_overrides_sink_flux():
     assert float(term.step_term.reshape(-1)[0]) == pytest.approx(src - Q, rel=1e-10)
     assert bath._nu_flux_raw[1][0] == Q_raw  # raw value survives for the meter
     assert bath._em_last["coupling_source_raw"] == pytest.approx(Q_raw, rel=1e-12)
+
+
+def test_processes_mode_ladder():
+    # process-set composition per mode: "weak" = e-channels only (model-identical to the
+    # deterministic reference integrations), "no_fcann"/"no_cross" drop one cross-flavour
+    # nu-nu channel each; legacy modes keep their exact historical sets.
+    parts = torch.nn.ModuleList(
+        [
+            EquilibriumParticle(
+                mass=ME, is_boson=False, temperature=1.0, dofs=4, mass0=MASS0, n_dist=100
+            ),
+            EquilibriumParticle(
+                mass=0.0, is_boson=False, temperature=1.0, dofs=2, mass0=MASS0, n_dist=100
+            ),
+            EquilibriumParticle(
+                mass=0.0, is_boson=False, temperature=1.0, dofs=4, mass0=MASS0, n_dist=100
+            ),
+            EquilibriumParticle(
+                mass=0.0, is_boson=True, temperature=1.0, dofs=2, mass0=MASS0, n_dist=100
+            ),
+        ]
+    )
+    expected = {
+        "none": set(),
+        "self": {
+            NeutrinoSelfInteraction,
+            NeutrinoCrossScattering,
+            NeutrinoFlavourAnnihilation,
+        },
+        "elastic": {
+            NeutrinoSelfInteraction,
+            NeutrinoCrossScattering,
+            NeutrinoFlavourAnnihilation,
+            NeutrinoElectronScattering,
+        },
+        "all": {
+            NeutrinoSelfInteraction,
+            NeutrinoCrossScattering,
+            NeutrinoFlavourAnnihilation,
+            NeutrinoElectronScattering,
+            NeutrinoElectronAnnihilation,
+        },
+        "weak": {NeutrinoElectronScattering, NeutrinoElectronAnnihilation},
+        "sc": {NeutrinoElectronScattering},
+        "no_fcann": {
+            NeutrinoSelfInteraction,
+            NeutrinoCrossScattering,
+            NeutrinoElectronScattering,
+            NeutrinoElectronAnnihilation,
+        },
+        "no_cross": {
+            NeutrinoSelfInteraction,
+            NeutrinoFlavourAnnihilation,
+            NeutrinoElectronScattering,
+            NeutrinoElectronAnnihilation,
+        },
+    }
+    for mode, types in expected.items():
+        bath = NeffNoMixing(
+            particles=parts, mass0=MASS0, mP=1.22089e22, use_gpu=False, processes=mode
+        )
+        for ip in (1, 2):
+            got = {type(p) for p in bath.process_list_by_particle.get(ip, [])}
+            assert got == types, (mode, ip, got)
+
+
+def test_em_particle_partner_draw_is_physical():
+    # sample()/get_log_prob are moment-level dummies (y == 1, q == 1) for the outer fit; the
+    # collision-partner surface must expose the real electron FD draw with its matching density
+    # (bath.sample_phase_space integrates the free incoming electron leg through it).
+    torch.manual_seed(0)
+    em = _make_em_particle()
+    em.set_logx(0.0)
+    em.prepare(torch.zeros(8, 0))
+    y_dummy, lp_dummy = em.sample(16)
+    assert torch.all(y_dummy == 1.0) and torch.all(lp_dummy == 0.0)
+    y, lp = em.sample_partner(16)
+    assert y.shape == (8, 16)
+    assert float(y.std()) > 0.1  # a real thermal spread, not a dummy grid
+    ref = EquilibriumParticle.get_log_prob(em, y)
+    assert torch.allclose(lp, ref)
+    assert float(lp.std()) > 0.0  # density varies with the drawn momentum
+
+
+def test_equilibrium_partner_draw_matches_sample():
+    # default contract: for a physical particle the partner surface IS sample()/get_log_prob.
+    torch.manual_seed(0)
+    p = EquilibriumParticle(
+        mass=ME, is_boson=False, temperature=1.0, dofs=4, mass0=MASS0, num_quad=64, n_dist=100
+    )
+    p.set_logx(0.0)
+    p.prepare(torch.zeros(4, 0))
+    torch.manual_seed(123)
+    y1, lp1 = p.sample(8)
+    torch.manual_seed(123)
+    y2, lp2 = p.sample_partner(8)
+    assert torch.equal(y1, y2) and torch.equal(lp1, lp2)

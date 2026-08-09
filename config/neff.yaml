@@ -38,10 +38,11 @@ model:
                             # (an N x N field per (T,m) eval). Measured rel. error of the full order-3
                             # EoS: N=16 2e-5, N=24 9e-7, N=32 2e-8, N=64 8e-11; the correction is ~1e-3
                             # of rho_EM and moves N_eff by ~1e-2, so N=32 is ~1e6 inside what N_eff needs
- me: 0.5110                 # electron mass (also mass0, the x-clock reference scale)
- GF: 1.1664e-11             # Fermi constant
- sin2w: 0.231               # weak mixing angle (Escudero 2020 / PDG effective ~0.231); NC couplings scale with this
- mP: 1.221e22              # Planck mass
+ me: 0.51099895             # electron mass (also mass0, the x-clock reference scale)
+ GF: 1.1663787e-11          # Fermi constant
+ sin2w: 0.23871             # weak mixing angle, zero-momentum MSbar value (Bennett 2012.02726 Table 1;
+                            # gL=0.727, gLtilde=-0.273, gR=0.233); NC couplings scale with this
+ mP: 1.22089e22             # Planck mass
  processes: self
 
 electron_particle:
@@ -83,6 +84,9 @@ evaluation:
  grid_size: 1000
  nsamples: 2000
  x_points: null           # evaluate() walk x's; null -> the committed trajectory x's
+ march_npz_dir: null      # dir (relative to base_dir) for the paper npz export of the march curves
+                          # (x, T_EM/T0, N_eff, per-species rho_nu -> paper/neff_evolution.py); null = skip
+ march_npz_name: neff_evolution  # npz basename stem, no extension
  setpoints: null          # distribution/density-plot x's; null -> ~5 spanning the march
  setpoints_from_training: false  # use ALL committed x's instead (data-heavy)
 

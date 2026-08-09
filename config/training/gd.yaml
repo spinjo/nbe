@@ -25,6 +25,7 @@ moment_iters: 6              # moment-solve knobs; see training/natgrad.yaml for
 moment_tol: 1.0e-8
 moment_cfl: 1.0
 moment_on_noop: true
+moment_on_exit: false
 moment_rho_order: 1
 moment_rcond: 1.0e-6
 stratified: false

@@ -5,7 +5,6 @@ ODEStepper/natgrad/pretrain stack wholesale via experiments/utils.py; only the b
 
 import math
 import os
-import subprocess
 import time
 
 import numpy as np
@@ -28,6 +27,7 @@ from experiments.utils import (
     build_stepper,
     committed_clock,
     enforce_pretrain_gate,
+    git_sha,
     log_step,
     make_controller,
     make_scheme,
@@ -446,9 +446,10 @@ class BestThermalizationExperiment(BaseExperiment):
     @torch.no_grad()
     def _eval_collision(self):
         """BEST Fig 2: |C[f](p)| at t=0 (the pretrained sigmoid boundary fit), swept over
-        evaluation.nsamples_collision MC budgets, plus the paper's Sec IV semi-analytical benchmark
-        curve (independent of nsamples -- computed once). Each MC total is drawn in chunks capped at
-        collision.nsamples (via get_collision_breakdown's accumulate) to bound memory."""
+        evaluation.nsamples_collision MC budgets, plus -- for 2->2 only -- the paper's Sec IV
+        semi-analytical benchmark curve (independent of nsamples, computed once). Each MC total is
+        drawn in chunks capped at collision.nsamples (via get_collision_breakdown's accumulate) to
+        bound memory."""
         nsamples_list = self.cfg.evaluation.nsamples_collision
         if not nsamples_list:
             return {}
@@ -477,6 +478,13 @@ class BestThermalizationExperiment(BaseExperiment):
                 "gain": bd.gain.detach().cpu(),
                 "loss": bd.loss.detach().cpu(),
             }
+
+        # analytic.py implements the Sec IV benchmark for 2->2 only, so the number-changing bath has
+        # no reference curve: its MC error is the whole story there (which is exactly what
+        # paper/best_collision.py's sigma_bar reports, on both processes) and plots.py's
+        # `data.get("analytic")` already degrades gracefully.
+        if "2to3" in str(self.cfg.exp_type):
+            return out
 
         # semi-analytical overlay (Sec IV), on the CLOSED-FORM f0: this curve is the reference for
         # beans' own MC and for any other solver plotted against it, so it must not carry the
@@ -524,14 +532,9 @@ class BestThermalizationExperiment(BaseExperiment):
         npz_dir = self.cfg.evaluation.collision_npz_dir
         if not npz_dir or not self.collision_data:
             return
-        try:
-            sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()[:7]
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            sha = "unknown"
-
         meta_common = dict(
-            source="beans experiments/best, config best_2to2_collision",
-            beans_git_sha=sha,
+            source=f"beans experiments/best, config {self.cfg.exp_name}",
+            beans_git_sha=git_sha(),
             exp_name=self.cfg.exp_name,
             run_name=os.path.basename(self.cfg.run_dir),
             run_idx=self.cfg.run_idx,
@@ -545,7 +548,9 @@ class BestThermalizationExperiment(BaseExperiment):
             # every curve here is at rho=0 alone, i.e. `coupling` above; the run's other control
             # points are recorded for provenance only (coupling.npz is the coupling-resolved view)
             run_eval_couplings=list(self.eval_couplings),
-            multiplicity=self.bath.process_list_by_particle[0][0].multiplicity,
+            # one entry per process on the observed particle: [2] for 2->2, [2, 3] for the 2->3
+            # cannibal's two identical-particle slots (experiments/best/bath.py)
+            multiplicities=[p.multiplicity for p in self.bath.process_list_by_particle[0]],
             f0="1/(1+exp((p-3)/2))",
             M_squared="coupling**2",
             # beans evaluates C on its LEARNED fit to f0, BEST on a log-grid interpolation of it;
@@ -557,6 +562,8 @@ class BestThermalizationExperiment(BaseExperiment):
         )
 
         chunk_nsamples = int(self.cfg.collision.nsamples)
+        # the analytic entries are inert when the curves are absent (2->3): write_collision_npz only
+        # looks meta up for keys `collision_data` actually holds
         analytic_meta = dict(
             analytic_p_min=self._ANALYTIC_P_MIN,
             analytic_p_max=self._ANALYTIC_P_MAX,
@@ -591,7 +598,14 @@ class BestThermalizationExperiment(BaseExperiment):
             )
 
         out_dir = os.path.join(self.cfg.base_dir, npz_dir)
-        for path in write_collision_npz(out_dir, self.collision_data, meta_common, meta_by_key):
+        paths = write_collision_npz(
+            out_dir,
+            self.collision_data,
+            meta_common,
+            meta_by_key,
+            prefix=self.cfg.evaluation.collision_npz_prefix,
+        )
+        for path in paths:
             LOGGER.info(f"Wrote collision npz {path}")
 
     @torch.no_grad()

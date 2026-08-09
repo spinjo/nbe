@@ -76,12 +76,29 @@ def test_accumulate_batchsize_and_jump_guard_removed():
 
 
 def test_collision_npz_dir_off_by_default_on_for_the_paper_config():
-    """Only best_2to2_collision exports the paper npz files; a plain best_2to2 march must not
-    write into paper/."""
+    """Only the *_collision configs export the paper npz files; a plain march must not write into
+    paper/. The two processes share that directory, so their stems must differ."""
     assert _compose("best_2to2").evaluation.collision_npz_dir is None
+    assert _compose("best_2to3").evaluation.collision_npz_dir is None
     collision = _compose("best_2to2_collision")
     assert collision.evaluation.collision_npz_dir == "paper"
+    assert collision.evaluation.collision_npz_prefix == "beans_collision"
     assert collision.evaluation.nsamples_collision
+
+    collision3 = _compose("best_2to3_collision")
+    assert collision3.exp_type == "best_2to3"  # what makes _eval_collision skip the 2->2 analytic
+    assert collision3.evaluation.collision_npz_dir == "paper"
+    assert collision3.evaluation.collision_npz_prefix == "beans_collision_2to3"
+    assert list(collision3.evaluation.nsamples_collision) == [1000, 10000, 1000000]
+
+
+def test_march_npz_dir_off_by_default_in_every_neff_config():
+    """The march export is opt-in (a scan of 40 arms must not overwrite one paper npz 40 times);
+    the stem is shared, so the caller separates arms by directory or by overriding the name."""
+    for name in ("neff", "neff_runB", "neff_runC", "neff_emonly", "neff_mixing"):
+        cfg = _compose(name)
+        assert cfg.evaluation.march_npz_dir is None, name
+        assert cfg.evaluation.march_npz_name == "neff_evolution", name
 
 
 def test_coupling_prior_off_by_default_and_wired_in_the_rho_configs():
@@ -135,3 +152,24 @@ def test_force_mlp_override_builds_net_at_num_rho0():
     assert isinstance(particle.net, MLP)
     assert particle.net._in_channels == 0
     assert not hasattr(particle, "generator_params")
+
+
+def test_neff_mixing_config_marches_two_states_on_the_default_scheme():
+    """V8 surface: the SAME two marched species as the no-mixing Run C (nu_e dofs=2, nu_x dofs=4,
+    the latter carrying the mu and tau flavour slots), the closure knobs wired to the bath, and NO
+    bdf2 pin -- the off-diagonals are derived, so the relaxation is an ordinary scalar rate and
+    CrankNicolson is back on the menu (NEFF_MIXING_PLAN.md §v6.2/v8.1)."""
+    cfg = _compose("neff_mixing", overrides=["exp_type=neff_mixing"])
+    neff = _compose("neff")
+    assert len(cfg.particles.modules) == 2
+    assert [cfg.model.neutrino.dofs, cfg.model.neutrino_x.dofs] == [2, 4]  # 3 flavour slots
+    assert cfg.bath._target_ == "experiments.neff.bath.NeffMixing"
+    assert cfg.bath.osc_scale == cfg.model.mixing.osc_scale
+    assert cfg.bath.psd_cap == cfg.model.mixing.psd_cap
+    assert cfg.bath.kernel_offdiag == cfg.model.mixing.kernel_offdiag is True
+    # the flavour source stays OUT of the Patankar rate by default: the only setting for which the
+    # committed exchange is zero-sum, hence the only leak-free one (v8.1 (C))
+    assert cfg.bath.osc_implicit == cfg.model.mixing.osc_implicit == 0.0
+    assert cfg.evolution.integrator == neff.evolution.integrator
+    for gone in ("eps_floor", "dict_rate_scales", "dict_conc_shifts", "dict_dedup_rtol"):
+        assert gone not in cfg.model.mixing

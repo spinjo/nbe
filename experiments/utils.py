@@ -1,5 +1,6 @@
 import collections
 import math
+import subprocess
 import time
 
 import torch
@@ -24,6 +25,15 @@ StepEvents = collections.namedtuple("StepEvents", ["stall", "cap", "resample", "
 # Winsorize a per-attempt selection-bias moment delta before summing (a diverged rejected Picard
 # iterate can be O(1e80)); matches the telemetry sanity bound.
 _SEL_CLIP = 1e3
+
+
+def git_sha():
+    """Short beans commit, "unknown" outside a git tree. Goes into every paper npz's meta: a figure is
+    only reproducible from the tree that produced its data."""
+    try:
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()[:7]
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return "unknown"
 
 
 def make_scheme(cfg):
@@ -174,6 +184,9 @@ def build_stepper(
         nsamples=c.nsamples,
         accumulate_nsamples=c.accumulate_nsamples,
         n_tol=cfg.picard.n_tol,
+        state_tol=cfg.picard.state_tol,
+        fixed_iters=cfg.picard.fixed_iters,
+        min_iters=cfg.picard.min_iters,
         max_iters=cfg.picard.max_iters,
         chi2_acc=cfg.picard.chi2_acc,
         eta_plateau=cfg.picard.eta_plateau,
@@ -190,6 +203,7 @@ def build_stepper(
         moment_cfl=cfg.training.moment_cfl,
         moment_rcond=cfg.training.moment_rcond,
         moment_on_noop=cfg.training.moment_on_noop,
+        moment_on_exit=cfg.training.moment_on_exit,
         moment_rho_order=cfg.training.moment_rho_order,
         rho_sampler=rho_sampler,
         stratified=cfg.training.stratified,

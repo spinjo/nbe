@@ -3,15 +3,22 @@ coupling, against the exact asymptote.
 
 |M|^2 = coupling^2 is a flat rate factor and H = 0, so lambda is exactly the time rescale
 t -> lambda^2 t: the curves are one master curve read at different speeds, and a single conditional
-network produces all of them. Neither dashed level is fitted -- 2<->3 conserves energy (E/E0 = 1)
-and drives mu to 0, so the endpoint temperature, and with it N/N0, follows from e_BE(T) = e0 alone.
+network produces all of them. The bottom panel is that statement as a meter: n on the rescaled clock
+over the lambda = 1 arm, which is exactly 1 if the conditioning is exact, and needs no reference run
+of any kind. It shares the middle panel's scale, so the collapse error and the energy leak can be
+read against each other. Neither dashed level is fitted: 2<->3 conserves energy
+(rho/rho0 = 1) and drives mu to 0, so the endpoint temperature, and with it n/n0, follows from
+e_BE(T) = e0 alone.
 
 Reads this directory's best_evolution.npz (a run's plots_0/coupling.npz, see experiments/best/
 plots.py::_plot_coupling) and writes best_evolution.pdf.
-Produce the input with a coupling-conditional 2<->3 run, e.g.
+
+Unlike the other paper figures this one has no run script: it needs a full coupling-conditional 2<->3
+march at production budget, which is a cluster job (see README.md). Produce and use it with
   venv/bin/python run.py --config-name=best_2to3_rho exp_type=best_2to3 seed=0
-then copy runs/best_2to3_rho/<run>/plots_0/coupling.npz here as best_evolution.npz.
+  cp runs/<scan>/<run>/plots_0/coupling.npz paper/best_evolution.npz
 Run: venv/bin/python paper/best_evolution.py
+     venv/bin/python paper/best_evolution.py --npz runs/<scan>/<run>/plots_0/coupling.npz
 """
 
 import argparse
@@ -39,16 +46,25 @@ QUAD = dict(limit=400, epsabs=1e-13, epsrel=1e-13)
 FIG4_ENDPOINT = dict(T=2.746628, n_over_n0=0.900272)
 ENDPOINT_TOL = 1e-6
 
-CMAP = "viridis"  # a sequential map: the couplings are a ladder, not unrelated series
-CMAP_RANGE = (0.0, 0.88)  # stop short of viridis' pale yellow, which does not read on white
-N_STYLE = dict(ls="-")
-E_STYLE = dict(ls="--")
+# a sequential map: the couplings are a ladder, not unrelated series. Blue because best_collision.py
+# sets its own ladder in one blue hue, and the two figures are read side by side.
+CMAP = "Blues"
+CMAP_RANGE = (0.42, 0.95)  # below 0.42 the tint is too pale for a 1.3 pt line on white
 REFERENCE_STYLE = dict(color="k", lw=0.8, ls="--", zorder=0)
-YLIM = (0.88, 1.035)
-YREF = (0.90, 0.95, 1.00)
-N_XTICKS = 6  # 0, 4000, ... 20000 at the shipped t_max
+N_YLIM = (0.893, 1.007)  # the curves run from 1 to the asymptote; anything wider is dead space
+N_YREF = (0.90, 0.95, 1.00)
+# the lower two panels are both fluctuations about 1 at the 1e-3 level, and share a scale so that
+# the energy leak and the collapse error can be read against each other
+UNIT_YLIM = (0.998, 1.002)
+UNIT_YREF = (0.999, 1.000, 1.001)
+N_XTICKS = 5  # 0, 5000, ... 20000 at the shipped t_max
+N_YLABEL = r"$n / n_{t=0}$"
+E_YLABEL = r"$\rho / \rho_{t=0}$"
+COLLAPSE_YLABEL = r"$n / n_{\lambda=1}$"
+RESCALED_NOTE = r"$t \to \lambda^2 t$"  # the bottom panel's abscissa, on the shared ticks
 LW = 1.3
 YLABEL_X = -0.17  # best_collision.py's, so the two figures' y-labels sit on the same line
+HEIGHTS = (2.6, 1, 1)  # best_collision.py's panel ratios, so the two figures line up side by side
 
 # House style, shared with equilibrium.py / best_collision.py. Needs a LaTeX install with
 # mathdesign/Charter; no fallback on purpose, since a silent font substitution would produce a
@@ -121,6 +137,7 @@ def load(path):
     data = dict(
         meta=json.loads(str(d["meta"])),
         couplings=d["couplings"],
+        lam2=d["lam2"],
         t=d["t"],
         n=d["n_over_n0"],
         e=d["e_over_e0"],
@@ -143,6 +160,22 @@ def check_consistency(data):
     for key in ("n", "e"):
         if data[key].shape != (len(data["t"]), n_lam):
             raise SystemExit(f"{key}: shape {data[key].shape} is not (n_steps, {n_lam})")
+    # the collapse panel divides by exactly this factor, so it is not allowed to be a coincidence
+    if not np.allclose(data["lam2"], data["couplings"] ** 2, rtol=1e-12, atol=0.0):
+        raise SystemExit("lam2 is not couplings^2: the rate factor and the clock disagree")
+    # and it is read against the lambda = 1 arm, which the grid has to contain rather than approach
+    if np.abs(data["lam2"] - 1.0).min() > 1e-12:
+        raise SystemExit("no lambda = 1 in the grid: the collapse panel has nothing to divide by")
+
+
+def _collapse(data, k):
+    """(lambda^2 t, n_k / n_{lambda=1}) -- the exact rescaling read as a ratio, so a perfect fit is
+    flat at 1. Cut at t_max: past it the reference arm has no samples and np.interp silently clamps
+    to its last one, which would draw a drift that is the interpolation's and not the model's."""
+    t, ref = data["t"], int(np.argmin(np.abs(data["lam2"] - 1.0)))
+    x = data["lam2"][k] * t
+    on = x <= t[-1]
+    return x[on], data["n"][on, k] / np.interp(x[on], t, data["n"][:, ref])
 
 
 def summarize(data):
@@ -153,13 +186,16 @@ def summarize(data):
     print(f"{meta['exp_name']} seed {meta['seed']}, w={meta['log_coupling_width']} dec, {budget}")
     print(f"exact endpoint: T={exact['T']:.6f}  n/n0={exact['n_over_n0']:.6f} (mu=0, e conserved)")
     print(f"analytic IC:    n0={exact['n0']:.6f}  e0={exact['e0']:.6f}")
-    head = ("lambda", "n0 fit", "e0 fit", "n/n0 end", "vs exact", "max|e/e0-1|")
-    print(f"{head[0]:>8} {head[1]:>9} {head[2]:>9} {head[3]:>9} {head[4]:>9} {head[5]:>12}")
+    print(
+        f"{'lambda':>8} {'n0 fit':>9} {'e0 fit':>9} {'n/n0 end':>9} {'vs exact':>9} "
+        f"{'max|e/e0-1|':>12} {'max|collapse-1|':>16}"
+    )
     for k, lam in enumerate(data["couplings"]):
         print(
             f"{lam:>8.4g} {data['n0'][k]:>9.5f} {data['e0'][k]:>9.4f} "
             f"{data['n'][-1, k]:>9.5f} {data['n'][-1, k] - exact['n_over_n0']:>+9.2e} "
-            f"{np.abs(data['e'][:, k] - 1.0).max():>12.2e}"
+            f"{np.abs(data['e'][:, k] - 1.0).max():>12.2e} "
+            f"{np.abs(_collapse(data, k)[1] - 1.0).max():>16.2e}"
         )
 
 
@@ -178,37 +214,53 @@ def _save(fig, file):
 
 
 def plot_evolution(data, file):
-    fig, ax = plt.subplots(figsize=PAGE)
+    fig, (ax_n, ax_e, ax_c) = plt.subplots(
+        3,
+        1,
+        figsize=PAGE,
+        sharex=True,
+        height_ratios=HEIGHTS,
+        gridspec_kw={"hspace": 0.0},
+    )
     t_max = float(data["meta"]["t_max"])
-    t = data["t"]
+    t, n_end = data["t"], data["exact"]["n_over_n0"]
     for k, color in enumerate(_colors(len(data["couplings"]))):
-        ax.plot(t, data["n"][:, k], color=color, lw=LW, **N_STYLE)
-        ax.plot(t, data["e"][:, k], color=color, lw=LW, **E_STYLE)
-    # the two exact levels: E/E0 = 1 because 2<->3 conserves energy, N/N0 because mu -> 0 at that
-    # energy. Behind the curves -- they are what the figure is about.
-    for level in (1.0, data["exact"]["n_over_n0"]):
-        ax.axhline(level, **REFERENCE_STYLE)
+        label = rf"$\lambda = {data['couplings'][k]:.2f}$"
+        ax_n.plot(t, data["n"][:, k], color=color, lw=LW, label=label)
+        ax_e.plot(t, data["e"][:, k], color=color, lw=LW)
+        ax_c.plot(*_collapse(data, k), color=color, lw=LW)
+    # the exact levels: rho/rho0 = 1 because 2<->3 conserves energy, n/n0 because mu -> 0 at that
+    # energy, and the collapse is exact. Behind the curves -- they are what the figure is about.
+    for axis, level in ((ax_n, n_end), (ax_e, 1.0), (ax_c, 1.0)):
+        axis.axhline(level, **REFERENCE_STYLE)
 
-    ax.set_xlim(0.0, t_max)
-    ax.set_ylim(*YLIM)
-    ax.set_xlabel(r"$t$")
-    ax.set_ylabel("density / initial")
-    ax.set_yticks(YREF)
-    ax.yaxis.set_label_coords(YLABEL_X, 0.5)
-    ax.set_xticks(np.linspace(0.0, t_max, N_XTICKS))
+    ax_n.set_ylim(*N_YLIM)
+    ax_n.set_yticks(N_YREF)
+    ax_n.set_ylabel(N_YLABEL)
+    for axis, ylabel in ((ax_e, E_YLABEL), (ax_c, COLLAPSE_YLABEL)):
+        axis.set_ylim(*UNIT_YLIM)
+        axis.set_yticks(UNIT_YREF)
+        axis.set_ylabel(ylabel)
+    # the abscissa is the only thing that differs, and it reads on the same ticks, so it is a note
+    # rather than an axis of its own -- which is what lets all three panels share one clock
+    ax_c.text(0.985, 0.08, RESCALED_NOTE, transform=ax_c.transAxes, ha="right", va="bottom")
+
+    ax_c.set_xlim(0.0, t_max)
+    ax_c.set_xlabel(r"$t$")
+    ax_c.set_xticks(np.linspace(0.0, t_max, N_XTICKS))
     # the last tick sits on the axes edge, where a centred five-digit label runs off the page
-    ax.get_xticklabels()[-1].set_horizontalalignment("right")
-    # only the two line styles get a key; the colour ladder is the coupling, which the caption names
-    # and no reader reads off a curve. It goes on the right, in the band the N and E families leave
-    # empty once the fast arms have relaxed.
-    for label, style in ((r"$N / N_0$", N_STYLE), (r"$E / E_0$", E_STYLE)):
-        ax.plot([], [], color="0.35", lw=LW, label=label, **style)
-    ax.legend(
-        loc="center right",
+    ax_c.get_xticklabels()[-1].set_horizontalalignment("right")
+    for axis in (ax_n, ax_e, ax_c):
+        axis.yaxis.set_label_coords(YLABEL_X, 0.5)
+
+    # the colour ladder is the only thing a reader cannot infer, and the band above the relaxed
+    # curves is the one place on the page wide enough to name it
+    ax_n.legend(
+        loc="upper right",
         frameon=False,
-        handlelength=1.8,
+        handlelength=1.2,
         handletextpad=0.4,
-        labelspacing=0.25,
+        labelspacing=0.2,
         borderpad=0.2,
         borderaxespad=0.6,
     )

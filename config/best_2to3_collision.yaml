@@ -1,0 +1,21 @@
+# BEST Fig 4's process (phi phi <-> phi phi phi): |C[f](p)| collision-integral MC benchmark at t=0
+# (the pretrained sigmoid boundary fit), no march. The 2->2 companion of this config also checks its
+# accuracy against the Sec IV semi-analytical curve; experiments/best/analytic.py has no 2->3
+# counterpart, so this run exports the MC curves alone and paper/best_collision.py reports their
+# sigma_bar (which quotes no reference) into best_collision.txt. No figure.
+#   venv/bin/python run.py --config-name=best_2to3_collision seed=0
+
+defaults:
+ - best_2to3
+ - _self_
+
+evolution:
+ t_max: 0.0    # skip the march: run_march degrades to a no-op when t_max<=t0 (experiments/utils.py)
+
+evaluation:
+ nsamples_collision: [1000, 10000, 1000000]   # MC budgets; 1e6 is the one BEST's own run is set to
+ collision_npz_dir: paper   # paper/beans_collision_2to3_*.npz, overwritten on every run
+ collision_npz_prefix: beans_collision_2to3   # keeps the 2->2 file set in paper/ untouched
+ plot_results: false        # no march here, so results.pdf is a degenerate page
+
+exp_name: best_2to3_collision

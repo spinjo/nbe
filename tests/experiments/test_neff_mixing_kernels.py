@@ -1,0 +1,313 @@
+"""T1 of NEFF_MIXING_PLAN.md: the real/imaginary-split QKE kernels against a slow complex
+reference of eqs. (121)-(154), plus the flavour algebra (layout, H_eff, Omega) of §1.1-§1.3."""
+
+import math
+
+import pytest
+import torch
+
+from experiments.neff import mixing as mx
+
+
+def _random_state(batch=7, seed=0):
+    """Physical-looking F: Hermitian, positive-semidefinite, eigenvalues in [0, 1)."""
+    gen = torch.Generator().manual_seed(seed)
+    a = torch.randn(batch, 3, 3, generator=gen, dtype=torch.float64)
+    b = torch.randn(batch, 3, 3, generator=gen, dtype=torch.float64)
+    M = torch.complex(a, b)
+    F = M @ M.conj().transpose(-1, -2)
+    F = F / (4.0 * torch.linalg.eigvalsh(F).amax(dim=-1)[..., None, None])
+    return F
+
+
+def _split(F):
+    F = F if F.is_complex() else F.to(torch.complex128)
+    return F.real.clone(), F.imag.clone()
+
+
+def _pack_unpack_roundtrip(F):
+    g = mx.from_matrices(*_split(F))
+    return mx.to_matrices(g)
+
+
+# --- layout / algebra ---------------------------------------------------------------------------
+
+
+def test_pack_roundtrip_is_lossless_for_hermitian_states():
+    F = _random_state()
+    R, I = _pack_unpack_roundtrip(F)
+    assert torch.allclose(R, F.real)
+    assert torch.allclose(I, F.imag)
+    assert torch.allclose(R, R.transpose(-1, -2))
+    assert torch.allclose(I, -I.transpose(-1, -2))
+
+
+def test_component_names_and_diagonals():
+    assert mx.N_COMPONENTS == 9
+    assert mx.COMPONENT_NAMES[:3] == ("R_ee", "R_mumu", "R_tautau")
+    assert mx.DIAG_COMPONENTS == (0, 1, 2)
+    assert len(mx.OFFDIAG_COMPONENTS) == 6
+
+
+def test_pmns_is_orthogonal_and_matches_pdg_entries():
+    u = mx.pmns_matrix(**{"dtype": torch.float64})
+    assert torch.allclose(u @ u.T, torch.eye(3, dtype=torch.float64), atol=1e-14)
+    s12, s13, s23 = (math.sqrt(v) for v in (mx.SIN2_TH12, mx.SIN2_TH13, mx.SIN2_TH23))
+    c12, c13, c23 = (math.sqrt(1 - v) for v in (mx.SIN2_TH12, mx.SIN2_TH13, mx.SIN2_TH23))
+    assert u[0, 0].item() == pytest.approx(c12 * c13, rel=1e-12)
+    assert u[0, 2].item() == pytest.approx(s13, rel=1e-12)
+    assert u[1, 2].item() == pytest.approx(s23 * c13, rel=1e-12)
+    assert u[2, 2].item() == pytest.approx(c23 * c13, rel=1e-12)
+
+
+def test_vacuum_matrix_has_the_nufit_offdiagonal_scale():
+    # §3's sign analysis quotes these entries in eV^2; the module works in MeV^2 (1 eV^2 = 1e-12 MeV^2)
+    vac = mx.vacuum_matrix(dtype=torch.float64) * 1e12
+    assert torch.allclose(vac, vac.T, atol=1e-18)
+    assert vac[0, 1].item() == pytest.approx(2.92e-4, rel=0.05)
+    assert vac[0, 2].item() == pytest.approx(2.21e-4, rel=0.05)
+    assert vac[1, 2].item() == pytest.approx(1.20e-3, rel=0.05)
+
+
+def test_h_eff_is_real_symmetric_and_omega_is_antisymmetric_in_the_trace_basis():
+    y = torch.linspace(0.1, 8.0, 5, dtype=torch.float64)
+    vac = mx.vacuum_matrix(dtype=torch.float64) * 1e10
+    F = _random_state(batch=5, seed=3)
+    rho_nu = 2.0 * F.real
+    H = mx.h_eff(y, vac, 1.3, rho_nu, c_w=1e-6, c_z=2e-6)
+    assert torch.allclose(H, H.transpose(-1, -2))
+
+    hubble = torch.full_like(y, 0.7)
+    omega = mx.omega_matrix(H, hubble)
+    s = torch.tensor(mx.TRACE_SCALE, dtype=torch.float64)
+    scaled = s[:, None] * omega * (1.0 / s)[None, :]
+    assert torch.allclose(scaled, -scaled.transpose(-1, -2), atol=1e-12 * scaled.abs().max())
+
+
+def test_omega_reproduces_the_oscillation_step_it_differentiates():
+    y = torch.linspace(0.5, 5.0, 4, dtype=torch.float64)
+    vac = mx.vacuum_matrix(dtype=torch.float64) * 1e10
+    F = _random_state(batch=4, seed=5)
+    H = mx.h_eff(y, vac, 1.0, 2.0 * F.real, c_w=1e-6, c_z=2e-6)
+    hubble = torch.full_like(y, 0.9)
+    g = mx.from_matrices(*_split(F))
+    direct = mx.osc_step(g, H, hubble)
+    via_omega = -(mx.omega_matrix(H, hubble) @ g[..., None]).squeeze(-1)
+    assert torch.allclose(direct, via_omega, atol=1e-14 * direct.abs().max())
+
+
+def test_diagonal_state_has_no_oscillation_source_at_zero_osc_scale():
+    # §7 T3's null test: with dM^2 switched off every term of H_eff is diagonal, so a diagonal F
+    # generates exactly zero off-diagonal source.
+    y = torch.linspace(0.5, 5.0, 4, dtype=torch.float64)
+    vac = torch.zeros(3, 3, dtype=torch.float64)
+    g = torch.zeros(4, 9, dtype=torch.float64)
+    g[:, :3] = torch.tensor([0.3, 0.2, 0.2], dtype=torch.float64)
+    rho_nu = torch.diag_embed(torch.ones(4, 3, dtype=torch.float64))
+    H = mx.h_eff(y, vac, 1.0, rho_nu, c_w=1e-6, c_z=2e-6)
+    src = mx.osc_step(g, H, torch.ones_like(y))
+    assert torch.count_nonzero(src) == 0
+
+
+# --- kernels: real split vs the complex reference (T1) -------------------------------------------
+
+
+def _mandelstams(batch, seed):
+    gen = torch.Generator().manual_seed(seed)
+    s = 3.0 + torch.rand(batch, generator=gen, dtype=torch.float64)
+    t = -torch.rand(batch, generator=gen, dtype=torch.float64)
+    me2 = torch.full((batch,), 0.26, dtype=torch.float64)
+    u = 2 * me2 - s - t
+    gf2 = torch.full((batch,), 1.36e-22, dtype=torch.float64)
+    return s, t, u, me2, gf2
+
+
+def _assert_kernels_match(re_g, im_g, re_l, im_l, k_g_ref, k_l_ref):
+    for real, ref in (
+        (re_g, k_g_ref.real),
+        (im_g, k_g_ref.imag),
+        (re_l, k_l_ref.real),
+        (im_l, k_l_ref.imag),
+    ):
+        assert torch.allclose(real, ref, atol=1e-14 * ref.abs().max().clamp(min=1e-30))
+
+
+def test_nu_electron_kernels_match_the_complex_reference():
+    B = 6
+    s, t, u, me2, gf2 = _mandelstams(B, seed=11)
+    w = mx.w_nu_electron(s, t, u, me2, gf2, sin2w=0.231)
+    F3 = _random_state(B, seed=1)
+    gen = torch.Generator().manual_seed(2)
+    f2, f4 = (torch.rand(B, generator=gen, dtype=torch.float64) * 0.8 for _ in range(2))
+    got = mx.kernels_nu_electron(*_split(F3), f2, f4, w)
+    ref = mx.kernels_nu_electron_complex(F3, f2, f4, w)
+    _assert_kernels_match(*got, *ref)
+
+
+def test_nu_annihilation_kernels_match_the_complex_reference():
+    B = 6
+    s, t, u, me2, gf2 = _mandelstams(B, seed=12)
+    w = mx.w_nu_annihilation(s, t, u, me2, gf2, sin2w=0.231)
+    F2 = _random_state(B, seed=4)
+    gen = torch.Generator().manual_seed(5)
+    f3, f4 = (torch.rand(B, generator=gen, dtype=torch.float64) * 0.8 for _ in range(2))
+    got = mx.kernels_nu_annihilation(*_split(F2), f3, f4, w)
+    ref = mx.kernels_nu_annihilation_complex(F2, f3, f4, w)
+    _assert_kernels_match(*got, *ref)
+
+
+def test_nu_self_kernels_match_the_complex_reference():
+    B = 6
+    F2, F3, F4 = (_random_state(B, seed=s) for s in (6, 7, 8))
+    pref = torch.rand(B, dtype=torch.float64) + 0.5
+    got = mx.kernels_nu_self(*_split(F2), *_split(F3), *_split(F4), pref)
+    ref = mx.kernels_nu_self_complex(F2, F3, F4, pref)
+    _assert_kernels_match(*got, *ref)
+
+
+def test_nu_pair_kernels_match_the_complex_reference():
+    B = 6
+    F2, F3, F4 = (_random_state(B, seed=s) for s in (9, 10, 11))
+    pref = torch.rand(B, dtype=torch.float64) + 0.5
+    got = mx.kernels_nu_pair(*_split(F2), *_split(F3), *_split(F4), pref)
+    ref = mx.kernels_nu_pair_complex(F2, F3, F4, pref)
+    _assert_kernels_match(*got, *ref)
+
+
+def test_collision_split_matches_the_complex_assembly_and_is_hermitian():
+    B = 6
+    F1, F2, F3, F4 = (_random_state(B, seed=s) for s in (12, 13, 14, 15))
+    pref = torch.rand(B, dtype=torch.float64) + 0.5
+    re_g, im_g, re_l, im_l = mx.kernels_nu_self(*_split(F2), *_split(F3), *_split(F4), pref)
+    re, im = mx.collision_re_im(re_g, im_g, re_l, im_l, *_split(F1))
+    k_g, k_l = mx.kernels_nu_self_complex(F2, F3, F4, pref)
+    ref = mx.collision_complex(k_g, k_l, F1)
+    scale = ref.abs().max()
+    assert torch.allclose(re, ref.real, atol=1e-13 * scale)
+    assert torch.allclose(im, ref.imag, atol=1e-13 * scale)
+    # C is Hermitian, i.e. exactly representable in the 9-component layout
+    assert torch.allclose(re, re.transpose(-1, -2), atol=1e-13 * scale)
+    assert torch.allclose(im, -im.transpose(-1, -2), atol=1e-13 * scale)
+
+
+# --- diagonal limit vs the validated no-mixing operator ------------------------------------------
+
+
+def test_nu_electron_weight_reproduces_the_scalar_scattering_amplitude():
+    # w_aa must equal NeutrinoElectronScattering.get_amplitude's C_alpha form (already validated
+    # against BEST/FortEPiaNO), for both the CC-enhanced (e) and NC-only (mu, tau) flavours.
+    B = 5
+    s, t, u, me2, gf2 = _mandelstams(B, seed=21)
+    sin2w = 0.231
+    w = mx.w_nu_electron(s, t, u, me2, gf2, sin2w)
+    gV, gA = -0.5 + 2.0 * sin2w, -0.5
+    ge1, gt1, ge2 = gV + gA, gV - gA, gV**2 + gA**2
+    for a, delta in ((0, 1.0), (1, 0.0), (2, 0.0)):
+        C = ge2 + 2.0 * delta * (1.0 + ge1)
+        want = (
+            16.0
+            * gf2
+            * (C * ((s - me2) ** 2 + (u - me2) ** 2) + 2.0 * (ge1 + 2.0 * delta) * gt1 * me2 * t)
+        )
+        assert torch.allclose(w[..., a, a], want, rtol=1e-13)
+
+
+def test_nu_annihilation_weight_reproduces_the_scalar_annihilation_amplitude():
+    B = 5
+    s, t, u, me2, gf2 = _mandelstams(B, seed=22)
+    sin2w = 0.231
+    w = mx.w_nu_annihilation(s, t, u, me2, gf2, sin2w)
+    gV, gA = -0.5 + 2.0 * sin2w, -0.5
+    ge1, gt1 = gV + gA, gV - gA
+    for a, delta in ((0, 1.0), (1, 0.0), (2, 0.0)):
+        cL, cR = ge1 + 2.0 * delta, gt1
+        want = (
+            8.0 * gf2 * (cL**2 * (u - me2) ** 2 + cR**2 * (t - me2) ** 2 + 2.0 * me2 * cL * cR * s)
+        )
+        assert torch.allclose(w[..., a, a], want, rtol=1e-13)
+
+
+def test_nu_nu_sector_diagonal_limit_matches_the_scalar_mode_counting():
+    """P3 (S=1/2, s^2) + P4 (S=1, u^2) at equal flavours must reproduce the no-mixing operator's
+    8 G^2 (a_s s^2 + a_u u^2) with the per-flavour totals (a_s, a_u) = (4, 8) -- i.e. today's
+    self + cross + flavour-changing-annihilation bookkeeping (NeffNoMixing.__init__'s weight table).
+    """
+    B, gf2 = 4, 1.36e-22
+    gen = torch.Generator().manual_seed(31)
+    f = torch.rand(B, 4, generator=gen, dtype=torch.float64) * 0.7
+    eye = torch.eye(3, dtype=torch.float64)
+    F = [fi[:, None, None] * eye for fi in f.unbind(dim=-1)]
+    s2 = torch.rand(B, dtype=torch.float64) + 1.0
+    u2 = torch.rand(B, dtype=torch.float64) + 1.0
+
+    got = 0.0
+    for mult, pref, builder in (
+        (0.5, 8.0 * gf2 * s2, mx.kernels_nu_self),
+        (1.0, 8.0 * gf2 * u2, mx.kernels_nu_pair),
+    ):
+        re_g, im_g, re_l, im_l = builder(*_split(F[1]), *_split(F[2]), *_split(F[3]), pref)
+        re, _ = mx.collision_re_im(re_g, im_g, re_l, im_l, *_split(F[0]))
+        got = got + mult * re
+
+    f1, f2, f3, f4 = f.unbind(dim=-1)
+    gain = f3 * f4 * (1 - f1) * (1 - f2)
+    loss = f1 * f2 * (1 - f3) * (1 - f4)
+    want = 8.0 * gf2 * (4.0 * s2 + 8.0 * u2) * (gain - loss)
+    for a in range(3):
+        assert torch.allclose(got[..., a, a], want, rtol=1e-12)
+    assert torch.allclose(  # equal flavours -> no off-diagonal collision source
+        got - torch.diag_embed(got.diagonal(dim1=-2, dim2=-1)),
+        torch.zeros_like(got),
+        atol=1e-12 * got.abs().max(),
+    )
+
+
+@pytest.mark.parametrize("process", ["electron", "annihilation", "self", "pair"])
+def test_detailed_balance_kills_every_kernel_at_a_common_temperature(process):
+    # Fermi-Dirac at one T with E1+E2 = E3+E4 makes gain == loss exactly, for any prefactor. This
+    # pins the tilde conventions (eq. 113) and the gain/loss assignment independently of the PDF.
+    B = 6
+    gen = torch.Generator().manual_seed(41)
+    E12 = torch.rand(B, 2, generator=gen, dtype=torch.float64) * 4.0 + 0.5
+    total = E12.sum(dim=-1)
+    E3 = total * (0.1 + 0.8 * torch.rand(B, generator=gen, dtype=torch.float64))
+    energies = torch.stack([E12[:, 0], E12[:, 1], E3, total - E3], dim=-1)
+    f = torch.sigmoid(-energies / 1.3)
+    eye = torch.eye(3, dtype=torch.float64)
+    F = [fi[:, None, None] * eye for fi in f.unbind(dim=-1)]
+    pref = torch.rand(B, dtype=torch.float64) + 0.5
+    w = pref[..., None, None] * (1.0 + 0.1 * torch.arange(9, dtype=torch.float64).reshape(3, 3))
+    w = 0.5 * (w + w.transpose(-1, -2))
+
+    if process == "electron":
+        ks = mx.kernels_nu_electron(*_split(F[2]), f[:, 1], f[:, 3], w)
+    elif process == "annihilation":
+        ks = mx.kernels_nu_annihilation(*_split(F[1]), f[:, 2], f[:, 3], w)
+    elif process == "self":
+        ks = mx.kernels_nu_self(*_split(F[1]), *_split(F[2]), *_split(F[3]), pref)
+    else:
+        ks = mx.kernels_nu_pair(*_split(F[1]), *_split(F[2]), *_split(F[3]), pref)
+    re, im = mx.collision_re_im(*ks, *_split(F[0]))
+    # the cancellation is between the gain and loss kernels, so measure it against THEIR scale
+    scale = max(float(k.abs().max()) for k in ks)
+    assert float(re.abs().max()) < 1e-14 * scale
+    assert float(im.abs().max()) < 1e-14 * scale
+
+
+def test_kappa_matches_the_autodiff_own_component_derivative():
+    B = 4
+    F1, F2, F3, F4 = (_random_state(B, seed=s) for s in (16, 17, 18, 19))
+    pref = torch.rand(B, dtype=torch.float64) + 0.5
+    re_g, im_g, re_l, im_l = mx.kernels_nu_self(*_split(F2), *_split(F3), *_split(F4), pref)
+    kappa = mx.kappa_components(re_g, re_l)
+
+    g1 = mx.from_matrices(*_split(F1)).clone().requires_grad_(True)
+
+    def c_of_g(gv):
+        re, im = mx.collision_re_im(re_g, im_g, re_l, im_l, *mx.to_matrices(gv))
+        return mx.from_matrices(re, im)
+
+    jac = torch.autograd.functional.jacobian(c_of_g, g1)  # (B, 9, B, 9)
+    for k in range(mx.N_COMPONENTS):
+        own = torch.stack([jac[b, k, b, k] for b in range(B)])
+        assert torch.allclose(-own, kappa[:, k], rtol=1e-10)

@@ -2,8 +2,8 @@
 its convergence against a tuned Adam.
 
 Reads this directory's npz (equi_<case>.mixture.npz from LearnedParticle.export_mixture,
-equi_<case>[.adam]_telemetry.npz from Telemetry.save_npz, all written by equilibrium_runs.sh) and
-writes equilibrium.pdf.
+equi_<case>.telemetry.npz from Telemetry.save_npz, plus an .adam_telemetry.npz for LOSS_CASES only,
+all written by equilibrium_runs.sh) and writes equilibrium.pdf.
 Run: venv/bin/python paper/equilibrium.py
 """
 
@@ -84,12 +84,14 @@ def _history(tel):
 
 
 def load_case(npz_dir, name, label, color):
-    """One case: the boundary distribution + mixture split, plus both optimizers' loss histories."""
+    """One case: the boundary distribution + mixture split, plus its loss history. The Adam
+    comparison exists only for LOSS_CASES, which are the only ones page 2 draws."""
     mix = np.load(os.path.join(npz_dir, f"equi_{name}.mixture.npz"))
     tel = np.load(os.path.join(npz_dir, f"equi_{name}.telemetry.npz"))
+    adam = os.path.join(npz_dir, f"equi_{name}.adam_telemetry.npz")
     return dict(
         natgrad=_history(tel),
-        adam=_history(np.load(os.path.join(npz_dir, f"equi_{name}.adam_telemetry.npz"))),
+        adam=_history(np.load(adam)) if name in LOSS_CASES else None,
         name=name,
         label=label,
         color=color,
@@ -137,17 +139,22 @@ def summarize(cases):
     print(f"page 2 window: {t_max:.2f} s of training = {ITER_REF} natural-gradient steps")
     print(
         f"{'case':<12} {'seed':>5} {'med|r-1|':>10} {'max|r-1|':>10} "
-        f"{'MAE ng':>10} {'MAE adam':>10} {'ratio':>7} {'ng steps':>9} {'adam steps':>11}"
+        f"{'MAE ng':>10} {'ng steps':>9} {'MAE adam':>10} {'ratio':>8} {'adam steps':>11}"
     )
     for c in cases:
         dev = np.abs(c["g"] / c["g_true"] - 1.0)
         bulk = (c["y"] > 0.3) & (c["y"] < 10.0)
-        ng, ad = (_at_time(c[k], t_max) for k in ("natgrad", "adam"))
+        ng = _at_time(c["natgrad"], t_max)
+        ad = _at_time(c["adam"], t_max) if c["adam"] else None
+        adam = (
+            f"{ad['mae']:>10.2e} {ad['mae'] / ng['mae']:>7.0f}x {ad['step']:>11}"
+            if ad
+            else f"{'':>10} {'':>8} {'':>11}"
+        )
         print(
             f"{c['name']:<12} {c['meta']['seed']:>5} "
             f"{np.median(dev[bulk]):>10.2e} {dev[bulk].max():>10.2e} "
-            f"{ng['mae']:>10.2e} {ad['mae']:>10.2e} {ad['mae'] / ng['mae']:>7.0f}x "
-            f"{ng['step']:>9} {ad['step']:>11}"
+            f"{ng['mae']:>10.2e} {ng['step']:>9} {adam}"
         )
 
 
@@ -162,7 +169,7 @@ def report_limits(cases):
             f"{c['name']:<12} dev q50/q90/q99/max = "
             + " ".join(f"{q:.2e}" for q in qs)
             + f"   outside DEV_YLIM: {clipped:.1%}   g max {g.max():.3f}"
-            + f"   adam final MAE: {c['adam']['mae'].min():.2e}"
+            + (f"   adam final MAE: {c['adam']['mae'].min():.2e}" if c["adam"] else "")
         )
 
 

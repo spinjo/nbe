@@ -44,7 +44,7 @@ class FlowScoreJacobian:
         log_q = det_inv.log()
         for j, idx in enumerate(i_rest):
             y_base, ld_from = self.term.particles[idx].map_from_unit(u[..., 3 * j])
-            log_q = log_q + self.term.particles[idx].get_log_prob(y_base) + ld_from
+            log_q = log_q + self.term.particles[idx].partner_log_prob(y_base) + ld_from
         return log_q
 
     @torch.no_grad()

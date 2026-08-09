@@ -40,6 +40,15 @@ picard:
  div_factor: 5.0         # reject (stall) when redchi2 grows past this x its start -> dlogx too large
  div_fres: 1.0           # reject (stall) when fres grows past this x its start
  n_tol: null             # accept once abundance stops moving between Picard iterates (implicit only); null -> use redchi2 criteria above
+ state_tol: null          # NOISE-INDEPENDENT accept: max relative (n, E) movement across species between
+                          # iterates < this for `patience` iters. Threshold in STATE units, not sigma units:
+                          # noise inflates movement and can only DELAY the exit (sign-symmetric, no
+                          # favorable-draw selection). Falls back to the criteria above if never reached.
+ fixed_iters: null        # deterministic budget: run EXACTLY this many Picard iterates, accept
+                          # unconditionally -- no accept/reject/plateau decision conditions on a noise
+                          # realization (selection-bias-free control mode; err/cfl guards still apply)
+ min_iters: 0             # floor before ANY accept criterion may fire (kills it=0 noops and lets the
+                          # contraction settle before an exit decision is trusted)
  use_patankar: true      # false -> plain Picard instead of the semi-implicit (Patankar) solve
 
 # collision step term y^2*(C/H)

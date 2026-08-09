@@ -1,5 +1,6 @@
 # Run C (fixed-background N_eff, step 2): + neutrino, processes=all, nu->EM coupling ON (PDF eq. 242).
-# Expected N_eff = 3.034 (collision-only, Escudero-Abenza 2020); finite-T QED EoS and neutrino mixing NOT modelled.
+# Expected N_eff = 3.0341 +- 2e-4 no-QED/no-osc (scan21b: 3.0343); with model.background.qed_order=3
+# expect 3.04341 (Bennett 2012.02726 no-osc; scan21b: 3.0436). Neutrino mixing NOT modelled.
 #   venv/bin/python run.py --config-name=neff_runC exp_type=neff
 defaults:
  - neff
@@ -19,10 +20,9 @@ evolution:
  logx_max: 5.0               # x ~ 148; T_EM/T0 asymptotic by logx~4.4
  dlogx_max: 1.5              # ceiling; shrinks toward dlogx_min in the stiff start + annihilation
  error_norm:
-  rtol: 1e-4                 # runC is the one config whose pi controller actually binds (2% of steps at
-                            # dlogx_max), so rtol IS its accuracy knob. scan18: 1e-3 -> 1e-4 moves N_eff
-                            # 3.0332 -> 3.0320, matching the converged 3.0319 to 1e-4, at 36 -> 81 min.
-                            # The residual gap to 3.0349 is physics, not stepping.
+  rtol: 1e-4                 # runC is the one config whose pi controller actually binds (err rides at
+                            # ~0.7*tol through the coupled window), so rtol IS its accuracy knob.
+                            # scan18: 1e-3 -> 1e-4 moves N_eff by ~1e-3 and matches convergence to 1e-4.
 
 electron_particle:
  quadrature: hermgauss       # resolves the rho_e-3P_e=2m^2 eta_e sqrt(zeta) branch; laguerre is insufficient

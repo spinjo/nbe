@@ -51,6 +51,21 @@ def test_collision_npz_records_roundtrip(tmp_path):
     assert np.allclose(ana["p"], np.linspace(0.1, 50.0, 5))
 
 
+def test_collision_npz_prefix_separates_the_two_processes(tmp_path):
+    """2->2 and 2->3 export into the same paper/ directory, so the stem is what keeps them apart.
+    The 2->3 set carries no analytic curve (analytic.py is 2->2 only)."""
+    data = {1000: _curve(5, 1.0), 1000000: _curve(5, 2.0)}
+    paths = write_collision_npz(str(tmp_path), data, {}, prefix="beans_collision_2to3")
+    assert {p.rsplit("/", 1)[-1] for p in paths} == {
+        "beans_collision_2to3_n1000.npz",
+        "beans_collision_2to3_n1000000.npz",
+    }
+    # and the default stem is untouched, so paper/best_collision.py's 2->2 glob still matches
+    assert write_collision_npz(str(tmp_path), {1000: _curve(5, 1.0)}, {})[0].endswith(
+        "beans_collision_n1000.npz"
+    )
+
+
 def test_collision_grid_matches_best_baseline():
     """beans' collision grid must land element-wise on BEST's, so paper/best_collision.py never
     interpolates. Tolerance is 1 ulp: torch's 10**linspace and numpy's logspace differ there."""

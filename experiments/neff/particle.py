@@ -132,14 +132,25 @@ class EMParticle(EquilibriumParticle):
         return torch.func.vmap(self)(rho, y, *self.natgrad_constants(rho))
 
     def sample(self, nsamples: int):
-        # dummy nodes: the fit is at the moment level (rho_EM is y-independent), so q = 1 and every
-        # outer slot carries the same scalar equation. The electron's role as a collision PARTNER is
-        # unaffected -- the neutrino operator reads its f via get_f at the neutrino momenta, not here.
+        # dummy nodes for the OUTER fit surface only: the fit is at the moment level (rho_EM is
+        # y-independent), so q = 1 and every outer slot carries the same scalar equation. Collision
+        # partner draws go through sample_partner/partner_log_prob, which stay physical.
         y = self.rho.new_ones(self.rho.shape[0], nsamples)
         return y, torch.zeros_like(y)
 
     def get_log_prob(self, y: torch.Tensor):
         return torch.zeros_like(y)
+
+    # free-incoming-leg draws in bath.sample_phase_space need REAL electron momenta: route the
+    # partner surface past the moment-level dummies to the physical FD sampler. The parent sampler
+    # attaches its log_prob through the (here dummied) virtual get_log_prob, so recompute it
+    # non-virtually on the drawn momenta.
+    def sample_partner(self, nsamples: int):
+        y, _ = EquilibriumParticle.sample(self, nsamples)
+        return y, EquilibriumParticle.get_log_prob(self, y)
+
+    def partner_log_prob(self, y: torch.Tensor):
+        return EquilibriumParticle.get_log_prob(self, y)
 
     # sample()/get_log_prob are dummies (moment-level fit, q=1), so the energy-tilted outer surface must
     # be the identity too -- otherwise a number/energy g_measure would draw real electron momenta with a

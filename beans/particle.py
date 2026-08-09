@@ -123,6 +123,10 @@ class AbstractParticle(Module):
         # gradients, so any head qualifies; non-learnable / reference partners stay False, as does any
         # species whose fit target IS a moment (pinning it would be circular).
         self.supports_pins = False
+        # False on a species whose moments are NOT a physical energy/number content of the bath (a
+        # signed off-diagonal of a coupled matrix state: rho_total is the TRACE). Bath.get_hubble
+        # and the experiment-level conservation sums filter on it.
+        self.in_energy_budget = True
 
         assert g_measure in G_MEASURE_POWERS, (
             f"g_measure must be one of {tuple(G_MEASURE_POWERS)}, got {g_measure!r}"
@@ -267,6 +271,45 @@ class AbstractParticle(Module):
         # None (default) -> not stratifiable, iid fallback. Same override contract as
         # sample_outer/outer_log_prob above.
         return None
+
+    def sample_partner(self, nsamples: int):
+        # physical-momentum draw for a free incoming COLLISION leg (bath.sample_phase_space). Split
+        # from sample() so a species whose own outer fit uses a degenerate draw (e.g. a moment-level
+        # fit with dummy y) still provides real momenta as a collision partner.
+        return self.sample(nsamples)
+
+    def partner_log_prob(self, y: torch.Tensor):
+        # density companion of sample_partner (same split contract).
+        return self.get_log_prob(y)
+
+    # The four hooks below (plus in_energy_budget above) exist for a SIGNED matrix-component
+    # species; no shipped species overrides them, and every default here is the pre-hook behaviour
+    # bit-for-bit. They stay because beans/signed_particle.py -- parked, not deleted -- needs them.
+
+    def weight_quantity(self, g: torch.Tensor, y: torch.Tensor):
+        # POSITIVE quantity the Fisher-Rao weight w = 1/(q*.) is built from. Default: the fitted g
+        # itself (a pure passthrough -- byte-identical arithmetic). A species whose g is SIGNED
+        # returns its positive envelope instead, so every w = 1/(q*g) consumer (GN metric, solve
+        # loss, CFL length, moment rows) keeps a positive-definite metric.
+        return g
+
+    def limits_step(self) -> bool:
+        # Whether this species' local error / Fisher-Rao move may REJECT a step. False for a species
+        # quasi-statically slaved to the others: its step-to-step motion is the adiabatic projection
+        # onto an attractor, not a truncation error, so it does not shrink with dt and would veto
+        # every step (a state starting at exactly zero has relative move 1 by construction). The
+        # species it is slaved to still gate dt.
+        return True
+
+    def number_floor(self) -> float:
+        # Positive floor for the RELATIVE abundance meters (Picard n-convergence, per-step dn). 0 ->
+        # unchanged |n| normalization; a signed species whose n crosses zero returns its envelope
+        # abundance, else |dn|/|n| diverges and the shared n-conv exit becomes unreachable.
+        return 0.0
+
+    def energy_floor(self) -> float:
+        # number_floor's energy twin (telemetry-only).
+        return 0.0
 
     def _z_to_unit(self, z: torch.Tensor):
         # dispatch on self.unit_map; the dynamic kinds pad prepare()'s params to broadcast with z.
