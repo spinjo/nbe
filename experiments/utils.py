@@ -244,11 +244,9 @@ def madnis_pretrain(stepper, bath, cfg, *, logx0, condition0):
     std_before = _madnis_collision_std(bath, stepper, ys_fixed, int(pre.nsamples))
 
     curves = collections.defaultdict(list)  # metric -> per-iteration mean over terms
-    # gd+variance reports loss_pre == 1 identically (the c-resampled minibatch is a zero-variance
-    # estimator of its own loss), so the plateau must watch the pool concentration instead
-    plateau_key = (
-        "ess" if trainers[0].mode == "gd" and trainers[0].loss_name == "variance" else "loss_pre"
-    )
+    # the variance loss reports loss_pre == 1 identically (the c-resampled minibatch is a
+    # zero-variance estimator of its own loss), so the plateau must watch the pool concentration
+    plateau_key = "ess" if trainers[0].loss_name == "variance" else "loss_pre"
     history = collections.defaultdict(list)  # process -> plateau_key trajectory (plateau rule)
     t0 = time.time()
     used = 0
@@ -264,7 +262,7 @@ def madnis_pretrain(stepper, bath, cfg, *, logx0, condition0):
             live = [d for d in diags.values() if d is not None]
             if not live:
                 continue
-            for key in ("loss_pre", "ess", "step_scale", "diag_shift"):
+            for key in ("loss_pre", "ess", "step_scale"):
                 vals = [d[key] for d in live if d.get(key) is not None]
                 curves[key].append(sum(vals) / len(vals) if vals else float("nan"))
             for name, d in diags.items():
@@ -493,6 +491,10 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, condition
             trajectory.restore_nearest(logx, condition0)
         else:
             trajectory.snapshot(logx_new)
+            # the inner-MC budget split follows the COMMITTED sigma: fold this step's per-process
+            # variances in here, so every iterate and every retry of the NEXT step draws one frozen
+            # allocation (Bath._allocation_counts). A rolled-back attempt is simply overwritten.
+            stepper.bath.commit_allocation()
             # refresh the history carry only from a usable iterate: this step's g_n becomes the
             # next step's g_{n-1}, and the previous g_{n-1} shifts down to g_{n-2}.
             if last.get("solution_carry") is not None:

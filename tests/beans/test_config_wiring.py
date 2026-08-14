@@ -89,7 +89,8 @@ def test_collision_npz_dir_off_by_default_on_for_the_paper_config():
     assert collision3.exp_type == "best_2to3"  # what makes _eval_collision skip the 2->2 analytic
     assert collision3.evaluation.collision_npz_dir == "paper"
     assert collision3.evaluation.collision_npz_prefix == "beans_collision_2to3"
-    assert list(collision3.evaluation.nsamples_collision) == [1000, 10000, 1000000]
+    # TOTAL budgets: the 2->3 bath carries two processes, so these are 500/5000/500000 each
+    assert list(collision3.evaluation.nsamples_collision) == [2000, 20000, 2000000]
 
 
 def test_march_npz_dir_off_by_default_in_every_neff_config():
@@ -240,11 +241,14 @@ def test_condition_prior_selects_the_head():
     init_physics_pre), so width>0 must give exactly one condition channel."""
     from beans.conditioning import ConditionPrior, LogAxis
 
-    assert ConditionPrior(coupling=LogAxis(0.0)).dim == 0
+    assert (
+        ConditionPrior(coupling=None).dim == 0
+    )  # width 0 -> no axis, exactly as the experiment does
     assert ConditionPrior(coupling=LogAxis(1.0)).dim == 1
     cfg = _compose("best_2to2_rho", overrides=["exp_type=best_2to2"])
+    width = float(cfg.model.log_coupling_width)
     cfg.particle0.condition_dim = ConditionPrior(
-        coupling=LogAxis(float(cfg.model.log_coupling_width))
+        coupling=LogAxis(width) if width > 0.0 else None
     ).dim
     particle = instantiate(cfg.particle0)
     assert particle.condition_dim == 1

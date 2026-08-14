@@ -1,6 +1,7 @@
 import pytest
 import torch
 
+from beans.conditioning import ConditionPrior
 from beans.particle import LearnedParticle
 from beans.pretrain import (
     Z_DECADES,
@@ -118,7 +119,7 @@ def test_equilibrium_closure_targets_equilibrium_g_on_its_own_support():
     torch.manual_seed(0)
     particles = [_particle(), _particle(mass=1.0)]
     condition0 = torch.zeros(1, particles[0].condition_dim)
-    batch = equilibrium_pretrain_closure(particles, condition0, 64)()
+    batch = equilibrium_pretrain_closure(particles, condition0, 64, ConditionPrior())()
 
     assert len(batch) == 2
     for p, (condition, y, target, weights) in zip(particles, batch, strict=True):

@@ -64,7 +64,7 @@ def test_a_continuous_prior_falls_back_to_the_single_global_row():
     w = 1.0 / (q * g).clamp(min=p.eps)
 
     s = _stepper(p, MockBath(const=0.0), pins=dict(number=True, energy=True))
-    assert s.pins.strata(rs) is None  # a single control point is not a stratification
+    assert condition_groups(rs) is None  # a single control point is not a stratification
     tg = s.pins.targets(p, y, q, t)
     rows = s.pins.rows(p, y, q, w, tg)
     assert rows.shape == (Ns, 2)
@@ -90,7 +90,7 @@ def test_rows_are_disjoint_per_stratum_copies_of_the_base_rows():
     w = 1.0 / (q * g).clamp(min=p.eps)
     s = _stepper(p, MockBath(const=0.0), pins=dict(number=True, energy=True))
 
-    inv, n_groups = s.pins.strata(condition)
+    inv, n_groups = condition_groups(condition)
     assert n_groups == S
     tg = s.pins.targets(p, y, q, 1.05 * g, strata=(inv, n_groups))
     rows = s.pins.rows(p, y, q, w, tg, strata=(inv, n_groups))
@@ -117,7 +117,7 @@ def test_a_prior_average_pin_leaves_the_rho_dependent_error_untouched():
 
     s = _stepper(p, MockBath(const=0.0), pins=dict(number=True, energy=False))
     r_glob = s.pins.state(p, condition, y, q, s.pins.targets(p, y, q, t))[0]
-    strata = s.pins.strata(condition)
+    strata = condition_groups(condition)
     r_strat = s.pins.state(
         p, condition, y, q, s.pins.targets(p, y, q, t, strata=strata), strata=strata
     )[0]
@@ -149,7 +149,7 @@ def test_pin_solve_zeroes_every_per_stratum_residual():
         solver=GramEighSolver(rcond=1e-12, diag_shift=1e-8),  # Np >> Ns: the MLP-head regime
         pins=dict(number=True, energy=True),
     )
-    strata = s.pins.strata(condition)
+    strata = condition_groups(condition)
     before = float(
         s.pins.state(p, condition, y, q, s.pins.targets(p, y, q, t, strata=strata), strata=strata)[
             0
@@ -179,7 +179,7 @@ def test_residuals_are_normalized_per_stratum_not_globally():
     g = p.fit_quantity(condition, y).reshape(-1).detach()
 
     s = _stepper(p, MockBath(const=0.0), pins=dict(number=True, energy=False))
-    strata = s.pins.strata(condition)
+    strata = condition_groups(condition)
     t = 1.05 * g  # a uniform 5% ask: every stratum must report the SAME 5%, not 5%/S
     tg = s.pins.targets(p, y, q, t, strata=strata)
     r = s.pins.state(p, condition, y, q, tg, strata=strata)[0]
@@ -195,7 +195,7 @@ def test_pins_off_with_strata_is_not_a_crash(Ns=32, S=4):
     t = p.fit_quantity(condition, y).reshape(-1).detach()
 
     s = _stepper(p, MockBath(const=0.0), pins=dict(number=False, energy=False))
-    strata = s.pins.strata(condition)
+    strata = condition_groups(condition)
     tg = s.pins.targets(p, y, q, t, strata=strata)
     r, n, e, worst = s.pins.state(p, condition, y, q, tg, strata=strata)
     assert r.numel() == 0

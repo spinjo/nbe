@@ -50,6 +50,7 @@ class Phi4SingleExperiment(BaseExperiment):
             self.cfg.bath,
             particles=self.particles,
             madnis=self.cfg.collision.madnis,
+            allocation=self.cfg.collision.allocation,
         )
         # ODEStepper needs self.optimizer, so it is built in _march()
         self.trajectory = ParameterTrajectory(particle)
@@ -78,7 +79,9 @@ class Phi4SingleExperiment(BaseExperiment):
     def make_closure(self):
         # pretrain may use a smaller batch than the march (training.pretrain_batchsize)
         bs = self.cfg.training.pretrain_batchsize or self.cfg.training.batchsize
-        return equilibrium_pretrain_closure(self.particles, self.condition0, bs)
+        return equilibrium_pretrain_closure(
+            self.particles, self.condition0, bs, self.condition_prior
+        )
 
     @torch.no_grad()
     def validate(self, step):

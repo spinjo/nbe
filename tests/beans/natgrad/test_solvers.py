@@ -253,6 +253,29 @@ def test_damped_dof_tracks_diag_shift_where_rank_cannot(dense_op):
     assert strong.diagnostics()["dof"] == pytest.approx(weak.dof, rel=1e-9)
 
 
+def test_refilter_matches_fresh_factorize(dense_op):
+    """refilter(s1) == a fresh factorize at diag_shift=s1 (same applied inverse, same rank) for every
+    spectral solver; GradientSolver has no spectrum and raises."""
+    torch.manual_seed(12)
+    op = dense_op(torch.randn(6, 9))
+    r = torch.rand(6)
+    s0, s1 = 1e-5, 1e-3
+    for cls in (GramEighSolver, NaiveEighSolver, AssembledSVDSolver, TruncatedSVDSolver):
+        a = cls(rcond=None, diag_shift=s0)
+        torch.manual_seed(13)  # svd_lowrank draws random projections
+        a.factorize(op, r)
+        a.refilter(s1)
+        b = cls(rcond=None, diag_shift=s1)
+        torch.manual_seed(13)
+        b.factorize(op, r)
+        torch.testing.assert_close(a.apply_pinv(a.rhs), b.apply_pinv(b.rhs), rtol=1e-9, atol=1e-12)
+        assert a.rank == b.rank and a.diag_shift == s1
+    g = GradientSolver()
+    g.factorize(op, r)
+    with pytest.raises(NotImplementedError):
+        g.refilter(s1)
+
+
 @pytest.mark.parametrize("solver", _solvers())
 def test_release_drops_the_cached_factorization(solver, dense_op):
     """release() frees the device-resident cache but keeps the scalar diagnostics readable."""

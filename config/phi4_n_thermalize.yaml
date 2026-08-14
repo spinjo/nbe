@@ -13,3 +13,10 @@ model:
  coupling_mean: 15.0
  mP: 50
  temperature_std_rel: 0.2
+
+collision:
+ nsamples: 500            # TOTAL over the n = 2 elastic carriers per species (250 each), matching the
+                          # per-process budget phi4_n_base sets for its three
+
+evaluation:
+ nsamples: 1000           # likewise TOTAL over the two carriers (500 each)

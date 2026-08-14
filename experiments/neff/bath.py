@@ -609,47 +609,40 @@ class NeffMixing(NeffBathBase):
 
     @torch.no_grad()
     def _mixing_step_term(self, y1, nsamples, ip, accumulate, for_training=True):
-        """Bath.get_collision_step_term for a flavour diagonal: the same inner-MC machinery, but the
-        kappa integrand carries ALL NINE dampings (the closure needs the off-diagonal D_ab at these
-        nodes) and the deterministic oscillation source S_a is added to the step."""
+        """Bath.get_collision_step_term for a flavour diagonal: the same inner-MC draw and budget
+        split (Bath._draw_species), but the kappa integrand carries ALL NINE dampings (the closure
+        needs the off-diagonal D_ab at these nodes) and the deterministic oscillation source S_a is
+        added to the step."""
         y1 = y1.reshape(-1, 1)
         self._ensure_madnis(y1.device)
         p = self.particles[ip]
         E1 = p.get_energy(y1)
         H = self.get_hubble().reshape(-1, 1)
-        n_local = self._split_nsamples(nsamples)
+        denom = 2 * E1 * H
         for proc in self.process_list_by_particle[ip]:
             # deliverable row weight needs the step term's own 2*E1*H (see Bath.get_collision_step_term)
-            proc._train_denom = 2 * E1 * H
+            proc._train_denom = denom
 
-        def chunk():  # -> (net (Ns, N), kappa (Ns, 9, N)), both already divided by 2*E1*H
-            integrand, kappa = 0.0, 0.0
-            for proc in self.process_list_by_particle[ip]:
-                proc.collision_contribution(
-                    n_local, y1=y1, breakdown=False, with_kappa=True, for_training=for_training
-                )
-                integrand = integrand + proc.results["integrand"]
-                kappa = kappa + proc.results["integrand_kappa"]
-            denom = 2 * E1 * H
-            return integrand / denom, kappa / denom.unsqueeze(-1)
-
-        if accumulate == 1:
-            net_ch, kappa_ch = chunk()
-            c_over_h, std = self._reduce_mc(net_ch)
-            kappa_over_h = self._reduce_kappa(kappa_ch.mean(dim=-1))
-        else:
-            stats, kappas = None, []
-            for _ in range(accumulate):
-                net_ch, kappa_ch = chunk()
-                new_stats = self._chunk_stats(net_ch)
-                stats = new_stats if stats is None else self._combine_stats(stats, new_stats)
-                kappas.append(kappa_ch.mean(dim=-1))
-            c_over_h, std = self._reduce_mc_stats(*stats)
-            kappa_over_h = self._reduce_kappa(torch.stack(kappas).mean(dim=0))
+        # net (Ns, N) and kappa (Ns, 9, N) -- the kappa grid carries the flavour axis, hence its own
+        # divisor. Budget split and per-process reduction are the base Bath's (see _draw_species).
+        totals, per_proc, kappa_over_h, counts = self._draw_species(
+            ip,
+            y1,
+            nsamples,
+            accumulate,
+            ("integrand",),
+            lambda raw: raw / denom,
+            for_training=for_training,
+            with_kappa=True,
+            kappa_scale=lambda raw: raw / denom.unsqueeze(-1),
+        )
+        c_over_h, std = totals[0]
 
         y = y1.squeeze(-1)
         y2 = y**2
         weight = tilt_weight(y2, E1.reshape(-1).clamp(min=self.tiny), p.g_power)
+        if for_training:
+            self._observe_allocation(ip, per_proc, counts, accumulate, y1, weight)
         slots = self.closure.index_of(ip)
         i = self.closure.species_index(ip)
         D = kappa_over_h.clamp(min=0.0)  # (Ns, 9), all nine component dampings

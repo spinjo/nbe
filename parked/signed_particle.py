@@ -103,7 +103,7 @@ class SignedLearnedParticle(LearnedParticle):
     def _raw_to_conc(raw, src):
         # GammaMixture._unpack_params' conc map, applied to a raw channel of ANY length (the deduped
         # table is shorter than the donor's, so _unpack_params itself cannot be reused here)
-        arg = F.softplus(src.conc_std * raw.clamp(max=20.0))
+        arg = F.softplus(src.conc_std * raw.clamp(max=GammaMixture.MAX_RAW))
         conc = 1.0 + arg * (src.conc_mean - 1.0) / math.log(2.0)
         return conc.clamp(min=src._conc_min, max=src._conc_max)
 
@@ -136,7 +136,7 @@ class SignedLearnedParticle(LearnedParticle):
         src = donor.generator.generator
         raw = donor.net.generator_params.detach().reshape(-1, 3).clone()
         _, conc, rate = src._unpack_params(raw.reshape(-1))
-        weights = torch.log_softmax(raw[:, 0].clamp(max=20.0), dim=0).exp()
+        weights = torch.log_softmax(raw[:, 0].clamp(max=GammaMixture.MAX_RAW), dim=0).exp()
 
         keep = []
         for i in range(raw.shape[0]):
@@ -209,7 +209,7 @@ class SignedLearnedParticle(LearnedParticle):
     def _mixture_params(self, weights: torch.Tensor):
         # (B, n_dict) NON-NEGATIVE weights -> the (B, 3*n_dict) raw mixture buffer whose unpacked
         # shapes are the frozen dictionary and whose logits are log(weights). log(0) -> -inf is the
-        # correct zero-weight branch (GammaMixture.polynomial_tilt relies on the same).
+        # correct zero-weight branch (RelativeKineticEnergyGenerator.tilt_energy relies on the same).
         logits = weights.clamp(min=0.0).log()
         raw = self._dict_raw.expand(*weights.shape[:-1], self.n_dict, 2)
         return torch.cat([logits.unsqueeze(-1), raw], dim=-1).reshape(*weights.shape[:-1], -1)

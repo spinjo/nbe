@@ -236,12 +236,6 @@ class Pins:
 
     # --- rows, targets, residual --------------------------------------------------------------
 
-    @staticmethod
-    def strata(condition):
-        """(inverse indices, n_groups) under a DISCRETE condition prior, else None (one global row).
-        The rows are linear, so one row per stratum stays unbiased -- unlike the flux, a ratio."""
-        return condition_groups(condition)
-
     @torch.no_grad()
     def targets(self, p, y, q, t, strata=None):
         """The species' PinTargets from the step's target g, or None without leverage."""
@@ -341,7 +335,8 @@ class Pins:
         matching `solve`. The optimizer binds each one and returns a shape step exactly free of the
         pinned moments, leaving (n, <E>) to `solve`. Targets are built whenever the species has a
         channel at all -- they also key the pins-off gn checkpoint."""
-        self._strata = self.strata(condition_s)
+        # the rows are linear, so one row per stratum stays unbiased -- unlike the flux, a ratio
+        self._strata = condition_groups(condition_s)
         self._channels, self._targets = [], []
         for j, p in enumerate(self.particles):
             y, q, w = ys[j].reshape(-1), qs_list[j], weights_list[j]

@@ -32,8 +32,9 @@ electron_particle:
  num_quad: 64
 
 collision:
- nsamples: 256               # neutrino is frozen for the whole march (coupling off, processes=self conserves
-                            # rho_nu); N_eff meter depends only on the noise-free T_EM solve, so this is nsamples-independent
+ nsamples: 768               # neutrino is frozen for the whole march (coupling off, processes=self conserves
+                            # rho_nu); N_eff meter depends only on the noise-free T_EM solve, so this is
+                            # nsamples-independent. TOTAL over the three self carriers (256 each).
 
 em_closure:
  enabled: true            # null check: Q_fitted-Q ~ 0

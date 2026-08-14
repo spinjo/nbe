@@ -232,8 +232,8 @@ def test_migrate_legacy_generator_params_round_trip():
     torch.testing.assert_close(conc_mig, conc_new, rtol=0, atol=1e-12)
     torch.testing.assert_close(rate_mig, rate_new, rtol=0, atol=1e-12)
 
-    corr_new = float(p.generator.log_norm(new_params)) - math.log(inner.n_dist)
-    corr_mig = float(p.generator.log_norm(migrated)) - math.log(inner.n_dist)
+    corr_new = float(inner.log_norm(new_params)) - math.log(inner.n_dist)
+    corr_mig = float(inner.log_norm(migrated)) - math.log(inner.n_dist)
     assert abs(corr_new) < 1e-9  # fresh init -> corr 0
     assert abs(corr_mig - c) < 1e-9  # migration reproduces the old eta_bare exactly
 

@@ -6,6 +6,7 @@ beans/bath.py::CollisionTerm) carries BEST's rate factor instead."""
 import torch
 
 from beans.bath import CollisionTerm
+from beans.conditioning import ConditionPrior
 
 
 class BestCollisionTerm(CollisionTerm):
@@ -19,11 +20,11 @@ class BestCollisionTerm(CollisionTerm):
         self.coupling = coupling
         # makes |M|^2 = coupling^2 * the coupling axis's factor per-row; read off the LIVE prepared
         # particle, so a row's coupling and its f are the same physical point by construction
-        self.condition_prior = condition_prior
+        self.condition_prior = condition_prior or ConditionPrior()
 
     def coupling_sq(self):
         """coupling^2 per outer row: a float without a coupling axis, else a (B, 1) column."""
-        if self.condition_prior is None or "coupling" not in self.condition_prior:
+        if "coupling" not in self.condition_prior:
             return self.coupling**2
         factor = self.condition_prior.value("coupling", self.particles[0].condition)
         return self.coupling**2 * factor.reshape(-1, 1)

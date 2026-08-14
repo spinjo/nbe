@@ -19,8 +19,16 @@ bath:
  mass0: ${model.mass0}
 
 collision:
- nsamples: 2000           # the 9-dim 2->3 MC is noisier than 2->2 (BEST uses neval=1e7 vs 1e6)
- accumulate_nsamples: 3   # effective 6000 inner samples: cuts the Picard-non-contractive stalls
+ nsamples: 4000           # the 9-dim 2->3 MC is noisier than 2->2 (BEST uses neval=1e7 vs 1e6). TOTAL
+                          # over the two processes (C2, C3), i.e. 2000 each at the uniform split
+ accumulate_nsamples: 3   # effective 6000 inner samples per process: cuts the Picard-non-contractive stalls
+ madnis:
+  pretrain:
+   nsamples: 500          # total over the two processes, matching the 250-per-process default
+
+evaluation:
+ nsamples: 4000           # likewise TOTAL over the two processes (best_2to2's 2000 each) for the
+                          # xdependence walk
 
 # H=0 static box: batchsize lowered for the heavier 5-leg 3-body collision (4x costlier per outer point than 2->2);
 # the seed-fragile leak fix was diagnosed on elastic 2->2, not here.

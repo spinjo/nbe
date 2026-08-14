@@ -49,10 +49,11 @@ def _term(prior, particle, coupling=2.0):
 
 
 def test_amplitude_is_the_plain_scalar_without_a_prior():
-    """Disabled (or absent) prior -> exactly the historic constant coupling^2, no per-row tensor."""
+    """Absent prior, or one whose axis was switched off at the config surface -> exactly the historic
+    constant coupling^2, no per-row tensor."""
     p = _particle(0)
     p.prepare(torch.zeros(3, 0))
-    for prior in (None, ConditionPrior(coupling=LogAxis(0.0))):
+    for prior in (None, ConditionPrior(), ConditionPrior(coupling=None)):
         term = _term(prior, p)
         assert term.coupling_sq() == pytest.approx(4.0)
         amp, _ = term.get_amplitude(torch.ones(3, 5, 2, 4))

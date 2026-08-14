@@ -1,14 +1,16 @@
-"""FlowMirror: the plain-torch mirror of a madspace Flow's inverse pass (beans/natgrad/flow_mirror.py).
+"""Rot guard for parked/madnis_natgrad.py's FlowMirror -- the plain-torch mirror of a madspace
+Flow's inverse pass. Nothing in the production path imports it; this is what keeps it usable if the
+natural-gradient flow trainer is ever brought back.
 
 Two contracts. (1) VALUES must match madspace exactly -- that is what makes the mirror a legitimate
 stand-in, and `check_against` enforces it at every flow build. (2) GRADIENTS are pinned against
-madspace only at input_dim=2: madspace's multi-threaded CPU backward drops grad contributions at
-locals with several consumers (MADNIS_NATGRAD_PLAN.md section 7.3; the CUDA and single-threaded CPU
-backwards are correct), which corrupts the D>=3 inverse direction here in the CPU suite. D=2
-escapes only because its schedule happens to order the contributions safely, so this pin is a
-convenient reference, not a madspace correctness statement; the mirror's gradients are trusted
-because torch autograd differentiates the value-exact graph (FD-verified, and the CUDA backward
-independently agrees at D=2..14).
+madspace only at input_dim=2: madspace 0.1.2's multi-threaded CPU backward drops grad contributions
+at locals with several consumers (MADNIS_NATGRAD_PLAN.md section 7.3; the CUDA and single-threaded
+CPU backwards are correct), which corrupts the D>=3 inverse direction here. D=2 escapes only
+because its schedule happens to order the contributions safely, so this pin is a convenient
+reference, not a madspace correctness statement; the mirror's gradients are trusted because torch
+autograd differentiates the value-exact graph (FD-verified, and the CUDA backward independently
+agrees at D=2..14).
 """
 
 import os
@@ -21,7 +23,7 @@ import torch
 from madspace import Flow, default_context
 from madspace.torch import FunctionModule
 
-from beans.natgrad.flow_mirror import FlowMirror
+from parked.madnis_natgrad import FlowMirror
 
 _PREFIX = iter(f"tm{i}_" for i in range(1000))  # a Context rejects two Flows sharing a prefix
 
@@ -63,7 +65,7 @@ def _flow(input_dim, bin_count=10, hidden=16, layers=3, scale=0.3, condition_dim
         (8, 10, 3, 3),  # ... and several (y1 + a multi-column condition)
     ],
 )
-def test_flow_mirror_matches_madspace_values(input_dim, bin_count, layers, condition_dim):
+def test_mirror_matches_madspace_values(input_dim, bin_count, layers, condition_dim):
     module, mirror = _flow(
         input_dim, bin_count=bin_count, layers=layers, condition_dim=condition_dim
     )
@@ -77,7 +79,7 @@ def test_flow_mirror_matches_madspace_values(input_dim, bin_count, layers, condi
     torch.testing.assert_close(log_det, det_ref.log(), rtol=1e-11, atol=1e-11)
 
 
-def test_flow_mirror_matches_madspace_outside_the_unit_interval():
+def test_mirror_matches_madspace_outside_the_unit_interval():
     """The spline's identity branch (v < 0 or v > 1) is a separate code path in both graphs, and
     `torch.rand` alone never reaches it -- `check_against` therefore feeds out-of-range rows too."""
     module, mirror = _flow(4, bin_count=5, layers=2)
@@ -97,7 +99,7 @@ def test_flow_mirror_matches_madspace_outside_the_unit_interval():
 
 
 @pytest.mark.parametrize("condition_dim", [0, 2])
-def test_flow_mirror_gradients_match_madspace_single_block(condition_dim):
+def test_mirror_gradients_match_madspace_single_block(condition_dim):
     """input_dim=2: the one case where madspace's CPU backward is (schedule-luckily) correct."""
     module, mirror = _flow(2, bin_count=4, hidden=8, layers=2, condition_dim=condition_dim)
     torch.manual_seed(1)
@@ -116,7 +118,7 @@ def test_flow_mirror_gradients_match_madspace_single_block(condition_dim):
         torch.testing.assert_close(g, params[n].grad, rtol=1e-9, atol=1e-9, msg=f"{n} gradient")
 
 
-def test_flow_mirror_check_against_raises_on_madspace_drift():
+def test_mirror_check_against_raises_on_madspace_drift():
     module, mirror = _flow(4, bin_count=5, layers=2)
     mirror.check_against(module)  # the build-time guard passes on a matching mirror
 
@@ -134,7 +136,7 @@ _CUDA_CHECK_SCRIPT = """
 import torch
 from madspace import Flow, default_cuda_context
 from madspace.torch import FunctionModule
-from beans.natgrad.flow_mirror import FlowMirror
+from parked.madnis_natgrad import FlowMirror
 
 torch.set_default_dtype(torch.float64)
 torch.set_default_device(torch.device("cuda"))
@@ -150,7 +152,7 @@ print("CHECK_AGAINST_OK")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the free/clone race is CUDA-only")
-def test_flow_mirror_check_against_survives_on_cuda():
+def test_mirror_check_against_survives_on_cuda():
     """The build-time guard must hold its madspace outputs until the copies of them have landed
     (_own_madspace); releasing them first reads freed storage. Out of process on purpose: that
     error is an illegal access, which poisons the CUDA context for the whole process, so in-process
@@ -166,12 +168,12 @@ def test_flow_mirror_check_against_survives_on_cuda():
     assert "CHECK_AGAINST_OK" in r.stdout, r.stderr[-2000:]
 
 
-def test_flow_mirror_rejects_inverted_spline():
+def test_mirror_rejects_inverted_spline():
     with pytest.raises(NotImplementedError):
         FlowMirror(4, 10, 3, prefix="x_", invert_spline=True)
 
 
-def test_flow_mirror_rejects_condition_mismatch():
+def test_mirror_rejects_condition_mismatch():
     """A missing (or unexpected) condition would silently evaluate a DIFFERENT density."""
     _, cond_mirror = _flow(4, bin_count=5, layers=2, condition_dim=2)
     _, plain_mirror = _flow(4, bin_count=5, layers=2)

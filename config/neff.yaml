@@ -79,7 +79,9 @@ evolution:
   err_floor: 1e-3          # floor the control signal: kills frozen-tail dt whiplash on sub-tol noise
 
 collision:
- nsamples: 1000
+ nsamples: 3000            # TOTAL over the three processes=self carriers (self, cross, fcann), i.e. 1000
+                           # each at the uniform split. A child with a different `processes` set has a
+                           # different count and overrides this (neff_runC: all=5, neff_mixing: 4).
 
 em_closure:
  enabled: false         # debug: accumulate the W/Q energy-balance closure integrals (Runs B/C)
@@ -92,7 +94,7 @@ particles:
 
 evaluation:
  grid_size: 1000
- nsamples: 2000
+ nsamples: 6000           # likewise TOTAL over the three processes=self carriers (2000 each)
  num_masses: 1            # control points of a CONDITIONAL march (neff_iia with model.bsm.log_mass_width
                           # > 0): the m_phi grid the endpoint curves are reported on and the pretrain
                           # gate takes its worst point over. Keep it odd so the grids contain the

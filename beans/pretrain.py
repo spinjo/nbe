@@ -43,12 +43,12 @@ def fisher_rao_weights(log_q, target, rel_floor=TARGET_REL_FLOOR):
     return w / w.mean()
 
 
-def pretrain_condition(particle, condition0, batchsize, condition_prior=None):
+def pretrain_condition(particle, condition0, batchsize, condition_prior):
     """(batchsize, condition_dim) control points for one pretrain batch, `particle` prepared there.
 
-    No prior -> condition0 alone, prepared at B=1 and broadcast by natgrad_constants; a prior with
+    No axes -> condition0 alone, prepared at B=1 and broadcast by natgrad_constants; a prior with
     axes gives every row its own control point, fitting the boundary condition across all of it."""
-    if condition_prior is None or not condition_prior.enabled:
+    if not condition_prior.dim:
         particle.prepare(condition0)
         return condition0.expand(batchsize, -1)
     condition = condition_prior.sample(batchsize, device=condition0.device, dtype=condition0.dtype)
@@ -56,7 +56,7 @@ def pretrain_condition(particle, condition0, batchsize, condition_prior=None):
     return condition
 
 
-def pretrain_batch(particle, condition0, batchsize, target_fn, condition_prior=None):
+def pretrain_batch(particle, condition0, batchsize, target_fn, condition_prior):
     """One (condition, y, target, weights) fit batch for `particle`: prepare, self-draw, evaluate
     the target on that support, weight it Fisher-Rao. `target_fn` maps (Ns,) y -> the target in the particle's
     own fit_quantity units."""
@@ -66,7 +66,7 @@ def pretrain_batch(particle, condition0, batchsize, target_fn, condition_prior=N
     return condition, y, target, fisher_rao_weights(log_q, target)
 
 
-def equilibrium_pretrain_closure(particles, condition0, batchsize, condition_prior=None):
+def equilibrium_pretrain_closure(particles, condition0, batchsize, condition_prior):
     """Zero-arg closure -> per-particle [(condition, y, equilibrium_g(y), w)] for optimizer.step."""
 
     def closure():

@@ -13,7 +13,7 @@ def test_prior_without_axes_is_inert():
     """The unconditional path must cost nothing and change nothing: no condition channel, an empty
     (n, 0) draw, a single-row grid, and -- decisively for run reproducibility -- no RNG use."""
     prior = ConditionPrior()
-    assert prior.dim == 0 and prior.enabled is False
+    assert prior.dim == 0
     assert prior.sample(7).shape == (7, 0)
     assert prior.zeros().shape == (1, 0)
     assert prior.eval_grid(5).shape == (1, 0)  # a single control point: condition0
@@ -22,16 +22,19 @@ def test_prior_without_axes_is_inert():
     assert torch.equal(state, torch.random.get_rng_state())
 
 
-def test_a_degenerate_axis_is_dropped_at_construction():
-    """width=0 turns the whole axis off at the config surface, so no branch downstream has to ask."""
-    prior = ConditionPrior(coupling=LogAxis(0.0, support=5), missing=None)
+def test_a_none_axis_is_dropped_at_construction():
+    """One way to turn an axis off, so no branch downstream has to ask -- and a degenerate LogAxis is
+    a loud error rather than a silent drop."""
+    prior = ConditionPrior(coupling=None, mass=None)
     assert prior.dim == 0 and "coupling" not in prior
     assert prior.sample(7).shape == (7, 0)
+    with pytest.raises(AssertionError, match="half-width in decades"):
+        LogAxis(0.0)
 
 
 def test_log_axis_spans_the_configured_decades():
     prior = ConditionPrior(mass=LogAxis(1.5))
-    assert prior.dim == 1 and prior.enabled is True and "mass" in prior
+    assert prior.dim == 1 and "mass" in prior
     c = prior.sample(20_000)
     assert c.shape == (20_000, 1)
     assert float(c.min()) >= -1.0 and float(c.max()) <= 1.0
@@ -115,7 +118,7 @@ def test_axes_are_sampled_independently_and_read_by_name():
     keeps a value() call off the wrong column (the em2d r-label bug)."""
     torch.manual_seed(0)
     prior = ConditionPrior(mass=LogAxis(0.5, support=5), r=LinearAxis(2.01, 2.7))
-    assert prior.dim == 2 and prior.enabled is True
+    assert prior.dim == 2
     c = prior.sample(1000)
     assert c.shape == (1000, 2)
     vals, counts = torch.unique(c[:, 0], return_counts=True)

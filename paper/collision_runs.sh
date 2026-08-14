@@ -54,12 +54,14 @@ venv/bin/python scripts/madnis_sigma_driver.py --config-name best_2to2 --arm gd 
   evaluation.collision_npz_prefix=beans_collision_madnis \
   collision.nsamples=500 collision.madnis.training.init_seed=0
 
+# the 2->3 budgets are TOTALS over its two processes (collision.nsamples is split across them), so
+# both numbers are twice the 2->2 leg's to draw the same 1e6 per process in the same 500-sized chunks
 venv/bin/python scripts/madnis_sigma_driver.py --config-name best_2to3 --arm gd --seed 0 \
-  --paper-nsamples 1000000 --paper-dir "$MADDIR" --override \
+  --paper-nsamples 2000000 --paper-dir "$MADDIR" --override \
   evaluation.collision_npz_prefix=beans_collision_2to3_madnis \
-  collision.nsamples=500 collision.madnis.training.init_seed=0
+  collision.nsamples=1000 collision.madnis.training.init_seed=0
 
-cp "$MADDIR"/beans_collision_madnis_n1000000.npz "$MADDIR"/beans_collision_2to3_madnis_n1000000.npz paper/
+cp "$MADDIR"/beans_collision_madnis_n1000000.npz "$MADDIR"/beans_collision_2to3_madnis_n2000000.npz paper/
 rm -rf "$MADDIR"
 
 venv/bin/python paper/best_collision.py

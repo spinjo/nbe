@@ -202,7 +202,7 @@ def test_degenerate_flavours_give_no_source():
 # --- T-V8c2: the BOOKS -----------------------------------------------------------------------------
 
 
-def _books(bath, y, eps, nsamples=8):
+def _books(bath, y, eps, nsamples=32):  # TOTAL over the 4 mixing carriers, i.e. 8 each
     """Run one imposed-lag step through both books.
 
     Returns the sector's COMMITTED flux, the flux the EM sink is DEBITED, the exchange's own energy
@@ -350,6 +350,6 @@ def test_diagnostic_eval_restores_the_new_caches():
     _books(bath, y, 0.0)
     saved = (dict(bath._osc_flux), dict(bath._coll_flux))
     with bath.diagnostic_eval():
-        bath.get_collision_step_term(y, nsamples=8, ip=NU_E)
+        bath.get_collision_step_term(y, nsamples=32, ip=NU_E)
         bath.set_committed_step_term(NU_E, y, bath._osc_step[NU_E] * 0.0 + 1.0)
     assert bath._osc_flux == saved[0] and bath._coll_flux == saved[1]

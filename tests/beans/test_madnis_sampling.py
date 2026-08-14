@@ -31,20 +31,6 @@ MADNIS_CFG = OmegaConf.create(
             train_fraction=0.01,
             init_seed=None,
             march_updates=True,
-            line_search=True,
-            max_backtracks=5,
-            holdout_frac=0.25,
-            accept_margin_sem=1.0,
-            trust_region_c=1e-2,
-            lm=dict(
-                enabled=True,
-                raise_factor=10.0,
-                decay_factor=2.0,
-                diag_shift_min=1e-8,
-                diag_shift_max=1e-1,
-                max_retries=2,
-            ),
-            solver=dict(name="gram", diag_shift=1e-5, rcond=None, k=None, power_iterations=2),
         ),
     )
 )
@@ -331,7 +317,7 @@ def test_score_matches_log_q_sample():
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     p = _learned_particle(mass=1.0, is_boson=True)
-    train = OmegaConf.merge(MADNIS_CFG.training, {"mode": "natgrad", "lr": 1.0})
+    train = OmegaConf.merge(MADNIS_CFG.training, {"mode": "gd"})
     bath = _MadnisMockBath(
         [p], (0, 0), (0, 0, 0), madnis=OmegaConf.merge(MADNIS_CFG, {"training": train})
     )
@@ -392,7 +378,7 @@ def test_automatic_condition_set_follows_the_march():
 def test_forced_conditions_builds_an_unconditional_flow():
     with forced_conditions([]):
         proc = _cond_proc(torch.zeros(4, 0))
-    assert proc._flow_cond.dim == 0 and proc._flow_mirror.condition_dim == 0
+    assert proc._flow_cond.dim == 0
     assert automatic_names(proc) == ["y1"]  # the override is scoped to the block
 
 

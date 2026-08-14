@@ -46,6 +46,14 @@ model:
 # the Run C window, restated rather than inherited (neff.yaml's [-2, 0] is a DEBUG window that
 # crosses neither decoupling nor annihilation; inheriting neff_runC would also pull its electron
 # quadrature and em_closure). Kept in sync with config/neff_runC.yaml.
+collision:
+ nsamples: 4000            # TOTAL over the four mixing carriers per flavour diagonal (MixingNuSelf,
+                           # MixingNuPair, MixingNuElectron, MixingNuAnnihilation), i.e. neff.yaml's
+                           # 1000 each at the uniform split
+
+evaluation:
+ nsamples: 8000            # likewise TOTAL over the four carriers (2000 each)
+
 evolution:
  logx_min: -4.605           # x0 = 1e-2, as 2012.02726 / FortEPiaNO
  logx_max: 5.0              # x ~ 148; T_EM/T0 asymptotic by logx~4.4

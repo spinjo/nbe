@@ -1,8 +1,8 @@
 """The prior over a network's condition input: named axes, their sampling, and their eval grids.
 
-Every axis is a prior on a latent ``c in [-1, 1]`` plus a map from that latent to a physical value;
+An axis is a prior on a latent ``c in [-1, 1]`` plus the map from that latent to a physical value;
 [ConditionPrior] is the only container, holding zero or more of them in order, one tensor column
-each. A run with no axes is the unconditional path and costs nothing.
+each. No axes is the unconditional path and costs nothing.
 """
 
 from __future__ import annotations
@@ -13,43 +13,35 @@ import torch
 
 
 class Axis:
-    """One condition channel: a prior on the latent c in [-1, 1] plus the map to a physical value.
+    """One condition channel; subclass for a new prior (`value` is the physical map, `sample`/`grid`
+    the latent law).
 
-    `support` > 0 makes the prior DISCRETE on that many eval-grid points: sample() deals rows to the
-    points in balanced counts, so every point is a stratum with ~n/S rows. Per-point ratio
-    estimators (the nu->EM flux) are then unbiased with zero basis-truncation error, and every
-    per-control-point meter reads at an actually-sampled point.
+    `support` > 0 makes the axis DISCRETE on that many eval points: sample() deals rows to them in
+    balanced counts, so every point is a stratum of ~n/S rows. Per-point ratio estimators (the
+    nu->EM flux) are then unbiased, and every per-control-point meter reads at a sampled point."""
 
-    A new prior is a subclass: `value` is the physical map, `sample`/`grid` the latent law."""
-
-    interior = False  # eval-grid spacing; see grid()
+    interior = False  # this axis's own eval-grid spacing; see grid()
 
     def __init__(self, support: int = 0):
         self.support = int(support or 0)
         assert self.support >= 0, "support is a point count, so >= 0"
 
-    @property
-    def enabled(self) -> bool:
-        """False -> [ConditionPrior] drops the axis, so a degenerate knob needs no special case."""
-        return True
-
     def sample(self, n, *, device=None, dtype=None):
-        """(n, 1) latent: iid U(-1, 1), or -- with support > 0 -- a balanced shuffled deal onto the
-        eval grid, so rows coincide EXACTLY and can be pooled (the flux needs several per)."""
+        """(n, 1) latent: iid U(-1, 1), or -- discrete -- a balanced shuffled deal onto the eval
+        grid, so rows coincide EXACTLY and can be pooled (the flux needs several per point)."""
         if self.support:
-            g = self.grid(self.support, device=device, dtype=dtype)
+            g = self.grid(self.support, self.interior, device=device, dtype=dtype)
             idx = (torch.arange(n, device=device) % self.support)[torch.randperm(n, device=device)]
             return g[idx]
         return 2.0 * torch.rand(n, 1, device=device, dtype=dtype) - 1.0
 
-    def grid(self, n, *, full=False, device=None, dtype=None):
-        """(n, 1) latent grid. `interior` spaces the points strictly inside (-1, 1) -- a uniform
-        draw supports the endpoints half as well as an interior point, so the fit is worst there --
-        and `full` overrides back to the endpoint-inclusive span. Odd n keeps c = 0."""
+    def grid(self, n, interior=False, *, device=None, dtype=None):
+        """(n, 1) evenly spaced latent grid; `interior` keeps it strictly inside (-1, 1), where a
+        uniform draw supports the points best. Odd n keeps c = 0 either way."""
         n = max(int(n), 1)
         if n == 1:
             return torch.zeros(1, 1, device=device, dtype=dtype)
-        edge = 2.0 / (n + 1) if self.interior and not full else 0.0
+        edge = 2.0 / (n + 1) if interior else 0.0
         return torch.linspace(-1.0 + edge, 1.0 - edge, n, device=device, dtype=dtype).unsqueeze(-1)
 
     def value(self, c):
@@ -58,22 +50,17 @@ class Axis:
 
 
 class LogAxis(Axis):
-    """Log-uniform prior on a multiplicative factor 10**(width*c).
+    """Log-uniform prior on a multiplicative factor 10**(width*c). `width` is a half-width in decades
+    OF THE FACTOR ITSELF: a coupling^2 in experiments/best, a mass in experiments/neff scenario iia."""
 
-    `width` is a half-width in decades OF THE FACTOR ITSELF, whatever it multiplies: a coupling
-    strength (for a flat |M|^2 = g^2 that is g^2, not g) in experiments/best, a particle MASS in
-    experiments/neff's scenario iia. width=0 disables the axis."""
-
-    interior = True  # a reported curve at the prior's edge measures the edge, not the interior
+    interior = True  # a curve reported at the prior's edge measures the edge, not the interior
 
     def __init__(self, width: float, support: int = 0):
         super().__init__(support)
         self.width = float(width)
-        assert self.width >= 0.0, "log-prior width is a half-width in decades, so >= 0"
-
-    @property
-    def enabled(self) -> bool:
-        return self.width > 0.0
+        assert self.width > 0.0, (
+            "log-prior width is a half-width in decades; pass no axis to disable"
+        )
 
     def value(self, c):
         return 10.0 ** (self.width * c)
@@ -82,9 +69,8 @@ class LogAxis(Axis):
 class LinearAxis(Axis):
     """Uniform prior on a LINEAR coordinate v = mid + half*c, v in [lo, hi].
 
-    The sibling of [LogAxis] for an axis whose physical range is narrow enough that a log scale buys
-    nothing (e.g. the A' mass ratio r in experiments/neff scenario iia). Its eval anchors typically
-    sit AT the bounds, so it keeps the endpoint-inclusive grid."""
+    [LogAxis]'s sibling for a range too narrow for a log scale (the A' mass ratio r in
+    experiments/neff scenario iia). Its eval anchors sit AT the bounds, so it keeps the endpoints."""
 
     def __init__(self, lo: float, hi: float, support: int = 0):
         super().__init__(support)
@@ -102,13 +88,11 @@ class LinearAxis(Axis):
 class ConditionPrior:
     """The prior over a network's condition input: ordered NAMED axes, one tensor column each.
 
-    No axes -> the unconditional path: an (n, 0) sample with NO RNG draw and a single-row grid, so
-    every unconditional run keeps its single-control-point behaviour. Axes that report themselves
-    disabled (a width-0 [LogAxis]) are dropped at construction, so a knob turned off at the config
-    surface needs no downstream branch."""
+    A `None` axis is dropped, so a knob turned off at the config surface needs no downstream branch.
+    No axes -> the unconditional path: an (n, 0) sample with NO RNG draw and a single-row grid."""
 
     def __init__(self, **axes):
-        self.axes = {k: a for k, a in axes.items() if a is not None and a.enabled}
+        self.axes = {k: a for k, a in axes.items() if a is not None}
         self._col = {k: i for i, k in enumerate(self.axes)}
 
     def __contains__(self, name) -> bool:
@@ -117,10 +101,6 @@ class ConditionPrior:
     @property
     def dim(self) -> int:
         return len(self.axes)
-
-    @property
-    def enabled(self) -> bool:
-        return bool(self.axes)
 
     @property
     def support(self) -> int:
@@ -134,8 +114,7 @@ class ConditionPrior:
         return torch.zeros(n, self.dim, device=device, dtype=dtype)
 
     def sample(self, n, *, device=None, dtype=None):
-        """(n, dim) latent, every axis drawn independently (a discrete axis keeps its balanced deal,
-        a continuous one stays iid)."""
+        """(n, dim) latent, every axis drawn independently."""
         cols = [a.sample(n, device=device, dtype=dtype) for a in self.axes.values()]
         return torch.cat(cols, dim=-1) if cols else torch.zeros(n, 0, device=device, dtype=dtype)
 
@@ -145,26 +124,27 @@ class ConditionPrior:
         return self.axes[name].value(condition[..., self._col[name]])
 
     def eval_grid(self, counts, *, device=None, dtype=None):
-        """(prod(counts), dim) product grid to report on; axis 0 varies SLOWEST, so the rows come in
-        axis-0 blocks. `counts` is an int for every axis, or a dict keyed by axis name (extra keys
-        are ignored, so one dict serves a prior whether or not it carries the axis)."""
-        return self._grid(counts, [False] * self.dim, device, dtype)
+        """(prod(counts), dim) product grid to report on, axis 0 varying SLOWEST. `counts` is an int
+        for every axis or a dict keyed by axis name (extra keys ignored, so one dict serves a prior
+        whether or not it carries the axis). Each axis contributes its own eval spacing."""
+        return self._grid(counts, [a.interior for a in self.axes.values()], device, dtype)
 
     def gate_grid(self, counts, *, device=None, dtype=None):
-        """The pretrain gate's grid: the eval points on a DISCRETE axis (the march never draws any
-        other), the endpoint-inclusive span on a continuous one (the gate rejects on the worst
-        point, and a uniform draw supports the bounds least)."""
-        return self._grid(counts, [not a.support for a in self.axes.values()], device, dtype)
+        """The pretrain gate's grid: the eval points on a DISCRETE axis (the march draws no other),
+        the endpoint-inclusive span on a continuous one (the gate rejects on the worst point, and a
+        uniform draw supports the bounds least)."""
+        interior = [a.interior and bool(a.support) for a in self.axes.values()]
+        return self._grid(counts, interior, device, dtype)
 
-    def _grid(self, counts, full, device, dtype):
+    def _grid(self, counts, interior, device, dtype):
         counts = (
             [int(counts[k]) for k in self.axes]
             if isinstance(counts, dict)
             else [int(counts)] * self.dim
         )
         cols = [
-            a.grid(n, full=f, device=device, dtype=dtype)[:, 0]
-            for a, n, f in zip(self.axes.values(), counts, full, strict=True)
+            a.grid(n, i, device=device, dtype=dtype)[:, 0]
+            for a, n, i in zip(self.axes.values(), counts, interior, strict=True)
         ]
         if not cols:
             return torch.zeros(1, 0, device=device, dtype=dtype)
@@ -177,14 +157,9 @@ def condition_groups(condition, min_rows=2.0):
     point EXACTLY on every column -- or None when there is nothing to resolve. Keyed off the drawn
     tensor, not the prior, so the pin rows and the flux can stratify without holding one.
 
-    None means "one global group": no condition channel, a single unique point, or fewer than
-    `min_rows` rows per point on average -- which is what a CONTINUOUS prior gives, since every row
-    is then its own stratum. Pass `min_rows=1` to accept those one-row strata anyway (the nu->EM
-    flux does, and warns instead, because its own floor is higher and it wants to say so).
-
-    This is the discrete-support counterpart of a global polynomial basis, and replaces one: a
-    Legendre projection of a per-control-point quantity was measured biased by truncation, at every
-    order that was affordable, while rows that sit exactly AT the control points carry none."""
+    None means one global group: no condition channel, a single unique point, or fewer than
+    `min_rows` rows per point on average, which is what a CONTINUOUS prior gives. Pass `min_rows=1`
+    to accept those one-row strata anyway (the nu->EM flux does, and warns instead)."""
     if condition is None or condition.ndim != 2 or condition.shape[-1] == 0:
         return None
     vals, inv = torch.unique(condition, dim=0, return_inverse=True)

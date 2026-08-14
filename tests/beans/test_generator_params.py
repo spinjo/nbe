@@ -22,7 +22,7 @@ def _gamma(n_dist):
 @pytest.mark.parametrize("n_dist", [1, 8, 50])
 def test_log_prob_matches_manual_unpack(n_dist):
     """log_prob(params, y) with batched params (B, Na) and one-paramset-many-y matches the hand-
-    computed mixture (the _align_unpacked trailing-axes broadcast)."""
+    computed mixture (the _log_prob_comp trailing-axes broadcast)."""
     gm = _gamma(n_dist)
     params = torch.randn(4, gm.num_params)
 
@@ -31,7 +31,8 @@ def test_log_prob_matches_manual_unpack(n_dist):
 
     log_w, conc, rate = gm._unpack_params(params)
     z = y.unsqueeze(-1)
-    expected = gm._mixture_log_prob(z, log_w.unsqueeze(1), conc.unsqueeze(1), rate.unsqueeze(1))
+    comp = log_w.unsqueeze(1) + gm._gamma_log_prob(z, conc.unsqueeze(1), rate.unsqueeze(1))
+    expected = torch.logsumexp(comp, dim=-1).clamp(min=math.log(gm.tiny))
     assert lp.shape == (4, 64)
     torch.testing.assert_close(lp, expected)
 
@@ -153,7 +154,7 @@ def test_sample_is_deterministic_given_params():
 @pytest.mark.parametrize("power", [1, 2.5, 7])
 def test_power_moment_matches_the_closed_form(power):
     """power_moment(params, k) == sum_d w_d Gamma(c_d+k)/(Gamma(c_d) r_d^k), against an independent
-    scipy evaluation (re-running _power_moment itself cannot fail for any implementation of it)."""
+    scipy evaluation (re-running power_moment itself cannot fail for any implementation of it)."""
     gm = _gamma(8)
     params = torch.randn(4, gm.num_params)
 
@@ -166,7 +167,7 @@ def test_power_moment_matches_the_closed_form(power):
 
 def test_general_moment_batched_matches_per_sample_vmap():
     """general_moment(params, g) batched (B, Na) equals per-sample (Na,) under vmap (the trailing-
-    axes _general_moment layout)."""
+    axes general_moment layout)."""
     torch.manual_seed(0)
     gm = _gamma(6)
     params = 0.3 * torch.randn(3, gm.num_params)

@@ -44,9 +44,14 @@ particles:
  _target_: torch.nn.ModuleList
  modules: []               # filled by init_physics_pre (num_particles clones of particle0)
 
+collision:
+ nsamples: 750            # TOTAL over the 2n-1 = 3 processes=all carriers per species (elastic (i,j)
+                          # for each j, plus (i,i)<->(j,j) for each j!=i), i.e. march.yaml's 250 each
+                          # at the uniform split. A child with another `processes` set overrides it.
+
 evaluation:
  grid_size: 1000
- nsamples: 500
+ nsamples: 1500           # likewise TOTAL over the three carriers (500 each)
  x_points: null
  setpoints: null
  setpoints_from_training: false

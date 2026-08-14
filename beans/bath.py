@@ -4,7 +4,13 @@ import math
 from dataclasses import dataclass
 
 import torch
-from madspace import Flow, TPropagatorMapping, default_context, default_cuda_context
+from madspace import (
+    Flow,
+    TPropagatorMapping,
+    default_context,
+    default_cuda_context,
+    set_thread_count,
+)
 from madspace.torch import FunctionModule
 
 from beans.distributed import all_reduce_sum_, get_world_size
@@ -17,7 +23,6 @@ from beans.kinematics import (
 from beans.logger import LOGGER
 from beans.natgrad import FlowTrainer
 from beans.natgrad.flow_condition import FlowCondition, automatic_names
-from beans.natgrad.flow_mirror import FlowMirror
 from beans.natgrad.flow_trainer import ArmedStash, TrainStash
 from beans.particle import tilt_weight
 
@@ -27,9 +32,33 @@ _madnis_flow_counter = itertools.count()
 # t-propagator invariant sampling exponent; one value for every process in the repo
 _INVARIANT_POWER = 0.7
 
+# target floor per process, whatever its sigma share says: enough for a usable madnis training pool.
+# A budget too small for it falls back to an even share, and never below the 2 samples the MC
+# variance (correction=1) needs -- rounding the total up if it has to.
+_MIN_PROC_SAMPLES = 8
+
+
+def _largest_remainder(shares, total):
+    """Integerize `shares` (summing to 1) into counts summing exactly to `total`.
+
+    Deterministic, unlike stratified.systematic_counts: that draws a uniform, which would jitter the
+    split on every step and consume from the global RNG stream inside the solve path."""
+    exact = [s * total for s in shares]
+    counts = [int(e) for e in exact]
+    order = sorted(range(len(exact)), key=lambda i: counts[i] - exact[i])
+    for i in order[: total - sum(counts)]:
+        counts[i] += 1
+    return counts
+
 
 def _madnis_context(device: torch.device):
-    return default_cuda_context() if device.type == "cuda" else default_context()
+    if device.type == "cuda":
+        return default_cuda_context()
+    # madspace 0.1.2's multi-threaded CPU backward drops gradient contributions at fan-out locals
+    # (fixed upstream, unreleased): the flow loss trains on ~130%-wrong gradients at D>=3 unless the
+    # runtime is serial. Drop this once a fixed release is installed.
+    set_thread_count(1)
+    return default_context()
 
 
 def _madnis_param_key(name):
@@ -68,6 +97,7 @@ class Bath:
         mP,
         mass0,
         madnis=None,
+        allocation=None,
     ):
         self.particles = particles
         self.mP = mP
@@ -75,6 +105,22 @@ class Bath:
         # derived classes fill these; declared here so every Bath has them
         self.process_list = []
         self.process_list_by_particle = {}
+
+        # how a species' TOTAL inner-MC budget is split across its processes (see _allocation_counts)
+        self.alloc_cfg = allocation
+        if allocation is not None:
+            if allocation.mode not in ("variance", "uniform"):
+                raise ValueError(
+                    f"collision.allocation.mode must be variance|uniform, got {allocation.mode!r}"
+                )
+            if not 0.0 <= allocation.floor <= 1.0:
+                raise ValueError(
+                    f"collision.allocation.floor is a share, expected in [0, 1], got "
+                    f"{allocation.floor!r}"
+                )
+        self._alloc_var = {}  # ip -> committed per-sample variance EMA, one per process
+        self._alloc_pending = {}  # ip -> (P,) device tensor, the latest solve-path measurement
+        self._alloc_counts = {}  # ip -> the counts last drawn (telemetry only)
 
         # optional MadNIS importance-sampling flow; off unless enabled
         self.madnis_cfg = madnis if (madnis and madnis.enabled) else None
@@ -121,6 +167,149 @@ class Bath:
     def _split_nsamples(self, nsamples):
         # data-parallel inner-MC split: each rank draws ceil(nsamples/world_size) inner samples
         return -(-nsamples // get_world_size())
+
+    def _allocation_counts(self, ip, nsamples, uniform=False):
+        """Split `nsamples` -- the TOTAL inner-MC budget for one outer point of species `ip` --
+        across that species' processes. Optimal at N_i ~ sigma_i (MadNIS Reloaded eq. 25).
+
+        A pure function of the COMMITTED sigma EMA, which is what freezes the split inside a step:
+        every Picard iterate and every retry of a step draws the same counts, so the exit criteria
+        and the retry classification see a stationary estimator and N_i never depends on the draw it
+        is deciding for. `uniform=True` forces the even split (diagnostics, where every process must
+        come back at comparable precision).
+
+        The counts sum to `nsamples`, except when it is too small to leave every process the 2
+        samples a variance needs -- then they are rounded up and the draw overspends slightly."""
+        procs = self.process_list_by_particle[ip]
+        if len(procs) <= 1:  # nothing to allocate; the single process takes the whole budget
+            return [nsamples] * len(procs)
+        var = self._alloc_var.get(ip)
+        if uniform or self.alloc_cfg is None or self.alloc_cfg.mode == "uniform" or var is None:
+            shares = [1.0 / len(procs)] * len(procs)
+        else:
+            # ~ sigma, NOT ~ variance; `floor` keeps every process alive and sampling (its own sigma
+            # estimate has to keep updating even while it is cheap)
+            sigma = [math.sqrt(max(v, 0.0)) for v in var]
+            total = sum(sigma)
+            r = self.alloc_cfg.floor
+            shares = (
+                [r / len(procs) + (1.0 - r) * s / total for s in sigma]
+                if total > 0
+                else [1.0 / len(procs)] * len(procs)
+            )
+        counts = _largest_remainder(shares, nsamples)
+        floor_n = max(2, min(_MIN_PROC_SAMPLES, nsamples // len(procs)))
+        for i, n in enumerate(counts):
+            deficit = floor_n - n
+            if deficit <= 0:
+                continue
+            # pay the top-up out of the largest processes in turn, none of them past the floor
+            # itself. If that runs out, the budget simply cannot seat everyone: ROUND UP rather than
+            # refuse, so the variance stays defined and a small smoke run still runs.
+            counts[i] = floor_n
+            while deficit > 0:
+                j = max(range(len(counts)), key=counts.__getitem__)
+                take = min(deficit, counts[j] - floor_n)
+                if take <= 0:
+                    break
+                counts[j] -= take
+                deficit -= take
+        return counts
+
+    @torch.no_grad()
+    def _observe_allocation(self, ip, per_process, counts, accumulate, y1, weight):
+        """Stash this draw's per-process per-SAMPLE variance for the next commit to fold in.
+
+        Weighted like `sigma_rel` (beans/ode/stepper.py): the deliverable is the 1/q-weighted sum
+        over outer rows, whose variance is sum_rows (w*sem)^2. Multiplying by the count undoes the
+        1/N in the standard error, leaving what one more sample of that process actually buys.
+        Stays on device -- the host fetch happens once per committed step, in commit_allocation."""
+        self._alloc_counts[ip] = counts
+        if self.alloc_cfg is None or self.alloc_cfg.mode == "uniform" or len(counts) <= 1:
+            return
+        q = self.particles[ip].outer_log_prob(y1.reshape(-1)).reshape(-1).exp()
+        w = weight / q.clamp(min=self.tiny)
+        # sem^2 = v_i / (n_i * accumulate), pooled over ranks -- n_i is already the GLOBAL count, so
+        # world_size does not enter again. The result is a per-SAMPLE variance, hence independent of
+        # the counts this draw happened to use: that is what lets the EMA survive a changing split.
+        self._alloc_pending[ip] = torch.stack(
+            [
+                (w * reduced[0][1]).square().sum() * (n_i * accumulate)
+                for reduced, n_i in zip(per_process, counts, strict=True)
+            ]
+        )
+
+    @torch.no_grad()
+    def commit_allocation(self):
+        """Fold the last COMMITTED step's per-process variances into the EMA the split reads.
+
+        Called once per committed step (experiments/utils.py); a rolled-back attempt simply leaves
+        its measurement to be overwritten by the next draw. This is the only host fetch of the
+        allocation state, so the solve path never syncs for it."""
+        if not self._alloc_pending:
+            return
+        a = 1.0 - 0.5 ** (1.0 / max(float(self.alloc_cfg.halflife), 1e-6))
+        for ip, pending in self._alloc_pending.items():
+            # a non-finite measurement (a blown-up step) must not poison the EMA: it would crash the
+            # NEXT step's integerization, far from where the trouble actually is. Keep the old value.
+            new = [v if math.isfinite(v) else None for v in pending.tolist()]
+            old = self._alloc_var.get(ip)
+            if old is None:
+                self._alloc_var[ip] = [0.0 if v is None else v for v in new]
+            else:
+                self._alloc_var[ip] = [
+                    o if n is None else o + a * (n - o) for o, n in zip(old, new, strict=True)
+                ]
+        self._alloc_pending = {}
+
+    def _keys_by_process(self):
+        return dict(zip(self.process_list, self.process_keys(), strict=True))
+
+    def allocation_state_dict(self):
+        """Committed per-process sigma EMA keyed by `process_keys`, so a warm start resumes the
+        split instead of re-learning it from a uniform first step."""
+        keys = self._keys_by_process()
+        return {
+            keys[proc]: v
+            for ip, var in self._alloc_var.items()
+            for proc, v in zip(self.process_list_by_particle[ip], var, strict=True)
+        }
+
+    def load_allocation_state(self, state):
+        """Restore an allocation_state_dict. A species whose process set drifted since the save
+        keeps no partial state -- it restarts from the uniform split."""
+        state = dict(state or {})
+        if not state:
+            return
+        keys = self._keys_by_process()
+        matched = set()
+        for ip, procs in self.process_list_by_particle.items():
+            var = [state.get(keys[proc]) for proc in procs]
+            if len(procs) > 1 and all(v is not None for v in var):
+                self._alloc_var[ip] = var
+                matched.update(keys[proc] for proc in procs)
+        unused = sorted(set(state) - matched)
+        if unused:
+            LOGGER.warning(
+                f"collision allocation state for {unused} matched no process (config drift since "
+                "the save?) -- those species restart from the uniform split"
+            )
+
+    def allocation_report(self):
+        """{process key: (inner-MC count, per-sample sigma)} of the last solve draw, for the step
+        telemetry. The sigma carries the deliverable's own units (rows weighted by tilt/q, as in
+        `sigma_rel`), so read it across processes, not as an absolute."""
+        ips = [ip for ip, counts in self._alloc_counts.items() if len(counts) > 1]
+        if not ips:  # single-process species allocate nothing; no curve worth a column
+            return {}
+        keys = self._keys_by_process()
+        report = {}
+        for ip in ips:
+            var = self._alloc_var.get(ip)
+            for i, proc in enumerate(self.process_list_by_particle[ip]):
+                sigma = None if var is None else math.sqrt(max(var[i], 0.0))
+                report[keys[proc]] = (self._alloc_counts[ip][i], sigma)
+        return report
 
     def _reduce_mc(self, delta):
         """Per-outer-sample inner-MC mean and standard error of `delta` (Ns, n_local), combined
@@ -275,60 +464,124 @@ class Bath:
         yield
 
     @torch.no_grad()  # detached data; also keeps madspace off the autograd tape
+    def _draw_species(
+        self,
+        ip,
+        y1,
+        nsamples,
+        accumulate,
+        keys,
+        scale,
+        for_training=True,
+        with_kappa=False,
+        kappa_scale=None,
+        uniform=False,
+    ):
+        """Inner-MC draw for every process of species `ip`, each at its own allocated budget.
+
+        `nsamples` is the TOTAL for this outer point; `_allocation_counts` splits it. Because the
+        counts differ, each process is reduced SEPARATELY and the estimators are combined as
+        mean = sum_i mean_i, var = sum_i var_i -- the draws are independent, so their variances add.
+        (With one process this is exactly the old single-reduce result, bit for bit.)
+
+        `scale`/`kappa_scale` divide a raw integrand grid by the step term's own 2*E1*H; they are
+        callables so each caller keeps its own operation order. `accumulate` (>=1) pools that many
+        independent chunks per process via Chan et al., at one chunk's peak memory.
+
+        Returns (totals, per_process, kappa, counts): totals[k] and per_process[i][k] are
+        (mean, standard error) over `keys`; kappa is the summed per-process mean."""
+        procs = self.process_list_by_particle[ip]
+        counts = self._allocation_counts(ip, nsamples, uniform=uniform)
+        kappa_scale = scale if kappa_scale is None else kappa_scale
+        per_reduced = [None] * len(procs)
+        per_stats = [None] * len(procs)
+        kappa_chunks = []
+        for _ in range(accumulate):
+            kappa_chunk = None
+            for i, (proc, n_i) in enumerate(zip(procs, counts, strict=True)):
+                proc.collision_contribution(
+                    self._split_nsamples(n_i),
+                    y1=y1,
+                    breakdown=len(keys) > 1,
+                    with_kappa=with_kappa,
+                    for_training=for_training,
+                )
+                raw = [scale(proc.results[k]) for k in keys]
+                if accumulate == 1:
+                    per_reduced[i] = [self._reduce_mc(r) for r in raw]
+                else:
+                    new = tuple(self._chunk_stats(r) for r in raw)
+                    per_stats[i] = (
+                        new
+                        if per_stats[i] is None
+                        else tuple(
+                            self._combine_stats(a, b)
+                            for a, b in zip(per_stats[i], new, strict=True)
+                        )
+                    )
+                if with_kappa:
+                    k_i = kappa_scale(proc.results["integrand_kappa"]).mean(dim=-1)
+                    kappa_chunk = k_i if kappa_chunk is None else kappa_chunk + k_i
+            kappa_chunks.append(kappa_chunk)
+        if accumulate > 1:
+            per_reduced = [[self._reduce_mc_stats(*s) for s in stats] for stats in per_stats]
+
+        def combine(k):  # independent draws: the means add and so do the variances
+            means = [reduced[k][0] for reduced in per_reduced]
+            sems = [reduced[k][1] for reduced in per_reduced]
+            if len(sems) == 1:  # one process: hand back its own reduction, untouched
+                return means[0], sems[0]
+            return sum(means), torch.stack(sems).square().sum(dim=0).sqrt()
+
+        totals = [combine(k) for k in range(len(keys))]
+        kappa = None
+        if with_kappa:
+            pooled = kappa_chunks[0] if accumulate == 1 else torch.stack(kappa_chunks).mean(dim=0)
+            kappa = self._reduce_kappa(pooled)
+        return totals, per_reduced, kappa, counts
+
+    @torch.no_grad()  # detached data; also keeps madspace off the autograd tape
     def get_collision_step_term(self, y1, nsamples, ip=0, accumulate=1, for_training=True):
         """Per-outer-sample step term y^2*(C/H) and its MC std, for particle `ip`.
 
-        y1 (Ns,)/(Ns,1) is the fixed outer momentum; inner MC over nsamples. Requires particles
-        prepared at batch B=Ns. Multi-GPU splits the inner MC across ranks; y1 must match across ranks.
+        y1 (Ns,)/(Ns,1) is the fixed outer momentum; inner MC over nsamples, which is the TOTAL
+        budget for this outer point -- `_allocation_counts` splits it across the species' processes.
+        Requires particles prepared at batch B=Ns. Multi-GPU splits each process's share across
+        ranks; y1 must match across ranks.
 
         `accumulate` (>=1) draws that many independent inner-MC chunks and pools them once,
         equivalent to a single nsamples*accumulate draw (std ~1/sqrt(accumulate)).
 
         `for_training=False` (diagnostic callers, e.g. the shadow redraw) must not arm the
-        flow-trainer stash: madnis would otherwise train on an off-solution draw."""
+        flow-trainer stash: madnis would otherwise train on an off-solution draw. It also keeps the
+        draw out of the allocator, which must only ever see the solve path."""
         y1 = y1.reshape(-1, 1)  # (Ns, 1)
         self._ensure_madnis(y1.device)
         E1 = self.particles[ip].get_energy(y1)
         H = self.get_hubble().reshape(-1, 1)  # global per outer sample
-        n_local = self._split_nsamples(nsamples)
         for proc in self.process_list_by_particle[ip]:
             # the step term divides by 2*E1*H below; the training row weight must carry the SAME
             # factor (deliverable weighting) -- hand it down so the two can never diverge
             proc._train_denom = 2 * E1 * H
 
-        def chunk():  # one inner-MC draw -> per-inner-sample (net, kappa) C/H estimators (Ns, n_local)
-            integrand = 0.0
-            kappa = 0.0
-            for proc in self.process_list_by_particle[ip]:
-                proc.collision_contribution(
-                    n_local, y1=y1, breakdown=False, with_kappa=True, for_training=for_training
-                )
-                integrand = integrand + proc.results["integrand"]  # amp * Lambda * det (net)
-                kappa = (
-                    kappa + proc.results["integrand_kappa"]
-                )  # amp * (-d net/df1) * det (>=0 at equilib)
-            return integrand / (2 * E1) / H, kappa / (2 * E1) / H
-
-        if accumulate == 1:
-            net_ch, kappa_ch = chunk()
-            c_over_h, std = self._reduce_mc(net_ch)
-            kappa_over_h = self._reduce_kappa(kappa_ch.mean(dim=-1))
-        else:
-            # fold chunks via Chan et al.'s parallel-variance combination -- bounds memory to one
-            # chunk regardless of `accumulate` (see get_collision_breakdown, same pattern).
-            stats, kappas = None, []
-            for _ in range(accumulate):
-                net_ch, kappa_ch = chunk()
-                new_stats = self._chunk_stats(net_ch)
-                stats = new_stats if stats is None else self._combine_stats(stats, new_stats)
-                kappas.append(kappa_ch.mean(dim=-1))
-            c_over_h, std = self._reduce_mc_stats(*stats)
-            kappa_over_h = self._reduce_kappa(torch.stack(kappas).mean(dim=0))
+        totals, per_proc, kappa_over_h, counts = self._draw_species(
+            ip,
+            y1,
+            nsamples,
+            accumulate,
+            ("integrand",),  # amp * Lambda * det (net)
+            lambda raw: raw / (2 * E1) / H,
+            for_training=for_training,
+            with_kappa=True,  # amp * (-d net/df1) * det (>=0 at equilib)
+        )
+        c_over_h, std = totals[0]
 
         y2 = y1.squeeze(-1) ** 2
         # the tilt weight y^2*E1^(p-1) at the particle's own g_power, on the E this draw already
         # carries (AbstractParticle.g_weight would rebuild it; see beans/particle.py's header)
         weight = tilt_weight(y2, E1.reshape(-1).clamp(min=self.tiny), self.particles[ip].g_power)
+        if for_training:
+            self._observe_allocation(ip, per_proc, counts, accumulate, y1, weight)
         # kappa is a rate on f, so (unlike step_term) it carries NO g_p weight -- the weight cancels
         # in d(step_term)/d(g). Clamped >=0: negative (growth) directions fall back to explicit-in-f.
         return CollisionStepTerm(
@@ -341,65 +594,31 @@ class Bath:
     @torch.no_grad()  # detached data; also keeps madspace off the autograd tape
     def get_collision_breakdown(self, y1, nsamples, ip=0, accumulate=1, by_process=False):
         """Per-outer-sample gain/loss/net collision rates normalized by H, with MC std (diagnostic).
-        Same machinery + B=Ns requirement as get_collision_step_term. `accumulate` (>=1) pools that
-        many independent inner-MC chunks (gain/loss/net drawn jointly, so net=gain-loss exactly),
-        equivalent to one nsamples*accumulate draw at fixed per-chunk memory.
+        Same machinery + B=Ns requirement as get_collision_step_term, and `nsamples` is likewise the
+        TOTAL budget -- but split EVENLY: a breakdown has to come back at comparable precision for
+        every process, and this is the path the paper's collision benchmark runs through.
+        `accumulate` (>=1) pools that many independent inner-MC chunks (gain/loss/net drawn jointly,
+        so net=gain-loss exactly), equivalent to one nsamples*accumulate draw at fixed memory.
 
-        `by_process` returns (total, {process_keys() name: CollisionBreakdown}) instead; total is identical
-        to by_process=False."""
+        `by_process` returns (total, {process_keys() name: CollisionBreakdown}) instead; total is
+        the sum over processes either way."""
         y1 = y1.reshape(-1, 1)  # (Ns, 1)
         self._ensure_madnis(y1.device)
         E1 = self.particles[ip].get_energy(y1)
         H = self.get_hubble().reshape(-1, 1)
-        n_local = self._split_nsamples(nsamples)
         denom = 2 * E1 * H
         procs = self.process_list_by_particle[ip]
 
-        def chunk():  # one independent inner-MC draw -> per-inner-sample (net, gain, loss) over H,
-            # for the total and (when by_process) for each process from the same draw
-            integrand = integrand_pls = integrand_mns = 0.0
-            per_proc = []
-            for proc in procs:
-                proc.collision_contribution(n_local, y1=y1, for_training=False)
-                r = proc.results
-                integrand = integrand + r["integrand"]
-                integrand_pls = integrand_pls + r["integrand_pls"]  # gain (Gamma_+)
-                integrand_mns = integrand_mns + r["integrand_mns"]  # loss (Gamma_-)
-                if by_process:
-                    per_proc.append(
-                        (
-                            r["integrand"] / denom,
-                            r["integrand_pls"] / denom,
-                            r["integrand_mns"] / denom,
-                        )
-                    )
-            return (integrand / denom, integrand_pls / denom, integrand_mns / denom), per_proc
-
-        if accumulate == 1:
-            total_raw, per_raw = chunk()
-            reduced_total = [self._reduce_mc(t) for t in total_raw]  # (net, gain, loss) w/ stds
-            reduced_per = [[self._reduce_mc(t) for t in triple] for triple in per_raw]
-        else:
-            # fold chunks via Chan et al.'s parallel-variance combination -- bounds memory to one
-            # chunk regardless of `accumulate`.
-            total_stats = per_stats = None
-            for _ in range(accumulate):
-                total_raw, per_raw = chunk()
-                new_total = tuple(self._chunk_stats(t) for t in total_raw)
-                new_per = [tuple(self._chunk_stats(t) for t in triple) for triple in per_raw]
-                if total_stats is None:
-                    total_stats, per_stats = new_total, new_per
-                else:
-                    total_stats = tuple(
-                        self._combine_stats(a, b)
-                        for a, b in zip(total_stats, new_total, strict=True)
-                    )
-                    per_stats = [
-                        tuple(self._combine_stats(a, b) for a, b in zip(olds, news, strict=True))
-                        for olds, news in zip(per_stats, new_per, strict=True)
-                    ]
-            reduced_total = [self._reduce_mc_stats(*s) for s in total_stats]
-            reduced_per = [[self._reduce_mc_stats(*s) for s in triple] for triple in per_stats]
+        totals, reduced_per, _, _ = self._draw_species(
+            ip,
+            y1,
+            nsamples,
+            accumulate,
+            ("integrand", "integrand_pls", "integrand_mns"),  # net, gain (Gamma_+), loss (Gamma_-)
+            lambda raw: raw / denom,
+            for_training=False,  # a diagnostic draw never arms the stash, nor the allocator
+            uniform=True,
+        )
 
         def to_breakdown(reduced):
             (net, net_std), (gain, gain_std), (loss, loss_std) = reduced
@@ -413,10 +632,10 @@ class Bath:
                 hubble=H.squeeze(-1),
             )
 
-        total = to_breakdown(reduced_total)
+        total = to_breakdown(totals)
         if not by_process:
             return total
-        keys = dict(zip(self.process_list, self.process_keys(), strict=True))
+        keys = self._keys_by_process()
         per = {keys[proc]: to_breakdown(r) for proc, r in zip(procs, reduced_per, strict=True)}
         return total, per
 
@@ -469,8 +688,7 @@ def _madspace_call(n_rows, device):
     python reference to a madspace output frees that storage host-side immediately, with no
     ordering against a clone torch has merely ENQUEUED. So it must stay BETWEEN the caller's
     clone() and the rebinding of the output names on the next iteration -- moving it, or eliding it
-    because the loop usually has one chunk, is enough to bring the crash back. Call sites that need
-    the rule without the chunking use flow_mirror._own_madspace."""
+    because the loop usually has one chunk, is enough to bring the crash back."""
     on_cuda = device.type == "cuda"
     if on_cuda:
         torch.cuda.current_stream(device).synchronize()
@@ -529,7 +747,6 @@ class CollisionTerm:
         self._flow_fwd = None
         self._flow_inv = None
         self._flow_cond = None
-        self._flow_mirror = None
         self._flow_trainer = None
         self._train_stash = None
         # (Ns,1) 2*E1*H handed down by the step term (see the arm site). Set on the first step-term
@@ -567,22 +784,12 @@ class CollisionTerm:
             bin_count=cfg.bin_count,
             subnet_hidden_dim=cfg.subnet_hidden_dim,
             subnet_layers=cfg.subnet_layers,
-            invert_spline=False,  # sampling only needs the forward direction; the inverse runs
-            # once, in FlowMirror.check_against
+            invert_spline=False,  # the analytic RQS inverse: sampling runs the forward direction,
+            # get_madnis_score the inverse one
         )
         flow.initialize_globals(ctx)
         self._flow_fwd = FunctionModule(flow.forward_function(), context=ctx)
         self._flow_inv = FunctionModule(flow.inverse_function(), context=ctx)
-        # torch mirror of the inverse pass: the natgrad score Jacobian needs PER-ROW parameter
-        # gradients, which madspace's batch-summed backward cannot give in one sweep (see flow_mirror)
-        self._flow_mirror = FlowMirror(
-            self._madnis_D,
-            cfg.bin_count,
-            cfg.subnet_layers,
-            prefix=f"flow{flow_index}_",
-            condition_dim=self._flow_cond.dim,
-        )
-        self._flow_mirror.check_against(self._flow_inv)
         # dedicated generator: training subsample draw stays off the global RNG stream. Seeded
         # HERE (not in the reinit below) so a warm-started flow gets the same stream as a fresh one.
         self._rng = torch.Generator(device=device)
@@ -649,6 +856,8 @@ class CollisionTerm:
     def collision_contribution(
         self, nsamples, y1, breakdown=True, for_training=True, with_kappa=False
     ):
+        # `nsamples` here is THIS process's rank-local count, not the Bath-level total: the caller
+        # has already been through Bath._allocation_counts and _split_nsamples.
         # breakdown=False (the march step term) skips the gain/loss split -- only `integrand` is read
         # there; the pls/mns grids are needed solely by get_collision_breakdown (diagnostic/eval).
         # with_kappa exposes the own-leg specific relaxation rate (semi-implicit/Patankar solve): one
@@ -671,14 +880,12 @@ class CollisionTerm:
     def _finish_train_stash(self, integrand):
         """Rewrite sample_phase_space's ArmedStash as the TrainStash FlowTrainer.step consumes.
 
-        gd: IMPORTANCE-RESAMPLE the minibatch with p ~ c (c = the loss's own regression weight of
-        each pool row) and hand the trainer uniform rows (hat_w = +-1). Identical loss in
-        expectation to weighting a uniform subsample by c, but the deliverable weight's spread rides
-        in the row selection instead of starving the batch -- and for the variance loss p ~ c is
-        exactly zero-variance at arm time (the draw came from the current flow, so
-        exp(log_q_bar - log_g) = 1). natgrad: uniform subsample + weighted hat_w (its GN solve needs
-        g-distributed rows and the c variation across them -- see the mode fork below).
-        Every collision_contribution override must call this."""
+        IMPORTANCE-RESAMPLE the minibatch with p ~ c (c = the loss's own regression weight of each
+        pool row) and hand the trainer uniform rows (hat_w = +-1). Identical loss in expectation to
+        weighting a uniform subsample by c, but the deliverable weight's spread rides in the row
+        selection instead of starving the batch -- and for the variance loss p ~ c is exactly
+        zero-variance at arm time (the draw came from the current flow, so
+        exp(log_q_bar - log_g) = 1). Every collision_contribution override must call this."""
         if not isinstance(self._train_stash, ArmedStash):
             return
         s = self._train_stash
@@ -698,21 +905,9 @@ class CollisionTerm:
                 return
             pool_ess = total**2 / (float(c.square().sum()) * c.numel())
             n_train = trainer.train_size(c.numel())
-            if trainer.mode == "natgrad":
-                # natgrad's GN solve regresses -c on the per-row scores: it needs rows ~ the flow's
-                # own draw and the c VARIATION across them (a c-resampled batch has c = const, i.e.
-                # a zero RHS, and its rows estimate the wrong Fisher metric). Uniform subsample
-                # without replacement; the tail n_val rows stay a disjoint holdout.
-                n_val = trainer.holdout_size(n_train)
-                idx = torch.randperm(c.numel(), generator=self._rng, device=c.device)[:n_train]
-                # mean|hat_w| = 1 keeps the trust region / LM scales unaffected
-                hat_w = weighted[idx] / weighted.abs().mean().clamp(min=self.tiny)
-            else:
-                # gd: resample with replacement -- duplicates are the faithful representation of a
-                # concentrated c, and gd has no holdout to keep disjoint
-                n_val = 0
-                idx = torch.multinomial(c, n_train, replacement=True, generator=self._rng)
-                hat_w = weighted[idx].sign()  # c[idx] > 0 guarantees +-1
+            # with replacement: duplicates are the faithful representation of a concentrated c
+            idx = torch.multinomial(c, n_train, replacement=True, generator=self._rng)
+            hat_w = weighted[idx].sign()  # c[idx] > 0 guarantees +-1
             # row = the OUTER sample each training row came from: its condition, and (in a
             # condition-conditional march) the control point its i_rest particles must be prepared at
             self._train_stash = TrainStash(
@@ -721,7 +916,6 @@ class CollisionTerm:
                 None if s.cond is None else s.cond[idx],
                 idx // s.base_shape[1],
                 hat_w,
-                n_val,
                 pool_ess,
                 idx,
             )
@@ -921,12 +1115,6 @@ class CollisionTerm:
 
     # --- public flow surface (beans/natgrad/flow_trainer.py is the only consumer) ---------------
 
-    @property
-    def flow_mirror(self):
-        """Plain-torch mirror of the flow's inverse pass; the only differentiable route (madspace's
-        own backward sums global gradients over the batch -- see beans/natgrad/flow_mirror.py)."""
-        return self._flow_mirror
-
     def flow_params(self):
         """The flow's global parameters as a name -> Parameter dict (writable in place)."""
         return self._flow_inv.global_params
@@ -935,35 +1123,29 @@ class CollisionTerm:
         """The flow's parameters as an iterable, for a torch optimizer."""
         return self._flow_inv.parameters()
 
-    def score_from_unit(self, u, log_det_inv):
-        """log q of unit-cube points `u` given the inverse pass' log|du/dv|.
-
-        The non-flow tail of get_madnis_score, split out so the score Jacobian can differentiate it
-        with (u, log_det) as leaves. Angle and final dims are uniform-base and contribute 0.
-        Assumes the i_rest particles are already prepared to match u's rows (see i_rest_prepared).
-        """
-        _i1, *i_rest = self.idxs_in
-        log_q = log_det_inv
-        for j, idx in enumerate(i_rest):
-            # _FlowLayout, not a stride: the gauge azimuth is absent from the flow's columns
-            y_base, ld_from_k = self.particles[idx].map_from_unit(u[..., self._flow_layout.y[j]])
-            log_q = log_q + self.particles[idx].partner_log_prob(y_base) + ld_from_k
-        return log_q
-
     def get_madnis_score(self, v, cond=None, row=None):
         # log q(v) under the current flow + current particle proposals, for the MadNIS loss
         # (arXiv:2212.06172). v: (Ns, N, D) post-flow unit-cube points (particles prepared at Ns),
         # cond: the matching (Ns, N, K) condition rows (see beans/natgrad/flow_condition.py).
         # For fresh v from sample_phase_space this equals the stashed log_q_sub (the score identity).
         # `row` re-prepares the i_rest particles to match v's flat rows (see i_rest_prepared).
-        u_flat, log_det_flat = self._flow_mirror.inverse(
-            dict(self.flow_params()),
+        # Differentiable w.r.t. the flow parameters (Adam trains through this call).
+        u_flat, det_flat = self._flow_apply(
+            self._flow_inv,
             v.reshape(-1, self._madnis_D),
             None if cond is None else cond.reshape(-1, self._flow_cond.dim),
         )
         u = u_flat.view(v.shape)
-        with self.i_rest_prepared(row):
-            return self.score_from_unit(u, log_det_flat.view(v.shape[:-1]))  # |du/dv| = 1/det_fwd
+        log_q = det_flat.log().view(v.shape[:-1])  # |du/dv| = 1/det_fwd
+        _i1, *i_rest = self.idxs_in
+        with self.i_rest_prepared(row):  # angle and final dims are uniform-base and contribute 0
+            for j, idx in enumerate(i_rest):
+                # _FlowLayout, not a stride: the gauge azimuth is absent from the flow's columns
+                y_base, ld_from_k = self.particles[idx].map_from_unit(
+                    u[..., self._flow_layout.y[j]]
+                )
+                log_q = log_q + self.particles[idx].partner_log_prob(y_base) + ld_from_k
+        return log_q
 
     def get_Lambda(self, p, with_kappa=False):
         idxs = self.idxs_in + self.idxs_out

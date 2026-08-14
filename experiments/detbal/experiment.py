@@ -20,7 +20,7 @@ class DetailedBalanceExperiment(BaseExperiment):
 
     def make_closure(self):
         return equilibrium_pretrain_closure(
-            self.particles, self.condition0, self.cfg.training.batchsize
+            self.particles, self.condition0, self.cfg.training.batchsize, self.condition_prior
         )
 
     def _collision_residual(self, nsamples):

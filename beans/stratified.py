@@ -445,7 +445,7 @@ _WEIGHTED_N_TAB = 64
 
 @torch.no_grad()
 def sample_stratified(particle, nsamples, *, tol=DEFAULT_TOL, return_log_q=True):
-    """Stratified analogue of particle.sample_outer(nsamples), in the particle's own g_measure ->
+    """Stratified analogue of particle.sample_outer(nsamples), in the particle's own tilted measure ->
     (y, log_q), shape (Ns, nsamples); mechanism in the module docstring. return_log_q=False returns
     (y, None) and skips the density evaluation entirely.
 

@@ -11,7 +11,6 @@ from torch.nn import Module, Parameter
 
 from beans.bessel import bessel_z2k2, bessel_zk1
 from beans.generator import (
-    _UNSET,
     GammaMixture,
     RelativeKineticEnergyGenerator,
     standard_gamma,
@@ -489,10 +488,7 @@ class LearnedParticle(AbstractParticle):
                 inner_generator.num_params,
                 generator_init_scale,
             )
-            with torch.no_grad():  # zero corr at init
-                gp = self.net.generator_params
-                delta = float(inner_generator.log_norm(gp)) - math.log(inner_generator.n_dist)
-                gp.copy_(inner_generator.shift_log_norm(gp, -delta))
+            self._zero_corr(self.net.generator_params)
         elif self.force_mlp:
             self.net = net(in_channels=0, out_channels=out_channels)
         else:
@@ -522,8 +518,7 @@ class LearnedParticle(AbstractParticle):
         # (logsumexp of the raw mixture logits minus its zero-init reference), so any uniform logit
         # shift of the raw params carries straight into corr.
         inner = self.generator.generator
-        corr = self.generator.log_norm(params) - math.log(inner.n_dist)
-        return params, corr
+        return params, inner.log_norm(params) - math.log(inner.n_dist)
 
     @staticmethod
     def _eta_bare(eta_equi: torch.Tensor, eta_log_corr: torch.Tensor, max: float = 20):
@@ -574,7 +569,7 @@ class LearnedParticle(AbstractParticle):
     def _f_bare(self, gen_params, mass_T, eta_bare, y):
         return self._f_bare_params(self._log_prob_bare(gen_params, y, mass_T), y, mass_T, eta_bare)
 
-    def _fermion_norm(self, gen_params, mass_T, eta_bare, use_hermgauss=_UNSET):
+    def _fermion_norm(self, gen_params, mass_T, eta_bare, use_hermgauss=None):
         # int q = E_p_bare[1/(1+f_bare)]; fermion sampling/density normalization
         def g_func(yq):
             return 1 / (1 + self._f_bare(gen_params, mass_T, eta_bare, yq))
@@ -608,9 +603,10 @@ class LearnedParticle(AbstractParticle):
         A pretrain-init helper, NOT a march mechanism -- experiments/best warm-starts the sigmoid IC
         with the closed-form least-squares scale. The march's own scale control is the pin channel
         (beans/natgrad/pins.py), which needs no reparametrization and works on any head."""
+        inner = self.generator.generator
         gp = getattr(self.net, "generator_params", None)
         if gp is not None:  # direct params: shift the raw buffer
-            gp[:] = self.generator.shift_log_norm(gp, delta)
+            gp[:] = inner.shift_log_norm(gp, delta)
             return
         # MLP head: the same uniform logit shift lives in the output bias' logit channels, which
         # offsets log_norm by delta at EVERY condition at once.
@@ -620,7 +616,7 @@ class LearnedParticle(AbstractParticle):
                 f"corr shift needs net.generator_params or net.output_layer; "
                 f"{type(self.net).__name__} has neither"
             )
-        out.bias.copy_(self.generator.shift_log_norm(out.bias, delta))
+        out.bias.copy_(inner.shift_log_norm(out.bias, delta))
 
     @torch.no_grad()
     def reinit_generator_params(self, sub_seed: int | None = None):
@@ -642,9 +638,14 @@ class LearnedParticle(AbstractParticle):
         gp[:] = self.generator_init_scale * torch.randn(
             gp.shape, generator=gen, device=gp.device, dtype=gp.dtype
         )
+        self._zero_corr(gp)
+
+    @torch.no_grad()
+    def _zero_corr(self, gp: torch.Tensor):
+        # shift the raw direct-params buffer so corr (== log_norm - log(n_dist)) starts at 0
         inner = self.generator.generator
-        delta = float(self.generator.log_norm(gp)) - math.log(inner.n_dist)
-        gp[:] = self.generator.shift_log_norm(gp, -delta)
+        delta = float(inner.log_norm(gp)) - math.log(inner.n_dist)
+        gp[:] = inner.shift_log_norm(gp, -delta)
 
     @torch.no_grad()
     def _compute_unit_map_scale(self, gen_params: torch.Tensor):

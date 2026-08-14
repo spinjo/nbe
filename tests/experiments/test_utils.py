@@ -44,11 +44,22 @@ def _rec(converged, flag, reason=None, inj=None, pin_skipped=False, solution_car
     }
 
 
+class FakeBath:
+    """The bath surface run_march itself touches: the inner-MC allocation commit."""
+
+    def __init__(self):
+        self.commits = 0
+
+    def commit_allocation(self):
+        self.commits += 1
+
+
 class FakeStepper:
     def __init__(self, results):
         self.results = list(results)
         self.calls = 0
         self.call_kwargs = []  # records each run_step call's (old_solutions, dlogx_prevs)
+        self.bath = FakeBath()
 
     def run_step(self, logx, logx_new, **kw):
         self.call_kwargs.append(kw)
@@ -158,6 +169,9 @@ def test_held_slot_does_not_advance_and_retries_in_place():
     assert yields[1][2]["rolled_back"] is False
     assert yields[1][0] == pytest.approx(1.0)
     assert trajectory.snapshots == [1.0]  # held slot never snapshots
+    # ... and never folds its variances into the inner-MC allocation either: the split follows the
+    # COMMITTED sigma, so a rolled-back attempt's measurement is simply overwritten
+    assert stepper.bath.commits == 1
 
 
 def test_consecutive_holds_exhaust_max_holds_and_stop_gracefully():

@@ -60,6 +60,7 @@ from beans.distributed import (
 )
 from beans.logger import LOGGER
 
+from ..conditioning import ConditionPrior
 from ..estimators import ess, jackknife_ratio, max_share, pareto_k, ratio_flux
 from ..natgrad.pins import Pins
 from ..stratified import sample_stratified
@@ -68,6 +69,12 @@ from .schemes import FrozenSolution, SchemeInputs
 
 # below this fraction of the outer batch a single heavy draw can swing a committed step; advisory
 _ESS_WARN_FRAC = 0.1
+
+
+def _slug(key):
+    # a process key ("NeutrinoSelfInteraction:11<->11") becomes a telemetry curve name, which ends up
+    # an npz array name
+    return "".join(c if c.isalnum() else "_" for c in key).strip("_")
 
 
 class ODEStepper:
@@ -131,11 +138,8 @@ class ODEStepper:
         # kappa -- same fixed point as plain Picard but contractive at any h*kappa. See schemes.py.
         self.use_patankar = use_patankar
         self.condition0 = condition0  # (1, condition_dim) reference control point
-        # draws the step's outer control points instead of replicating condition0; a prior with no
-        # axes normalizes to None, so the single-control-point path keeps no per-step overhead
-        self.condition_prior = (
-            condition_prior if getattr(condition_prior, "enabled", False) else None
-        )
+        # draws the step's outer control points instead of replicating condition0
+        self.condition_prior = condition_prior or ConditionPrior()
         self.batchsize = batchsize  # Ns outer samples
         self.nsamples = nsamples  # inner MC samples for the collision integral
         self.accumulate_nsamples = (
@@ -248,8 +252,8 @@ class ODEStepper:
         )
 
     def _condition(self, n):
-        if self.condition_prior is None:
-            return self.condition0.expand(n, -1)
+        if not self.condition_prior.dim:
+            return self.condition0.expand(n, -1)  # no axes: no draw, no collective, no sync
         condition = self.condition_prior.sample(
             n, device=self.condition0.device, dtype=self.condition0.dtype
         )
@@ -708,7 +712,7 @@ class ODEStepper:
         ]
         # the frozen-solution eval closes over row 0's constants, so they must not depend on it
         consts_all = [p.natgrad_constants(rho_coll) for p in self.particles]
-        if self.condition_prior is not None:
+        if self.condition_prior.dim:
             assert all(bool((c == c.reshape(-1)[0]).all()) for cs in consts_all for c in cs), (
                 "natgrad_constants vary across control points; _g_minus cannot collapse them"
             )
@@ -1065,6 +1069,11 @@ class ODEStepper:
                     for s in live_steps
                 ],
             )
+            # inner-MC budget split per collision process (empty unless a species has >1 process):
+            # the count this step drew and the committed per-sample sigma that set it.
+            for key, (count, sigma) in self.bath.allocation_report().items():
+                tel.rec(f"alloc_n_{_slug(key)}", count)
+                tel.rec(f"alloc_sigma_{_slug(key)}", sigma)
         # per-attempt wall split (committed attempt only; run_march's wall_dt covers the whole slot)
         tel.rec("wall_coll", wall_coll)
         if self.bath.madnis_cfg is not None:

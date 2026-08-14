@@ -20,7 +20,7 @@ def _sigmoid_target(particle):
 
 
 @torch.no_grad()
-def warm_start_eta(particle, condition0, batchsize, condition_prior=None):
+def warm_start_eta(particle, condition0, batchsize, condition_prior):
     """One closed-form eta rescale a* = <g,t>_w/<g,g>_w, correcting corr's initial scale before the
     sigmoid pretrain (corr inits to the mu=0,T=1 BE reference, off by ~10x from the sigmoid IC's
     normalization, so the fit would otherwise start a decade away in scale).
@@ -40,7 +40,7 @@ def warm_start_eta(particle, condition0, batchsize, condition_prior=None):
         particle.shift_corr(math.log(num / den))
 
 
-def sigmoid_pretrain_closure(particles, condition0, batchsize, condition_prior=None):
+def sigmoid_pretrain_closure(particles, condition0, batchsize, condition_prior):
     """Zero-arg closure -> per-particle [(condition, y, g_weight(y)*f0(y), w)] for optimizer.step (mirrors
     beans/pretrain.py::equilibrium_pretrain_closure but regresses onto the sigmoid IC, not the BE
     occupancy -- the boundary condition here is BEST's non-thermal f0, not equilibrium)."""

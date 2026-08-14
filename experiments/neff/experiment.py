@@ -145,13 +145,14 @@ class NeffNoMixingExperiment(BaseExperiment):
             self.cfg.bath,
             particles=bath_particles,
             madnis=self.cfg.collision.madnis,
+            allocation=self.cfg.collision.allocation,
             em_marched=True,  # get_collision_step_term(ip=em_ip) returns the EM source
         )
         # Control-point grids for a conditional march; no axis -> both collapse to condition0, so
         # every unconditional path keeps its single-point behaviour. Each axis picks its own eval
         # spacing (the mass axis interior, the r axis at its bounds) and its own gate span.
         n_pts = int(self.cfg.evaluation.num_masses)
-        assert not self.condition_prior.enabled or n_pts % 2 == 1, (
+        assert not self.condition_prior.dim or n_pts % 2 == 1, (
             f"evaluation.num_masses must be odd so the grids contain the reference mass, got {n_pts}"
         )
         # evaluation.gate_points decouples the two: the eval grid is a scan the money plot reads at
@@ -1104,15 +1105,16 @@ class NeffIIAExperiment(NeffNoMixingExperiment):
         # point is a stratum, so the nu->EM flux is an unbiased per-point ratio and every per-point
         # meter reads at a sampled point. r_bounds adds the CONTINUOUS r axis -- the flux keeps its
         # mass strata and averages over r within each (see bath._flux_groups).
-        mass = LogAxis(float(b.log_mass_width), support=int(b.mass_support or 0))
+        mass_width = float(b.log_mass_width)
+        mass = LogAxis(mass_width, support=int(b.mass_support or 0)) if mass_width > 0.0 else None
         r = None if r_bounds is None else LinearAxis(*r_bounds, support=int(b.r_support or 0))
         if r is not None:
-            assert mass.enabled, (
+            assert mass is not None, (
                 "model.bsm.r_bounds conditions on r, which rides on the mass-conditional machinery: "
                 "set model.bsm.log_mass_width > 0 too (fixed-mass r scans are one arm per mass)"
             )
         self.condition_prior = ConditionPrior(mass=mass, r=r)
-        if self.condition_prior.enabled:
+        if self.condition_prior.dim:
             assert bool(b.enabled), "conditioning on m_phi needs model.bsm.enabled"
             assert not bool(self.cfg.model.neutrino_fd), (
                 "model.neutrino_fd + m_phi conditioning is untested: the FD arm's (T, mu) head has "
@@ -1211,7 +1213,7 @@ class NeffIIAExperiment(NeffNoMixingExperiment):
                     f"phi only reaches m/T = {mT_end:.3g} by x_max: its entropy dump is unfinished, "
                     "so N_eff is not asymptotic -- raise evolution.logx_max"
                 )
-        if self.condition_prior.enabled:
+        if self.condition_prior.dim:
             # the heaviest mass sets the window guards, the lightest the tail (both checked above at
             # the reference mass only), so report the span the amortized march actually has to cover
             LOGGER.info(
@@ -1261,7 +1263,7 @@ class NeffIIAExperiment(NeffNoMixingExperiment):
         return T_ratio, neff
 
     def _npz_arrays_extra(self):
-        if not self.condition_prior.enabled:
+        if not self.condition_prior.dim:
             return {}
         T_ratio, neff = self._endpoint_by_mass()
         arrays = {"m_phi": self.eval_masses, "T_EM_ratio_by_mass": T_ratio}

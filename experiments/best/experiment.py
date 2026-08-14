@@ -61,11 +61,12 @@ class BestThermalizationExperiment(BaseExperiment):
         p0.temperature = m.temperature
         p0.dofs = m.dofs
         # width is in decades of coupling^2, the flat rate factor; >0 turns on the condition input
-        # and the MLP head, 0 drops the axis and keeps the direct params. coupling_support > 0 makes the
-        # axis discrete on the eval grid, so the pin rows split per control point instead of pinning
-        # the prior average (see beans/conditioning.py)
+        # and the MLP head, 0 drops the axis and keeps the direct params. coupling_support > 0 makes
+        # the axis discrete on the eval grid, so the pin rows split per control point instead of
+        # pinning the prior average (see beans/conditioning.py)
+        width = float(m.log_coupling_width)
         self.condition_prior = ConditionPrior(
-            coupling=LogAxis(float(m.log_coupling_width), support=int(m.coupling_support or 0))
+            coupling=LogAxis(width, support=int(m.coupling_support or 0)) if width > 0.0 else None
         )
         p0.condition_dim = self.condition_prior.dim
 
@@ -78,9 +79,10 @@ class BestThermalizationExperiment(BaseExperiment):
             particles=self.particles,
             condition_prior=self.condition_prior,
             madnis=self.cfg.collision.madnis,
+            allocation=self.cfg.collision.allocation,
         )
         n_lam = int(self.cfg.evaluation.num_couplings)
-        assert not self.condition_prior.enabled or n_lam % 2 == 1, (
+        assert not self.condition_prior.dim or n_lam % 2 == 1, (
             f"evaluation.num_couplings must be odd so both grids contain condition=0, got {n_lam}"
         )
         grid_kw = {"device": self.device, "dtype": self.dtype}
@@ -233,7 +235,7 @@ class BestThermalizationExperiment(BaseExperiment):
             lam_worst = self.gate_couplings[int(np.argmax(self.gate_rel_by_coupling))]
             worst = (
                 ""
-                if not self.condition_prior.enabled
+                if not self.condition_prior.dim
                 else f" worst over {len(self.gate_couplings)} couplings (lambda={lam_worst:.3g})"
             )
             desc = (
@@ -321,7 +323,7 @@ class BestThermalizationExperiment(BaseExperiment):
                 self.march_t.append(t_new)
                 self.march_n.append(n)
                 self.march_e.append(e)
-                if self.condition_prior.enabled:  # per-coupling meters for coupling.pdf
+                if self.condition_prior.dim:  # per-coupling meters for coupling.pdf
                     n_lam, e_lam, T_lam = self._meters_by_coupling(with_fit=True)
                     self.march_n_lam.append(n_lam)
                     self.march_e_lam.append(e_lam)

@@ -670,6 +670,8 @@ class BaseExperiment:
         bath, flows = self.bath, state.get("madnis_flows")
         if bath is not None and flows:
             bath.load_madnis_state(flows)
+        if isinstance(bath, Bath):
+            bath.load_allocation_state(state.get("collision_allocation"))
 
     def _save_state(self, filename=None):
         if not self.cfg.save or not self.is_master:
@@ -683,6 +685,7 @@ class BaseExperiment:
         bath, trajectory = self.bath, self.trajectory
         save_trajectory = trajectory is not None and self.cfg.save_trajectory
         madnis_flows = bath.madnis_state_dict() if isinstance(bath, Bath) else {}
+        allocation = bath.allocation_state_dict() if isinstance(bath, Bath) else {}
         torch.save(
             {
                 "particles": self._state_modules().state_dict(),
@@ -690,6 +693,8 @@ class BaseExperiment:
                 "scheduler": (self.scheduler.state_dict() if self.scheduler is not None else None),
                 # trained flows, so a warm start resumes the proposal instead of re-pretraining
                 "madnis_flows": madnis_flows,
+                # committed per-process sigma, so a warm start resumes the inner-MC budget split
+                "collision_allocation": allocation,
                 # converged state per committed step: a reload replays the march
                 "trajectory": (trajectory.state_dict() if save_trajectory else None),
                 "march_refs": self._march_refs(),

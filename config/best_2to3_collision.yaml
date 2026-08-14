@@ -18,7 +18,8 @@ collision:
                    # enabled: true would benchmark an untrained flow
 
 evaluation:
- nsamples_collision: [1000, 10000, 1000000]   # MC budgets; 1e6 is the one BEST's own run is set to
+ nsamples_collision: [2000, 20000, 2000000]   # MC budgets, TOTAL over the two processes -- 1e6 each,
+                                              # the budget BEST's own run is set to
  collision_npz_dir: paper   # paper/beans_collision_2to3_*.npz, overwritten on every run
  collision_npz_prefix: beans_collision_2to3   # keeps the 2->2 file set in paper/ untouched
  plot_results: false        # no march here, so results.pdf is a degenerate page

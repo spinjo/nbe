@@ -25,8 +25,8 @@ pin_tol: 1.0e-8
 pin_cfl: 1.0
 pin_rcond: 1.0e-6
 stratified: false
-g_measure: number            # fitted/sampled moment g_p = y^2*E^(p-1)*f: eta(p=0)|number(p=1)|energy(p=2);
-                             # training-metric choice, physics is p-invariant. See training/natgrad.yaml.
+g_measure: number            # the TILT: fitted/sampled measure g_p = g_0*E^p, g_0 = y^2*f/E --
+                             # eta(p=0)|number(p=1)|energy(p=2). Canonical statement in beans/particle.py.
 
 scheduler: CosineAnnealingLR
 scheduler_scale: 1.0
