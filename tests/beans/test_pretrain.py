@@ -18,7 +18,7 @@ def _fp64():
 
 def _particle(temperature=1.0, mass=0.0):
     return LearnedParticle(
-        num_rho=0,
+        condition_dim=0,
         mass=mass,
         is_boson=True,
         temperature=temperature,
@@ -43,8 +43,8 @@ def test_pretrain_support_returns_its_own_sampling_log_density():
     never exponentiated, so a tail sample with q below the dtype's tiny stays exact."""
     torch.manual_seed(0)
     p = _particle()
-    rho0 = torch.zeros(1, p.num_rho)
-    p.prepare(rho0)
+    condition0 = torch.zeros(1, p.condition_dim)
+    p.prepare(condition0)
     y, log_q = pretrain_support(p, 2000)
     assert y.shape == (2000,) and log_q.shape == (2000,)
     torch.testing.assert_close(log_q, p.outer_log_prob(y).reshape(-1))
@@ -54,14 +54,14 @@ def test_pretrain_support_follows_the_model():
     """The support is DYNAMICAL: it tracks wherever training puts the model's mass, so no region of
     the line is left unsampled by construction (a fixed window leaves everything outside it free)."""
     p = _particle(temperature=2.5)
-    rho0 = torch.zeros(1, p.num_rho)
-    p.prepare(rho0)
+    condition0 = torch.zeros(1, p.condition_dim)
+    p.prepare(condition0)
 
     torch.manual_seed(0)
     y_before, _ = pretrain_support(p, 4000)
     with torch.no_grad():  # a large move of the fitted parameters
         p.net.generator_params.add_(torch.randn_like(p.net.generator_params))
-    p.prepare(rho0)
+    p.prepare(condition0)
     torch.manual_seed(0)
     y_after, _ = pretrain_support(p, 4000)
     assert abs(float(y_after.median() / y_before.median()) - 1.0) > 0.05
@@ -114,16 +114,16 @@ def test_fisher_rao_weights_keep_a_tail_sample_whose_density_is_subnormal():
 
 
 def test_equilibrium_closure_targets_equilibrium_g_on_its_own_support():
-    """The closure emits (rho, y, equilibrium_g(y), w) per particle, rho broadcast to the batch."""
+    """The closure emits (condition, y, equilibrium_g(y), w) per particle, condition broadcast to the batch."""
     torch.manual_seed(0)
     particles = [_particle(), _particle(mass=1.0)]
-    rho0 = torch.zeros(1, particles[0].num_rho)
-    batch = equilibrium_pretrain_closure(particles, rho0, 64)()
+    condition0 = torch.zeros(1, particles[0].condition_dim)
+    batch = equilibrium_pretrain_closure(particles, condition0, 64)()
 
     assert len(batch) == 2
-    for p, (rho, y, target, weights) in zip(particles, batch, strict=True):
-        assert y.shape == (64,) and rho.shape == (64, p.num_rho)
+    for p, (condition, y, target, weights) in zip(particles, batch, strict=True):
+        assert y.shape == (64,) and condition.shape == (64, p.condition_dim)
         assert weights.shape == (64,) and torch.isfinite(weights).all()
-        p.prepare(rho0)
+        p.prepare(condition0)
         torch.testing.assert_close(target, p.equilibrium_g(y))
         torch.testing.assert_close(weights, fisher_rao_weights(p.outer_log_prob(y), target))

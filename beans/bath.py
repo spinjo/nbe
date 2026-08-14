@@ -19,7 +19,7 @@ from beans.natgrad import FlowTrainer
 from beans.natgrad.flow_condition import FlowCondition, automatic_names
 from beans.natgrad.flow_mirror import FlowMirror
 from beans.natgrad.flow_trainer import ArmedStash, TrainStash
-from beans.particle import g_tilt
+from beans.particle import tilt_weight
 
 # unique per-flow prefix (two Flows sharing a prefix in one Context is a ValueError)
 _madnis_flow_counter = itertools.count()
@@ -39,9 +39,9 @@ def _madnis_param_key(name):
 
 @dataclass(frozen=True)
 class CollisionStepTerm:
-    """Per-outer-sample Euler step term g_p*(C/H) in the particle's g_measure. All shape (Ns,)."""
+    """Per-outer-sample Euler step term g_p*(C/H) in the particle's tilted measure. All shape (Ns,)."""
 
-    step_term: torch.Tensor  # y^2 * E^(p-1) * (C/H)(y_s), p = the particle's g_power
+    step_term: torch.Tensor  # tilt_weight * (C/H)(y_s), p = the particle's g_power
     std: torch.Tensor
     c_over_h: torch.Tensor  # C/H = df/dlogx
     # -d(C/H)/df at the observed leg, >=0: the Patankar diagonal, unweighted (a rate on f)
@@ -95,17 +95,17 @@ class Bath:
         for proc in self.process_list:
             proc.reset()
 
-    def prepare(self, rho):
+    def prepare(self, condition):
         for particle in self.particles:
-            particle.prepare(rho)
+            particle.prepare(condition)
 
             # populate the cheap moments here, once, since every process below reads them
             particle.get_number_density()
             particle.get_energy_density()
 
     def get_hubble(self):
-        rho = self.particles[0].rho
-        x = math.exp(self.particles[0].logx) * rho.new_ones(rho.shape[0]).view(-1, 1, 1)
+        condition = self.particles[0].condition
+        x = math.exp(self.particles[0].logx) * condition.new_ones(condition.shape[0]).view(-1, 1, 1)
         mP = (self.mP * x / self.mass0).clamp(min=self.tiny)
         grav = 1 / mP**2
         rho_total = 0.0
@@ -326,10 +326,9 @@ class Bath:
             kappa_over_h = self._reduce_kappa(torch.stack(kappas).mean(dim=0))
 
         y2 = y1.squeeze(-1) ** 2
-        # g_p-weight y^2*E1^(p-1) in the particle's own g_power (AbstractParticle.g_weight, with the
-        # E this draw already carries); p=1 (default) is the byte-identical y^2-only fast path.
-        g_power = self.particles[ip].g_power
-        weight = y2 if g_power == 1 else g_tilt(y2, E1.reshape(-1).clamp(min=self.tiny), g_power)
+        # the tilt weight y^2*E1^(p-1) at the particle's own g_power, on the E this draw already
+        # carries (AbstractParticle.g_weight would rebuild it; see beans/particle.py's header)
+        weight = tilt_weight(y2, E1.reshape(-1).clamp(min=self.tiny), self.particles[ip].g_power)
         # kappa is a rate on f, so (unlike step_term) it carries NO g_p weight -- the weight cancels
         # in d(step_term)/d(g). Clamped >=0: negative (growth) directions fall back to explicit-in-f.
         return CollisionStepTerm(
@@ -558,7 +557,7 @@ class CollisionTerm:
             return
         ctx = _madnis_context(device)
         flow_index = next(_madnis_flow_counter)
-        # conditioning is automatic (no config knob): y1 always, rho when the march has control
+        # conditioning is automatic (no config knob): y1 always, condition when the march has control
         # points -- see beans/natgrad/flow_condition.py
         self._flow_cond = FlowCondition(automatic_names(self), self)
         flow = Flow(
@@ -715,7 +714,7 @@ class CollisionTerm:
                 idx = torch.multinomial(c, n_train, replacement=True, generator=self._rng)
                 hat_w = weighted[idx].sign()  # c[idx] > 0 guarantees +-1
             # row = the OUTER sample each training row came from: its condition, and (in a
-            # rho-conditional march) the control point its i_rest particles must be prepared at
+            # condition-conditional march) the control point its i_rest particles must be prepared at
             self._train_stash = TrainStash(
                 s.v[idx],
                 s.log_q[idx],
@@ -898,25 +897,27 @@ class CollisionTerm:
         """Temporarily re-prepare each i_rest particle so its state broadcasts against a flat
         (n_train, D) training subsample, which mixes outer rows. `row` is the outer row each
         subsample row came from: with no control points every row shares one state, so narrowing to
-        size 1 broadcasts (the cheap path); a rho-conditional march has one state PER row and
+        size 1 broadcasts (the cheap path); a condition-conditional march has one state PER row and
         gathers them. `row=None` leaves the state alone (callers whose v already matches the
         prepared batch). Restores on exit; not re-entrant."""
         if row is None:
             yield
             return
         idxs = sorted(set(self.idxs_in[1:]))
-        saved = [(i, self.particles[i].rho) for i in idxs]
+        saved = [(i, self.particles[i].condition) for i in idxs]
         # the prepared state is DATA for the score (never differentiated); keeping it off the tape
         # also keeps a grad-enabled caller from writing .grad into the distribution function
         with torch.no_grad():
-            for i, rho in saved:
-                self.particles[i].prepare(rho[:1] if rho.shape[-1] == 0 else rho[row])
+            for i, condition in saved:
+                self.particles[i].prepare(
+                    condition[:1] if condition.shape[-1] == 0 else condition[row]
+                )
         try:
             yield
         finally:
             with torch.no_grad():
-                for i, rho in saved:
-                    self.particles[i].prepare(rho)
+                for i, condition in saved:
+                    self.particles[i].prepare(condition)
 
     # --- public flow surface (beans/natgrad/flow_trainer.py is the only consumer) ---------------
 

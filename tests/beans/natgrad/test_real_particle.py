@@ -11,10 +11,10 @@ TINY_MLP = partial(MLP, hidden_channels=8, hidden_layers=2, activation="tanh")
 
 
 def _particle(n_dist=5, mass=0.0, is_boson=True, seed=0, **kwargs):
-    """A detbal-like particle with the direct-params (num_rho=0) net."""
+    """A detbal-like particle with the direct-params (condition_dim=0) net."""
     torch.manual_seed(seed)
     return LearnedParticle(
-        num_rho=0,
+        condition_dim=0,
         mass=mass,
         is_boson=is_boson,
         temperature=1.0,
@@ -25,12 +25,12 @@ def _particle(n_dist=5, mass=0.0, is_boson=True, seed=0, **kwargs):
 
 
 def _prepared(particle, Ns):
-    """prepare() at the single control point and return per-sample (rho, y, mass_T, eta_equi)."""
-    rho_cp = torch.zeros(1, particle.num_rho)
-    particle.prepare(rho_cp)
-    rho = rho_cp.expand(Ns, -1)
+    """prepare() at the single control point and return per-sample (condition, y, mass_T, eta_equi)."""
+    condition_cp = torch.zeros(1, particle.condition_dim)
+    particle.prepare(condition_cp)
+    condition = condition_cp.expand(Ns, -1)
     y = torch.linspace(0.05, 6.0, Ns)
-    return rho, y, *particle.natgrad_constants(rho)
+    return condition, y, *particle.natgrad_constants(condition)
 
 
 def _theta(particle):
@@ -46,9 +46,9 @@ def test_forward_matches_y2_get_f(is_boson, mass):
     """The pure per-sample forward returns y^2*f, matching the stateful y^2 * get_f(y) -- all four
     statistics/mass corners (no normalization divisor: f<=1 is automatic for fermions)."""
     particle = _particle(n_dist=8, mass=mass, is_boson=is_boson)
-    rho, y, *consts = _prepared(particle, Ns=32)  # consts = (mass_T, eta_equi)
+    condition, y, *consts = _prepared(particle, Ns=32)  # consts = (mass_T, eta_equi)
 
-    out = torch.func.vmap(particle)(rho, y, *consts)
+    out = torch.func.vmap(particle)(condition, y, *consts)
     ref = y**2 * particle.get_f(y.unsqueeze(0)).squeeze(0)
     assert out.shape == y.shape
     torch.testing.assert_close(out, ref)
@@ -58,8 +58,8 @@ def test_forward_is_pure_no_cache_leak():
     """forward reads no prepared state: garbage in particle._state / .mass leaves it unchanged
     (the per-sample constants arrive as explicit args, not via the prepared state)."""
     particle = _particle(n_dist=5)
-    rho, y, *consts = _prepared(particle, Ns=8)
-    before = torch.func.vmap(particle)(rho, y, *consts)
+    condition, y, *consts = _prepared(particle, Ns=8)
+    before = torch.func.vmap(particle)(condition, y, *consts)
 
     na = particle.generator.generator.num_params
     particle._state = ParticleState(
@@ -67,7 +67,7 @@ def test_forward_is_pure_no_cache_leak():
     )
     particle.mass = torch.rand(3)
 
-    after = torch.func.vmap(particle)(rho, y, *consts)
+    after = torch.func.vmap(particle)(condition, y, *consts)
     torch.testing.assert_close(after, before, rtol=0, atol=0)
 
 
@@ -102,7 +102,7 @@ def test_eta_channel_has_nonzero_jacobian(is_boson):
     """The eta-correction channel carries gradient (so eta is trainable): both the _DirectParams eta
     column (index 0) and the generator columns of d(y^2 f)/dtheta are non-zero."""
     particle = _particle(n_dist=5, is_boson=is_boson)
-    rho, y, *consts = _prepared(particle, Ns=12)
+    condition, y, *consts = _prepared(particle, Ns=12)
     theta = _theta(particle)
     assert list(theta) == ["net.generator_params"]
 
@@ -110,7 +110,7 @@ def test_eta_channel_has_nonzero_jacobian(is_boson):
         return torch.func.functional_call(particle, th, args_s)
 
     grads, _ = torch.func.vmap(torch.func.grad_and_value(fn), in_dims=(None, 0, 0, 0, 0))(
-        theta, rho, y, *consts
+        theta, condition, y, *consts
     )
     J = grads["net.generator_params"]  # (Ns, 1 + Na)
     assert J[:, 0].abs().sum() > 0  # eta-correction channel is used
@@ -123,14 +123,14 @@ def test_corr_and_shape_channels_both_gradient_through_mlp():
     channels (feeding corr AND the mixture shape via log_softmax) and the rate/conc channels carry
     gradient through the loss."""
     particle = _particle(n_dist=4, force_mlp=True, net=TINY_MLP)
-    rho, y, *consts = _prepared(particle, Ns=8)
+    condition, y, *consts = _prepared(particle, Ns=8)
     theta = _theta(particle)
 
     def fn(th, *args_s):
         return torch.func.functional_call(particle, th, args_s)
 
     grads, _ = torch.func.vmap(torch.func.grad_and_value(fn), in_dims=(None, 0, 0, 0, 0))(
-        theta, rho, y, *consts
+        theta, condition, y, *consts
     )
     last = f"net.mlp.{len(particle.net.mlp) - 1}"  # final Linear: out_channels = 3*n_dist rows
     w = grads[f"{last}.weight"]  # (Ns, 3*n_dist, in_channels)
@@ -144,17 +144,19 @@ def test_op_value_and_jac_on_real_particle(get_flat_funcs):
     from beans.natgrad import PerSampleJacobian
 
     particle = _particle(n_dist=5)
-    rho, y, *consts = _prepared(particle, Ns=12)
+    condition, y, *consts = _prepared(particle, Ns=12)
     theta, flatten, unflatten = get_flat_funcs(particle)
 
     def fn(th, *args_s):
         return torch.func.functional_call(particle, th, args_s)
 
-    op = PerSampleJacobian(fn, theta, (rho, y, *consts), unflatten)
+    op = PerSampleJacobian(fn, theta, (condition, y, *consts), unflatten)
     values, J = op.value_and_jac()
-    torch.testing.assert_close(values, particle.fit_quantity(rho, y), rtol=0, atol=0)
+    torch.testing.assert_close(values, particle.fit_quantity(condition, y), rtol=0, atol=0)
 
-    grads = torch.func.vmap(torch.func.grad(fn), in_dims=(None, 0, 0, 0, 0))(theta, rho, y, *consts)
+    grads = torch.func.vmap(torch.func.grad(fn), in_dims=(None, 0, 0, 0, 0))(
+        theta, condition, y, *consts
+    )
     torch.testing.assert_close(J, grads["net.generator_params"], rtol=0, atol=0)
 
 
@@ -171,10 +173,10 @@ def test_fermion_get_f_is_bounded(mass):
 def test_natgrad_constants_guards():
     """natgrad_constants needs a prepared cache at exactly one control point."""
     particle = _particle()
-    rho_cp = torch.zeros(1, particle.num_rho)
+    condition_cp = torch.zeros(1, particle.condition_dim)
     with pytest.raises(AssertionError):
-        particle.natgrad_constants(rho_cp)  # not prepared
+        particle.natgrad_constants(condition_cp)  # not prepared
 
-    particle.prepare(torch.zeros(2, particle.num_rho))
+    particle.prepare(torch.zeros(2, particle.condition_dim))
     with pytest.raises(AssertionError):
-        particle.natgrad_constants(rho_cp)  # two control points
+        particle.natgrad_constants(condition_cp)  # two control points

@@ -15,13 +15,13 @@ class DetailedBalanceExperiment(BaseExperiment):
 
     def init_physics_post(self):
         self.bath = SingleParticleBath(particle=self.particles[0])
-        # fixed one-point control rho0 (same network input each iteration)
-        self.rho0 = torch.zeros(1, self.particles[0].num_rho, device=self.device)
 
         self.val_tracker = {}
 
     def make_closure(self):
-        return equilibrium_pretrain_closure(self.particles, self.rho0, self.cfg.training.batchsize)
+        return equilibrium_pretrain_closure(
+            self.particles, self.condition0, self.cfg.training.batchsize
+        )
 
     def _collision_residual(self, nsamples):
         integrand = self.bath.get_collision_operator(nsamples=nsamples)
@@ -37,18 +37,18 @@ class DetailedBalanceExperiment(BaseExperiment):
     @torch.no_grad()
     def validate(self, step):
         self.particles.eval()
-        rho_cp = self.rho0
+        condition_cp = self.condition0
 
         residuals = []
         for p in self.particles:
-            p.prepare(rho_cp)
+            p.prepare(condition_cp)
             y = validation_grid().to(self.device) * p.temperature  # (G,)
             residuals.append(p.live_g(y) - p.equilibrium_g(y))
 
         val_loss = self._record_validation(step, *self._residual_metrics(*residuals))
 
         particle = self.particles[0]
-        particle.prepare(rho_cp)
+        particle.prepare(condition_cp)
 
         for name in ["eta", "energy", "pressure", "number"]:
             learned = getattr(particle, f"get_{name}_density")()
@@ -99,8 +99,8 @@ class DetailedBalanceExperiment(BaseExperiment):
 
     @torch.no_grad()
     def evaluate(self):
-        rho = self.rho0
-        self.bath.prepare(rho)
+        condition = self.condition0
+        self.bath.prepare(condition)
 
         dev, std = self._collision_residual(self.cfg.evaluation.nsamples)
         LOGGER.info(f"Collision integral = {dev:.2e} +/- {std:.2e}")

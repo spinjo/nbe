@@ -17,7 +17,7 @@ def _fp64():
 
 def _particle(is_boson=True):
     return LearnedParticle(
-        num_rho=0,
+        condition_dim=0,
         mass=0.0,
         is_boson=is_boson,
         temperature=1.0,

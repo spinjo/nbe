@@ -49,7 +49,7 @@ model:
                             # only in neff_runC_fd.yaml, so every neff-family config can set it from
                             # the CLI -- hydra's struct mode rejects an override of an absent key.
  neutrino_fd_mu: true       # give the FD arm a chemical potential as well as a temperature. True is
-                            # the RICHER ansatz (it matches n and rho separately, and the SM arm runs
+                            # the RICHER ansatz (it matches n and condition separately, and the SM arm runs
                             # at n/n_eq = 1.006, so mu carries real weight); false is the one-parameter
                             # T-only form. Ignored unless neutrino_fd.
 

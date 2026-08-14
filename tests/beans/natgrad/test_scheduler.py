@@ -10,7 +10,7 @@ def _natgrad(case, lr=1.0):
 def _step_once(opt, case):
     """One real optimizer step -- so scheduler.step() follows it, as in the training order."""
     target = torch.rand(case["Ns"]) + 0.5
-    opt.step_batch([(case["rho"], case["y"], target, None)])
+    opt.step_batch([(case["condition"], case["y"], target, None)])
 
 
 def test_cosine_anneals(make_const_case):

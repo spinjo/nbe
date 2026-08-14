@@ -12,7 +12,7 @@ GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
 
 def _particle(mass, is_boson=True, **kwargs):
     return LearnedParticle(
-        num_rho=0,
+        condition_dim=0,
         mass=mass,
         is_boson=is_boson,
         temperature=1.0,
@@ -61,13 +61,13 @@ def test_set_logx_scales_hubble():
     torch.set_default_dtype(torch.float64)
     p = _particle(mass=0.0)
     bath = Bath([p], mP=1e10, mass0=1.0)
-    rho = torch.zeros(1, 0)
+    condition = torch.zeros(1, 0)
 
-    p.prepare(rho)
+    p.prepare(condition)
     H1 = bath.get_hubble()
 
     p.set_logx(math.log(2.0))
-    p.prepare(rho)
+    p.prepare(condition)
     H2 = bath.get_hubble()
 
     assert torch.isfinite(H2).all()

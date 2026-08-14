@@ -60,7 +60,7 @@ def _flow(input_dim, bin_count=10, hidden=16, layers=3, scale=0.3, condition_dim
         (4, 10, 3, 1),  # the production 2->2 dim (gauge-fixed: D=4, 2 coupling blocks)
         (5, 10, 3, 1),
         (7, 10, 3, 1),  # the production 2->3 dim (gauge-fixed: D=7)
-        (8, 10, 3, 3),  # ... and several (y1 + a multi-column rho)
+        (8, 10, 3, 3),  # ... and several (y1 + a multi-column condition)
     ],
 )
 def test_flow_mirror_matches_madspace_values(input_dim, bin_count, layers, condition_dim):

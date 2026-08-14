@@ -741,7 +741,7 @@ class AdiabaticClosure:
             y_min=e.tiny,
         )
         H = 0.5 * (H + H.transpose(-1, -2))
-        # the Hubble rate is BATCH-CONSTANT: every conditioning row of rho is an identical copy, so
+        # the Hubble rate is BATCH-CONSTANT: every conditioning row is an identical copy, so
         # each particle's energy density -- and hence H -- repeats across the prepared batch. Taking
         # the scalar keeps `y` free to carry any leg shape ((Ns, N) inside the kernels, (N,) on a
         # telemetry grid) instead of having to line up with the prepared batch. `diagnostics` checks

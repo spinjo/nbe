@@ -14,7 +14,7 @@ es_min_delta: 0.0            # min relative val improvement to reset ES patience
 # collision-unconstrained moments: the shape GN step is made exactly free of them and they are
 # resolved by a rank-k solve on the autodiff moment gradients (beans/natgrad/pins.py), so the
 # mechanism is parametrization-agnostic (direct params, MLP head, equilibrium (T, mu) alike).
-# Under a DISCRETE rho prior the rows split per control point automatically -- no knob.
+# Under a DISCRETE condition prior the rows split per control point automatically -- no knob.
 pin_number: true             # pin the IS number moment n = sum(g/q) to the target's
 pin_energy: true             # pin the INTENSIVE mean energy <E> = e/n to the target's. With both on the
                              # pinned pair is exactly the two raw target sums (n_t, e_t), which are plain
@@ -30,9 +30,9 @@ pin_rcond: 1.0e-6            # eigenfilter on the k x k pin GRAM, NOT natgrad.so
                              # F). det G ~ n^2*Var(E), so it cuts on relative energy spread: a flat spectrum
                              # drops the energy row and the number pin still lands.
 stratified: false            # draw the outer batch by exact stratified inverse-CDF instead of iid -- same
-                             # density, lower estimator variance; composes with any g_measure and particle class.
-g_measure: number            # which moment g_p(y) = y^2*E(y)^(p-1)*f is fitted & sampled: eta(p=0) |
-                             # number(p=1) | energy(p=2); a training choice (physics is p-invariant).
+                             # density, lower estimator variance; composes with any tilt and particle class.
+g_measure: number            # the TILT: fitted/sampled measure g_p = g_0*E^p, g_0 = y^2*f/E --
+                             # eta(p=0)|number(p=1)|energy(p=2). Canonical statement in beans/particle.py.
 
 weight_decay: 0
 clip_grad_norm: null

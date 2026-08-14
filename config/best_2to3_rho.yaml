@@ -19,7 +19,7 @@ collision:
  nsamples: 2000           # the 9-dim 2->3 MC is noisier than 2->2 (BEST uses neval=1e7 vs 1e6)
  accumulate_nsamples: 3
 
-# best_2to3 runs Ns=300; with an iid rho draw those points must cover a 2-D (y, rho) function, and
+# best_2to3 runs Ns=300; with an iid condition draw those points must cover a 2-D (y, condition) function, and
 # they also carry the moment pins' sampling error. 1000 is the smallest batch that keeps the per-
 # coupling pin targets at roughly best_2to3's own single-point precision -- and it is ~3.3x the step
 # cost on the 5-leg collision, so time a few steps before committing to a sweep.

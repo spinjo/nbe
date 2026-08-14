@@ -12,7 +12,7 @@ GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
 
 def _particle():
     return LearnedParticle(
-        num_rho=0,
+        condition_dim=0,
         mass=0.0,
         is_boson=True,
         temperature=1.0,
@@ -37,8 +37,8 @@ def test_trajectory_roundtrip_and_nearest():
     with torch.no_grad():
         p.net.generator_params.copy_(torch.full_like(p.net.generator_params, -99.0))
 
-    rho = torch.zeros(1, 0)
-    li = traj.restore_nearest(math.log(3.0), rho)
+    condition = torch.zeros(1, 0)
+    li = traj.restore_nearest(math.log(3.0), condition)
     assert li == math.log(2.0)
     torch.testing.assert_close(p.net.generator_params, saved[2.0], rtol=0, atol=0)
     assert p._logx == math.log(3.0)  # the requested logx, not the snapshot's

@@ -10,15 +10,15 @@ from experiments.best.collisions import BestCollisionTerm
 
 class StaticBox(Bath):
     def get_hubble(self):
-        rho = self.particles[0].rho
-        return rho.new_ones(rho.shape[0], 1, 1)
+        condition = self.particles[0].condition
+        return condition.new_ones(condition.shape[0], 1, 1)
 
 
 class Elastic2to2(StaticBox):
     """BEST Fig 3: phi phi -> phi phi, |M|^2=coupling^2 flat, multiplicity=2. multiplicity counts phi
     on the pinned side, independent of |M|^2's symmetry convention."""
 
-    def __init__(self, coupling, rho_prior=None, **kwargs):
+    def __init__(self, coupling, condition_prior=None, **kwargs):
         super().__init__(**kwargs)
         assert len(self.particles) == 1
         proc = BestCollisionTerm(
@@ -26,7 +26,7 @@ class Elastic2to2(StaticBox):
             idxs_out=(0, 0),
             particles=self.particles,
             coupling=coupling,
-            rho_prior=rho_prior,
+            condition_prior=condition_prior,
             multiplicity=2.0,
         )
         self.process_list = [proc]
@@ -38,7 +38,7 @@ class Cannibal2to3(StaticBox):
     Eq. 7): C2 = observed on the 2-side (idxs_in=(0,0), idxs_out=(0,0,0), multiplicity 2), C3 = observed
     on the 3-side (idxs_in=(0,0,0), idxs_out=(0,0), multiplicity 3). Both share |M|^2=coupling^2."""
 
-    def __init__(self, coupling, rho_prior=None, **kwargs):
+    def __init__(self, coupling, condition_prior=None, **kwargs):
         super().__init__(**kwargs)
         assert len(self.particles) == 1
         c2 = BestCollisionTerm(
@@ -46,7 +46,7 @@ class Cannibal2to3(StaticBox):
             idxs_out=(0, 0, 0),
             particles=self.particles,
             coupling=coupling,
-            rho_prior=rho_prior,
+            condition_prior=condition_prior,
             multiplicity=2.0,
         )
         c3 = BestCollisionTerm(
@@ -54,7 +54,7 @@ class Cannibal2to3(StaticBox):
             idxs_out=(0, 0),
             particles=self.particles,
             coupling=coupling,
-            rho_prior=rho_prior,
+            condition_prior=condition_prior,
             multiplicity=3.0,
         )
         self.process_list = [c2, c3]

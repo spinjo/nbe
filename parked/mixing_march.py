@@ -407,7 +407,7 @@ class NeffMixingSector(NeffMixingSectorMixin, NeffBathBase):
 #         m = self.cfg.model.mixing
 #         donor = self.particles[0]
 #         donor.set_logx(self.logx0)
-#         donor.prepare(self.rho0)
+#         donor.prepare(self.condition0)
 #         for p in self.sector_particles:
 #             p.install_dictionary(
 #                 donor, rate_scales=tuple(m.dict_rate_scales),
@@ -415,7 +415,7 @@ class NeffMixingSector(NeffMixingSectorMixin, NeffBathBase):
 #                 dedup_rtol=float(m.dict_dedup_rtol),
 #             )
 #             p.set_logx(self.logx0)
-#             p.prepare(self.rho0)
+#             p.prepare(self.condition0)
 #             y = self.val_grid
 #             assert float(p.signed_g(y.reshape(1, -1)).abs().max()) == 0.0
 #             assert bool((p.envelope_g(y.reshape(1, -1)) > 0).all())

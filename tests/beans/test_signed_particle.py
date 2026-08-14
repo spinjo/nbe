@@ -39,9 +39,9 @@ def _signed(donor, eps_floor=1e-3, **install):
     return s
 
 
-def _prepared(s, rho=None):
-    rho = torch.zeros(1, 0) if rho is None else rho
-    s.prepare(rho)
+def _prepared(s, condition=None):
+    condition = torch.zeros(1, 0) if condition is None else condition
+    s.prepare(condition)
     return s
 
 
@@ -130,15 +130,15 @@ def test_signed_g_is_linear_in_the_amplitudes(dtype64):
 
 def test_fit_quantity_matches_signed_g_and_has_full_rank_jacobian_at_zero(dtype64):
     s = _prepared(_signed(_donor(seed=4)))
-    rho = torch.zeros(6, 0)
-    s.prepare(rho)
+    condition = torch.zeros(6, 0)
+    s.prepare(condition)
     y = torch.logspace(-1.5, 1.0, 6)
-    got = s.fit_quantity(rho, y)
+    got = s.fit_quantity(condition, y)
     assert torch.allclose(got, s.signed_g(y.reshape(-1, 1)).reshape(-1), rtol=1e-12)
 
     # dg/da_k = phi_k(y) != 0: at a = 0 the march wakes up with a full-rank Jacobian
     p = s.net.generator_params
-    g = s.fit_quantity(rho, y)
+    g = s.fit_quantity(condition, y)
     jac = torch.stack([torch.autograd.grad(g[i], p, retain_graph=True)[0] for i in range(6)])
     assert jac.shape == (6, s.n_dict)
     assert torch.linalg.matrix_rank(jac) == 6

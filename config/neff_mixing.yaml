@@ -30,7 +30,7 @@ model:
                             # 1 = the V6 spelling (own-slope implicit, radius <= 0.59), which leaks
                             # linearly in this value. Read it as: robustness bought with energy.
   kernel_offdiag: true      # feed the closure's off-diagonals to the collision kernels. ON by
-                            # default: Bennett et al. 2012.02726 measured the diagonal-only-rho
+                            # default: Bennett et al. 2012.02726 measured the diagonal-only-condition
                             # variant of {I_nunu}_aa at |dNeff| ~ 2e-4, twice the 1e-4 target.
   psd_cap: 1.0              # clamp |F*_ab| <= cap*sqrt(f_a f_b), the Cauchy-Schwarz bound the exact
                             # solution obeys; a nonzero psd_clamped meter argues for the ATAO closure

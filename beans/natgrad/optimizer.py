@@ -15,8 +15,9 @@ from .solvers import NaiveEighSolver
 class NaturalGradientOptimizer(torch.optim.Optimizer):
     """Natural-gradient (Gauss-Newton) optimizer differentiating directly through the particles.
 
-    Each particle exposes a pure per-sample ``forward(rho_s, y_s, *consts_s)`` plus
-    ``natgrad_constants(rho)``; theta is its requires_grad ``named_parameters()``. Each step builds a
+    Each particle exposes a pure per-sample ``forward(condition_s, y_s, *consts_s)`` plus
+    ``natgrad_constants(condition)``; theta is its requires_grad ``named_parameters()``. Each step
+    builds a
     ``PerSampleJacobian``, forms the update direction, and applies it to the live parameters.
 
     The update direction is the ``solver``'s (Gauss-Newton for the spectral solvers, plain gradient
@@ -108,9 +109,9 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         wr = r if weights is None else weights * r
         return 0.5 * (wr * r).sum()
 
-    def _build_op(self, i, rho, y):
+    def _build_op(self, i, condition, y):
         particle = self._particles[i]
-        args = (rho, y, *particle.natgrad_constants(rho))
+        args = (condition, y, *particle.natgrad_constants(condition))
 
         def fn(theta, *args_s):  # pure per-sample scalar; theta enters via functional_call
             return torch.func.functional_call(particle, theta, args_s)
@@ -161,13 +162,13 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         return self.solver.unflatten(delta_flat), alpha, extra
 
     @torch.no_grad()
-    def relinearize(self, i, rho, y, weights):
+    def relinearize(self, i, condition, y, weights):
         """Factorize a fresh Jacobian at the LIVE theta and return the solver, for a constraint solve
         that has walked away from the shape step's linearization (see natgrad.pins). Overwrites
         the shared solver's cached factorization, so bind what you need before calling it again.
         `weights` must not be None here (it sets the rhs dtype/shape), unlike step_batch/_direction."""
         self.solver.factorize(
-            self._build_op(i, rho, y),
+            self._build_op(i, condition, y),
             torch.zeros_like(weights),  # rhs unused: the caller supplies its own right-hand sides
             weights=weights,
             chunk_size=self.chunk_size,
@@ -178,7 +179,7 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
     def step_batch(self, batch, apply=True):
         """One optimization step over all particles.
 
-        batch: one per-particle ``(rho, y, target, weights[, pins, w_fn])`` (see the optional-item
+        batch: one per-particle ``(condition, y, target, weights[, pins, w_fn])`` (see the optional
         comments below), in self._particles order. Named step_batch, not step, because it takes the
         batch directly rather than torch.optim's re-evaluating closure.
         apply=False reports diagnostics without moving theta (step_scale is None). It still binds each
@@ -192,12 +193,12 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         info = {k: [] for k in ("loss", "step_scale", *self.DIAGNOSTIC_KEYS)}
         pres = []  # kept on device; one fetch for every species at the end
         for i, item in enumerate(batch):
-            rho, y, target, weights = item[:4]
+            condition, y, target, weights = item[:4]
             pins = item[4] if len(item) > 4 else None
             # optional 6th element: fresh-weight closure w_fn(values) -> weights, re-evaluated at each
             # line-search candidate. None -> everything is weighted by the frozen `weights`.
             w_of = (item[5] if len(item) > 5 else None) or (lambda _vals, w=weights: w)
-            op = self._build_op(i, rho, y)
+            op = self._build_op(i, condition, y)
             p_hat = op.value_and_jac(self.chunk_size)[0]
             r = p_hat - target
             pre = self._half_weighted_sq(r, w_of(p_hat))

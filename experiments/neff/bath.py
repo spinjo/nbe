@@ -10,11 +10,11 @@ import math
 import torch
 
 from beans.bath import Bath, CollisionStepTerm, CollisionTerm
-from beans.conditioning import rho_groups
+from beans.conditioning import condition_groups
 from beans.estimators import ratio_flux
 from beans.kinematics import minkowski_inner
 from beans.logger import LOGGER
-from beans.particle import g_tilt
+from beans.particle import tilt_weight
 from experiments.neff import mixing as mx
 
 _TINY = torch.finfo(torch.float64).tiny
@@ -61,7 +61,7 @@ class NeffBathBase(Bath):
         self._nu_flux = {}
         self._nu_flux_raw = {}
         self.flux_min_rows = (
-            4  # rows per rho stratum below which the per-point ratio is warned about
+            4  # rows per condition stratum below which the per-point ratio is warned about
         )
         self._flux_rows_warned = False
         self.electron = self.particles[0]  # electron is always bath particle 0
@@ -107,7 +107,7 @@ class NeffBathBase(Bath):
         # `groups` (inverse indices, n_groups) generalizes beans.estimators.ratio_flux's single
         # ratio to one INDEPENDENT scalar ratio per control point: unbiased per point (the scalar
         # estimator validated on unconditional runs), no basis, no truncation. A global polynomial
-        # projection in rho was measured biased -- the flux's Legendre spectrum decays too slowly
+        # projection in condition was measured biased -- the flux's Legendre spectrum decays too slowly
         # across the annihilation front for any usable order. None -> the shared scalar estimator.
         if groups is None:
             return ratio_flux(h, num_per, den_per)
@@ -131,25 +131,25 @@ class NeffBathBase(Bath):
         return F, float(resid.sqrt() / den.abs())
 
     def _flux_groups(self, p):
-        """(inverse indices, n_groups) of the outer batch's rho strata -- rows sharing a control
-        point EXACTLY, on every rho column -- or None when the flux is the plain scalar ratio
+        """(inverse indices, n_groups) of the outer batch's condition strata -- rows sharing a
+        control point EXACTLY, on every column -- or None when the flux is the plain scalar ratio
         (unconditional march).
 
-        The flux is a ratio of two y-integrals at fixed rho, so a stratum needs several rows to
+        The flux is a ratio of two y-integrals at fixed condition, so a stratum needs several rows to
         average the y direction over. A continuous prior gives one row per stratum, which estimates
         the ratio of the integrands rather than the ratio of the integrals; `flux_min_rows` warns
         once when that is what the run is doing (the pin rows, being linear, keep their strata at
-        one row and so use `rho_groups` unguarded)."""
-        rho = p.rho
-        groups = rho_groups(rho, min_rows=1)
+        one row and so use `condition_groups` unguarded)."""
+        condition = p.condition
+        groups = condition_groups(condition, min_rows=1)
         if groups is None:
             return None
         inv, n_groups = groups
-        rows = rho.shape[0] / n_groups
+        rows = condition.shape[0] / n_groups
         if rows < self.flux_min_rows and not self._flux_rows_warned:
             self._flux_rows_warned = True
             LOGGER.warning(
-                f"nu->EM flux: {n_groups} control points in a batch of {rho.shape[0]} "
+                f"nu->EM flux: {n_groups} control points in a batch of {condition.shape[0]} "
                 f"({rows:.1f} rows each). The per-point ratio averages the y integral over that "
                 f"many samples; below {self.flux_min_rows} it is a ratio of integrands, not of "
                 "integrals. Set model.bsm.mass_support to stratify, or raise training.batchsize."
@@ -163,13 +163,13 @@ class NeffBathBase(Bath):
         p = self.particles[ip]
         y = y.reshape(-1)
         E = p.get_energy(y).reshape(-1)
-        # q must match the outer measure (density the OUTER y were drawn from), else the ratio picks up
-        # a spurious factor of E; outer_log_prob is q_p propto y^2 E^(p-1) f in the particle's own
-        # g_measure (p=0 reduces to get_log_prob), matching the stepper's _sampling_density.
+        # q must match the TILTED outer measure the y were drawn from, else the ratio picks up a
+        # spurious factor of E; outer_log_prob is that density, matching the stepper's
+        # _sampling_density.
         q = p.outer_log_prob(y).reshape(-1).exp()
         g = y**2 * p.get_f(y).reshape(-1)  # live y^2*f, NUMBER units (the IS integrand for rho)
-        # step is in the particle's NATIVE g_measure units (y^2*E^(p-1)*C/H); boundary-convert to
-        # number units (p=1 fast path: no-op) before pairing it with the number-units g above.
+        # step is in the particle's own tilted units; untilt to number units (to_number_units, a no-op
+        # at p=1) before pairing it with the number-units g above.
         step = p.to_number_units(y, step.reshape(-1))
         groups = self._flux_groups(p)
         flux_E, se_frac = self._ratio_flux(E, step / q, g / q, groups)
@@ -649,9 +649,7 @@ class NeffMixing(NeffBathBase):
 
         y = y1.squeeze(-1)
         y2 = y**2
-        weight = (
-            y2 if p.g_power == 1 else g_tilt(y2, E1.reshape(-1).clamp(min=self.tiny), p.g_power)
-        )
+        weight = tilt_weight(y2, E1.reshape(-1).clamp(min=self.tiny), p.g_power)
         slots = self.closure.index_of(ip)
         i = self.closure.species_index(ip)
         D = kappa_over_h.clamp(min=0.0)  # (Ns, 9), all nine component dampings

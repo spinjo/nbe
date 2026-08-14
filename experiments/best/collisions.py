@@ -14,18 +14,19 @@ class BestCollisionTerm(CollisionTerm):
     artifact), and a 2->3 final state can put a leg near rest. The floor applies to EVERY leg,
     including the observed one; on 2->2/3->2 it is negligible rather than a no-op."""
 
-    def __init__(self, *args, coupling=1.0, rho_prior=None, f_eval_floor=1e-2, **kwargs):
+    def __init__(self, *args, coupling=1.0, condition_prior=None, f_eval_floor=1e-2, **kwargs):
         super().__init__(*args, f_eval_floor=f_eval_floor, **kwargs)
         self.coupling = coupling
-        # makes |M|^2 = coupling^2 * scale(rho) per-row; read off the LIVE prepared particle, so a
-        # row's coupling and its f are the same physical point by construction
-        self.rho_prior = rho_prior
+        # makes |M|^2 = coupling^2 * the coupling axis's factor per-row; read off the LIVE prepared
+        # particle, so a row's coupling and its f are the same physical point by construction
+        self.condition_prior = condition_prior
 
     def coupling_sq(self):
-        """coupling^2 per outer row: a float without a prior, else a (B, 1) column."""
-        if self.rho_prior is None or not self.rho_prior.enabled:
+        """coupling^2 per outer row: a float without a coupling axis, else a (B, 1) column."""
+        if self.condition_prior is None or "coupling" not in self.condition_prior:
             return self.coupling**2
-        return self.coupling**2 * self.rho_prior.scale(self.particles[0].rho).reshape(-1, 1)
+        factor = self.condition_prior.value("coupling", self.particles[0].condition)
+        return self.coupling**2 * factor.reshape(-1, 1)
 
     def get_amplitude(self, p):
         s = p[..., 0, 0]  # (B, N) shape carrier

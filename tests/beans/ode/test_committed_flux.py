@@ -37,7 +37,7 @@ class _PatankarLinearBath(LinearBath):
 def _stepper(particles, bath, **over):
     opt = NaturalGradientOptimizer(particles, step_control="line_search")
     kw = dict(
-        rho0=torch.zeros(1, 0),
+        condition0=torch.zeros(1, 0),
         batchsize=8,
         nsamples=4,
         max_iters=50,

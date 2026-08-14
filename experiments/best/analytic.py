@@ -108,7 +108,7 @@ def _trapz(y, x, dim):
 def analytic_collision_2to2(
     p1_grid,
     particle,
-    rho0,
+    condition0,
     mass,
     coupling,
     multiplicity,
@@ -128,8 +128,9 @@ def analytic_collision_2to2(
     learned fit; None uses the particle's own get_f, which carries the pretrain fit error.
 
     `particle` is re-`prepare`d internally per p1-chunk at batch size len(chunk) when f_fn is None;
-    any prior prepared state is then overwritten and NOT restored. `rho0` is the (1, num_rho)
-    control point. p1_chunk bounds memory (largest tensor per chunk is (chunk, n_sub, n_F)). n_F is
+    any prior prepared state is then overwritten and NOT restored. `condition0` is the
+    (1, condition_dim) control point. p1_chunk bounds memory (largest tensor per chunk is
+    (chunk, n_sub, n_F)). n_F is
     the partner-axis resolution (p4 backward / p2 forward); n_sub is the t-substitution axis
     resolution (p3). The angular integral is closed-form, so it has no resolution parameter.
     """
@@ -143,7 +144,7 @@ def analytic_collision_2to2(
         p1_c = p1_grid[start : start + p1_chunk]
         c = p1_c.shape[0]
         if f_fn is None:
-            particle.prepare(rho0.expand(c, -1))
+            particle.prepare(condition0.expand(c, -1))
         get_f = particle.get_f if f_fn is None else f_fn
 
         p1v = p1_c.reshape(c, 1, 1)

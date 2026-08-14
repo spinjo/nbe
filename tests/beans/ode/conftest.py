@@ -12,7 +12,7 @@ Step = namedtuple("Step", ["step_term", "std", "c_over_h", "kappa"], defaults=[N
 
 
 class ConstParticle(nn.Module):
-    """g_hat(rho, y) = theta, independent of y.
+    """g_hat(condition, y) = theta, independent of y.
 
     Not an AbstractParticle (that would drag in the mixture/madspace machinery these tests exist to
     avoid), so it restates the plain-attribute surface the stepper reads. Keep in sync with
@@ -47,14 +47,14 @@ class ConstParticle(nn.Module):
         self._rho = None
         self._logx = 0.0
 
-    def forward(self, rho, y, *consts):
+    def forward(self, condition, y, *consts):
         return self.theta[0] + 0.0 * y  # 0*y ties the output to the vmapped input
 
-    def natgrad_constants(self, rho):
+    def natgrad_constants(self, condition):
         return ()
 
-    def fit_quantity(self, rho, y):
-        return torch.func.vmap(self)(rho, y, *self.natgrad_constants(rho))
+    def fit_quantity(self, condition, y):
+        return torch.func.vmap(self)(condition, y, *self.natgrad_constants(condition))
 
     def get_log_prob(self, y):
         return torch.zeros_like(y)  # uniform proposal q=1 for the Fisher-Rao fit weights
@@ -77,22 +77,22 @@ class ConstParticle(nn.Module):
     def set_logx(self, logx):
         self._logx = float(logx)
 
-    def prepare(self, rho):
-        self._rho = rho
+    def prepare(self, condition):
+        self._rho = condition
 
     def sample(self, n):
         z = torch.zeros(self._rho.shape[0], n)
         return z, z
 
-    # energy-tilted outer sampler surface (g_measure="number"/"energy"). E is flat here, so the tilt is
+    # tilted outer sampler surface (g_measure="number"/"energy"). E is flat here, so the tilt is
     # the identity -> exercises the stepper plumbing without changing physics.
     def get_eta_density(self):
         return self.theta.detach().abs() / (2 * self.theta[0].detach().abs())
 
-    def outer_log_prob(self, y, power=None):
+    def outer_log_prob(self, y):
         return self.get_log_prob(y)
 
-    def sample_outer(self, n, power=None):
+    def sample_outer(self, n):
         return self.sample(n)
 
 

@@ -1,9 +1,9 @@
-# Scenario iia amortized over BOTH BSM parameters: one march serves the (m_phi, r) plane. rho gains
+# Scenario iia amortized over BOTH BSM parameters: one march serves the (m_phi, r) plane. condition gains
 # a second channel r setting the A' mass r*m_phi (the paper's viable band is 2 < r <= 2.7; the lower
 # bound matches the r=2.01 anchor arms). Eval/gate grids are the num_masses x num_r product with the
 # r grid including the bounds, so the fixed-r anchors are eval points.
 #
-# BOTH axes are stratified: the nu->EM flux is a ratio of two y-integrals at FIXED rho, so its strata
+# BOTH axes are stratified: the nu->EM flux is a ratio of two y-integrals at FIXED condition, so its strata
 # are the PRODUCT support (9 x 3 = 27 points, batchsize/27 rows each). Leaving r continuous instead
 # collapses that to one row per stratum -- which is what scan28 ran, and its wave C measured the
 # resulting r-smoothing as +0.02 in N_eff below m_phi ~ 3 MeV.

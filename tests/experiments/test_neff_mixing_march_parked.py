@@ -88,10 +88,10 @@ def _build(osc_scale=1.0):
         p.set_logx(-2.0)
     for s in signed:
         s.install_dictionary(diag[0])
-    rho = torch.zeros(NS, 0)
+    condition = torch.zeros(NS, 0)
     for p in parts:
-        p.prepare(rho)
-    y, _ = diag[0].sample_outer(1, power=1)
+        p.prepare(condition)
+    y, _ = diag[0].sample_outer(1)
     return bath, y.reshape(-1).detach()
 
 

@@ -103,7 +103,7 @@ def setpoint_vals(particle, y):
 
 
 # --- coupling axis --------------------------------------------------------------------------------
-# Every page except coupling.pdf/pretrain_by_coupling.pdf renders at the reference control point rho=0
+# Every page except coupling.pdf/pretrain_by_coupling.pdf renders at the reference point c=0
 # (lambda == model.coupling), so a conditional run stays comparable to an unconditional one.
 
 
@@ -112,7 +112,7 @@ def _couplings(plot_dict):
 
 
 def _ref_index(couplings):
-    """Index of the reference control point rho=0 in the (symmetric, odd-n) grid."""
+    """Index of the reference control point condition=0 in the (symmetric, odd-n) grid."""
     return len(couplings) // 2
 
 

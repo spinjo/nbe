@@ -51,15 +51,15 @@ def _y1_unit_columns(term, y1):
     return 2.0 * u - 1.0
 
 
-def _rho_width(term):
-    rho = _observed(term).rho
-    return 0 if rho is None else int(rho.shape[-1])
+def _condition_width(term):
+    condition = _observed(term).condition
+    return 0 if condition is None else int(condition.shape[-1])
 
 
-def _rho_columns(term, y1):
-    rho = _observed(term).rho
-    # a (1, num_rho) state broadcasts against an Ns-point grid everywhere else (see particle._pad_like)
-    return rho if rho is None or rho.shape[0] != 1 else rho.expand(y1.shape[0], -1)
+def _condition_columns(term, y1):
+    c = _observed(term).condition
+    # a (1, condition_dim) state broadcasts against an Ns-point grid elsewhere (particle._pad_like)
+    return c if c is None or c.shape[0] != 1 else c.expand(y1.shape[0], -1)
 
 
 @dataclass(frozen=True)
@@ -71,28 +71,28 @@ class _Provider:
 _PROVIDERS = {
     "y1": _Provider(_one, _y1_columns),
     "y1_unit": _Provider(_one, _y1_unit_columns),  # alternative y1 parametrization (see above)
-    "rho": _Provider(_rho_width, _rho_columns),
+    "condition": _Provider(_condition_width, _condition_columns),
 }
 
 _FORCED = None  # measurement/testing override of automatic_names; see forced_conditions
 
 
 def automatic_names(term):
-    """The condition set for `term`: y1 always, rho when the march carries control points.
+    """The condition set for `term`: y1 always, condition when the march carries control points.
 
     Resolved once, at flow-build time (madspace freezes condition_dim there), which is why an
-    unprepared particle is an error rather than "no rho columns": that would silently ship a
-    y1-only flow into a rho-conditional march."""
+    unprepared particle is an error rather than "no condition columns": that would silently ship a
+    y1-only flow into a condition-conditional march."""
     if _FORCED is not None:
         return list(_FORCED)
-    if _observed(term).rho is None:
+    if _observed(term).condition is None:
         raise RuntimeError(
             f"madnis flow for {term!r} is being built before the particles were prepared, so the "
             "march's control points are unknown -- prepare() first (see automatic_names)"
         )
     names = ["y1"]
-    if _rho_width(term) > 0:
-        names.append("rho")
+    if _condition_width(term) > 0:
+        names.append("condition")
     return names
 
 

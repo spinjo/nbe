@@ -82,7 +82,7 @@ class ODEStepper:
         optimizer,
         scheme,
         *,
-        rho0,
+        condition0,
         batchsize,
         nsamples,
         max_iters,
@@ -98,7 +98,7 @@ class ODEStepper:
         conv_patience=1,
         weight_rel_floor=1e-4,
         pins=None,
-        rho_sampler=None,
+        condition_prior=None,
         tol=None,
         atol=1e-6,
         rtol=1e-3,
@@ -130,10 +130,12 @@ class ODEStepper:
         # use_patankar: semi-implicit (Patankar) rearrangement using the collision's own-leg rate
         # kappa -- same fixed point as plain Picard but contractive at any h*kappa. See schemes.py.
         self.use_patankar = use_patankar
-        self.rho0 = rho0  # (1, num_rho) reference control point
-        # draws the step's outer control points instead of replicating rho0; a disabled sampler
-        # normalizes to None so the single-control-point path stays free of its per-step overhead
-        self.rho_sampler = rho_sampler if getattr(rho_sampler, "enabled", False) else None
+        self.condition0 = condition0  # (1, condition_dim) reference control point
+        # draws the step's outer control points instead of replicating condition0; a prior with no
+        # axes normalizes to None, so the single-control-point path keeps no per-step overhead
+        self.condition_prior = (
+            condition_prior if getattr(condition_prior, "enabled", False) else None
+        )
         self.batchsize = batchsize  # Ns outer samples
         self.nsamples = nsamples  # inner MC samples for the collision integral
         self.accumulate_nsamples = (
@@ -202,7 +204,7 @@ class ODEStepper:
             self.particles,
             optimizer,
             self._fresh_fisher,
-            device=rho0.device,
+            device=condition0.device,
             eps=self.particles[0].eps,
             **(pins or {}),
         )
@@ -224,9 +226,9 @@ class ODEStepper:
         # run_step opens a slot (begin_step) and records its per-step / per-Picard curves into it; a
         # direct-construction test gets a throwaway instance.
         self.tel = telemetry or Telemetry(len(self.particles), batchsize=batchsize)
-        # The outer-batch importance density follows each particle's own g_measure (eta draws
-        # q propto y^2 f; number/energy draw the matching E^(p-1)-tilted q_power), so the IS-moment
-        # estimate is unbiased with machine-zero variance at the fitted moment.
+        # The outer-batch importance density follows each particle's own tilt (q_p propto g_p, see
+        # beans/particle.py's header), so the IS-moment estimate is unbiased with machine-zero
+        # variance at the fitted moment.
         # stratified: draw the outer batch by exact stratified inverse-CDF (beans.stratified) instead
         # of iid, same density but lower variance at equal B; falls back to iid without a stratified_law().
         self._stratified = stratified
@@ -237,31 +239,34 @@ class ODEStepper:
         )
 
         # un-marched equilibrium partners: enter the collision + shared Hubble, so
-        # prepared at the resampled rho_s each step, but carry no trained params (kept out of the batch)
+        # prepared at the resampled condition_s each step, but carry no trained params (kept out
+        # of the batch)
         bath_particles = bath.particles
         marched = {id(p) for p in self.particles}
         self._extra_particles = (
             [p for p in bath_particles if id(p) not in marched] if bath_particles else []
         )
 
-    def _rho(self, n):
-        if self.rho_sampler is None:
-            return self.rho0.expand(n, -1)
-        rho = self.rho_sampler.sample(n, device=self.rho0.device, dtype=self.rho0.dtype)
-        broadcast_(rho)  # multi-GPU: every rank must condition on the SAME control points
-        return rho
+    def _condition(self, n):
+        if self.condition_prior is None:
+            return self.condition0.expand(n, -1)
+        condition = self.condition_prior.sample(
+            n, device=self.condition0.device, dtype=self.condition0.dtype
+        )
+        broadcast_(condition)  # multi-GPU: every rank must condition on the SAME control points
+        return condition
 
-    def _g_minus(self, particle, rho, y, params_minus, consts_minus):
+    def _g_minus(self, particle, condition, y, params_minus, consts_minus):
         # frozen previous solution y^2*f; functional_call substitutes params without touching the live ones
         def f(r, yy):
             return torch.func.functional_call(particle, params_minus, (r, yy, *consts_minus))
 
-        return torch.func.vmap(f)(rho, y).detach()
+        return torch.func.vmap(f)(condition, y).detach()
 
     @torch.no_grad()
     def _draw_outer(self, particle, n_per_row):
         # n_per_row outer momenta per control point (NOT self.nsamples, the inner-MC budget). Both
-        # paths draw in the particle's own g_measure and are pure functions of the live state, so
+        # paths draw in the particle's own tilted measure and are pure functions of the live state, so
         # _sampling_density recomputes the matching density -- no draw-time log_q threading needed.
         # sample_stratified falls back to plain iid when the particle declares no stratified_law.
         if self._stratified:
@@ -271,8 +276,7 @@ class ODEStepper:
     @torch.no_grad()
     def _sampling_density(self, particle, y):
         # q: sampling density per outer point (the density y were DRAWN from). outer_log_prob pairs a
-        # 1-D y diagonally (each y_i at its own control point) and applies the exact E^p/<E^p> factor
-        # of the particle's own tilted measure (q_p propto y^2 E^(p-1) f; p=0 is get_log_prob).
+        # 1-D y diagonally (each y_i at its own control point) and applies the exact E^p/<E^p> tilt.
         return particle.outer_log_prob(y).reshape(-1).exp().detach()
 
     @staticmethod
@@ -316,7 +320,7 @@ class ODEStepper:
             )
 
     @torch.no_grad()
-    def _weights_and_pre_gn(self, particle, rho_s, y, q=None):
+    def _weights_and_pre_gn(self, particle, condition_s, y, q=None):
         # Fisher-Rao GN fit weights w = 1/(q*g), plus (g, q) -- the pre-GN IS-moment inputs -- from
         # the same forward pass, so the pre-GN checkpoint costs zero extra fit_quantity calls.
         # q: the density y was drawn from; None reads it at the live prepared state.
@@ -324,7 +328,7 @@ class ODEStepper:
         # its positive envelope, keeping w = 1/(q*.) (and every downstream sum of it) positive.
         if q is None:
             q = self._sampling_density(particle, y)
-        g = particle.fit_quantity(rho_s, y).reshape(-1).detach()
+        g = particle.fit_quantity(condition_s, y).reshape(-1).detach()
         return self._fisher_weight(q * self._weight_quantity(particle, g, y)), g, q
 
     # median of a chi^2_1 variable: normalizes the robust reduced chi^2 to ~1 at the MC noise floor
@@ -367,7 +371,7 @@ class ODEStepper:
 
     @torch.no_grad()
     def _residual_metrics(
-        self, rho_s, ys, g_targets, g_minuses, err_stds, weights, p_hats=None, errs=None
+        self, condition_s, ys, g_targets, g_minuses, err_stds, weights, p_hats=None, errs=None
     ):
         """(redchi2, sval, fres, err, by_species) -- the three residual reductions defined in the
         module docstring, from ONE pass over r = fit - g_target, plus the embedded local error when
@@ -388,7 +392,9 @@ class ODEStepper:
         ]
         chi, sv, fr, counts = [], [], [], []
         for j, p in enumerate(ps):
-            p_hat = (p.fit_quantity(rho_s, ys[j]) if p_hats is None else p_hats[j]).reshape(-1)
+            p_hat = (p.fit_quantity(condition_s, ys[j]) if p_hats is None else p_hats[j]).reshape(
+                -1
+            )
             r = p_hat - g_targets[j].reshape(-1)
             std = err_stds[j].reshape(-1)
             counts.append(max(r.numel(), 1))
@@ -417,7 +423,7 @@ class ODEStepper:
         # 1/(q*g) recomputed at the post-step g so the pin channel and the shape GN see one metric.
         return self._fisher_weight(q * self._weight_quantity(p, g, y))
 
-    def _pin_batch(self, rho_s, ys, g_targets, weights_list, qs_list, gs_list):
+    def _pin_batch(self, condition_s, ys, g_targets, weights_list, qs_list, gs_list):
         """Per-species GN batch items. The 5th element is the species' PinChannel, which the
         optimizer binds to make its step free of the pinned moments; the 6th is a fresh-Fisher
         closure w_fn(g) = 1/(q*g), re-evaluated at each line-search candidate instead of the
@@ -426,10 +432,10 @@ class ODEStepper:
         def w_fn(p, q, y):
             return lambda g_: self._fresh_fisher(p, q, g_, y)
 
-        channels = self.pins.build(rho_s, ys, g_targets, weights_list, qs_list, gs_list)
+        channels = self.pins.build(condition_s, ys, g_targets, weights_list, qs_list, gs_list)
         return [
             (
-                rho_s,
+                condition_s,
                 ys[j],
                 g_targets[j].detach(),
                 weights_list[j],
@@ -495,7 +501,7 @@ class ODEStepper:
         return max((math.sqrt(v) for v in torch.stack(terms).tolist()), default=0.0)
 
     @torch.no_grad()
-    def _cfl_step(self, rho_s, ys, g_minuses, weights, p_hats=None):
+    def _cfl_step(self, condition_s, ys, g_minuses, weights, p_hats=None):
         # Relative Fisher-Rao length of the step: sqrt(<dg,dg>_W / <g,g>_W) with dg = g_new - g_minus and
         # the solver's own metric <u,v>_W = sum w u v (w = 1/(q g)). <g,g>_W importance-estimates int g dy
         # ~ n, so this reduces to |dn/n| for a pure scale (corr) move but also sees shape motion -- a
@@ -504,7 +510,9 @@ class ODEStepper:
         for j, p in enumerate(self.particles):
             if not self._limits_step(p):
                 continue
-            g_new = (p.fit_quantity(rho_s, ys[j]) if p_hats is None else p_hats[j]).reshape(-1)
+            g_new = (p.fit_quantity(condition_s, ys[j]) if p_hats is None else p_hats[j]).reshape(
+                -1
+            )
             dg = g_new - g_minuses[j].reshape(-1)
             w = weights[j].reshape(-1)
             den = float((w * g_new * g_new).sum())
@@ -513,7 +521,7 @@ class ODEStepper:
         return worst
 
     @torch.no_grad()
-    def _record_flux(self, rho_s, ys, stages, g_targets, g_minuses, qs_draw):
+    def _record_flux(self, condition_s, ys, stages, g_targets, g_minuses, qs_draw):
         """Record the per-step MC-flux telemetry (axes B/E) into self.tel and RETURN the species-0
         injected-moment tuple (inj_n, inj_n_se, inj_E, inj_E_se) for run_march's selection-bias
         accounting (this quantity is NOT itself a stored curve).
@@ -523,9 +531,9 @@ class ODEStepper:
         the ratio -- the only channels that see cross-species transfer, so recorded only for
         n_species>1). Costs no collision evaluations of its own.
 
-        Everything here is converted to NUMBER units first: under g_measure=eta|energy the native
-        g_p = y^2*E^(p-1)*f is not the physical flux, and inj_n/inj_E feed run_march's selection-bias
-        accounting, not just a plot. Exact no-op at the default g_power == 1."""
+        Everything here is untilted to NUMBER units first: at p != 1 the native g_p is not the
+        physical flux, and inj_n/inj_E feed run_march's selection-bias accounting, not just a plot.
+        Exact no-op at the default g_power == 1."""
         tel = self.tel
         # the density the batch was actually DRAWN from, not a re-evaluation at the current theta: a
         # noop exit resolves its moments after the loop, so recomputing here would reweight every
@@ -678,7 +686,7 @@ class ODEStepper:
         # all ranks adopt the master's exit decision (flag AND reason) so the Picard loop breaks in
         # lockstep and every rank's telemetry agrees (the inputs are already identical via all-reduce,
         # but this guards against any rank-dependent drift)
-        dev = self.rho0.device
+        dev = self.condition0.device
         flag = self._FLAG_BY_CODE[broadcast_int(self._FLAG_CODES[flag], device=dev)]
         reason = self._REASON_BY_CODE[broadcast_int(self._REASON_CODES[reason], device=dev)]
         return flag, reason
@@ -698,9 +706,9 @@ class ODEStepper:
         params_minus = [
             {n: t.detach().clone() for n, t in p.named_parameters()} for p in self.particles
         ]
-        # the frozen-solution eval closes over row 0's constants, so they must not depend on rho
+        # the frozen-solution eval closes over row 0's constants, so they must not depend on it
         consts_all = [p.natgrad_constants(rho_coll) for p in self.particles]
-        if self.rho_sampler is not None:
+        if self.condition_prior is not None:
             assert all(bool((c == c.reshape(-1)[0]).all()) for cs in consts_all for c in cs), (
                 "natgrad_constants vary across control points; _g_minus cannot collapse them"
             )
@@ -729,14 +737,14 @@ class ODEStepper:
         dlogx_prev, dlogx_prev2 = _at(dlogx_prevs, 0), _at(dlogx_prevs, 1)
         # one outer batch for everything: the collision requires B=Ns, and the fit/GN/pin/telemetry
         # all read the same control points
-        rho_s = self._rho(self.batchsize)
+        condition_s = self._condition(self.batchsize)
         dlogx = logx_new - logx_minus
 
         broadcast_module_(
             self.particles
         )  # multi-GPU: sync warm-start/restored params before freezing
 
-        params_minus, consts_minus, n_old, e_old = self._freeze_previous(logx_minus, rho_s)
+        params_minus, consts_minus, n_old, e_old = self._freeze_previous(logx_minus, condition_s)
         # Picard iterations at logx_new
         for p in (*self.particles, *self._extra_particles):
             p.set_logx(logx_new)
@@ -762,7 +770,7 @@ class ODEStepper:
             # prepare ALL species at the live iterate before assembling any step term (each collision
             # reads every species' f), else species 0's target would use species 1's stale distribution.
             for p in (*self.particles, *self._extra_particles):
-                p.prepare(rho_s)
+                p.prepare(condition_s)
             # One outer batch (B=Ns) per species, from the resolved measure.
             ys, g_targets, errs, err_stds, g_minuses, live_steps = [], [], [], [], [], []
             for j, p in enumerate(self.particles):
@@ -773,16 +781,20 @@ class ODEStepper:
                     y_c, self.nsamples, ip=self.ips[j], accumulate=self.accumulate_nsamples
                 )
                 wall_coll += time.monotonic() - t_coll
-                g_minus = self._g_minus(p, rho_s, y_c, params_minus[j], consts_minus[j])
+                g_minus = self._g_minus(p, condition_s, y_c, params_minus[j], consts_minus[j])
                 # solution-history: g_{n-1}/g_{n-2} at the resampled y, from the carried frozen
                 # snapshots (params + consts) -- no old-time collision evaluation, no interpolation.
                 g_minus2 = (
-                    self._g_minus(p, rho_s, y_c, old_solution[j].params, old_solution[j].consts)
+                    self._g_minus(
+                        p, condition_s, y_c, old_solution[j].params, old_solution[j].consts
+                    )
                     if (self.scheme.n_prev_solutions >= 1 and old_solution is not None)
                     else None
                 )
                 g_minus3 = (
-                    self._g_minus(p, rho_s, y_c, old_solution2[j].params, old_solution2[j].consts)
+                    self._g_minus(
+                        p, condition_s, y_c, old_solution2[j].params, old_solution2[j].consts
+                    )
                     if (self.scheme.n_prev_solutions >= 2 and old_solution2 is not None)
                     else None
                 )
@@ -791,7 +803,7 @@ class ODEStepper:
                 # same g_p units as g_minus/step_term), so it can rearrange to the contractive point.
                 if self.use_patankar:
                     kappa = live.kappa
-                    g_live = p.fit_quantity(rho_s, y_c).reshape(-1).detach()
+                    g_live = p.fit_quantity(condition_s, y_c).reshape(-1).detach()
                 else:
                     kappa = g_live = None
                 g_target, _std, err, err_std = self.scheme.build(
@@ -819,7 +831,7 @@ class ODEStepper:
             weights_list, qs_list, gs_list = [], [], []
             for j, p in enumerate(self.particles):
                 q_draw = self._sampling_density(p, ys[j])
-                w_j, g_pre_j, q_j = self._weights_and_pre_gn(p, rho_s, ys[j], q=q_draw)
+                w_j, g_pre_j, q_j = self._weights_and_pre_gn(p, condition_s, ys[j], q=q_draw)
                 weights_list.append(w_j)
                 qs_list.append(q_j)
                 gs_list.append(g_pre_j.reshape(-1))
@@ -839,7 +851,14 @@ class ODEStepper:
             # gs_list is fit_quantity at this theta and this draw; reuse it instead of three more
             # vmapped forward passes (nothing writes theta since it was built)
             val, sval, mse, err_now, res_by = self._residual_metrics(
-                rho_s, ys, g_targets, g_minuses, err_stds, weights_list, p_hats=gs_list, errs=errs
+                condition_s,
+                ys,
+                g_targets,
+                g_minuses,
+                err_stds,
+                weights_list,
+                p_hats=gs_list,
+                errs=errs,
             )
             if sval0 is None:
                 sval0 = sval
@@ -908,13 +927,13 @@ class ODEStepper:
             # and the batch build. `flag` is decided above, so did_pin never depends on `info`.
             info = {}
             if apply_now or did_pin:
-                batch = self._pin_batch(rho_s, ys, g_targets, weights_list, qs_list, gs_list)
+                batch = self._pin_batch(condition_s, ys, g_targets, weights_list, qs_list, gs_list)
                 if is_master():
                     info = self.optimizer.step_batch(batch, apply=apply_now) or {}
             # pin solve after the shape GN, master-only; the broadcast below propagates both. Runs
             # with both pins off too, to keep the gn checkpoint telemetry fresh.
             if did_pin and is_master():
-                self.pins.solve(rho_s, ys, qs_list, pre_gn=pre_gn)
+                self.pins.solve(condition_s, ys, qs_list, pre_gn=pre_gn)
             elif not did_pin:
                 self.pins.clear()
             theta_moved = did_pin
@@ -941,12 +960,12 @@ class ODEStepper:
                 # (cap applies on the prior iter and never re-prepares; a noop solves its moments
                 # after the exit). Refresh prepare() before any fit_quantity/get_*_density below.
                 for p in (*self.particles, *self._extra_particles):
-                    p.prepare(rho_s)
+                    p.prepare(condition_s)
             # Fisher-Rao step length: a generic "big jump" bound that rejects runaways, caps accumulation
             # creep in the stiff tail, and still allows large steps where the solution is genuinely
             # frozen (cfl ~ 0). Cheap (no collision MC), computed on every usable exit as a diagnostic
             # even when the guard is off.
-            cfl = self._cfl_step(rho_s, ys, g_minuses, weights_list)
+            cfl = self._cfl_step(condition_s, ys, g_minuses, weights_list)
             n_new, e_new = self._densities()
             n_fl = [self._moment_floor(p, "number") for p in self.particles]
             e_fl = [self._moment_floor(p, "energy") for p in self.particles]
@@ -1035,7 +1054,9 @@ class ODEStepper:
             )
             self._warn_low_ess(ess_list, tail_k_list)
             # B/E flux telemetry (rate/jack/joint_rate); returns the species-0 inj tuple.
-            inj_tuple = self._record_flux(rho_s, ys, live_steps, g_targets, g_minuses, qs_list)
+            inj_tuple = self._record_flux(
+                condition_s, ys, live_steps, g_targets, g_minuses, qs_list
+            )
             # F-axis per-species stiffness diagnostic.
             tel.rec_species(
                 "hkappa",

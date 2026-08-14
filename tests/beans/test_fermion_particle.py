@@ -25,13 +25,13 @@ GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
 TINY_MLP = partial(MLP, hidden_channels=8, hidden_layers=2, activation="tanh")
 
 
-def _mlp_particle(n_dist=6, mass=0.5, is_boson=True, num_rho=1, seed=0, **kwargs):
-    # num_rho>0 MLP: distinct rho rows -> distinct per-row params, so a wrong batch/sample pairing
+def _mlp_particle(n_dist=6, mass=0.5, is_boson=True, condition_dim=1, seed=0, **kwargs):
+    # condition_dim>0 MLP: distinct condition rows -> distinct per-row params, so a wrong batch/sample pairing
     # cannot hide behind identical rows.
     torch.manual_seed(seed)
     return LearnedParticle(
         net=TINY_MLP,
-        num_rho=num_rho,
+        condition_dim=condition_dim,
         mass=mass,
         is_boson=is_boson,
         temperature=1.0,
@@ -46,10 +46,10 @@ def _mlp_particle(n_dist=6, mass=0.5, is_boson=True, num_rho=1, seed=0, **kwargs
 
 @pytest.mark.parametrize("is_boson", [True, False])
 def test_get_f_and_log_prob_1d_are_diagonal(is_boson):
-    p = _mlp_particle(is_boson=is_boson, num_rho=1, seed=1)
+    p = _mlp_particle(is_boson=is_boson, condition_dim=1, seed=1)
     B = 16
-    rho = torch.linspace(-1.0, 1.0, B).unsqueeze(-1)  # distinct rows
-    p.prepare(rho)
+    condition = torch.linspace(-1.0, 1.0, B).unsqueeze(-1)  # distinct rows
+    p.prepare(condition)
     y = torch.linspace(0.1, 5.0, B)
 
     f_1d = p.get_f(y)
@@ -67,7 +67,7 @@ def test_get_f_and_log_prob_1d_are_diagonal(is_boson):
 @pytest.mark.parametrize("is_boson", [True, False])
 def test_get_log_prob_b1_matches_2d(is_boson):
     # flow-trainer contract: prepared at one control point (B=1), a 1-D (n,) query returns (n,).
-    p = _mlp_particle(is_boson=is_boson, num_rho=1, seed=2)
+    p = _mlp_particle(is_boson=is_boson, condition_dim=1, seed=2)
     p.prepare(torch.zeros(1, 1))
     y = torch.linspace(0.1, 5.0, 20)
     lp = p.get_log_prob(y)
@@ -80,7 +80,7 @@ def test_get_log_prob_b1_matches_2d(is_boson):
 
 @pytest.mark.parametrize("is_boson", [True, False])
 def test_learned_sample_fractional_factor(is_boson):
-    p = _mlp_particle(is_boson=is_boson, num_rho=0, pauli_oversample=2.5, seed=3)
+    p = _mlp_particle(is_boson=is_boson, condition_dim=0, pauli_oversample=2.5, seed=3)
     p.prepare(torch.zeros(1, 0))
     y, _ = p.sample(nsamples=17)
     assert y.shape == (1, 17)
@@ -139,7 +139,7 @@ def test_degenerate_learned_fermion_sample_warns():
     """LearnedParticle.sample warns when the mean Pauli acceptance (norm) collapses -- driven by a
     large forced eta so f -> 1."""
     torch.set_default_dtype(torch.float64)
-    p = _mlp_particle(is_boson=False, num_rho=0, mass=0.2, seed=7)
+    p = _mlp_particle(is_boson=False, condition_dim=0, mass=0.2, seed=7)
     p.prepare(torch.zeros(1, 0))
     p.shift_corr(15.0)  # force a huge eta scale -> f_bare >> 1 -> tiny acceptance norm
     p.prepare(torch.zeros(1, 0))

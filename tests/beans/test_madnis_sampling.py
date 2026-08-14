@@ -84,7 +84,7 @@ class _MadnisMockBath(Bath):
 
 def _learned_particle(mass=0.0, is_boson=True, n_dist=8):
     return LearnedParticle(
-        num_rho=0,
+        condition_dim=0,
         mass=mass,
         is_boson=is_boson,
         temperature=1.0,
@@ -97,7 +97,7 @@ def _learned_particle(mass=0.0, is_boson=True, n_dist=8):
 
 
 def _check_transform(particle, ns=6):
-    particle.prepare(torch.zeros(ns, getattr(particle, "num_rho", 0) or 0))
+    particle.prepare(torch.zeros(ns, getattr(particle, "condition_dim", 0) or 0))
     y = torch.linspace(0.05, 8.0, 40).unsqueeze(0).expand(ns, -1).clone()
 
     u, ld_to = particle.map_to_unit(y)
@@ -143,8 +143,8 @@ def test_transform_clamps_extremes():
     assert torch.isfinite(y_back).all() and torch.isfinite(ld_from).all()
 
 
-def test_dynamic_map_params_track_a_mixture_tilt():
-    # a rate-channel tilt changes E[z] -> the map scale b = 1/E[z] must track it
+def test_dynamic_map_params_track_a_mixture_shift():
+    # a rate-channel shift changes E[z] -> the map scale b = 1/E[z] must track it
     torch.set_default_dtype(torch.float64)
     p = _learned_particle(mass=0.0, is_boson=True)
     p.prepare(torch.zeros(4, 0))
@@ -368,25 +368,25 @@ def test_unit_map_truncates_the_far_tail_at_its_own_scale():
 # --------------------------------------------------------------------------- conditioning
 
 
-def _cond_proc(rho):
-    """A madnis term whose particle is prepared at `rho` (the march's control points)."""
+def _cond_proc(condition):
+    """A madnis term whose particle is prepared at `condition` (the march's control points)."""
     torch.set_default_dtype(torch.float64)
     p = _learned_particle(mass=1.0, is_boson=True)
-    p.prepare(rho)
+    p.prepare(condition)
     bath = _MadnisMockBath([p], (0, 0), (0, 0), madnis=MADNIS_CFG)
     bath._ensure_madnis(torch.device("cpu"))
     return bath.process_list[0]
 
 
 def test_automatic_condition_set_follows_the_march():
-    """y1 always; rho only when the march carries control points -- no config knob either way."""
+    """y1 always; condition only when the march carries control points -- no config knob either way."""
     proc = _cond_proc(torch.zeros(4, 0))
     assert automatic_names(proc) == ["y1"]
     assert proc._flow_cond.dim == 1 and proc._flow_fwd is not None
 
-    rho_proc = _cond_proc(torch.zeros(4, 2))  # a 2-wide rho-conditional march
-    assert automatic_names(rho_proc) == ["y1", "rho"]
-    assert rho_proc._flow_cond.dim == 3
+    condition_proc = _cond_proc(torch.zeros(4, 2))  # a 2-wide condition-conditional march
+    assert automatic_names(condition_proc) == ["y1", "condition"]
+    assert condition_proc._flow_cond.dim == 3
 
 
 def test_forced_conditions_builds_an_unconditional_flow():
@@ -408,17 +408,19 @@ def test_y1_condition_columns_are_bounded_and_monotone():
 
 
 def test_condition_width_change_after_build_raises():
-    """A flow built before the control points were known must fail loudly, not silently drop rho."""
+    """A flow built before the control points were known must fail loudly, not silently drop condition."""
     proc = _cond_proc(torch.zeros(4, 0))
-    cond = FlowCondition(["rho"], proc)  # width 0 at build time
-    proc.particles[0].prepare(torch.zeros(4, 2))  # ... the march turns out to be rho-conditional
+    cond = FlowCondition(["condition"], proc)  # width 0 at build time
+    proc.particles[0].prepare(
+        torch.zeros(4, 2)
+    )  # ... the march turns out to be condition-conditional
     with pytest.raises(RuntimeError, match="condition width changed"):
         cond.columns(proc, torch.rand(4, 1))
 
 
 def test_flow_build_before_prepare_raises():
     """The condition set is frozen at build time, so an unprepared particle (unknown control-point
-    width) must fail loudly instead of silently shipping a y1-only flow into a rho march."""
+    width) must fail loudly instead of silently shipping a y1-only flow into a condition march."""
     torch.set_default_dtype(torch.float64)
     bath = _MadnisMockBath([_learned_particle()], (0, 0), (0, 0), madnis=MADNIS_CFG)
     with pytest.raises(RuntimeError, match="before the particles were prepared"):

@@ -8,33 +8,33 @@ from experiments.phi4.amplitude import get_amp_NLO
 
 
 def _align_lagged(eta, batchsize):
-    """`eta` from the PREVIOUS prepare, aligned to a `batchsize`-row rho, or None when the two
+    """`eta` from the PREVIOUS prepare, aligned to a `batchsize`-row condition, or None when the two
     batches cannot be mapped onto each other. The march alternates B=1 with B=Ns, so a plain
     shape-equality test would reject every transition."""
     if eta.shape[0] in (1, batchsize):
         return eta  # equal, or a single row that broadcasts
     if batchsize == 1 and bool((eta == eta[0]).all()):
-        return eta[:1]  # rho0.expand(Ns, -1): identical rows collapse exactly
+        return eta[:1]  # condition0.expand(Ns, -1): identical rows collapse exactly
     return None
 
 
-def _lagged_self_energy_eta(particle, rho):
+def _lagged_self_energy_eta(particle, condition):
     """Source eta for the NLO thermal self-energy Pi = coupling * eta. Detached (no fit gradient).
 
     Pretrain (particle.use_equilibrium_self_energy): source the self-consistent equilibrium-partner
     eta, decoupled from the network state. March: lag the learned eta by one prepare (the in-medium
     occupation, which can exceed n_eq off equilibrium); the lag vanishes at convergence. Falls back
     to the partner before the first prepare, and whenever the lagged rows cannot be aligned with the
-    incoming rho (see _align_lagged).
+    incoming condition (see _align_lagged).
     """
     partner = particle.equilibrium_partner
     state = particle._state
     if not particle.use_equilibrium_self_energy and state is not None:
-        eta = _align_lagged(particle.get_eta_density().detach(), rho.shape[0])
+        eta = _align_lagged(particle.get_eta_density().detach(), condition.shape[0])
         if eta is not None:
             return eta
-    if partner.eta_density is None or partner.eta_density.shape[0] != rho.shape[0]:
-        partner.prepare(rho)
+    if partner.eta_density is None or partner.eta_density.shape[0] != condition.shape[0]:
+        partner.prepare(condition)
     return partner.get_eta_density().detach()
 
 
@@ -52,7 +52,7 @@ class SingleParticle(Bath):
 
         if include_NLO:
             p0 = self.particles[0]
-            p0.set_self_energy_func(lambda: coupling * _lagged_self_energy_eta(p0, p0.rho))
+            p0.set_self_energy_func(lambda: coupling * _lagged_self_energy_eta(p0, p0.condition))
             # the equilibrium partner solves its OWN self-consistent thermal mass, so n_eq/eta_equi
             # references are at m_eff* and the pretrain self-energy source is exact
             partner = p0.equilibrium_partner
@@ -100,9 +100,9 @@ class NParticles(Bath):
             for ip in range(len(self.particles)):
 
                 def self_energy(ip=ip):
-                    rho = self.particles[ip].rho
+                    condition = self.particles[ip].condition
                     return sum(
-                        self.couplings[(ip, j)] * _lagged_self_energy_eta(pj, rho)
+                        self.couplings[(ip, j)] * _lagged_self_energy_eta(pj, condition)
                         for j, pj in enumerate(self.particles)
                     )
 

@@ -1,4 +1,4 @@
-"""best/'s coupling conditioning: |M|^2 = coupling^2 * scale(rho), read off the LIVE prepared rho.
+"""best/'s coupling conditioning: |M|^2 = coupling^2 * scale(condition), read off the LIVE prepared condition.
 
 Unit-level only (per the standing no-heavy-e2e preference): the amplitude and the prior wiring, not
 a march."""
@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import torch
 
-from beans.conditioning import LogUniformRho
+from beans.conditioning import ConditionPrior, LogAxis
 from beans.particle import LearnedParticle
 from experiments.best.bath import Cannibal2to3, Elastic2to2
 from experiments.best.collisions import BestCollisionTerm
@@ -20,14 +20,14 @@ def _fp64():
     torch.set_default_dtype(torch.float64)
 
 
-def _particle(num_rho):
+def _particle(condition_dim):
     from functools import partial
 
     from beans.mlp import MLP
 
     return LearnedParticle(
         net=partial(MLP, hidden_channels=8, hidden_layers=2, activation="tanh"),
-        num_rho=num_rho,
+        condition_dim=condition_dim,
         mass=1.0,
         mass0=1.0,
         is_boson=True,
@@ -43,7 +43,7 @@ def _term(prior, particle, coupling=2.0):
         idxs_out=(0, 0),
         particles=[particle],
         coupling=coupling,
-        rho_prior=prior,
+        condition_prior=prior,
         multiplicity=2.0,
     )
 
@@ -52,7 +52,7 @@ def test_amplitude_is_the_plain_scalar_without_a_prior():
     """Disabled (or absent) prior -> exactly the historic constant coupling^2, no per-row tensor."""
     p = _particle(0)
     p.prepare(torch.zeros(3, 0))
-    for prior in (None, LogUniformRho(0.0)):
+    for prior in (None, ConditionPrior(coupling=LogAxis(0.0))):
         term = _term(prior, p)
         assert term.coupling_sq() == pytest.approx(4.0)
         amp, _ = term.get_amplitude(torch.ones(3, 5, 2, 4))
@@ -63,14 +63,14 @@ def test_amplitude_is_the_plain_scalar_without_a_prior():
 def test_amplitude_follows_the_live_rho_row_by_row():
     """The row that supplies f and the row that supplies lambda^2 are the same row: re-preparing the
     particle at different control points must move the amplitude with it, with no separate call."""
-    prior = LogUniformRho(1.0)
-    p = _particle(prior.num_rho)
+    prior = ConditionPrior(coupling=LogAxis(1.0))
+    p = _particle(prior.dim)
     term = _term(prior, p)
-    rho = torch.tensor([[-1.0], [0.0], [0.5], [1.0]])
-    p.prepare(rho)
+    condition = torch.tensor([[-1.0], [0.0], [0.5], [1.0]])
+    p.prepare(condition)
     amp, _ = term.get_amplitude(torch.ones(4, 6, 2, 4))
     assert amp.shape == (4, 6)
-    expect = 4.0 * 10.0 ** (1.0 * rho.reshape(-1))
+    expect = 4.0 * 10.0 ** (1.0 * condition.reshape(-1))
     assert torch.allclose(amp, expect.unsqueeze(-1).expand(4, 6))
 
     p.prepare(torch.zeros(4, 1))  # re-prepare -> the amplitude follows, no restaging needed
@@ -81,8 +81,8 @@ def test_amplitude_follows_the_live_rho_row_by_row():
 def test_coupling_grid_spans_the_prior_in_lambda_not_lambda_squared():
     """log_coupling_width is a half-width in decades of the RATE FACTOR coupling^2, so a width of 1
     means lambda^2 in [0.1, 10] and lambda in [0.316, 3.16]."""
-    prior = LogUniformRho(1.0)
-    scale = prior.scale(prior.grid(3))
+    prior = ConditionPrior(coupling=LogAxis(1.0))
+    scale = prior.value("coupling", prior.gate_grid(3))
     assert torch.allclose(scale, torch.tensor([0.1, 1.0, 10.0]))
     lam = [float(s) ** 0.5 for s in scale]
     assert lam[0] == pytest.approx(0.31622776601, rel=1e-9)
@@ -165,10 +165,10 @@ def test_coupling_page_collapses_an_exactly_rescaled_family(
 def test_every_process_of_a_bath_gets_the_prior(bath_cls):
     """2->3 decomposes into C2 and C3 and BOTH carry |M|^2 = coupling^2, so a prior reaching only one
     of them would silently rescale the channels against each other."""
-    prior = LogUniformRho(0.5)
-    p = _particle(prior.num_rho)
-    bath = bath_cls(coupling=1.5, particles=[p], mP=1.0, mass0=1.0, rho_prior=prior)
+    prior = ConditionPrior(coupling=LogAxis(0.5))
+    p = _particle(prior.dim)
+    bath = bath_cls(coupling=1.5, particles=[p], mP=1.0, mass0=1.0, condition_prior=prior)
     assert bath.process_list
     for proc in bath.process_list:
-        assert proc.rho_prior is prior
+        assert proc.condition_prior is prior
         assert proc.coupling == 1.5

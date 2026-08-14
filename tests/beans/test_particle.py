@@ -25,7 +25,7 @@ def test_shapes(mass, is_boson, dofs, temperature, batchsize=16, nsamples=100):
 
     particle = LearnedParticle(
         net=net,
-        num_rho=1,
+        condition_dim=1,
         mass=mass,
         temperature=temperature,
         is_boson=is_boson,

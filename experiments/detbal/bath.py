@@ -26,8 +26,8 @@ class SingleParticleBath(CollisionTerm):
         super().__init__(idxs_in=(0, 0), idxs_out=(0, 0), particles=[particle])
         self.particle = particle
 
-    def prepare(self, rho):
-        self.particle.prepare(rho)
+    def prepare(self, condition):
+        self.particle.prepare(condition)
 
     def get_collision_operator(self, nsamples):
         p, det = self._sample_phase_space(nsamples)

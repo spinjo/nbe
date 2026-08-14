@@ -10,7 +10,7 @@ GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
 
 def _boson(mass, n_dist=8):
     return LearnedParticle(
-        num_rho=0,
+        condition_dim=0,
         mass=mass,
         is_boson=True,
         temperature=1.0,
@@ -24,24 +24,24 @@ def test_lagged_eta_fallback_then_learned():
     torch.set_default_dtype(torch.float64)
     p = _boson(1.0)
     B = 4
-    rho = torch.zeros(B, 0)
+    condition = torch.zeros(B, 0)
 
-    eta0 = _lagged_self_energy_eta(p, rho)  # no _state -> partner
+    eta0 = _lagged_self_energy_eta(p, condition)  # no _state -> partner
     assert p.equilibrium_partner.eta_density is not None
     torch.testing.assert_close(eta0, p.equilibrium_partner.eta_density.detach())
 
-    p.prepare(rho)
-    eta1 = _lagged_self_energy_eta(p, rho)  # _state -> learned
+    p.prepare(condition)
+    eta1 = _lagged_self_energy_eta(p, condition)  # _state -> learned
     torch.testing.assert_close(eta1, p.get_eta_density().detach())
 
-    rho2 = torch.zeros(B + 1, 0)  # unmappable batch -> partner fallback
-    eta2 = _lagged_self_energy_eta(p, rho2)
+    condition2 = torch.zeros(B + 1, 0)  # unmappable batch -> partner fallback
+    eta2 = _lagged_self_energy_eta(p, condition2)
     assert eta2.shape[0] == B + 1
     torch.testing.assert_close(eta2, p.equilibrium_partner.eta_density.detach())
 
 
 def test_lagged_eta_survives_the_march_batch_alternation():
-    """The march alternates prepare(rho0) at B=1 with prepare(rho0.expand(Ns,-1)) at B=Ns, so a plain
+    """The march alternates prepare(condition0) at B=1 with prepare(condition0.expand(Ns,-1)) at B=Ns, so a plain
     shape-equality freshness test would silently drop to the equilibrium eta on EVERY transition."""
     torch.set_default_dtype(torch.float64)
     p = _boson(1.0)
@@ -64,15 +64,15 @@ def test_self_energy_added_linearly_and_self_consistent():
     torch.set_default_dtype(torch.float64)
     coupling = 0.7
     p = _boson(1.0)
-    p.set_self_energy_func(lambda: coupling * _lagged_self_energy_eta(p, p.rho))
-    rho = torch.zeros(3, 0)
-    p.prepare(rho)
+    p.set_self_energy_func(lambda: coupling * _lagged_self_energy_eta(p, p.condition))
+    condition = torch.zeros(3, 0)
+    p.prepare(condition)
 
     m_vac = p.get_mass(neglect_thermal=True)
     m_eff = p.get_mass()
     assert (m_eff > m_vac).all()
 
-    Pi = coupling * _lagged_self_energy_eta(p, rho)
+    Pi = coupling * _lagged_self_energy_eta(p, condition)
     torch.testing.assert_close(m_eff**2 - m_vac**2, Pi)
 
 
@@ -81,7 +81,7 @@ def test_massless_thermal_mass_value():
     torch.set_default_dtype(torch.float64)
     coupling = 0.5
     p = _boson(0.0)
-    p.set_self_energy_func(lambda: coupling * _lagged_self_energy_eta(p, p.rho))
+    p.set_self_energy_func(lambda: coupling * _lagged_self_energy_eta(p, p.condition))
     p.prepare(torch.zeros(2, 0))
 
     m_eff = p.get_mass()
@@ -97,8 +97,8 @@ def test_partner_solves_self_consistent_thermal_mass():
     p = _boson(1.0)
     partner = p.equilibrium_partner
     partner.set_self_energy_func(lambda: coupling * partner.get_eta_density())
-    rho = torch.zeros(3, 0)
-    partner.prepare(rho)
+    condition = torch.zeros(3, 0)
+    partner.prepare(condition)
 
     m_vac = partner.get_mass(neglect_thermal=True)
     assert (partner.mass > m_vac).all()
@@ -115,11 +115,11 @@ def test_pretrain_flag_uses_self_consistent_partner_mass():
     p = _boson(1.0)
     partner = p.equilibrium_partner
     partner.set_self_energy_func(lambda: coupling * partner.get_eta_density())
-    p.set_self_energy_func(lambda: coupling * _lagged_self_energy_eta(p, p.rho))
+    p.set_self_energy_func(lambda: coupling * _lagged_self_energy_eta(p, p.condition))
     p.use_equilibrium_self_energy = True
 
-    rho = torch.zeros(2, 0)
-    p.prepare(rho)
+    condition = torch.zeros(2, 0)
+    p.prepare(condition)
     torch.testing.assert_close(p.mass, partner.mass)
     # n_eq reference is now at m_eff* (not the vacuum mass), so it includes the thermal shift
     assert (partner.mass > partner.get_mass(neglect_thermal=True)).all()

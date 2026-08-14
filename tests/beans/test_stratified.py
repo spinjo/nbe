@@ -59,12 +59,10 @@ def _mlp_net(in_channels, out_channels):
     )
 
 
-def _particle(
-    mass=0.0, n_dist=12, temperature=1.3, seed=0, g_measure="eta", **kwargs
-):
+def _particle(mass=0.0, n_dist=12, temperature=1.3, seed=0, g_measure="eta", **kwargs):
     torch.manual_seed(seed)
     p = LearnedParticle(
-        num_rho=0,
+        condition_dim=0,
         mass=mass,
         is_boson=True,
         temperature=temperature,
@@ -88,7 +86,7 @@ def _z_of(p, y):
 def _fermion_particle(mass=0.3, n_dist=10, temperature=1.3, seed=0, Ns=1, g_measure="eta"):
     torch.manual_seed(seed)
     p = LearnedParticle(
-        num_rho=0,
+        condition_dim=0,
         mass=mass,
         is_boson=False,
         temperature=temperature,
@@ -127,10 +125,10 @@ def _z_of_equi(p, y):
 
 
 def _hetero_particle(spread, Ns=6, mass=0.0, n_dist=12, seed=0, g_measure="eta"):
-    """MLP-headed particle with genuinely distinct gen_params rows (one per rho row)."""
+    """MLP-headed particle with genuinely distinct gen_params rows (one per condition row)."""
     torch.manual_seed(seed)
     p = LearnedParticle(
-        num_rho=2,
+        condition_dim=2,
         mass=mass,
         is_boson=True,
         temperature=1.3,
@@ -145,12 +143,12 @@ def _hetero_particle(spread, Ns=6, mass=0.0, n_dist=12, seed=0, g_measure="eta")
 
 
 def _fermion_hetero_particle(spread, Ns=6, mass=0.3, n_dist=10, seed=0, g_measure="eta"):
-    """MLP-headed FERMION particle (num_rho>0): spread=0 -> I regime (rows coincide but the
-    particle never pools, since pooling is gated on num_rho==0); spread>0 -> H regime (rows
+    """MLP-headed FERMION particle (condition_dim>0): spread=0 -> I regime (rows coincide but the
+    particle never pools, since pooling is gated on condition_dim==0); spread>0 -> H regime (rows
     genuinely differ)."""
     torch.manual_seed(seed)
     p = LearnedParticle(
-        num_rho=2,
+        condition_dim=2,
         mass=mass,
         is_boson=False,
         temperature=1.3,
@@ -166,16 +164,16 @@ def _fermion_hetero_particle(spread, Ns=6, mass=0.3, n_dist=10, seed=0, g_measur
 
 def _unpooled_sample(p, nsamples, seed=55):
     """Force the per-row (R=Ns) weighted path on a particle that would otherwise emit a pooled
-    (R=1) law, by defeating the num_rho==0 discriminator -- the physical state (already prepared)
+    (R=1) law, by defeating the condition_dim==0 discriminator -- the physical state (already prepared)
     is untouched, only stratified_law's slicing branch is skipped. Used for the E (byte-equivalence)
     check: the pooled table must be the per-row table collapsed to one row, not an approximation."""
-    orig = p.num_rho
-    p.num_rho = 1
+    orig = p.condition_dim
+    p.condition_dim = 1
     try:
         torch.manual_seed(seed)
         return sample_stratified(p, nsamples)
     finally:
-        p.num_rho = orig
+        p.condition_dim = orig
 
 
 # --- 1. inversion primitives -------------------------------------------------
@@ -331,7 +329,7 @@ def test_hetero_path_reproduces_fast_path_pointwise():
     different inits to the same root) -- a deterministic, pointwise generalization check."""
     p = _particle(mass=1.0)
     Ns, nsamples = 8, 16
-    p.prepare(torch.zeros(Ns, 0))  # num_rho=0 -> identical rows (expand view) at Ns>1
+    p.prepare(torch.zeros(Ns, 0))  # condition_dim=0 -> identical rows (expand view) at Ns>1
     torch.manual_seed(77)
     y_fast, lq_fast = sample_stratified(p, nsamples, tol=1e-9)
     with patch("beans.stratified.rows_identical", return_value=False):
@@ -410,7 +408,7 @@ def test_particle_without_stratified_law_falls_back_to_iid():
 
     class _Dummy(AbstractParticle):
         def sample(self, nsamples):
-            y = self.rho.new_ones(self.rho.shape[0], nsamples)
+            y = self.condition.new_ones(self.condition.shape[0], nsamples)
             return y, torch.zeros_like(y)
 
         def get_log_prob(self, y):
@@ -419,7 +417,7 @@ def test_particle_without_stratified_law_falls_back_to_iid():
     # g_measure="eta": the base sample_outer is the untilted draw only at p == 0 (a tilted draw
     # needs the class's own sampler), so an eta dummy is what a fallback-only species looks like
     p = _Dummy(mass=1.0, is_boson=True, temperature=1.3, dofs=1, g_measure="eta")
-    p.rho = torch.zeros(1, 0)
+    p.condition = torch.zeros(1, 0)
     y, log_q = sample_stratified(p, 8)
     torch.testing.assert_close(y, torch.ones(1, 8), rtol=0, atol=0)
     torch.testing.assert_close(log_q, p.get_log_prob(y), rtol=0, atol=0)
@@ -630,12 +628,12 @@ def test_nonidentical_rows_take_the_hetero_path():
 # --- 7. pooled weighted-law regime + bracketed Newton polish ------------------------------------
 #
 # A particle emits a POOLED (R=1) weighted law when its structure guarantees every row shares one
-# law (num_rho==0 and not force_mlp, plus a metadata stride check, for LearnedParticle; num_rho==0
+# law (condition_dim==0 and not force_mlp, plus a metadata stride check, for LearnedParticle; condition_dim==0
 # for EquilibriumParticle); StratifiedLaw.n_rows carries the true row count through the slicing.
 # The weighted Newton polish is warm-started from an exact panel bracket of the same cdf_fn it's
 # solving, changing only the iteration path, never the fixed point. Row regimes: P = pooled-emitted
-# (direct params, expect table R==1), I = per-row-identical (MLP net, equal rho rows, expect
-# R==Ns, never pools), H = genuinely heterogeneous (MLP net, spread rho rows). Pointwise-density
+# (direct params, expect table R==1), I = per-row-identical (MLP net, equal condition rows, expect
+# R==Ns, never pools), H = genuinely heterogeneous (MLP net, spread condition rows). Pointwise-density
 # and stratum-recovery checks for the I/H regimes are covered by the WEIGHTED_LAW_CASES extension
 # above; this section covers the P-regime structural checks, byte-equivalence, tol/N_tab
 # invariance, and the bracketed Newton's own bracket/iteration-budget/cap-warning guards.
@@ -650,7 +648,7 @@ POOLED_LAW_CASES = [
 
 @pytest.mark.parametrize("name,factory", POOLED_LAW_CASES, ids=[c[0] for c in POOLED_LAW_CASES])
 def test_weighted_law_pools_to_r1_on_direct_params(name, factory):
-    """P regime structural check: a direct-params particle (num_rho==0) with identical rows emits
+    """P regime structural check: a direct-params particle (condition_dim==0) with identical rows emits
     a table with ONE row (R==1) and n_rows==Ns -- every correctness check above is agnostic to
     whether the table happens to be pooled, so this is the only guard on pooling itself."""
     p = factory()
@@ -684,8 +682,8 @@ def test_equi_massless_boson_stratum_recovery():
 
 
 def test_weighted_fermion_mlp_net_never_pools():
-    """I regime structural check: an MLP-conditioned fermion (num_rho>0) keeps R==Ns even with
-    identical rows -- pooling is gated on particle STRUCTURE (num_rho==0, not force_mlp), never
+    """I regime structural check: an MLP-conditioned fermion (condition_dim>0) keeps R==Ns even with
+    identical rows -- pooling is gated on particle STRUCTURE (condition_dim==0, not force_mlp), never
     on whether rows happen to coincide."""
     p = _fermion_hetero_particle(spread=0.0, Ns=6)
     law = p.stratified_law()

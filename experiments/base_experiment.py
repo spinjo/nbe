@@ -13,6 +13,7 @@ from tqdm.auto import tqdm
 
 import beans.logger as logger_module
 from beans.bath import Bath
+from beans.conditioning import ConditionPrior
 from beans.distributed import broadcast_module_
 from beans.logger import FORMATTER, LOGGER, MEMORY_HANDLER, FanOutHandler, RankFilter
 from beans.natgrad import (
@@ -63,6 +64,10 @@ class BaseExperiment:
         # _init_backend resolves these from cfg; declared here so every instance has them
         self.device = torch.device("cpu")
         self.dtype = torch.get_default_dtype()
+        # the network's condition input: unconditional unless init_physics_pre widens it. condition0
+        # (the reference control point every single-point path prepares at) follows from it.
+        self.condition_prior = ConditionPrior()
+        self.condition0 = None
         # optional per-experiment state: set by init_physics_post / train where the experiment has it
         self.bath = None
         self.trajectory = None
@@ -100,6 +105,7 @@ class BaseExperiment:
 
         self.init_physics_pre()
         self.init_particles()
+        self.condition0 = self.condition_prior.zeros(device=self.device, dtype=self.dtype)
         self.init_physics_post()
         self._load_warm_state()  # needs the marched species / trajectory / bath from init_physics_post
 
@@ -148,10 +154,10 @@ class BaseExperiment:
         # DDP's hook-based all-reduce is dead weight; multi-GPU syncs params via broadcast instead.
 
     def stamp_g_measure(self, particles):
-        """Give `particles` the run's g_measure (which moment g_p = y^2*E^(p-1)*f is fitted and
-        sampled). It is a training-metric choice, not a species property -- physics is p-invariant --
-        so every MARCHED species must share the one value, including species an experiment builds in
-        Python outside self.particles (hydra injection would reach only the configured ones)."""
+        """Give `particles` the run's g_measure (the tilt; see beans/particle.py's header). It is a
+        training-metric choice, not a species property, so every MARCHED species must share the one
+        value, including species an experiment builds in Python outside self.particles (hydra
+        injection would reach only the configured ones)."""
         for particle in particles:
             particle.g_measure = self.cfg.training.g_measure  # setter validates; g_power derives
         return particles
@@ -549,8 +555,10 @@ class BaseExperiment:
         else:
             self.optimizer.zero_grad()
             losses = []
-            for (rho, y, target, weights), particle in zip(batch, self.particles, strict=True):
-                r = particle.fit_quantity(rho, y) - target
+            for (condition, y, target, weights), particle in zip(
+                batch, self.particles, strict=True
+            ):
+                r = particle.fit_quantity(condition, y) - target
                 wr = r if weights is None else weights * r
                 losses.append(0.5 * (wr * r).sum())
             sum(losses).backward()
@@ -717,7 +725,7 @@ class BaseExperiment:
         raise NotImplementedError()
 
     def make_closure(self):
-        """Zero-arg closure -> per-particle list of (rho, y, target[, weights]) for optimizer.step."""
+        """Zero-arg closure -> per-particle list of (condition, y, target[, weights]) for optimizer.step."""
         raise NotImplementedError()
 
     # pretraining.pdf page order: descent health, step length, solver conditioning, niche last.

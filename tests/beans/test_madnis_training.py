@@ -348,7 +348,7 @@ def _stash(proc, n_train, seed, hat_w=None):
         hat_w = torch.rand(n_train) + 0.1
     # n_val via the trainer's own split, as _finish_train_stash does in production
     n_val = proc._flow_trainer.holdout_size(n_train)
-    # row: every mock march has rho width 0, so the i_rest narrowing ignores it
+    # row: every mock march has condition width 0, so the i_rest narrowing ignores it
     return TrainStash(v, log_q_bar, cond, torch.zeros(n_train, dtype=torch.long), hat_w, n_val)
 
 
@@ -490,60 +490,62 @@ def test_det_fwd_inv_roundtrip_survives_a_training_update():
     torch.testing.assert_close(det_fwd * det_inv, torch.ones_like(det_fwd), rtol=1e-6, atol=1e-8)
 
 
-# --------------------------------------------------------------------------- rho-conditional march
+# --------------------------------------------------------------------------- condition-conditional march
 
 
 def _rho_march_proc(n_rows=4):
-    """A term whose particles sit at a multi-row rho -- what a rho-conditional march prepares."""
+    """A term whose particles sit at a multi-row condition -- what a condition-conditional march prepares."""
     torch.set_default_dtype(torch.float64)
-    rho = torch.linspace(-1.0, 1.0, n_rows).unsqueeze(-1)
+    condition = torch.linspace(-1.0, 1.0, n_rows).unsqueeze(-1)
     p = _learned_particle(mass=1.0, is_boson=True)
-    p.prepare(rho)
+    p.prepare(condition)
     cfg = OmegaConf.merge(MADNIS_CFG, {"loss": "kl", "training": TRAIN_CFG})
     bath = _MadnisMockBath([p], (0, 0), (0, 0), madnis=cfg)
     bath._ensure_madnis(torch.device("cpu"))
-    return bath.process_list[0], rho
+    return bath.process_list[0], condition
 
 
 def test_i_rest_gather_matches_each_rows_control_point():
     """Training rows mix outer rows, so with control points the i_rest particles must be prepared at
     the row each training row came from (a single narrowed row would be the wrong state)."""
-    proc, rho = _rho_march_proc()
+    proc, condition = _rho_march_proc()
     row = torch.tensor([2, 0, 3, 0, 1])
     with proc.i_rest_prepared(row):
-        torch.testing.assert_close(proc.particles[0].rho, rho[row], rtol=0, atol=0)
-    torch.testing.assert_close(proc.particles[0].rho, rho, rtol=0, atol=0)  # restored
+        torch.testing.assert_close(proc.particles[0].condition, condition[row], rtol=0, atol=0)
+    torch.testing.assert_close(proc.particles[0].condition, condition, rtol=0, atol=0)  # restored
 
     plain = _flow_proc()  # no control points -> the cheap narrow-to-one-row path, unchanged
     with plain.i_rest_prepared(torch.zeros(5, dtype=torch.long)):
-        assert plain.particles[0].rho.shape[0] == 1
+        assert plain.particles[0].condition.shape[0] == 1
 
 
 def test_training_step_on_a_rho_conditional_march():
-    """End-to-end at unit scale: the draw stashes rho-conditioned rows, and the trainer consumes them
+    """End-to-end at unit scale: the draw stashes condition-conditioned rows, and the trainer consumes them
     (this composition raised at build_stepper before the flow could be conditioned)."""
-    proc, rho = _rho_march_proc()
-    assert proc._flow_cond.names == ("y1", "rho") and proc._flow_cond.dim == 2
+    proc, condition = _rho_march_proc()
+    assert proc._flow_cond.names == ("y1", "condition") and proc._flow_cond.dim == 2
     torch.manual_seed(21)
     y1, _ = proc.particles[0].sample(1)
     proc.collision_contribution(24, y1=y1.reshape(-1, 1), breakdown=False)
     stash = proc._train_stash
     assert stash.cond.shape[-1] == 2
-    torch.testing.assert_close(stash.cond[:, 1:], rho[stash.row], rtol=0, atol=0)
+    torch.testing.assert_close(stash.cond[:, 1:], condition[stash.row], rtol=0, atol=0)
 
     gp = proc._flow_inv.global_params
     before = {n: gp[n].detach().clone() for n in gp}
     diag = proc._flow_trainer.step(stash)
     assert diag is not None and diag["step_scale"] > 0.0
     assert any(not torch.equal(gp[n].detach(), before[n]) for n in gp)
-    torch.testing.assert_close(proc.particles[0].rho, rho, rtol=0, atol=0)  # state restored
+    torch.testing.assert_close(
+        proc.particles[0].condition, condition, rtol=0, atol=0
+    )  # state restored
 
 
 def test_gd_step_leaves_the_distribution_function_gradients_alone():
     """Under a conditional march the score graph runs through the particle's own re-prepared
     proposal, so a bare loss.backward() accumulates the FLOW loss into the DF parameters' .grad
     (measured 1.03 there). backward(inputs=...) must confine it to the flow's own params."""
-    proc, rho = _rho_march_proc()
+    proc, condition = _rho_march_proc()
     proc._flow_trainer = FlowTrainer(
         proc, "kl", OmegaConf.merge(TRAIN_CFG, {"mode": "gd", "lr": 1e-3})
     )

@@ -27,7 +27,7 @@ from dataclasses import dataclass, fields
 
 import torch
 
-from ..conditioning import rho_groups
+from ..conditioning import condition_groups
 from ..distributed import broadcast_floats
 from .solvers import filtered_inverse, robust_eigh
 
@@ -237,10 +237,10 @@ class Pins:
     # --- rows, targets, residual --------------------------------------------------------------
 
     @staticmethod
-    def strata(rho):
-        """(inverse indices, n_groups) under a DISCRETE rho prior, else None (one global row). The
-        rows are linear, so one row per stratum stays unbiased -- unlike the flux, a ratio."""
-        return rho_groups(rho)
+    def strata(condition):
+        """(inverse indices, n_groups) under a DISCRETE condition prior, else None (one global row).
+        The rows are linear, so one row per stratum stays unbiased -- unlike the flux, a ratio."""
+        return condition_groups(condition)
 
     @torch.no_grad()
     def targets(self, p, y, q, t, strata=None):
@@ -284,9 +284,9 @@ class Pins:
     @torch.no_grad()
     def rows(self, p, y, q, w, tg, strata=None):
         """Whitened pin rows c_k = d_k/sqrt(w), (Ns, k) or None. They act on the NATIVE fitted g, so
-        the g_power folds in as `to_number_units`' E^(1-p) and the pinned functionals stay the
-        physical n and <E> at any g_measure. `strata` splits each base row into S disjoint indicator
-        columns, one per rho control point -- orthogonal by construction and truncation-free, unlike
+        the tilt folds in as `to_number_units`' E^(1-p) and the pinned functionals stay the physical
+        n and <E> at any g_power. `strata` splits each base row into S disjoint indicator
+        columns, one per condition control point -- orthogonal by construction and truncation-free, unlike
         the global polynomial basis they replace."""
         cols = self._columns(p, y, q, tg, strata)
         if not cols:
@@ -305,10 +305,10 @@ class Pins:
         return out
 
     @torch.no_grad()
-    def state(self, p, rho_s, y, q, tg, strata=None):
+    def state(self, p, condition_s, y, q, tg, strata=None):
         """(relative residual (k,), n, e, max|residual|) at the live iterate, in the rows' scaling.
         max|residual| rides the same fetch: the Newton loop needs it every iterate and backtrack."""
-        g = p.to_number_units(y, p.fit_quantity(rho_s, y).reshape(-1).detach())
+        g = p.to_number_units(y, p.fit_quantity(condition_s, y).reshape(-1).detach())
         inv_q = 1.0 / q
         n_dev = (inv_q * g).sum()
         e_dev = (inv_q * p.get_energy(y).reshape(-1) * g).sum()
@@ -336,12 +336,12 @@ class Pins:
     # --- the march's entry points -------------------------------------------------------------
 
     @torch.no_grad()
-    def build(self, rho_s, ys, g_targets, weights_list, qs_list, gs_list):
+    def build(self, condition_s, ys, g_targets, weights_list, qs_list, gs_list):
         """Per-species PinChannels for this Picard iteration, kept (with their targets) for the
         matching `solve`. The optimizer binds each one and returns a shape step exactly free of the
         pinned moments, leaving (n, <E>) to `solve`. Targets are built whenever the species has a
         channel at all -- they also key the pins-off gn checkpoint."""
-        self._strata = self.strata(rho_s)
+        self._strata = self.strata(condition_s)
         self._channels, self._targets = [], []
         for j, p in enumerate(self.particles):
             y, q, w = ys[j].reshape(-1), qs_list[j], weights_list[j]
@@ -370,16 +370,16 @@ class Pins:
         return [(next(it), next(it)) if o else None for o in on]
 
     @torch.no_grad()
-    def _relinearize(self, j, p, rho_s, y, q, tg):
+    def _relinearize(self, j, p, condition_s, y, q, tg):
         """Re-bind on a fresh Jacobian and Fisher weight at the live theta (q is fixed within the
         iteration, so only g and J move)."""
-        g = p.fit_quantity(rho_s, y).reshape(-1).detach()
+        g = p.fit_quantity(condition_s, y).reshape(-1).detach()
         w = self._fisher(p, q, g, y)
         ch = self._channel(p, y, q, w, g, tg, self._strata)
-        return ch.bind(self.optimizer.relinearize(j, rho_s, y, w))
+        return ch.bind(self.optimizer.relinearize(j, condition_s, y, w))
 
     @torch.no_grad()
-    def solve(self, rho_s, ys, qs_list, pre_gn=None):
+    def solve(self, condition_s, ys, qs_list, pre_gn=None):
         """Match each species' (n, <E>) to `build`'s targets by a Newton iteration on its channel.
         The first iteration reuses the factorization the shape GN already paid for.
 
@@ -394,7 +394,7 @@ class Pins:
             if tg is None:
                 continue
             y, q = ys[j].reshape(-1), qs_list[j]
-            r, gn_n, gn_E, r_worst = self.state(p, rho_s, y, q, tg, strata=self._strata)
+            r, gn_n, gn_E, r_worst = self.state(p, condition_s, y, q, tg, strata=self._strata)
             pre_n, pre_E = pre_gn[j] if (pre_gn and pre_gn[j]) else (None, None)
             pre_n, pre_E = _usable(pre_n, self.eps), _usable(pre_E, self.eps)
             if pre_n:
@@ -414,7 +414,7 @@ class Pins:
                 if worst <= self.tol:
                     break
                 if it:  # the chord's linearization went stale: make it a true Newton
-                    ch = self._relinearize(j, p, rho_s, y, q, tg)
+                    ch = self._relinearize(j, p, condition_s, y, q, tg)
                     if not ch.rank:
                         d.skipped = 1.0
                         break
@@ -423,7 +423,9 @@ class Pins:
                 for _ in range(self._BACKTRACKS):
                     self.optimizer.restore(j, snap)
                     self.optimizer.add_flat(j, dtheta, alpha=scale)
-                    r_try, n_try, e_try, new = self.state(p, rho_s, y, q, tg, strata=self._strata)
+                    r_try, n_try, e_try, new = self.state(
+                        p, condition_s, y, q, tg, strata=self._strata
+                    )
                     if math.isfinite(new) and new <= self._MIN_DROP * worst:
                         break
                     scale *= 0.5

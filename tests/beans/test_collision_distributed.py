@@ -16,7 +16,7 @@ class _BareBath(Bath):
 
 def _bath():
     p = LearnedParticle(
-        num_rho=0,
+        condition_dim=0,
         mass=0.0,
         is_boson=True,
         temperature=1.0,

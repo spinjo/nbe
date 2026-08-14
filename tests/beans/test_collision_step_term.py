@@ -42,7 +42,7 @@ class _MockBath(Bath):
 
 def _learned_particle(mass=0.0, is_boson=True, n_dist=8):
     return LearnedParticle(
-        num_rho=0,
+        condition_dim=0,
         mass=mass,
         is_boson=is_boson,
         temperature=1.0,
@@ -59,7 +59,7 @@ def test_shapes_and_finite():
 
     p = _learned_particle()
     bath = _MockBath([p])
-    p.prepare(torch.zeros(ns, p.num_rho))  # B = Ns
+    p.prepare(torch.zeros(ns, p.condition_dim))  # B = Ns
     y1, _ = p.sample(1)  # (Ns, 1)
 
     out = bath.get_collision_step_term(y1, nsamples)
@@ -78,7 +78,7 @@ def test_sign_and_y2_factor():
 
     p = _learned_particle()
     bath = _MockBath([p], collision_cls=_PosLambdaCollision)
-    p.prepare(torch.zeros(ns, p.num_rho))
+    p.prepare(torch.zeros(ns, p.condition_dim))
     y1, _ = p.sample(1)
 
     out = bath.get_collision_step_term(y1, nsamples)
@@ -133,7 +133,7 @@ def test_accumulate_shapes_and_consistency():
 
     p = _learned_particle()
     bath = _MockBath([p], collision_cls=_PosLambdaCollision)
-    p.prepare(torch.zeros(ns, p.num_rho))
+    p.prepare(torch.zeros(ns, p.condition_dim))
     y1, _ = p.sample(1)
 
     torch.manual_seed(1)
@@ -152,7 +152,7 @@ def test_accumulate_one_matches_direct_reduction():
     torch.set_default_dtype(torch.float64)
     p = _learned_particle()
     bath = _MockBath([p], collision_cls=_PosLambdaCollision)
-    p.prepare(torch.zeros(6, p.num_rho))
+    p.prepare(torch.zeros(6, p.condition_dim))
     torch.manual_seed(3)
     y1, _ = p.sample(1)
 
@@ -172,7 +172,7 @@ def test_step_term_is_grad_free():
 
     p = _learned_particle()
     bath = _MockBath([p], collision_cls=_PosLambdaCollision)
-    p.prepare(torch.zeros(4, p.num_rho))
+    p.prepare(torch.zeros(4, p.condition_dim))
     y1, _ = p.sample(1)
 
     out = bath.get_collision_step_term(y1, 32, accumulate=2)
@@ -209,7 +209,7 @@ def test_breakdown_shapes_and_split():
 
     p = _learned_particle()
     bath = _MockBath([p], collision_cls=_PosLambdaCollision)
-    p.prepare(torch.zeros(ns, p.num_rho))  # B = Ns
+    p.prepare(torch.zeros(ns, p.condition_dim))  # B = Ns
     y1, _ = p.sample(1)
 
     bd = bath.get_collision_breakdown(y1, nsamples)
@@ -264,7 +264,7 @@ def test_breakdown_by_process_split_and_total_identity():
 
     p = _learned_particle()
     bath = _MockBath2([p])
-    p.prepare(torch.zeros(ns, p.num_rho))
+    p.prepare(torch.zeros(ns, p.condition_dim))
     torch.manual_seed(3)
     y1, _ = p.sample(1)
 
@@ -291,7 +291,7 @@ def test_breakdown_by_process_accumulate():
 
     p = _learned_particle()
     bath = _MockBath2([p])
-    p.prepare(torch.zeros(ns, p.num_rho))
+    p.prepare(torch.zeros(ns, p.condition_dim))
     torch.manual_seed(5)
     y1, _ = p.sample(1)
 

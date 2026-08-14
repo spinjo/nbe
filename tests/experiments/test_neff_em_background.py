@@ -85,10 +85,10 @@ def test_photon_energy_massless():
     ph = EquilibriumParticle(
         mass=0.0, is_boson=True, temperature=1.0, dofs=2, mass0=MASS0, n_dist=100
     )
-    rho0 = torch.zeros(1, 0)
+    condition0 = torch.zeros(1, 0)
     for logx, T in [(-1.0, 1.0), (2.0, 1.0)]:
         ph.set_logx(logx)
-        ph.prepare(rho0)
+        ph.prepare(condition0)
         assert float(ph.get_energy_density()[0]) == pytest.approx(math.pi**2 / 15 * T**4, rel=1e-5)
 
 
@@ -410,10 +410,10 @@ def _build_em_bath(num_quad=64, em_coupling=False):
 
 
 def _prepare(parts, logx):
-    rho0 = torch.zeros(1, 0)
+    condition0 = torch.zeros(1, 0)
     for p in parts:
         p.set_logx(logx)
-        p.prepare(rho0)
+        p.prepare(condition0)
 
 
 def test_em_quadrature_buffers_are_non_persistent_and_unshared():
@@ -444,14 +444,14 @@ def test_emparticle_fit_quantity_matches_reference():
     )
     ref = float(rho_e) + math.pi**2 / 15.0  # photon pi^2/15 * T0^4, T0=1
     y, _ = em.sample(1)
-    got = float(em.fit_quantity(em.rho, y).reshape(-1)[0])
+    got = float(em.fit_quantity(em.condition, y).reshape(-1)[0])
     assert got == pytest.approx(ref, rel=1e-4)
 
 
 # --- finite-T QED EoS corrections (experiments/neff/qed.py) --------------------------------------
 def _em_fit_value(em):
     y, _ = em.sample(1)
-    return float(em.fit_quantity(em.rho, y).reshape(-1)[0])
+    return float(em.fit_quantity(em.condition, y).reshape(-1)[0])
 
 
 def test_qed_order_zero_leaves_the_em_sector_untouched():
@@ -477,7 +477,7 @@ def test_qed_fit_quantity_and_moments_agree(qed_order):
 
 @pytest.mark.parametrize("qed_order", [0, 3])
 def test_qed_preserves_moment_shapes(qed_order):
-    # the stored moments are per-rho (B,); an (B,1) correction would silently broadcast them to
+    # the stored moments are per-condition (B,); an (B,1) correction would silently broadcast them to
     # (B,B) and blow up get_hubble's rho_total (caught the hard way on a Run C march).
     em = _make_em_particle(32, qed_order=qed_order)
     for batch in (1, 8):
@@ -522,7 +522,7 @@ def test_emparticle_fit_quantity_monotone_and_differentiable():
     theta = em.net.generator_params
     theta.requires_grad_(True)
     y, _ = em.sample(1)
-    g = em.fit_quantity(em.rho, y).reshape(-1)[0]
+    g = em.fit_quantity(em.condition, y).reshape(-1)[0]
     (grad,) = torch.autograd.grad(g, theta)
     assert float(grad.reshape(-1)[0]) > 0.0  # rho_EM increases with log(T)
     # and monotone in value across a small T sweep
@@ -530,7 +530,7 @@ def test_emparticle_fit_quantity_monotone_and_differentiable():
     for dlog in (-0.05, 0.0, 0.05):
         with torch.no_grad():
             theta.copy_(torch.full_like(theta, dlog))
-        vals.append(float(em.fit_quantity(em.rho, em.sample(1)[0]).reshape(-1)[0]))
+        vals.append(float(em.fit_quantity(em.condition, em.sample(1)[0]).reshape(-1)[0]))
     assert vals[0] < vals[1] < vals[2]
 
 
@@ -587,7 +587,7 @@ def test_nu_flux_of_conservation_consistent():
     # ("number", power=1): q is the density the fit draws under (y^2 f, via outer_log_prob), NOT
     # get_log_prob (y^2 f/E). step is already number-units (power=1 -> no convert).
     E = nu.get_energy(y).reshape(-1)
-    q = nu.outer_log_prob(y, power=1).reshape(-1).exp()
+    q = nu.outer_log_prob(y).reshape(-1).exp()
     g = y**2 * nu.get_f(y).reshape(-1)
     flux_E = float((E * step / q).sum() / (E * g / q).sum())
     rho_nu = float(nu.get_energy_density().mean())

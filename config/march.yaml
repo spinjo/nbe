@@ -101,7 +101,7 @@ collision:
  accumulate_nsamples: 1   # average this many independent inner-MC chunks per eval: effective nsamples*accumulate_nsamples, std down by sqrt, at one chunk's peak memory. INNER-MC memory lever; for OUTER batch use training.batchsize
  weight_rel_floor: 1e-4   # relative floor on the per-sample redchi2 std denominator (telemetry/accept)
  madnis:                  # optional MadNIS importance-sampling flow for the collision integral
-                          # (conditioned automatically on y1 + the march's rho -- no knob, see
+                          # (conditioned automatically on y1 + the march's condition -- no knob, see
                           # beans/natgrad/flow_condition.py; flows saved before that are unloadable)
   enabled: false          # collision.madnis.enabled=true to switch on
   bin_count: 10

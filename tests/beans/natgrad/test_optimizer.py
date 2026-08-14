@@ -12,7 +12,7 @@ from beans.natgrad import (
 def _target(case, shift=0.1):
     """A fixed (detached) target slightly off the current particle output."""
     with torch.no_grad():
-        return case["particle"].density(case["rho"], case["y"]) + shift
+        return case["particle"].density(case["condition"], case["y"]) + shift
 
 
 # ---- closure protocol -------------------------------------------------------------------------
@@ -31,7 +31,7 @@ def test_closure_called_exactly_once(make_const_case):
 
     def closure():
         calls["n"] += 1
-        return [(case["rho"], case["y"], ft, None)]
+        return [(case["condition"], case["y"], ft, None)]
 
     opt.step_batch(closure())
     assert calls["n"] == 1  # line search re-evaluates op.values(), not the closure
@@ -43,18 +43,18 @@ def test_closure_called_exactly_once(make_const_case):
 def test_grad_equiv(make_const_case):
     case = make_const_case(Na=4, Ns=10)
     particle, param = case["particle"], case["param"]
-    rho, y = case["rho"], case["y"]
+    condition, y = case["condition"], case["y"]
     target = torch.rand(case["Ns"]) + 0.5
 
     particle.zero_grad(set_to_none=True)  # reference: plain-autograd grad of 0.5*sum r^2
-    r = particle.density(rho, y) - target  # backward through vmap guards the GD baseline too
+    r = particle.density(condition, y) - target  # backward through vmap guards the GD baseline too
     (0.5 * (r**2).sum()).backward()
     grad = param.grad.detach().clone()
 
     lr = 0.05
     opt = NaturalGradientOptimizer([particle], solver=GradientSolver(), lr=lr)
     before = param.detach().clone()
-    info = opt.step_batch([(rho, y, target, None)])
+    info = opt.step_batch([(condition, y, target, None)])
     delta = param.detach() - before
     torch.testing.assert_close(delta, -lr * grad)
     # GradientSolver: J^T rhs, no spectrum -> None spectral diagnostics
@@ -81,8 +81,8 @@ def test_frozen_param_excluded_and_not_stepped(make_const_case):
 
     ft = _target(case)
     for _ in range(3):
-        opt.step_batch([(case["rho"], case["y"], ft, None)])
-    op = opt._build_op(0, case["rho"], case["y"])
+        opt.step_batch([(case["condition"], case["y"], ft, None)])
+    op = opt._build_op(0, case["condition"], case["y"])
     assert op.assemble().shape == (case["Ns"], case["Na"])  # Np == Na: no frozen column
     torch.testing.assert_close(particle.frozen.detach(), frozen_before, rtol=0, atol=0)
 
@@ -130,9 +130,9 @@ def test_norm_constraint_caps_applied_metric_norm(make_const_case):
     )
     ft = _target(case, shift=1.0)  # large residual -> raw GN step over budget
     with torch.no_grad():
-        J = opt._build_op(0, case["rho"], case["y"]).assemble()  # _DirectParams: J == J_alpha
+        J = opt._build_op(0, case["condition"], case["y"]).assemble()  # _DirectParams: J == J_alpha
     before = case["param"].detach().clone()
-    info = opt.step_batch([(case["rho"], case["y"], ft, None)])
+    info = opt.step_batch([(case["condition"], case["y"], ft, None)])
     dtheta = case["param"].detach() - before
     assert float(((J @ dtheta) ** 2).sum()) <= C * (1 + 1e-9)
     assert info["cap_active"][0] is True and info["cap_scale"][0] < 1.0
@@ -155,9 +155,9 @@ def test_norm_constraint_realizes_the_trust_region_at_lr_below_one(make_const_ca
     )
     ft = _target(case, shift=1.0)
     with torch.no_grad():
-        J = opt._build_op(0, case["rho"], case["y"]).assemble()
+        J = opt._build_op(0, case["condition"], case["y"]).assemble()
     before = case["param"].detach().clone()
-    info = opt.step_batch([(case["rho"], case["y"], ft, None)])
+    info = opt.step_batch([(case["condition"], case["y"], ft, None)])
     applied = float(((J @ (case["param"].detach() - before)) ** 2).sum())
     assert applied <= C * (1 + 1e-9)
     assert applied == pytest.approx(info["metric_norm_sq"][0], rel=1e-9)
@@ -168,7 +168,7 @@ def test_norm_constraint_realizes_the_trust_region_at_lr_below_one(make_const_ca
 
 
 def test_batch_item_without_w_fn_matches_shorter_tuple(make_const_case):
-    """A 6-element item (rho, y, target, weights, moments, w_fn) with all optional slots None is
+    """A 6-element item (condition, y, target, weights, moments, w_fn) with all optional slots None is
     bit-identical to the plain 4-element item -- adding the optional slots (moments=None, w_fn=None)
     must not change behavior on its own."""
     ca, cb = make_const_case(seed=3), make_const_case(seed=3)
@@ -185,8 +185,8 @@ def test_batch_item_without_w_fn_matches_shorter_tuple(make_const_case):
         lr=1.0,
         step_control="line_search",
     )
-    opt_a.step_batch([(ca["rho"], ca["y"], ft, None)])
-    opt_b.step_batch([(cb["rho"], cb["y"], ft, None, None, None)])
+    opt_a.step_batch([(ca["condition"], ca["y"], ft, None)])
+    opt_b.step_batch([(cb["condition"], cb["y"], ft, None, None, None)])
     torch.testing.assert_close(ca["param"].detach(), cb["param"].detach())
 
 
@@ -207,7 +207,7 @@ def test_fresh_line_search_rejects_overshoot_frozen_accepts(make_const_case):
         step_control="line_search",
         max_backtracks=40,
     )
-    info_frozen = opt_frozen.step_batch([(ca["rho"], ca["y"], target, weights)])
+    info_frozen = opt_frozen.step_batch([(ca["condition"], ca["y"], target, weights)])
 
     opt_fresh = NaturalGradientOptimizer(
         [cb["particle"]],
@@ -216,7 +216,7 @@ def test_fresh_line_search_rejects_overshoot_frozen_accepts(make_const_case):
         step_control="line_search",
         max_backtracks=40,
     )
-    info_fresh = opt_fresh.step_batch([(cb["rho"], cb["y"], target, weights, None, w_fn)])
+    info_fresh = opt_fresh.step_batch([(cb["condition"], cb["y"], target, weights, None, w_fn)])
 
     assert info_frozen["step_scale"][0] == 1.0  # frozen: accepts the raw overshooting step
     assert info_fresh["step_scale"][0] == 0.0  # fresh: correctly rejects it at every scale
@@ -239,8 +239,8 @@ def test_norm_constraint_inactive_matches_plain_step(make_const_case):
         lr=1.0,
         step_control="none",
     )
-    info = nc.step_batch([(ca["rho"], ca["y"], ft, None)])
-    plain.step_batch([(cb["rho"], cb["y"], ft, None)])
+    info = nc.step_batch([(ca["condition"], ca["y"], ft, None)])
+    plain.step_batch([(cb["condition"], cb["y"], ft, None)])
     assert info["cap_scale"][0] == 1.0 and info["cap_active"][0] is False
     torch.testing.assert_close(ca["param"].detach(), cb["param"].detach())
 
@@ -262,7 +262,7 @@ def test_per_particle_diag_shift_override(make_const_case):
             [case["particle"]], solver=solver, lr=1.0, step_control="none"
         )
         before = case["param"].detach().clone()
-        opt.step_batch([(case["rho"], case["y"], ft, None)])
+        opt.step_batch([(case["condition"], case["y"], ft, None)])
         return case["param"].detach() - before, opt.solver
 
     d_damped, _ = step(ca, AssembledSVDSolver(diag_shift=heavy))

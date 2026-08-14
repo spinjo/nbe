@@ -82,10 +82,10 @@ def build(
     )
     for p in parts:
         p.set_logx(logx)
-    rho = torch.zeros(NS, 0)
+    condition = torch.zeros(NS, 0)
     for p in parts:
-        p.prepare(rho)
-    y, _ = diag[0].sample_outer(1, power=1)
+        p.prepare(condition)
+    y, _ = diag[0].sample_outer(1)
     return bath, parts, diag, y.reshape(-1).detach()
 
 
@@ -97,7 +97,7 @@ def build2(dofs=(2, 4), **kwargs):
 def heat(p, b):
     """Distort one diagonal so the flavours stop being degenerate (dF != 0 -> the closure lives).
 
-    A tilt of the mixture's rate channel: b > 0 raises every component's rate (a colder spectrum),
+    A shift of the mixture's rate channel: b > 0 raises every component's rate (a colder spectrum),
     b < 0 lowers it. Deliberately not an exact exp(-b*E) reweight -- these tests need a distortion
     with a sign, not a calibrated temperature shift."""
     gen = p.generator.generator

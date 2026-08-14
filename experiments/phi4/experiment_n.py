@@ -63,8 +63,6 @@ class Phi4NExperiment(BaseExperiment):
             particles=self.particles,
             madnis=self.cfg.collision.madnis,
         )
-        self.rho0 = torch.zeros(1, self.particles[0].num_rho, device=self.device)
-
         # ODEStepper needs self.optimizer, so it is built in _march()
         self.trajectory = ParameterTrajectory(self.particles, particles=list(self.particles))
         self.scheme = make_scheme(self.cfg)
@@ -86,7 +84,7 @@ class Phi4NExperiment(BaseExperiment):
     def make_closure(self):
         # pretrain may use a smaller batch than the march (training.pretrain_batchsize)
         bs = self.cfg.training.pretrain_batchsize or self.cfg.training.batchsize
-        return equilibrium_pretrain_closure(self.particles, self.rho0, bs)
+        return equilibrium_pretrain_closure(self.particles, self.condition0, bs)
 
     @torch.no_grad()
     def validate(self, step):
@@ -94,7 +92,7 @@ class Phi4NExperiment(BaseExperiment):
         residuals = []
         for ip, p in enumerate(self.particles):
             p.set_logx(self.logx0)
-            p.prepare(self.rho0)
+            p.prepare(self.condition0)
             y = self.val_grids[ip]
             residuals.append(p.live_g(y) - p.equilibrium_g(y))
         return self._record_validation(step, *self._residual_metrics(*residuals))
@@ -118,7 +116,7 @@ class Phi4NExperiment(BaseExperiment):
         self.n_start, self.e_start = [], []
         for p in self.particles:
             p.set_logx(self.logx0)
-            p.prepare(self.rho0)
+            p.prepare(self.condition0)
             self.n_start.append(p.get_number_density().mean().item())
             self.e_start.append(p.get_energy_density().mean().item())
 
@@ -128,7 +126,7 @@ class Phi4NExperiment(BaseExperiment):
             rels = []
             for p in self.particles:
                 p.set_logx(self.logx0)
-                p.prepare(self.rho0)
+                p.prepare(self.condition0)
                 n = p.get_number_density().mean().item()
                 n_eq = p.equilibrium_partner.get_number_density().mean().item()
                 rels.append(abs(n / n_eq - 1.0))
@@ -160,10 +158,12 @@ class Phi4NExperiment(BaseExperiment):
             self.bath,
             self.optimizer,
             self.scheme,
-            rho0=self.rho0,
+            condition0=self.condition0,
             telemetry=self.telemetry,
         )
-        madnis_pretrain(self.stepper, self.bath, self.cfg, logx0=self.logx0, rho0=self.rho0)
+        madnis_pretrain(
+            self.stepper, self.bath, self.cfg, logx0=self.logx0, condition0=self.condition0
+        )
 
         LOGGER.info(
             f"Marching logx: {self.logx0:.3f} -> {self.logx_max:.3f} "
@@ -178,7 +178,7 @@ class Phi4NExperiment(BaseExperiment):
             self.cfg.evolution,
             logx0=self.logx0,
             logx_max=self.logx_max,
-            rho0=self.rho0,
+            condition0=self.condition0,
             telemetry=self.telemetry,
         )
         held = committed = floor_commits = 0
@@ -192,7 +192,7 @@ class Phi4NExperiment(BaseExperiment):
                 # left B=Ns)
                 for p in self.particles:
                     p.set_logx(logx_new)
-                    p.prepare(self.rho0)
+                    p.prepare(self.condition0)
                 self.march_logx.append(logx_new)
                 ratios, cons, ns, es = [], [], [], []
                 for ip, p in enumerate(self.particles):
@@ -243,7 +243,7 @@ class Phi4NExperiment(BaseExperiment):
         feats = [{} for _ in range(n)]
         LOGGER.info("Evaluation walk (x; per-species n, n_eq, n/n_eq, gain/H, loss/H, |C/H|):")
         for logx in logxs:
-            restore(logx, self.rho0)
+            restore(logx, self.condition0)
             x = math.exp(logx)
             points = [
                 xdependence_point(
@@ -253,7 +253,7 @@ class Phi4NExperiment(BaseExperiment):
             ]
             # re-prepare ALL species at B=Ns for the coupled collision (set_logx persists from restore)
             for p in self.particles:
-                p.prepare(self.rho0.expand(Ns, -1))
+                p.prepare(self.condition0.expand(Ns, -1))
             self.eval_x.append(x)
             parts = []
             for ip, p in enumerate(self.particles):
@@ -281,9 +281,9 @@ class Phi4NExperiment(BaseExperiment):
         z = validation_grid(self.cfg.evaluation.grid_size).to(self.device)
         out = {}
         for logx in setpoint_logxs(self.cfg, self.trajectory):
-            restore(logx, self.rho0)
+            restore(logx, self.condition0)
             out[math.exp(logx)] = {ip: setpoint_vals(p, z) for ip, p in enumerate(self.particles)}
-        restore(self.logx0, self.rho0)  # leave the species at the boundary
+        restore(self.logx0, self.condition0)  # leave the species at the boundary
         return out
 
     def plot_training(self):

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from beans.conditioning import ConditionPrior, LinearAxis, LogAxis
 from beans.mlp import MLP
 from beans.particle import EquilibriumParticle, boson_rho_P
 from experiments.neff.analytic import (
@@ -30,9 +31,9 @@ def _fp64():
     torch.set_default_dtype(torch.float64)
 
 
-def _flux_groups(rho):
+def _flux_groups(condition):
     """_flux_groups off an instance-free stub, with the warn path satisfied but silent."""
-    stub = SimpleNamespace(rho=rho, flux_min_rows=0, _flux_rows_warned=True)
+    stub = SimpleNamespace(condition=condition, flux_min_rows=0, _flux_rows_warned=True)
     return NeffBathBase._flux_groups(stub, stub)
 
 
@@ -139,42 +140,42 @@ def test_boson_rho_P_underflows_cleanly_at_large_mass():
 
 def test_no_bsm_species_is_bit_identical_to_emparticle():
     """The SM path must be untouched: every neff Run A/B/C number has to survive the new class."""
-    rho0, y = torch.zeros(1, 0), torch.ones(1, 3)
+    condition0, y = torch.zeros(1, 0), torch.ones(1, 3)
     for qed in (0, 3):
         em = EMParticle(**_em_kwargs(qed))
         bsm = BSMEMParticle(**_em_kwargs(qed), bsm_species=[])
         for p in (em, bsm):
             p.set_logx(-1.0)
-            p.prepare(rho0)
+            p.prepare(condition0)
         assert torch.equal(em.energy_density, bsm.energy_density)
         assert torch.equal(em.pressure_density, bsm.pressure_density)
-        assert torch.equal(em.fit_quantity(rho0, y), bsm.fit_quantity(rho0, y))
+        assert torch.equal(em.fit_quantity(condition0, y), bsm.fit_quantity(condition0, y))
         assert bsm.bsm_reference() is None
 
 
 def test_bsm_terms_land_in_the_fit_quantity_and_the_moments_exactly_once():
     """The two touch points must stay in step: the fit quantity drives the T <-> rho_EM inversion, the
     moments drive the trace source and Hubble. A term in one but not the other is a silent leak."""
-    rho0, y = torch.zeros(1, 0), torch.ones(1, 3)
+    condition0, y = torch.zeros(1, 0), torch.ones(1, 3)
     p = BSMEMParticle(**_em_kwargs(), bsm_species=PHI_AP)
     ref = EMParticle(**_em_kwargs())
     for q in (p, ref):
         q.set_logx(-1.5)
-        q.prepare(rho0)
+        q.prepare(condition0)
     rho_b, P_b = p.bsm_rho_P(p.get_temperature(), p.mass)
     assert float(rho_b) > 0.1 * float(ref.energy_density)  # the term is not accidentally ~0 here
     assert torch.allclose(p.energy_density, ref.energy_density + rho_b, rtol=1e-14)
     assert torch.allclose(p.pressure_density, ref.pressure_density + P_b, rtol=1e-14)
-    assert float(p.fit_quantity(rho0, y)[0]) == pytest.approx(
-        float(ref.fit_quantity(rho0, y)[0]) + float(rho_b), rel=1e-14
+    assert float(p.fit_quantity(condition0, y)[0]) == pytest.approx(
+        float(ref.fit_quantity(condition0, y)[0]) + float(rho_b), rel=1e-14
     )
 
 
 def test_bsm_moments_stay_per_rho_shaped():
-    rho0 = torch.zeros(3, 0)
+    condition0 = torch.zeros(3, 0)
     p = BSMEMParticle(**_em_kwargs(), bsm_species=PHI_AP)
     p.set_logx(-1.0)
-    p.prepare(rho0)
+    p.prepare(condition0)
     assert p.energy_density.shape == (3,) and p.pressure_density.shape == (3,)
 
 
@@ -261,26 +262,29 @@ def test_entropy_reference_without_bsm_is_unchanged():
     assert em_temperature_entropy(6.9, **kw) == pytest.approx(T_EM_ASYMPTOTE, rel=1e-4)
 
 
+_MASS_PRIOR = ConditionPrior(mass=LogAxis(0.3))
+
+
 # --- Phase 1: conditioning over m_phi -----------------------------------------------------------
 
 
 def test_conditional_em_head_is_the_config_mlp_starting_at_T0():
-    """num_rho>0 routes the configured MLP factory into the head, with the output layer zeroed so
-    T(rho) = T0 at construction exactly like the direct parameter's init_scale=0; its solve is
+    """condition_dim>0 routes the configured MLP factory into the head, with the output layer zeroed so
+    T(condition) = T0 at construction exactly like the direct parameter's init_scale=0; its solve is
     undamped (solver_diag_shift) because it runs to the noise-free tolerance."""
-    p = EMParticle(**_em_kwargs(), num_rho=1, net=_MLP_HEAD)
+    p = EMParticle(**_em_kwargs(), condition_dim=1, net=_MLP_HEAD, condition_prior=_MASS_PRIOR)
     assert isinstance(p.net, MLP)
     p.set_logx(-1.0)
-    rho = torch.tensor([[-1.0], [0.0], [0.7]])
-    p.prepare(rho)
+    condition = torch.tensor([[-1.0], [0.0], [0.7]])
+    p.prepare(condition)
     assert torch.equal(p.get_temperature(), torch.full((3,), 1.0).double())
     assert p.solver_diag_shift == pytest.approx(1e-12)
 
 
 def test_photon_can_share_a_conditional_em_head():
     """The photon shares the electron's temperature DOF by object identity; that branch used to be
-    reachable only at num_rho=0."""
-    em = EMParticle(**_em_kwargs(), num_rho=1, net=_MLP_HEAD)
+    reachable only at condition_dim=0."""
+    em = EMParticle(**_em_kwargs(), condition_dim=1, net=_MLP_HEAD, condition_prior=_MASS_PRIOR)
     photon = EquilibriumParticle(
         mass=0.0,
         is_boson=True,
@@ -289,32 +293,36 @@ def test_photon_can_share_a_conditional_em_head():
         mass0=ME,
         learn_temperature=True,
         net=em.net,
-        num_rho=1,
+        condition_dim=1,
     )
     assert photon.net is em.net
-    rho = torch.tensor([[-0.5], [0.5]])
+    condition = torch.tensor([[-0.5], [0.5]])
     for p in (em, photon):
         p.set_logx(-1.0)
-        p.prepare(rho)
+        p.prepare(condition)
     assert torch.equal(em.get_temperature(), photon.get_temperature())
 
 
 def test_mass_conditioning_scales_every_species_and_is_inert_at_rho_zero():
-    """m_phi(rho) = m_phi*10**(width*rho) with r held fixed, so rho=0 must reproduce the per-point
-    run exactly and the width=0 path must not even see the rho channel."""
+    """m_phi(condition) = m_phi*10**(width*condition) with r held fixed, so condition=0 must reproduce the per-point
+    run exactly and the width=0 path must not even see the condition channel."""
     width = 0.3
     p = BSMEMParticle(
-        **_em_kwargs(), bsm_species=PHI_AP, num_rho=1, net=_MLP_HEAD, bsm_mass_width=width
+        **_em_kwargs(),
+        bsm_species=PHI_AP,
+        condition_dim=1,
+        net=_MLP_HEAD,
+        condition_prior=ConditionPrior(mass=LogAxis(width)),
     )
     flat = BSMEMParticle(**_em_kwargs(), bsm_species=PHI_AP)
-    rho = torch.tensor([[-1.0], [0.0], [1.0]])
-    for q, r in ((p, rho), (flat, torch.zeros(3, 0))):
+    condition = torch.tensor([[-1.0], [0.0], [1.0]])
+    for q, r in ((p, condition), (flat, torch.zeros(3, 0))):
         q.set_logx(-1.0)
         q.prepare(r)
-    assert p.bsm_mass_scale(rho).tolist() == pytest.approx([10.0**-width, 1.0, 10.0**width])
+    assert p.bsm_mass_scale(condition).tolist() == pytest.approx([10.0**-width, 1.0, 10.0**width])
     assert flat.bsm_mass_scale(torch.zeros(3, 0)) == 1.0
-    # rho=0 row: identical to the unconditional particle at the same (T, mass)
-    rho_b, P_b = p.bsm_rho_P(flat.get_temperature(), flat.mass, p.bsm_mass_scale(rho))
+    # condition=0 row: identical to the unconditional particle at the same (T, mass)
+    rho_b, P_b = p.bsm_rho_P(flat.get_temperature(), flat.mass, p.bsm_mass_scale(condition))
     ref_b, refP_b = flat.bsm_rho_P(flat.get_temperature(), flat.mass)
     assert float(rho_b[1]) == float(ref_b[1]) and float(P_b[1]) == float(refP_b[1])
     # heavier phi -> less energy left in it at the same T
@@ -325,14 +333,18 @@ def test_mass_conditioning_reaches_the_fit_quantity_per_row():
     """_rho_em is the T <-> rho_EM inversion's target; if the mass scale did not reach it, every
     control point would invert against the reference mass's EoS."""
     p = BSMEMParticle(
-        **_em_kwargs(), bsm_species=PHI_AP, num_rho=1, net=_MLP_HEAD, bsm_mass_width=0.3
+        **_em_kwargs(),
+        bsm_species=PHI_AP,
+        condition_dim=1,
+        net=_MLP_HEAD,
+        condition_prior=ConditionPrior(mass=LogAxis(0.3)),
     )
     p.set_logx(-1.0)
-    rho = torch.tensor([[-1.0], [0.0], [1.0]])
-    p.prepare(rho)
-    g = p.fit_quantity(rho, torch.ones(3, 1))
+    condition = torch.tensor([[-1.0], [0.0], [1.0]])
+    p.prepare(condition)
+    g = p.fit_quantity(condition, torch.ones(3, 1))
     assert g[0] > g[1] > g[2]  # heavier phi/A' -> more energy in rho_EM at fixed T
-    # the rho=0 row equals the unconditional fit quantity at the same state
+    # the condition=0 row equals the unconditional fit quantity at the same state
     flat = BSMEMParticle(**_em_kwargs(), bsm_species=PHI_AP)
     flat.set_logx(-1.0)
     flat.prepare(torch.zeros(1, 0))
@@ -341,27 +353,31 @@ def test_mass_conditioning_reaches_the_fit_quantity_per_row():
     )
 
 
-def test_mass_width_needs_a_rho_channel():
-    with pytest.raises(AssertionError, match="rho channel"):
-        BSMEMParticle(**_em_kwargs(), bsm_species=PHI_AP, bsm_mass_width=0.3)
+def test_prior_and_head_must_agree_on_the_channel_count():
+    with pytest.raises(AssertionError, match="condition channel"):
+        BSMEMParticle(
+            **_em_kwargs(),
+            bsm_species=PHI_AP,
+            condition_prior=ConditionPrior(mass=LogAxis(0.3)),
+        )
 
 
 def test_per_point_flux_is_the_scalar_ratio_of_each_stratum():
-    """The nu->EM flux under a discrete rho prior: one INDEPENDENT scalar ratio per control point,
+    """The nu->EM flux under a discrete condition prior: one INDEPENDENT scalar ratio per control point,
     each exactly the validated ratio_flux of that stratum's rows."""
     torch.manual_seed(0)
     n, S = 400, 4
     support = torch.linspace(-0.8, 0.8, S)
-    rho = support[torch.arange(n) % S].unsqueeze(-1)
+    condition = support[torch.arange(n) % S].unsqueeze(-1)
     h, den = torch.rand(n) + 0.5, torch.rand(n) + 0.5
-    true_flux = 0.7 - 0.4 * rho[:, 0]
+    true_flux = 0.7 - 0.4 * condition[:, 0]
     num = true_flux * den
-    groups = _flux_groups(rho)
+    groups = _flux_groups(condition)
     got, se = NeffBathBase._ratio_flux(h, num, den, groups)
     assert torch.allclose(got, true_flux, rtol=1e-12)  # exactly representable per stratum
     assert se == pytest.approx(0.0, abs=1e-12)
     for s in support:  # each stratum IS the scalar estimator of its own rows
-        m = rho[:, 0] == s
+        m = condition[:, 0] == s
         ref, _ = NeffBathBase._ratio_flux(h[m], num[m], den[m])
         assert float(got[m][0]) == pytest.approx(float(ref), rel=1e-14)
     # unconditional (single control point) -> the plain scalar path
@@ -370,19 +386,19 @@ def test_per_point_flux_is_the_scalar_ratio_of_each_stratum():
 
 
 def test_a_continuous_prior_leaves_one_row_per_stratum():
-    """A continuous draw is allowed -- it is the fully-independent-rho march -- but it degenerates
+    """A continuous draw is allowed -- it is the fully-independent-condition march -- but it degenerates
     the per-point ratio to one row, so the bath warns once instead of pretending it is a stratum."""
     n = 64
     inv, n_groups = _flux_groups(torch.rand(n, 2))
     assert n_groups == n and torch.equal(inv.sort().values, torch.arange(n))
-    stub = SimpleNamespace(rho=torch.rand(n, 1), flux_min_rows=4, _flux_rows_warned=False)
+    stub = SimpleNamespace(condition=torch.rand(n, 1), flux_min_rows=4, _flux_rows_warned=False)
     NeffBathBase._flux_groups(stub, stub)
     assert stub._flux_rows_warned is True  # and only once: the flag latches
 
 
 # --- the r axis (2-D conditioning) ---------------------------------------------------------------
 
-# baked at the centre of R_BOUNDS: the A' carries r(rho)/r_mid on top (bsm_r_factor)
+# baked at the centre of R_BOUNDS: the A' carries r(condition)/r_mid on top (bsm_r_factor)
 R_BOUNDS = (2.01, 2.7)
 R_MID = 0.5 * sum(R_BOUNDS)
 PHI_AP_R = [
@@ -391,38 +407,39 @@ PHI_AP_R = [
 ]
 
 
+_R_PRIOR = ConditionPrior(mass=LogAxis(0.3), r=LinearAxis(*R_BOUNDS))
+
+
 def _r_particle(**kw):
     return BSMEMParticle(
         **_em_kwargs(),
         bsm_species=PHI_AP_R,
-        num_rho=2,
+        condition_dim=2,
         net=_MLP_HEAD,
-        bsm_mass_width=0.3,
-        bsm_r_bounds=R_BOUNDS,
+        condition_prior=_R_PRIOR,
         **kw,
     )
 
 
 def test_r_factor_maps_rho_column_1_onto_the_bounds_and_is_inert_at_centre():
     p = _r_particle()
-    rho = torch.tensor([[0.0, -1.0], [0.0, 0.0], [0.0, 1.0]])
-    f = p.bsm_r_factor(rho)
+    condition = torch.tensor([[0.0, -1.0], [0.0, 0.0], [0.0, 1.0]])
+    f = p.bsm_r_factor(condition)
     assert f.tolist() == pytest.approx([R_BOUNDS[0] / R_MID, 1.0, R_BOUNDS[1] / R_MID])
-    # a 1-column rho (the 1-D conditional path) and no bounds are both plain 1.0
-    assert p.bsm_r_factor(torch.zeros(3, 1)) == 1.0
+    # no r axis -> a plain 1.0, so the 1-D conditional and unconditional paths are untouched
     flat = BSMEMParticle(**_em_kwargs(), bsm_species=PHI_AP_R)
     assert flat.bsm_r_factor(torch.zeros(3, 2)) == 1.0
 
 
 def test_r_conditioning_scales_only_the_ap():
-    """The phi mass must not see r; the A' mass becomes r(rho)*m_phi. At the centre row the 2-D
+    """The phi mass must not see r; the A' mass becomes r(condition)*m_phi. At the centre row the 2-D
     particle reproduces the fixed-r one exactly."""
     p = _r_particle()
     p.set_logx(-1.0)
-    rho = torch.tensor([[0.0, -1.0], [0.0, 0.0], [0.0, 1.0]])
-    p.prepare(rho)
+    condition = torch.tensor([[0.0, -1.0], [0.0, 0.0], [0.0, 1.0]])
+    p.prepare(condition)
     T, mass = p.get_temperature(), p.mass
-    got = p.bsm_rho_P(T, mass, p.bsm_mass_scale(rho), p.bsm_r_factor(rho))[0]
+    got = p.bsm_rho_P(T, mass, p.bsm_mass_scale(condition), p.bsm_r_factor(condition))[0]
     # heavier A' -> less energy left in it at the same T; phi contributes identically per row
     assert float(got[0]) > float(got[1]) > float(got[2])
     phi_only = boson_rho_P(T, mass * (10.0 / ME), 2.0, p._bsm_k)[0]
@@ -440,9 +457,9 @@ def test_r_conditioning_scales_only_the_ap():
 def test_r_reaches_the_fit_quantity_per_row():
     p = _r_particle()
     p.set_logx(-1.0)
-    rho = torch.tensor([[0.0, -1.0], [0.0, 0.0], [0.0, 1.0]])
-    p.prepare(rho)
-    g = p.fit_quantity(rho, torch.ones(3, 1))
+    condition = torch.tensor([[0.0, -1.0], [0.0, 0.0], [0.0, 1.0]])
+    p.prepare(condition)
+    g = p.fit_quantity(condition, torch.ones(3, 1))
     assert g[0] > g[1] > g[2]  # heavier A' -> more energy in rho_EM at fixed T
 
 
@@ -454,28 +471,26 @@ def test_bsm_reference_resolves_r():
     got = p.bsm_reference(scale=1.0, r=R_BOUNDS[1])(T, mass)[0]
     expect = p.bsm_rho_P(T, mass, 1.0, R_BOUNDS[1] / R_MID)[0]
     assert float(got) == float(expect)
-    with pytest.raises(AssertionError, match="bsm_r_bounds"):
+    with pytest.raises(AssertionError, match="r condition axis"):
         BSMEMParticle(**_em_kwargs(), bsm_species=PHI_AP_R).bsm_reference(r=2.7)
 
 
-def test_r_bounds_need_a_second_rho_channel():
-    with pytest.raises(AssertionError, match="second rho channel"):
+def test_the_r_axis_needs_a_second_channel_and_an_r_scaled_species():
+    with pytest.raises(AssertionError, match="condition channel"):
         BSMEMParticle(
             **_em_kwargs(),
             bsm_species=PHI_AP_R,
-            num_rho=1,
+            condition_dim=1,
             net=_MLP_HEAD,
-            bsm_mass_width=0.3,
-            bsm_r_bounds=R_BOUNDS,
+            condition_prior=_R_PRIOR,
         )
     with pytest.raises(AssertionError, match="r_scaled"):
         BSMEMParticle(
             **_em_kwargs(),
             bsm_species=PHI_AP,
-            num_rho=2,
+            condition_dim=2,
             net=_MLP_HEAD,
-            bsm_mass_width=0.3,
-            bsm_r_bounds=R_BOUNDS,
+            condition_prior=_R_PRIOR,
         )
 
 

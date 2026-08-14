@@ -23,28 +23,28 @@ def _compose(name, overrides=None):
 
 
 def test_default_config_fields_present():
-    """num_rho/force_mlp exist in the composed detbal particle config (not just code defaults)
+    """condition_dim/force_mlp exist in the composed detbal particle config (not just code defaults)
     and default to the direct-parameter, non-MLP wiring."""
     cfg = _compose("detbal")
-    assert "num_rho" in cfg.particle0 and cfg.particle0.num_rho == 0
+    assert "condition_dim" in cfg.particle0 and cfg.particle0.condition_dim == 0
     assert "force_mlp" in cfg.particle0 and cfg.particle0.force_mlp is False
 
 
 def test_detbal_default_is_direct_parameter():
-    """Wired num_rho=0 (force_mlp=False) -> _DirectParams wrapper (the detbal natgrad-efficient head)."""
+    """Wired condition_dim=0 (force_mlp=False) -> _DirectParams wrapper (the detbal natgrad-efficient head)."""
     from beans.particle import _DirectParams
 
     cfg = _compose("detbal")
     particle = instantiate(cfg.particle0)
-    assert particle.num_rho == 0
+    assert particle.condition_dim == 0
     assert isinstance(particle.net, _DirectParams)
 
 
-def test_num_rho_override_builds_mlp():
-    """num_rho>0 is config-reachable: an override selects the MLP-head branch."""
-    cfg = _compose("detbal", overrides=["particle0.num_rho=2"])
+def test_condition_dim_override_builds_mlp():
+    """condition_dim>0 is config-reachable: an override selects the MLP-head branch."""
+    cfg = _compose("detbal", overrides=["particle0.condition_dim=2"])
     particle = instantiate(cfg.particle0)
-    assert particle.num_rho == 2
+    assert particle.condition_dim == 2
     assert particle.net is not None
 
 
@@ -148,16 +148,16 @@ def test_neff_iia_config_wires_the_bsm_species_to_the_em_node():
     emonly = _compose("neff_iia_emonly")
     assert emonly.model.background.em_only and not emonly.model.background.coupling
     assert emonly.model.bsm.m_phi == b.m_phi and emonly.evolution.step_control == "fixed"
-    # the per-point config must stay unconditional: one control point, no rho channel anywhere
+    # the per-point config must stay unconditional: one control point, no condition channel anywhere
     assert b.log_mass_width == 0.0
     assert cfg.evaluation.num_masses == 1
-    assert all(mod.num_rho == 0 for mod in cfg.particles.modules)
+    assert all(mod.condition_dim == 0 for mod in cfg.particles.modules)
 
 
 def test_neff_iia_rho_config_carries_the_conditional_companions():
     """log_mass_width is the on/off knob for the amortized march; the settings that make a
-    rho-conditional fit work (the Ns-space solver, an odd control grid that doubles as the discrete
-    rho support -- which is also what splits the pin rows per control point) have to come with it or
+    condition-conditional fit work (the Ns-space solver, an odd control grid that doubles as the discrete
+    condition support -- which is also what splits the pin rows per control point) have to come with it or
     the run is silently prior-averaged."""
     cfg = _compose("neff_iia_rho")
     assert cfg.model.bsm.log_mass_width > 0.0
@@ -215,45 +215,49 @@ def test_coupling_prior_off_by_default_and_wired_in_the_rho_configs():
     assert base.evaluation.num_couplings == 1
     assert base.model.coupling_support == 0  # continuous == the unconditional single-point pin
 
-    rho = _compose("best_2to2_rho", overrides=["exp_type=best_2to2"])
-    assert rho.model.log_coupling_width > 0.0
-    assert rho.evaluation.num_couplings > 1
-    assert rho.evaluation.num_couplings % 2 == 1  # odd -> both grids contain the reference rho=0
+    condition = _compose("best_2to2_rho", overrides=["exp_type=best_2to2"])
+    assert condition.model.log_coupling_width > 0.0
+    assert condition.evaluation.num_couplings > 1
+    assert (
+        condition.evaluation.num_couplings % 2 == 1
+    )  # odd -> both grids contain the reference condition=0
     # discrete support == the eval grid: the pin rows split per control point instead of pinning
     # the prior average, and every reported coupling is a sampled one
-    assert rho.model.coupling_support == rho.evaluation.num_couplings
+    assert condition.model.coupling_support == condition.evaluation.num_couplings
     # the pretrain basin gate must stay ARMED on a multi-hour conditional run
-    assert rho.pretrain.gate_val_tol is not None
+    assert condition.pretrain.gate_val_tol is not None
     # Np >> Ns on an MLP head: the default `naive` solver would form an (Np, Np) matrix
-    assert rho.training.natgrad.solver.name == "gram"
+    assert condition.training.natgrad.solver.name == "gram"
     # both keep the paper's window; only the LOW end moves, so the fastest coupling -- whose whole
     # transient is over by t_max/10^w -- is still resolved instead of crossed in one step
-    assert rho.evolution.t_max == base.evolution.t_max
-    assert rho.evolution.dlogx_min < base.evolution.dlogx_min
-    assert rho.evolution.dlogx < base.evolution.dlogx
+    assert condition.evolution.t_max == base.evolution.t_max
+    assert condition.evolution.dlogx_min < base.evolution.dlogx_min
+    assert condition.evolution.dlogx < base.evolution.dlogx
 
 
-def test_rho_prior_selects_the_head():
-    """The knob reaches the model through LogUniformRho.num_rho (set onto particle0 by the
-    experiment's init_physics_pre), so width>0 must give exactly one rho channel."""
-    from beans.conditioning import LogUniformRho
+def test_condition_prior_selects_the_head():
+    """The knob reaches the model through ConditionPrior.dim (set onto particle0 by the experiment's
+    init_physics_pre), so width>0 must give exactly one condition channel."""
+    from beans.conditioning import ConditionPrior, LogAxis
 
-    assert LogUniformRho(0.0).num_rho == 0
-    assert LogUniformRho(1.0).num_rho == 1
+    assert ConditionPrior(coupling=LogAxis(0.0)).dim == 0
+    assert ConditionPrior(coupling=LogAxis(1.0)).dim == 1
     cfg = _compose("best_2to2_rho", overrides=["exp_type=best_2to2"])
-    cfg.particle0.num_rho = LogUniformRho(float(cfg.model.log_coupling_width)).num_rho
+    cfg.particle0.condition_dim = ConditionPrior(
+        coupling=LogAxis(float(cfg.model.log_coupling_width))
+    ).dim
     particle = instantiate(cfg.particle0)
-    assert particle.num_rho == 1
+    assert particle.condition_dim == 1
     assert isinstance(particle.net, MLP) and particle.net._in_channels == 1
 
 
-def test_force_mlp_override_builds_net_at_num_rho0():
-    """force_mlp=true is config-reachable: an MLP head is built at num_rho=0 with in_channels=0"""
+def test_force_mlp_override_builds_net_at_zero_condition_dim():
+    """force_mlp=true is config-reachable: an MLP head is built at condition_dim=0 with in_channels=0"""
     from beans.mlp import MLP
 
     cfg = _compose("detbal", overrides=["particle0.force_mlp=true"])
     particle = instantiate(cfg.particle0)
-    assert particle.num_rho == 0 and particle.force_mlp is True
+    assert particle.condition_dim == 0 and particle.force_mlp is True
     assert isinstance(particle.net, MLP)
     assert particle.net._in_channels == 0
     assert not hasattr(particle, "generator_params")

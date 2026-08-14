@@ -1,5 +1,5 @@
 # Gram solver: pseudo-inverse via eigh of K = J J^T (Ns x Ns). Use when Np >> Ns, e.g. an MLP head
-# (force_mlp / num_rho>0) where J^T J would be huge. K squares the condition number, so a
+# (force_mlp / condition_dim>0) where J^T J would be huge. K squares the condition number, so a
 # rank-deficient J needs Tikhonov damping to avoid amplifying spurious tiny eigenvalues.
 defaults:
  - natgrad

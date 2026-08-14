@@ -11,7 +11,7 @@ model:
  coupling: 1.0            # BEST examples/2to2m1.py: coupling=1.0, |M|^2=coupling^2 flat
  log_coupling_width: 0.0  # half-width in decades OF coupling^2 of the log-uniform coupling prior:
                           # log10(lambda^2/coupling^2) ~ U(-w, +w), so w=1 -> lambda in [0.316, 3.16].
-                          # >0 conditions the network on the coupling (num_rho=1, MLP head, use
+                          # >0 conditions the network on the coupling (condition_dim=1, MLP head, use
                           # training=natgrad_gram); 0 = fixed coupling, direct params. |M|^2 is a flat
                           # rate factor, so lambda is exactly the time rescale t -> lambda^2*t: lower
                           # evolution.{dlogx,dlogx_min} by 10^-w to resolve the fastest arm, and read
@@ -26,7 +26,7 @@ model:
 
 bath:
  _target_: experiments.best.bath.Elastic2to2
- coupling: ${model.coupling}   # rho_prior is passed in code (init_physics_post), not from config
+ coupling: ${model.coupling}   # condition_prior is passed in code (init_physics_post), not from config
  mP: 1.0                  # mP/mass0 are Bath ctor requirements, unused here (StaticBox.get_hubble
  mass0: ${model.mass0}    # is pinned to 1)
 
@@ -82,7 +82,7 @@ evaluation:
  num_couplings: 1         # log-spaced coupling values. coupling.pdf reports them STRICTLY INSIDE the
                           # prior (its edges are the least-supported control points); the pretrain gate
                           # uses the same count across the full span, since it gates on the worst one.
-                          # Keep it odd so both grids contain the reference point rho=0.
+                          # Keep it odd so both grids contain the reference point condition=0.
  grid_size: 1000          # deterministic y-grid for pretrain validation + snapshot plots
  nsamples: 2000           # MC collision budget per point of the xdependence.pdf evaluation walk
  t_points: null           # xdependence walk t's; null -> <=48 evenly spaced committed steps

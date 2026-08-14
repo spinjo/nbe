@@ -22,9 +22,9 @@ def _mlp_net(in_channels, out_channels):
 
 
 def _particle(n_dist=8, **kwargs):
-    """A detbal-like massless boson; default is the direct-params (num_rho=0, force_mlp=False) head."""
+    """A detbal-like massless boson; default is the direct-params (condition_dim=0, force_mlp=False) head."""
     return LearnedParticle(
-        num_rho=0,
+        condition_dim=0,
         mass=0.0,
         is_boson=True,
         temperature=1.0,
@@ -34,8 +34,8 @@ def _particle(n_dist=8, **kwargs):
     )
 
 
-def test_num_rho0_builds_direct_parameter():
-    """num_rho=0 -> _DirectParams wrapping one (3*n_dist,) nn.Parameter: the Gamma-mixture logits/rate/
+def test_zero_condition_dim_builds_direct_parameter():
+    """condition_dim=0 -> _DirectParams wrapping one (3*n_dist,) nn.Parameter: the Gamma-mixture logits/rate/
     conc. corr = log_norm(params) - log(n_dist) is DERIVED from the logits (zeroed at init -> eta_bare
     = eta_equi), not a separate parameter."""
     torch.set_default_dtype(torch.float64)
@@ -58,9 +58,9 @@ def test_prepare_direct_params():
     separate channel to strip)."""
     torch.set_default_dtype(torch.float64)
     particle = _particle()
-    rho = torch.zeros(1, 0)
+    condition = torch.zeros(1, 0)
 
-    particle.prepare(rho)
+    particle.prepare(condition)
     torch.testing.assert_close(  # corr=0 -> eta_bare = eta_equi*exp(0)
         particle.eta_density, particle.equilibrium_partner.eta_density, rtol=0, atol=0
     )
@@ -77,9 +77,9 @@ def test_prepare_reads_live_param():
     """prepare reflects the current net.generator_params, so an in-place mutation is seen on the next prepare"""
     torch.set_default_dtype(torch.float64)
     particle = _particle()
-    rho = torch.zeros(1, 0)
+    condition = torch.zeros(1, 0)
 
-    particle.prepare(rho)
+    particle.prepare(condition)
     torch.testing.assert_close(
         particle._state.gen_params,
         particle.net.generator_params.expand(1, -1),
@@ -92,7 +92,7 @@ def test_prepare_reads_live_param():
 
     with torch.no_grad():
         particle.net.generator_params.add_(0.5)
-    particle.prepare(rho)
+    particle.prepare(condition)
     torch.testing.assert_close(
         particle._state.gen_params,
         particle.net.generator_params.expand(1, -1),
@@ -107,10 +107,10 @@ def test_boson_sample_and_log_prob_smoke():
     """The direct-params massless-boson path is end-to-end intact: positive samples, finite log_prob."""
     torch.set_default_dtype(torch.float64)
     particle = _particle()
-    rho = torch.zeros(1, 0)
+    condition = torch.zeros(1, 0)
     nsamples = 256
 
-    particle.prepare(rho)
+    particle.prepare(condition)
     samples, log_probs = particle.sample(nsamples)
     assert samples.shape == (1, nsamples)
     assert (samples > 0).all()
@@ -118,8 +118,8 @@ def test_boson_sample_and_log_prob_smoke():
     assert torch.isfinite(log_probs).all()
 
 
-def test_force_mlp_builds_net_at_num_rho0():
-    """force_mlp at num_rho=0: bias-only MLP head (in_channels=0), no direct param, live params from
+def test_force_mlp_builds_net_at_zero_condition_dim():
+    """force_mlp at condition_dim=0: bias-only MLP head (in_channels=0), no direct param, live params from
     net weights. The eta-correction channel is on the net output, so eta is trained (not == partner)."""
     torch.set_default_dtype(torch.float64)
     n_dist = 8
@@ -131,8 +131,8 @@ def test_force_mlp_builds_net_at_num_rho0():
     assert not hasattr(particle, "generator_params")
     assert not hasattr(particle, "mlp_const")
 
-    rho = torch.zeros(1, 0)
-    particle.prepare(rho)
+    condition = torch.zeros(1, 0)
+    particle.prepare(condition)
     assert particle.eta_density.item() > 0  # trained eta amplitude (eta_equi*exp(corr)), positive
     assert particle._state.gen_params.shape == (1, 3 * n_dist)
 
@@ -142,18 +142,18 @@ def test_force_mlp_builds_net_at_num_rho0():
     live_param = next(p for p in particle.net.parameters() if p.numel() > 0)
     with torch.no_grad():
         live_param.add_(0.5)
-    particle.prepare(rho)
+    particle.prepare(condition)
     _, _, rate1 = particle.generator.generator._unpack_params(particle._state.gen_params)
     assert not torch.allclose(rate0, rate1)
 
 
-def test_num_rho_positive_still_builds_net():
-    """num_rho>0 keeps the net path working; net consumes raw rho directly (no embed_x)."""
+def test_positive_condition_dim_still_builds_net():
+    """condition_dim>0 keeps the net path working; net consumes raw condition directly (no embed_x)."""
     torch.set_default_dtype(torch.float64)
     n_dist = 8
     particle = LearnedParticle(
         net=_mlp_net,
-        num_rho=1,
+        condition_dim=1,
         mass=0.0,
         is_boson=True,
         temperature=1.0,
@@ -165,8 +165,8 @@ def test_num_rho_positive_still_builds_net():
     assert particle.net._in_channels == 1
     assert not hasattr(particle, "generator_params")
 
-    rho = torch.zeros(1, 1)
-    particle.prepare(rho)
+    condition = torch.zeros(1, 1)
+    particle.prepare(condition)
     samples, log_probs = particle.sample(128)
     assert samples.shape == (1, 128)
     assert (samples > 0).all()
@@ -181,16 +181,16 @@ def test_eta_log_shift_scales_fit_quantity_exactly():
     for is_boson in (True, False):
         torch.manual_seed(2)
         p = LearnedParticle(
-            num_rho=0,
+            condition_dim=0,
             mass=1.0,
             is_boson=is_boson,
             temperature=1.0,
             dofs=1,
             generator_kwargs=dict(n_dist=8, **GEN_KWARGS),
         )
-        rho = torch.zeros(4, 0)
+        condition = torch.zeros(4, 0)
         p.set_logx(0.0)
-        p.prepare(rho)
+        p.prepare(condition)
         y = torch.linspace(0.1, 8, 20).unsqueeze(0).expand(4, -1)
         f_bare_old = (
             p._get_f_bare(y)[0].detach().clone()
@@ -198,7 +198,7 @@ def test_eta_log_shift_scales_fit_quantity_exactly():
 
         delta = 0.4
         p.shift_corr(delta)
-        p.prepare(rho)
+        p.prepare(condition)
         f_bare_new = p._get_f_bare(y)[0].detach()
         torch.testing.assert_close(f_bare_new, f_bare_old * math.exp(delta), rtol=1e-10, atol=1e-12)
 
@@ -211,7 +211,7 @@ def test_migrate_legacy_generator_params_round_trip():
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(3)
     p = LearnedParticle(
-        num_rho=0,
+        condition_dim=0,
         mass=1.0,
         is_boson=True,
         temperature=1.0,
@@ -300,24 +300,24 @@ def test_reinit_generator_params_redraws_an_mlp_head_in_place():
 def test_shift_corr_on_an_mlp_head_shifts_corr_at_every_rho():
     """The uniform-logit shift has a head-agnostic form: the output bias' logit channels. It must
     move log_norm by exactly delta at EVERY control point, which is what warm_start_eta needs on a
-    rho-conditional head."""
+    condition-conditional head."""
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     particle = LearnedParticle(
         net=_mlp_net,
-        num_rho=1,
+        condition_dim=1,
         mass=0.0,
         is_boson=True,
         temperature=1.0,
         dofs=1,
         generator_kwargs=dict(n_dist=8, **GEN_KWARGS),
     )
-    rho = torch.linspace(-1.0, 1.0, 4).unsqueeze(-1)
-    particle.prepare(rho)
+    condition = torch.linspace(-1.0, 1.0, 4).unsqueeze(-1)
+    particle.prepare(condition)
     n_before = particle.get_number_density().detach().clone()
     delta = 0.37
     particle.shift_corr(delta)
-    particle.prepare(rho)
+    particle.prepare(condition)
     ratio = particle.get_number_density().detach() / n_before
     assert torch.allclose(ratio, torch.full_like(ratio, math.exp(delta)), rtol=1e-10)
 
@@ -325,7 +325,7 @@ def test_shift_corr_on_an_mlp_head_shifts_corr_at_every_rho():
 def _stat_particle(is_boson, mass, n_dist=8):
     """_particle with the statistics/mass it hardcodes made explicit."""
     return LearnedParticle(
-        num_rho=0,
+        condition_dim=0,
         mass=mass,
         mass0=1.0,
         is_boson=is_boson,
@@ -345,7 +345,7 @@ def test_get_f_components_sums_to_get_f_for_both_statistics():
         for mass in (0.0, 1.0):
             p = _stat_particle(is_boson, mass)
             p.set_logx(0.0)
-            p.prepare(torch.zeros(1, p.num_rho))
+            p.prepare(torch.zeros(1, p.condition_dim))
             comps = p.get_f_components(y.unsqueeze(0))
             assert comps.shape == (1, len(y), 8)
             assert torch.allclose(comps.sum(-1), p.get_f(y.unsqueeze(0)), rtol=1e-12)
@@ -359,7 +359,7 @@ def test_export_mixture_arrays_are_self_consistent():
     y = torch.logspace(-2, 2, 32)
     p = _stat_particle(is_boson=False, mass=1.0)
     p.set_logx(0.0)
-    p.prepare(torch.zeros(1, p.num_rho))
+    p.prepare(torch.zeros(1, p.condition_dim))
 
     out = p.export_mixture(y, meta={"run_name": "unit"})
     assert out["g_components"].shape == (8, len(y))

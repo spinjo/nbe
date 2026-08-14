@@ -8,7 +8,7 @@ def _build_op(case, get_flat_funcs):
     """Mirror the optimizer's _build_op: functional_call closure over the particle."""
     particle = case["particle"]
     theta, flatten, unflatten = get_flat_funcs(particle)
-    args = (case["rho"], case["y"], *particle.natgrad_constants(case["rho"]))
+    args = (case["condition"], case["y"], *particle.natgrad_constants(case["condition"]))
 
     def fn(th, *args_s):
         return torch.func.functional_call(particle, th, args_s)
@@ -23,7 +23,7 @@ def _j_alpha(case):
         k = torch.arange(alpha.shape[-1], dtype=y_s.dtype)
         return torch.exp((alpha * torch.exp(-k * y_s)).sum())
 
-    alpha = case["particle"].net(case["rho"]).detach()
+    alpha = case["particle"].net(case["condition"]).detach()
     return torch.func.vmap(torch.func.grad(prob_alpha))(alpha, case["y"])
 
 
@@ -75,10 +75,10 @@ def test_assemble_matches_jacrev(case_name, request, get_flat_funcs):
     theta, flatten, _ = get_flat_funcs(particle)
 
     def F(th):
-        def one(rho_s, y_s):
-            return torch.func.functional_call(particle, th, (rho_s, y_s))
+        def one(condition_s, y_s):
+            return torch.func.functional_call(particle, th, (condition_s, y_s))
 
-        return torch.func.vmap(one)(case["rho"], case["y"])
+        return torch.func.vmap(one)(case["condition"], case["y"])
 
     jac = torch.func.jacrev(F)(theta)  # pytree of (Ns, *param_shape)
     ref = torch.stack([flatten({n: jac[n][s] for n in jac}) for s in range(case["Ns"])])

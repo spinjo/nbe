@@ -9,33 +9,35 @@ from beans.particle import _DirectParams
 
 class ToyParticle(nn.Module):
     """Stand-in for the natgrad per-sample interface: a pure per-sample forward
-    p(y; theta) = exp(sum_k alpha_k * exp(-k*y)) with alpha = net(rho), and empty constants."""
+    p(y; theta) = exp(sum_k alpha_k * exp(-k*y)) with alpha = net(condition), and empty constants."""
 
     def __init__(self, net):
         super().__init__()
         self.net = net
 
-    def forward(self, rho, y):  # rho (num_rho,), y scalar -> scalar
-        alpha = self.net(rho.unsqueeze(0)).squeeze(0)
+    def forward(self, condition, y):  # condition (condition_dim,), y scalar -> scalar
+        alpha = self.net(condition.unsqueeze(0)).squeeze(0)
         k = torch.arange(alpha.shape[-1], dtype=y.dtype, device=y.device)
         return torch.exp((alpha * torch.exp(-k * y)).sum())
 
-    def natgrad_constants(self, rho):
+    def natgrad_constants(self, condition):
         return ()
 
-    def density(self, rho, y):  # batched convenience (the GD-baseline residual in test_optimizer)
-        return torch.func.vmap(self)(rho, y)
+    def density(
+        self, condition, y
+    ):  # batched convenience (the GD-baseline residual in test_optimizer)
+        return torch.func.vmap(self)(condition, y)
 
 
 class TinyMLP(nn.Module):
-    """A small num_rho>0 net so Jtheta != I, exercising the full chain rule end to end."""
+    """A small condition_dim>0 net so Jtheta != I, exercising the full chain rule end to end."""
 
-    def __init__(self, num_rho: int, Na: int):
+    def __init__(self, condition_dim: int, Na: int):
         super().__init__()
-        self.lin = nn.Linear(num_rho, Na)
+        self.lin = nn.Linear(condition_dim, Na)
 
-    def forward(self, rho):  # (Ns, num_rho) -> (Ns, Na)
-        return self.lin(rho)
+    def forward(self, condition):  # (Ns, condition_dim) -> (Ns, Na)
+        return self.lin(condition)
 
 
 class DenseOp:
@@ -95,29 +97,29 @@ def get_flat_funcs():
 
 @pytest.fixture
 def make_const_case():
-    """Factory: a ToyParticle over _DirectParams (identity Jtheta) + rho=(Ns,0) + y."""
+    """Factory: a ToyParticle over _DirectParams (identity Jtheta) + condition=(Ns,0) + y."""
 
     def _make(Na=4, Ns=8, seed=0, scale=0.1):
         torch.manual_seed(seed)
         particle = ToyParticle(_DirectParams(num_params=Na, init_scale=scale))
         param = particle.net.generator_params
-        rho = torch.empty(Ns, 0)
+        condition = torch.empty(Ns, 0)
         y = torch.linspace(0.2, 2.0, Ns)
-        return dict(particle=particle, param=param, rho=rho, y=y, Na=Na, Ns=Ns)
+        return dict(particle=particle, param=param, condition=condition, y=y, Na=Na, Ns=Ns)
 
     return _make
 
 
 @pytest.fixture
 def make_mlp_case():
-    """Factory: a ToyParticle over TinyMLP (num_rho>0, dense Jtheta)."""
+    """Factory: a ToyParticle over TinyMLP (condition_dim>0, dense Jtheta)."""
 
-    def _make(num_rho=2, Na=4, Ns=8, seed=0):
+    def _make(condition_dim=2, Na=4, Ns=8, seed=0):
         torch.manual_seed(seed)
-        particle = ToyParticle(TinyMLP(num_rho, Na))
-        rho = 0.3 * torch.randn(Ns, num_rho)
+        particle = ToyParticle(TinyMLP(condition_dim, Na))
+        condition = 0.3 * torch.randn(Ns, condition_dim)
         y = torch.linspace(0.2, 2.0, Ns)
-        return dict(particle=particle, rho=rho, y=y, Na=Na, Ns=Ns)
+        return dict(particle=particle, condition=condition, y=y, Na=Na, Ns=Ns)
 
     return _make
 
@@ -132,8 +134,8 @@ def make_const_input_mlp_case():
             in_channels=0, out_channels=Na, hidden_channels=8, hidden_layers=2, activation="tanh"
         )
         particle = ToyParticle(net)
-        rho = torch.empty(Ns, 0)
+        condition = torch.empty(Ns, 0)
         y = torch.linspace(0.2, 2.0, Ns)
-        return dict(particle=particle, rho=rho, y=y, Na=Na, Ns=Ns)
+        return dict(particle=particle, condition=condition, y=y, Na=Na, Ns=Ns)
 
     return _make

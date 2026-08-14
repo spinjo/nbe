@@ -17,7 +17,7 @@ class ParameterTrajectory:
             k: v.detach().clone() for k, v in self.module.state_dict().items()
         }
 
-    def restore_nearest(self, logx, rho):
+    def restore_nearest(self, logx, condition):
         # exact (no blending); used by the _march retry rollback
         if not self._snaps:
             raise RuntimeError("restore_nearest on an empty trajectory: snapshot logx0 first")
@@ -25,7 +25,7 @@ class ParameterTrajectory:
         self.module.load_state_dict(self._snaps[li])
         for p in self.particles:
             p.set_logx(logx)
-            p.prepare(rho)
+            p.prepare(condition)
         return li
 
     @property

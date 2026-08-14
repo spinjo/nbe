@@ -1,4 +1,4 @@
-"""Pretrain particles to the x0 boundary condition, over rho0 alone or (with a rho_sampler) a prior.
+"""Pretrain particles to the x0 boundary condition, at condition0 alone or over a ConditionPrior.
 
 Support comes from the particle's OWN outer law under the target-anchored Fisher-Rao weight
 w = 1/(q*t): the 1/q cancels the draw density as ODEStepper._weights does for the march, so the
@@ -24,7 +24,7 @@ def pretrain_support(particle, batchsize):
     """(y, log_q): outer draw from the prepared particle's own law and the LOG density it was drawn
     from, one sample per prepared control point (ODEStepper._draw_outer / _sampling_density for the
     march). Log, not q: the tail densities underflow, and fisher_rao_weights needs their log anyway."""
-    nsamples = max(1, batchsize // particle.rho.shape[0])
+    nsamples = max(1, batchsize // particle.condition.shape[0])
     # the draw already returns its own log-density; recomputing it costs a second mixture log_prob
     # (plus the Pauli-norm chain for a fermion) over the whole batch, every pretrain step
     y, lp = particle.sample_outer(nsamples)
@@ -43,33 +43,36 @@ def fisher_rao_weights(log_q, target, rel_floor=TARGET_REL_FLOOR):
     return w / w.mean()
 
 
-def pretrain_rho(particle, rho0, batchsize, rho_sampler=None):
-    """(batchsize, num_rho) control points for one pretrain batch, with `particle` prepared at them.
+def pretrain_condition(particle, condition0, batchsize, condition_prior=None):
+    """(batchsize, condition_dim) control points for one pretrain batch, `particle` prepared there.
 
-    No sampler -> rho0 alone, prepared at B=1 and broadcast by natgrad_constants; a sampler gives
-    every row its own control point, fitting the boundary condition across the whole prior."""
-    if rho_sampler is None or not rho_sampler.enabled:
-        particle.prepare(rho0)
-        return rho0.expand(batchsize, -1)
-    rho = rho_sampler.sample(batchsize, device=rho0.device, dtype=rho0.dtype)
-    particle.prepare(rho)
-    return rho
+    No prior -> condition0 alone, prepared at B=1 and broadcast by natgrad_constants; a prior with
+    axes gives every row its own control point, fitting the boundary condition across all of it."""
+    if condition_prior is None or not condition_prior.enabled:
+        particle.prepare(condition0)
+        return condition0.expand(batchsize, -1)
+    condition = condition_prior.sample(batchsize, device=condition0.device, dtype=condition0.dtype)
+    particle.prepare(condition)
+    return condition
 
 
-def pretrain_batch(particle, rho0, batchsize, target_fn, rho_sampler=None):
-    """One (rho, y, target, weights) fit batch for `particle`: prepare, self-draw, evaluate the target
-    on that support, weight it Fisher-Rao. `target_fn` maps (Ns,) y -> the target in the particle's
+def pretrain_batch(particle, condition0, batchsize, target_fn, condition_prior=None):
+    """One (condition, y, target, weights) fit batch for `particle`: prepare, self-draw, evaluate
+    the target on that support, weight it Fisher-Rao. `target_fn` maps (Ns,) y -> the target in the particle's
     own fit_quantity units."""
-    rho = pretrain_rho(particle, rho0, batchsize, rho_sampler)
+    condition = pretrain_condition(particle, condition0, batchsize, condition_prior)
     y, log_q = pretrain_support(particle, batchsize)
     target = target_fn(y)
-    return rho, y, target, fisher_rao_weights(log_q, target)
+    return condition, y, target, fisher_rao_weights(log_q, target)
 
 
-def equilibrium_pretrain_closure(particles, rho0, batchsize, rho_sampler=None):
-    """Zero-arg closure -> per-particle [(rho, y, equilibrium_g(y), w)] for optimizer.step."""
+def equilibrium_pretrain_closure(particles, condition0, batchsize, condition_prior=None):
+    """Zero-arg closure -> per-particle [(condition, y, equilibrium_g(y), w)] for optimizer.step."""
 
     def closure():
-        return [pretrain_batch(p, rho0, batchsize, p.equilibrium_g, rho_sampler) for p in particles]
+        return [
+            pretrain_batch(p, condition0, batchsize, p.equilibrium_g, condition_prior)
+            for p in particles
+        ]
 
     return closure

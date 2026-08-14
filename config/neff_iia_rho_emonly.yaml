@@ -1,4 +1,4 @@
-# Run A analogue of the amortized scenario-iia march: T_EM(rho) alone (electron + photon + phi + A'
+# Run A analogue of the amortized scenario-iia march: T_EM(condition) alone (electron + photon + phi + A'
 # over the mass prior), no neutrino, validated against the per-mass entropy reference. This is the
 # LOCAL vehicle for the amortized march's numerics -- does the MLP head reach the same EM residual
 # as the direct parameter, and does a march that sees the UNION of the per-mass phi transients still

@@ -51,8 +51,6 @@ class Phi4SingleExperiment(BaseExperiment):
             particles=self.particles,
             madnis=self.cfg.collision.madnis,
         )
-        self.rho0 = torch.zeros(1, particle.num_rho, device=self.device)
-
         # ODEStepper needs self.optimizer, so it is built in _march()
         self.trajectory = ParameterTrajectory(particle)
         self.scheme = make_scheme(self.cfg)
@@ -80,14 +78,14 @@ class Phi4SingleExperiment(BaseExperiment):
     def make_closure(self):
         # pretrain may use a smaller batch than the march (training.pretrain_batchsize)
         bs = self.cfg.training.pretrain_batchsize or self.cfg.training.batchsize
-        return equilibrium_pretrain_closure(self.particles, self.rho0, bs)
+        return equilibrium_pretrain_closure(self.particles, self.condition0, bs)
 
     @torch.no_grad()
     def validate(self, step):
         self.particles.eval()
         particle = self.particles[0]
         particle.set_logx(self.logx0)
-        particle.prepare(self.rho0)
+        particle.prepare(self.condition0)
         y = self.val_grid
         return self._record_validation(
             step, *self._residual_metrics(particle.live_g(y) - particle.equilibrium_g(y))
@@ -122,7 +120,7 @@ class Phi4SingleExperiment(BaseExperiment):
         # conserved references for the march's n(x)/n(x0) and e(x)/e(x0) solver-error meters
         particle = self.particles[0]
         particle.set_logx(self.logx0)
-        particle.prepare(self.rho0)
+        particle.prepare(self.condition0)
         self.n_start = particle.get_number_density().mean().item()
         self.e_start = particle.get_energy_density().mean().item()
 
@@ -132,7 +130,7 @@ class Phi4SingleExperiment(BaseExperiment):
         def evaluate():
             particle = self.particles[0]
             particle.set_logx(self.logx0)
-            particle.prepare(self.rho0)
+            particle.prepare(self.condition0)
             n = particle.get_number_density().mean().item()
             n_eq = particle.equilibrium_partner.get_number_density().mean().item()
             desc = (
@@ -156,11 +154,13 @@ class Phi4SingleExperiment(BaseExperiment):
             self.bath,
             self.optimizer,
             self.scheme,
-            rho0=self.rho0,
+            condition0=self.condition0,
             telemetry=self.telemetry,
             ip=0,
         )
-        madnis_pretrain(self.stepper, self.bath, self.cfg, logx0=self.logx0, rho0=self.rho0)
+        madnis_pretrain(
+            self.stepper, self.bath, self.cfg, logx0=self.logx0, condition0=self.condition0
+        )
 
         LOGGER.info(
             f"Marching logx: {self.logx0:.3f} -> {self.logx_max:.3f} "
@@ -175,7 +175,7 @@ class Phi4SingleExperiment(BaseExperiment):
             self.cfg.evolution,
             logx0=self.logx0,
             logx_max=self.logx_max,
-            rho0=self.rho0,
+            condition0=self.condition0,
             telemetry=self.telemetry,
         )
         held = committed = floor_commits = 0
@@ -187,7 +187,7 @@ class Phi4SingleExperiment(BaseExperiment):
             if not held_slot:
                 # evolution curve at the committed step (re-prepare at B=1; run_step left B=G)
                 particle.set_logx(logx_new)
-                particle.prepare(self.rho0)
+                particle.prepare(self.condition0)
                 n = particle.get_number_density().mean().item()
                 n_eq = particle.equilibrium_partner.get_number_density().mean().item()
                 e = particle.get_energy_density().mean().item()
@@ -235,13 +235,13 @@ class Phi4SingleExperiment(BaseExperiment):
         feats = {}
         LOGGER.info("Evaluation walk (x, n, n/n0, n/n_eq, gain/H, loss/H, |C/H|):")
         for logx in logxs:
-            restore(logx, self.rho0)
+            restore(logx, self.condition0)
             x = math.exp(logx)
             point = xdependence_point(
                 particle, self.val_grid, n_start=self.n_start, e_start=self.e_start
             )
             # re-prepare at B=Ns for the collision (set_logx persists from restore)
-            particle.prepare(self.rho0.expand(Ns, -1))
+            particle.prepare(self.condition0.expand(Ns, -1))
             y_s = broadcast_(particle.sample(1)[0].reshape(-1).detach())  # shared across ranks
             bd = self.bath.get_collision_breakdown(y_s, nsamples, ip=0)
             self.eval_x.append(x)
@@ -265,9 +265,9 @@ class Phi4SingleExperiment(BaseExperiment):
         particle = self.particles[0]
         out = {}
         for logx in setpoint_logxs(self.cfg, self.trajectory):
-            restore(logx, self.rho0)
+            restore(logx, self.condition0)
             out[math.exp(logx)] = setpoint_vals(particle, z)
-        restore(self.logx0, self.rho0)  # leave the particle at the boundary
+        restore(self.logx0, self.condition0)  # leave the particle at the boundary
         return out
 
     def plot_training(self):

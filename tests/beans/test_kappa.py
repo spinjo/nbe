@@ -34,7 +34,7 @@ class _AsymBath(Bath):
 
 def _boson(n_dist=8):
     return LearnedParticle(
-        num_rho=0,
+        condition_dim=0,
         mass=0.0,
         is_boson=True,
         temperature=1.0,
@@ -56,9 +56,9 @@ def test_kappa_affine_identity_boson():
         _boson(),
     )  # distinct objects: perturbing A leaves B (the sampled legs) untouched
     bath = _AsymBath([pA, pB])
-    rho = torch.zeros(ns, pA.num_rho)
+    condition = torch.zeros(ns, pA.condition_dim)
     for p in (pA, pB):
-        p.prepare(rho)
+        p.prepare(condition)
     y1 = torch.linspace(0.3, 3.0, ns)
 
     # Freeze the background H: it depends on A's energy density, a mild off-diagonal that Picard (not
@@ -68,13 +68,13 @@ def test_kappa_affine_identity_boson():
 
     torch.manual_seed(seed)
     live0 = bath.get_collision_step_term(y1, nsamples, ip=0)
-    g0 = pA.fit_quantity(rho, y1).reshape(-1).detach()
+    g0 = pA.fit_quantity(condition, y1).reshape(-1).detach()
 
     # perturb ONLY the observed leg A (uniform logit shift = mu direction); re-prepare, re-seed so the
     # inner-MC samples (B's momenta + madspace) are bit-identical -- the sole change is f1.
     pA.shift_corr(1e-3)
-    pA.prepare(rho)
-    g1 = pA.fit_quantity(rho, y1).reshape(-1).detach()
+    pA.prepare(condition)
+    g1 = pA.fit_quantity(condition, y1).reshape(-1).detach()
 
     torch.manual_seed(seed)
     live1 = bath.get_collision_step_term(y1, nsamples, ip=0)
@@ -92,9 +92,9 @@ def test_kappa_populated_and_nonnegative():
     ns, nsamples = 5, 256
     pA, pB = _boson(), _boson()
     bath = _AsymBath([pA, pB])
-    rho = torch.zeros(ns, pA.num_rho)
+    condition = torch.zeros(ns, pA.condition_dim)
     for p in (pA, pB):
-        p.prepare(rho)
+        p.prepare(condition)
     y1 = torch.linspace(0.5, 2.5, ns)
     live = bath.get_collision_step_term(y1, nsamples, ip=0)
     assert live.kappa.shape == (ns,)
@@ -109,9 +109,9 @@ def test_kappa_accumulate_is_finite_and_same_shape():
     ns, nsamples = 4, 128
     pA, pB = _boson(), _boson()
     bath = _AsymBath([pA, pB])
-    rho = torch.zeros(ns, pA.num_rho)
+    condition = torch.zeros(ns, pA.condition_dim)
     for p in (pA, pB):
-        p.prepare(rho)
+        p.prepare(condition)
     y1 = torch.linspace(0.5, 2.0, ns)
     torch.manual_seed(7)
     single = bath.get_collision_step_term(y1, nsamples * 3, ip=0, accumulate=1)

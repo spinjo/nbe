@@ -38,7 +38,7 @@ def _stepper(particles, bath, scheme=None, solver=None, **over):
         step_control="line_search",
     )
     kw = dict(
-        rho0=torch.zeros(1, 0),
+        condition0=torch.zeros(1, 0),
         batchsize=8,
         nsamples=4,
         max_iters=50,
@@ -139,8 +139,8 @@ def test_stepper_g_measure_dispatch():
         def sample(self, n):
             return torch.full((1, n), 2.0), torch.full((1, n), -2.0)
 
-        def sample_outer(self, n, power=None):
-            p = self.g_power if power is None else power
+        def sample_outer(self, n):
+            p = self.g_power
             if p == 0:
                 return self.sample(n)
             return torch.full((1, n), 5.0 + p), torch.full((1, n), -5.0 - p)
@@ -148,8 +148,8 @@ def test_stepper_g_measure_dispatch():
         def get_log_prob(self, y):
             return torch.full_like(y, 3.0)
 
-        def outer_log_prob(self, y, power=None):
-            p = self.g_power if power is None else power
+        def outer_log_prob(self, y):
+            p = self.g_power
             if p == 0:
                 return self.get_log_prob(y)
             return torch.full_like(y, 8.0 + p)
@@ -530,10 +530,10 @@ class _WeightP:  # minimal particle double exposing q = exp(log_prob) and g = fi
     def get_log_prob(self, y):
         return self._logq
 
-    def outer_log_prob(self, y, power=None):  # p=0 -> get_log_prob, as AbstractParticle does
+    def outer_log_prob(self, y):  # p=0 -> get_log_prob, as AbstractParticle does
         return self.get_log_prob(y)
 
-    def fit_quantity(self, rho, y):
+    def fit_quantity(self, condition, y):
         return self._g
 
 
@@ -544,12 +544,12 @@ def test_weights_are_pure_fisher():
     stepper = _stepper(ConstParticle(0.5), MockBath(const=1.0))
     q = torch.ones(6)
     g = torch.tensor([0.1, 0.2, 0.5, 1.0, 2.0, 5.0])
-    w = stepper._weights_and_pre_gn(_WeightP(q, g), rho_s=None, y=None)[0]
+    w = stepper._weights_and_pre_gn(_WeightP(q, g), condition_s=None, y=None)[0]
     assert torch.allclose(w, 1.0 / (q * g))
 
     gh = torch.full((200,), 1.0)
     gh[0] = 1e-6
-    wh = stepper._weights_and_pre_gn(_WeightP(torch.ones(200), gh), rho_s=None, y=None)[0]
+    wh = stepper._weights_and_pre_gn(_WeightP(torch.ones(200), gh), condition_s=None, y=None)[0]
     assert float((wh / wh.sum()).max()) > 0.9  # the dominator keeps its full share (no cap)
 
 
@@ -559,7 +559,7 @@ def test_natgrad_constants_batched():
     torch.manual_seed(0)
     Ns = 8
     p = LearnedParticle(
-        num_rho=0,
+        condition_dim=0,
         mass=2.0,
         is_boson=True,
         temperature=1.0,
@@ -567,14 +567,14 @@ def test_natgrad_constants_batched():
         generator_kwargs=dict(n_dist=5, **GEN_KWARGS),
     )
     y = torch.linspace(0.2, 2.0, Ns)
-    rho_s = torch.zeros(Ns, 0)
+    condition_s = torch.zeros(Ns, 0)
 
-    p.prepare(rho_s)  # B=Ns
-    g = p.fit_quantity(rho_s, y)
+    p.prepare(condition_s)  # B=Ns
+    g = p.fit_quantity(condition_s, y)
     assert g.shape == (Ns,) and torch.isfinite(g).all()
 
     p.prepare(torch.zeros(1, 0))  # B=1
-    g1 = p.fit_quantity(rho_s, y)
+    g1 = p.fit_quantity(condition_s, y)
     assert g1.shape == (Ns,) and torch.isfinite(g1).all()
 
 
@@ -584,19 +584,19 @@ def _eta_particle(seed=0, Ns=64, is_boson=True, mass=2.0):
     at power=1 -- the density the pin tests below reference directly as `q`."""
     torch.manual_seed(seed)
     p = LearnedParticle(
-        num_rho=0,
+        condition_dim=0,
         mass=mass,
         is_boson=is_boson,
         temperature=1.0,
         dofs=1,
         generator_kwargs=dict(n_dist=5, **GEN_KWARGS),
     )
-    rho_s = torch.zeros(Ns, 0)
-    p.prepare(rho_s)
-    return p, rho_s
+    condition_s = torch.zeros(Ns, 0)
+    p.prepare(condition_s)
+    return p, condition_s
 
 
-def _tilt_rate(p, b):
+def _sharpen_rate(p, b):
     """Shift every mixture component's rate channel by b -- a reachable distortion of the fit, used
     to build a target the pin solve can actually hit. b > 0 sharpens (a colder spectrum)."""
     gen = p.generator.generator
@@ -607,23 +607,23 @@ def _tilt_rate(p, b):
         gp.copy_(raw.reshape(gp.shape))
 
 
-def _run_pin_solve(s, rho_s, ys, targets):
+def _run_pin_solve(s, condition_s, ys, targets):
     """The production sequence minus the shape step: build the batch (which carries each species'
     PinChannel), let the optimizer factorize and bind it, then run the pin solve."""
     ws, qs, gs = [], [], []
     for j, p in enumerate(s.particles):
-        w_j, g_j, q_j = s._weights_and_pre_gn(p, rho_s, ys[j])
+        w_j, g_j, q_j = s._weights_and_pre_gn(p, condition_s, ys[j])
         ws.append(w_j)
         qs.append(q_j)
         gs.append(g_j.reshape(-1))
-    batch = s._pin_batch(rho_s, ys, targets, ws, qs, gs)
+    batch = s._pin_batch(condition_s, ys, targets, ws, qs, gs)
     s.optimizer.step_batch(batch, apply=False)
-    s.pins.solve(rho_s, ys, qs)
+    s.pins.solve(condition_s, ys, qs)
     return [item[4] for item in batch]
 
 
-def _moments(p, rho_s, y, q, E):
-    g = p.fit_quantity(rho_s, y).reshape(-1).detach()
+def _moments(p, condition_s, y, q, E):
+    g = p.fit_quantity(condition_s, y).reshape(-1).detach()
     n = float((g / q).sum())
     return n, float((E * g / q).sum()) / n, g
 
@@ -637,7 +637,7 @@ def test_fermion_number_pin_matches_is_number_moment():
 
     def run(factor):
         p, rs = _eta_particle(Ns=Ns, is_boson=False)
-        q = p.outer_log_prob(y, power=1).reshape(-1).exp().detach()
+        q = p.outer_log_prob(y).reshape(-1).exp().detach()
         target = factor * p.fit_quantity(rs, y).reshape(-1).detach()
         s = _stepper(p, MockBath(const=0.0), pins=dict(number=True, energy=False))
         _run_pin_solve(s, rs, [y], [target])
@@ -658,11 +658,11 @@ def test_fermion_energy_pin_recovers_reachable_target():
     Ns = 64
     y = torch.linspace(0.05, 6.0, Ns)
     p0, rs = _eta_particle(Ns=Ns, is_boson=False)
-    q = p0.outer_log_prob(y, power=1).reshape(-1).exp().detach()
+    q = p0.outer_log_prob(y).reshape(-1).exp().detach()
     E = p0.get_energy(y).reshape(-1).detach()
 
     p_ref, _ = _eta_particle(Ns=Ns, is_boson=False)  # same seed -> same start
-    _tilt_rate(p_ref, 0.3)  # a reachable distortion of the mixture
+    _sharpen_rate(p_ref, 0.3)  # a reachable distortion of the mixture
     p_ref.shift_corr(0.2)
     p_ref.prepare(rs)
     t = p_ref.fit_quantity(rs, y).reshape(-1).detach()
@@ -721,11 +721,11 @@ def test_pin_number_and_energy_each_pin_their_moment():
     torch.set_default_dtype(torch.float64)
     Ns = 64
     y = torch.linspace(0.05, 6.0, Ns)
-    p0, rho_s = _eta_particle(Ns=Ns)
-    g0 = p0.fit_quantity(rho_s, y).reshape(-1).detach()
+    p0, condition_s = _eta_particle(Ns=Ns)
+    g0 = p0.fit_quantity(condition_s, y).reshape(-1).detach()
     E = p0.get_energy(y).reshape(-1).detach()
     q = (
-        p0.outer_log_prob(y, power=1).reshape(-1).exp().detach()
+        p0.outer_log_prob(y).reshape(-1).exp().detach()
     )  # scale/reweight leave the draw density fixed
     target = g0 * (1.3 + 0.2 * torch.tanh(E - E.mean()))  # scale + reshape -> the moments differ
     n_t = float((target / q).sum())
@@ -750,12 +750,10 @@ def test_pin_both_pins_number_and_energy():
     torch.set_default_dtype(torch.float64)
     Ns = 64
     y = torch.linspace(0.05, 6.0, Ns)
-    p0, rho_s = _eta_particle(Ns=Ns)
-    g0 = p0.fit_quantity(rho_s, y).reshape(-1).detach()
+    p0, condition_s = _eta_particle(Ns=Ns)
+    g0 = p0.fit_quantity(condition_s, y).reshape(-1).detach()
     E = p0.get_energy(y).reshape(-1).detach()
-    q = (
-        p0.outer_log_prob(y, power=1).reshape(-1).exp().detach()
-    )  # sampling density at draw time (pre-solve)
+    q = p0.outer_log_prob(y).reshape(-1).exp().detach()  # sampling density at draw time (pre-solve)
     target = g0 * (1.3 + 0.2 * torch.tanh(E - E.mean()))  # scale + reshape -> both moments differ
     n_t = float((target / q).sum())
     e_t = float((E * target / q).sum())
@@ -777,7 +775,7 @@ def test_pin_both_degenerate_falls_back_to_number():
     Ns = 48
     y = torch.linspace(0.01, 0.05, Ns)  # tiny momenta at mass=2 -> E~m, negligible kinetic spread
     p, rs = _eta_particle(Ns=Ns)
-    q = p.outer_log_prob(y, power=1).reshape(-1).exp().detach()
+    q = p.outer_log_prob(y).reshape(-1).exp().detach()
     g0 = p.fit_quantity(rs, y).reshape(-1).detach()
     target = 1.4 * g0  # pure scale mismatch
     s = _stepper(p, MockBath(const=0.0), pins=dict(number=True, energy=True))
@@ -793,13 +791,13 @@ def test_batch_carries_the_pin_channel():
     torch.set_default_dtype(torch.float64)
     Ns = 32
     y = torch.linspace(0.05, 6.0, Ns)
-    p, rho_s = _eta_particle(Ns=Ns)
-    g_t = p.fit_quantity(rho_s, y).reshape(-1).detach() * 1.1
+    p, condition_s = _eta_particle(Ns=Ns)
+    g_t = p.fit_quantity(condition_s, y).reshape(-1).detach() * 1.1
     w, q = torch.ones(Ns), torch.ones(Ns)
 
     def item(**over):
         s = _stepper(p, MockBath(const=0.0), **over)
-        return s._pin_batch(rho_s, [y], [g_t], [w], [q], [torch.ones(Ns)])[0]
+        return s._pin_batch(condition_s, [y], [g_t], [w], [q], [torch.ones(Ns)])[0]
 
     num = item(pins=dict(number=True, energy=False))
     assert len(num) == 6 and num[4].k == 1  # number row only
@@ -824,7 +822,7 @@ def test_pin_channel_works_with_mlp_head():
 
     p = LearnedParticle(
         net=net,
-        num_rho=0,
+        condition_dim=0,
         force_mlp=True,
         mass=2.0,
         is_boson=True,
@@ -836,7 +834,7 @@ def test_pin_channel_works_with_mlp_head():
     p.prepare(rs)
     assert p.supports_pins and not hasattr(p.net, "generator_params")
 
-    q = p.outer_log_prob(y, power=1).reshape(-1).exp().detach()
+    q = p.outer_log_prob(y).reshape(-1).exp().detach()
     E = p.get_energy(y).reshape(-1).detach()
     g0 = p.fit_quantity(rs, y).reshape(-1).detach()
     target = g0 * (1.02 + 0.01 * torch.tanh(E - E.mean()))
@@ -909,14 +907,14 @@ def test_shape_direction_is_pin_free_end_to_end():
     torch.manual_seed(0)
     Ns = 64
     y = torch.linspace(0.05, 6.0, Ns)
-    p, rho_s = _eta_particle(Ns=Ns)
+    p, condition_s = _eta_particle(Ns=Ns)
     s = _stepper(p, MockBath(const=0.0), batchsize=Ns, pins=dict(number=True, energy=True))
-    target = p.fit_quantity(rho_s, y).reshape(-1).detach() * 1.05
+    target = p.fit_quantity(condition_s, y).reshape(-1).detach() * 1.05
 
-    w, g, q = s._weights_and_pre_gn(p, rho_s, y)
-    ch = s._pin_batch(rho_s, [y], [target], [w], [q], [g.reshape(-1)])[0][4]
+    w, g, q = s._weights_and_pre_gn(p, condition_s, y)
+    ch = s._pin_batch(condition_s, [y], [target], [w], [q], [g.reshape(-1)])[0][4]
 
-    op = s.optimizer._build_op(0, rho_s, y)
+    op = s.optimizer._build_op(0, condition_s, y)
     r = op.value_and_jac(s.optimizer.chunk_size)[0] - target
     d_free = s.optimizer.flatten(0, s.optimizer._direction(0, op, r, w, None)[0])
     d_pin = s.optimizer.flatten(0, s.optimizer._direction(0, op, r, w, ch)[0])
@@ -1000,9 +998,9 @@ def test_reduced_chi2_worst_species_and_noisefree_residual():
     stepper = _stepper([a, b], MockBath(const=[0.0, 0.0]))
     stepper.atol = 1e-6
     Ns = 8
-    rho_s = torch.zeros(
+    condition_s = torch.zeros(
         Ns, 0
-    )  # one rho row per outer sample (fit_quantity vmaps rho and y together)
+    )  # one condition row per outer sample (fit_quantity vmaps condition and y together)
     for p in (a, b):
         p.prepare(torch.zeros(1, 0).expand(Ns, -1))
     ys = [torch.zeros(Ns), torch.zeros(Ns)]
@@ -1014,7 +1012,7 @@ def test_reduced_chi2_worst_species_and_noisefree_residual():
     g_matched = [0.7 + 3.0 * torch.ones(Ns), 0.7 + torch.zeros(Ns)]
     stds = [torch.ones(Ns), torch.zeros(Ns)]
     chi, _sval, _fres, _err, (by, _by_fres) = stepper._residual_metrics(
-        rho_s, ys, g_matched, g_minus, stds, w
+        condition_s, ys, g_matched, g_minus, stds, w
     )
     assert by[1] == 0.0  # converged warm start: does not block the joint accept
     assert by[0] > 0.0
@@ -1024,7 +1022,7 @@ def test_reduced_chi2_worst_species_and_noisefree_residual():
     # the step keeps solving to the SOLVER floor instead of accepting a frozen moment at the rtol scale.
     g_unsolved = [0.7 * torch.ones(Ns), (0.7 + 0.35) * torch.ones(Ns)]
     _chi2, _sval2, fres2, _err2, (by2, by_fres2) = stepper._residual_metrics(
-        rho_s, ys, g_unsolved, g_minus, stds, w
+        condition_s, ys, g_unsolved, g_minus, stds, w
     )
     sc = stepper.noisefree_atol + stepper.noisefree_rtol * (
         0.7 + 0.35
@@ -1097,7 +1095,7 @@ def test_both_pins_land_on_the_two_raw_unbiased_target_sums():
     Ns = 64
     y = torch.linspace(0.05, 6.0, Ns)
     p, rs = _eta_particle(Ns=Ns)
-    q = p.outer_log_prob(y, power=1).reshape(-1).exp().detach()
+    q = p.outer_log_prob(y).reshape(-1).exp().detach()
     E = p.get_energy(y).reshape(-1).detach()
     target = 1.03 * p.fit_quantity(rs, y).reshape(-1).detach() * (1.0 + 0.02 * torch.tanh(E - 1.0))
 

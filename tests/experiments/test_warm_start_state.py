@@ -28,7 +28,7 @@ def _cfg(run_dir, **kw):
 
 def _particle():
     return LearnedParticle(
-        num_rho=0,
+        condition_dim=0,
         mass=0.0,
         is_boson=True,
         temperature=1.0,
@@ -85,8 +85,8 @@ def test_trajectory_and_refs_survive_a_warm_start(tmp_path):
     assert (loaded.n_start, loaded.e_start) == (1.25, 3.5)
 
     # the replay path evaluate() uses
-    rho = torch.zeros(1, 0)
-    assert loaded.trajectory.restore_nearest(0.9, rho) == 1.0
+    condition = torch.zeros(1, 0)
+    assert loaded.trajectory.restore_nearest(0.9, condition) == 1.0
     params = loaded.particles[0].net.generator_params
     torch.testing.assert_close(params, torch.full_like(params, 1.0), rtol=0, atol=0)
 

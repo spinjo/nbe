@@ -19,8 +19,8 @@ model:
   enabled: true      # false -> bit-identical to neff_runC (the SM anchor arm of the mass scan)
   m_phi: 10.0        # MeV, the paper's chi^2 minimum
   r: 2.01            # m_A' = r*m_phi; the viable band is 2 < r <= 2.7 (their eq. 5, Bullet+NA64)
-  r_bounds: null     # [lo, hi] conditions the march on r too (rho column 1, CONTINUOUS uniform;
-                     # needs log_mass_width > 0): the A' mass becomes r(rho)*m_phi and `r` above is
+  r_bounds: null     # [lo, hi] conditions the march on r too (condition column 1, CONTINUOUS uniform;
+                     # needs log_mass_width > 0): the A' mass becomes r(condition)*m_phi and `r` above is
                      # ignored in favour of the mid ratio. null = r fixed. See config/neff_iia_rho2d.yaml.
   phi_dofs: 2        # complex scalar
   ap_dofs: 3         # massive vector
@@ -31,9 +31,9 @@ model:
   mass_support: null     # discrete support of the mass prior: null/0 = a CONTINUOUS draw (every
                          # batch row its own m_phi), an int = that many strata on the eval grid.
                          # Strata exist only for the nu->EM flux, which is a ratio of two y-integrals
-                         # at FIXED rho -- see bath._flux_groups for what a continuous draw does to it.
+                         # at FIXED condition -- see bath._flux_groups for what a continuous draw does to it.
   log_mass_width: 0.0    # >0 amortizes ONE march over m_phi in [m_phi/10^w, m_phi*10^w] (r held
-                         # fixed): the EM head gains a rho channel and the neutrino heads an MLP one.
+                         # fixed): the EM head gains a condition channel and the neutrino heads an MLP one.
                          # 0 = the per-point march. Do NOT widen this from the CLI here: the head
                          # sizes that go with it live in config/neff_iia_rho.yaml (`-cn neff_iia_rho`);
                          # the pin rows follow the prior's own support, so they need no companion knob.

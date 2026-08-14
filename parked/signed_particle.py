@@ -80,7 +80,7 @@ class SignedLearnedParticle(LearnedParticle):
 
     def __init__(self, *args, eps_floor: float = 1e-3, **kwargs):
         kwargs["is_boson"] = True  # no Pauli step: a matrix entry, not an occupancy
-        kwargs["num_rho"] = 0  # direct signed amplitudes only
+        kwargs["condition_dim"] = 0  # direct signed amplitudes only
         super().__init__(*args, **kwargs)
         assert self._mass == 0.0, (
             "SignedLearnedParticle assumes a massless species, so the dictionary basis (which "
@@ -219,13 +219,13 @@ class SignedLearnedParticle(LearnedParticle):
 
     # --- prepared state ----------------------------------------------------------------------------
 
-    def prepare(self, rho: torch.Tensor):
+    def prepare(self, condition: torch.Tensor):
         self._require_dictionary()
-        self.equilibrium_partner.prepare(rho)
-        self.rho = rho
+        self.equilibrium_partner.prepare(condition)
+        self.condition = condition
         self.mass = self.get_mass()
         mass_T = self.mass.unsqueeze(-1) / self.temperature  # (B, 1)
-        a = self.net(rho).detach()
+        a = self.net(condition).detach()
         gen_params = self._mixture_params(self._envelope_weights(a))
         _, corr = self._params_and_corr(gen_params)
         eta_bare = self._eta_bare(self.equilibrium_partner.eta_density, corr)
@@ -236,9 +236,9 @@ class SignedLearnedParticle(LearnedParticle):
 
     # --- the signed model ---------------------------------------------------------------------------
 
-    def forward(self, rho, y, mass_T, eta_equi):
+    def forward(self, condition, y, mass_T, eta_equi):
         """Per-sample g = sum_k a_k phi_k(y), linear in theta (see the class docstring)."""
-        a = self.net(rho.unsqueeze(0)).squeeze(0)
+        a = self.net(condition.unsqueeze(0)).squeeze(0)
         return (a * self._basis_core(y, mass_T, eta_equi, self._unit_params)).sum(-1)
 
     def _basis_core(self, y, mass_T, eta_ref, params):

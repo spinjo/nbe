@@ -1,11 +1,11 @@
 # Scenario iia, AMORTIZED over m_phi: one march serves the whole mass grid. The BSM masses become
-# m_phi(rho) = m_phi * 10**(log_mass_width*rho), with rho drawn DISCRETELY from the
+# m_phi(condition) = m_phi * 10**(log_mass_width*condition), with condition drawn DISCRETELY from the
 # evaluation.num_masses eval grid (each control point is a stratum: the nu->EM flux is an unbiased
 # per-point ratio, and every per-point meter reads at a sampled point). This config's m_phi is the
 # GEOMETRIC CENTRE of the prior, not a point. r is held fixed here -- one arm per r; see
 # config/neff_iia_rho2d.yaml for the joint (m_phi, r) march.
 #   venv/bin/python run.py --config-name=neff_iia_rho model.bsm.r=2.01
-# Heads: every conditioned head is the standard rho-conditioned MLP; the EM one is small (the fit
+# Heads: every conditioned head is the standard condition-conditioned MLP; the EM one is small (the fit
 # is one smooth scalar per control point) and its solve is undamped (EMParticle.solver_diag_shift).
 defaults:
  - neff_iia
@@ -27,7 +27,7 @@ evaluation:
 
 # Np = 1*64+64 + 2*(64^2+64) + (64*out+out); the shipped 128x5 head is ~5x that and the Jacobian is
 # materialized dense at (Ns, Np). Same head geometry as best_2to2_rho, which is the validated
-# rho-conditional territory.
+# condition-conditional territory.
 particle0:
  net:
   hidden_channels: 64
@@ -37,7 +37,7 @@ particle1:
   hidden_channels: 64
   hidden_layers: 3
 
-# T_EM(rho) head: matches the LegendreHead-16 it replaced at the solver floor (max|T_EM - T_ref|
+# T_EM(condition) head: matches the LegendreHead-16 it replaced at the solver floor (max|T_EM - T_ref|
 # 5.0e-6 vs 4.8e-6 on neff_iia_rho_emonly at production stepping) at lower wall; bigger heads only
 # cost (the (Ns, Np) Jacobian scales with Np).
 electron_particle:
@@ -49,7 +49,7 @@ training:
  natgrad:
   chunk_size: 250       # cap the vmap tape of the (Ns, Np) Jacobian assemble
 
-# The MLP head's rho-averaged pretrain loss floors higher than a direct head's single-point fit;
+# The MLP head's condition-averaged pretrain loss floors higher than a direct head's single-point fit;
 # this is a catastrophe catcher (it still separates a blown basin by decades), not a tuned edge.
 pretrain:
  gate_val_tol: 1.0e-2

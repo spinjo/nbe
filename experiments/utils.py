@@ -104,14 +104,15 @@ def make_controller(cfg, scheme):
 
 
 def build_stepper(
-    cfg, particles, bath, optimizer, scheme, *, rho0, telemetry, ip=None, rho_sampler=None
+    cfg, particles, bath, optimizer, scheme, *, condition0, telemetry, ip=None, condition_prior=None
 ):
     """ODEStepper wired from cfg (shared by phi4 / phi4_n / best / neff). The embedded-error acceptance gate
     (err, the blow-up + accuracy guard) needs the CN local-error estimate, so tol is passed only when
     step_control=pi; other modes accept on the exit flag alone (no embedded estimate available). The
     error-norm scale (atol/rtol/c_mc) also drives the reported fres metric, so it is read for all modes.
-    `telemetry` is the experiment's per-march Telemetry collector (always on). `rho_sampler` gives
-    each outer sample its own control point; None -> the single-control-point march at rho0."""
+    `telemetry` is the experiment's per-march Telemetry collector (always on). `condition_prior`
+    gives each outer sample its own control point; None -> a single-control-point march at
+    condition0."""
     if not isinstance(optimizer, NaturalGradientOptimizer):
         raise ValueError(
             f"the march needs training.mode=natgrad: ODEStepper drives the optimizer through "
@@ -135,7 +136,7 @@ def build_stepper(
         bath,
         optimizer,
         scheme,
-        rho0=rho0,
+        condition0=condition0,
         batchsize=cfg.training.batchsize,
         nsamples=c.nsamples,
         accumulate_nsamples=c.accumulate_nsamples,
@@ -160,7 +161,7 @@ def build_stepper(
             rcond=cfg.training.pin_rcond,
             on_exit=cfg.picard.pin_on_exit,
         ),
-        rho_sampler=rho_sampler,
+        condition_prior=condition_prior,
         stratified=cfg.training.stratified,
         tol=tol,
         atol=en.atol,
@@ -199,7 +200,7 @@ def _madnis_collision_std(bath, stepper, ys, nsamples):
     return out
 
 
-def madnis_pretrain(stepper, bath, cfg, *, logx0, rho0):
+def madnis_pretrain(stepper, bath, cfg, *, logx0, condition0):
     """Train the MadNIS flow against the collision integrand at the march's START state, before the
     first step. No-op unless collision.madnis.pretrain.enabled.
 
@@ -212,19 +213,21 @@ def madnis_pretrain(stepper, bath, cfg, *, logx0, rho0):
     if not (mad.enabled and mad.pretrain.enabled):
         return None
     pre = mad.pretrain
-    device = rho0.device
+    device = condition0.device
     particles = [*stepper.particles, *stepper._extra_particles]
     batchsize = int(pre.batchsize)
-    rho_ref = rho0.expand(batchsize, -1)  # fixed reference batch: the std meters must be comparable
+    condition_ref = condition0.expand(
+        batchsize, -1
+    )  # fixed reference batch: the std meters must be comparable
 
-    def prepare(rho):
+    def prepare(condition):
         for p in particles:
             p.set_logx(logx0)
-            p.prepare(rho)
+            p.prepare(condition)
 
     # prepare BEFORE the first flow touch: the flow's condition width is read off the particles'
     # control points at build time (beans/natgrad/flow_condition.py)
-    prepare(rho_ref)
+    prepare(condition_ref)
     trainers = bath.madnis_trainers(device)
     if not trainers:
         raise ValueError(
@@ -251,9 +254,9 @@ def madnis_pretrain(stepper, bath, cfg, *, logx0, rho0):
     used = 0
     try:
         for used in range(1, int(pre.iterations) + 1):
-            # this iteration's control points: rho0 without a prior, a fresh prior draw with one
-            # (the march resamples per step too, and the flow is conditioned on rho)
-            prepare(stepper._rho(batchsize))
+            # this iteration's control points: condition0 without a prior, a fresh draw with one
+            # (the march resamples per step too, and the flow is conditioned on condition)
+            prepare(stepper._condition(batchsize))
             for j, p in enumerate(stepper.particles):
                 y = stepper._draw_outer(p, 1).reshape(-1).detach()
                 bath.get_collision_step_term(y, int(pre.nsamples), ip=stepper.ips[j])
@@ -283,7 +286,7 @@ def madnis_pretrain(stepper, bath, cfg, *, logx0, rho0):
         for t, f in zip(trainers, saved_fractions, strict=True):
             t.train_fraction = f
 
-    prepare(rho_ref)
+    prepare(condition_ref)
     std_after = _madnis_collision_std(bath, stepper, ys_fixed, int(pre.nsamples))
     ratios = [a / b if b > 0 else float("nan") for a, b in zip(std_after, std_before, strict=True)]
     # a noise-free species (std at the eps floor) reads nan; it carries no variance to gate on
@@ -370,7 +373,7 @@ def enforce_pretrain_gate(exp, evaluate, retrain=None, *, fail_hint):
             LOGGER.warning(f"{msg} -- marching anyway (pretrain.gate_strict=false)")
 
 
-def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0, telemetry=None):
+def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, condition0, telemetry=None):
     """Shared x-march loop (phi4 / phi4_n / best / neff): the step loop, reject-and-retry with
     rollback, the multistep solution-history carries (BDF2, CrankNicolson), and rejected-attempt
     selection-bias accounting. Yields (logx_new, dlogx, result, StepSlot) per COMMITTED-OR-HELD step;
@@ -421,7 +424,7 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0, tel
                 # telemetry slot that no one will end. Discard that scratch rather than commit it --
                 # end_step's clock is the CALLER's (every stepping caller passes exp(logx)), so
                 # committing a raw logx here would put a negative point on a log clock axis.
-                trajectory.restore_nearest(logx, rho0)
+                trajectory.restore_nearest(logx, condition0)
                 if telemetry is not None:
                     telemetry.begin_step()
                 LOGGER.warning(
@@ -456,7 +459,7 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0, tel
             inj = last.get("telemetry_inj")
             if inj is not None and action == "resample":
                 rejected_tel.append(inj)  # (inj_n, inj_n_se, inj_E, inj_E_se)
-            trajectory.restore_nearest(logx, rho0)  # roll back to logx_minus, retry
+            trajectory.restore_nearest(logx, condition0)  # roll back to logx_minus, retry
             if action == "shrink":
                 # shrink what is IN USE, not just the controller's own dlogx: on the final partial
                 # step the latter is already larger than the remaining interval, so clipping its
@@ -487,7 +490,7 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0, tel
             inj = last.get("telemetry_inj")
             if inj is not None and rejected_tel:
                 rejected_tel.append(inj)
-            trajectory.restore_nearest(logx, rho0)
+            trajectory.restore_nearest(logx, condition0)
         else:
             trajectory.snapshot(logx_new)
             # refresh the history carry only from a usable iterate: this step's g_n becomes the

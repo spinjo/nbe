@@ -14,9 +14,9 @@ def _fp64():
 
 
 def _particle(n_dist=5, mass=0.0, is_boson=True, temperature=1.0, **kwargs):
-    """A detbal-like massless boson with the direct-params (num_rho=0) head."""
+    """A detbal-like massless boson with the direct-params (condition_dim=0) head."""
     return LearnedParticle(
-        num_rho=0,
+        condition_dim=0,
         mass=mass,
         is_boson=is_boson,
         temperature=temperature,

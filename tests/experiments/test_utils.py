@@ -83,7 +83,7 @@ class FakeTrajectory:
         self.restores = []
         self.snapshots = []
 
-    def restore_nearest(self, logx, rho0):
+    def restore_nearest(self, logx, condition0):
         self.restores.append(logx)
 
     def snapshot(self, logx):
@@ -95,7 +95,14 @@ def _run_one_slot(stepper, controller, ev, telemetry=None):
     if telemetry is not None:
         telemetry.begin_step()  # the real stepper opens the slot; the fake stepper does not
     march = run_march(
-        stepper, controller, trajectory, ev, logx0=0.0, logx_max=1.0, rho0=None, telemetry=telemetry
+        stepper,
+        controller,
+        trajectory,
+        ev,
+        logx0=0.0,
+        logx_max=1.0,
+        condition0=None,
+        telemetry=telemetry,
     )
     return next(march), trajectory
 
@@ -135,7 +142,14 @@ def test_held_slot_does_not_advance_and_retries_in_place():
     controller = FakeFixedController(dlogx=1.0)
     trajectory = FakeTrajectory()
     march = run_march(
-        stepper, controller, trajectory, _ev(), logx0=0.0, logx_max=1.0, rho0=None, telemetry=None
+        stepper,
+        controller,
+        trajectory,
+        _ev(),
+        logx0=0.0,
+        logx_max=1.0,
+        condition0=None,
+        telemetry=None,
     )
     yields = list(march)
     assert len(yields) == 2  # one held yield + one committed yield, both for the same slot
@@ -159,7 +173,7 @@ def test_consecutive_holds_exhaust_max_holds_and_stop_gracefully():
         _ev(max_holds=2),
         logx0=0.0,
         logx_max=1.0,
-        rho0=None,
+        condition0=None,
         telemetry=None,
     )
     held = 0
@@ -185,7 +199,14 @@ def test_degenerate_proposal_stops_gracefully():
     controller = FakeFixedController(dlogx=0.4)
     trajectory = FakeTrajectory()
     march = run_march(
-        stepper, controller, trajectory, _ev(), logx0=0.0, logx_max=1.0, rho0=None, telemetry=None
+        stepper,
+        controller,
+        trajectory,
+        _ev(),
+        logx0=0.0,
+        logx_max=1.0,
+        condition0=None,
+        telemetry=None,
     )
     yields = list(march)  # must not raise
     assert len(yields) == 1  # only the committed slot; the degenerate slot ends the generator
@@ -323,7 +344,14 @@ def test_solution_history_carry_pairs_correctly_through_commit_hold_commit():
     controller = FakeFixedController(dlogx=0.3)
     trajectory = FakeTrajectory()
     march = run_march(
-        stepper, controller, trajectory, _ev(), logx0=0.0, logx_max=1.2, rho0=None, telemetry=None
+        stepper,
+        controller,
+        trajectory,
+        _ev(),
+        logx0=0.0,
+        logx_max=1.2,
+        condition0=None,
+        telemetry=None,
     )
     list(march)  # drain: 4 commits + 1 held yield
 
@@ -546,21 +574,23 @@ class _StepperStub:
     """The attributes madnis_pretrain reads off ODEStepper (it deliberately mirrors run_step's
     per-iteration preparation instead of importing the stepper)."""
 
-    def __init__(self, particles, bath, num_rho=0):
+    def __init__(self, particles, bath, condition_dim=0):
         self.particles = particles
         self._extra_particles = []
         self.ips = list(range(len(particles)))
         self.tel = Telemetry(len(particles))
-        self.num_rho = num_rho
+        self.condition_dim = condition_dim
 
     @staticmethod
     def _draw_outer(particle, nsamples):
         return particle.sample(nsamples)[0]
 
-    def _rho(self, n):  # ODEStepper._rho: the step's control points (rho0 without a prior)
+    def _condition(
+        self, n
+    ):  # ODEStepper._condition: the step's control points (condition0 without a prior)
         import torch
 
-        return torch.zeros(n, self.num_rho)
+        return torch.zeros(n, self.condition_dim)
 
 
 def _madnis_cfg(**pretrain):
@@ -601,8 +631,8 @@ def test_madnis_pretrain_trains_and_records_curves():
     from tests.beans.test_madnis_training import TRAIN_CFG
 
     cfg = _madnis_cfg()
-    stepper, bath, rho0 = _pretrain_fixture(cfg)
-    out = madnis_pretrain(stepper, bath, cfg, logx0=0.0, rho0=rho0)
+    stepper, bath, condition0 = _pretrain_fixture(cfg)
+    out = madnis_pretrain(stepper, bath, cfg, logx0=0.0, condition0=condition0)
     assert out["iterations"] == 3
     assert len(stepper.tel.get_aux("madnis_pretrain_loss_pre")) == 3
     assert len(out["std_ratio"]) == 1
@@ -614,8 +644,8 @@ def test_madnis_pretrain_is_a_noop_when_disabled():
     from experiments.utils import madnis_pretrain
 
     cfg = _madnis_cfg(enabled=False)
-    stepper, bath, rho0 = _pretrain_fixture(cfg)
-    assert madnis_pretrain(stepper, bath, cfg, logx0=0.0, rho0=rho0) is None
+    stepper, bath, condition0 = _pretrain_fixture(cfg)
+    assert madnis_pretrain(stepper, bath, cfg, logx0=0.0, condition0=condition0) is None
     assert bath.process_list[0]._flow_fwd is None  # not even built
 
 
