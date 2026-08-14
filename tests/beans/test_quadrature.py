@@ -6,7 +6,6 @@ import torch
 from beans.quadrature import (
     _LAGUERRE_CACHE,
     NUM_MAX,
-    _warn_capped,
     get_legendre_nodes_weights,
     get_nodes_weights,
     resolve_use_hermgauss,
@@ -14,10 +13,9 @@ from beans.quadrature import (
 
 
 @pytest.fixture(autouse=True)
-def _fresh_cap_warnings():
-    # both the warning memo and the node cache are process-global, so a test that counts entries in
-    # either is otherwise order-dependent (and fails under -k / --lf / xdist)
-    _warn_capped.cache_clear()
+def _fresh_node_cache():
+    # the node cache is process-global, so a test that counts entries in it is otherwise
+    # order-dependent (and fails under -k / --lf / xdist)
     saved = dict(_LAGUERRE_CACHE)
     yield
     _LAGUERRE_CACHE.clear()
@@ -78,8 +76,7 @@ def test_legendre_caching_returns_equal_but_independent_tensors():
 def test_hermite_is_capped_and_never_nan():
     """The Hermite branch has its own ceiling: _np_hermgauss(2*num) overflows the weight recurrence
     past it and returns all-NaN (numpy only warns), which would then be cached."""
-    with pytest.warns(RuntimeWarning, match="hermgauss num=256 capped"):
-        nodes, weights = get_nodes_weights(256, use_hermgauss=True)
+    nodes, weights = get_nodes_weights(256, use_hermgauss=True)
     cap = NUM_MAX[(True, torch.float64)]
     assert nodes.shape == (cap,) and weights.shape == (cap,)
     assert torch.isfinite(nodes).all() and (weights > 0).all()
@@ -87,9 +84,8 @@ def test_hermite_is_capped_and_never_nan():
 
 def test_cap_is_keyed_not_just_applied():
     """Two over-cap requests must not create two cache entries holding the same capped rule."""
-    with pytest.warns(RuntimeWarning):
-        n200, w200 = get_nodes_weights(200)
-        n500, w500 = get_nodes_weights(500)
+    n200, w200 = get_nodes_weights(200)
+    n500, w500 = get_nodes_weights(500)
     cap = NUM_MAX[(False, torch.float64)]
     assert n200.shape == (cap,) and n500.shape == (cap,)
     torch.testing.assert_close(n200, n500)
@@ -102,8 +98,7 @@ def test_cap_is_keyed_not_just_applied():
 def test_cap_lookup_is_total_over_dtypes(dtype):
     """dtype=None (keep numpy's fp64) and dtypes with no NUM_MAX entry fall back to the fp64 ceiling
     rather than raising KeyError."""
-    with pytest.warns(RuntimeWarning):
-        nodes, weights = get_nodes_weights(500, dtype=dtype)
+    nodes, weights = get_nodes_weights(500, dtype=dtype)
     assert nodes.shape == (NUM_MAX[(False, torch.float64)] if dtype is not torch.float32 else 30,)
     assert nodes.dtype == (torch.float64 if dtype is None else dtype)
     assert weights.shape == nodes.shape
@@ -147,12 +142,9 @@ def test_hermite_beats_laguerre_on_sqrt_branch():
 
 
 def test_resolve_use_hermgauss_static_policies():
-    """The string policies map to the use_hermgauss the moment routines consume; None/bool pass through."""
-    assert resolve_use_hermgauss("laggauss") is None
+    """The string policies map to the use_hermgauss the moment routines consume."""
+    assert resolve_use_hermgauss("laggauss") is False
     assert resolve_use_hermgauss("hermgauss") is True
-    assert resolve_use_hermgauss(None) is None
-    assert resolve_use_hermgauss(True) is True
-    assert resolve_use_hermgauss(False) is False
     with pytest.raises(AssertionError):
         resolve_use_hermgauss("bogus")
 

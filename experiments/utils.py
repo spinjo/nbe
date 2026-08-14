@@ -596,3 +596,32 @@ def log_step(logger, telemetry, clock_str, last, *, extra="", tol=None):
         logger.info(f"{line} -- FLOOR-COMMIT{suffix}")
     if last.get("pin_skipped"):
         logger.warning("[event] pin-skip species=0 (no leverage)")
+
+
+def report_floor_commits(cfg, committed, floor_commits):
+    """Closing verdict on the accuracy gate (shared by best / neff). A march made mostly of
+    floor-commits finished by relaxing the tolerance rather than by converging -- EXCEPT when the
+    nominal dlogx already sits at the pi floor. There the controller has no shrink room at all, so
+    run_march's futility break is the designed steady state and the rate carries no accuracy
+    information; neff_iia is that case, and its step size is converged against a halved one
+    independently of err/tol."""
+    if not committed or floor_commits / committed <= 0.5:
+        return
+    ev = cfg.evolution
+    pinned = False
+    if ev.step_control == "pi":
+        floor = ev.dlogx_min if ev.pi.dlogx_floor is None else float(ev.pi.dlogx_floor)
+        pinned = float(ev.dlogx) <= float(floor) * (1 + 1e-9)
+    head = (
+        f"{floor_commits}/{committed} committed steps were FLOOR-COMMITs (accepted despite err>tol)"
+    )
+    if pinned:
+        LOGGER.info(
+            f"{head}: dlogx starts at the {float(floor):g} step floor, so the controller has no "
+            "shrink room -- expected for this config, not a tolerance relaxation."
+        )
+    else:
+        LOGGER.warning(
+            f"{head}: the march completed by tolerance relaxation, not convergence -- treat "
+            "per-species accuracy with care."
+        )

@@ -135,6 +135,19 @@ def test_uniform_axis_maps_rho_onto_the_bounds():
         UniformRho(2.7, 2.7)
 
 
+def test_uniform_axis_support_deals_onto_the_eval_grid():
+    """support>0 makes the r draw land EXACTLY on its eval points, so rows coincide across both
+    columns and the flux gets a product stratum instead of one row."""
+    torch.manual_seed(0)
+    ax = UniformRho(2.01, 2.7, support=3)
+    rho = ax.sample(31)
+    vals, counts = torch.unique(rho, return_counts=True)
+    assert torch.allclose(vals, ax.grid(3).reshape(-1))
+    assert counts.max() - counts.min() <= 1
+    assert ax.value(rho).unique().tolist() == pytest.approx([2.01, 2.355, 2.7])
+    assert torch.unique(UniformRho(2.01, 2.7).sample(64)).shape[0] == 64  # continuous unchanged
+
+
 def test_product_prior_samples_each_axis_independently():
     """Axis 0 keeps its balanced discrete deal, axis 1 stays a continuous iid draw -- the flux
     strata come from column 0 while column 1 varies freely within each."""

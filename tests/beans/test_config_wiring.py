@@ -187,10 +187,22 @@ def test_neff_iia_rho2d_config_carries_the_r_axis_companions():
     assert cfg.evaluation.num_r >= 3  # both anchors plus the centre are eval points
     orders = [int(k) for k in cfg.training.moment_rho_order]
     assert len(orders) == 2 and orders[0] > 1 and orders[1] >= 1
+    # BOTH axes stratified: the flux strata are the product support, and each must sit on the eval
+    # grid or the reported points are not sampled points
+    assert b.r_support == cfg.evaluation.num_r
+    assert b.mass_support == cfg.evaluation.num_masses
     # everything else rides on neff_iia_rho unchanged
     rho1d = _compose("neff_iia_rho")
     assert cfg.evaluation.num_masses == rho1d.evaluation.num_masses
     assert cfg.training.natgrad.solver.name == "gram"
+
+
+def test_the_flux_supports_default_to_a_continuous_draw():
+    """null on either axis is a continuous prior -- allowed, but it collapses the flux strata, so the
+    shipped conditional configs must set both explicitly rather than inherit the default."""
+    base = _compose("neff_iia")
+    assert base.model.bsm.mass_support is None and base.model.bsm.r_support is None
+    assert _compose("neff_iia_rho").model.bsm.mass_support == 9
 
 
 def test_coupling_prior_off_by_default_and_wired_in_the_rho_configs():

@@ -38,6 +38,7 @@ from experiments.utils import (
     make_controller,
     make_scheme,
     reinit_pretrain_particles,
+    report_floor_commits,
     run_march,
 )
 
@@ -332,12 +333,7 @@ class BestThermalizationExperiment(BaseExperiment):
                 committed += 1
                 floor_commits += slot.floor
         LOGGER.info(f"Finished marching {committed} committed steps ({held} held)")
-        if committed and floor_commits / committed > 0.5:
-            LOGGER.warning(
-                f"{floor_commits}/{committed} committed steps were FLOOR-COMMITs "
-                "(accepted despite err>tol): the march completed by tolerance relaxation, not "
-                "convergence -- treat per-species accuracy with care."
-            )
+        report_floor_commits(self.cfg, committed, floor_commits)
 
     @torch.no_grad()
     def evaluate(self):

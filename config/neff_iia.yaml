@@ -25,6 +25,13 @@ model:
   phi_dofs: 2        # complex scalar
   ap_dofs: 3         # massive vector
   n_dist: 100        # Bessel k-series truncation; 3e-7 relative at the smallest m/T the scan reaches
+  r_support: null        # same for the r axis. The flux strata are the PRODUCT of the two supports,
+                         # so leaving either continuous collapses them to one row per stratum --
+                         # scan28 wave C's smoothed r-slope was exactly this, hidden in column 0.
+  mass_support: null     # discrete support of the mass prior: null/0 = a CONTINUOUS draw (every
+                         # batch row its own m_phi), an int = that many strata on the eval grid.
+                         # Strata exist only for the nu->EM flux, which is a ratio of two y-integrals
+                         # at FIXED rho -- see bath._flux_groups for what a continuous draw does to it.
   log_mass_width: 0.0    # >0 amortizes ONE march over m_phi in [m_phi/10^w, m_phi*10^w] (r held
                          # fixed): the EM head gains a rho channel and the neutrino heads an MLP one.
                          # 0 = the per-point march. Do NOT widen this from the CLI here: the head

@@ -18,11 +18,12 @@ model:
  bsm:
   m_phi: 5.4772256      # sqrt(30) MeV: the centre of the [1, 30] MeV grid the money plot spans
   log_mass_width: 0.7385606   # log10(sqrt(30)) -> m_phi in [1, 30] MeV
+  mass_support: 9       # == evaluation.num_masses: the flux strata sit on the eval grid.
+                        # null draws m_phi continuously -- see bath._flux_groups
 
 evaluation:
- num_masses: 9          # odd, so the grid contains the reference mass; also the rho prior's
-                        # discrete support, so the endpoint N_eff(m_phi) curve, the pretrain gate
-                        # and the flux strata all live on the same points
+ num_masses: 9          # odd, so the grid contains the reference mass. The EVAL grid only -- the
+                        # prior's support is model.bsm.mass_support, set to match it here
 
 # Np = 1*64+64 + 2*(64^2+64) + (64*out+out); the shipped 128x5 head is ~5x that and the Jacobian is
 # materialized dense at (Ns, Np). Same head geometry as best_2to2_rho, which is the validated

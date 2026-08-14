@@ -101,6 +101,9 @@ evaluation:
                           # model.bsm.r_bounds set): the eval/gate grid is the num_masses x num_r
                           # product, with the r grid INCLUDING the bounds (the fixed-r anchor arms
                           # sit at them). Ignored without the r axis.
+ gate_points: null        # per-axis control points the PRETRAIN GATE walks (it loops in Python, so it
+                          # cannot follow a 1000-point scan grid). null -> the gate uses the eval grid,
+                          # which is what every campaign before the (m_phi, r) scan did.
  x_points: null           # evaluate() walk x's; null -> the committed trajectory x's
  march_npz_dir: null      # dir (relative to base_dir) for the paper npz export of the march curves
                           # (x, T_EM/T0, N_eff, per-species rho_nu -> paper/neff_evolution.py); null = skip

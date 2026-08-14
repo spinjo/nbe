@@ -1,10 +1,12 @@
-# Scenario iia amortized over BOTH BSM parameters: one march serves the (m_phi, r) plane. On top of
-# neff_iia_rho's discrete mass strata, rho gains a second CONTINUOUS channel r ~ U(r_bounds) setting
-# the A' mass r*m_phi (the paper's viable band is 2 < r <= 2.7; the lower bound matches the r=2.01
-# anchor arms). The nu->EM flux keeps its per-mass strata and averages over r within each -- r is a
-# weak perturbation (max dN_eff ~ 0.13 across the whole band vs ~1.5 across the mass range), so only
-# its within-stratum slope is smoothed. Eval/gate grids are the num_masses x num_r product with the
+# Scenario iia amortized over BOTH BSM parameters: one march serves the (m_phi, r) plane. rho gains
+# a second channel r setting the A' mass r*m_phi (the paper's viable band is 2 < r <= 2.7; the lower
+# bound matches the r=2.01 anchor arms). Eval/gate grids are the num_masses x num_r product with the
 # r grid including the bounds, so the fixed-r anchors are eval points.
+#
+# BOTH axes are stratified: the nu->EM flux is a ratio of two y-integrals at FIXED rho, so its strata
+# are the PRODUCT support (9 x 3 = 27 points, batchsize/27 rows each). Leaving r continuous instead
+# collapses that to one row per stratum -- which is what scan28 ran, and its wave C measured the
+# resulting r-smoothing as +0.02 in N_eff below m_phi ~ 3 MeV.
 #   venv/bin/python run.py --config-name=neff_iia_rho2d
 defaults:
  - neff_iia_rho
@@ -15,6 +17,7 @@ exp_name: neff_iia_rho2d
 model:
  bsm:
   r_bounds: [2.01, 2.7]
+  r_support: 3          # == evaluation.num_r, so the flux strata sit on the eval grid in r too
 
 evaluation:
  num_r: 3               # r eval points {2.01, 2.355, 2.7}: both anchor arms plus the centre

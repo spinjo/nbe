@@ -78,9 +78,11 @@ class UniformRho:
     scale buys nothing (e.g. the A' mass ratio r in experiments/neff scenario iia). Always one rho
     channel; a degenerate axis is expressed by not constructing one."""
 
-    def __init__(self, lo: float, hi: float):
+    def __init__(self, lo: float, hi: float, support: int = 0):
         self.lo, self.hi = float(lo), float(hi)
+        self.support = int(support or 0)
         assert self.hi > self.lo, "uniform prior needs hi > lo"
+        assert self.support >= 0, "support is a point count, so >= 0"
 
     @property
     def enabled(self) -> bool:
@@ -91,6 +93,12 @@ class UniformRho:
         return 1
 
     def sample(self, n, *, device=None, dtype=None):
+        """iid U(-1, 1), or -- with support > 0 -- a balanced shuffled deal onto the eval grid, so
+        rows coincide EXACTLY and can be pooled (the nu->EM flux needs several rows per point)."""
+        if self.support:
+            g = self.grid(self.support, device=device, dtype=dtype)
+            idx = (torch.arange(n, device=device) % self.support)[torch.randperm(n, device=device)]
+            return g[idx]
         return 2.0 * torch.rand(n, 1, device=device, dtype=dtype) - 1.0
 
     def value(self, rho):

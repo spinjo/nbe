@@ -30,6 +30,12 @@ def _fp64():
     torch.set_default_dtype(torch.float64)
 
 
+def _flux_groups(rho):
+    """_flux_groups off an instance-free stub, with the warn path satisfied but silent."""
+    stub = SimpleNamespace(rho=rho, flux_min_rows=0, _flux_rows_warned=True)
+    return NeffBathBase._flux_groups(stub, stub)
+
+
 _MLP_HEAD = partial(MLP, hidden_channels=8, hidden_layers=2, activation="tanh")
 
 
@@ -350,7 +356,7 @@ def test_per_point_flux_is_the_scalar_ratio_of_each_stratum():
     h, den = torch.rand(n) + 0.5, torch.rand(n) + 0.5
     true_flux = 0.7 - 0.4 * rho[:, 0]
     num = true_flux * den
-    groups = NeffBathBase._flux_groups(None, SimpleNamespace(rho=rho))
+    groups = _flux_groups(rho)
     got, se = NeffBathBase._ratio_flux(h, num, den, groups)
     assert torch.allclose(got, true_flux, rtol=1e-12)  # exactly representable per stratum
     assert se == pytest.approx(0.0, abs=1e-12)
@@ -359,11 +365,19 @@ def test_per_point_flux_is_the_scalar_ratio_of_each_stratum():
         ref, _ = NeffBathBase._ratio_flux(h[m], num[m], den[m])
         assert float(got[m][0]) == pytest.approx(float(ref), rel=1e-14)
     # unconditional (single control point) -> the plain scalar path
-    assert NeffBathBase._flux_groups(None, SimpleNamespace(rho=torch.zeros(n, 1))) is None
-    assert NeffBathBase._flux_groups(None, SimpleNamespace(rho=torch.zeros(n, 0))) is None
-    # a continuous draw leaves ~1 row per group: refuse instead of returning per-row garbage
-    with pytest.raises(AssertionError, match="discrete mass prior"):
-        NeffBathBase._flux_groups(None, SimpleNamespace(rho=torch.rand(n, 1)))
+    assert _flux_groups(torch.zeros(n, 1)) is None
+    assert _flux_groups(torch.zeros(n, 0)) is None
+
+
+def test_a_continuous_prior_leaves_one_row_per_stratum():
+    """A continuous draw is allowed -- it is the fully-independent-rho march -- but it degenerates
+    the per-point ratio to one row, so the bath warns once instead of pretending it is a stratum."""
+    n = 64
+    inv, n_groups = _flux_groups(torch.rand(n, 2))
+    assert n_groups == n and torch.equal(inv.sort().values, torch.arange(n))
+    stub = SimpleNamespace(rho=torch.rand(n, 1), flux_min_rows=4, _flux_rows_warned=False)
+    NeffBathBase._flux_groups(stub, stub)
+    assert stub._flux_rows_warned is True  # and only once: the flag latches
 
 
 # --- the r axis (2-D conditioning) ---------------------------------------------------------------
@@ -465,17 +479,20 @@ def test_r_bounds_need_a_second_rho_channel():
         )
 
 
-def test_flux_groups_come_from_the_mass_column_alone():
-    """With the continuous r column the strata stay the mass strata: grouping on full rows would
-    leave ~1 row per group, and the r-slope smoothed within each stratum is the measured-weak one."""
+def test_flux_groups_are_exact_rows_across_every_column():
+    """A stratum is rows sharing the control point on EVERY column. With a continuous r beside the
+    discrete mass the rows stop coinciding, so the mass strata dissolve into one row each -- that is
+    the r-slope smoothing scan28 measured, made explicit rather than hidden in column 0."""
     torch.manual_seed(0)
     n, S = 400, 4
     support = torch.linspace(-0.8, 0.8, S)
-    rho = torch.stack([support[torch.arange(n) % S], 2 * torch.rand(n) - 1], dim=-1)
-    groups = NeffBathBase._flux_groups(None, SimpleNamespace(rho=rho))
-    assert groups is not None and groups[1] == S
-    ref = NeffBathBase._flux_groups(None, SimpleNamespace(rho=rho[:, :1]))
-    assert torch.equal(groups[0], ref[0])
+    mass = support[torch.arange(n) % S]
+    assert _flux_groups(torch.stack([mass, 2 * torch.rand(n) - 1], dim=-1))[1] == n
+    # both columns discrete -> the product grid's strata, each with its own exact ratio
+    r = torch.tensor([-1.0, 1.0])[torch.arange(n) // S % 2]
+    inv, n_groups = _flux_groups(torch.stack([mass, r], dim=-1))
+    assert n_groups == 2 * S
+    assert torch.bincount(inv).tolist() == [n // (2 * S)] * (2 * S)
 
 
 # --- wiring -------------------------------------------------------------------------------------

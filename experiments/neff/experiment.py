@@ -46,6 +46,7 @@ from experiments.utils import (
     madnis_pretrain,
     make_controller,
     make_scheme,
+    report_floor_commits,
     run_march,
 )
 
@@ -153,6 +154,11 @@ class NeffNoMixingExperiment(BaseExperiment):
         assert not self.rho_prior.enabled or n_pts % 2 == 1, (
             f"evaluation.num_masses must be odd so the grids contain the reference mass, got {n_pts}"
         )
+        # evaluation.gate_points decouples the two: the eval grid is a scan the money plot reads at
+        # whatever resolution it wants, while the gate walks its points in a PYTHON loop and has to
+        # stay small. null keeps them the same grid (every campaign before the 2-D scan).
+        g_pts = self.cfg.evaluation.gate_points
+        g_pts = None if g_pts is None else int(g_pts)
         if isinstance(self.rho_prior, ProductRho):
             # mass axis interior as below; the r axis INCLUDES its bounds -- the fixed-r anchor
             # arms sit at them, and its continuous draw still trains the nets there
@@ -160,7 +166,13 @@ class NeffNoMixingExperiment(BaseExperiment):
             self.eval_rho = self.rho_prior.grid(
                 counts, interior=[True, False], device=self.device
             ).to(self.dtype)
-            self.gate_rho = self.eval_rho
+            self.gate_rho = (
+                self.eval_rho
+                if g_pts is None
+                else self.rho_prior.grid(
+                    [g_pts, g_pts], interior=[True, False], device=self.device
+                ).to(self.dtype)
+            )
         else:
             self.eval_rho = self.rho_prior.grid(n_pts, interior=True, device=self.device).to(
                 self.dtype
@@ -169,8 +181,8 @@ class NeffNoMixingExperiment(BaseExperiment):
             # nets where they never train
             self.gate_rho = (
                 self.eval_rho
-                if self.rho_prior.support
-                else self.rho_prior.grid(n_pts, device=self.device).to(self.dtype)
+                if self.rho_prior.support and g_pts is None
+                else self.rho_prior.grid(g_pts or n_pts, device=self.device).to(self.dtype)
             )
 
         # the EM sector and any coupled-sector species march too, so they need the run's fit metric
@@ -632,12 +644,7 @@ class NeffNoMixingExperiment(BaseExperiment):
         """Log the march's closing summary: step counts, the N_eff / T_EM endpoint against its
         reference, per-species heating, and the EM-closure books."""
         LOGGER.info(f"Finished marching {committed} committed steps ({held} held)")
-        if committed and floor_commits / committed > 0.5:
-            LOGGER.warning(
-                f"{floor_commits}/{committed} committed steps were FLOOR-COMMITs "
-                "(accepted despite err>tol): the march completed by tolerance relaxation, not "
-                "convergence -- treat per-species accuracy with care."
-            )
+        report_floor_commits(self.cfg, committed, floor_commits)
         if self.march_neff:
             value, label = self.neff_expected()
             expected = "3.0 exactly" if value == 3.0 else (label or "no closed-form target")
@@ -1123,15 +1130,19 @@ class NeffIIAExperiment(NeffNoMixingExperiment):
         # and every per-point meter reads at a sampled point. r_bounds adds the CONTINUOUS r axis
         # (rho column 1, uniform on [lo, hi]) -- the flux keeps its mass strata and averages over r
         # within each (see bath._flux_groups).
+        support = b.mass_support
         mass_prior = LogUniformRho(
-            float(b.log_mass_width), support=int(self.cfg.evaluation.num_masses)
+            float(b.log_mass_width), support=0 if support is None else int(support)
         )
         if r_bounds is not None:
             assert mass_prior.enabled, (
                 "model.bsm.r_bounds conditions on r, which rides on the mass-conditional machinery: "
                 "set model.bsm.log_mass_width > 0 too (fixed-mass r scans are one arm per mass)"
             )
-            self.rho_prior = ProductRho([mass_prior, UniformRho(*r_bounds)])
+            r_sup = b.r_support
+            self.rho_prior = ProductRho(
+                [mass_prior, UniformRho(*r_bounds, support=0 if r_sup is None else int(r_sup))]
+            )
         else:
             self.rho_prior = mass_prior
         mro = self.cfg.training.moment_rho_order

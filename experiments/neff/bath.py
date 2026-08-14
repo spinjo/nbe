@@ -59,6 +59,10 @@ class NeffBathBase(Bath):
         self.em_last = None  # last _em_step_term's source channels; see em_source_channels()
         self._nu_flux = {}
         self._nu_flux_raw = {}
+        self.flux_min_rows = (
+            4  # rows per rho stratum below which the per-point ratio is warned about
+        )
+        self._flux_rows_warned = False
         self.electron = self.particles[0]  # electron is always bath particle 0
         # the photon is the unique boson carrying real energy (electron/neutrinos are fermions; a
         # signed flavour component is is_boson but opts out of the energy budget). None without one.
@@ -116,26 +120,41 @@ class NeffBathBase(Bath):
         vs = v.new_zeros(n_groups).index_add_(0, inv, v)
         Fg = torch.where(vs.abs() > _TINY, us / vs, us.new_zeros(()))
         F = Fg[inv].detach()  # a cached flux must never pin the previous iterate's autograd graph
-        return F, float((u - F * v).pow(2).sum().sqrt() / den.abs())
+        # This SE is a WITHIN-stratum spread, so it carries no information about a stratum of one:
+        # (u - F v) vanishes identically there (the ratio interpolates its single point), and the
+        # flux reads perfectly precise exactly where it is least trustworthy. It feeds the step
+        # term's std, so it must stay finite -- _flux_groups warns on thin strata instead. Bessel:
+        # n/(n-1) per row, inert at n=1 and a 5% correction by n=10.
+        rows = torch.bincount(inv, minlength=n_groups).to(v.dtype)[inv]
+        resid = ((u - F * v).pow(2) * rows / (rows - 1.0).clamp(min=1.0)).sum()
+        return F, float(resid.sqrt() / den.abs())
 
     def _flux_groups(self, p):
-        """(inverse indices, n_groups) of the outer batch's MASS strata (rho column 0), or None when
-        the flux is the plain scalar ratio (unconditional march). Column 0 needs the DISCRETE mass
-        prior: a continuous draw would leave ~1 row per group. Further rho columns (the continuous r
-        axis) are deliberately NOT grouped on: within a mass stratum the ratio averages over them,
-        dropping only the flux's weak r-slope -- measured against the per-stratum noise before
-        shipping (see the scan28 header)."""
+        """(inverse indices, n_groups) of the outer batch's rho strata -- rows sharing a control
+        point EXACTLY, on every rho column -- or None when the flux is the plain scalar ratio
+        (unconditional march).
+
+        The flux is a ratio of two y-integrals at fixed rho, so a stratum needs several rows to
+        average the y direction over. A continuous prior gives one row per stratum, which estimates
+        the ratio of the integrands rather than the ratio of the integrals; `flux_min_rows` warns
+        once when that is what the run is doing."""
         rho = p.rho
         if rho is None or rho.shape[-1] == 0:
             return None
-        vals, inv = torch.unique(rho[:, 0], return_inverse=True)
-        if vals.shape[0] == 1:
+        vals, inv = torch.unique(rho, dim=0, return_inverse=True)
+        n_groups = vals.shape[0]
+        if n_groups == 1:
             return None
-        assert vals.shape[0] * 4 <= rho.shape[0], (
-            f"{vals.shape[0]} distinct mass control points in a batch of {rho.shape[0]}: the "
-            "per-point flux ratio needs a discrete mass prior (LogUniformRho support > 0)"
-        )
-        return inv, vals.shape[0]
+        rows = rho.shape[0] / n_groups
+        if rows < self.flux_min_rows and not self._flux_rows_warned:
+            self._flux_rows_warned = True
+            LOGGER.warning(
+                f"nu->EM flux: {n_groups} control points in a batch of {rho.shape[0]} "
+                f"({rows:.1f} rows each). The per-point ratio averages the y integral over that "
+                f"many samples; below {self.flux_min_rows} it is a ratio of integrands, not of "
+                "integrals. Set model.bsm.mass_support to stratify, or raise training.batchsize."
+            )
+        return inv.reshape(-1), n_groups
 
     def _resolve_measure(self, p):
         # the OUTER measure is the particle's own g_measure (matches the stepper's _draw_outer)
