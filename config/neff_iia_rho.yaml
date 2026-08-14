@@ -46,10 +46,6 @@ electron_particle:
   hidden_layers: 2
 
 training:
- moment_rho_order: 4   # pin the first 4 Legendre coefficients of the (n, <E>) error curves in rho;
-                        # an iid-rho pin would only pin the PRIOR AVERAGE
- moment_rcond: 1.0e-10  # the 2K x 2K moment Gram needs this to stay full rank (the shipped 1e-6 is
-                        # tuned for the 2x2 single-control-point pair)
  natgrad:
   chunk_size: 250       # cap the vmap tape of the (Ns, Np) Jacobian assemble
 

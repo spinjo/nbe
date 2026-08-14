@@ -43,9 +43,7 @@ class DetailedBalanceExperiment(BaseExperiment):
         for p in self.particles:
             p.prepare(rho_cp)
             y = validation_grid().to(self.device) * p.temperature  # (G,)
-            # g_measure units (g_weight == y^2 at p=1) to match p.equilibrium_g under eta/energy.
-            pred = p.g_weight(y) * p.get_f(y.unsqueeze(0)).squeeze(0)
-            residuals.append(pred - p.equilibrium_g(y))
+            residuals.append(p.live_g(y) - p.equilibrium_g(y))
 
         val_loss = self._record_validation(step, *self._residual_metrics(*residuals))
 

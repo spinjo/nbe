@@ -45,7 +45,6 @@ import math
 import torch
 
 from beans.bath import Bath, CollisionStepTerm
-from beans.particle import G_MEASURE_POWERS
 from experiments.neff import mixing as mx
 from experiments.neff.bath import NeffBathBase
 from parked.signed_particle import signed_components_g
@@ -303,12 +302,8 @@ class NeffMixingSectorMixin:
         p = self.particles[self.sector.draw_ip]
         y = y.reshape(-1)
         E = p.get_energy(y).reshape(-1)
-        power = G_MEASURE_POWERS[self._resolve_measure(p)]
-        q = (
-            (p.get_log_prob(y) if power == 0 else p.outer_log_prob(y, power=power))
-            .reshape(-1)
-            .exp()
-        )
+        power = p.g_power
+        q = p.outer_log_prob(y).reshape(-1).exp()
         diag = list(mx.DIAG_COMPONENTS)
         g = self.sector.g(y)[..., diag]
         s = s_eff[..., diag]

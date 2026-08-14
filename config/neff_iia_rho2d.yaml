@@ -21,7 +21,3 @@ model:
 
 evaluation:
  num_r: 3               # r eval points {2.01, 2.355, 2.7}: both anchor arms plus the centre
-
-training:
- moment_rho_order: [4, 2]   # tensor-product Legendre pin channels: 4 in log-mass x {const, linear}
-                            # in r -- the r axis is weak, one slope channel resolves it

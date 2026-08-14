@@ -1,5 +1,5 @@
 """Natural-gradient (Gauss-Newton) machinery for beans: the distribution-function optimizer
-(NaturalGradientOptimizer + PerSampleJacobian + moments.MomentChannel), the shared regularized
+(NaturalGradientOptimizer + PerSampleJacobian + the pins.Pins n/E channel), the shared regularized
 solvers, and the online MadNIS flow trainer (FlowTrainer + FlowScoreJacobian + the
 flow_mirror.FlowMirror it differentiates, conditioned by flow_condition).
 """

@@ -59,7 +59,9 @@ def _mlp_net(in_channels, out_channels):
     )
 
 
-def _particle(mass=0.0, n_dist=12, unit_map="exp", temperature=1.3, seed=0, **kwargs):
+def _particle(
+    mass=0.0, n_dist=12, temperature=1.3, seed=0, g_measure="eta", **kwargs
+):
     torch.manual_seed(seed)
     p = LearnedParticle(
         num_rho=0,
@@ -67,7 +69,7 @@ def _particle(mass=0.0, n_dist=12, unit_map="exp", temperature=1.3, seed=0, **kw
         is_boson=True,
         temperature=temperature,
         dofs=1,
-        unit_map=unit_map,
+        g_measure=g_measure,
         generator_kwargs=dict(n_dist=n_dist, **GEN_KWARGS),
         **kwargs,
     )
@@ -83,7 +85,7 @@ def _z_of(p, y):
     return (y**2 / (E + m)) / p.temperature
 
 
-def _fermion_particle(mass=0.3, n_dist=10, temperature=1.3, seed=0, Ns=1):
+def _fermion_particle(mass=0.3, n_dist=10, temperature=1.3, seed=0, Ns=1, g_measure="eta"):
     torch.manual_seed(seed)
     p = LearnedParticle(
         num_rho=0,
@@ -91,6 +93,7 @@ def _fermion_particle(mass=0.3, n_dist=10, temperature=1.3, seed=0, Ns=1):
         is_boson=False,
         temperature=temperature,
         dofs=1,
+        g_measure=g_measure,
         generator_kwargs=dict(n_dist=n_dist, **GEN_KWARGS),
     )
     p.set_logx(0.0)
@@ -98,13 +101,14 @@ def _fermion_particle(mass=0.3, n_dist=10, temperature=1.3, seed=0, Ns=1):
     return p
 
 
-def _equi_particle(mass, is_boson, chem_pot, Ns=1, n_dist=8, temperature=1.3):
+def _equi_particle(mass, is_boson, chem_pot, Ns=1, n_dist=8, temperature=1.3, g_measure="eta"):
     p = EquilibriumParticle(
         mass=mass,
         is_boson=is_boson,
         temperature=temperature,
         dofs=2,
         chem_pot=chem_pot,
+        g_measure=g_measure,
         n_dist=n_dist,
         num_quad=64,
     )
@@ -122,7 +126,7 @@ def _z_of_equi(p, y):
     return (y**2 / (E + m)) / T
 
 
-def _hetero_particle(spread, Ns=6, mass=0.0, n_dist=12, seed=0):
+def _hetero_particle(spread, Ns=6, mass=0.0, n_dist=12, seed=0, g_measure="eta"):
     """MLP-headed particle with genuinely distinct gen_params rows (one per rho row)."""
     torch.manual_seed(seed)
     p = LearnedParticle(
@@ -131,6 +135,7 @@ def _hetero_particle(spread, Ns=6, mass=0.0, n_dist=12, seed=0):
         is_boson=True,
         temperature=1.3,
         dofs=1,
+        g_measure=g_measure,
         net=_mlp_net,
         generator_kwargs=dict(n_dist=n_dist, **GEN_KWARGS),
     )
@@ -139,7 +144,7 @@ def _hetero_particle(spread, Ns=6, mass=0.0, n_dist=12, seed=0):
     return p
 
 
-def _fermion_hetero_particle(spread, Ns=6, mass=0.3, n_dist=10, seed=0):
+def _fermion_hetero_particle(spread, Ns=6, mass=0.3, n_dist=10, seed=0, g_measure="eta"):
     """MLP-headed FERMION particle (num_rho>0): spread=0 -> I regime (rows coincide but the
     particle never pools, since pooling is gated on num_rho==0); spread>0 -> H regime (rows
     genuinely differ)."""
@@ -150,6 +155,7 @@ def _fermion_hetero_particle(spread, Ns=6, mass=0.3, n_dist=10, seed=0):
         is_boson=False,
         temperature=1.3,
         dofs=1,
+        g_measure=g_measure,
         net=_mlp_net,
         generator_kwargs=dict(n_dist=n_dist, **GEN_KWARGS),
     )
@@ -158,7 +164,7 @@ def _fermion_hetero_particle(spread, Ns=6, mass=0.3, n_dist=10, seed=0):
     return p
 
 
-def _unpooled_sample(p, nsamples, measure="eta", seed=55):
+def _unpooled_sample(p, nsamples, seed=55):
     """Force the per-row (R=Ns) weighted path on a particle that would otherwise emit a pooled
     (R=1) law, by defeating the num_rho==0 discriminator -- the physical state (already prepared)
     is untouched, only stratified_law's slicing branch is skipped. Used for the E (byte-equivalence)
@@ -167,7 +173,7 @@ def _unpooled_sample(p, nsamples, measure="eta", seed=55):
     p.num_rho = 1
     try:
         torch.manual_seed(seed)
-        return sample_stratified(p, nsamples, measure=measure)
+        return sample_stratified(p, nsamples)
     finally:
         p.num_rho = orig
 
@@ -410,7 +416,9 @@ def test_particle_without_stratified_law_falls_back_to_iid():
         def get_log_prob(self, y):
             return torch.zeros_like(y)
 
-    p = _Dummy(mass=1.0, is_boson=True, temperature=1.3, dofs=1)
+    # g_measure="eta": the base sample_outer is the untilted draw only at p == 0 (a tilted draw
+    # needs the class's own sampler), so an eta dummy is what a fallback-only species looks like
+    p = _Dummy(mass=1.0, is_boson=True, temperature=1.3, dofs=1, g_measure="eta")
     p.rho = torch.zeros(1, 0)
     y, log_q = sample_stratified(p, 8)
     torch.testing.assert_close(y, torch.ones(1, 8), rtol=0, atol=0)
@@ -435,28 +443,27 @@ def _dz_dy(z_of, p, y):
 # (eta / number), and row regime (P = pooled direct-params, H = per-row MLP net). The full matrix
 # was trimmed to these four.
 WEIGHTED_LAW_CASES = [
-    ("fermion-number", lambda: _fermion_particle(mass=0.3, Ns=3), "number", _z_of),
-    ("equi-boson-massive-eta", lambda: _equi_particle(0.5, True, 0.0, Ns=3), "eta", _z_of_equi),
+    ("fermion-number", lambda: _fermion_particle(mass=0.3, Ns=3, g_measure="number"), _z_of),
+    ("equi-boson-massive-eta", lambda: _equi_particle(0.5, True, 0.0, Ns=3), _z_of_equi),
     (
         "equi-fermion-massless-number",
-        lambda: _equi_particle(0.0, False, 0.1, Ns=3),
-        "number",
+        lambda: _equi_particle(0.0, False, 0.1, Ns=3, g_measure="number"),
         _z_of_equi,
     ),
-    ("fermion-H", lambda: _fermion_hetero_particle(spread=0.6, Ns=4), "eta", _z_of),
+    ("fermion-H", lambda: _fermion_hetero_particle(spread=0.6, Ns=4), _z_of),
 ]
 
 
 @pytest.mark.parametrize(
-    "name,factory,measure,z_of", WEIGHTED_LAW_CASES, ids=[c[0] for c in WEIGHTED_LAW_CASES]
+    "name,factory,z_of", WEIGHTED_LAW_CASES, ids=[c[0] for c in WEIGHTED_LAW_CASES]
 )
-def test_weighted_law_pointwise_density(name, factory, measure, z_of):
+def test_weighted_law_pointwise_density(name, factory, z_of):
     """M(z)*w(z)/Z_quad * |dz/dy| must match get_log_prob/outer_log_prob exactly (up to a
     row-constant log-normalizer, since the law's un-normalized weight isn't independently
     checked here) -- catches any mixture/weight assembly error without sampling noise."""
     p = factory()
-    assert p.stratified_law(measure).weight_fn is not None, f"{name} expected a weighted law"
-    law = p.stratified_law(measure)
+    assert p.stratified_law().weight_fn is not None, f"{name} expected a weighted law"
+    law = p.stratified_law()
     n_rows = law.n_rows or law.log_weights.shape[0]
     y = torch.linspace(0.05, 6.0, 150).unsqueeze(0).expand(n_rows, -1).clone()
     z = z_of(p, y)
@@ -464,21 +471,21 @@ def test_weighted_law_pointwise_density(name, factory, measure, z_of):
     lp_mix = _mixture_log_pdf(law.log_weights, law.conc, law.rate, z)
     w = law.weight_fn(z)
     q_unnorm = (lp_mix.exp() * w * dz_dy.abs()).clamp(min=1e-300)
-    ref = p.outer_log_prob(y) if measure == "number" else p.get_log_prob(y)
+    ref = p.outer_log_prob(y)
     logratio = q_unnorm.log() - ref
     # row-constant (== -log of the row's true normalizer, not independently known here)
     assert float(logratio.std(dim=-1).max()) < 1e-8, (name, logratio.std(dim=-1))
 
 
 @pytest.mark.parametrize(
-    "name,factory,measure,z_of", WEIGHTED_LAW_CASES, ids=[c[0] for c in WEIGHTED_LAW_CASES]
+    "name,factory,z_of", WEIGHTED_LAW_CASES, ids=[c[0] for c in WEIGHTED_LAW_CASES]
 )
-def test_weighted_law_normalization_matches_particle(name, factory, measure, z_of):
+def test_weighted_law_normalization_matches_particle(name, factory, z_of):
     """The quadrature Z_tab must equal exp(-logratio) up to the same O(quadrature) floor as the
     particle's own reported normalizer -- ties the tabulation's absolute scale to the pointwise
     density check's row-constant."""
     p = factory()
-    law = p.stratified_law(measure)
+    law = p.stratified_law()
     z_pts, F_tab, Z_tab = _weighted_cdf_table(law, N_tab=256)
     n_rows = law.n_rows or law.log_weights.shape[0]
     y = torch.linspace(0.05, 6.0, 5).unsqueeze(0).expand(n_rows, -1).clone()
@@ -487,7 +494,7 @@ def test_weighted_law_normalization_matches_particle(name, factory, measure, z_o
     lp_mix = _mixture_log_pdf(law.log_weights, law.conc, law.rate, z)
     w = law.weight_fn(z)
     q_unnorm = lp_mix.exp() * w * dz_dy.abs()
-    ref = p.outer_log_prob(y) if measure == "number" else p.get_log_prob(y)
+    ref = p.outer_log_prob(y)
     implied_Z = (q_unnorm / ref.exp()).mean(dim=-1)  # should be row-constant == Z_tab
     # Z_tab has one row per LAW row (1 if pooled, n_rows otherwise); both cases are the same
     # constant per particle row, so broadcasting the comparison covers pooled and per-row alike.
@@ -519,22 +526,22 @@ def test_weighted_roundtrip_and_degenerate_fermion_no_warning():
 # construction (exact one-point-per-stratum tiling); the full P/I/H x particle-class matrix was
 # trimmed to these two representatives.
 STRATUM_RECOVERY_CASES = [
-    ("fermion-H", lambda: _fermion_hetero_particle(spread=0.6, Ns=20), "eta", _z_of),
-    ("equi-fermion-massive-P", lambda: _equi_particle(0.5, False, 0.1, Ns=20), "eta", _z_of_equi),
+    ("fermion-H", lambda: _fermion_hetero_particle(spread=0.6, Ns=20), _z_of),
+    ("equi-fermion-massive-P", lambda: _equi_particle(0.5, False, 0.1, Ns=20), _z_of_equi),
 ]
 
 
 @pytest.mark.parametrize(
-    "name,factory,measure,z_of", STRATUM_RECOVERY_CASES, ids=[c[0] for c in STRATUM_RECOVERY_CASES]
+    "name,factory,z_of", STRATUM_RECOVERY_CASES, ids=[c[0] for c in STRATUM_RECOVERY_CASES]
 )
-def test_weighted_law_stratum_recovery(name, factory, measure, z_of):
+def test_weighted_law_stratum_recovery(name, factory, z_of):
     """Recovering u_i from the solved z_i must give exactly one point per stratum, across
     representative pooled (P) and heterogeneous (H) weighted-law regimes."""
     B = 20
     p = factory()
-    law = p.stratified_law(measure)
+    law = p.stratified_law()
     torch.manual_seed(9)
-    y, _ = sample_stratified(p, 1, measure=measure, tol=1e-9)
+    y, _ = sample_stratified(p, 1, tol=1e-9)
     z = z_of(p, y).reshape(-1)
     zgrid = torch.linspace(
         1e-9, 60.0, 100_000, dtype=torch.float64
@@ -559,8 +566,7 @@ def test_em_particle_stratified_law_is_none():
     p = EMParticle(mass=0.0, is_boson=False, temperature=1.3, dofs=2, n_dist=4, num_quad=16)
     p.set_logx(0.0)
     p.prepare(torch.zeros(3, 0))
-    assert p.stratified_law("eta") is None
-    assert p.stratified_law("number") is None
+    assert p.stratified_law() is None
     y, log_q = sample_stratified(p, 2)
     torch.testing.assert_close(y, p.sample(2)[0])
 
@@ -568,12 +574,12 @@ def test_em_particle_stratified_law_is_none():
 def test_stratified_composes_with_number_measure():
     """Stratified draws compose with the number measure (g_measure='number') -- both the exact
     boson path and the weighted fermion path work."""
-    pb = _particle(mass=0.3)
-    y, log_q = sample_stratified(pb, 16, measure="number")
+    pb = _particle(mass=0.3, g_measure="number")
+    y, log_q = sample_stratified(pb, 16)
     torch.testing.assert_close(log_q, pb.outer_log_prob(y), rtol=1e-9, atol=1e-9)
 
-    pf = _fermion_particle(mass=0.3, Ns=1)
-    y2, log_q2 = sample_stratified(pf, 16, measure="number")
+    pf = _fermion_particle(mass=0.3, Ns=1, g_measure="number")
+    y2, log_q2 = sample_stratified(pf, 16)
     torch.testing.assert_close(log_q2, pf.outer_log_prob(y2), rtol=1e-6, atol=1e-8)
 
 
@@ -635,22 +641,20 @@ def test_nonidentical_rows_take_the_hetero_path():
 # invariance, and the bracketed Newton's own bracket/iteration-budget/cap-warning guards.
 
 POOLED_LAW_CASES = [
-    ("fermion", lambda: _fermion_particle(mass=0.3, Ns=5), "eta"),
-    ("equi-boson-massive", lambda: _equi_particle(0.5, True, 0.0, Ns=5), "eta"),
-    ("equi-fermion-massive", lambda: _equi_particle(0.5, False, 0.1, Ns=5), "eta"),
-    ("equi-fermion-massless", lambda: _equi_particle(0.0, False, 0.1, Ns=5), "number"),
+    ("fermion", lambda: _fermion_particle(mass=0.3, Ns=5)),
+    ("equi-boson-massive", lambda: _equi_particle(0.5, True, 0.0, Ns=5)),
+    ("equi-fermion-massive", lambda: _equi_particle(0.5, False, 0.1, Ns=5)),
+    ("equi-fermion-massless", lambda: _equi_particle(0.0, False, 0.1, Ns=5, g_measure="number")),
 ]
 
 
-@pytest.mark.parametrize(
-    "name,factory,measure", POOLED_LAW_CASES, ids=[c[0] for c in POOLED_LAW_CASES]
-)
-def test_weighted_law_pools_to_r1_on_direct_params(name, factory, measure):
+@pytest.mark.parametrize("name,factory", POOLED_LAW_CASES, ids=[c[0] for c in POOLED_LAW_CASES])
+def test_weighted_law_pools_to_r1_on_direct_params(name, factory):
     """P regime structural check: a direct-params particle (num_rho==0) with identical rows emits
     a table with ONE row (R==1) and n_rows==Ns -- every correctness check above is agnostic to
     whether the table happens to be pooled, so this is the only guard on pooling itself."""
     p = factory()
-    law = p.stratified_law(measure)
+    law = p.stratified_law()
     assert law.weight_fn is not None, f"{name} expected a weighted law"
     assert law.log_weights.shape[0] == 1, (name, law.log_weights.shape)
     assert law.n_rows == 5
@@ -662,7 +666,7 @@ def test_equi_massless_boson_stratum_recovery():
     the solved z_i must still give exactly one point per stratum."""
     B = 40
     p = _equi_particle(0.0, True, 0.0, Ns=B)
-    law = p.stratified_law("eta")
+    law = p.stratified_law()
     assert law.weight_fn is None
     assert law.log_weights.shape[0] == 1  # pooled, same as the weighted P cases
     torch.manual_seed(11)
@@ -684,32 +688,32 @@ def test_weighted_fermion_mlp_net_never_pools():
     identical rows -- pooling is gated on particle STRUCTURE (num_rho==0, not force_mlp), never
     on whether rows happen to coincide."""
     p = _fermion_hetero_particle(spread=0.0, Ns=6)
-    law = p.stratified_law("eta")
+    law = p.stratified_law()
     assert law.log_weights.shape[0] == 6
     assert law.n_rows == 6
 
 
 @pytest.mark.parametrize(
-    "name,factory,measure",
+    "name,factory",
     [
-        ("fermion", lambda: _fermion_particle(mass=0.3, Ns=7), "eta"),
-        ("equi-boson-massive", lambda: _equi_particle(0.5, True, 0.0, Ns=7), "eta"),
-        ("equi-fermion-massive", lambda: _equi_particle(0.5, False, 0.1, Ns=7), "eta"),
+        ("fermion", lambda: _fermion_particle(mass=0.3, Ns=7)),
+        ("equi-boson-massive", lambda: _equi_particle(0.5, True, 0.0, Ns=7)),
+        ("equi-fermion-massive", lambda: _equi_particle(0.5, False, 0.1, Ns=7)),
     ],
     ids=["fermion", "equi-boson-massive", "equi-fermion-massive"],
 )
-def test_weighted_law_pooled_byte_equal_to_hand_expanded(name, factory, measure):
+def test_weighted_law_pooled_byte_equal_to_hand_expanded(name, factory):
     """Pooled-emitted (R=1) and forced per-row (R=Ns) draws of the SAME law are BIT-IDENTICAL
     under the same seed -- the pooled table is the per-row table collapsed to one row, not an
     approximation. The RNG stream depends only on B=Ns*nsamples, and every element's Newton solve
     is independent of how rows are grouped, so pooling changes only cost, never the drawn points."""
     p = factory()
-    law = p.stratified_law(measure)
+    law = p.stratified_law()
     assert law.log_weights.shape[0] == 1, f"{name}: expected P regime (pooled)"
 
     torch.manual_seed(55)
-    y_pooled, lq_pooled = sample_stratified(p, 3, measure=measure)
-    y_expanded, lq_expanded = _unpooled_sample(p, 3, measure=measure)
+    y_pooled, lq_pooled = sample_stratified(p, 3)
+    y_expanded, lq_expanded = _unpooled_sample(p, 3)
 
     assert torch.equal(y_pooled, y_expanded)
     assert torch.equal(lq_pooled, lq_expanded)
@@ -720,7 +724,7 @@ def test_weighted_law_tol_and_ntab_invariance():
     tightening tol or the table resolution changes the iteration path but not the converged
     point beyond the stated floor (well under 1e-6 mass units)."""
     p = _fermion_particle(mass=0.3, Ns=50)
-    law = p.stratified_law("eta")
+    law = p.stratified_law()
     torch.manual_seed(3)
     u = torch.rand(1, 50).clamp(1e-9, 1 - 1e-9)
 
@@ -771,7 +775,7 @@ def test_weighted_newton_iteration_budget_at_production_shape():
     excludes the tail-anchor mixture_icdf solves in _row_quantile_nodes, which use plain
     gammainc/gammaincc (no GL16)."""
     p = _fermion_particle(mass=0.3, Ns=256)
-    law = p.stratified_law("eta")
+    law = p.stratified_law()
     torch.manual_seed(1)
     u = torch.rand(1, 256)
 
@@ -791,16 +795,7 @@ def test_weighted_cap_warning_still_fires_with_small_iters():
     -- the bracketed Newton (which usually converges faster) must not silently mask
     under-convergence."""
     p = _fermion_particle(mass=0.3, Ns=1)
-    law = p.stratified_law("eta")
+    law = p.stratified_law()
     u = torch.rand(1, 200).clamp(1e-9, 1 - 1e-9)
     with pytest.warns(UserWarning, match="iteration cap"):
         _sample_weighted(law, u, N_tab=64, iters=1, tol=1e-13)
-
-
-def test_measure_powers_mirror_the_particle_table():
-    """_MEASURE_POWERS is duplicated (not imported) to keep particle.py <-> stratified.py acyclic;
-    this is the check the duplication comment promises."""
-    from beans.particle import G_MEASURE_POWERS
-    from beans.stratified import _MEASURE_POWERS
-
-    assert _MEASURE_POWERS == dict(G_MEASURE_POWERS)

@@ -33,7 +33,6 @@ def _learned(mass, is_boson, temperature=1.3, n_dist=10, seed=0, **kw):
         is_boson=is_boson,
         temperature=temperature,
         dofs=1,
-        unit_map="exp",
         generator_kwargs=dict(n_dist=n_dist, **GEN),
         **kw,
     )

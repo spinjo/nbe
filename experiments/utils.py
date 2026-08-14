@@ -151,16 +151,15 @@ def build_stepper(
         div_fres=cfg.picard.div_fres,
         use_patankar=cfg.picard.use_patankar,
         weight_rel_floor=c.weight_rel_floor,
-        pin_number=cfg.training.pin_number,
-        pin_energy=cfg.training.pin_energy,
-        debias_pin=cfg.training.debias_pin,
-        moment_iters=cfg.training.moment_iters,
-        moment_tol=cfg.training.moment_tol,
-        moment_cfl=cfg.training.moment_cfl,
-        moment_rcond=cfg.training.moment_rcond,
-        moment_on_noop=cfg.training.moment_on_noop,
-        moment_on_exit=cfg.picard.moment_on_exit,
-        moment_rho_order=cfg.training.moment_rho_order,
+        pins=dict(  # beans.natgrad.pins.Pins' keyword-only knobs
+            number=cfg.training.pin_number,
+            energy=cfg.training.pin_energy,
+            iters=cfg.training.pin_iters,
+            tol=cfg.training.pin_tol,
+            cfl=cfg.training.pin_cfl,
+            rcond=cfg.training.pin_rcond,
+            on_exit=cfg.picard.pin_on_exit,
+        ),
         rho_sampler=rho_sampler,
         stratified=cfg.training.stratified,
         tol=tol,
@@ -233,10 +232,10 @@ def madnis_pretrain(stepper, bath, cfg, *, logx0, rho0):
             "collision.madnis.training.mode (NOT the top-level training.mode), and check the bath "
             "actually builds collision processes"
         )
-    saved_samples = [t.train_samples for t in trainers]
-    if pre.train_samples is not None:
+    saved_fractions = [t.train_fraction for t in trainers]
+    if pre.train_fraction is not None:
         for t in trainers:
-            t.train_samples = pre.train_samples
+            t.train_fraction = pre.train_fraction
 
     ys_fixed = [stepper._draw_outer(p, 1).reshape(-1).detach() for p in stepper.particles]
     std_before = _madnis_collision_std(bath, stepper, ys_fixed, int(pre.nsamples))
@@ -281,8 +280,8 @@ def madnis_pretrain(stepper, bath, cfg, *, logx0, rho0):
                 LOGGER.info(f"  madnis pretrain plateaued after {used} iterations")
                 break
     finally:
-        for t, n in zip(trainers, saved_samples, strict=True):
-            t.train_samples = n
+        for t, f in zip(trainers, saved_fractions, strict=True):
+            t.train_fraction = f
 
     prepare(rho_ref)
     std_after = _madnis_collision_std(bath, stepper, ys_fixed, int(pre.nsamples))
@@ -608,14 +607,14 @@ def report_floor_commits(cfg, committed, floor_commits):
     if not committed or floor_commits / committed <= 0.5:
         return
     ev = cfg.evolution
-    pinned = False
+    at_floor = False
     if ev.step_control == "pi":
         floor = ev.dlogx_min if ev.pi.dlogx_floor is None else float(ev.pi.dlogx_floor)
-        pinned = float(ev.dlogx) <= float(floor) * (1 + 1e-9)
+        at_floor = float(ev.dlogx) <= float(floor) * (1 + 1e-9)
     head = (
         f"{floor_commits}/{committed} committed steps were FLOOR-COMMITs (accepted despite err>tol)"
     )
-    if pinned:
+    if at_floor:
         LOGGER.info(
             f"{head}: dlogx starts at the {float(floor):g} step floor, so the controller has no "
             "shrink room -- expected for this config, not a tolerance relaxation."

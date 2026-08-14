@@ -72,7 +72,7 @@ def test_kappa_affine_identity_boson():
 
     # perturb ONLY the observed leg A (uniform logit shift = mu direction); re-prepare, re-seed so the
     # inner-MC samples (B's momenta + madspace) are bit-identical -- the sole change is f1.
-    pA.apply_eta_log_shift(1e-3)
+    pA.shift_corr(1e-3)
     pA.prepare(rho)
     g1 = pA.fit_quantity(rho, y1).reshape(-1).detach()
 

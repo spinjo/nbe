@@ -141,7 +141,7 @@ def test_degenerate_learned_fermion_sample_warns():
     torch.set_default_dtype(torch.float64)
     p = _mlp_particle(is_boson=False, num_rho=0, mass=0.2, seed=7)
     p.prepare(torch.zeros(1, 0))
-    p.apply_eta_log_shift(15.0)  # force a huge eta scale -> f_bare >> 1 -> tiny acceptance norm
+    p.shift_corr(15.0)  # force a huge eta scale -> f_bare >> 1 -> tiny acceptance norm
     p.prepare(torch.zeros(1, 0))
     assert float(p.norm.detach().min()) < 1.0 / (p.pauli_oversample * 200)
     # the warning precedes the documented rejection-sampling exhaustion it exists to pre-explain

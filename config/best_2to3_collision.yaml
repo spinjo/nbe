@@ -12,6 +12,11 @@ defaults:
 evolution:
  t_max: 0.0    # skip the march: run_march degrades to a no-op when t_max<=t0 (experiments/utils.py)
 
+collision:
+ madnis:
+  enabled: false   # as in best_2to2_collision: t_max=0 skips madnis_pretrain, so the inherited
+                   # enabled: true would benchmark an untrained flow
+
 evaluation:
  nsamples_collision: [1000, 10000, 1000000]   # MC budgets; 1e6 is the one BEST's own run is set to
  collision_npz_dir: paper   # paper/beans_collision_2to3_*.npz, overwritten on every run

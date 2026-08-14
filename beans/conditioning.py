@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 
 
@@ -134,6 +136,13 @@ class ProductRho:
     def num_rho(self) -> int:
         return len(self.axes)
 
+    @property
+    def support(self) -> int:
+        """Product of the axis supports, or 0 if ANY enabled axis is continuous -- one continuous
+        column makes every drawn row unique, so the product is not a stratification."""
+        live = [a for a in self.axes if a.enabled]
+        return math.prod(a.support for a in live) if live and all(a.support for a in live) else 0
+
     def sample(self, n, *, device=None, dtype=None):
         return torch.cat([a.sample(n, device=device, dtype=dtype) for a in self.axes], dim=-1)
 
@@ -158,36 +167,23 @@ class ProductRho:
         return torch.stack([m.reshape(-1) for m in mesh], dim=-1)
 
 
-def _legendre_cols(x, order: int):
-    # normalized P~_k(x) = sqrt(2k+1)*P_k(x) column list, k = 0..order-1
-    cols = [torch.ones_like(x)]
-    if order > 1:
-        cols.append(x.clone())
-    for k in range(1, order - 1):  # (k+1) P_{k+1} = (2k+1) x P_k - k P_{k-1}
-        cols.append(((2 * k + 1) * x * cols[k] - k * cols[k - 1]) / (k + 1))
-    return [c * float(2 * k + 1) ** 0.5 for k, c in enumerate(cols)]
+def rho_groups(rho, min_rows=2.0):
+    """(inverse indices (Ns,), n_groups) of a batch's rho strata -- rows sharing a control point
+    EXACTLY on every rho column -- or None when there is nothing to resolve.
 
+    None means "one global group": no rho channel, a single unique point, or fewer than `min_rows`
+    rows per point on average -- which is what a CONTINUOUS prior gives, since every row is then its
+    own stratum. Pass `min_rows=1` to accept those one-row strata anyway (the nu->EM flux does, and
+    warns instead, because its own floor is higher and it wants to say so).
 
-def legendre_features(rho, order):
-    """(Ns, K) normalized Legendre features, K = order (one channel) or prod(orders) (a per-axis
-    sequence -> the tensor-product basis, axis 0's index varying slowest; column 0 == 1 exactly).
-
-    Orthonormal under rho ~ U(-1, 1) per axis, so rows built from different k carry comparable
-    scale and the moment Gram stays conditioned. An int order REQUIRES a single rho channel --
-    silently projecting only column 0 of a wider rho was a measured bias trap. Precondition
-    |rho| <= 1, which every producer (LogUniformRho/UniformRho sample/grid) satisfies -- outside it
-    the recurrence grows fast (P~_7(1.5) ~ 40) and the orthonormality is gone. Not asserted: this
-    runs inside vmap, where a value check breaks the trace."""
-    orders = [order] if isinstance(order, int) else [int(k) for k in order]
-    assert all(k >= 1 for k in orders), "legendre orders must be >= 1"
-    if orders == [1]:
-        return torch.ones(rho.shape[0], 1, device=rho.device, dtype=rho.dtype)
-    assert rho.shape[1] == len(orders), (
-        f"legendre order {order} expects {len(orders)} rho channel(s), got {rho.shape[1]}: pass "
-        "one order per channel"
-    )
-    out = torch.stack(_legendre_cols(rho[:, 0], orders[0]), dim=1)
-    for i, k in enumerate(orders[1:], start=1):
-        cols = torch.stack(_legendre_cols(rho[:, i], k), dim=1)
-        out = (out.unsqueeze(-1) * cols.unsqueeze(1)).reshape(rho.shape[0], -1)
-    return out
+    This is the discrete-support counterpart of a global polynomial basis in rho, and replaces one:
+    a Legendre projection of a per-control-point quantity was measured biased by truncation, at
+    every order that was affordable, while rows that sit exactly AT the control points carry no
+    truncation error at all."""
+    if rho is None or rho.ndim != 2 or rho.shape[-1] == 0:
+        return None
+    vals, inv = torch.unique(rho, dim=0, return_inverse=True)
+    n_groups = int(vals.shape[0])
+    if n_groups <= 1 or rho.shape[0] < min_rows * n_groups:
+        return None
+    return inv.reshape(-1), n_groups

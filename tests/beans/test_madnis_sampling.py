@@ -5,6 +5,8 @@ covered by the existing test_collision_step_term.py exact-equality tests (they r
 branch), so here we only assert the off-path builds no flow.
 """
 
+import math
+
 import pytest
 import torch
 from omegaconf import OmegaConf
@@ -13,8 +15,6 @@ import beans.bath as bath_mod
 from beans.bath import Bath, CollisionTerm
 from beans.natgrad.flow_condition import FlowCondition, automatic_names, forced_conditions
 from beans.particle import EquilibriumParticle, LearnedParticle
-
-UNIT_MAPS = ["exp", "scaled_exp", "weibull"]
 
 GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
 # full config (as the bath receives from cfg.collision.madnis); training.mode=None -> no FlowTrainer
@@ -28,7 +28,7 @@ MADNIS_CFG = OmegaConf.create(
         training=dict(
             mode=None,
             lr=1e-3,
-            train_samples=512,
+            train_fraction=0.01,
             init_seed=None,
             march_updates=True,
             line_search=True,
@@ -82,14 +82,13 @@ class _MadnisMockBath(Bath):
         self.process_list_by_particle = {0: procs}
 
 
-def _learned_particle(mass=0.0, is_boson=True, n_dist=8, unit_map="exp"):
+def _learned_particle(mass=0.0, is_boson=True, n_dist=8):
     return LearnedParticle(
         num_rho=0,
         mass=mass,
         is_boson=is_boson,
         temperature=1.0,
         dofs=1,
-        unit_map=unit_map,
         generator_kwargs=dict(n_dist=n_dist, **GEN_KWARGS),
     )
 
@@ -116,28 +115,25 @@ def _check_transform(particle, ns=6):
     torch.testing.assert_close(ld_to, du.abs().log(), rtol=1e-4, atol=1e-4)
 
 
-@pytest.mark.parametrize("unit_map", UNIT_MAPS)
-def test_transform_learned_massless_boson(unit_map):
+def test_transform_learned_massless_boson():
     torch.set_default_dtype(torch.float64)
-    _check_transform(_learned_particle(mass=0.0, is_boson=True, unit_map=unit_map))
+    _check_transform(_learned_particle(mass=0.0, is_boson=True))
 
 
-@pytest.mark.parametrize("unit_map", UNIT_MAPS)
-def test_transform_learned_massive_fermion(unit_map):
+def test_transform_learned_massive_fermion():
     torch.set_default_dtype(torch.float64)
-    _check_transform(_learned_particle(mass=1.3, is_boson=False, unit_map=unit_map))
+    _check_transform(_learned_particle(mass=1.3, is_boson=False))
 
 
 def test_transform_equilibrium_massive():
-    # EquilibriumParticle stays pinned to "exp" in v1
+    # an equilibrium species has no mixture to fit the scale to, so it keeps the reference b = 1
     torch.set_default_dtype(torch.float64)
     _check_transform(EquilibriumParticle(mass=1.0, is_boson=False, temperature=1.0, dofs=1))
 
 
-@pytest.mark.parametrize("unit_map", UNIT_MAPS)
-def test_transform_clamps_extremes(unit_map):
+def test_transform_clamps_extremes():
     torch.set_default_dtype(torch.float64)
-    p = _learned_particle(mass=0.0, unit_map=unit_map)
+    p = _learned_particle(mass=0.0)
     p.prepare(torch.zeros(1, 0))
     y = torch.tensor([[1e-12, 1e3]])
     u, ld_to = p.map_to_unit(y)
@@ -148,11 +144,11 @@ def test_transform_clamps_extremes(unit_map):
 
 
 def test_dynamic_map_params_track_a_mixture_tilt():
-    # a rate-channel tilt changes E[z] -> scaled_exp's b = 1/E[z] must track it
+    # a rate-channel tilt changes E[z] -> the map scale b = 1/E[z] must track it
     torch.set_default_dtype(torch.float64)
-    p = _learned_particle(mass=0.0, is_boson=True, unit_map="scaled_exp")
+    p = _learned_particle(mass=0.0, is_boson=True)
     p.prepare(torch.zeros(4, 0))
-    (b_before,) = p._unit_map_params
+    b_before = p.unit_map_scale
     gen = p.generator.generator
     with torch.no_grad():  # raise every rate -> shrinks E[z] -> raises b=1/E[z]
         gp = p.net.generator_params
@@ -160,24 +156,16 @@ def test_dynamic_map_params_track_a_mixture_tilt():
         raw[..., 1] += 0.5
         gp.copy_(raw.reshape(gp.shape))
     p.prepare(torch.zeros(4, 0))
-    (b_after,) = p._unit_map_params
-    assert (b_after > b_before).all()
+    assert (p.unit_map_scale > b_before).all()
 
 
-def test_unit_map_rejects_unknown_kind():
-    with pytest.raises(AssertionError):
-        _learned_particle(unit_map="not_a_map")
-
-
-def test_equilibrium_particle_rejects_dynamic_map():
-    # EquilibriumParticle.prepare() never populates _unit_map_params (v1 pin to "exp") -> a dynamic
-    # kind must fail loudly at map time, not silently fall back
+def test_equilibrium_particle_keeps_the_reference_scale():
+    # no Gamma mixture -> no moment to fit b to; prepare() must leave the reference b = 1 rather
+    # than a stale scale from another species
     torch.set_default_dtype(torch.float64)
-    p = EquilibriumParticle(mass=1.0, is_boson=False, temperature=1.0, dofs=1, unit_map="weibull")
+    p = EquilibriumParticle(mass=1.0, is_boson=False, temperature=1.0, dofs=1)
     p.prepare(torch.zeros(4, 0))
-    y = torch.tensor([[1.0, 2.0]])
-    with pytest.raises(RuntimeError):
-        p.map_to_unit(y)
+    torch.testing.assert_close(p.unit_map_scale, torch.ones(1))
 
 
 # --------------------------------------------------------------------------- wiring / off-path
@@ -209,9 +197,9 @@ def test_disabled_flag_is_off():
 # --------------------------------------------------------------------------- unbiasedness
 
 
-def _unbiased(idxs_in, idxs_out, unit_map="exp"):
+def _unbiased(idxs_in, idxs_out):
     torch.set_default_dtype(torch.float64)
-    p = _learned_particle(mass=1.0, is_boson=True, unit_map=unit_map)
+    p = _learned_particle(mass=1.0, is_boson=True)
     p.prepare(torch.zeros(6, 0))
     torch.manual_seed(0)
     y1, _ = p.sample(1)
@@ -360,16 +348,16 @@ def test_score_matches_log_q_sample():
     assert torch.isfinite(score.exp()).all() and (score.exp() > 0).all()
 
 
-def test_exp_unit_map_truncates_far_tail():
-    """unit_map="exp" is u = 1-exp(-z), so every z past -log(eps) ~ 36 collapses onto the same u: the
-    y <-> u round trip loses the value entirely there, whatever the distribution. Any consumer that
-    re-derives y from u (the MadNIS score) then disagrees with what was sampled, which is why that test
-    runs on the maps that scale z by the mixture's own width. Those have ceilings too, just further out
-    and distribution-dependent -- this pins the fixed one."""
+def test_unit_map_truncates_the_far_tail_at_its_own_scale():
+    """u = 1-exp(-b*z) clamps at 1-eps, so every z past -log(eps)/b ~ 36/b collapses onto the same u
+    and the y <-> u round trip loses the value there. A [0,1] spline cannot undo that: the base map
+    alone owns the tail exponent. The ceiling MOVES with the fitted scale, which is the whole content
+    of the knob -- so probe it relative to b, not at a fixed z."""
     torch.set_default_dtype(torch.float64)
-    p = _learned_particle(mass=1.0, is_boson=True, unit_map="exp")
+    p = _learned_particle(mass=1.0, is_boson=True)
     p.prepare(torch.zeros(1, 0))
-    for z, lossy in ((10.0, False), (40.0, True)):  # z = kinetic energy / T
+    z_cut = -math.log(torch.finfo(torch.float64).eps) / float(p.unit_map_scale)
+    for z, lossy in ((0.3 * z_cut, False), (1.2 * z_cut, True)):  # z = kinetic energy / T
         y = torch.tensor([[z * (z + 2.0)]]).sqrt()
         u, _ = p.map_to_unit(y)
         y_back, _ = p.map_from_unit(u)

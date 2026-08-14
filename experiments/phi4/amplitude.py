@@ -117,8 +117,8 @@ def B0_MSbar(P2, ma, mb, mu2, eps=1e-50):
 
 
 def master_cut1_signed(particle_a, particle_b, Pabs, P0, guard=1e-6, eps=1e-50, cfg_NLO=None):
-    # The matter cut is INT dk (k/omega) f_a(k) L(k) / (16 pi^2 |P|), but the loop integrators below
-    # return a NORMALIZED expectation E_q[.] over the bare generator measure
+    # The matter cut is INT dk (k/omega) f_a(k) L(k) / (16 pi^2 |P|), but the loop integral below
+    # returns a NORMALIZED expectation E_q[.] over the bare generator measure
     # q = dofs*k^2*f/(4 pi^2 omega eta). Substituting, INT dk (k/omega) f L = (4 pi^2 eta/dofs) E_q[L/k],
     # so the integrand carries L/k and the prefactor carries eta/(4*dofs*|P|). eta is the particle's
     # own occupation scale: for the bosons phi4 ships get_eta_density() IS the bare eta the measure
@@ -175,43 +175,21 @@ def master_cut1_signed(particle_a, particle_b, Pabs, P0, guard=1e-6, eps=1e-50, 
         result = torch.where(small_P, torch.zeros_like(result), result)
         return result
 
-    def cut_points():
-        """|roots| of N(k) = C2 k^2 + C1 k + C0 in k > 0 -- the two-particle cut, where log|N/D| has
-        its branch points and the imaginary part steps. D(k) = N(-k), so D contributes no further
-        points. Below threshold the discriminant is negative and both collapse to 0 (no split)."""
-        C2, C1, C0 = -4 * P2, 4 * alpha * Pabs, alpha**2 - 4 * P0**2 * ma**2
-        disc = C1**2 - 4 * C0 * C2
-        sqrt_disc = disc.clamp(min=0.0).sqrt()
-        quad = torch.where(C2.abs() > eps, 2 * C2, torch.ones_like(C2))
-        linear = -C0 / torch.where(C1.abs() > eps, C1, torch.ones_like(C1))  # C2 -> 0: one root
-        degenerate = C2.abs() <= guard * C1.abs()
-        roots = [
-            torch.where(degenerate, linear, (-C1 + sign * sqrt_disc) / quad) for sign in (1, -1)
-        ]
-        return torch.cat([torch.where(disc > 0, r.abs(), torch.zeros_like(r)) for r in roots], -1)
+    # MC over the loop momentum: log|N/D| branches and the theta steps sit at the two-particle cut,
+    # which no fixed quadrature grid resolves. The amplitude enters the collision integrand linearly,
+    # so the plain mean is unbiased at any mc_samples.
+    cfg_NLO = OmegaConf.create(cfg_NLO or {"mc_samples": 32})
+    mc_samples = cfg_NLO.mc_samples
+    num_samples = mc_samples * int(math.prod(P0.shape[1:-1]))
+    # the BARE generator measure, not particle.sample(), whose fermion branch applies a Pauli
+    # rejection and so draws from a different density
+    state = particle_a._state
+    samples = particle_a.generator.sample(state.gen_params, state.mass_T, num_samples)
+    samples = samples.reshape(*P0.shape[:-1], mc_samples)
 
-    cfg_NLO = OmegaConf.create(cfg_NLO or {"strategy": "laggauss", "num_quad": 32, "mc_samples": 1})
-    strategy = cfg_NLO.strategy
-    if strategy == "laggauss":  # the deterministic branch; Gauss-Legendre panels split at the cut
-        breaks = cut_points()
-        num_quad = cfg_NLO.num_quad
-        integral_real = particle_a.loop_moment_panels(integrand_real, breaks, num_quad)
-        integral_imaginary = particle_a.loop_moment_panels(integrand_imaginary, breaks, num_quad)
-    elif strategy == "mc":
-        mc_samples = cfg_NLO.mc_samples
-        num_samples = mc_samples * int(math.prod(P0.shape[1:-1]))
-        # the BARE generator measure loop_moment integrates against, not particle.sample(), whose
-        # fermion branch applies a Pauli rejection and so draws from a different density
-        state = particle_a._state
-        samples = particle_a.generator.sample(state.gen_params, state.mass_T, num_samples)
-        samples = samples.reshape(*P0.shape[:-1], mc_samples)
-
-        # plain MC estimate of the same E_q[integrand]: the draw already carries q, so do NOT
-        # divide by the proposal density
-        integral_real = integrand_real(samples).mean(dim=-1)
-        integral_imaginary = integrand_imaginary(samples).mean(dim=-1)
-    else:
-        raise ValueError(f"Unknown loop integration strategy: {strategy}")
+    # the draw already carries q, so do NOT divide by the proposal density
+    integral_real = integrand_real(samples).mean(dim=-1)
+    integral_imaginary = integrand_imaginary(samples).mean(dim=-1)
 
     real = prefactor * integral_real
     imaginary = prefactor * integral_imaginary
@@ -220,9 +198,7 @@ def master_cut1_signed(particle_a, particle_b, Pabs, P0, guard=1e-6, eps=1e-50, 
 
 def master_cut1(particle_a, particle_b, *args, **kwargs):
     real_1, imaginary_1 = master_cut1_signed(particle_a, particle_b, *args, **kwargs)
-    if (
-        particle_a is particle_b
-    ):  # the two orderings are the same quadrature (every self-energy leg)
+    if particle_a is particle_b:  # the two orderings are the same integral (every self-energy leg)
         return 2 * real_1, 2 * imaginary_1
     real_2, imaginary_2 = master_cut1_signed(particle_b, particle_a, *args, **kwargs)
     return real_1 + real_2, imaginary_1 + imaginary_2

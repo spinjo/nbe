@@ -23,7 +23,7 @@ from beans.natgrad import (
     NaturalGradientOptimizer,
     TruncatedSVDSolver,
 )
-from beans.particle import G_MEASURE_POWERS, LearnedParticle
+from beans.particle import LearnedParticle
 
 # True to debug autograd issues (slow)
 torch.autograd.set_detect_anomaly(False)
@@ -152,14 +152,8 @@ class BaseExperiment:
         sampled). It is a training-metric choice, not a species property -- physics is p-invariant --
         so every MARCHED species must share the one value, including species an experiment builds in
         Python outside self.particles (hydra injection would reach only the configured ones)."""
-        g_measure = self.cfg.training.g_measure
-        if g_measure not in G_MEASURE_POWERS:
-            raise ValueError(
-                f"training.g_measure must be one of {tuple(G_MEASURE_POWERS)}, got {g_measure!r}"
-            )
         for particle in particles:
-            particle.g_measure = g_measure
-            particle.g_power = G_MEASURE_POWERS[g_measure]
+            particle.g_measure = self.cfg.training.g_measure  # setter validates; g_power derives
         return particles
 
     def _init(self):

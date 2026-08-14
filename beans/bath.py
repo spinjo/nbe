@@ -19,6 +19,7 @@ from beans.natgrad import FlowTrainer
 from beans.natgrad.flow_condition import FlowCondition, automatic_names
 from beans.natgrad.flow_mirror import FlowMirror
 from beans.natgrad.flow_trainer import ArmedStash, TrainStash
+from beans.particle import g_tilt
 
 # unique per-flow prefix (two Flows sharing a prefix in one Context is a ValueError)
 _madnis_flow_counter = itertools.count()
@@ -217,7 +218,7 @@ class Bath:
 
     def madnis_trainers(self, device):
         """Active FlowTrainers, building the flows if this is the first touch. The pretrain phase
-        needs them BEFORE its first collision call (train_samples override)."""
+        needs them BEFORE its first collision call (train_fraction override)."""
         self._ensure_madnis(device)
         if self.madnis_cfg is None:
             return []
@@ -325,14 +326,10 @@ class Bath:
             kappa_over_h = self._reduce_kappa(torch.stack(kappas).mean(dim=0))
 
         y2 = y1.squeeze(-1) ** 2
-        # g_p-weight y^2*E1^(p-1): p=1 (default) is the byte-identical y^2-only fast path; p=0/2 fold
-        # in the particle's own g_power (see AbstractParticle.g_weight).
+        # g_p-weight y^2*E1^(p-1) in the particle's own g_power (AbstractParticle.g_weight, with the
+        # E this draw already carries); p=1 (default) is the byte-identical y^2-only fast path.
         g_power = self.particles[ip].g_power
-        if g_power == 1:
-            weight = y2
-        else:
-            E1_flat = E1.reshape(-1).clamp(min=self.tiny)
-            weight = y2 / E1_flat if g_power == 0 else y2 * E1_flat
+        weight = y2 if g_power == 1 else g_tilt(y2, E1.reshape(-1).clamp(min=self.tiny), g_power)
         # kappa is a rate on f, so (unlike step_term) it carries NO g_p weight -- the weight cancels
         # in d(step_term)/d(g). Clamped >=0: negative (growth) directions fall back to explicit-in-f.
         return CollisionStepTerm(
@@ -701,7 +698,7 @@ class CollisionTerm:
             if not math.isfinite(total) or total <= 0.0:
                 return
             pool_ess = total**2 / (float(c.square().sum()) * c.numel())
-            n_train = min(trainer.train_samples, c.numel())
+            n_train = trainer.train_size(c.numel())
             if trainer.mode == "natgrad":
                 # natgrad's GN solve regresses -c on the per-row scores: it needs rows ~ the flow's
                 # own draw and the c VARIATION across them (a c-resampled batch has c = const, i.e.

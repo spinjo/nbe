@@ -4,8 +4,8 @@ Replaces B iid outer-momentum draws with an equal-mass stratified draw (one jitt
 per 1/B-quantile stratum), which keeps every weighted sum S[h] = sum_i h(y_i)/(B q(y_i))
 unbiased while cutting its variance toward O(1/B^3) for smooth integrands. sample_stratified
 draws each row's law by inverse CDF (safeguarded Newton to CDF residual <= tol) and returns
-(y, log_q) -- log_q is get_log_prob for measure "eta" and outer_log_prob otherwise; the
-O(tol) inversion residual is the only bias.
+(y, log_q) -- log_q is the particle's own outer_log_prob; the O(tol) inversion residual is
+the only bias.
 
 Every outer-draw law is, in z = kin/T space, q(z) = M(z)*w(z)/Z: a Gamma mixture M times an
 optional bounded acceptance weight w in (0,1] (w=None means an exact closed-form CDF; w!=None
@@ -442,30 +442,20 @@ def _sample_weighted(law, u, *, N_tab, iters=40, tol=DEFAULT_TOL):
 # it no higher than a good init needs.
 _WEIGHTED_N_TAB = 64
 
-# measure -> tilt power p (g_p = y^2*E^(p-1)*f); mirrors beans.particle.G_MEASURE_POWERS. Duplicated
-# (not imported) to avoid a particle.py <-> stratified.py circular import -- particle.py already
-# imports StratifiedLaw/rows_identical from this module. test_stratified pins the two dicts equal.
-_MEASURE_POWERS = {"eta": 0, "number": 1, "energy": 2}
-
 
 @torch.no_grad()
-def sample_stratified(particle, nsamples, *, measure="eta", tol=DEFAULT_TOL, return_log_q=True):
-    """Stratified analogue of particle.sample(nsamples) / sample_outer(nsamples, power=p) (measure
-    "eta"/"number"/"energy" -> p=0/1/2) -> (y, log_q), shape (Ns, nsamples); mechanism in the module
-    docstring. return_log_q=False returns (y, None) and skips the density evaluation entirely.
+def sample_stratified(particle, nsamples, *, tol=DEFAULT_TOL, return_log_q=True):
+    """Stratified analogue of particle.sample_outer(nsamples), in the particle's own g_measure ->
+    (y, log_q), shape (Ns, nsamples); mechanism in the module docstring. return_log_q=False returns
+    (y, None) and skips the density evaluation entirely.
 
     An exact-CDF law (w==None) falls back to an iid draw when the particle declares none; a weighted
     one (w!=None) has no fallback, and its table rows are R=1 (pooled) iff the particle sliced its own
     state to row 0 before building weight_fn (law.n_rows), else R=Ns.
     """
-    if measure not in _MEASURE_POWERS:
-        raise ValueError(f"unknown stratified measure {measure!r}")
-    law = particle.stratified_law(measure)
+    law = particle.stratified_law()
     if law is None:  # no stratified law for this species -> iid draw, same (y, log_q|None) contract
-        if measure == "eta":
-            y, log_q = particle.sample(nsamples)
-        else:
-            y, log_q = particle.sample_outer(nsamples, power=_MEASURE_POWERS[measure])
+        y, log_q = particle.sample_outer(nsamples)
         return (y, log_q) if return_log_q else (y, None)
 
     Ns = law.n_rows or law.log_weights.shape[0]
@@ -516,9 +506,4 @@ def sample_stratified(particle, nsamples, *, measure="eta", tol=DEFAULT_TOL, ret
     y = _law_y_from_z(law, z).detach().to(law.log_weights.dtype)
     if not return_log_q:
         return y, None
-    log_q = (
-        particle.get_log_prob(y)
-        if measure == "eta"
-        else particle.outer_log_prob(y, power=_MEASURE_POWERS[measure])
-    )
-    return y, log_q.detach()
+    return y, particle.outer_log_prob(y).detach()

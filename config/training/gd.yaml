@@ -20,14 +20,10 @@ clip_grad_norm: null
 # x-march outer-draw / preconditioner knobs (read by build_stepper); see training/natgrad.yaml for key semantics.
 pin_number: true
 pin_energy: true
-debias_pin: true             # jackknife-debias the energy pin target (see training/natgrad.yaml).
-                             # A march accuracy knob, so it must not depend on the optimizer group.
-moment_iters: 6              # moment-solve knobs; see training/natgrad.yaml for key semantics
-moment_tol: 1.0e-8
-moment_cfl: 1.0
-moment_on_noop: true
-moment_rho_order: 1
-moment_rcond: 1.0e-6
+pin_iters: 6                 # pin-solve knobs; see training/natgrad.yaml for key semantics
+pin_tol: 1.0e-8
+pin_cfl: 1.0
+pin_rcond: 1.0e-6
 stratified: false
 g_measure: number            # fitted/sampled moment g_p = y^2*E^(p-1)*f: eta(p=0)|number(p=1)|energy(p=2);
                              # training-metric choice, physics is p-invariant. See training/natgrad.yaml.

@@ -27,7 +27,7 @@ from tests.beans.test_madnis_sampling import (
 TRAIN_CFG = dict(
     mode="natgrad",
     lr=1.0,
-    train_samples=64,
+    train_fraction=0.25,
     init_seed=None,
     march_updates=True,
     line_search=True,
@@ -175,7 +175,7 @@ def test_train_stash_hat_w_matches_integrand_at_stashed_indices():
     Also pins the DELIVERABLE weighting: each outer row enters with w(y1)/q(y1) (the 2*E1*H factor
     rides in via _train_denom on the step-term path; a direct collision_contribution call has no C/H
     context), normalized globally (not per row) after the scale-free amax normalization."""
-    proc = _flow_proc(mode="natgrad", train_samples=32)
+    proc = _flow_proc(mode="natgrad", train_fraction=1 / 9)
     p = proc.particles[0]
     p.prepare(torch.zeros(6, 0))
     y1, _ = p.sample(1)
@@ -186,7 +186,7 @@ def test_train_stash_hat_w_matches_integrand_at_stashed_indices():
     stash = proc._train_stash
     integrand = proc.results["integrand"]
     n_flat = integrand.numel()
-    n_train = min(proc._flow_trainer.train_samples, n_flat)
+    n_train = proc._flow_trainer.train_size(n_flat)
     idx = torch.randperm(n_flat, generator=torch.Generator().manual_seed(123))[:n_train]
 
     y1_flat = y1.reshape(-1)
@@ -211,7 +211,7 @@ def test_train_stash_gd_resamples_the_minibatch_by_its_loss_weight():
     row selection. Replays the multinomial with the same seeded generator, checks every sampled row
     carries positive c, and that the resampled index frequencies follow c (the law, not just the
     draw)."""
-    proc = _flow_proc(mode="gd", loss="variance", lr=1e-3, train_samples=32)
+    proc = _flow_proc(mode="gd", loss="variance", lr=1e-3, train_fraction=1 / 9)
     p = proc.particles[0]
     p.prepare(torch.zeros(6, 0))
     y1, _ = p.sample(1)
@@ -226,7 +226,7 @@ def test_train_stash_gd_resamples_the_minibatch_by_its_loss_weight():
     weighted = (row_weight.reshape(-1, 1) * integrand).reshape(-1)
     weighted = weighted / weighted.abs().amax().clamp(min=proc.tiny)
     c = weighted.square()  # loss=variance
-    n_train = min(proc._flow_trainer.train_samples, c.numel())
+    n_train = proc._flow_trainer.train_size(c.numel())
     idx = torch.multinomial(
         c, n_train, replacement=True, generator=torch.Generator().manual_seed(123)
     )

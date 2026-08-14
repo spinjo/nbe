@@ -1,9 +1,7 @@
 """EquilibriumParticle pins the y-shape to the equilibrium form, leaving only (T, mu) free (a boson
 with mu>0 diverges the Bose moment series, so construction rejects it). The learnable variant
 exposes the same natural-gradient fit surface as LearnedParticle, so NaturalGradientOptimizer can
-drive it with 1-2 trainable params; these tests cover that surface and the pin hooks."""
-
-import math
+drive it with 1-2 trainable params; these tests cover that surface."""
 
 import pytest
 import torch
@@ -105,42 +103,3 @@ def test_natgrad_recovers_perturbed_T_mu(is_boson):
         p.prepare(rho)
     assert p.net.generator_params[0].item() == pytest.approx(T_raw, abs=1e-6)
     assert p.net.generator_params[1].item() == pytest.approx(mu_raw, abs=1e-6)
-
-
-def test_number_pin_scales_density():
-    """apply_eta_log_shift(delta) scales the number density by exp(delta) (the number pin)."""
-    p = _learnable(is_boson=True)
-    p.set_logx(0.0)
-    rho0 = torch.zeros(1, p.num_rho)
-    p.prepare(rho0)
-    n0 = float(p.get_number_density())
-    p.apply_eta_log_shift(math.log(1.5))
-    p.prepare(rho0)
-    assert float(p.get_number_density()) / n0 == pytest.approx(1.5, rel=1e-9)
-
-
-def test_fermion_number_pin_is_fugacity_shift():
-    """For a fermion, apply_eta_log_shift(delta) is the exact log-fugacity shift: mu -> mu + T*delta
-    on the raw channel, realizing f -> a*f/(1-f+a*f) with a=exp(delta) -- matching the stepper's
-    LearnedParticle number pin, not the boson n->e^delta scaling."""
-    p = _learnable(is_boson=False, mass=0.5)
-    p.set_logx(0.0)
-    rho0 = torch.zeros(1, p.num_rho)
-    with torch.no_grad():
-        p.net.generator_params[0] = 0.1  # log(T/T0) -> T_live != T0
-        p.net.generator_params[1] = 0.3  # mu/T0
-    p.prepare(rho0)
-    y = torch.linspace(0.05, 6.0, 40)
-    f_before = p.get_f(y.unsqueeze(0)).squeeze(0)
-    T_live = float(p.get_temperature())
-    mu_raw0 = float(p.net.generator_params[1])
-
-    delta = 0.4
-    p.apply_eta_log_shift(delta)
-    assert float(p.net.generator_params[1]) == pytest.approx(
-        mu_raw0 + delta * T_live / p.temperature, rel=1e-12
-    )
-    p.prepare(rho0)
-    f_after = p.get_f(y.unsqueeze(0)).squeeze(0)
-    a = math.exp(delta)
-    torch.testing.assert_close(f_after, a * f_before / (1 - f_before + a * f_before))

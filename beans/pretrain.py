@@ -24,13 +24,10 @@ def pretrain_support(particle, batchsize):
     """(y, log_q): outer draw from the prepared particle's own law and the LOG density it was drawn
     from, one sample per prepared control point (ODEStepper._draw_outer / _sampling_density for the
     march). Log, not q: the tail densities underflow, and fisher_rao_weights needs their log anyway."""
-    power = particle.g_power
     nsamples = max(1, batchsize // particle.rho.shape[0])
     # the draw already returns its own log-density; recomputing it costs a second mixture log_prob
     # (plus the Pauli-norm chain for a fermion) over the whole batch, every pretrain step
-    y, lp = (
-        particle.sample(nsamples) if power == 0 else particle.sample_outer(nsamples, power=power)
-    )
+    y, lp = particle.sample_outer(nsamples)
     return y.reshape(-1), lp.reshape(-1)
 
 

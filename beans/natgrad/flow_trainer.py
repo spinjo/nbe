@@ -20,6 +20,10 @@ from .solvers import (
 
 _TINY = torch.finfo(torch.float64).tiny  # denominator / degeneracy floor for the scalar meters
 
+# natgrad's cost is quadratic-ish in the batch (a gram solve on n_train x n_train) on top of one
+# vmapped backward sweep PER ROW, so it cannot follow gd up the train_fraction ladder
+_NATGRAD_MAX_TRAIN = 4096
+
 # no 'naive' here: it factorizes Np x Np ~ 10^4 x 10^4 for the flow -- an OOM footgun, never the
 # right regime (see the module docstring)
 _SOLVER_CLASSES = {
@@ -162,7 +166,12 @@ class FlowTrainer:
         self.mode = training_cfg.mode
         if self.mode not in ("gd", "natgrad"):
             raise ValueError(f"madnis training.mode must be gd|natgrad, got {self.mode!r}")
-        self.train_samples = training_cfg.train_samples
+        self.train_fraction = training_cfg.train_fraction
+        if not 0.0 < self.train_fraction <= 1.0:
+            raise ValueError(
+                f"madnis training.train_fraction={self.train_fraction} must be in (0, 1] -- it is "
+                "the share of the (batchsize*nsamples) collision pool each update trains on"
+            )
         self.lr = training_cfg.lr
         if self.mode == "gd" and self.lr > 0.1:
             raise ValueError(
@@ -300,6 +309,23 @@ class FlowTrainer:
         unknown = set(values) - set(cls._DIAG_KEYS)
         assert not unknown, f"unknown FlowTrainer diagnostic key(s): {sorted(unknown)}"
         return {k: values.get(k) for k in cls._DIAG_KEYS}
+
+    def train_size(self, pool):
+        """Rows one update trains on, out of a `pool`-row collision draw.
+
+        Scaling with the pool rather than fixing a row count is what keeps the flow's share of the
+        available information constant across `collision.nsamples`; the useful ceiling is the pool's
+        EFFECTIVE size (its `ess` diagnostic times `pool`), since gd resamples with replacement and
+        only draws duplicates beyond it."""
+        n = min(pool, max(2, int(round(self.train_fraction * pool))))
+        if self.mode == "natgrad" and n > _NATGRAD_MAX_TRAIN:
+            raise ValueError(
+                f"madnis training.train_fraction={self.train_fraction} gives n_train={n} on a "
+                f"{pool}-row pool, past mode='natgrad''s {_NATGRAD_MAX_TRAIN}-row ceiling (its "
+                "solve is n_train x n_train over one backward sweep per row) -- lower the fraction "
+                "or use mode='gd'"
+            )
+        return n
 
     def holdout_size(self, n_train):
         """Val rows held out of a training batch; 0 unless natgrad + line_search."""

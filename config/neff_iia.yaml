@@ -35,8 +35,8 @@ model:
   log_mass_width: 0.0    # >0 amortizes ONE march over m_phi in [m_phi/10^w, m_phi*10^w] (r held
                          # fixed): the EM head gains a rho channel and the neutrino heads an MLP one.
                          # 0 = the per-point march. Do NOT widen this from the CLI here: the head
-                         # sizes and moment_rho_order that go with it live in config/neff_iia_rho.yaml
-                         # (use `-cn neff_iia_rho`); only moment_rho_order is guarded at runtime.
+                         # sizes that go with it live in config/neff_iia_rho.yaml (`-cn neff_iia_rho`);
+                         # the pin rows follow the prior's own support, so they need no companion knob.
  background:
   qed_order: 3       # the paper carries the QED EoS (p_int in its eq. 6b); ~2% of a Run C wall
 

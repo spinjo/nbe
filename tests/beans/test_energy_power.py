@@ -32,7 +32,6 @@ def _learned(mass, is_boson, g_measure="number", temperature=1.3, n_dist=8, seed
         is_boson=is_boson,
         temperature=temperature,
         dofs=1,
-        unit_map="exp",
         g_measure=g_measure,
         generator_kwargs=dict(n_dist=n_dist, **GEN),
         **kw,
@@ -272,21 +271,13 @@ def test_gn_direction_oracle_native_vs_folded_weights():
 
 
 def test_to_number_units_boundary_conversion():
-    from beans.ode.stepper import ODEStepper
-
     p_num = _learned(1.5, True, g_measure="number")
     p_eng = _learned(1.5, True, g_measure="energy")
     p_eng.net.generator_params.data.copy_(p_num.net.generator_params.data)
     y = torch.linspace(0.2, 5.0, 20)
 
-    class _Dummy:  # ODEStepper._to_number_units only needs self.eps
-        eps = 1e-30
-
-    to_number = ODEStepper._to_number_units
     g_num = p_num.fit_quantity(torch.zeros(y.shape[0], 0), y).reshape(-1)
     g_eng = p_eng.fit_quantity(torch.zeros(y.shape[0], 0), y).reshape(-1)
-    converted = to_number(_Dummy(), p_eng, y, g_eng)
-    torch.testing.assert_close(converted, g_num, rtol=1e-9, atol=1e-12)
+    torch.testing.assert_close(p_eng.to_number_units(y, g_eng), g_num, rtol=1e-9, atol=1e-12)
     # p=1 is an exact identity (no multiply at all, not just numerically close)
-    identity = to_number(_Dummy(), p_num, y, g_num)
-    assert identity is g_num
+    assert p_num.to_number_units(y, g_num) is g_num

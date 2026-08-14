@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from beans.conditioning import LogUniformRho, ProductRho, UniformRho, legendre_features
+from beans.conditioning import LogUniformRho, ProductRho, UniformRho, rho_groups
 
 
 @pytest.fixture(autouse=True)
@@ -66,42 +66,6 @@ def test_interior_grid_degenerate_cases_match_the_full_grid():
     """The n<2 and disabled-prior shortcuts are shared, so interior= must not change them."""
     assert LogUniformRho(0.0).grid(5, interior=True).shape == (1, 0)
     assert float(LogUniformRho(1.0).grid(1, interior=True)) == 0.0
-
-
-def test_legendre_order_one_is_exactly_ones():
-    """phi_0 == 1, so moment rows at order 1 are the unweighted single-point rows bit-for-bit."""
-    rho = 2 * torch.rand(128, 1) - 1
-    assert torch.equal(legendre_features(rho, 1), torch.ones(128, 1))
-    assert legendre_features(torch.zeros(5, 0), 1).shape == (5, 1)  # usable without a rho channel
-
-
-def test_legendre_matches_the_closed_form():
-    x = torch.linspace(-1.0, 1.0, 17)
-    phi = legendre_features(x.unsqueeze(-1), 4)
-    expect = torch.stack(
-        [
-            torch.ones_like(x),
-            3**0.5 * x,
-            5**0.5 * (3 * x**2 - 1) / 2,
-            7**0.5 * (5 * x**3 - 3 * x) / 2,
-        ],
-        dim=1,
-    )
-    assert torch.allclose(phi, expect, atol=1e-12)
-
-
-def test_legendre_is_orthonormal_under_the_prior():
-    """Orthonormal under rho ~ U(-1, 1) -- that is what keeps the k x k moment Gram conditioned."""
-    torch.manual_seed(0)
-    rho = 2 * torch.rand(400_000, 1) - 1
-    phi = legendre_features(rho, 5)
-    gram = phi.T @ phi / phi.shape[0]
-    assert torch.allclose(gram, torch.eye(5), atol=1e-2)
-
-
-def test_legendre_needs_a_rho_channel_above_order_one():
-    with pytest.raises(AssertionError):
-        legendre_features(torch.zeros(4, 0), 3)
 
 
 def test_discrete_support_deals_balanced_rows_on_the_eval_grid():
@@ -184,25 +148,34 @@ def test_product_grid_is_the_axis0_major_meshgrid():
     assert torch.equal(prior.grid(3, interior=True), prior.grid([3, 3], interior=[True, True]))
 
 
-def test_legendre_tensor_product_is_the_outer_product_of_the_axes():
+def test_rho_groups_recovers_the_strata_of_a_discrete_prior():
+    """The grouping that replaced the global Legendre basis: rows sharing a control point EXACTLY on
+    every column form one stratum, and the inverse indices address them."""
     torch.manual_seed(0)
-    rho = 2 * torch.rand(64, 2) - 1
-    phi = legendre_features(rho, [3, 2])
-    assert phi.shape == (64, 6)
-    f0 = legendre_features(rho[:, :1], 3)
-    f1 = legendre_features(rho[:, 1:], 2)
-    torch.testing.assert_close(phi, (f0.unsqueeze(-1) * f1.unsqueeze(1)).reshape(64, 6))
-    assert torch.equal(phi[:, 0], torch.ones(64))  # column 0 stays the plain row
-    # orthonormal under the product measure, same property as the 1-D basis
-    big = 2 * torch.rand(400_000, 2) - 1
-    p = legendre_features(big, [3, 2])
-    assert torch.allclose(p.T @ p / p.shape[0], torch.eye(6), atol=1e-2)
+    prior = LogUniformRho(0.5, support=4)
+    rho = prior.sample(40)
+    inv, n_groups = rho_groups(rho)
+    assert n_groups == 4 and inv.shape == (40,)
+    for k in range(n_groups):
+        assert torch.unique(rho[inv == k], dim=0).shape[0] == 1  # one control point per stratum
+    # a product prior strata on the FULL row, so a discrete x continuous product is NOT stratified
+    prod = ProductRho([LogUniformRho(0.5, support=4), UniformRho(2.01, 2.7)])
+    assert rho_groups(prod.sample(40)) is None
+    assert prod.support == 0
+    assert (
+        ProductRho([LogUniformRho(0.5, support=4), UniformRho(2.01, 2.7, support=3)]).support == 12
+    )
 
 
-def test_legendre_int_order_refuses_a_second_rho_channel():
-    """Silently projecting column 0 of a wider rho was a measured bias trap: an int order must only
-    ever see one channel."""
-    with pytest.raises(AssertionError, match="rho channel"):
-        legendre_features(torch.zeros(4, 2), 3)
-    with pytest.raises(AssertionError, match="rho channel"):
-        legendre_features(torch.zeros(4, 1), [3, 2])
+def test_rho_groups_declines_a_continuous_prior_and_an_empty_rho():
+    """min_rows is what separates a stratification from a per-row split: a continuous draw gives one
+    row per point, which is no grouping at all. min_rows=1 accepts it anyway (the flux does, and
+    warns), and a rho-free march has nothing to group."""
+    torch.manual_seed(0)
+    rho = LogUniformRho(0.5).sample(64)
+    assert rho_groups(rho) is None  # default min_rows=2: one row per point is not a stratum
+    inv, n_groups = rho_groups(rho, min_rows=1)
+    assert n_groups == 64 and inv.shape == (64,)
+    assert rho_groups(torch.zeros(8, 0)) is None  # no rho channel
+    assert rho_groups(LogUniformRho(0.5, support=1).sample(8)) is None  # a single point
+    assert rho_groups(None) is None

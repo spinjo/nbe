@@ -215,7 +215,7 @@ def test_factorize_rhs_and_jvp(solver, dense_op):
 )
 def test_apply_pinv_columnwise_on_a_block_rhs(solver, dense_op):
     """apply_pinv((Ns, m)) == the same inverse applied column by column, for every solver: the
-    moment channel binds all its rows in one call, including the m == rank case."""
+    pin channel binds all its rows in one call, including the m == rank case."""
     torch.manual_seed(4)
     J = torch.randn(10, 6)
     solver.factorize(dense_op(J), torch.randn(10))

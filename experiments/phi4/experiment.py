@@ -89,11 +89,8 @@ class Phi4SingleExperiment(BaseExperiment):
         particle.set_logx(self.logx0)
         particle.prepare(self.rho0)
         y = self.val_grid
-        # g_measure units (g_weight == y^2 at p=1) to match the g-weighted equilibrium_g target;
-        # a bare y^2 factor makes the early-stop meter nonsense under g_measure eta/energy.
-        pred = particle.g_weight(y) * particle.get_f(y.unsqueeze(0)).squeeze(0)
         return self._record_validation(
-            step, *self._residual_metrics(pred - particle.equilibrium_g(y))
+            step, *self._residual_metrics(particle.live_g(y) - particle.equilibrium_g(y))
         )
 
     def train(self):

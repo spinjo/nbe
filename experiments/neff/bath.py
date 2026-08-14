@@ -10,10 +10,11 @@ import math
 import torch
 
 from beans.bath import Bath, CollisionStepTerm, CollisionTerm
+from beans.conditioning import rho_groups
 from beans.estimators import ratio_flux
 from beans.kinematics import minkowski_inner
 from beans.logger import LOGGER
-from beans.particle import G_MEASURE_POWERS
+from beans.particle import g_tilt
 from experiments.neff import mixing as mx
 
 _TINY = torch.finfo(torch.float64).tiny
@@ -137,14 +138,13 @@ class NeffBathBase(Bath):
         The flux is a ratio of two y-integrals at fixed rho, so a stratum needs several rows to
         average the y direction over. A continuous prior gives one row per stratum, which estimates
         the ratio of the integrands rather than the ratio of the integrals; `flux_min_rows` warns
-        once when that is what the run is doing."""
+        once when that is what the run is doing (the pin rows, being linear, keep their strata at
+        one row and so use `rho_groups` unguarded)."""
         rho = p.rho
-        if rho is None or rho.shape[-1] == 0:
+        groups = rho_groups(rho, min_rows=1)
+        if groups is None:
             return None
-        vals, inv = torch.unique(rho, dim=0, return_inverse=True)
-        n_groups = vals.shape[0]
-        if n_groups == 1:
-            return None
+        inv, n_groups = groups
         rows = rho.shape[0] / n_groups
         if rows < self.flux_min_rows and not self._flux_rows_warned:
             self._flux_rows_warned = True
@@ -154,11 +154,7 @@ class NeffBathBase(Bath):
                 f"many samples; below {self.flux_min_rows} it is a ratio of integrands, not of "
                 "integrals. Set model.bsm.mass_support to stratify, or raise training.batchsize."
             )
-        return inv.reshape(-1), n_groups
-
-    def _resolve_measure(self, p):
-        # the OUTER measure is the particle's own g_measure (matches the stepper's _draw_outer)
-        return p.g_measure
+        return inv, n_groups
 
     def _nu_flux_of(self, ip, y, step):
         # neutrino energy flow drho_nu/dlogx (+ SE) from the SAME outer samples / step term the neutrino
@@ -167,22 +163,14 @@ class NeffBathBase(Bath):
         p = self.particles[ip]
         y = y.reshape(-1)
         E = p.get_energy(y).reshape(-1)
-        # q must match the resolved outer measure (density the OUTER y were drawn from), else the ratio
-        # picks up a spurious factor of E (get_log_prob is q propto y^2 f/E; under a tilt, q_power propto
-        # y^2 E^(power-1) f = outer_log_prob). Resolved from the particle's own g_measure.
-        power = G_MEASURE_POWERS[self._resolve_measure(p)]
-        q = (
-            (p.get_log_prob(y) if power == 0 else p.outer_log_prob(y, power=power))
-            .reshape(-1)
-            .exp()
-        )
+        # q must match the outer measure (density the OUTER y were drawn from), else the ratio picks up
+        # a spurious factor of E; outer_log_prob is q_p propto y^2 E^(p-1) f in the particle's own
+        # g_measure (p=0 reduces to get_log_prob), matching the stepper's _sampling_density.
+        q = p.outer_log_prob(y).reshape(-1).exp()
         g = y**2 * p.get_f(y).reshape(-1)  # live y^2*f, NUMBER units (the IS integrand for rho)
-        # step is in the particle's NATIVE g_measure units (y^2*E^(power-1)*C/H); boundary-convert to
-        # number units (power=1 fast path: no-op) before pairing it with the number-units g above,
-        # per the pin/telemetry convention in ode/stepper.py.
-        step = step.reshape(-1)
-        if power != 1:
-            step = step * E.clamp(min=self.eps) ** (1 - power)
+        # step is in the particle's NATIVE g_measure units (y^2*E^(p-1)*C/H); boundary-convert to
+        # number units (p=1 fast path: no-op) before pairing it with the number-units g above.
+        step = p.to_number_units(y, step.reshape(-1))
         groups = self._flux_groups(p)
         flux_E, se_frac = self._ratio_flux(E, step / q, g / q, groups)
         if groups is None:
@@ -661,11 +649,9 @@ class NeffMixing(NeffBathBase):
 
         y = y1.squeeze(-1)
         y2 = y**2
-        if p.g_power == 1:
-            weight = y2
-        else:
-            E1_flat = E1.reshape(-1).clamp(min=self.tiny)
-            weight = y2 / E1_flat if p.g_power == 0 else y2 * E1_flat
+        weight = (
+            y2 if p.g_power == 1 else g_tilt(y2, E1.reshape(-1).clamp(min=self.tiny), p.g_power)
+        )
         slots = self.closure.index_of(ip)
         i = self.closure.species_index(ip)
         D = kappa_over_h.clamp(min=0.0)  # (Ns, 9), all nine component dampings

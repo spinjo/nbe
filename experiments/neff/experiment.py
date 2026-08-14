@@ -292,9 +292,7 @@ class NeffNoMixingExperiment(BaseExperiment):
             residuals = []
             for particle in self.particles:
                 particle.prepare(self.gate_rho[i : i + 1])
-                # g_measure units (g_weight == y^2 at p=1) to match the g-weighted equilibrium_g target.
-                pred = particle.g_weight(y) * particle.get_f(y.unsqueeze(0)).squeeze(0)
-                residuals.append(pred - particle.equilibrium_g(y))
+                residuals.append(particle.live_g(y) - particle.equilibrium_g(y))
             metrics = self._residual_metrics(*residuals)
             if worst is None or metrics[0] > worst[0]:
                 worst = metrics
@@ -949,11 +947,7 @@ class NeffNoMixingExperiment(BaseExperiment):
         snaps = {}
         for logx in sel:
             self.trajectory.restore_nearest(logx, self.rho0)
-            snaps[math.exp(logx)] = (
-                # g_measure units (g_weight == y^2 at p=1) so the snapshots share the
-                # equilibrium_g overlay's units under eta/energy.
-                (particle.g_weight(y) * particle.get_f(y.unsqueeze(0)).squeeze(0)).detach().cpu()
-            )
+            snaps[math.exp(logx)] = particle.live_g(y).detach().cpu()
         self.trajectory.restore_nearest(self.logx0, self.rho0)
         eq = particle.equilibrium_g(y).detach().cpu()
         # g_power picks the axis label: g_weight is y^2/E, y^2 or y^2*E under eta/number/energy
@@ -1145,8 +1139,6 @@ class NeffIIAExperiment(NeffNoMixingExperiment):
             )
         else:
             self.rho_prior = mass_prior
-        mro = self.cfg.training.moment_rho_order
-        orders = [int(mro)] if isinstance(mro, int) else [int(k) for k in mro]
         if self.rho_prior.enabled:
             assert bool(b.enabled), "conditioning on m_phi needs model.bsm.enabled"
             assert not bool(self.cfg.model.neutrino_fd), (
@@ -1155,23 +1147,17 @@ class NeffIIAExperiment(NeffNoMixingExperiment):
             )
             for mod in (self.cfg.particles.modules[0], self.cfg.particles.modules[1]):
                 mod.num_rho = self.rho_prior.num_rho
-            # a rho-resolved knob left at 1 does NOT fail, it silently pins every control point
-            # with the prior AVERAGE, and the error is quadratic in the prior width, so a
-            # narrow-prior smoke test will not show it either
-            if len(orders) != self.rho_prior.num_rho or orders[0] <= 1:
-                raise ValueError(
-                    f"training.moment_rho_order={mro} does not match the {self.rho_prior.num_rho} "
-                    "rho channel(s): pass one Legendre order per channel with the mass order > 1 "
-                    "(the shipped values are 4, and [4, 2] with the r axis -- see "
-                    "config/neff_iia_rho.yaml), or set log_mass_width=0"
+            # A CONTINUOUS prior pins every control point with the prior AVERAGE (the pin rows have
+            # no strata to split over) and the error is quadratic in the prior width, so a
+            # narrow-prior smoke test will not show it either. The flux has the same requirement for
+            # a stronger reason (it is a ratio of y-integrals at fixed rho), so this is one warning
+            # for both -- but only a warning: an unstratified conditional arm is a legitimate probe.
+            if not self.rho_prior.support:
+                LOGGER.warning(
+                    "conditional march on a CONTINUOUS rho prior: the pin rows and the nu->EM flux "
+                    "both collapse to the prior average. Set model.bsm.mass_support (and r_support "
+                    "under the 2-D config) to put the rows on control points."
                 )
-        elif math.prod(orders) > 1:
-            # the rho-resolved knob of the conditional config has no channel to resolve over, and
-            # would otherwise fail deep inside the stepper's moment batch
-            raise ValueError(
-                "model.bsm.log_mass_width=0 (no rho channel) but training.moment_rho_order="
-                f"{mro}: set it to 1, or widen the prior"
-            )
         # retarget the EM node the same way the parent retargets it to EMParticle
         e = self.cfg.electron_particle
         with open_dict(e):

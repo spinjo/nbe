@@ -96,9 +96,7 @@ class Phi4NExperiment(BaseExperiment):
             p.set_logx(self.logx0)
             p.prepare(self.rho0)
             y = self.val_grids[ip]
-            # g_measure units (g_weight == y^2 at p=1) to match p.equilibrium_g under eta/energy.
-            pred = p.g_weight(y) * p.get_f(y.unsqueeze(0)).squeeze(0)
-            residuals.append(pred - p.equilibrium_g(y))
+            residuals.append(p.live_g(y) - p.equilibrium_g(y))
         return self._record_validation(step, *self._residual_metrics(*residuals))
 
     def train(self):

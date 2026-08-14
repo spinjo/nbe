@@ -21,17 +21,21 @@ def _sigmoid_target(particle):
 
 @torch.no_grad()
 def warm_start_eta(particle, rho0, batchsize, rho_sampler=None):
-    """One closed-form boson eta-rescale a* = <g,t>/<g,g> (a scale pin like the march's number
-    constraint, ODEStepper._moment_solve), applied before each pretrain attempt to correct corr's
-    initial scale (inits to the mu=0,T=1 BE reference, off by ~10x from the sigmoid IC's
-    normalization). Taken under the same Fisher-Rao inner product the fit itself minimizes; the shift
-    is uniform in rho, so one rescale serves the whole prior (f0 is rho-independent)."""
+    """One closed-form eta rescale a* = <g,t>_w/<g,g>_w, correcting corr's initial scale before the
+    sigmoid pretrain (corr inits to the mu=0,T=1 BE reference, off by ~10x from the sigmoid IC's
+    normalization, so the fit would otherwise start a decade away in scale).
+
+    a* is the exact single-scalar least-squares minimizer under the SAME Fisher-Rao inner product the
+    fit itself minimizes, and the shift is uniform in rho, so one rescale serves the whole prior (f0
+    is rho-independent). Runs once per process before train(), plus once per pretrain retry that
+    reinits (pretrain.reinit_on_retry). Unrelated to the march's pin channel, which needs no
+    reparametrization."""
     rho, y, t, w = pretrain_batch(particle, rho0, batchsize, _sigmoid_target(particle), rho_sampler)
     g = particle.fit_quantity(rho, y).reshape(-1).detach()
     t = t.reshape(-1)
     num, den = float((w * g * t).sum()), float((w * g * g).sum())
     if den > 0.0 and num > 0.0:
-        particle.apply_eta_log_shift(math.log(num / den))
+        particle.shift_corr(math.log(num / den))
 
 
 def sigmoid_pretrain_closure(particles, rho0, batchsize, rho_sampler=None):

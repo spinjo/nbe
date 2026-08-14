@@ -174,7 +174,7 @@ def test_num_rho_positive_still_builds_net():
 
 
 def test_eta_log_shift_scales_fit_quantity_exactly():
-    """apply_eta_log_shift(delta) scales fit_quantity by exactly exp(delta), for both boson and
+    """shift_corr(delta) scales fit_quantity by exactly exp(delta), for both boson and
     fermion -- corr is a uniform logit shift (softmax-invariant on the mixture shape), so it factors
     out of f_bare exactly regardless of which parametrization carries it."""
     torch.set_default_dtype(torch.float64)
@@ -197,7 +197,7 @@ def test_eta_log_shift_scales_fit_quantity_exactly():
         )  # eta_bare*mixture, pre-Pauli for fermions
 
         delta = 0.4
-        p.apply_eta_log_shift(delta)
+        p.shift_corr(delta)
         p.prepare(rho)
         f_bare_new = p._get_f_bare(y)[0].detach()
         torch.testing.assert_close(f_bare_new, f_bare_old * math.exp(delta), rtol=1e-10, atol=1e-12)
@@ -297,7 +297,7 @@ def test_reinit_generator_params_redraws_an_mlp_head_in_place():
     assert torch.equal(after, live)
 
 
-def test_apply_eta_log_shift_on_an_mlp_head_shifts_corr_at_every_rho():
+def test_shift_corr_on_an_mlp_head_shifts_corr_at_every_rho():
     """The uniform-logit shift has a head-agnostic form: the output bias' logit channels. It must
     move log_norm by exactly delta at EVERY control point, which is what warm_start_eta needs on a
     rho-conditional head."""
@@ -316,7 +316,7 @@ def test_apply_eta_log_shift_on_an_mlp_head_shifts_corr_at_every_rho():
     particle.prepare(rho)
     n_before = particle.get_number_density().detach().clone()
     delta = 0.37
-    particle.apply_eta_log_shift(delta)
+    particle.shift_corr(delta)
     particle.prepare(rho)
     ratio = particle.get_number_density().detach() / n_before
     assert torch.allclose(ratio, torch.full_like(ratio, math.exp(delta)), rtol=1e-10)

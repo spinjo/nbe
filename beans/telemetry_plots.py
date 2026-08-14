@@ -460,15 +460,6 @@ def _invariant_drift_pages(pg):
             f"signed {phys}-moment shift from reject-and-resample (bias of discarding draws)",
             pg.scalar(f"select_bias_{c}", ylabel=f"select_bias_{c}", signed=True),
         )
-    pg.page(
-        "Invariant drift",
-        "residual overlap with the number/energy moment direction -- what the shape solve left for "
-        "the moment channel (species 0; computed with the pins off too)",
-        pg.multi(
-            [("pin_load_n", "C0", None), ("pin_load_E", "C1", None)],
-            ylabel="pin load (W-cosine)",
-        ),
-    )
 
 
 def _pin_tracking_pages(pg):
@@ -500,15 +491,17 @@ def _pin_tracking_pages(pg):
     for c, phys in (("n", "number"), ("E", "energy")):
         pg.page(
             "Pin tracking",
-            f"solved {phys} method-of-templates flux vs pinned value (dotted); "
-            "solid: >0, dashed: <0",
+            f"{phys} motion of the shape solve (its second-order curvature leak) vs what the pin "
+            "then transported (dotted); solid: >0, dashed: <0",
             solve_mot(c),
         )
     pg.page(
         "Pin tracking",
-        "Fisher-Rao length of the moment channel's move, species 0 (physics-scale correction vs "
-        "runaway)",
-        pg.scalar("mom_len", ylabel="mom_len", scale="log"),
+        "Fisher-Rao length of the pin move and the solve iterations it took, species 0 "
+        "(physics-scale correction vs runaway)",
+        pg.multi(
+            [("pin_len", "C0", None), ("pin_iters", "C1", None)], ylabel="pin_len / pin_iters"
+        ),
     )
     if ns <= 1:
         return

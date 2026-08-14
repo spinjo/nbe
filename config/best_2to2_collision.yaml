@@ -10,6 +10,13 @@ defaults:
 evolution:
  t_max: 0.0    # skip the march: run_march degrades to a no-op when t_max<=t0 (experiments/utils.py)
 
+collision:
+ madnis:
+  enabled: false   # best_2to2 ships enabled: true, but madnis_pretrain runs INSIDE _march, past the
+                   # t_max<=t0 return -- inheriting it here would sample the benchmark through an
+                   # untrained, identity-ish flow. The MadNIS series comes from the driver leg
+                   # instead (paper/collision_runs.sh).
+
 evaluation:
  nsamples_collision: [1000000]  # MC budget for the Fig 2 benchmark; the figure's second NBE_COLORS
                                 # hue is the same budget through the MadNIS flow, which this config

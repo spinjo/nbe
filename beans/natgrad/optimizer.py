@@ -93,7 +93,7 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
     @torch.no_grad()
     def add_flat(self, i, delta_flat, alpha=1.0):
         """theta += alpha*delta in place, from a FLAT vector. alpha is a plain scale, not lr: this is
-        for constraint solves (see natgrad.moments), which are not learning steps."""
+        for pin solves (see natgrad.pins), which are not learning steps."""
         for name, upd in self.unflatten(i, delta_flat).items():
             self._params[i][name].add_(upd, alpha=alpha)
 
@@ -118,15 +118,15 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         return PerSampleJacobian(fn, self._params[i], args, partial(self.unflatten, i))
 
     @torch.no_grad()
-    def _direction(self, i, op, r, weights, moments=None):
+    def _direction(self, i, op, r, weights, pins=None):
         """(direction pytree, alpha to apply it with, step-control diagnostics).
 
         `alpha` already carries lr, so the caller applies the direction once and only once: under
         norm_constraint the cap and lr are folded into a single scale, because capping the direction
         and then multiplying by lr again would realize a trust region of lr^2*C.
 
-        moments: a MomentChannel bound here, while this particle's factorization is the cached one;
-        the returned step is exactly moment-free, leaving those coordinates to the channel's own solve."""
+        pins: a PinChannel bound here, while this particle's factorization is the cached one; the
+        returned step is exactly free of the pinned moments, leaving those to the channel's own solve."""
         extra = dict.fromkeys(self._STEP_CONTROL_KEYS)
         self.solver.factorize(op, r, weights=weights, chunk_size=self.chunk_size)
         # per-particle damping override (particle.solver_diag_shift): a compact head solved to the
@@ -139,8 +139,8 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         delta_flat = self.solver.apply_pinv(self.solver.rhs)
         if ds is not None and ds != ds_cfg:
             self.solver.diag_shift = ds_cfg
-        if moments is not None:
-            delta_flat = moments.bind(self.solver).neutralize(delta_flat)
+        if pins is not None:
+            delta_flat = pins.bind(self.solver).neutralize(delta_flat)
 
         alpha = self.lr
         if not torch.isfinite(delta_flat).all():
@@ -163,7 +163,7 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
     @torch.no_grad()
     def relinearize(self, i, rho, y, weights):
         """Factorize a fresh Jacobian at the LIVE theta and return the solver, for a constraint solve
-        that has walked away from the shape step's linearization (see natgrad.moments). Overwrites
+        that has walked away from the shape step's linearization (see natgrad.pins). Overwrites
         the shared solver's cached factorization, so bind what you need before calling it again.
         `weights` must not be None here (it sets the rhs dtype/shape), unlike step_batch/_direction."""
         self.solver.factorize(
@@ -178,11 +178,11 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
     def step_batch(self, batch, apply=True):
         """One optimization step over all particles.
 
-        batch: one per-particle ``(rho, y, target, weights[, moments, w_fn])`` (see the optional-item
+        batch: one per-particle ``(rho, y, target, weights[, pins, w_fn])`` (see the optional-item
         comments below), in self._particles order. Named step_batch, not step, because it takes the
         batch directly rather than torch.optim's re-evaluating closure.
         apply=False reports diagnostics without moving theta (step_scale is None). It still binds each
-        item's MomentChannel to that species' factorization -- ODEStepper._moment_solve reuses it.
+        item's PinChannel to that species' factorization -- Pins.solve reuses it.
         Returns dict keyed by "loss", "step_scale", DIAGNOSTIC_KEYS.
         """
         if len(batch) != len(self._particles):
@@ -193,7 +193,7 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         pres = []  # kept on device; one fetch for every species at the end
         for i, item in enumerate(batch):
             rho, y, target, weights = item[:4]
-            moments = item[4] if len(item) > 4 else None
+            pins = item[4] if len(item) > 4 else None
             # optional 6th element: fresh-weight closure w_fn(values) -> weights, re-evaluated at each
             # line-search candidate. None -> everything is weighted by the frozen `weights`.
             w_of = (item[5] if len(item) > 5 else None) or (lambda _vals, w=weights: w)
@@ -201,7 +201,7 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
             p_hat = op.value_and_jac(self.chunk_size)[0]
             r = p_hat - target
             pre = self._half_weighted_sq(r, w_of(p_hat))
-            dtheta, alpha, extra = self._direction(i, op, r, weights, moments)
+            dtheta, alpha, extra = self._direction(i, op, r, weights, pins)
             if not apply:  # diagnostics-only: leave theta as-is
                 step_scale = None
             elif alpha == 0.0:

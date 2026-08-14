@@ -156,13 +156,15 @@ def test_neff_iia_config_wires_the_bsm_species_to_the_em_node():
 
 def test_neff_iia_rho_config_carries_the_conditional_companions():
     """log_mass_width is the on/off knob for the amortized march; the settings that make a
-    rho-conditional fit work (the resolved moment pins, the Ns-space solver, an odd control grid
-    that doubles as the discrete rho support) have to come with it or the run is silently
-    prior-averaged."""
+    rho-conditional fit work (the Ns-space solver, an odd control grid that doubles as the discrete
+    rho support -- which is also what splits the pin rows per control point) have to come with it or
+    the run is silently prior-averaged."""
     cfg = _compose("neff_iia_rho")
     assert cfg.model.bsm.log_mass_width > 0.0
     assert cfg.evaluation.num_masses > 1 and cfg.evaluation.num_masses % 2 == 1
-    assert cfg.training.moment_rho_order > 1  # a single-point pin would pin the prior AVERAGE
+    # the discrete mass support is what resolves the pin rows per control point; a continuous prior
+    # would pin the prior AVERAGE (and warns at startup)
+    assert cfg.model.bsm.mass_support == cfg.evaluation.num_masses
     assert cfg.training.natgrad.solver.name == "gram"  # MLP heads: Np >> Ns
     # the mass prior spans [1, 30] MeV around its geometric centre
     m, w = float(cfg.model.bsm.m_phi), float(cfg.model.bsm.log_mass_width)
@@ -177,16 +179,15 @@ def test_neff_iia_rho_config_carries_the_conditional_companions():
 
 
 def test_neff_iia_rho2d_config_carries_the_r_axis_companions():
-    """r_bounds is the on/off knob for the joint (m_phi, r) march; the moment orders must become a
-    2-list (an int on a 2-column rho refuses in the stepper) and the eval grid gains its r points."""
+    """r_bounds is the on/off knob for the joint (m_phi, r) march; BOTH axes must then be discrete
+    (one continuous column makes every row unique, which collapses both the flux strata and the pin
+    rows) and the eval grid gains its r points."""
     cfg = _compose("neff_iia_rho2d")
     b = cfg.model.bsm
     assert b.r_bounds is not None and b.log_mass_width > 0.0
     lo, hi = (float(v) for v in b.r_bounds)
     assert 2.0 <= lo < hi <= 2.7  # the paper's viable band (their eq. 5)
     assert cfg.evaluation.num_r >= 3  # both anchors plus the centre are eval points
-    orders = [int(k) for k in cfg.training.moment_rho_order]
-    assert len(orders) == 2 and orders[0] > 1 and orders[1] >= 1
     # BOTH axes stratified: the flux strata are the product support, and each must sit on the eval
     # grid or the reported points are not sampled points
     assert b.r_support == cfg.evaluation.num_r
@@ -212,19 +213,19 @@ def test_coupling_prior_off_by_default_and_wired_in_the_rho_configs():
     base = _compose("best_2to2", overrides=["exp_type=best_2to2"])
     assert base.model.log_coupling_width == 0.0
     assert base.evaluation.num_couplings == 1
-    assert base.training.moment_rho_order == 1  # phi_0 == 1: the legacy single-point pin
+    assert base.model.coupling_support == 0  # continuous == the unconditional single-point pin
 
     rho = _compose("best_2to2_rho", overrides=["exp_type=best_2to2"])
     assert rho.model.log_coupling_width > 0.0
     assert rho.evaluation.num_couplings > 1
     assert rho.evaluation.num_couplings % 2 == 1  # odd -> both grids contain the reference rho=0
-    assert rho.training.moment_rho_order > 1
+    # discrete support == the eval grid: the pin rows split per control point instead of pinning
+    # the prior average, and every reported coupling is a sampled one
+    assert rho.model.coupling_support == rho.evaluation.num_couplings
     # the pretrain basin gate must stay ARMED on a multi-hour conditional run
     assert rho.pretrain.gate_val_tol is not None
     # Np >> Ns on an MLP head: the default `naive` solver would form an (Np, Np) matrix
     assert rho.training.natgrad.solver.name == "gram"
-    # the 2K x 2K moment Gram needs a looser eigenfilter than the 2x2 (n, <E>) pair
-    assert float(rho.training.moment_rcond) < float(base.training.moment_rcond)
     # both keep the paper's window; only the LOW end moves, so the fastest coupling -- whose whole
     # transient is over by t_max/10^w -- is still resolved instead of crossed in one step
     assert rho.evolution.t_max == base.evolution.t_max

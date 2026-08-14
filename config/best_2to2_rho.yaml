@@ -12,6 +12,8 @@ exp_name: best_2to2_rho
 
 model:
  log_coupling_width: 1.0   # lambda in [0.316, 3.16], i.e. lambda^2 in [0.1, 10]
+ coupling_support: 5       # == evaluation.num_couplings: the rho rows land exactly on the eval grid,
+                           # so each control point's (n, <E>) gets its own pin row
 
 evaluation:
  num_couplings: 5
@@ -24,10 +26,6 @@ particle0:
   hidden_layers: 3
 
 training:
- moment_rho_order: 4       # pin the first 4 Legendre coefficients of the (n, <E>) error curves in rho
- moment_rcond: 1.0e-10     # relative eigenfilter on the now 2K x 2K Gram; the shipped 1e-6 is tuned
-                           # for the 2x2 (n, <E>) pair and drops the high-k rows (rank 6/8, residual
-                           # stuck at ~1e-7; 1e-10 gives full rank and ~1e-9)
  natgrad:
   chunk_size: 250          # cap the vmap tape of the (Ns, Np) Jacobian assemble
   solver:

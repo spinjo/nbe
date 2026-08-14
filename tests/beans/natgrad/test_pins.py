@@ -1,4 +1,4 @@
-"""MomentChannel: the rank-k moment constraint on a factorized Gauss-Newton solve.
+"""PinChannel: the rank-k moment constraint on a factorized Gauss-Newton solve.
 
 Pure linear algebra against a dense Jacobian -- no particles, no stepper. The model is linear
 (g = J theta), so a moment move lands in one shot and the achieved moments can be read exactly.
@@ -9,7 +9,7 @@ import math
 import pytest
 import torch
 
-from beans.natgrad.moments import MomentChannel
+from beans.natgrad.pins import PinChannel
 from beans.natgrad.solvers import (
     AssembledSVDSolver,
     GradientSolver,
@@ -48,7 +48,7 @@ def _bound(solver, J, w, rows, gnorm, rcond=1e-10):
     from tests.beans.natgrad.conftest import DenseOp
 
     solver.factorize(DenseOp(J), torch.zeros(NS), weights=w, chunk_size=None)
-    return MomentChannel(rows, gnorm, rcond=rcond).bind(solver)
+    return PinChannel(rows, gnorm, rcond=rcond).bind(solver)
 
 
 @pytest.mark.parametrize(
@@ -57,7 +57,7 @@ def _bound(solver, J, w, rows, gnorm, rcond=1e-10):
 @pytest.mark.parametrize(
     "rcond,diag_shift", [(1e-12, None), (1e-12, 1e-8), (1e-8, None), (None, 1e-5)]
 )
-def test_moment_channel_hits_constraint_at_any_conditioning(solver_cls, rcond, diag_shift):
+def test_pin_channel_hits_constraint_at_any_conditioning(solver_cls, rcond, diag_shift):
     """M @ step(r) == r exactly: the same regularized inverse builds the constraint operator and its
     Gram, so conditioning only picks WHICH theta-move realizes the moments, never whether it does."""
     J, w, q, E, g = _case()
@@ -174,3 +174,34 @@ def test_truncated_solver_binds():
     r = torch.tensor([5e-4, 2e-4])
     dtheta, _ = ch.step(r)
     torch.testing.assert_close(ch.project(dtheta), r, rtol=1e-9, atol=1e-12)
+
+
+def test_the_move_is_invariant_under_a_triangular_row_rotation():
+    """The centering of the energy row is a BASIS choice, not a different constraint set.
+
+    Rotating the rows by any invertible A (M -> AM, so G -> A G A^T) and the residual by the same A
+    leaves FM^T G^-1 r unchanged. This is why {n, <E>} and {n, e} pin the same pair, and why the
+    centering only decides which row the Gram filter drops when the spectrum degenerates -- it can
+    never decide WHAT gets pinned. (The uncentered `e` row is exactly the centered one plus
+    ebar_t times the number row, i.e. A = [[1, 0], [ebar_t*s_n/s_e, 1]] up to the row scales.)"""
+    J, w, q, E, g = _case(seed=17)
+    ebar_t, scales = 1.6, (3.0, 5.0)
+    centered = _rows(w, q, E, g, ebar_t, scales)
+    # the raw {n, e} basis: e_row = centered_row + (ebar_t*s_n/s_e) * n_row
+    a10 = ebar_t * scales[0] / scales[1]
+    raw = torch.stack([centered[:, 0], centered[:, 1] + a10 * centered[:, 0]], dim=1)
+    A = torch.tensor([[1.0, 0.0], [a10, 1.0]])
+
+    r = torch.tensor([7e-4, -3e-4])
+    d_c, len_c = _bound(NaiveEighSolver(diag_shift=1e-8), J, w, centered, 4.0).step(r)
+    d_r, len_r = _bound(NaiveEighSolver(diag_shift=1e-8), J, w, raw, 4.0).step(A @ r)
+    torch.testing.assert_close(d_c, d_r, rtol=1e-9, atol=1e-12)
+    assert len_c == pytest.approx(len_r, rel=1e-9)
+    # ... and so is the shape step's feasible set, which depends only on range(M)
+    d_free = torch.randn(NP)
+    torch.testing.assert_close(
+        _bound(NaiveEighSolver(diag_shift=1e-8), J, w, centered, 4.0).neutralize(d_free),
+        _bound(NaiveEighSolver(diag_shift=1e-8), J, w, raw, 4.0).neutralize(d_free),
+        rtol=1e-9,
+        atol=1e-12,
+    )

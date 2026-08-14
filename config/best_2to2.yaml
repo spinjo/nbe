@@ -16,6 +16,9 @@ model:
                           # rate factor, so lambda is exactly the time rescale t -> lambda^2*t: lower
                           # evolution.{dlogx,dlogx_min} by 10^-w to resolve the fastest arm, and read
                           # the collapse in coupling.pdf as a reference-free accuracy meter.
+ coupling_support: 0      # >0 -> the prior is DISCRETE on that many interior control points
+                          # (balanced deal), so per-point meters and the pin rows sit exactly AT
+                          # sampled points; 0 = continuous, i.e. a prior-average pin.
  mass: 1.0
  mass0: 1.0
  temperature: 1.0         # a momentum unit here, not the gas temperature
@@ -50,6 +53,13 @@ evolution:
 collision:
  nsamples: 2000           # BEST uses neval=1e6 (Vegas); at 1000 the embedded error is noise-dominated
  accumulate_nsamples: 3   # effective 6000 inner samples (std ~1/sqrt tighter, no extra per-chunk memory)
+ madnis:                  # ON for the best family: scan29 measures sigma_rel 0.22-0.24 against the
+                          # seed-matched off arm at 2.3-3.7x the slot, i.e. 5-10x equal-wall, on both
+                          # 2->2 and 2->3 -- these are the nsamples-limited cards. neff and phi4 keep
+                          # march.yaml's enabled: false (neff is dt-limited, phi4 blows the flow up).
+  enabled: true
+  pretrain:
+   enabled: true          # without it the march starts at an identity flow and pays for the lag
 
 # pretrain quality gate at t=0: the march preserves this boundary condition
 pretrain:

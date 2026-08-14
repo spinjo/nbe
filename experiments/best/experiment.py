@@ -62,7 +62,11 @@ class BestThermalizationExperiment(BaseExperiment):
         p0.dofs = m.dofs
         # width is in decades of coupling^2, the flat rate factor; >0 turns on the rho input and the
         # MLP head, 0 keeps the direct params
-        self.rho_prior = LogUniformRho(float(m.log_coupling_width))
+        # coupling_support > 0 makes the prior discrete on the eval grid, so the pin rows split per
+        # control point instead of pinning the prior average (see beans/conditioning.py)
+        self.rho_prior = LogUniformRho(
+            float(m.log_coupling_width), support=int(m.coupling_support or 0)
+        )
         p0.num_rho = self.rho_prior.num_rho
 
     def init_physics_post(self):
@@ -86,7 +90,13 @@ class BestThermalizationExperiment(BaseExperiment):
         self.eval_rho = self.rho_prior.grid(n_lam, interior=True, device=self.device).to(
             self.rho0.dtype
         )
-        self.gate_rho = self.rho_prior.grid(n_lam, device=self.device).to(self.rho0.dtype)
+        # A discrete prior only ever draws the INTERIOR grid, so the endpoint-inclusive gate grid
+        # would test control points the march never sees; it then reduces to the eval grid.
+        self.gate_rho = (
+            self.eval_rho
+            if self.rho_prior.support
+            else self.rho_prior.grid(n_lam, device=self.device).to(self.rho0.dtype)
+        )
         self.eval_couplings = self._couplings(self.eval_rho)
         self.gate_couplings = self._couplings(self.gate_rho)
 

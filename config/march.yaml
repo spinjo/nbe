@@ -88,11 +88,11 @@ picard:
  min_iters: 0             # APPLIED GN steps before ANY accept criterion may fire, so min_iters: 1
                           # forces one real step and kills it=0 noops, and the contraction settles
                           # before an exit decision is trusted
- moment_on_exit: false    # also run the moment solve on the accepted TERMINAL iterate: without it the
+ pin_on_exit: false       # also run the pin solve on the accepted TERMINAL iterate: without it the
                           # exit iterate's committed flux reaches the EM sink while the nu state still
                           # carries the previous iterate's moments (the two book sides then see
                           # different fluxes every step). Picard-EXIT policy, hence here and not under
-                          # training: -- the rest of the moment_* family stays with the solve.
+                          # training: -- the rest of the pin_* family stays with the solve.
  use_patankar: true      # false -> plain Picard instead of the semi-implicit (Patankar) solve
 
 # collision step term y^2*(C/H)
@@ -111,8 +111,17 @@ collision:
   training:
    mode: gd                # gd (Adam) | natgrad | null (sampling only)
    lr: 1e-3                # gd only; natgrad requires lr: 1.0 (scale = trust region + backtracking)
-   train_samples: 512      # per-update subsample of the (Ns*N) chunk
-   init_seed: null         # seed the (madspace-unseeded) hidden-layer reinit for reproducible runs
+   train_fraction: 0.001   # share of the (batchsize*nsamples) chunk each update trains on. A share,
+                           # not a count, so the flow's slice of the draw is fixed as nsamples moves
+                           # (0.001 is ~4000 rows on b22, ~600 on b23). MEASURED FLAT: 0.002 -> 0.2,
+                           # a 100x sweep, moves sigma by less than its own seed noise while training
+                           # goes from 2% to 32% of the slot, so the cheap end wins on equal wall.
+                           # The useful ceiling, if a future flow ever is gradient-noise-limited, is
+                           # the pool's EFFECTIVE size (its `ess` diagnostic times the pool), past
+                           # which the gd resampling only returns duplicates; natgrad caps out at a
+                           # few thousand rows whatever this says.
+   init_seed: ${seed}      # seed the (madspace-unseeded) hidden-layer reinit; null = unseeded, and
+                           # then a madnis run is not reproducible from cfg.seed at all
    march_updates: true     # false -> freeze the flow after pretrain (sampling only in-march)
    line_search: true       # natgrad only: backtrack, accepting on the held-out split
    max_backtracks: 5       # halvings against the held-out loss before LM escalation
@@ -139,7 +148,8 @@ collision:
    iterations: 300         # cap; the plateau rule usually exits earlier
    batchsize: 128          # outer y1 rows per term per iteration
    nsamples: 250           # inner MC per outer row
-   train_samples: null     # override training.train_samples during pretrain; null -> same
+   train_fraction: null    # override training.train_fraction during pretrain; null -> same. The
+                           # pretrain pool is batchsize*nsamples BELOW, far smaller than the march's
    plateau_patience: 50    # iters without >plateau_tol relative improvement (25-wide MA) -> stop
    plateau_tol: 0.02
    warn_ratio: 0.9         # WARN-only: post/pre collision-std ratio above this means no variance gain

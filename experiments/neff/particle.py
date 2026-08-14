@@ -179,7 +179,7 @@ class EMParticle(EquilibriumParticle):
         return self.get_log_prob(y)
 
     # same identity contract for the stratified sampler: no real Gamma-mixture law to declare.
-    def stratified_law(self, measure: str):
+    def stratified_law(self):
         return None
 
 

@@ -68,6 +68,12 @@ class ConstParticle(nn.Module):
     def get_energy(self, y):
         return torch.ones_like(y) * self.theta[0].detach().abs()
 
+    def to_number_units(self, y, g):
+        if self.g_power == 1:
+            return g
+        E = self.get_energy(y.reshape(-1)).reshape(-1).clamp(min=self.eps)
+        return g * E ** (1 - self.g_power)
+
     def set_logx(self, logx):
         self._logx = float(logx)
 

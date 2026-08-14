@@ -167,7 +167,7 @@ class SpectralSolver:
         return self._J @ delta_flat
 
     def vjp(self, vec):
-        """J^T @ vec (R^Np); the transpose companion to jvp (moment gradients, see natgrad.moments)."""
+        """J^T @ vec (R^Np); the transpose companion to jvp (moment gradients, see natgrad.pins)."""
         return self._J.T @ vec
 
     def unflatten(self, flat):

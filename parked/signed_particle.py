@@ -229,8 +229,7 @@ class SignedLearnedParticle(LearnedParticle):
         gen_params = self._mixture_params(self._envelope_weights(a))
         _, corr = self._params_and_corr(gen_params)
         eta_bare = self._eta_bare(self.equilibrium_partner.eta_density, corr)
-        if self.unit_map != "exp":
-            self._unit_map_params = self._compute_unit_map_params(gen_params)
+        self.unit_map_scale = self._compute_unit_map_scale(gen_params)
         self._a = a
         self._eta_ref = self.equilibrium_partner.eta_density.detach()
         self._state = ParticleState(gen_params, mass_T, eta_bare)
@@ -333,12 +332,6 @@ class SignedLearnedParticle(LearnedParticle):
 
     def get_Fdeg(self):
         raise NotImplementedError("Fdeg is a degeneracy factor of an occupancy, not of F_ab")
-
-    def apply_eta_log_shift(self, delta: float):
-        raise NotImplementedError("signed species carry no pins (supports_pins=False)")
-
-    def apply_energy_shift(self, b: float):
-        raise NotImplementedError("signed species carry no pins (supports_pins=False)")
 
 
 def signed_components_g(particles, y: torch.Tensor):
