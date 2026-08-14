@@ -7,7 +7,7 @@ identity -- the one silent-break point of the design."""
 import torch
 
 from beans.bath import Bath, CollisionTerm
-from beans.ode.schemes import BDF2, CrankNicolson, ImplicitEuler
+from beans.ode.schemes import BDF2, CrankNicolson, ImplicitEuler, SchemeInputs
 from beans.particle import LearnedParticle
 
 GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
@@ -26,7 +26,7 @@ class _AsymBath(Bath):
     A's distribution changes only f1 -- isolating the own-leg affine structure kappa describes."""
 
     def __init__(self, particles):
-        super().__init__(particles, mP=1e10, mass0=1.0, use_gpu=False)
+        super().__init__(particles, mP=1e10, mass0=1.0)
         proc = _ConstAmpCollision(idxs_in=(0, 1), idxs_out=(1, 1), particles=particles)
         self.process_list = [proc]
         self.process_list_by_particle = {0: [proc]}
@@ -102,8 +102,9 @@ def test_kappa_populated_and_nonnegative():
     assert (live.kappa >= 0).all()
 
 
-def test_kappa_accumulate_matches_single():
-    """kappa reduces the same way whether drawn in one chunk or several (mean over inner MC)."""
+def test_kappa_accumulate_is_finite_and_same_shape():
+    """The chunked reduction returns a usable kappa at any `accumulate`. Not a value claim: the two
+    draws are independent inner-MC samples and differ by ~9% at this budget."""
     torch.set_default_dtype(torch.float64)
     ns, nsamples = 4, 128
     pA, pB = _boson(), _boson()
@@ -142,8 +143,8 @@ def test_scheme_kappa_none_is_plain():
         ),
         (BDF2(), dict(g_minus2=g_minus - 0.1, dlogx_prev=h)),
     ]:
-        plain = sch.build(g_minus, live, dlogx=h, **kw)
-        also = sch.build(g_minus, live, dlogx=h, kappa=None, g_live=g_minus, **kw)
+        plain = sch.build(SchemeInputs(g_minus, live, dlogx=h, **kw))
+        also = sch.build(SchemeInputs(g_minus, live, dlogx=h, kappa=None, g_live=g_minus, **kw))
         torch.testing.assert_close(plain[0], also[0])
 
 
@@ -157,7 +158,9 @@ def test_scheme_patankar_same_fixed_point():
     kappa = torch.full((N,), 3.0e3)  # deep-coupling h*kappa >> 1
     live = _MockStep(s, torch.full((N,), 0.05), kappa=kappa)
     plain_target = g_minus + h * s  # implicit-Euler fixed point for a g-independent mock s
-    pat = ImplicitEuler().build(g_minus, live, dlogx=h, kappa=kappa, g_live=plain_target)
+    pat = ImplicitEuler().build(
+        SchemeInputs(g_minus, live, dlogx=h, kappa=kappa, g_live=plain_target)
+    )
     torch.testing.assert_close(pat[0], plain_target)
 
 
@@ -171,6 +174,8 @@ def test_scheme_patankar_drift_damped_std_plain():
     s = torch.full((N,), 0.4)
     kappa = torch.full((N,), 1.0e4)
     live = _MockStep(s, torch.full((N,), 1.0), kappa=kappa)
-    g_target, std, _ = ImplicitEuler().build(g_minus, live, dlogx=h, kappa=kappa, g_live=g_minus)
+    g_target, std, _, _ = ImplicitEuler().build(
+        SchemeInputs(g_minus, live, dlogx=h, kappa=kappa, g_live=g_minus)
+    )
     torch.testing.assert_close(g_target - g_minus, h * s / (1.0 + h * kappa))  # damped drift
     torch.testing.assert_close(std, h * live.std)  # PLAIN std, not divided

@@ -150,7 +150,7 @@ def test_op_value_and_jac_on_real_particle(get_flat_funcs):
     def fn(th, *args_s):
         return torch.func.functional_call(particle, th, args_s)
 
-    op = PerSampleJacobian(fn, theta, (rho, y, *consts), flatten, unflatten)
+    op = PerSampleJacobian(fn, theta, (rho, y, *consts), unflatten)
     values, J = op.value_and_jac()
     torch.testing.assert_close(values, particle.fit_quantity(rho, y), rtol=0, atol=0)
 

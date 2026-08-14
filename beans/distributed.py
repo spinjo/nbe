@@ -16,12 +16,8 @@ def get_world_size() -> int:
     return dist.get_world_size() if is_initialized() else 1
 
 
-def get_rank() -> int:
-    return dist.get_rank() if is_initialized() else 0
-
-
 def is_master() -> bool:
-    return get_rank() == 0
+    return dist.get_rank() == 0 if is_initialized() else True
 
 
 def all_reduce_sum_(tensor: torch.Tensor) -> torch.Tensor:
@@ -38,30 +34,30 @@ def broadcast_(tensor: torch.Tensor, src: int = 0) -> torch.Tensor:
     return tensor
 
 
-def broadcast_int(value: int, src: int = 0) -> int:
-    """Broadcast a python int from ``src``; returns ``value`` unchanged if not distributed."""
+def _payload_device(device):
+    # fallback for callers with no tensor of their own: the current default device
+    return torch.empty(0).device if device is None else device
+
+
+def broadcast_int(value: int, src: int = 0, device=None) -> int:
+    """Broadcast a python int from ``src``; returns ``value`` unchanged if not distributed.
+
+    device: where to stage the payload -- pass the rank's own device (NCCL cannot broadcast a CPU
+    tensor), e.g. off a tensor the caller already owns."""
     if not is_initialized():
         return value
-    t = torch.tensor(int(value), dtype=torch.long)
+    t = torch.tensor(int(value), dtype=torch.long, device=_payload_device(device))
     dist.broadcast(t, src=src)
     return int(t.item())
 
 
-def broadcast_float(value: float, src: int = 0) -> float:
-    """Broadcast a python float from ``src``; returns ``value`` unchanged if not distributed."""
-    if not is_initialized():
-        return value
-    t = torch.tensor(float(value), dtype=torch.float64)
-    dist.broadcast(t, src=src)
-    return float(t.item())
-
-
-def broadcast_floats(values, src: int = 0):
+def broadcast_floats(values, src: int = 0, device=None):
     """Broadcast a list of python floats from ``src`` as ONE tensor (batched -- avoids N separate
-    collective calls). Returns a new list, or ``list(values)`` unchanged if not distributed."""
+    collective calls). Returns a new list, or ``list(values)`` unchanged if not distributed.
+    `device` as in broadcast_int."""
     if not is_initialized():
         return list(values)
-    t = torch.tensor(list(values), dtype=torch.float64)
+    t = torch.tensor(list(values), dtype=torch.float64, device=_payload_device(device))
     dist.broadcast(t, src=src)
     return t.tolist()
 
@@ -71,11 +67,24 @@ def broadcast_module_(modules, src: int = 0):
 
     ``modules`` is a single Module (e.g. a ModuleList, whose ``.parameters()`` recurses) or a list of
     Modules. Buffers are deterministic constants here, so params-only is sufficient. The iteration
-    order is identical across ranks (modules are built identically), so the broadcasts line up."""
+    order is identical across ranks (modules are built identically), so the broadcasts line up.
+
+    Coalesced into ONE collective per dtype/device group, for the same reason broadcast_floats is
+    batched: this runs twice per Picard iteration and is the hottest collective in the march."""
     if not is_initialized():
         return modules
     mods = modules if isinstance(modules, (list, tuple)) else [modules]
-    for m in mods:
-        for p in m.parameters():
-            dist.broadcast(p.data, src=src)
+    params = [p for m in mods for p in m.parameters()]
+    if not params:
+        return modules
+    groups = {}
+    for p in params:
+        groups.setdefault((p.data.dtype, p.data.device), []).append(p)
+    for group in groups.values():
+        flat = torch._utils._flatten_dense_tensors([p.data for p in group])
+        dist.broadcast(flat, src=src)
+        for p, new in zip(
+            group, torch._utils._unflatten_dense_tensors(flat, [p.data for p in group]), strict=True
+        ):
+            p.data.copy_(new)
     return modules

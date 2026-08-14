@@ -7,19 +7,19 @@ import pytest
 import torch
 
 from beans.bessel import bessel_z2k2, bessel_zk1
-from beans.qed import (
+from beans.quadrature import get_nodes_weights
+from experiments.neff.qed import (
     E_SQ,
     make_qed_nodes,
     qed_correction,
     qed_moments,
 )
-from beans.quadrature import get_nodes_weights
 
 NUM_1D = 64
 NUM_2D = 64
 
-# (tau, d1, d2, L0, L1) from adaptive scipy quadrature (NEFF_QED_EOS_PLAN.md section 7). The 1D
-# columns are good to ~1e-9, the L columns only to ~1e-6 (nested adaptive) -- do not pin tighter.
+# (tau, d1, d2, L0, L1) from adaptive scipy quadrature. The 1D columns are good to ~1e-9, the L
+# columns only to ~1e-6 (nested adaptive) -- do not pin tighter.
 REFERENCE = {
     0.1: (1.649590846e-1, 3.328272668e-1, 9.994928558e-1, 4.757254230e-1, 9.926687664e-1),
     0.5: (1.442009237e-1, 3.209976409e-1, 9.870209768e-1, 2.928805637e-1, 7.927526709e-1),
@@ -89,7 +89,7 @@ def test_moments_match_reference_laggauss(w):
 # --- independent oracle: the alternating modified-Bessel series ---------------------------------
 def _bessel_moments(w, terms=400):
     # f = sum_k (-1)^{k+1} e^{-k E/T} and D_(n) = (-T d/dE)^n f give D_(n) = sum_k (-1)^{k+1} k^n
-    # e^{-k E/T}; each term closes into K_1/K_2 (NEFF_QED_EOS_PLAN.md section 6).
+    # e^{-k E/T}; each term closes into K_1/K_2.
     k = torch.arange(1, terms + 1, dtype=torch.float64)
     sign = (-1.0) ** (k + 1)
     w = torch.tensor(float(w))
@@ -121,6 +121,19 @@ def test_rho_equals_T_dP_dT_minus_P(order, w):
     rho, P = qed_correction(T, mass, order, *nodes)
     (dP_dT,) = torch.autograd.grad(P, T, create_graph=False, retain_graph=True)
     assert float(rho.detach()) == pytest.approx(float((T * dP_dT - P).detach()), rel=1e-9)
+
+
+def test_log_kernel_prefactor_is_pinned():
+    # the e^2 w^2/(4 pi^4) prefactor is the one coefficient the identity above cannot see: rho =
+    # T dP/dT - P is invariant under a COMMON rescale of the P and rho log terms, and the massless
+    # anchor kills the term as w^2. Pin it at w=1, where the log term is 3.4% of P^(2), so 1e-7 here
+    # catches a 3e-6 relative change. The expected value is the REFERENCE moments fed through the
+    # coefficients of the module docstring -- independent of this module's own quadrature.
+    _, P = qed_correction(torch.tensor(1.0), torch.tensor(1.0), 2, *_nodes())
+    assert float(P) == pytest.approx(-9.474691953e-4, rel=1e-7)
+    tau = REFERENCE[1.0][0]
+    no_log = -(E_SQ / 12) * tau - (E_SQ / 8) * tau**2  # the same P^(2) with the log term dropped
+    assert abs(no_log - float(P)) > 1e-2 * abs(float(P))  # the pin really does resolve that term
 
 
 # --- differentiability / composition constraints -------------------------------------------------
@@ -168,6 +181,21 @@ def test_shipped_2d_node_count_is_converged(w):
     ref, _ = qed_correction(T, mass, 3, zeta, zeta_w, *make_qed_nodes(256))
     got, _ = qed_correction(T, mass, 3, zeta, zeta_w, *make_qed_nodes(32))
     assert float(got) == pytest.approx(float(ref), rel=1e-6)
+
+
+@pytest.mark.parametrize("w", [0.01, 0.1, 1.0, 3.0, 10.0])
+def test_shipped_1d_node_count_is_converged(w):
+    # the 1D rule is NOT this module's choice: EMParticle hands qed_correction its own EM source
+    # nodes, so production runs on config/neff.yaml's num_quad=32 + quadrature=hermgauss, not the 64
+    # the tests above use. Worst corner is w -> 0, where the folded-Hermite rule is weakest (see
+    # test_massless_anchors): 3e-5 relative on P at w=0.01, which is ~1e-8 of rho_EM and ~1e-7 on
+    # N_eff against a Run A null floor of 3e-5. Past w ~ 1 both columns sit at machine epsilon.
+    T, mass = torch.tensor(1.0), torch.tensor(float(w))
+    nodes_2d = make_qed_nodes(32)
+    ref = qed_correction(T, mass, 3, *get_nodes_weights(128, use_hermgauss=True), *nodes_2d)
+    got = qed_correction(T, mass, 3, *get_nodes_weights(32, use_hermgauss=True), *nodes_2d)
+    for value, reference in zip(got, ref, strict=True):  # (rho, P)
+        assert float(value) == pytest.approx(float(reference), rel=1e-4)
 
 
 def test_corrections_are_degree_four_homogeneous():

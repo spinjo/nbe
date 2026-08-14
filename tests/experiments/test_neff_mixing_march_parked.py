@@ -1,5 +1,5 @@
-"""Rot guard for the PARKED full-mixing approach (`experiments/neff/mixing_march.py` +
-`beans/signed_particle.py`).
+"""Rot guard for the PARKED full-mixing approach (`parked/mixing_march.py` +
+`parked/signed_particle.py`).
 
 Nothing in production imports either module, so nothing else would notice them breaking -- and the
 full approach (all 9 components of F marched as one coupled sector) is still a goal. These tests
@@ -12,10 +12,10 @@ import pytest
 import torch
 
 from beans.particle import EquilibriumParticle, LearnedParticle
-from beans.signed_particle import SignedLearnedParticle
 from experiments.neff import mixing as mx
-from experiments.neff.mixing_march import NeffMixingSector
 from experiments.neff.particle import EMParticle
+from parked.mixing_march import NeffMixingSector
+from parked.signed_particle import SignedLearnedParticle
 
 ME, T, NS = 0.5110, 1.0, 3
 
@@ -80,7 +80,6 @@ def _build(osc_scale=1.0):
         particles=parts,
         mP=1.221e22,
         mass0=ME,
-        use_gpu=False,
         processes="all",
         osc_scale=osc_scale,
         em_coupling=False,
@@ -107,6 +106,14 @@ def test_the_parked_sector_still_assembles_all_nine_components_from_one_draw():
     assert bool(torch.isfinite(K).all())
     step = torch.stack([t.step_term for t in terms], dim=-1)
     assert step.shape == (NS, mx.N_COMPONENTS) and bool(torch.isfinite(step).all())
+
+
+def test_the_parked_sector_rejects_madnis():
+    # the (Ns, 9, N) matrix integrand has no scalar training weight; _init_madnis must refuse
+    # rather than arm a stash _finish_train_stash never finishes
+    bath, _ = _build()
+    with pytest.raises(NotImplementedError, match="MadNIS"):
+        bath.process_list[0]._init_madnis(torch.device("cpu"), None)
 
 
 def test_the_parked_sector_diagnostics_still_report():

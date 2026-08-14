@@ -2,10 +2,10 @@
 
 The state is the Hermitian 3x3 flavour matrix F = R + i*I. Only its THREE DIAGONALS are marched
 (as ordinary species); the six off-diagonals are derived, slaved to the analytic quasi-static
-attractor of the damped oscillation balance (NEFF_MIXING_PLAN.md V6). This module owns the flavour
-algebra: the component layout, the PMNS/vacuum matrices, the effective Hamiltonian (eq. 100), the
-oscillation term with its exact relaxation matrix Omega (eqs. 114/115), the four process kernels
-(eqs. 121-154), and the adiabatic closure that replaces the marched off-diagonals.
+attractor of the damped oscillation balance. This module owns the flavour algebra: the component
+layout, the PMNS/vacuum matrices, the effective Hamiltonian (eq. 100), the oscillation term with its
+exact relaxation matrix Omega (eqs. 114/115), the four process kernels (eqs. 121-154), and the
+adiabatic closure that replaces the marched off-diagonals.
 
 Flavour index order is (e, mu, tau); all quantities are COMOVING (y = a*p_phys, a = x/mass0), so
 every dimensionful constant carries its own a-power (see `Couplings`).
@@ -17,6 +17,21 @@ import torch
 
 from beans.bath import CollisionTerm
 from beans.kinematics import minkowski_inner
+
+
+def _tiny_like(t):
+    # clamp floor at the TENSOR's own dtype: a float64 tiny rounds to exactly 0 in float32, which
+    # turns the clamp into a no-op (and log(0) into -inf)
+    return torch.finfo(t.dtype).tiny
+
+
+def _as_field(value, like):
+    """Broadcast a coupling over `like`. A Python scalar goes through full_like (a fill kernel), not
+    torch.as_tensor(..., device=cuda), which is a blocking host->device copy."""
+    if torch.is_tensor(value):
+        return value.to(dtype=like.dtype, device=like.device).expand_as(like)
+    return torch.full_like(like, value)
+
 
 # --- component layout (eq. 111) ------------------------------------------------------------------
 
@@ -44,10 +59,6 @@ def component_name(k: int) -> str:
 
 
 COMPONENT_NAMES = tuple(component_name(k) for k in range(N_COMPONENTS))
-
-# Trace-inner-product scaling: Tr[F^dag F] = sum_a R_aa^2 + 2 sum_{a<b} (R_ab^2 + I_ab^2), so the
-# off-diagonal components carry weight sqrt(2). Omega is exactly antisymmetric in this basis (§4.2).
-TRACE_SCALE = (1.0, 1.0, 1.0, math.sqrt(2.0)) + (math.sqrt(2.0),) * 5
 
 
 # --- oscillation constants (NuFIT normal ordering, delta_CP = 0; MeV) ----------------------------
@@ -165,17 +176,19 @@ class Couplings:
         return 8.0 * math.sqrt(2.0) * self.GF / (3.0 * self.m_Z2) / a**4
 
 
-def h_eff(y, vac, rho_e_plus_p_e, rho_nu, c_w, c_z, y_min=1e-30):
+def h_eff(y, vac, rho_e_plus_p_e, rho_nu, c_w, c_z, y_min=None):
     """H_eff(y) = vac/(2y) - c_w*y*(rho_e+P_e)*Pi_e - c_z*y*rho_nu (eq. 100), REAL and symmetric.
 
     rho_nu is the eq. 101 matrix 2*int d^3p/(2pi)^3 p Re[F] -- built from the R components ONLY.
     Feeding it full-F moments would silently generate the [i*H_I, .] terms the theory does not have.
     """
-    y = y.clamp(min=y_min)
+    y = y.clamp(min=_tiny_like(y) if y_min is None else y_min)
     inv_2p = (0.5 / y)[..., None, None]
     yy = y[..., None, None]
     pi_e = torch.diag(vac.new_tensor(PI_E))
-    matter = c_w * torch.as_tensor(rho_e_plus_p_e, dtype=vac.dtype, device=vac.device)
+    if not torch.is_tensor(rho_e_plus_p_e):  # new_full fills on device; as_tensor would copy H2D
+        rho_e_plus_p_e = vac.new_full((), rho_e_plus_p_e)
+    matter = c_w * rho_e_plus_p_e.to(dtype=vac.dtype, device=vac.device)
     if matter.ndim:
         matter = matter.reshape(*matter.shape, 1, 1)
     return inv_2p * vac - yy * (matter * pi_e + c_z * rho_nu)
@@ -191,7 +204,7 @@ def osc_step(g: torch.Tensor, H: torch.Tensor, hubble: torch.Tensor):
 
 
 def omega_matrix(H: torch.Tensor, hubble: torch.Tensor):
-    """Omega = -d(osc RHS)/dg at fixed H_eff, (..., 9, 9) -- the exact rotational part of K (§4.1).
+    """Omega = -d(osc RHS)/dg at fixed H_eff, (..., 9, 9) -- the exact rotational part of K.
 
     Built by applying the (linear, momentum-local) map to the 9 basis vectors; the space is closed
     because [H, I] is symmetric and [H, R] antisymmetric for symmetric H.
@@ -205,7 +218,7 @@ def omega_matrix(H: torch.Tensor, hubble: torch.Tensor):
 
 
 def h_eff_gap(H: torch.Tensor):
-    """Smallest eigenvalue gap of H_eff -- the adiabaticity meter of §4.4."""
+    """Smallest eigenvalue gap of H_eff -- the adiabaticity meter."""
     ev = torch.linalg.eigvalsh(H)
     return (ev[..., 1:] - ev[..., :-1]).abs().amin(dim=-1)
 
@@ -258,7 +271,8 @@ def w_nu_annihilation(s, t, u, me2, gf2, sin2w):
     )
 
 
-# --- complex reference kernels (tests only; the production real split lives below) ---------------
+# --- production kernels: the real/imaginary split (eqs. 124/125, 131/132, 139/140, 146/147,
+# 153/154). Every entry point returns (Re[K_G], Im[K_G], Re[K_L], Im[K_L]) as real (..., 3, 3).
 
 
 def _trace_map(Y):
@@ -266,56 +280,6 @@ def _trace_map(Y):
     eye = torch.eye(3, dtype=Y.dtype, device=Y.device)
     tr = Y.diagonal(dim1=-2, dim2=-1).sum(-1)[..., None, None]
     return Y + tr * eye
-
-
-def _tilde_complex(F):
-    eye = torch.eye(3, dtype=F.dtype, device=F.device)
-    return eye - F
-
-
-def kernels_nu_electron_complex(F3, f2, f4, w):
-    """Gain/loss kernels of the merged nu e^pm elastic process (eqs. 121/122, 128/129)."""
-    wY = lambda Y: w.to(Y.dtype) * Y  # noqa: E731 -- the W map is elementwise
-    k_g = ((1.0 - f2) * f4)[..., None, None] * wY(F3)
-    k_l = (f2 * (1.0 - f4))[..., None, None] * wY(_tilde_complex(F3))
-    return k_g, k_l
-
-
-def kernels_nu_annihilation_complex(F2, f3, f4, w):
-    """nu nubar -> e^- e^+ (eqs. 135/136); the transposes carry the antineutrino leg (eq. 137)."""
-    wY = lambda Y: w.to(Y.dtype) * Y  # noqa: E731
-    tr = lambda Y: Y.transpose(-1, -2)  # noqa: E731
-    k_g = (f3 * f4)[..., None, None] * wY(tr(_tilde_complex(F2)))
-    k_l = ((1.0 - f3) * (1.0 - f4))[..., None, None] * wY(tr(F2))
-    return k_g, k_l
-
-
-def kernels_nu_self_complex(F2, F3, F4, pref):
-    """nu nu -> nu nu (eqs. 143/144), pref = 8 G_F^2 s^2."""
-    p = pref[..., None, None].to(F2.dtype)
-    F2t, F3t, F4t = (_tilde_complex(X) for X in (F2, F3, F4))
-    k_g = p * (F3 @ _trace_map(F2t @ F4) + F4 @ _trace_map(F2t @ F3))
-    k_l = p * (F3t @ _trace_map(F2 @ F4t) + F4t @ _trace_map(F2 @ F3t))
-    return k_g, k_l
-
-
-def kernels_nu_pair_complex(F2, F3, F4, pref):
-    """nu nubar -> nu nubar (eqs. 150/151), pref = 8 G_F^2 u^2; legs 2 and 4 are antineutrinos."""
-    p = pref[..., None, None].to(F2.dtype)
-    tr = lambda Y: Y.transpose(-1, -2)  # noqa: E731
-    F2t, F3t, F4t = (_tilde_complex(X) for X in (F2, F3, F4))
-    k_g = p * (_trace_map(tr(F2t) @ tr(F4)) @ F3 + _trace_map(F3 @ tr(F4)) @ tr(F2t))
-    k_l = p * (_trace_map(tr(F2) @ tr(F4t)) @ F3t + _trace_map(F3t @ tr(F4t)) @ tr(F2))
-    return k_g, k_l
-
-
-def collision_complex(k_g, k_l, F1):
-    """C = 1/2 {K_G, Ftilde_1} - 1/2 {K_L, F_1} (eq. 103, without the 1/(2E1) and S^(p))."""
-    return 0.5 * (anticommutator(k_g, _tilde_complex(F1)) - anticommutator(k_l, F1))
-
-
-# --- production kernels: the real/imaginary split (eqs. 124/125, 131/132, 139/140, 146/147,
-# 153/154). Every entry point returns (Re[K_G], Im[K_G], Re[K_L], Im[K_L]) as real (..., 3, 3).
 
 
 def kernels_nu_electron(R3, I3, f2, f4, w):
@@ -413,21 +377,21 @@ def collision_re_im(re_kg, im_kg, re_kl, im_kl, R1, I1):
 def kappa_components(re_kg, re_kl):
     """Own-component collision damping -d(C_ab)/d(F_ab) = 1/2 (A_aa + A_bb), A = Re[K_G + K_L].
 
-    The R and I species of a pair share it (§1.4); the R/I cross-terms and the flavour off-diagonal
-    Jacobian entries are the deliberately-neglected cross-couplings of §4.3.
+    The R and I species of a pair share it; the R/I cross-terms and the flavour off-diagonal
+    Jacobian entries are deliberately neglected.
     """
     d = (re_kg + re_kl).diagonal(dim1=-2, dim2=-1)
     return torch.stack([0.5 * (d[..., a] + d[..., b]) for a, b, _ in COMPONENTS], dim=-1)
 
 
-# --- the adiabatic closure: derived off-diagonals (V6) --------------------------------------------
+# --- the adiabatic closure: derived off-diagonals --------------------------------------------
 
 
 def damping_matrix(kappa: torch.Tensor):
     """(..., 9) `kappa_components` -> (..., 3, 3) symmetric pair damping D_ab, zero diagonal.
 
     D_ab is the off-diagonal collision damping of the damping approximation C_ab = -D_ab F_ab; the
-    R and I species of a pair share it (§1.4), so the R component of each pair carries it.
+    R and I species of a pair share it, so the R component of each pair carries it.
     """
     zero = torch.zeros_like(kappa[..., 0])
     rows = [[zero, zero, zero] for _ in range(3)]
@@ -460,8 +424,8 @@ def attractor(Hh: torch.Tensor, f_diag: torch.Tensor, D: torch.Tensor | None = N
 
     `D=None` selects the Delta >> D limit (R* = -h dF / Delta, I* = 0), used wherever D is not
     available -- inside the kernels, where the damping only exists after the inner-MC average. The
-    R error is O((D/Delta)^2) and the dropped I* is O(D/Delta) of R*; measured gap/H >= 2.1e3
-    against D/H = O(1..10) makes both far below the sector budget (see `AdiabaticClosure`).
+    R error is then O((D/Delta)^2) and the dropped I* is O(D/Delta) of R*; `AdiabaticClosure`
+    reports the margin.
     """
     h, delta, dF = _pair_terms(Hh, f_diag)
     tiny = torch.finfo(Hh.dtype).tiny
@@ -477,8 +441,8 @@ def osc_pair_rate(Hh: torch.Tensor, f_diag: torch.Tensor, D: torch.Tensor):
 
     The rate at which the closure exchanges occupancy between flavours a and b: S_a = sum_b w_ab
     dF_ab, so w is both the source's kernel and (row-summed) its own-f slope. In the Delta >> D
-    limit w_ab -> 2 (h/Delta)^2 D_ab -- i.e. the collision damping AMPLIFIED by the squared mixing
-    strength, which for the mu-tau pair is |tan 2*theta23|^2/2 ~ 64 (NEFF_MIXING_PLAN.md §0.7 F-S2).
+    limit w_ab -> 2 (h/Delta)^2 D_ab -- the collision damping AMPLIFIED by the squared mixing
+    strength |tan 2*theta_ab|^2/2, which on the mu-tau pair is large.
     """
     h, delta, _ = _pair_terms(Hh, f_diag)
     tiny = torch.finfo(Hh.dtype).tiny
@@ -508,46 +472,43 @@ def osc_source(Hh: torch.Tensor, f_diag: torch.Tensor, D: torch.Tensor):
 def osc_slope(Hh: torch.Tensor, f_diag: torch.Tensor, D: torch.Tensor):
     """(..., 3) -dS_a/df_a = sum_b w_ab -- the source's own-f relaxation rate.
 
-    S is NOT a slow source: on the mu-tau pair this is ~64 times the collision damping, so leaving
+    S is NOT a slow source: on the mu-tau pair it is orders above the collision damping, so leaving
     it outside the Patankar rate makes the mu-tau difference mode explode at the march's own step
-    floor (§0.7 F-S2). It is a genuine damping (positive, toward flavour equality), so it belongs in
+    floor. It is a genuine damping (positive, toward flavour equality), so it belongs in
     `CollisionStepTerm.kappa`; the residual cross term sum_b w_ab f_b stays explicit and the
     difference mode then contracts as (1 - h w)/(1 + h w) at every step size.
     """
     return osc_pair_rate(Hh, f_diag, D).sum(dim=-1)
 
 
-# --- the EXACT quasi-static generator (V8): no pairwise split, no h/Delta expansion ---------------
+# --- the EXACT quasi-static generator: no pairwise split, no h/Delta expansion ---------------
 
 
 def exact_generator(Hh: torch.Tensor, D: torch.Tensor, floor: float = 1e-8):
     """(..., 3, 3) W with S = W @ f_diag -- the flavour generator with NOTHING expanded.
 
-    `osc_source`/`osc_slope` reduce the quasi-static balance one PAIR at a time, which drops the
-    coupling between different pairs' coherences. That coupling is not small: h_mutau is the LARGEST
-    off-diagonal of H_eff, so it mixes the e-mu and e-tau coherences strongly, and the pairwise form
-    mis-states the observable e<->x transfer by up to 7.5x with a factor-12 error in its y-shape
-    (NEFF_MIXING_PLAN.md §0.11). The exact reduction costs one 6x6 solve per node.
-
     The linearised QKE on g = (3 diagonals; 6 off-diagonals) is `dg/dlnx = [[A, B], [C, E]] g` with
     the rotational part from `omega_matrix` and the damping-approximation collision `-D_ab` on the
-    off-diagonals only. Eliminating the off-diagonals on the slow manifold (they relax at
-    |D + i*Delta|, the diagonals at |W| -- margin measured in §0.11 (c)) gives the Schur complement
+    off-diagonals only. Eliminating the off-diagonals on the slow manifold gives the Schur complement
 
         W = A - B E^-1 C            (A == 0 here: diagonals never feed diagonals directly)
 
-    Properties, all tested: W is symmetric, its ROWS and COLUMNS sum to zero (so it conserves the
-    flavour trace exactly and equal occupancies are a fixed point), its spectrum is <= 0, and in the
-    |h/Delta| << 1 limit it reduces entrywise to `osc_pair_rate`. `-W_aa` is the own-f relaxation
-    rate the Patankar solver needs, and it is >= 0.
+    one 6x6 solve per node, where `osc_source`/`osc_slope` reduce one PAIR at a time and so drop the
+    coupling between different pairs' coherences (not small: h_mutau is the largest off-diagonal of
+    H_eff). W is symmetric with zero row and column sums (exact trace conservation), spectrum <= 0,
+    and reduces entrywise to `osc_pair_rate` as |h/Delta| -> 0.
 
     `Hh` MUST be H_eff already divided by the Hubble rate (same clock as D), exactly as `attractor`
-    requires. The damping is the ONLY regulator: at D = 0 the off-diagonals never relax and there is
-    no quasi-static limit, so E goes singular. `floor` lifts each node's dampings to a fraction of
-    that node's own largest one (never to E's scale -- |E| runs ~1e10 above D late in the march, so
-    an E-relative ridge would act as a huge spurious damping); a node with NO damping at all is
-    collisionless, which means no collision-driven flavour transfer, and returns exactly zero.
+    requires. The damping is the ONLY regulator: at D = 0 the off-diagonals never relax and E goes
+    singular. `floor` lifts each node's dampings to a fraction of that node's own largest one (never
+    to E's scale, which runs orders above D and would act as a huge spurious damping); a node with no
+    damping at all is collisionless and returns exactly zero.
+
+    The 6x6 is conditioned ~1e10, so float64 is required, not a preference.
     """
+    assert Hh.dtype == torch.float64, (
+        f"exact_generator needs float64 (the 6x6 is conditioned ~1e10); got {Hh.dtype}"
+    )
     hub = Hh.new_ones(())
     J = -omega_matrix(Hh, hub)  # dg/dlnx = -Omega g
     d_idx = torch.tensor(DIAG_COMPONENTS, device=Hh.device)
@@ -600,10 +561,10 @@ def reduce_generator(W: torch.Tensor, slots):
     |slots_i| -- which is the exact energy/number conservation of the merged march.
 
     Reducing HERE, on the matrix, is not the same as reducing the source and slope vectors
-    separately, and the difference is the whole point. `-What_xx` is the merged species' own-f rate,
-    R_ex/2 <= 0.72*D; the slot-average of `-W_aa` is ~59*D, because that carries the mu-tau
-    DIFFERENCE mode -- which acts on f_mu - f_tau == 0 and must cancel, and only does so once the
-    off-diagonal mu-tau entry is summed back in (NEFF_MIXING_PLAN.md §0.15).
+    separately, and the difference is the whole point: `-What_xx` is the merged species' own-f rate,
+    while the slot-average of `-W_aa` also carries the mu-tau DIFFERENCE mode -- which acts on
+    f_mu - f_tau == 0 and must cancel, and only does so once the off-diagonal mu-tau entry is summed
+    back in.
     """
     n = len(slots)
     if all(len(s) == 1 for s in slots) and n == W.shape[-1]:
@@ -628,7 +589,7 @@ def psd_clamp(
 
     - pairwise Cauchy-Schwarz, |F_ab| <= cap*sqrt(f_a f_b). NECESSARY (F's eigenvalues live in
       [0, 1]) but NOT sufficient: f = (.4, .4, .4) with all three pairs on the bound and signs
-      (+, +, -) has eigenvalue -0.4 while no single pair violates anything (§0.7 F-S4).
+      (+, +, -) has eigenvalue -0.4 while no single pair violates anything.
     - Gershgorin, sum_{b!=a} |F_ab| <= cap*min(f_a, 1-f_a) per row. SUFFICIENT for both F >= 0 and
       1 - F >= 0, and O(1) on a 3x3 -- an eigendecomposition in `matrices` would run per leg per
       process per chunk. Conservative by construction; `diagnostics` reports the eigenvalue itself
@@ -637,7 +598,7 @@ def psd_clamp(
     The pairwise attractor is perturbative in h/Delta and overshoots in the large-mixing window, so
     this is a guard on a known-invalid state, not a physics adjustment (and `osc_source` is computed
     from its own expression, so trace conservation is untouched). A clamped fraction that is not ~0
-    is the signal to move to the ATAO closure (NEFF_MIXING_PLAN.md §v6.5).
+    is the signal to move to the ATAO closure.
 
     `with_frac` is opt-in because reading the fraction is a device sync, and the kernels' entry point
     (`AdiabaticClosure.matrices`) runs per leg per process per chunk; only telemetry asks for it.
@@ -663,7 +624,7 @@ def psd_clamp(
 
 
 class AdiabaticClosure:
-    """The three flavour diagonals plus the derived off-diagonals (NEFF_MIXING_PLAN.md V6/V8).
+    """The three flavour diagonals plus the derived off-diagonals.
 
     `particles` and `bath_ips` are PER FLAVOUR SLOT, in flavour order (e, mu, tau), and may repeat:
     a bath that merges mu and tau into one marched nu_x passes `bath_ips = [1, 2, 2]` with nu_x
@@ -691,6 +652,11 @@ class AdiabaticClosure:
         self.slots = tuple(
             tuple(k for k, i in enumerate(self.bath_ips) if i == ip) for ip in self.species_ips
         )
+        # slot -> its species index, the inverse of `slots` (get_f is per species, not per slot)
+        self._slot_species = [0] * len(self.particles)
+        for j, slot in enumerate(self.slots):
+            for k in slot:
+                self._slot_species[k] = j
         for ip, slots in zip(self.species_ips, self.slots, strict=True):
             p = self.particles[slots[0]]
             assert all(self.particles[k] is p for k in slots), f"bath ip {ip} spans two particles"
@@ -724,20 +690,21 @@ class AdiabaticClosure:
 
         A merged species repeats: the two-state bath returns (f_e, f_x, f_x), which is exactly the
         `f_mu = f_tau` reduction -- it also empties the mu-tau coherence (dF_mutau == 0, so
-        `attractor` returns F*_mutau == 0) without any special case downstream.
+        `attractor` returns F*_mutau == 0) without any special case downstream. get_f is evaluated
+        once per DISTINCT species and expanded back over the slots (`species_f` contracts the same way).
         """
-        return torch.stack([p.get_f(y) for p in self.particles], dim=-1)
+        per_species = [self.particles[s[0]].get_f(y) for s in self.slots]
+        return torch.stack([per_species[j] for j in self._slot_species], dim=-1)
 
     def rho_nu(self):
-        """The eq. 101 matrix rho_nu = 2 int d^3p/(2pi)^3 p Re[F], DIAGONAL under v6.
+        """The eq. 101 matrix rho_nu = 2 int d^3p/(2pi)^3 p Re[F], DIAGONAL under the closure.
 
         PER FLAVOUR: `get_energy_density` carries the particle's dofs, so a species merging several
         flavours must be divided by how many it carries, else its H_eff entries -- and with them the
         splittings Delta_eb the whole closure turns on -- come out scaled by that count.
 
         The off-diagonal entries would be a moment of R*, second order in the flavour structure and
-        ~1% of h_ab at worst (NEFF_MIXING_PLAN.md §v6.5); they are dropped, as §4.3's neglected
-        blocks are.
+        a per-cent of h_ab at worst; they are dropped, like the closure's other neglected blocks.
         """
         per_slot = [1.0 / len(self.index_of(ip)) for ip in self.bath_ips]
         e = [
@@ -747,7 +714,7 @@ class AdiabaticClosure:
         return torch.diag(torch.stack(e))
 
     def _scale_factor(self):
-        return math.exp(self.electron._logx) / self.electron.mass0
+        return math.exp(self.electron.logx) / self.electron.mass0
 
     def _vacuum(self, a, y):
         key = (a, y.dtype, y.device)
@@ -799,13 +766,12 @@ class AdiabaticClosure:
 
         The EXACT quasi-static generator (`exact_generator`), reduced to species space
         (`reduce_generator`) -- no pairwise split and no h/Delta expansion, so this carries the
-        coupling between different pairs' coherences that the observable e<->x transfer turns on
-        (§0.11 (b) measures the pairwise form 7.5x too slow below 2 MeV).
+        coupling between different pairs' coherences that the observable e<->x transfer turns on.
 
-        The slope is the reduced own-species rate `-What_ii`. On the two-state bath that is R_ex for
-        nu_e and R_ex/2 per nu_x mode, both <= 1.43*D -- so unlike the pairwise mu-tau slope (~64*D)
-        it does NOT have to ride in the Patankar rate, which is what lets the committed exchange stay
-        zero-sum (NEFF_MIXING_PLAN.md v8.1 (C)). The caller decides; see `NeffMixing.osc_implicit`.
+        The slope is the reduced own-species rate `-What_ii`. On the two-state bath that stays within
+        a small multiple of D -- so unlike the pairwise mu-tau slope it does NOT have to ride in the
+        Patankar rate, which is what lets the committed exchange stay zero-sum. The caller decides;
+        see `NeffMixing.osc_implicit`.
         """
         zero = torch.zeros_like(kappa[..., : len(self.slots)])
         if not self.couplings.osc_scale:
@@ -818,13 +784,18 @@ class AdiabaticClosure:
         """(..., n) one occupancy per species, from the (..., 3) per-slot stack."""
         return torch.stack([f_slots[..., s[0]] for s in self.slots], dim=-1)
 
-    def damping_margin(self, y: torch.Tensor, kappa: torch.Tensor):
+    def damping_margin(self, y: torch.Tensor, kappa: torch.Tensor, Hh: torch.Tensor | None = None):
         """max_ab |D_ab / Delta_ab| at `y` -- the Delta >> D margin the kernels' closure rests on.
 
         Split out from `diagnostics` so the march can feed it the (Ns, 9) damping the step term
-        already computed, instead of paying for a shadow draw (`NeffMixing.mixing_diagnostics`).
+        already computed, instead of paying for a shadow draw (`NeffMixing.mixing_diagnostics`);
+        `Hh` likewise, so the shared caller pays for h_eff_over_hubble once.
         """
-        _, delta, _ = _pair_terms(self.h_eff_over_hubble(y), self.occupancies(y))
+        # Delta comes from Hh's diagonal alone, so the occupancies _pair_terms would need for dF
+        # (one get_f per flavour slot) are pure waste here
+        Hh = self.h_eff_over_hubble(y) if Hh is None else Hh
+        d = Hh.diagonal(dim1=-2, dim2=-1)
+        delta = d.unsqueeze(-1) - d.unsqueeze(-2)
         D = damping_matrix(kappa)
         eye = torch.eye(3, dtype=D.dtype, device=D.device)
         return float(
@@ -841,9 +812,9 @@ class AdiabaticClosure:
         Hh = self.h_eff_over_hubble(y)
         f = self.occupancies(y)
         Rs, Is = attractor(Hh, f)
-        Rc, Ic, frac = psd_clamp(Rs, Is, f, self.psd_cap, with_frac=True)
-        d = f.clamp(min=0.0)
-        bound = (d.unsqueeze(-1) * d.unsqueeze(-2)).sqrt()
+        Rc, _, frac = psd_clamp(Rs, Is, f, self.psd_cap, with_frac=True)
+        d = f.clamp(min=0.0, max=1.0)  # the pairwise bound psd_clamp enforces, cap included
+        bound = self.psd_cap * (d.unsqueeze(-1) * d.unsqueeze(-2)).sqrt()
         mag = (Rs * Rs + Is * Is).sqrt()
         ratio = mag / bound.clamp(min=torch.finfo(mag.dtype).tiny)
         h, delta, dF = _pair_terms(Hh, f)
@@ -851,15 +822,12 @@ class AdiabaticClosure:
         hub = self.hubble().reshape(-1)
         tiny = torch.finfo(h.dtype).tiny
         hd = h.abs() / delta.abs().clamp(min=tiny) * (1.0 - eye)
-        # The mu-tau pair sits at |h/Delta| ~ 5.7 for every (x, y) -- a PMNS constant, since the
-        # matter potential is flavour-blind between mu and tau -- so a raw threshold fires on every
-        # run (§0.7 F-S1). What a threshold can sensibly go on is the OBSERVABLE part: Pi_e is the
-        # only thing distinguishing flavours downstream, so mu and tau are interchangeable, and a
-        # closure error in their mutual transfer moves neither the trace, nor N_eff, nor the EM flux
-        # (only the collision operator's mild non-linearity sees it, at O((f_mu - f_tau)^2)).
-        # Within the observable pairs the error still scales with what they transfer, i.e. with dF;
-        # the share is normalised GLOBALLY over the grid so a y where dF happens to cross zero
-        # cannot promote local noise back to 1.
+        # The mu-tau pair's |h/Delta| is a PMNS constant (the matter potential is flavour-blind
+        # between mu and tau), so a raw threshold fires on every run. A threshold belongs on the
+        # OBSERVABLE part: Pi_e is the only thing distinguishing flavours downstream, so a closure
+        # error in the mu-tau transfer moves neither the trace, nor N_eff, nor the EM flux. Within
+        # the observable pairs the error scales with what they transfer (dF); the share is
+        # normalised GLOBALLY so a y where dF crosses zero cannot promote local noise back to 1.
         pi = Hh.new_tensor(PI_E)
         obs = (pi.unsqueeze(-1) - pi.unsqueeze(-2)).abs()  # 1 on the e-mu / e-tau pairs, else 0
         share = obs * dF.abs() / dF.abs().max().clamp(min=tiny)
@@ -876,11 +844,7 @@ class AdiabaticClosure:
             "min_eig_F": float(ev.min()),
             "max_eig_F": float(ev.max()),
             "max_offdiag": float(mag.max()),
-            # the closure's TRUE expansion parameter (D/Delta only bounds the dropped I* branch).
-            # ~1e-5 under matter domination; 0.21-0.23 on the electron pairs once the vacuum term
-            # wins, and a fixed ~5.7 on mu-tau -- where the pairwise attractor and the flavour-basis
-            # diagonals both stop meaning anything. The trace, and so N_eff, survives; per-flavour
-            # spectra there are basis artifacts.
+            # the closure's TRUE expansion parameter (D/Delta only bounds the dropped I* branch)
             "max_h_over_delta": float(hd.max()),
             "h_over_delta_weighted": float((hd * share).max()),
         }
@@ -889,7 +853,7 @@ class AdiabaticClosure:
             "Hubble is not batch-constant: the closure divides H_eff by a scalar rate"
         )
         if kappa is not None:
-            out["max_D_over_gap"] = self.damping_margin(y, kappa)
+            out["max_D_over_gap"] = self.damping_margin(y, kappa, Hh=Hh)
         return out
 
 
@@ -909,7 +873,7 @@ def bennett_dfit(s):
     accurate to 0.25% on s in [1e-4, 1e3]. Used by scripts/mixing_damping_benchmark.py.
     """
     s = torch.as_tensor(s)
-    ls = s.clamp(min=1e-30).log()
+    ls = s.clamp(min=_tiny_like(s)).log()
     a0, a1, a2 = _DFIT_A
     b1, b2 = _DFIT_B
     e_slow, e_fast = (-0.01 * s).exp(), (-1.01 * s).exp()
@@ -941,7 +905,7 @@ class MixingCollisionTerm(CollisionTerm):
     def _comoving_couplings(self):
         # comoving rule (see NeffCollisionTerm): GF^2 -> GF^2/a^4, me^2 -> a^2 me^2
         e = self.particles[0]
-        a = math.exp(e._logx) / e.mass0
+        a = math.exp(e.logx) / e.mass0
         return self.GF**2 / a**4, (a * self.me) ** 2
 
     def _leg_momenta(self, p):
@@ -995,8 +959,8 @@ class MixingNuElectron(MixingCollisionTerm):
         s = me2 + 2.0 * minkowski_inner(p1, p2)
         t = -2.0 * minkowski_inner(p1, p3)
         u = 2.0 * me2 - s - t
-        gf2 = torch.as_tensor(gf2, dtype=s.dtype, device=s.device).expand_as(s)
-        me2_t = torch.as_tensor(me2, dtype=s.dtype, device=s.device).expand_as(s)
+        gf2 = _as_field(gf2, s)
+        me2_t = _as_field(me2, s)
         w = w_nu_electron(s, t, u, me2_t, gf2, self.sin2w)
         electron = self.particles[self.idxs_in[1]]
         f2, f4 = electron.get_f(ys[1]), electron.get_f(ys[3])
@@ -1013,8 +977,8 @@ class MixingNuAnnihilation(MixingCollisionTerm):
         s = 2.0 * minkowski_inner(p1, p2)
         t = me2 - 2.0 * minkowski_inner(p1, p3)
         u = 2.0 * me2 - s - t
-        gf2 = torch.as_tensor(gf2, dtype=s.dtype, device=s.device).expand_as(s)
-        me2_t = torch.as_tensor(me2, dtype=s.dtype, device=s.device).expand_as(s)
+        gf2 = _as_field(gf2, s)
+        me2_t = _as_field(me2, s)
         w = w_nu_annihilation(s, t, u, me2_t, gf2, self.sin2w)
         electron = self.particles[self.idxs_out[0]]
         f3, f4 = electron.get_f(ys[2]), electron.get_f(ys[3])

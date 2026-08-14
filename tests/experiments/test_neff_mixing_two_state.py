@@ -219,7 +219,7 @@ def _books(bath, y, eps, nsamples=8):
         s_eff = term.step_term - term.kappa * dg  # what stepper._push_committed_flux hands back
         bath.set_committed_step_term(ip, y, s_eff)
         committed += bath._nu_flux_of(ip, y, s_eff)[0]
-        debited += bath._coll_flux[ip][0]
+        debited += bath._coll_flux[ip]
         exchange += bath._osc_flux[ip]
         want += bath._nu_flux_of(ip, y, term.step_term - osc - d_coll * dg)[0]
         scale += abs(bath._nu_flux_of(ip, y, term.step_term - osc)[0])
@@ -327,14 +327,15 @@ def test_the_picard_radius_meter_bounds_the_explicit_sources_contraction():
 def test_the_trace_meter_reads_the_surviving_grid_channel():
     """`osc_trace_E`: the exchange is zero-sum pointwise, but each species estimates its share on its
     own outer draw with its own MC damping, so the dof-weighted sum of the energy moments is not.
-    That residual is what a shared nu-sector draw would remove (§0.14 d)."""
+    That residual is what a shared nu-sector draw would remove."""
     bath, _, sp, y = _build2(em_coupling=True)
     _degenerate(sp)
     assert "osc_trace_E" not in bath.mixing_diagnostics(y)  # nothing committed yet
     _heat(sp[1], 0.05)
-    _books(bath, y, 0.0)
+    scale = _books(bath, y, 0.0)[-1]
     trace = bath.mixing_diagnostics(y)["osc_trace_E"]
-    assert trace != 0.0 and abs(trace) < 10.0
+    # MC residual, not a drain: small RELATIVE to the flux it is a residual of
+    assert trace != 0.0 and abs(trace) < 1e-2 * scale
     # degenerate flavours: no exchange at all, so the channel is exactly zero
     n, _, sp0, y0 = _build2(em_coupling=True)
     _degenerate(sp0)

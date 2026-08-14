@@ -1,6 +1,6 @@
 # Neutrino mixing (PDF Sec. 5.1) with the V6 adiabatic closure and the V8 two-state march: the
 # flavour DIAGONALS are ordinary marched species, the six off-diagonals are derived from the
-# quasi-static attractor of the damped oscillation balance. See NEFF_MIXING_PLAN.md.
+# quasi-static attractor of the damped oscillation balance.
 #   venv/bin/python run.py --config-name=neff_mixing exp_type=neff_mixing
 defaults:
  - neff
@@ -42,6 +42,16 @@ model:
   dm2_31: 2.51e-15          # MeV^2 (2.51e-3 eV^2)
   m_W: 80379.0
   m_Z: 91187.6
+
+# the Run C window, restated rather than inherited (neff.yaml's [-2, 0] is a DEBUG window that
+# crosses neither decoupling nor annihilation; inheriting neff_runC would also pull its electron
+# quadrature and em_closure). Kept in sync with config/neff_runC.yaml.
+evolution:
+ logx_min: -4.605           # x0 = 1e-2, as 2012.02726 / FortEPiaNO
+ logx_max: 5.0              # x ~ 148; T_EM/T0 asymptotic by logx~4.4
+ dlogx_max: 1.5             # shrinks toward dlogx_min in the stiff start + annihilation
+ error_norm:
+  rtol: 1e-4                # the pi controller actually binds on this window
 
 bath:
  _target_: experiments.neff.bath.NeffMixing

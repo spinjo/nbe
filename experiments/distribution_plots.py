@@ -5,7 +5,6 @@ fixed decade gridlines and a fixed (1e-7, 1e1) window.
 `setpoints` maps clock value -> vals dict (or -> {ip: vals} when multi); vals carries the grid
 under `grid_key` plus the learned/reference curves under caller-named keys."""
 
-import matplotlib.pyplot as plt
 import numpy as np
 
 YREF = [1e0, 1e-2, 1e-4, 1e-6]  # gridlines on the log deviation panels
@@ -46,6 +45,8 @@ def plot_three_panel(
     (ylabel, diff_label, ratio_label); fix_ylim pins the top panel to the reference's O(1) range
     (density pages; f(y) spans decades and autoscales); `true_label` names the reference curve
     ("true" for equilibrium, "BE endpoint" for best)."""
+    import matplotlib.pyplot as plt
+
     ylabel, diff_label, ratio_label = labels
     for clock, ip, vals in iter_setpoints(setpoints, multi=multi):
         z = np.asarray(vals[grid_key])
@@ -83,9 +84,11 @@ def plot_three_panel(
             ax.set_yticks(YREF)
             for yv in YREF:
                 ax.axhline(yv, color="k", ls="--", lw=0.5)
+            # fixed window so pages are comparable across runs -- but it CLIPS both ways, so a
+            # curve pinned to the top edge means "off the scale", not "at 10"
             ax.set_ylim(1e-7, 1e1)
         if log_x:
             ax3.set_xscale("log")
         ax3.set_xlabel(xlabel)
         fig.savefig(file, format="pdf")
-        plt.close()
+        plt.close(fig)

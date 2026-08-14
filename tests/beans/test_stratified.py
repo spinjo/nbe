@@ -14,6 +14,7 @@ import torch
 from beans.mlp import MLP
 from beans.particle import EquilibriumParticle, LearnedParticle
 from beans.stratified import (
+    _WARNED,
     DEFAULT_TOL,
     StratifiedLaw,
     _align_row_params,
@@ -27,11 +28,17 @@ from beans.stratified import (
     mixture_cdf,
     mixture_icdf,
     sample_stratified,
-    stratified_uniforms,
     systematic_counts,
 )
 
 GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
+
+
+@pytest.fixture(autouse=True)
+def _reset_warn_once():
+    # _WARNED is a module global no filter can restore: without this the negative "must not warn"
+    # assertions go vacuous as soon as anything in the session has warned at the same key
+    _WARNED.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -151,30 +158,6 @@ def _fermion_hetero_particle(spread, Ns=6, mass=0.3, n_dist=10, seed=0):
     return p
 
 
-def _equi_hetero_particle(
-    mass, is_boson, chem_pot, Ns=6, n_dist=8, temperature=1.3, spread=0.5, seed=0
-):
-    """Learnable (per-control-point net) EquilibriumParticle -- H regime for the equi weighted
-    law: num_rho>0 so the particle never pools, and a net-driven temperature per row makes rows
-    genuinely distinct."""
-    torch.manual_seed(seed)
-    p = EquilibriumParticle(
-        mass=mass,
-        is_boson=is_boson,
-        temperature=temperature,
-        dofs=2,
-        chem_pot=chem_pot,
-        n_dist=n_dist,
-        num_quad=64,
-        net=_mlp_net,
-        num_rho=2,
-        learn_temperature=True,
-    )
-    p.set_logx(0.0)
-    p.prepare(spread * torch.randn(Ns, 2))
-    return p
-
-
 def _unpooled_sample(p, nsamples, measure="eta", seed=55):
     """Force the per-row (R=Ns) weighted path on a particle that would otherwise emit a pooled
     (R=1) law, by defeating the num_rho==0 discriminator -- the physical state (already prepared)
@@ -204,6 +187,13 @@ def test_gamma_icdf_matches_scipy():
             torch.testing.assert_close(z, ref, rtol=1e-6, atol=1e-9)
 
 
+def _stratified_uniforms(B):
+    """The jittered one-per-stratum grid sample_stratified builds inline; a test-local helper now
+    that the module no longer exports it."""
+    j = torch.arange(B, dtype=torch.float64)
+    return (j + torch.rand(B, dtype=torch.float64)) / B
+
+
 def test_mixture_icdf_roundtrip():
     torch.manual_seed(1)
     for _ in range(3):
@@ -211,7 +201,7 @@ def test_mixture_icdf_roundtrip():
         lw = torch.log_softmax(torch.randn(n), 0)
         c = 1 + torch.rand(n) * 12
         r = 0.2 + torch.rand(n) * 4
-        u = stratified_uniforms(1000)
+        u = _stratified_uniforms(1000)
         z = mixture_icdf(lw, c, r, u, tol=1e-9)  # matches the assertion below (cold mean init)
         torch.testing.assert_close(mixture_cdf(lw, c, r, z), u, rtol=0, atol=1e-9)
         assert (z[1:] >= z[:-1]).all()  # sorted u -> sorted z (monotone quantile)
@@ -287,9 +277,9 @@ def test_twostage_init_converges_within_default_budget():
     torch.testing.assert_close(mixture_cdf(lw, c, r, z), u, rtol=0, atol=1e-9)
 
 
-def test_stratified_uniforms_one_per_stratum():
+def test_the_stratified_grid_has_one_point_per_stratum():
     B = 500
-    u = stratified_uniforms(B)
+    u = _stratified_uniforms(B)
     assert (u > 0).all() and (u < 1).all()
     edges = torch.arange(B + 1) / B
     assert ((u >= edges[:-1]) & (u < edges[1:])).all()  # exactly one point in each 1/B stratum
@@ -338,7 +328,7 @@ def test_hetero_path_reproduces_fast_path_pointwise():
     p.prepare(torch.zeros(Ns, 0))  # num_rho=0 -> identical rows (expand view) at Ns>1
     torch.manual_seed(77)
     y_fast, lq_fast = sample_stratified(p, nsamples, tol=1e-9)
-    with patch("beans.stratified._rows_identical", return_value=False):
+    with patch("beans.stratified.rows_identical", return_value=False):
         torch.manual_seed(77)
         y_gen, lq_gen = sample_stratified(p, nsamples, tol=1e-9)
     # equal up to the solver residual (different inits, same root) -- pointwise, not just in law
@@ -409,7 +399,7 @@ def test_fermion_takes_weighted_path_no_fallback():
 
 def test_particle_without_stratified_law_falls_back_to_iid():
     """A particle whose stratified_law is unimplemented (base AbstractParticle default) still
-    gets a correct, warned iid draw -- the general capability-guard contract."""
+    gets a correct iid draw -- the general capability-guard contract."""
     from beans.particle import AbstractParticle
 
     class _Dummy(AbstractParticle):
@@ -422,9 +412,10 @@ def test_particle_without_stratified_law_falls_back_to_iid():
 
     p = _Dummy(mass=1.0, is_boson=True, temperature=1.3, dofs=1)
     p.rho = torch.zeros(1, 0)
-    with pytest.warns(UserWarning, match="no stratified_law"):
-        y, log_q = sample_stratified(p, 8)
-    assert y.shape == (1, 8)
+    y, log_q = sample_stratified(p, 8)
+    torch.testing.assert_close(y, torch.ones(1, 8), rtol=0, atol=0)
+    torch.testing.assert_close(log_q, p.get_log_prob(y), rtol=0, atol=0)
+    assert sample_stratified(p, 8, return_log_q=False)[1] is None
 
 
 # --- 6. weighted laws (fermion / equilibrium particles; q(z) = M(z)*w(z)/Z) --------------------
@@ -570,8 +561,7 @@ def test_em_particle_stratified_law_is_none():
     p.prepare(torch.zeros(3, 0))
     assert p.stratified_law("eta") is None
     assert p.stratified_law("number") is None
-    with pytest.warns(UserWarning, match="no stratified_law"):
-        y, log_q = sample_stratified(p, 2)
+    y, log_q = sample_stratified(p, 2)
     torch.testing.assert_close(y, p.sample(2)[0])
 
 
@@ -765,8 +755,8 @@ def test_bracketed_newton_matches_unbracketed_within_tol():
     u = torch.rand(R, 40).clamp(1e-9, 1 - 1e-9)
     z_bracketed = _sample_weighted(law, u, N_tab=64, tol=1e-10)
 
-    def no_bracket(z, cdf_fn, pdf_fn, uu, iters, tol=1e-11, lo=None, hi=None):
-        return _safeguarded_newton(z, cdf_fn, pdf_fn, uu, iters, tol, lo=None, hi=None)
+    def no_bracket(z, cdf_fn, pdf_fn, uu, iters, tol=1e-11, lo=None, hi=None, tag=""):
+        return _safeguarded_newton(z, cdf_fn, pdf_fn, uu, iters, tol, lo=None, hi=None, tag=tag)
 
     with patch("beans.stratified._safeguarded_newton", no_bracket):
         z_unbracketed = _sample_weighted(law, u, N_tab=64, tol=1e-10)
@@ -805,3 +795,12 @@ def test_weighted_cap_warning_still_fires_with_small_iters():
     u = torch.rand(1, 200).clamp(1e-9, 1 - 1e-9)
     with pytest.warns(UserWarning, match="iteration cap"):
         _sample_weighted(law, u, N_tab=64, iters=1, tol=1e-13)
+
+
+def test_measure_powers_mirror_the_particle_table():
+    """_MEASURE_POWERS is duplicated (not imported) to keep particle.py <-> stratified.py acyclic;
+    this is the check the duplication comment promises."""
+    from beans.particle import G_MEASURE_POWERS
+    from beans.stratified import _MEASURE_POWERS
+
+    assert _MEASURE_POWERS == dict(G_MEASURE_POWERS)

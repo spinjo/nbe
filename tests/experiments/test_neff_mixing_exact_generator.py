@@ -58,7 +58,7 @@ def _physical(T, y):
 
 
 def _grid():
-    for T in (20.0, 10.0, 5.0, 3.0, 2.0, 1.5, 1.0, 0.5, 0.2):
+    for T in (20.0, 10.0, 5.0, 3.0, 2.0, 1.5, 1.0, 0.5, 0.2, 0.05, 0.01):
         for y in (0.3, 1.0, 3.15, 8.0, 15.0, 25.0):
             yield T, y
 
@@ -90,15 +90,6 @@ def test_the_generator_broadcasts_over_a_batch_of_nodes():
     assert W.shape == (3, 3, 3)
     for i, (h, d) in enumerate(nodes):
         assert torch.allclose(W[i], mx.exact_generator(h, d), rtol=1e-10, atol=0.0)
-
-
-def test_the_solve_stays_conditioned_over_the_whole_march():
-    """H_eff/H spans ~10 decades between x0 and freeze-out, but E's CONDITION number is set by
-    PMNS ratios, not by that scale -- measured ~56 throughout. The row-sum residual is the meter."""
-    for T in (20.0, 5.0, 1.0, 0.2, 0.05, 0.01):
-        Hh, D = _physical(T, 3.15)
-        W = mx.exact_generator(Hh, D)
-        assert float(W.sum(dim=-1).abs().max()) <= 1e-12 * float(W.abs().max()), f"T={T}"
 
 
 # --- 2. the pairwise closure is its perturbative limit ---------------------------------------------

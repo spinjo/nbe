@@ -3,15 +3,16 @@
 The moment functionals m_k = sum_s d_k(y_s) g(y_s) are linear in g, so grad_theta m_k = J^T d_k;
 whitened as c_k = d_k/sqrt(w) they pass through the solver's own regularized inverse (apply_pinv ==
 F^-1 J^T sqrt(W)). The same inverse appears in the constraint operator and in its Gram, so
-``M @ step(r) == r`` holds at any rcond/diag_shift -- conditioning only selects WHICH theta-move
-realizes it.
+``M @ step(r) == r`` is independent of the SOLVER's rcond/diag_shift (conditioning only selects
+WHICH theta-move realizes it); both identities reduce to ``G @ Ginv == I``, which holds on
+range(G), i.e. up to this channel's own ``rcond`` filter on the k x k Gram.
 """
 
 from __future__ import annotations
 
 import torch
 
-from .solvers import _filtered_inverse, _robust_eigh
+from .solvers import filtered_inverse, robust_eigh
 
 
 class MomentChannel:
@@ -22,9 +23,14 @@ class MomentChannel:
     a leverage test, not the solver's spectral filter on F (det G ~ n^2*Var(E) for the (n, <E>)
     pair, so it cuts on relative energy spread)."""
 
-    def __init__(self, rows, gnorm, rcond=1e-10):
+    def __init__(self, rows, gnorm, rcond=1e-6):
         self.rows = rows
-        self.gnorm = max(float(gnorm), torch.finfo(torch.get_default_dtype()).tiny)
+        self._floor = torch.finfo(
+            rows.dtype if rows is not None else torch.get_default_dtype()
+        ).tiny
+        # a tensor gnorm is fetched in bind(), together with the rank -- one sync for both
+        self._gnorm_t = gnorm if torch.is_tensor(gnorm) else None
+        self.gnorm = None if self._gnorm_t is not None else max(float(gnorm), self._floor)
         self.rcond = rcond
         self.rank = 0
         self._M = None  # (k, Np) grad_theta m_k
@@ -41,20 +47,27 @@ class MomentChannel:
         factorization is cached (the solver instance is shared across species)."""
         if not self.k:
             return self
-        cols = [self.rows[:, j] for j in range(self.k)]
-        self._M = torch.stack([solver.vjp(c) for c in cols])
-        self._FM = torch.stack([solver.apply_pinv(c) for c in cols])
+        self._M = solver.vjp(self.rows).T  # (k, Np), all rows in one matmul
+        self._FM = solver.apply_pinv(self.rows).T
         G = self._M @ self._FM.T
         G = 0.5 * (G + G.T)  # symmetrize away the fp asymmetry of two separate matmuls
-        evals, evecs = _robust_eigh(G)
-        inv, keep = _filtered_inverse(evals.clamp_min(0), self.rcond, None)
+        evals, evecs = robust_eigh(G)
+        inv, keep = filtered_inverse(evals.clamp_min(0), self.rcond, None)
         self._Ginv = evecs @ (inv[:, None] * evecs.T)
-        self.rank = int(keep.sum())
+        stacked = [keep.sum().to(evals.dtype)]
+        if self._gnorm_t is not None:
+            stacked.append(self._gnorm_t.reshape(()).to(evals.dtype))
+        fetched = torch.stack(stacked).tolist()
+        self.rank = int(fetched[0])
+        if self._gnorm_t is not None:
+            self.gnorm = max(fetched[1], self._floor)
         return self
 
     @torch.no_grad()
     def project(self, delta_flat):
-        """The moment content of a step, in the same relative units as ``step``'s residual."""
+        """The moment content of a step, in the same relative units as ``step``'s residual. No
+        production caller: this is the exactness oracle the pin tests assert ``step``/``neutralize``
+        against."""
         if not self.rank:
             return None
         return self._M @ delta_flat

@@ -23,6 +23,8 @@ evolution:
  logx_max: 5.0               # x ~ 148; T_EM/T0 asymptotic by logx~4.4
  step_control: fixed
  dlogx: 0.01                # fixed grid; -5 -> 5 is 1000 steps
+ dlogx_min: 0.01             # inert under fixed; kept for the pi override, whose floor would
+                             # otherwise be the shared 0.02 and silently double this step
  dlogx_max: 1.5              # inert under fixed; kept for the pi override
 
 electron_particle:

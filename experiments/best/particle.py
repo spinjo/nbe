@@ -5,5 +5,7 @@ from beans.particle import LearnedParticle
 
 
 class StaticParticle(LearnedParticle):
+    """LearnedParticle whose clock never advances; `logx` is accepted and discarded."""
+
     def set_logx(self, logx: float):
         super().set_logx(0.0)

@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from beans.particle import LearnedParticle
-from beans.signed_particle import SignedLearnedParticle
+from parked.signed_particle import SignedLearnedParticle
 
 
 def _donor(n_dist=8, seed=0):

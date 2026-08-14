@@ -1,9 +1,9 @@
-mode: gd
+mode: gd                     # pretrain / detbal only: the x-march needs mode=natgrad
+                             # (ODEStepper drives natgrad-only optimizer APIs)
 
 iterations: 10000
 batchsize: 10000
 nsamples: 10000
-nsamples_y1: 1
 pretrain_batchsize: null
 
 optimizer: AdamW
@@ -20,12 +20,12 @@ clip_grad_norm: null
 # x-march outer-draw / preconditioner knobs (read by build_stepper); see training/natgrad.yaml for key semantics.
 pin_number: true
 pin_energy: true
-debias_pin: false            # jackknife-debias the energy pin target (see training/natgrad.yaml)
+debias_pin: true             # jackknife-debias the energy pin target (see training/natgrad.yaml).
+                             # A march accuracy knob, so it must not depend on the optimizer group.
 moment_iters: 6              # moment-solve knobs; see training/natgrad.yaml for key semantics
 moment_tol: 1.0e-8
 moment_cfl: 1.0
 moment_on_noop: true
-moment_on_exit: false
 moment_rho_order: 1
 moment_rcond: 1.0e-6
 stratified: false

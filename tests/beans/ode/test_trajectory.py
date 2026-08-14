@@ -51,33 +51,3 @@ def test_trajectory_roundtrip_and_nearest():
     torch.testing.assert_close(
         traj2._snaps[math.log(5.0)]["net.generator_params"], saved[5.0], rtol=0, atol=0
     )
-
-
-def test_trajectory_interpolated():
-    torch.set_default_dtype(torch.float64)
-    torch.manual_seed(0)
-    p = _particle()
-    traj = ParameterTrajectory(p)
-    rho = torch.zeros(1, 0)
-
-    # params all 0.0 at logx=0, all 10.0 at logx=1
-    for logx, val in [(0.0, 0.0), (1.0, 10.0)]:
-        with torch.no_grad():
-            p.net.generator_params.copy_(torch.full_like(p.net.generator_params, val))
-        traj.snapshot(logx)
-
-    # linear-in-logx blend at logx=0.5 -> params ~ 5.0
-    bracket = traj.restore_interpolated(0.5, rho)
-    assert bracket == (0.0, 1.0)
-    torch.testing.assert_close(
-        p.net.generator_params, torch.full_like(p.net.generator_params, 5.0), rtol=0, atol=1e-9
-    )
-    assert p._logx == 0.5
-    assert p._state is not None
-
-    # below the bracket -> falls back to restore_nearest
-    li = traj.restore_interpolated(-1.0, rho)
-    assert li == 0.0
-    torch.testing.assert_close(
-        p.net.generator_params, torch.zeros_like(p.net.generator_params), rtol=0, atol=0
-    )

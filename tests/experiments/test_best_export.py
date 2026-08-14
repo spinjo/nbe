@@ -4,15 +4,15 @@ preference."""
 
 import json
 import math
+from pathlib import Path
 
 import numpy as np
-import pytest
 import torch
 
 from experiments.best.experiment import BestThermalizationExperiment
 from experiments.best.export import write_collision_npz
 
-BASELINE_NPZ = "paper/best_baseline.npz"
+BASELINE_NPZ = Path(__file__).resolve().parents[2] / "paper" / "best_baseline.npz"
 
 
 def _curve(n, scale):
@@ -80,9 +80,6 @@ def test_collision_grid_matches_best_baseline():
         )
     ).numpy()
 
-    try:
-        best = np.load(BASELINE_NPZ)["p"]
-    except FileNotFoundError:
-        pytest.skip(f"{BASELINE_NPZ} not present (run paper/best_baseline.py)")
+    best = np.load(BASELINE_NPZ)["p"]  # git-tracked, so a miss is a real failure, not a skip
     assert best.shape == beans.shape
     assert np.allclose(beans, best, rtol=1e-12, atol=0.0)

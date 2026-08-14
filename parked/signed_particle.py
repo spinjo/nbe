@@ -227,7 +227,7 @@ class SignedLearnedParticle(LearnedParticle):
         mass_T = self.mass.unsqueeze(-1) / self.temperature  # (B, 1)
         a = self.net(rho).detach()
         gen_params = self._mixture_params(self._envelope_weights(a))
-        _, corr = self._split_params(gen_params)
+        _, corr = self._params_and_corr(gen_params)
         eta_bare = self._eta_bare(self.equilibrium_partner.eta_density, corr)
         if self.unit_map != "exp":
             self._unit_map_params = self._compute_unit_map_params(gen_params)

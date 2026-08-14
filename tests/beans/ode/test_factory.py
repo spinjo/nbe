@@ -43,10 +43,9 @@ def test_make_scheme_resolves_all_integrators():
     assert isinstance(make_scheme(_cfg("bdf2")), BDF2)
 
 
-def test_removed_explicit_integrators_raise():
-    for name in ("explicit_euler", "ab2"):
-        with pytest.raises(ValueError, match="removed"):
-            make_scheme(_cfg(name))
+def test_unknown_integrator_raises():
+    with pytest.raises(NotImplementedError, match="not implemented"):
+        make_scheme(_cfg("explicit_euler"))
 
 
 def test_pi_needs_embedded_error():
@@ -54,7 +53,9 @@ def test_pi_needs_embedded_error():
     with pytest.raises(ValueError, match="embedded error"):
         make_controller(_cfg("implicit_euler", "pi"), ImplicitEuler())
     ctrl = make_controller(_cfg("bdf2", "pi"), BDF2())
-    assert isinstance(ctrl, PIController) and ctrl.p == 2
+    # p is the order of the ESTIMATE (err ~ h^(p+1)), not BDF2's own order: err differences a
+    # 2nd-order corrector against a 1st-order extrapolation, so it is O(h^2)
+    assert isinstance(ctrl, PIController) and ctrl.p == BDF2.error_order == 1
 
 
 def test_fixed_controller_for_implicit():

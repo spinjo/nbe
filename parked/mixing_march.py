@@ -46,9 +46,9 @@ import torch
 
 from beans.bath import Bath, CollisionStepTerm
 from beans.particle import G_MEASURE_POWERS
-from beans.signed_particle import signed_components_g
 from experiments.neff import mixing as mx
 from experiments.neff.bath import NeffBathBase
+from parked.signed_particle import signed_components_g
 
 
 class FlavourSector:
@@ -131,6 +131,12 @@ class SectorMixingCollisionTerm(mx.MixingCollisionTerm):
         super().__init__(*args, **kwargs)
         self.sector = sector
 
+    def _init_madnis(self, device, cfg, state=None):
+        raise NotImplementedError(
+            "MadNIS flow unsupported for the sector march: the (Ns, 9, N) matrix integrand has no "
+            "single training weight (needs component-reduced training)"
+        )
+
     def collision_contribution(
         self, nsamples, y1, breakdown=True, for_training=True, with_kappa=False
     ):
@@ -177,7 +183,7 @@ class NeffMixingSectorMixin:
     _SECTOR_KEY = "sector"
 
     @property
-    def _flux_keys(self):
+    def flux_keys(self):
         return (self._SECTOR_KEY,)
 
     def coupled_sector(self):
@@ -185,7 +191,7 @@ class NeffMixingSectorMixin:
 
     def _h_eff(self, y):
         e = self.electron
-        a = math.exp(e._logx) / e.mass0
+        a = math.exp(e.logx) / e.mass0
         vac = self.osc.vacuum(a, dtype=y.dtype, device=y.device)
         rho_e = float(e.get_energy_density().mean())
         p_e = float(e.get_pressure_density().mean())
@@ -255,13 +261,15 @@ class NeffMixingSectorMixin:
             self._nu_flux[self._SECTOR_KEY] = self._nu_flux_raw[self._SECTOR_KEY] = flux
         return terms, K
 
-    def get_collision_step_term(self, y1, nsamples, ip=0, accumulate=1):
-        if self.em_marched and ip == self._em_ip:
+    def get_collision_step_term(self, y1, nsamples, ip=0, accumulate=1, for_training=True):
+        if self.em_marched and ip == self.em_ip:
             return self._em_step_term(y1)
         if ip in self.sector.bath_ips:  # single-species entry (telemetry redraws); slice the sector
             terms, _ = self.get_sector_step_terms(y1, nsamples, accumulate=accumulate)
             return terms[self.sector.bath_ips.index(ip)]
-        return Bath.get_collision_step_term(self, y1, nsamples, ip=ip, accumulate=accumulate)
+        return Bath.get_collision_step_term(
+            self, y1, nsamples, ip=ip, accumulate=accumulate, for_training=for_training
+        )
 
     def set_committed_step_term(self, ip, y, step_term):
         pass  # sector members commit jointly (set_committed_sector_step_term)
@@ -367,7 +375,7 @@ class NeffMixingSector(NeffMixingSectorMixin, NeffBathBase):
             "GF": GF,
             "sin2w": sin2w,
         }
-        nu, em = self.sector.draw_ip, self._em_ip
+        nu, em = self.sector.draw_ip, self.em_ip
         # free neutrino legs sample the R_ee DIAGONAL; the kernels then read the full F matrix there
         procs = [
             SectorNuSelf(idxs_in=(nu, nu), idxs_out=(nu, nu), multiplicity=0.5, **kw),
@@ -379,7 +387,7 @@ class NeffMixingSector(NeffMixingSectorMixin, NeffBathBase):
             procs.append(SectorNuAnnihilation(idxs_in=(nu, nu), idxs_out=(em, em), **kw))
         self.process_list = procs
         self.process_list_by_particle = {i: [] for i in range(len(self.particles))}
-        self._nu_ips = []  # the sector replaces the per-species flux path (see _flux_keys)
+        self._nu_ips = []  # the sector replaces the per-species flux path (see flux_keys)
 
 
 # --- the experiment-side hooks the sector needs (v5 NeffMixingExperiment, verbatim) ---------------

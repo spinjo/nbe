@@ -47,9 +47,19 @@ class MLP(nn.Module):
         return self.mlp[-1]
 
     def reinit(self, sub_seed: int | None = None):
-        """Redraw every layer in place, so a captured optimizer state stays valid."""
-        if sub_seed is not None:
+        """Redraw every layer in place, so a captured optimizer state stays valid.
+
+        nn.Linear.reset_parameters takes no generator, so a seeded redraw forks the global RNG
+        rather than reseeding it -- deterministic, and the run's own stream continues unperturbed."""
+        if sub_seed is None:
+            self._reset_layers()
+            return
+        devices = [p.device for p in self.parameters() if p.device.type == "cuda"]
+        with torch.random.fork_rng(devices=devices):
             torch.random.manual_seed(sub_seed)
+            self._reset_layers()
+
+    def _reset_layers(self):
         for m in self.mlp:
             if isinstance(m, nn.Linear):
                 m.reset_parameters()

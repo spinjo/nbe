@@ -10,7 +10,8 @@ Three statements, all closed-form (no particles, no Monte Carlo):
    §v6.5's ATAO upgrade exists.
 2. The oscillation source S_a therefore carries an own-f slope of 2 (h/Delta)^2 ~ 64 times the
    collision rate on that pair. Integrated explicitly it diverges below the controller's own step
-   floor; folded into the Patankar rate (what `_mixing_step_term` now does) it contracts at any h.
+   floor; folded into the Patankar rate (what `_mixing_step_term` does at osc_implicit > 0; the shipped
+   default is 0, i.e. the flavour source stays OUT of the rate) it contracts at any h.
 3. A PAIRWISE |F_ab| bound is not sufficient for a physical F -- hence the Gershgorin row bound in
    `psd_clamp`.
 
@@ -19,13 +20,26 @@ map and the stiffness ratio are properties of the PMNS matrix, so they survive a
 """
 
 import math
+from pathlib import Path
 
 import pytest
 import torch
+from hydra import compose, initialize_config_dir
+from hydra.core.global_hydra import GlobalHydra
 
 from experiments.neff import mixing as mx
 
-DLOGX_MIN = 0.02  # config/march.yaml evolution.dlogx_min -- the controller's hard step floor
+
+def _dlogx_min():
+    # read, not copied: the assertions below are CONDITIONAL on the controller's floor, so a retune
+    # in the yaml must move them rather than quietly falsify their conclusion
+    GlobalHydra.instance().clear()
+    config_dir = str(Path(__file__).resolve().parents[2] / "config")
+    with initialize_config_dir(config_dir=config_dir, version_base=None):
+        return float(compose(config_name="neff_mixing").evolution.dlogx_min)
+
+
+DLOGX_MIN = _dlogx_min()
 
 
 @pytest.fixture(autouse=True)

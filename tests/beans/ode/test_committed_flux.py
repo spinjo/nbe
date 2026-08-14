@@ -29,7 +29,7 @@ class _RecordingBath:
 class _PatankarLinearBath(LinearBath):
     """LinearBath with its own-leg relaxation rate declared: dg/dlogx = lam*g -> kappa = -lam."""
 
-    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1):
+    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1, for_training=True):
         st = super().get_collision_step_term(y, nsamples, ip=ip, accumulate=accumulate)
         return st._replace(kappa=-self.lam * torch.ones_like(y))
 
@@ -43,7 +43,7 @@ def _stepper(particles, bath, **over):
         max_iters=50,
         chi2_acc=1.2,
         eta_plateau=0.05,
-        patience=3,
+        plateau_patience=3,
     )
     kw.update(over)
     return ODEStepper(particles, bath, opt, ImplicitEuler(), **kw)
@@ -79,7 +79,7 @@ def test_committed_term_equals_live_term_at_the_fixed_point():
     torch.manual_seed(0)
     toy = ConstParticle(1.0)
     bath = _RecordingBath(_PatankarLinearBath(toy, lam=-0.5))
-    stepper = _stepper([toy], bath, n_tol=1e-12)
+    stepper = _stepper([toy], bath)
     _prep([toy])
     stepper.run_step(0.0, 0.2)
     last_s_eff = float(bath.pushed[-1][1].max())

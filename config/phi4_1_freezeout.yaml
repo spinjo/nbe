@@ -26,12 +26,12 @@ evolution:
  logx_max: 1.0            # end at m/T = e ~ 2.72: clear relic plateau
  dlogx_min: 0.01
 
-# Picard inner loop: implicit fallback converges each step on the robust abundance criterion (n_tol),
-# not the per-sample redchi2 (which spikes near equilibrium and rejects good steps).
+# Picard inner loop: near equilibrium the per-sample redchi2 spikes, so mc-floor rarely fires and
+# the plateau criterion carries the step. It used to run on n_tol=1e-3 (deleted: an (n,E)-projection
+# criterion that no other config ever enabled); the plateau window below is what replaced it.
 picard:
- n_tol: 1e-3             # accept once the abundance stops moving between Picard iterates
  max_iters: 25
- patience: 5             # let each implicit step reach its fixed point before accepting
+ plateau_patience: 5     # let each implicit step reach its fixed point before accepting
  eta_plateau: 0.03
 
 evaluation:

@@ -60,7 +60,7 @@ def test_set_logx_scales_hubble():
     """Massless particle: energy density is x-independent, so H ∝ 1/x via mP ∝ x."""
     torch.set_default_dtype(torch.float64)
     p = _particle(mass=0.0)
-    bath = Bath([p], mP=1e10, mass0=1.0, use_gpu=False)
+    bath = Bath([p], mP=1e10, mass0=1.0)
     rho = torch.zeros(1, 0)
 
     p.prepare(rho)

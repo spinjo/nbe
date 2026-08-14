@@ -21,27 +21,29 @@ def validation_grid(n=1000):
 
 @torch.no_grad()
 def pretrain_support(particle, batchsize):
-    """(y, q): outer draw from the prepared particle's own law and the density it was drawn from, one
-    sample per prepared control point (ODEStepper._draw_outer / _sampling_density for the march)."""
+    """(y, log_q): outer draw from the prepared particle's own law and the LOG density it was drawn
+    from, one sample per prepared control point (ODEStepper._draw_outer / _sampling_density for the
+    march). Log, not q: the tail densities underflow, and fisher_rao_weights needs their log anyway."""
     power = particle.g_power
     nsamples = max(1, batchsize // particle.rho.shape[0])
-    y, _ = particle.sample(nsamples) if power == 0 else particle.sample_outer(nsamples, power=power)
-    y = y.reshape(-1).detach()
-    lp = particle.get_log_prob(y) if power == 0 else particle.outer_log_prob(y, power=power)
-    return y, lp.reshape(-1).exp().detach()
+    # the draw already returns its own log-density; recomputing it costs a second mixture log_prob
+    # (plus the Pauli-norm chain for a fermion) over the whole batch, every pretrain step
+    y, lp = (
+        particle.sample(nsamples) if power == 0 else particle.sample_outer(nsamples, power=power)
+    )
+    return y.reshape(-1), lp.reshape(-1)
 
 
 @torch.no_grad()
-def fisher_rao_weights(q, target, rel_floor=TARGET_REL_FLOOR):
+def fisher_rao_weights(log_q, target, rel_floor=TARGET_REL_FLOOR):
     """w = 1/(q*max(t, rel_floor*t_max)), normalized to mean 1 so the loss scale matches an unweighted
-    fit. Built in log space: q and t both decay exponentially in the tail, where their product
-    underflows fp32."""
-    tiny = torch.finfo(q.dtype).tiny
+    fit. Consumes log q, and builds the product in log space: q and t both decay exponentially in the
+    tail, where q alone already underflows fp32."""
     t = target.reshape(-1).abs()
     t = t.clamp(min=rel_floor * t.max()) if rel_floor > 0.0 else t
-    log_w = -(q.clamp(min=tiny).log() + t.clamp(min=tiny).log())
+    log_w = -(log_q.reshape(-1) + t.clamp(min=torch.finfo(t.dtype).tiny).log())
     w = (log_w - log_w.max()).exp()
-    return (w / w.mean()).detach()
+    return w / w.mean()
 
 
 def pretrain_rho(particle, rho0, batchsize, rho_sampler=None):
@@ -62,9 +64,9 @@ def pretrain_batch(particle, rho0, batchsize, target_fn, rho_sampler=None):
     on that support, weight it Fisher-Rao. `target_fn` maps (Ns,) y -> the target in the particle's
     own fit_quantity units."""
     rho = pretrain_rho(particle, rho0, batchsize, rho_sampler)
-    y, q = pretrain_support(particle, batchsize)
+    y, log_q = pretrain_support(particle, batchsize)
     target = target_fn(y)
-    return rho, y, target, fisher_rao_weights(q, target)
+    return rho, y, target, fisher_rao_weights(log_q, target)
 
 
 def equilibrium_pretrain_closure(particles, rho0, batchsize, rho_sampler=None):

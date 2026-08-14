@@ -31,10 +31,14 @@ def _learnable(is_boson, mass=0.0, dofs=1):
     )
 
 
-def test_boson_chem_pot_above_zero_is_rejected():
-    """mu>0 diverges the Bose moment series; construction must reject it."""
+def test_boson_chem_pot_guard_is_mu_below_mass():
+    """The Bose k-series summand carries exp(k*(mu-m)/T), so it converges iff mu < mass -- not iff
+    mu <= 0. A massive boson with 0 < mu < m is physical and must construct."""
+    EquilibriumParticle(mass=1.0, is_boson=True, temperature=1.0, chem_pot=0.5, dofs=1)
     with pytest.raises(AssertionError):
-        EquilibriumParticle(mass=1.0, is_boson=True, temperature=1.0, chem_pot=0.5, dofs=1)
+        EquilibriumParticle(mass=1.0, is_boson=True, temperature=1.0, chem_pot=1.5, dofs=1)
+    with pytest.raises(AssertionError):  # massless: mu must be <= 0
+        EquilibriumParticle(mass=0.0, is_boson=True, temperature=1.0, chem_pot=0.5, dofs=1)
 
 
 def test_learnable_has_direct_params_and_partner():
@@ -97,7 +101,7 @@ def test_natgrad_recovers_perturbed_T_mu(is_boson):
     p.prepare(rho)
     opt = NaturalGradientOptimizer([p], lr=1.0, step_control="line_search")
     for _ in range(6):
-        opt.step(lambda: [(rho, y, target, None)])
+        opt.step_batch([(rho, y, target, None)])
         p.prepare(rho)
     assert p.net.generator_params[0].item() == pytest.approx(T_raw, abs=1e-6)
     assert p.net.generator_params[1].item() == pytest.approx(mu_raw, abs=1e-6)
@@ -140,16 +144,3 @@ def test_fermion_number_pin_is_fugacity_shift():
     f_after = p.get_f(y.unsqueeze(0)).squeeze(0)
     a = math.exp(delta)
     torch.testing.assert_close(f_after, a * f_before / (1 - f_before + a * f_before))
-
-
-def test_temperature_pin_cools():
-    """apply_energy_shift(b) realizes the exp(-b*E) reweight as T -> T/(1+b) on the temperature DOF."""
-    p = _learnable(is_boson=True)
-    p.set_logx(0.0)
-    rho0 = torch.zeros(1, p.num_rho)
-    p.prepare(rho0)
-    T0 = float(p.get_temperature())
-    b = 0.2
-    p.apply_energy_shift(b)
-    p.prepare(rho0)
-    assert float(p.get_temperature()) == pytest.approx(T0 / (1 + b), rel=1e-12)

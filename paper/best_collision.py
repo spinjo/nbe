@@ -9,6 +9,12 @@ export.py for the format) and writes best_collision.pdf plus best_collision.txt,
 behind it. The txt also carries the 2->3 (phi phi <-> phi phi phi) block, which has no figure. The
 precision meter both blocks quote, sigma_bar, is each series' own MC error over its own rate, so it
 needs no reference curve and reads the same on both processes -- see `_sigma_bar`.
+
+NBE runs at one budget in two sampling modes: plain phase-space sampling and the same budget drawn
+through the trained MadNIS flow (`beans_collision_madnis_*`, a separate run by construction -- the
+shipped collision config's t_max=0 skips the flow pretrain, so paper/collision_runs.sh trains it
+through scripts/madnis_sigma_driver.py). Both are unbiased for the same integral, so the pair reads
+as a precision ladder at fixed N: what the flow buys is entirely in sigma_bar.
 Run: venv/bin/python paper/best_collision.py
 """
 
@@ -33,23 +39,44 @@ ANALYTIC_NAME = "beans_collision_analytic.npz"
 ANALYTIC_DENSE_NAME = "beans_collision_analytic_dense.npz"  # same curve, 300 pts, drawn as the line
 ANALYTIC_FIT_NAME = "beans_collision_analytic_fit.npz"  # same quadrature on NBE's learned f
 MC_GLOB = "beans_collision_n*.npz"
+MADNIS_GLOB = "beans_collision_madnis_n*.npz"  # same budgets, drawn through the trained flow
 # the 2->3 companion set: same format, no analytic curve, reported in the txt only (no figure)
 BASELINE_2TO3_NAME = "best_baseline_2to3.npz"
 MC_2TO3_GLOB = "beans_collision_2to3_n*.npz"
+MC_2TO3_MADNIS_GLOB = "beans_collision_2to3_madnis_n*.npz"
+NBE_PREFIX = "NBE"
+MADNIS_PREFIX = "NBE+MadNIS"
+# what a MadNIS curve must share with the plain run whose reference curves it is measured against:
+# the physical system, the grid, and -- since pull/C_fit divides by the plain run's analytic_fit --
+# the learned f itself. The two runs are separate processes at the same seed, so these are equal by
+# construction; a mismatch means one side moved and the accuracy columns compare across systems.
+MADNIS_META_KEYS = (
+    "mass",
+    "coupling",
+    "p_min",
+    "p_max",
+    "n_grid",
+    "f0",
+    "M_squared",
+    "pretrain_rel_l2",
+)
 TXT_NAME = "best_collision.txt"
 GRID_RTOL = 1e-12  # torch's 10**linspace and numpy's logspace differ by ~1 ulp
 BIG_C_FRAC = 0.02  # summary mask: every ratio is meaningless near R's sign changes
 HEIGHTS = (2.6, 1, 1)  # best_evolution.py repeats these, so the two figures line up side by side
-# |R| spans two decades, so the log panel is cut just below it and the legend overlays the rising
-# left flank on a translucent patch rather than buying its own empty decades.
-TOP_YLIM = (2e-3, 1e1)
+# |R| spans two decades; the decades below it are bought for the legend, which is opaque and would
+# otherwise hide the rising left flank it sits on.
+TOP_YLIM = (1e-5, 1e1)
 # The linear panel's y-axis, in units of max |R|. The curve needs the top; everything below R = 0 on
-# the left is empty, so the axis is extended down until the legend fits into that block untouched.
-LINEAR_YLIM = (-1.75, 1.15)
+# the left is empty, so the axis is extended down until the legend fits into that block untouched --
+# clear of the negative lobe, which the opaque patch would otherwise cover.
+LINEAR_YLIM = (-1.29, 1.15)
+LINEAR_YTICKS = (-2.0, 0.0, 2.0)  # only where the curve lives; the block below is the legend's
+BUDGET_NOTE_POS = (0.98, 0.96)  # axes coords; the corner both pages leave empty
 # The ratio panels are cut to where the bulk of the points live, since the sign-change spikes would
 # otherwise compress everything else into a band a few pixels tall. Re-tune with --limits.
 RATIO_YLIM = (0.8, 1.2)
-DEV_YLIM = (1e-4, 5e0)
+DEV_YLIM = (3e-5, 5e0)  # the flow's deviations run a decade under the plain sampler's
 DEV_YTICKS = (1e-3, 1e-1)  # every decade labelled is unreadable in a panel this short
 XLABEL = r"$y$"
 # R is defined on the panel that plots it, so the ratio panels below can just say R. The 10^3 keeps
@@ -61,12 +88,14 @@ LINEAR_YLABEL = rf"$R = 10^3 \, y^2 \, {PROCESS}[f]$"
 LOG_YLABEL = rf"$|R| = 10^3 \, y^2 \, |{PROCESS}[f]|$"
 YLABEL_X = -0.17  # shared x-offset of all three y-labels, in axes coordinates
 # Blue/orange stays separable under both deuteranopia and greyscale and neither competes with the
-# red reference; NBE's budgets are one hue at two lightnesses so they read as a ladder.
+# red reference; NBE's two sampling modes are one hue at two lightnesses so they read as a ladder --
+# light is the noisier one, plain sampling, and dark the flow, as when the ladder was two budgets.
 NBE_COLORS = ("#8CC5E3", "#0B4F8A")
 BEST_COLOR = "#E8820C"
 MARKER_SIZE = 3.4
 TRUE_STYLE = dict(color="red", lw=1.2, ls="-", zorder=5)
-LEGEND_ALPHA = 0.75  # enough to read labels over the curve, little enough to see it is still there
+LEGEND_ALPHA = 1.0  # opaque: a translucent patch washes the colours out wherever it lands, so both
+# panels buy the legend its own empty block instead (TOP_YLIM / LINEAR_YLIM)
 
 # House style, shared with project13-guide/tagging-guide/scaling/plot.py. Needs a LaTeX install with
 # mathdesign/Charter; no fallback on purpose, since a silent font substitution would produce a
@@ -119,26 +148,54 @@ def _names(prefix, budget):
     exact = abs(k - round(k)) < 1e-9
     plain = f"1e{int(round(k))}" if exact else f"{budget:.3g}"
     power = f"10^{{{int(round(k))}}}" if exact else f"{budget:.3g}"
-    return f"{prefix} {plain}", rf"{prefix} $N_\mathrm{{s}} = {power}$"
+    return (
+        f"{prefix} {plain}",
+        rf"{prefix} $N_\mathrm{{s}} = {power}$",
+        rf"$N_\mathrm{{s}} = {power}$",
+    )
+
+
+def _fold_common_budget(best, mc):
+    """Every series at one budget -> say it once, in the panel's corner, and leave the entries as
+    bare names: the legend is then narrow enough to sit above the negative lobe instead of over it.
+    Returns that corner note, or None when the budgets differ and each entry has to carry its own.
+    The console table is untouched either way -- `name` always keeps the budget."""
+    budgets = {int(best["meta"]["neval"])} | {int(c["meta"]["nsamples"]) for c in mc}
+    if len(budgets) > 1:
+        return None
+    for c in [*mc, best]:
+        c["label"] = c["prefix"]
+    return best["budget_label"]
+
+
+def _load_mc(npz_dir, pattern, prefix):
+    """One NBE sampling mode's curves, sorted by the budget in meta -- never by filename, which only
+    sorts correctly by accident. `madnis` tags the flow-sampled set, which the checks treat apart."""
+    paths = sorted(glob.glob(os.path.join(npz_dir, pattern)))
+    if not paths:
+        raise FileNotFoundError(f"no {pattern} in {npz_dir}; run paper/collision_runs.sh")
+    mc = sorted((load_curve(p, "") for p in paths), key=lambda c: c["meta"]["nsamples"])
+    for c in mc:
+        c["name"], c["label"], c["budget_label"] = _names(prefix, c["meta"]["nsamples"])
+        c["prefix"], c["madnis"] = prefix, prefix == MADNIS_PREFIX
+    return mc
 
 
 def load_all(npz_dir):
-    """(best, analytic, mc), mc sorted by the budget in meta -- never by filename, which only sorts
-    correctly by accident. `analytic` carries the dense drawing copy and the learned-f copy."""
+    """(best, analytic, mc), plain NBE first and MadNIS after it -- that order is the drawing order,
+    which `_legend` turns into the legend's ladder. `analytic` carries the dense drawing copy and the
+    learned-f copy."""
     best = load_curve(os.path.join(npz_dir, BASELINE_NAME), "BEST")
-    best["name"], best["label"] = _names("BEST", best["meta"]["neval"])
+    best["name"], best["label"], best["budget_label"] = _names("BEST", best["meta"]["neval"])
+    best["prefix"] = "BEST"
     analytic = load_curve(
         os.path.join(npz_dir, ANALYTIC_NAME), "semi-analytical", "semi-analytical"
     )
     analytic["dense"] = load_curve(os.path.join(npz_dir, ANALYTIC_DENSE_NAME), "dense")
     # not a reference: the quantity NBE's MC is unbiased for. Reported in `summarize`, never drawn.
     analytic["fit"] = load_curve(os.path.join(npz_dir, ANALYTIC_FIT_NAME), "C[f_fit]")
-    paths = sorted(glob.glob(os.path.join(npz_dir, MC_GLOB)))
-    if not paths:
-        raise FileNotFoundError(f"no {MC_GLOB} in {npz_dir}")
-    mc = sorted((load_curve(p, "") for p in paths), key=lambda c: c["meta"]["nsamples"])
-    for c in mc:
-        c["name"], c["label"] = _names("NBE", c["meta"]["nsamples"])
+    mc = _load_mc(npz_dir, MC_GLOB, NBE_PREFIX) + _load_mc(npz_dir, MADNIS_GLOB, MADNIS_PREFIX)
+    best["budget_note"] = _fold_common_budget(best, mc)
     return best, analytic, mc
 
 
@@ -147,21 +204,44 @@ def load_2to3(npz_dir):
     format and same grid as the 2->2 set; there is no analytic curve, since experiments/best/
     analytic.py implements the Sec IV benchmark for 2->2 only."""
     baseline = os.path.join(npz_dir, BASELINE_2TO3_NAME)
-    paths = sorted(glob.glob(os.path.join(npz_dir, MC_2TO3_GLOB)))
-    if not os.path.exists(baseline) or not paths:
+    if not os.path.exists(baseline) or not glob.glob(os.path.join(npz_dir, MC_2TO3_GLOB)):
         return None
     best = load_curve(baseline, "BEST")
-    best["name"], best["label"] = _names("BEST", best["meta"]["neval"])
-    mc = sorted((load_curve(p, "") for p in paths), key=lambda c: c["meta"]["nsamples"])
-    for c in mc:
-        c["name"], c["label"] = _names("NBE", c["meta"]["nsamples"])
-    for c in mc[:-1] + [best]:  # the finest NBE curve is the grid every other one must land on
-        if not np.allclose(c["p"], mc[-1]["p"], rtol=GRID_RTOL, atol=0.0):
-            raise ValueError(f"2->3 grid mismatch: {c['name']} vs {mc[-1]['name']}")
-    runs = {c["meta"]["run_name"] for c in mc}
+    best["name"], best["label"], best["budget_label"] = _names("BEST", best["meta"]["neval"])
+    best["prefix"] = "BEST"
+    plain = _load_mc(npz_dir, MC_2TO3_GLOB, NBE_PREFIX)
+    mc = plain + _load_mc(npz_dir, MC_2TO3_MADNIS_GLOB, MADNIS_PREFIX)
+    grid = plain[-1]  # the finest plain NBE curve is the grid every other one must land on
+    for c in mc + [best]:
+        if not np.allclose(c["p"], grid["p"], rtol=GRID_RTOL, atol=0.0):
+            raise ValueError(f"2->3 grid mismatch: {c['name']} vs {grid['name']}")
+    runs = {c["meta"]["run_name"] for c in plain}  # the MadNIS curves are a separate run by design
     if len(runs) > 1:
         raise ValueError(f"2->3 beans npz files come from different runs: {sorted(runs)}")
+    _check_madnis_meta(mc, plain[-1]["meta"], "2->3 ")
     return best, mc
+
+
+def _check_madnis_meta(mc, reference_meta, tag=""):
+    """The MadNIS curves come from their own run, so the run-name check cannot cover them; this is
+    what has to hold instead. Floats are compared tightly rather than exactly: the two runs execute
+    the same pretrain at the same seed, so anything beyond round-off means they diverged."""
+    for c in mc:
+        if not c["madnis"]:
+            continue
+        for key in MADNIS_META_KEYS:
+            mine, ref = c["meta"][key], reference_meta[key]
+            same = (
+                np.isclose(mine, ref, rtol=1e-9, atol=0.0)
+                if isinstance(ref, float)
+                else mine == ref
+            )
+            if not same:
+                raise ValueError(
+                    f"{tag}{c['name']} was produced against a different system than the plain NBE "
+                    f"run: {key} = {mine!r} vs {ref!r}. Re-run both legs of "
+                    "paper/collision_runs.sh at the same seed."
+                )
 
 
 def check_consistency(best, analytic, mc):
@@ -174,9 +254,11 @@ def check_consistency(best, analytic, mc):
                 f"(max |dp| = {np.abs(c['p'] - analytic['p']).max():.3e}). Re-run one side; "
                 "this script must not interpolate."
             )
-    runs = {c["meta"]["run_name"] for c in [analytic, analytic["dense"], analytic["fit"]] + mc}
+    plain = [c for c in mc if not c["madnis"]]
+    runs = {c["meta"]["run_name"] for c in [analytic, analytic["dense"], analytic["fit"]] + plain}
     if len(runs) > 1:
         raise ValueError(f"beans npz files come from different runs: {sorted(runs)}")
+    _check_madnis_meta(mc, analytic["meta"])
     dense = analytic["dense"]["p"]  # off-grid by design, so only its span has to agree
     if not np.allclose(dense[[0, -1]], analytic["p"][[0, -1]], rtol=GRID_RTOL, atol=0.0):
         raise ValueError("the dense semi-analytical curve spans a different range than the grid")
@@ -296,15 +378,22 @@ def plot_collision(best, analytic, mc, file, log):
         ax.set_ylim(*TOP_YLIM)
         ax.set_ylabel(LOG_YLABEL)
         ax.yaxis.set_major_locator(LogLocator(base=10.0, numticks=5))
-        # the left flank is the only stretch of curve a patch can cover without hiding a feature: it
-        # is a smooth rise, and the sign changes and both humps stay clear of the legend's width
+        # the patch clears every feature: both humps sit above it and the sign-change spikes are cut
+        # at its top edge, one point deep -- the same points the old, shallower axis cropped anyway
     else:
         ax.axhline(0.0, color="k", lw=0.5, ls="--")  # a genuine zero, not the reference curve
         ax.set_ylim(*(np.array(LINEAR_YLIM) * np.abs(dense_R).max()))
         ax.set_ylabel(LINEAR_YLABEL)
-        ax.yaxis.set_major_locator(MaxNLocator(nbins=5, prune="lower"))
-        # R is positive over the legend's whole width, so the block below zero there is empty
+        ax.set_yticks(LINEAR_YTICKS)  # a locator would label the legend's empty block too
     _legend(ax, line, analytic["label"], loc="lower left")
+    if best["budget_note"]:  # the budget the entries no longer carry, in the one empty corner
+        ax.text(
+            *BUDGET_NOTE_POS,
+            best["budget_note"],
+            transform=ax.transAxes,
+            ha="right",
+            va="top",
+        )
 
     # in ratio space the reference IS the true rate, so it keeps the red line rather than a rule
     ax_ratio.axhline(1.0, color=TRUE_STYLE["color"], lw=TRUE_STYLE["lw"], zorder=5)
@@ -346,16 +435,22 @@ def _sigma_bar(curve):
     return _moment(curve["p"], curve["C_std"]) / _moment(curve["p"], np.abs(curve["C"]))
 
 
+def _pct(x):
+    """One digit is enough down to a percent; below it the legend would round the flow's sigma_bar
+    into the plain sampler's."""
+    return f"{x:.1%}" if x >= 0.01 else f"{x:.2%}"
+
+
 def _pull_line(mc, best, mask):
-    """One line comparing the finest NBE budget with BEST, in units of the two quoted errors added
+    """One line comparing the most precise NBE series with BEST, in units of the two quoted errors
     in quadrature. Needs no reference curve, so it is the same statement on both processes. `mask`
     restricts it to the sizable points, where the two solvers disagreeing would mean something."""
-    finest = mc[-1]
-    pull = (finest["C"][mask] - best["C"][mask]) / np.hypot(
-        finest["C_std"][mask], best["C_std"][mask]
+    precise = mc[-1]  # the ladder ends at the most precise NBE series, the flow-sampled one
+    pull = (precise["C"][mask] - best["C"][mask]) / np.hypot(
+        precise["C_std"][mask], best["C_std"][mask]
     )
     return (
-        f"{finest['name']} vs {best['name']}: median pull {np.median(pull):+.2f}, |pull| < 1 for "
+        f"{precise['name']} vs {best['name']}: median pull {np.median(pull):+.2f}, |pull| < 1 for "
         f"{np.mean(np.abs(pull) < 1):.0%}, < 2 for {np.mean(np.abs(pull) < 2):.0%} of points"
     )
 
@@ -379,20 +474,20 @@ def summarize(best, analytic, mc):
     big = np.abs(C_true) > BIG_C_FRAC * np.abs(C_true).max()
     print(f"2->2  ({big.sum()} of {big.size} points with |C| > {BIG_C_FRAC:.0%} of max)\n")
     print(
-        f"{'series':>12} {'N/point':>9} {'sigma_bar':>10} {'sqrt(N)*sb':>11}"
+        f"{'series':>17} {'N/point':>9} {'sigma_bar':>10} {'sqrt(N)*sb':>11}"
         f" {'err/quoted':>11} {'pull/C_true':>12} {'pull/C_fit':>11} {'med|C/C_true-1|':>16}"
     )
     for curve, n in _budgets(best, mc):
         sb = _sigma_bar(curve)
         honesty = _moment(y, np.abs(curve["C"] - C_true)) / _moment(y, curve["C_std"])
         print(
-            f"{curve['name']:>12} {n:9.0e} {sb:10.2%}"
+            f"{curve['name']:>17} {n:9.0e} {sb:10.2%}"
             f" {np.sqrt(n) * sb:11.1f} {honesty / np.sqrt(2 / np.pi):11.2f}"
             f" {_rms((curve['C'][big] - C_true[big]) / curve['C_std'][big]):12.2f}"
             f" {_rms((curve['C'][big] - fit['C'][big]) / curve['C_std'][big]):11.2f}"
             f" {np.median(np.abs(curve['C'][big] / C_true[big] - 1.0)):16.4f}"
         )
-        curve["label"] += rf", $\bar\sigma = {sb:.1%}$".replace("%", r"\%")
+        curve["label"] += rf", $\bar\sigma = {_pct(sb)}$".replace("%", r"\%")
 
     bias = fit["C"][big] / C_true[big] - 1.0
     print(
@@ -410,10 +505,10 @@ def summarize_2to3(best, mc):
     C_true to test sigma_bar's unbiasedness against. The pull line below stands in for it, comparing
     the two solvers in units of their own quoted errors, which needs no reference curve."""
     print(f"\n\n2->3  ({len(mc[-1]['p'])} points, no semi-analytical reference)\n")
-    print(f"{'series':>12} {'N/point':>9} {'sigma_bar':>10} {'sqrt(N)*sb':>11}")
+    print(f"{'series':>17} {'N/point':>9} {'sigma_bar':>10} {'sqrt(N)*sb':>11}")
     for curve, n in _budgets(best, mc):
         sb = _sigma_bar(curve)
-        print(f"{curve['name']:>12} {n:9.0e} {sb:10.2%} {np.sqrt(n) * sb:11.1f}")
+        print(f"{curve['name']:>17} {n:9.0e} {sb:10.2%} {np.sqrt(n) * sb:11.1f}")
     big = np.abs(mc[-1]["C"]) > BIG_C_FRAC * np.abs(mc[-1]["C"]).max()
     print(f"\n{_pull_line(mc, best, big)}")
 
@@ -429,7 +524,7 @@ def report_limits(best, analytic, mc):
         out_r = np.mean((ratio < RATIO_YLIM[0]) | (ratio > RATIO_YLIM[1]))
         out_d = np.mean((dev < DEV_YLIM[0]) | (dev > DEV_YLIM[1]))
         print(
-            f"{curve['name']:>12} {lo:7.3f} {np.median(ratio):6.3f} {hi:6.3f} "
+            f"{curve['name']:>17} {lo:7.3f} {np.median(ratio):6.3f} {hi:6.3f} "
             f"{out_r:16.1%} {out_d:18.1%}"
         )
 

@@ -1,0 +1,25 @@
+# Run A analogue of the amortized scenario-iia march: T_EM(rho) alone (electron + photon + phi + A'
+# over the mass prior), no neutrino, validated against the per-mass entropy reference. This is the
+# LOCAL vehicle for the amortized march's numerics -- does the MLP head reach the same EM residual
+# as the direct parameter, and does a march that sees the UNION of the per-mass phi transients still
+# take reasonable steps.
+#   venv/bin/python run.py --config-name=neff_iia_rho_emonly
+# Production stepping (the union-of-transients meter) is a CLI overlay on this, not a second file:
+#   evolution.step_control=pi evolution.dlogx=0.02 evolution.dlogx_max=1.5 evolution.error_norm.rtol=1e-4
+defaults:
+ - neff_iia_rho
+ - _self_
+
+exp_name: neff_iia_rho_emonly
+
+model:
+ processes: none
+ background:
+  coupling: false
+  em_only: true
+
+evolution:
+ logx_min: -4.6              # x0 = 1e-2  (T_phys ~ 51 MeV)
+ logx_max: 6.9               # x  = 1e3
+ dlogx: 0.05                 # dense fixed grid; the 1-D solve is cheap
+ step_control: fixed

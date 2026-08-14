@@ -107,7 +107,7 @@ def test_equilibrium_sample_outer_number_moment_zero_variance(mass, is_boson, mu
 # --- 4. <E> normalizer agreement (three routes) ------------------------------
 
 
-def test_mean_sampling_energy_boson_three_ways():
+def test_sampling_energy_norm_boson_three_ways():
     p = _learned(2.0, True)
     s = p._state
     inner = p.generator.generator
@@ -117,7 +117,7 @@ def test_mean_sampling_energy_boson_three_ways():
     ratio = float(p.get_number_density().reshape(-1)[0]) / (
         2 * float(p.get_eta_density().reshape(-1)[0])
     )
-    assert abs(float(p.mean_sampling_energy().reshape(-1)[0]) - closed) < 1e-10
+    assert abs(float(p.sampling_energy_norm(1).reshape(-1)[0]) - closed) < 1e-10
     assert abs(float(log_norm.reshape(-1)[0].exp()) - closed) < 1e-10
     assert abs(ratio - closed) < 1e-3  # quadrature vs closed form
 
@@ -135,9 +135,9 @@ def test_sample_outer_log_prob_is_outer_log_prob(mass, is_boson):
 # --- 6. equilibrium envelope tilt keeps acceptance efficiency ----------------
 
 
-def test_equilibrium_tilt_acceptance_parity():
-    # the tilt multiplies target and envelope identically -> per-draw acceptance A is unchanged;
-    # so sample_outer's rejection rounds should not blow up vs sample() (loose parity check).
+def test_sample_outer_runs_on_a_massive_equilibrium_boson():
+    # smoke test: the tilt multiplies target and envelope identically, so sample_outer's rejection
+    # loop must fill on the same states sample() does
     p = _equi(3.0, True)
     torch.manual_seed(0)
     y0, _ = p.sample(5_000)

@@ -1,11 +1,6 @@
-"""experiments.distributed: single-process no-op behavior of the scalar broadcast helpers."""
+"""beans.distributed: single-process no-op behavior of the scalar broadcast helpers."""
 
-from experiments.distributed import broadcast_float, broadcast_floats
-
-
-def test_broadcast_float_single_process_noop():
-    assert broadcast_float(3.5) == 3.5
-    assert broadcast_float(0.0) == 0.0
+from beans.distributed import broadcast_floats
 
 
 def test_broadcast_floats_single_process_noop():

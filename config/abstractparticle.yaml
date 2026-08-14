@@ -4,6 +4,14 @@ mass0: 1.0
 dofs: 1
 temperature: 1
 
+unit_map: exp   # y <-> unit-cube map for the MadNIS collision flow ONLY (bath.sample_phase_space's
+                # free incoming legs; nothing else reads map_to_unit). exp = 1-exp(-z), state-free;
+                # scaled_exp | weibull fit the map to the species' own moments each prepare() and cut
+                # the cube-space mismatch the flow then has to undo, but they need those dynamic
+                # params, so an EquilibriumParticle-based species (neff's electron/EM partners) must
+                # stay exp. Declared here so it is overridable at all (an undeclared hydra key is a
+                # silent hole); the default is unchanged.
+
 net:
  _target_: beans.mlp.MLP
  _partial_: true

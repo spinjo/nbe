@@ -3,8 +3,19 @@
 import random
 
 from beans.bath import Bath, CollisionTerm
-from experiments.logger import LOGGER
+from beans.logger import LOGGER
 from experiments.phi4.amplitude import get_amp_NLO
+
+
+def _align_lagged(eta, batchsize):
+    """`eta` from the PREVIOUS prepare, aligned to a `batchsize`-row rho, or None when the two
+    batches cannot be mapped onto each other. The march alternates B=1 with B=Ns, so a plain
+    shape-equality test would reject every transition."""
+    if eta.shape[0] in (1, batchsize):
+        return eta  # equal, or a single row that broadcasts
+    if batchsize == 1 and bool((eta == eta[0]).all()):
+        return eta[:1]  # rho0.expand(Ns, -1): identical rows collapse exactly
+    return None
 
 
 def _lagged_self_energy_eta(particle, rho):
@@ -13,13 +24,15 @@ def _lagged_self_energy_eta(particle, rho):
     Pretrain (particle.use_equilibrium_self_energy): source the self-consistent equilibrium-partner
     eta, decoupled from the network state. March: lag the learned eta by one prepare (the in-medium
     occupation, which can exceed n_eq off equilibrium); the lag vanishes at convergence. Falls back
-    to the partner when no usable learned state exists.
+    to the partner before the first prepare, and whenever the lagged rows cannot be aligned with the
+    incoming rho (see _align_lagged).
     """
     partner = particle.equilibrium_partner
-    use_eq = getattr(particle, "use_equilibrium_self_energy", False)
     state = particle._state
-    if not use_eq and state is not None and state.eta_bare.shape[0] == rho.shape[0]:
-        return particle.get_eta_density().detach()
+    if not particle.use_equilibrium_self_energy and state is not None:
+        eta = _align_lagged(particle.get_eta_density().detach(), rho.shape[0])
+        if eta is not None:
+            return eta
     if partner.eta_density is None or partner.eta_density.shape[0] != rho.shape[0]:
         partner.prepare(rho)
     return partner.get_eta_density().detach()
@@ -156,10 +169,11 @@ class Phi4CollisionTerm(CollisionTerm):
         symmetry_factor = 2 if i3 == i4 else 1
 
         coupling = self.couplings[(idxa, idxb)]
-        amp_LO = coupling**2 / symmetry_factor
+        amp_LO = coupling**2
+        amp_NLO = 0.0
         if self.include_NLO:
             mu2 = self.particles[i1].temperature ** 2
-            amp_NLO, log_prob = get_amp_NLO(
+            amp_NLO = get_amp_NLO(
                 p,
                 process_type,
                 self.couplings,
@@ -169,7 +183,7 @@ class Phi4CollisionTerm(CollisionTerm):
                 mu2,
                 cfg_NLO=self.cfg_NLO,
             )
-        else:
-            amp_NLO = 0.0
-            log_prob = 0.0
-        return amp_LO + amp_NLO, log_prob
+        # 1/S! for identical FINAL-state particles applies to the full amplitude; the /2's inside
+        # get_amp_NLO are the separate loop symmetry factor for identical internal lines.
+        # The second slot is get_amplitude's unused log-prob channel (0.0 in every implementation).
+        return (amp_LO + amp_NLO) / symmetry_factor, 0.0

@@ -2,6 +2,8 @@
 so a plain IS sum only pins a moment's PRIOR AVERAGE. Weighting the rows by the normalized Legendre
 features phi_k(rho) pins the first K coefficients of the moment's error curve over the prior."""
 
+import math
+
 import pytest
 import torch
 
@@ -86,6 +88,23 @@ def test_rows_are_the_legendre_weighted_copies_of_the_base_rows():
     for b in range(2):
         for k in range(K):
             torch.testing.assert_close(rows[:, b * K + k], base[:, b] * phi[:, k])
+
+
+def test_tensor_product_orders_resolve_a_second_rho_channel():
+    """A per-axis order list builds the product feature basis; an int order on a 2-column rho
+    refuses instead of silently projecting column 0 alone (the measured bias trap)."""
+    Ns = 32
+    p, _ = _eta_particle(Ns=Ns)
+    s = _stepper(p, MockBath(const=0.0), pin_number=True, pin_energy=True, moment_rho_order=[3, 2])
+    assert s.moment_rho_order == [3, 2]
+    rho2 = torch.stack([torch.linspace(-1, 1, Ns), torch.linspace(1, -1, Ns)], dim=-1)
+    phi = s._rho_features(rho2)
+    assert phi.shape == (Ns, 6)
+    f0 = legendre_features(rho2[:, :1], 3)
+    f1 = legendre_features(rho2[:, 1:], 2)
+    torch.testing.assert_close(phi, (f0.unsqueeze(-1) * f1.unsqueeze(1)).reshape(Ns, 6))
+    with pytest.raises(AssertionError, match="rho channel"):
+        legendre_features(rho2, 3)
 
 
 def test_a_prior_average_pin_leaves_the_rho_dependent_error_untouched():
@@ -176,3 +195,19 @@ def test_a_tight_gram_filter_drops_the_high_order_rows():
 
     assert rank_at(1e-6) < 2 * K
     assert rank_at(1e-10) == 2 * K
+
+
+def test_pins_off_with_rho_order_above_one_is_not_a_crash(Ns=32, K=3):
+    """Both pins off leaves _moment_functionals with nothing to build, so m_t is None. The K>1 path
+    still forms phi, and it used to evaluate `None - None` there. It must yield an empty residual."""
+    y = torch.linspace(0.05, 6.0, Ns)
+    p, rho = _rho_particle(Ns=Ns)
+    q, _ = _inputs(p, rho, y)
+    t = p.fit_quantity(rho, y).reshape(-1).detach()
+
+    s = _stepper(p, MockBath(const=0.0), pin_number=False, pin_energy=False, moment_rho_order=K)
+    phi = legendre_features(rho, K)
+    r, n, e, worst = s._moment_state(p, rho, y, q, s._moment_targets(p, y, q, t, phi=phi), phi=phi)
+    assert r.numel() == 0
+    assert math.isfinite(n) and math.isfinite(e)
+    assert worst == 0.0

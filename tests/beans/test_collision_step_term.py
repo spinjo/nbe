@@ -34,7 +34,7 @@ class _MockBath(Bath):
     """Single self-process (0,0)<->(0,0) bath with a mock collision term."""
 
     def __init__(self, particles, collision_cls=_ConstAmpCollision):
-        super().__init__(particles, mP=1e10, mass0=1.0, use_gpu=False)
+        super().__init__(particles, mP=1e10, mass0=1.0)
         proc = collision_cls(idxs_in=(0, 0), idxs_out=(0, 0), particles=particles)
         self.process_list = [proc]
         self.process_list_by_particle = {0: [proc]}
@@ -248,7 +248,7 @@ class _MockBath2(Bath):
     """Two self-processes with distinct amplitudes (1 and 3) for the per-process breakdown split."""
 
     def __init__(self, particles):
-        super().__init__(particles, mP=1e10, mass0=1.0, use_gpu=False)
+        super().__init__(particles, mP=1e10, mass0=1.0)
         p1 = _PosLambdaCollision(idxs_in=(0, 0), idxs_out=(0, 0), particles=particles)
         p2 = _Amp3Collision(idxs_in=(0, 0), idxs_out=(0, 0), particles=particles)
         self.process_list = [p1, p2]

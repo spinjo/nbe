@@ -75,7 +75,6 @@ def build(
         particles=parts,
         mP=1.221e22,
         mass0=ME,
-        use_gpu=False,
         processes=processes,
         osc_scale=osc_scale,
         em_coupling=em_coupling,
@@ -96,8 +95,17 @@ def build2(dofs=(2, 4), **kwargs):
 
 
 def heat(p, b):
-    """Distort one diagonal so the flavours stop being degenerate (dF != 0 -> the closure lives)."""
-    p.apply_energy_shift(b)
+    """Distort one diagonal so the flavours stop being degenerate (dF != 0 -> the closure lives).
+
+    A tilt of the mixture's rate channel: b > 0 raises every component's rate (a colder spectrum),
+    b < 0 lowers it. Deliberately not an exact exp(-b*E) reweight -- these tests need a distortion
+    with a sign, not a calibrated temperature shift."""
+    gen = p.generator.generator
+    with torch.no_grad():
+        gp = p.net.generator_params
+        raw = gp.reshape(*gp.shape[:-1], gen.n_dist, gen.CHANNELS).clone()
+        raw[..., 1] += b
+        gp.copy_(raw.reshape(gp.shape))
     p.prepare(torch.zeros(NS, 0))
 
 

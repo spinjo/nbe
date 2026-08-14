@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from beans.particle import EquilibriumParticle
+from beans.quadrature import get_nodes_weights
 from experiments.neff.analytic import (
     T_EM_ASYMPTOTE,
     em_temperature_entropy,
@@ -39,7 +40,7 @@ def test_entropy_reference_asymptote():
     # entropy is carried by the photon alone, T_EM/T0 -> (11/4)^(1/3) exactly.
     el = make_electron(ME, MASS0, DOFS_E, num_quad=64)
     T = em_temperature_entropy(
-        4.0, logx0=-8.0, me=ME, mass0=MASS0, dofs_e=DOFS_E, num_quad=64, electron=el
+        4.0, logx0=-8.0, me=ME, mass0=MASS0, dofs_e=DOFS_E, dofs_g=2, num_quad=64, electron=el
     )
     assert abs(T - T_EM_ASYMPTOTE) < 1e-7
 
@@ -48,7 +49,7 @@ def test_entropy_reference_x0_limit():
     # at x == x0 the conserved entropy is met at T0 exactly (no rise yet)
     el = make_electron(ME, MASS0, DOFS_E, num_quad=64)
     T = em_temperature_entropy(
-        -2.0, logx0=-2.0, me=ME, mass0=MASS0, dofs_e=DOFS_E, num_quad=64, electron=el
+        -2.0, logx0=-2.0, me=ME, mass0=MASS0, dofs_e=DOFS_E, dofs_g=2, num_quad=64, electron=el
     )
     assert T == pytest.approx(1.0, abs=1e-12)
 
@@ -58,7 +59,7 @@ def test_entropy_reference_monotone():
     prev = 0.0
     for logx in [-2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0]:
         T = em_temperature_entropy(
-            logx, logx0=-2.0, me=ME, mass0=MASS0, dofs_e=DOFS_E, num_quad=64, electron=el
+            logx, logx0=-2.0, me=ME, mass0=MASS0, dofs_e=DOFS_E, dofs_g=2, num_quad=64, electron=el
         )
         assert T >= prev - 1e-12
         prev = T
@@ -70,7 +71,7 @@ def test_electron_moments_reference():
     T = torch.tensor([[1.0]])
     m = torch.tensor([[1.0]])
     zero = torch.zeros_like(T)
-    eta, n, rho, P, _ = el._get_equi_moments(temperature=T, chemical_potential=zero, mass=m)
+    eta, n, rho, P = el._get_equi_moments(temperature=T, chemical_potential=zero, mass=m)
     assert float(n) == pytest.approx(0.3069937319, rel=1e-4)
     assert float(rho) == pytest.approx(1.0628256989, rel=1e-4)
     assert float(P) == pytest.approx(0.3176054867, rel=1e-4)
@@ -401,11 +402,10 @@ def _build_em_bath(num_quad=64, em_coupling=False):
         particles=torch.nn.ModuleList([em, ph]),
         mP=MP,
         mass0=MASS0,
-        use_gpu=False,
         processes="none",
         em_coupling=em_coupling,
+        em_marched=True,
     )
-    bath.em_marched = True
     return em, ph, bath
 
 
@@ -414,6 +414,17 @@ def _prepare(parts, logx):
     for p in parts:
         p.set_logx(logx)
         p.prepare(rho0)
+
+
+def test_em_quadrature_buffers_are_non_persistent_and_unshared():
+    # run constants, so they stay out of state_dict(); persistent buffers are restored with an IN-PLACE
+    # buf.copy_(), which on a shared quadrature-cache tensor would rewrite the rule for every later
+    # caller in the process (ParameterTrajectory.restore_nearest runs on every march rollback).
+    em = _make_em_particle(num_quad=16)
+    assert not {"_em_nodes", "_em_weights"} & set(em.state_dict())
+    em._em_nodes.zero_()  # what load_state_dict would do to a persistent buffer
+    nodes, weights = get_nodes_weights(16, use_hermgauss=em._use_hermgauss)
+    assert (nodes > 0).all() and (weights > 0).all()
 
 
 # --- the differentiable fit surface g := rho_EM(T) -----------------------------------------------
@@ -428,7 +439,7 @@ def test_emparticle_fit_quantity_matches_reference():
     ref_el = make_electron(ME, MASS0, DOFS_E, num_quad=nl)
     Tt = torch.tensor([[1.0]])
     mt = torch.tensor([[m]])
-    _, _, rho_e, _, _ = ref_el._get_equi_moments(
+    _, _, rho_e, _ = ref_el._get_equi_moments(
         temperature=Tt, chemical_potential=torch.zeros_like(Tt), mass=mt
     )
     ref = float(rho_e) + math.pi**2 / 15.0  # photon pi^2/15 * T0^4, T0=1
@@ -437,7 +448,7 @@ def test_emparticle_fit_quantity_matches_reference():
     assert got == pytest.approx(ref, rel=1e-4)
 
 
-# --- finite-T QED EoS corrections (beans/qed.py) -------------------------------------------------
+# --- finite-T QED EoS corrections (experiments/neff/qed.py) --------------------------------------
 def _em_fit_value(em):
     y, _ = em.sample(1)
     return float(em.fit_quantity(em.rho, y).reshape(-1)[0])
@@ -483,7 +494,7 @@ def test_entropy_reference_tracks_the_qed_eos(qed_order, dneff):
     # solver meters (max|T_EM - T_ref|) read the physics instead of the discretization error.
     # Independent of the march: entropy bisection vs the natgrad energy solve, agreeing on dN_eff.
     el = make_electron(ME, MASS0, DOFS_E, num_quad=64)
-    kw = dict(logx0=-8.0, me=ME, mass0=MASS0, dofs_e=DOFS_E, num_quad=64, electron=el)
+    kw = dict(logx0=-8.0, me=ME, mass0=MASS0, dofs_e=DOFS_E, dofs_g=2, num_quad=64, electron=el)
     assert _make_em_particle(64).qed_eos_reference() is None  # off -> pure ideal-gas root-find
     qed = _make_em_particle(64, qed_order=qed_order).qed_eos_reference()
     T_qed = em_temperature_entropy(4.0, **kw, qed=qed)
@@ -525,13 +536,13 @@ def test_emparticle_fit_quantity_monotone_and_differentiable():
 
 # --- the energy-balance source returned as the EM species' collision step term -------------------
 def test_em_step_term_source_coupling_off():
-    # coupling OFF: get_collision_step_term(ip=_em_ip) returns (rho_e - 3 P_e) broadcast to the dummy
+    # coupling OFF: get_collision_step_term(ip=em_ip) returns (rho_e - 3 P_e) broadcast to the dummy
     # nodes, with ZERO std (the analytic source carries no MC variance).
     em, ph, bath = _build_em_bath(em_coupling=False)
     _prepare([em, ph], -0.5)
     Ns = 4
     y1, _ = em.sample(Ns)
-    term = bath.get_collision_step_term(y1, nsamples=Ns, ip=bath._em_ip)
+    term = bath.get_collision_step_term(y1, nsamples=Ns, ip=bath.em_ip)
     src = float(em.get_energy_density().mean()) - 3.0 * float(em.get_pressure_density().mean())
     assert src > 0.0  # 2 m_e^2 eta_e > 0
     st = term.step_term.reshape(-1)
@@ -552,7 +563,7 @@ def test_em_step_term_coupling_subtracts_neutrino_flux():
     Q = 0.030 + 0.020
     se = math.sqrt(0.004**2 + 0.003**2)
     Ns = 4
-    term = bath.get_collision_step_term(em.sample(Ns)[0], nsamples=Ns, ip=bath._em_ip)
+    term = bath.get_collision_step_term(em.sample(Ns)[0], nsamples=Ns, ip=bath.em_ip)
     assert float(term.step_term.reshape(-1)[0]) == pytest.approx(src - Q, rel=1e-10)
     assert float(term.std.reshape(-1)[0]) == pytest.approx(se, rel=1e-10)  # MC SE from Q only
 
@@ -602,12 +613,12 @@ def test_committed_step_term_overrides_sink_flux():
     Q_raw = bath._nu_flux_raw[1][0]
     bath.set_committed_step_term(1, y, step / (1.0 + hk))
     src = float(em.get_energy_density().mean()) - 3.0 * float(em.get_pressure_density().mean())
-    term = bath.get_collision_step_term(em.sample(Ns)[0], nsamples=Ns, ip=bath._em_ip)
+    term = bath.get_collision_step_term(em.sample(Ns)[0], nsamples=Ns, ip=bath.em_ip)
     Q = bath._nu_flux[1][0]
     assert Q == pytest.approx(Q_raw / (1.0 + hk), rel=1e-9)  # ratio flux is linear in the step term
     assert float(term.step_term.reshape(-1)[0]) == pytest.approx(src - Q, rel=1e-10)
     assert bath._nu_flux_raw[1][0] == Q_raw  # raw value survives for the meter
-    assert bath._em_last["coupling_source_raw"] == pytest.approx(Q_raw, rel=1e-12)
+    assert bath.em_source_channels()["coupling_source_raw"] == pytest.approx(Q_raw, rel=1e-12)
 
 
 def test_processes_mode_ladder():
@@ -666,9 +677,7 @@ def test_processes_mode_ladder():
         },
     }
     for mode, types in expected.items():
-        bath = NeffNoMixing(
-            particles=parts, mass0=MASS0, mP=1.22089e22, use_gpu=False, processes=mode
-        )
+        bath = NeffNoMixing(particles=parts, mass0=MASS0, mP=1.22089e22, processes=mode)
         for ip in (1, 2):
             got = {type(p) for p in bath.process_list_by_particle.get(ip, [])}
             assert got == types, (mode, ip, got)

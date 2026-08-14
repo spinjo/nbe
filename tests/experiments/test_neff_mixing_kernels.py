@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from experiments.neff import mixing as mx
+from tests.experiments import mixing_complex_oracle as oracle
 
 
 def _random_state(batch=7, seed=0):
@@ -79,7 +80,9 @@ def test_h_eff_is_real_symmetric_and_omega_is_antisymmetric_in_the_trace_basis()
 
     hubble = torch.full_like(y, 0.7)
     omega = mx.omega_matrix(H, hubble)
-    s = torch.tensor(mx.TRACE_SCALE, dtype=torch.float64)
+    # trace inner product Tr[F^dag F] = sum_a R_aa^2 + 2 sum_{a<b} (R_ab^2 + I_ab^2): the off-diagonal
+    # components carry weight sqrt(2), and Omega is exactly antisymmetric in that basis
+    s = torch.tensor((1.0, 1.0, 1.0) + (2.0**0.5,) * 6, dtype=torch.float64)
     scaled = s[:, None] * omega * (1.0 / s)[None, :]
     assert torch.allclose(scaled, -scaled.transpose(-1, -2), atol=1e-12 * scaled.abs().max())
 
@@ -140,7 +143,7 @@ def test_nu_electron_kernels_match_the_complex_reference():
     gen = torch.Generator().manual_seed(2)
     f2, f4 = (torch.rand(B, generator=gen, dtype=torch.float64) * 0.8 for _ in range(2))
     got = mx.kernels_nu_electron(*_split(F3), f2, f4, w)
-    ref = mx.kernels_nu_electron_complex(F3, f2, f4, w)
+    ref = oracle.kernels_nu_electron_complex(F3, f2, f4, w)
     _assert_kernels_match(*got, *ref)
 
 
@@ -152,7 +155,7 @@ def test_nu_annihilation_kernels_match_the_complex_reference():
     gen = torch.Generator().manual_seed(5)
     f3, f4 = (torch.rand(B, generator=gen, dtype=torch.float64) * 0.8 for _ in range(2))
     got = mx.kernels_nu_annihilation(*_split(F2), f3, f4, w)
-    ref = mx.kernels_nu_annihilation_complex(F2, f3, f4, w)
+    ref = oracle.kernels_nu_annihilation_complex(F2, f3, f4, w)
     _assert_kernels_match(*got, *ref)
 
 
@@ -161,7 +164,7 @@ def test_nu_self_kernels_match_the_complex_reference():
     F2, F3, F4 = (_random_state(B, seed=s) for s in (6, 7, 8))
     pref = torch.rand(B, dtype=torch.float64) + 0.5
     got = mx.kernels_nu_self(*_split(F2), *_split(F3), *_split(F4), pref)
-    ref = mx.kernels_nu_self_complex(F2, F3, F4, pref)
+    ref = oracle.kernels_nu_self_complex(F2, F3, F4, pref)
     _assert_kernels_match(*got, *ref)
 
 
@@ -170,7 +173,7 @@ def test_nu_pair_kernels_match_the_complex_reference():
     F2, F3, F4 = (_random_state(B, seed=s) for s in (9, 10, 11))
     pref = torch.rand(B, dtype=torch.float64) + 0.5
     got = mx.kernels_nu_pair(*_split(F2), *_split(F3), *_split(F4), pref)
-    ref = mx.kernels_nu_pair_complex(F2, F3, F4, pref)
+    ref = oracle.kernels_nu_pair_complex(F2, F3, F4, pref)
     _assert_kernels_match(*got, *ref)
 
 
@@ -180,8 +183,8 @@ def test_collision_split_matches_the_complex_assembly_and_is_hermitian():
     pref = torch.rand(B, dtype=torch.float64) + 0.5
     re_g, im_g, re_l, im_l = mx.kernels_nu_self(*_split(F2), *_split(F3), *_split(F4), pref)
     re, im = mx.collision_re_im(re_g, im_g, re_l, im_l, *_split(F1))
-    k_g, k_l = mx.kernels_nu_self_complex(F2, F3, F4, pref)
-    ref = mx.collision_complex(k_g, k_l, F1)
+    k_g, k_l = oracle.kernels_nu_self_complex(F2, F3, F4, pref)
+    ref = oracle.collision_complex(k_g, k_l, F1)
     scale = ref.abs().max()
     assert torch.allclose(re, ref.real, atol=1e-13 * scale)
     assert torch.allclose(im, ref.imag, atol=1e-13 * scale)

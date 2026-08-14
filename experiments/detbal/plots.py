@@ -1,16 +1,15 @@
-import imageio.v2 as imageio
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
-from matplotlib.backends.backend_pdf import PdfPages
-from pdf2image import convert_from_path
 
-from experiments.logger import LOGGER
+from beans.logger import LOGGER
+from experiments.mathutils import least_squares_linear_fit, trapezoidal_weights
 from experiments.plots import plot_training_metric
-from experiments.utils import least_squares_linear_fit, trapezoidal_weights
 
 
 def plotter(cfg, plot_path, plot_dict):
+    import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_pdf import PdfPages
+
     if cfg.plotting.loss and cfg.train:
         filename = f"{plot_path}/training.pdf"
         with PdfPages(filename) as file:
@@ -19,6 +18,7 @@ def plotter(cfg, plot_path, plot_dict):
                 metrics=[plot_dict["train_loss"], plot_dict["val_loss"]],
                 metric_label="Loss",
                 labels=["train", "val"],
+                xs=[None, plot_dict["val_step"]],
                 rightmetric=plot_dict["train_lr"],
                 rightlabel="Learning rate",
                 logy=True,  # loss >= 0
@@ -30,15 +30,6 @@ def plotter(cfg, plot_path, plot_dict):
                     metric_label="Gradient norm",
                     logy=True,
                 )
-            plot_training_metric(
-                file=file,
-                metrics=[plot_dict["train_loss_grad"]],
-                metric_label="Loss_grad",
-                labels=["train"],
-                rightmetric=plot_dict["train_lr"],
-                rightlabel="Learning rate",
-                logy=True,
-            )
             logy_keys = {
                 "absdev_eta_density",
                 "absdev_energy_density",
@@ -53,13 +44,15 @@ def plotter(cfg, plot_path, plot_dict):
                 k for k in val_metrics if k != "step" and k not in train_metrics
             ]
             for key in keys:
-                metrics, labels = [], []
+                metrics, labels, xs = [], [], []
                 if train_metrics.get(key):
                     metrics.append(train_metrics[key])
                     labels.append("train")
+                    xs.append(None)
                 if val_metrics.get(key):
                     metrics.append(val_metrics[key])
                     labels.append("val")
+                    xs.append(plot_dict["val_step"])
                 if not metrics:
                     continue
                 plot_training_metric(
@@ -67,6 +60,7 @@ def plotter(cfg, plot_path, plot_dict):
                     metrics=metrics,
                     metric_label=key,
                     labels=labels,
+                    xs=xs,
                     logy=key in logy_keys,
                 )
 
@@ -87,6 +81,7 @@ def plotter(cfg, plot_path, plot_dict):
                 ax1, ax2, ax3 = axs
                 ax1.plot(z, f_learned, "r-", label="learned")
                 ax1.plot(z, f_true, "k--", label="true")
+                ax1.set_yscale("log")  # f ~ T/y for the default massless boson: 4 decades
                 ax1.set_ylabel(r"$f(y)$")
                 ax1.legend(frameon=False, loc=3)
                 ax1.text(
@@ -101,7 +96,6 @@ def plotter(cfg, plot_path, plot_dict):
                 diff = (f_learned - f_true).abs()
                 ax2.set_yscale("log")
                 ax2.plot(z, diff, "r-")
-                ax2.plot(z, z * 0, "k--")
                 ax2.set_ylabel(r"$|f_\mathrm{NN} - f_\mathrm{equi}|$")
                 yvals = [1e0, 1e-2, 1e-4, 1e-6]
                 ax2.set_yticks(yvals)
@@ -122,9 +116,8 @@ def plotter(cfg, plot_path, plot_dict):
                 ax3.set_xscale("log")
                 ax3.set_xlabel(r"$z = y/T_0$")
                 fig.savefig(file, format="pdf")
-                plt.close()
+                plt.close(fig)
 
-    if cfg.evaluation.track_prob and cfg.train:
         filename = f"{plot_path}/density.pdf"
         with PdfPages(filename) as file:
             for step, vals in reversed(plot_dict["val_tracker"].items()):
@@ -156,7 +149,6 @@ def plotter(cfg, plot_path, plot_dict):
                 diff = (prob_learned - prob_true).abs()
                 ax2.set_yscale("log")
                 ax2.plot(z, diff, "r-")
-                ax2.plot(z, z * 0, "k--")
                 ax2.set_ylabel(r"$|p_\mathrm{NN} - p_\mathrm{equi}|$")
                 yvals = [1e0, 1e-2, 1e-4, 1e-6]
                 ax2.set_yticks(yvals)
@@ -177,60 +169,59 @@ def plotter(cfg, plot_path, plot_dict):
                 ax3.set_xscale("log")
                 ax3.set_xlabel(r"$z = y/T_0$")
                 fig.savefig(file, format="pdf")
-                plt.close()
+                plt.close(fig)
 
-        if "y2f_learned" in next(iter(plot_dict["val_tracker"].values())):
-            filename = f"{plot_path}/y2f.pdf"
-            with PdfPages(filename) as file:
-                for step, vals in reversed(plot_dict["val_tracker"].items()):
-                    z = vals["z"]
-                    y2f_learned, y2f_true = vals["y2f_learned"], vals["y2f_true"]
+        filename = f"{plot_path}/y2f.pdf"
+        with PdfPages(filename) as file:
+            for step, vals in reversed(plot_dict["val_tracker"].items()):
+                z = vals["z"]
+                y2f_learned, y2f_true = vals["y2f_learned"], vals["y2f_true"]
 
-                    fig, axs = plt.subplots(
-                        3,
-                        1,
-                        figsize=(5, 5),
-                        sharex=True,
-                        gridspec_kw={"height_ratios": [3, 1, 1], "hspace": 0.00},
-                    )
-                    ax1, ax2, ax3 = axs
-                    ax1.plot(z, y2f_learned, "r-", label="learned")
-                    ax1.plot(z, y2f_true, "k--", label="true")
-                    ax1.set_ylabel(r"$y^2 f(y)$")
-                    ax1.set_ylim(-0.05, y2f_true.max() * 1.1)
-                    ax1.legend(frameon=False, loc=3)
-                    ax1.text(
-                        0.95,
-                        0.95,
-                        f"iteration {step}",
-                        transform=ax1.transAxes,
-                        ha="right",
-                        va="top",
-                    )
+                fig, axs = plt.subplots(
+                    3,
+                    1,
+                    figsize=(5, 5),
+                    sharex=True,
+                    gridspec_kw={"height_ratios": [3, 1, 1], "hspace": 0.00},
+                )
+                ax1, ax2, ax3 = axs
+                ax1.plot(z, y2f_learned, "r-", label="learned")
+                ax1.plot(z, y2f_true, "k--", label="true")
+                ax1.set_ylabel(r"$y^2 f(y)$")
+                ax1.set_ylim(-0.05, y2f_true.max() * 1.1)
+                ax1.legend(frameon=False, loc=3)
+                ax1.text(
+                    0.95,
+                    0.95,
+                    f"iteration {step}",
+                    transform=ax1.transAxes,
+                    ha="right",
+                    va="top",
+                )
 
-                    diff = (y2f_learned - y2f_true).abs()
-                    ax2.set_yscale("log")
-                    ax2.plot(z, diff, "r-")
-                    ax2.set_ylabel(r"$|(y^2 f)_\mathrm{NN} - (y^2 f)_\mathrm{equi}|$")
-                    yvals = [1e0, 1e-2, 1e-4, 1e-6]
-                    ax2.set_yticks(yvals)
-                    for yval in yvals:
-                        ax2.plot(z, z * 0 + yval, "k--", lw=0.5)
-                    ax2.set_ylim(1e-7, 1e1)
+                diff = (y2f_learned - y2f_true).abs()
+                ax2.set_yscale("log")
+                ax2.plot(z, diff, "r-")
+                ax2.set_ylabel(r"$|(y^2 f)_\mathrm{NN} - (y^2 f)_\mathrm{equi}|$")
+                yvals = [1e0, 1e-2, 1e-4, 1e-6]
+                ax2.set_yticks(yvals)
+                for yval in yvals:
+                    ax2.plot(z, z * 0 + yval, "k--", lw=0.5)
+                ax2.set_ylim(1e-7, 1e1)
 
-                    ratio = y2f_learned / y2f_true
-                    ax3.set_yscale("log")
-                    ax3.plot(z, torch.abs(ratio - 1), "r-")
-                    ax3.set_ylabel(r"$|(y^2 f)_\mathrm{NN}/(y^2 f)_\mathrm{equi}-1|$")
-                    ax3.set_yticks(yvals)
-                    for yval in yvals:
-                        ax3.plot(z, z * 0 + yval, "k--", lw=0.5)
-                    ax3.set_ylim(1e-7, 1e1)
+                ratio = y2f_learned / y2f_true
+                ax3.set_yscale("log")
+                ax3.plot(z, torch.abs(ratio - 1), "r-")
+                ax3.set_ylabel(r"$|(y^2 f)_\mathrm{NN}/(y^2 f)_\mathrm{equi}-1|$")
+                ax3.set_yticks(yvals)
+                for yval in yvals:
+                    ax3.plot(z, z * 0 + yval, "k--", lw=0.5)
+                ax3.set_ylim(1e-7, 1e1)
 
-                    ax3.set_xscale("log")
-                    ax3.set_xlabel(r"$z = y/T_0$")
-                    fig.savefig(file, format="pdf")
-                    plt.close()
+                ax3.set_xscale("log")
+                ax3.set_xlabel(r"$z = y/T_0$")
+                fig.savefig(file, format="pdf")
+                plt.close(fig)
 
         filename = f"{plot_path}/mixture.pdf"
         with PdfPages(filename) as file:
@@ -260,8 +251,8 @@ def plotter(cfg, plot_path, plot_dict):
                     ha="right",
                     va="top",
                 )
-                plt.savefig(file, format="pdf")
-                plt.close()
+                fig.savefig(file, format="pdf")
+                plt.close(fig)
 
         filename = f"{plot_path}/phi_check_log.pdf"
         with PdfPages(filename) as file:
@@ -271,13 +262,13 @@ def plotter(cfg, plot_path, plot_dict):
 
                 sign = 1 if cfg.particle0.is_boson else -1
                 Phi_learned = torch.log((1 + sign * f_learned) / f_learned)
-                energy = (y**2 + (0 * cfg.particle0.mass) ** 2).sqrt()  # x = 0
+                energy = (y**2 + cfg.particle0.mass**2).sqrt()
                 energy_rel = energy / cfg.particle0.temperature
                 w = f_learned * trapezoidal_weights(energy)
                 slope, intercept, wrmse = least_squares_linear_fit(energy, Phi_learned, w)
                 Phi_fit = slope * energy + intercept
                 temperature = 1 / slope
-                chem_potential = intercept * temperature
+                chem_potential = -intercept * temperature  # Phi = (E - mu)/T
                 if step == "final":
                     LOGGER.info(
                         f"Log fit: T={temperature:.4e}, mu={chem_potential:.4e}, wrmse={wrmse:.4e}"
@@ -295,7 +286,7 @@ def plotter(cfg, plot_path, plot_dict):
                 ax1.set_yscale("log")
                 ax1.plot(energy_rel, Phi_learned.abs(), "r-", label="learned")
                 ax1.plot(energy_rel, Phi_fit.abs(), "k--", label="fit")
-                ax1.set_ylabel(r"$\Phi = -\log \frac{f}{1\pm f} = \frac{E + \mu}{T}$")
+                ax1.set_ylabel(r"$\Phi = -\log \frac{f}{1\pm f} = \frac{E - \mu}{T}$")
                 ax1.legend(frameon=False, loc=4)
                 ax1.text(
                     0.95,
@@ -322,7 +313,6 @@ def plotter(cfg, plot_path, plot_dict):
                 ax2.set_yscale("log")
                 ax2.plot(energy_rel, diff.abs(), "r-")
                 ax2.set_ylabel(r"$|\Phi_\mathrm{NN}-\Phi_\mathrm{fit}|$")
-                ax2.set_xlabel(r"$E$")
                 yvals = [1e0, 1e-2, 1e-4, 1e-6]
                 ax2.set_yticks(yvals)
                 for yval in yvals:
@@ -340,7 +330,7 @@ def plotter(cfg, plot_path, plot_dict):
                     ax3.plot(energy_rel, energy_rel * 0 + yval, "k--", lw=0.5)
                 ax3.set_ylim(1e-7, 1e1)
                 fig.savefig(file, format="pdf")
-                plt.close()
+                plt.close(fig)
 
         filename = f"{plot_path}/phi_check_linear.pdf"
         with PdfPages(filename) as file:
@@ -354,13 +344,13 @@ def plotter(cfg, plot_path, plot_dict):
 
                 sign = 1 if cfg.particle0.is_boson else -1
                 Phi_learned = -torch.log(f_learned / (1 + sign * f_learned))
-                energy = (y**2 + (1 * cfg.particle0.mass) ** 2).sqrt()  # x = 1
+                energy = (y**2 + cfg.particle0.mass**2).sqrt()
                 energy_rel = energy / cfg.particle0.temperature
                 w = f_learned * trapezoidal_weights(energy)
                 slope, intercept, wrmse = least_squares_linear_fit(energy, Phi_learned, w)
                 Phi_fit = slope * energy + intercept
                 temperature = 1 / slope
-                chem_potential = intercept * temperature
+                chem_potential = -intercept * temperature  # Phi = (E - mu)/T
                 if step == "final":
                     LOGGER.info(
                         f"Linear fit: T={temperature:.4e}, mu={chem_potential:.4e}, wrmse={wrmse:.4e}"
@@ -376,7 +366,7 @@ def plotter(cfg, plot_path, plot_dict):
                 ax1, ax2, ax3 = axs
                 ax1.plot(energy_rel, Phi_learned, "r-", label="learned")
                 ax1.plot(energy_rel, Phi_fit, "k--", label="fit")
-                ax1.set_ylabel(r"$\Phi = -\log \frac{f}{1\pm f} = \frac{E + \mu}{T}$")
+                ax1.set_ylabel(r"$\Phi = -\log \frac{f}{1\pm f} = \frac{E - \mu}{T}$")
                 ax1.legend(frameon=False, loc=4)
                 ax1.text(
                     0.95,
@@ -403,7 +393,6 @@ def plotter(cfg, plot_path, plot_dict):
                 ax2.set_yscale("log")
                 ax2.plot(energy_rel, diff.abs(), "r-")
                 ax2.set_ylabel(r"$|\Phi_\mathrm{NN}-\Phi_\mathrm{fit}|$")
-                ax2.set_xlabel(r"$E$")
                 yvals = [1e0, 1e-2, 1e-4, 1e-6]
                 ax2.set_yticks(yvals)
                 for yval in yvals:
@@ -421,9 +410,14 @@ def plotter(cfg, plot_path, plot_dict):
                     ax3.plot(energy_rel, energy_rel * 0 + yval, "k--", lw=0.5)
                 ax3.set_ylim(1e-7, 1e1)
                 fig.savefig(file, format="pdf")
-                plt.close()
+                plt.close(fig)
 
     if cfg.evaluation.track_prob and cfg.plotting.gifs and cfg.train:
+        # deferred like matplotlib above: run.py imports this module unconditionally, so a top-level
+        # import makes every run of every experiment pay ~0.4s for the gif-only dependencies
+        import imageio.v2 as imageio
+        from pdf2image import convert_from_path
+
         for file in [
             "distribution",
             "density",

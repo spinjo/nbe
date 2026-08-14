@@ -1,4 +1,5 @@
-"""Non-thermal sigmoid initial distribution (BEST examples/2to2m1.py::init_f), hard-coded p0=3, w=2."""
+"""Non-thermal sigmoid initial distribution (BEST examples/2to2m1.py::init_f); p0=3, w=2 are the
+shipped defaults and no caller overrides them."""
 
 import math
 
@@ -21,7 +22,7 @@ def _sigmoid_target(particle):
 @torch.no_grad()
 def warm_start_eta(particle, rho0, batchsize, rho_sampler=None):
     """One closed-form boson eta-rescale a* = <g,t>/<g,g> (a scale pin like the march's number
-    constraint, ODEStepper._moment_solve), applied ONCE before pretraining starts to correct corr's
+    constraint, ODEStepper._moment_solve), applied before each pretrain attempt to correct corr's
     initial scale (inits to the mu=0,T=1 BE reference, off by ~10x from the sigmoid IC's
     normalization). Taken under the same Fisher-Rao inner product the fit itself minimizes; the shift
     is uniform in rho, so one rescale serves the whole prior (f0 is rho-independent)."""
@@ -34,7 +35,7 @@ def warm_start_eta(particle, rho0, batchsize, rho_sampler=None):
 
 
 def sigmoid_pretrain_closure(particles, rho0, batchsize, rho_sampler=None):
-    """Zero-arg closure -> per-particle [(rho, y, y^2*f0(y), w)] for optimizer.step (mirrors
+    """Zero-arg closure -> per-particle [(rho, y, g_weight(y)*f0(y), w)] for optimizer.step (mirrors
     beans/pretrain.py::equilibrium_pretrain_closure but regresses onto the sigmoid IC, not the BE
     occupancy -- the boundary condition here is BEST's non-thermal f0, not equilibrium)."""
 

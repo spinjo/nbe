@@ -2,9 +2,7 @@
 builders (three-panel setpoints, xdependence features, stepping) live in experiments/ shared
 modules -- this file keeps only the phi4-specific pages (mixture, Phi fits, thermalization)."""
 
-import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.backends.backend_pdf import PdfPages
 
 from experiments.distribution_plots import YREF, iter_setpoints, plot_three_panel, setpoint_tag
 from experiments.plots import plot_training_metric
@@ -28,10 +26,13 @@ def plotter(cfg, plot_path, plot_dict):
 
 
 def _plot_pretraining(plot_path, plot_dict):
+    from matplotlib.backends.backend_pdf import PdfPages
+
     with PdfPages(f"{plot_path}/pretraining.pdf") as file:
         plot_training_metric(
             file=file,
             metrics=[plot_dict["train_loss"], plot_dict["val_loss"]],
+            xs=[None, plot_dict["val_step"]],
             metric_label="Pretrain loss",
             labels=["train", "val"],
             rightmetric=plot_dict["train_lr"],
@@ -47,6 +48,8 @@ def _plot_pretraining(plot_path, plot_dict):
 
 
 def _plot_stepping(cfg, plot_path, plot_dict):
+    from matplotlib.backends.backend_pdf import PdfPages
+
     tel = plot_dict["telemetry"]
     tel.save_npz(f"{plot_path}/telemetry.npz")
     with PdfPages(f"{plot_path}/stepping.pdf") as file:
@@ -64,6 +67,8 @@ def _save_mixture_npz(plot_path, plot_dict):
 
 
 def _plot_setpoints(plot_path, plot_dict):
+    from matplotlib.backends.backend_pdf import PdfPages
+
     multi = plot_dict.get("multi", False)
     sp = plot_dict["setpoints"]
     with PdfPages(f"{plot_path}/distribution.pdf") as file:
@@ -102,6 +107,9 @@ _P_LABELS = (
 
 def _plot_mixture(plot_path, plot_dict):
     # gamma-mixture components in (alpha, lambda) space, marker area ~ mixture weight
+    import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_pdf import PdfPages
+
     sp, multi = plot_dict["setpoints"], plot_dict.get("multi", False)
     if not any(vals.get("n_dist", 0) > 0 for _, _, vals in iter_setpoints(sp, multi=multi)):
         return  # no mixture particles (e.g. an all-EquilibriumParticle run) -> no mixture.pdf
@@ -127,11 +135,14 @@ def _plot_mixture(plot_path, plot_dict):
             ax.legend(frameon=False, loc=2)
             ax.text(0.95, 0.95, setpoint_tag(x, ip), transform=ax.transAxes, ha="right", va="top")
             fig.savefig(file, format="pdf")
-            plt.close()
+            plt.close(fig)
 
 
 def _plot_phi(plot_path, plot_dict, *, form, filename):
-    # Phi = (E+mu)/T vs E with the recovered straight-line fit
+    # Phi = (E-mu)/T vs E with the recovered straight-line fit
+    import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_pdf import PdfPages
+
     key = f"{form}_fit"
     with PdfPages(f"{plot_path}/{filename}.pdf") as file:
         for x, ip, vals in iter_setpoints(
@@ -156,7 +167,7 @@ def _plot_phi(plot_path, plot_dict, *, form, filename):
             else:
                 ax1.plot(E, Phi, "r-", label="learned")
                 ax1.plot(E, Phi_fit, "k--", label="fit")
-            ax1.set_ylabel(r"$\Phi = -\log \frac{f}{1\pm f} = \frac{E + \mu}{T}$")
+            ax1.set_ylabel(r"$\Phi = -\log \frac{f}{1\pm f} = \frac{E - \mu}{T}$")
             ax1.legend(frameon=False, loc=4)
             ax1.text(0.95, 0.95, setpoint_tag(x, ip), transform=ax1.transAxes, ha="right", va="top")
             ax1.text(
@@ -190,7 +201,7 @@ def _plot_phi(plot_path, plot_dict, *, form, filename):
                 ax3.set_xscale("log")
             ax3.set_xlabel(r"$E/T_0$")
             fig.savefig(file, format="pdf")
-            plt.close()
+            plt.close(fig)
 
 
 # --- xdependence: feature-vs-x evolution (shared builder; phi4 uses the default feature set) -------
@@ -198,6 +209,8 @@ def _plot_phi(plot_path, plot_dict, *, form, filename):
 
 def _plot_xdependence(plot_path, plot_dict):
     # one page per feature vs x; a "std" entry draws a +/- std band, phi4_n one line per species
+    from matplotlib.backends.backend_pdf import PdfPages
+
     x = plot_dict["eval_x"]
     xd = plot_dict.get("xdependence")
     if not x or not xd:
@@ -215,14 +228,22 @@ def _plot_xdependence(plot_path, plot_dict):
 def _plot_thermalization(plot_path, plot_dict):
     # Page 1: per-species T_fit(x) vs the mean of the boundary T0's (the elastic/all thermalization
     # target). Page 2: the decay |T_fit_i(x) - mean(T0)| with an empirical exponential fit, overlaid
-    # against the conjectured `thermalize_rate_theory` (amplitude-matched, only the slope is compared).
+    # against the conjectured `thermalize_rate_theory` (amplitude-matched, only the slope is
+    # compared). Both are exp(-rate*(x-x0)) in LINEAR x: rate is Gamma/H at x=1 and Gamma/H grows as
+    # x, so int (Gamma/H) dlogx = rate*(x-x0) -- see experiment_n.py's thermalize_rate_theory.
+    import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_pdf import PdfPages
+
     x = plot_dict.get("eval_x")
     xd = plot_dict.get("xdependence")
     t0 = plot_dict.get("t0_species")
     if not x or not xd or not t0 or len(t0) < 2:
         return
     xa = np.asarray(x, dtype=float)
-    t_mean0 = float(np.mean(t0))
+    # scattering redistributes ENERGY, not temperature: for N equal-dofs species in the effectively
+    # massless regime the march starts in, the asymptote is the quartic mean (rho ~ T^4), not the
+    # arithmetic one -- which sits ~12% of the initial gap away and floors page 2's residual.
+    t_mean0 = float(np.mean(np.asarray(t0, dtype=float) ** 4) ** 0.25)
     rate_theory = plot_dict.get("thermalize_rate_theory")
     cmap = plt.get_cmap("tab10")
 
@@ -239,12 +260,12 @@ def _plot_thermalization(plot_path, plot_dict):
         ax.set_xscale("log")
         for ip, t in series:
             ax.plot(xa, t, "-o", ms=3, color=cmap(ip), label=rf"$p_{ip}$ ($T_0$={t0[ip]:.3g})")
-        ax.axhline(t_mean0, color="k", ls="--", lw=0.5, label=r"mean $T_0$")
+        ax.axhline(t_mean0, color="k", ls="--", lw=0.5, label=r"$(\overline{T_0^4})^{1/4}$")
         ax.set_xlabel(r"$x$ (freeze-out clock)")
         ax.set_ylabel(r"$T_\mathrm{fit}$")
         ax.legend(frameon=False, fontsize=7)
         fig.savefig(file, format="pdf", bbox_inches="tight")
-        plt.close()
+        plt.close(fig)
 
         fig, ax = plt.subplots()
         ax.set_xscale("log")
@@ -282,7 +303,7 @@ def _plot_thermalization(plot_path, plot_dict):
                 fontsize=7,
             )
         ax.set_xlabel(r"$x$ (freeze-out clock)")
-        ax.set_ylabel(r"$|T_\mathrm{fit} - \overline{T_0}|$")
+        ax.set_ylabel(r"$|T_\mathrm{fit} - (\overline{T_0^4})^{1/4}|$")
         ax.legend(frameon=False, fontsize=7)
         fig.savefig(file, format="pdf", bbox_inches="tight")
-        plt.close()
+        plt.close(fig)

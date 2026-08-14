@@ -3,19 +3,15 @@ import os
 
 import torch
 
-from beans.natgrad import NaturalGradientOptimizer
+from beans.logger import LOGGER
 from beans.pretrain import equilibrium_pretrain_closure, validation_grid
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.bath import SingleParticleBath
 from experiments.detbal.plots import plotter
-from experiments.logger import LOGGER
 
 
 class DetailedBalanceExperiment(BaseExperiment):
     _plotter = staticmethod(plotter)
-
-    def init_physics_pre(self):
-        pass
 
     def init_physics_post(self):
         self.bath = SingleParticleBath(particle=self.particles[0])
@@ -28,7 +24,7 @@ class DetailedBalanceExperiment(BaseExperiment):
         return equilibrium_pretrain_closure(self.particles, self.rho0, self.cfg.training.batchsize)
 
     def _collision_residual(self, nsamples):
-        integrand, _ = self.bath.get_collision_operator(nsamples=nsamples)
+        integrand = self.bath.get_collision_operator(nsamples=nsamples)
         # inner-MC mean Delta and its standard error
         N = integrand.shape[-1]
         Delta = integrand.mean(dim=-1, keepdim=True)
@@ -96,10 +92,15 @@ class DetailedBalanceExperiment(BaseExperiment):
 
         return val_loss
 
+    def train(self):
+        super().train()
+        # the closing checkpoint belongs to training (it records the restored best state), and taking
+        # it here rather than in evaluate() puts it in the tracker before plot_training() renders
+        if self.is_master:
+            self.validate(step="final")
+
     @torch.no_grad()
     def evaluate(self):
-        self.validate(step="final")
-
         rho = self.rho0
         self.bath.prepare(rho)
 
@@ -109,7 +110,7 @@ class DetailedBalanceExperiment(BaseExperiment):
         if not self.particles[0].is_boson:
             LOGGER.info(f"Fermion acceptance rate: {self.particles[0].norm.mean().item():.4f}")
 
-        if self.cfg.save:
+        if self.cfg.save and self.is_master:
             cache_path = os.path.join(self.cfg.run_dir, "states", "cache.json")
             with open(cache_path, "w") as f:
                 json.dump(self.particles[0].export_state(), f, indent=2)
@@ -117,7 +118,6 @@ class DetailedBalanceExperiment(BaseExperiment):
     def _plot_dict(self):
         plot_dict = dict()
         if self.cfg.train:
-            plot_dict["train_loss_grad"] = self.train_loss_grad
             plot_dict["train_loss"] = self.train_loss
             plot_dict["val_loss"] = self.val_loss
             plot_dict["train_lr"] = self.train_lr
@@ -131,19 +131,16 @@ class DetailedBalanceExperiment(BaseExperiment):
         return plot_dict
 
     def plot_training(self):
-        # cheap to (re-)render (no trajectory walk / collision integral): called again by plot()
-        # after evaluate() completes, to pick up the extra "final" validate() checkpoint.
+        # everything detbal draws comes from the validation tracker, so this one render covers the
+        # whole run; it happens BEFORE evaluate(), whose 1e5-sample collision draw can OOM. plot()
+        # would then only redo every PDF and every MP4 encode for one extra ("final") tracker entry.
         self._render_plots(self._plot_dict())
 
     def plot(self):
-        self._render_plots(self._plot_dict())
+        pass  # plot_training covers it; every page detbal draws is gated on cfg.train anyway
 
-    def _init_metrics(self):
-        if self.cfg.training.mode == "natgrad":
-            train_keys = ["step_scale", *NaturalGradientOptimizer.DIAGNOSTIC_KEYS]
-        else:
-            train_keys = []
-        val_keys = [
+    def _extra_metric_keys(self):
+        return (
             "absdev_eta_density",
             "absdev_energy_density",
             "absdev_pressure_density",
@@ -154,5 +151,4 @@ class DetailedBalanceExperiment(BaseExperiment):
             "number_density",
             "collision_dev",
             "collision_std",
-        ]
-        return {k: [] for k in train_keys + val_keys}
+        )

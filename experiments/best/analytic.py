@@ -1,6 +1,6 @@
-"""BEST paper Sec. IV semi-analytical 2->2 collision-rate benchmark (constant |M|^2, equal masses
-m1=m2=m3=m4), following Ala-Mattinen et al., Phys. Rev. D 105, 123005 (2022), Appendix A. Computes
-the net collision rate C(p1) on a p1 grid.
+"""Semi-analytical 2->2 collision-rate benchmark for a constant |M|^2 and equal masses
+m1=m2=m3=m4: the net rate C(p1) on a p1 grid, with the angular integral in closed form and the two
+remaining momentum axes on singularity-adapted grids.
 
 Each axis is treated according to its own singularity, so C(p1) comes out smooth in p1:
 
@@ -20,32 +20,15 @@ import torch
 
 
 def _kinematic_F(p1, p_a, p_b, gamma, Q, coupling2, tiny):
-    """cos(theta)-integrated kinematic function (paper Eq. 23) for the angle between p1 and p_a, in
-    closed form. p_b is the third grid variable; p1, p_a, p_b, gamma must already broadcast to a
-    common shape, and the result has that shape (the angle is integrated out analytically).
+    """cos(theta)-integrated kinematic function for the angle between p1 and p_a, in closed form.
+    p_b is the third grid variable; p1, p_a, p_b, gamma must already broadcast to a common shape.
 
-    In terms of x = cos(theta) and u = 2*p1*p_a*x, with kappa = p1^2 + p_a^2 and K = 2*gamma + Q,
-    the paper's coefficients are a = -A with A = 4*p_b^2*(kappa - u), b = 4*p_b*(p_a*x - p1)*S and
-    c = 4*p_a^2*p_b^2*(1 - x^2) - S^2, where S = 2*(gamma + eps) + Q = K + u. Their discriminant
-    factorizes,
-
-        b^2 - 4*a*c = 16 * p_b^2 * p_a^2 * (1 - x^2) * (A - S^2),
-
-    so on x in [-1, 1] the support condition b^2 - 4*a*c >= 0 is just A >= S^2, i.e. the quadratic
-    u^2 + 2*B*u + Cq <= 0 with B = K + 2*p_b^2 and Cq = K^2 - 4*p_b^2*kappa -- ONE interval
-    [u_minus, u_plus] whose endpoints are the roots
-
-        u_pm = -B +- 2*p_b*sqrt(K + p_b^2 + kappa).
-
-    (a < 0 needs no separate test: u <= 2*p1*p_a <= kappa always, with equality only at the single
-    point p_a = p1, x = 1, where the integrand's 1/sqrt singularity is integrable and handled
-    exactly by the antiderivative below.) The integrand pi*g^2/sqrt(A) is then elementary in u:
-    integrating and clipping to the physical u in [-2*p1*p_a, 2*p1*p_a] gives the result directly.
-
-    Both are evaluated in the cancellation-free algebraic form -- the root nearer zero via Vieta
-    rather than -B + sqrt(B^2 - Cq), and the antiderivative rationalized to
-    (u_hi - u_lo)/(sqrt + sqrt) -- which matters where the surviving u-interval is a tiny fraction
-    of kappa, i.e. at the smallest p_a the domain carries."""
+    With u = 2*p1*p_a*cos(theta), kappa = p1^2 + p_a^2 and K = 2*gamma + Q, the angular quadratic's
+    discriminant factorizes as 16*p_b^2*p_a^2*(1-x^2)*(A - S^2) with A = 4*p_b^2*(kappa - u) and
+    S = K + u, so its support on x in [-1, 1] is the single interval where u^2 + 2*B*u + Cq <= 0,
+    B = K + 2*p_b^2, Cq = K^2 - 4*p_b^2*kappa. The integrand pi*g^2/sqrt(A) is then elementary in u.
+    Both the roots and the antiderivative are evaluated cancellation-free (Vieta for the root nearer
+    zero, (u_hi - u_lo)/(sqrt + sqrt) for the difference), which is what the smallest p_a needs."""
     kappa = p1**2 + p_a**2
     K = 2.0 * gamma + Q
     pb2 = p_b**2
@@ -131,8 +114,8 @@ def analytic_collision_2to2(
     multiplicity,
     p_min,
     p_max,
-    n_F=200,
-    n_sub=200,
+    n_F,
+    n_sub,
     p1_chunk=2,
     f_fn=None,
 ):
@@ -174,57 +157,68 @@ def analytic_collision_2to2(
 
         # --- backward/gain: outer axes p3 (substitution, dim=1) x p4 (threshold grid, dim=2) --------
         # E2 = E3+E4-E1 (derived), p2 = sqrt(E2^2-m^2). E2 >= m bounds p4 from below, per (p1,p3).
-        p3_b = p3.reshape(c, n_sub, 1)
-        E3 = (p3_b**2 + mass2).sqrt()
-        p4 = _threshold_grid(
-            _partner_floor((mass + E1v - E3).clamp(min=mass).squeeze(-1), mass2, p_min),
+        p3_bw = p3.reshape(c, n_sub, 1)
+        E3_bw = (p3_bw**2 + mass2).sqrt()
+        p4_bw = _threshold_grid(
+            _partner_floor((mass + E1v - E3_bw).clamp(min=mass).squeeze(-1), mass2, p_min),
             p_max,
             n_F,
         )  # (c, n_sub, n_F)
-        E4 = (p4**2 + mass2).sqrt()
-        E2 = E3 + E4 - E1v
-        p2 = (E2**2 - mass2).clamp(min=0.0).sqrt()
-        gamma_bw = E3 * E4 - E1v * E3 - E1v * E4
+        E4_bw = (p4_bw**2 + mass2).sqrt()
+        E2_bw = E3_bw + E4_bw - E1v
+        p2_bw = (E2_bw**2 - mass2).clamp(min=0.0).sqrt()
+        gamma_bw = E3_bw * E4_bw - E1v * E3_bw - E1v * E4_bw
 
-        F_bw = _kinematic_F(p1v, p3_b, p4, gamma_bw, Q, coupling2, tiny)  # (c, n_sub, n_F)
+        F_bw = _kinematic_F(p1v, p3_bw, p4_bw, gamma_bw, Q, coupling2, tiny)  # (c, n_sub, n_F)
 
         f3_bw = f3.reshape(c, n_sub, 1)
         # particle.get_f only supports (B, N) inputs (its mass_T is a rigid (B,1)); flatten the 2D
         # (n_sub,n_F) grid into a single trailing axis for the call, then restore.
-        f4 = get_f(p4.reshape(c, n_sub * n_F)).reshape(c, n_sub, n_F)
-        f2 = get_f(p2.reshape(c, n_sub * n_F)).reshape(c, n_sub, n_F)
+        f4_bw = get_f(p4_bw.reshape(c, n_sub * n_F)).reshape(c, n_sub, n_F)
+        f2_bw = get_f(p2_bw.reshape(c, n_sub * n_F)).reshape(c, n_sub, n_F)
         integrand_bw = (
-            (p3_b**2 / (2 * E3)) * (p4**2 / (2 * E4)) * F_bw * f3_bw * f4 * (1 + f1) * (1 + f2)
+            (p3_bw**2 / (2 * E3_bw))
+            * (p4_bw**2 / (2 * E4_bw))
+            * F_bw
+            * f3_bw
+            * f4_bw
+            * (1 + f1)
+            * (1 + f2_bw)
         )
-        inner_bw = _trapz(integrand_bw, p4, dim=2)  # (c, n_sub): the partner axis first
+        inner_bw = _trapz(integrand_bw, p4_bw, dim=2)  # (c, n_sub): the partner axis first
         result_bw = _trapz(inner_bw * jac3, t3, dim=1)  # (c,): substitution axis, Jacobian applied
         C_BW = (2.0 / (2 * math.pi) ** 4) / (2 * E1) * result_bw
 
         # --- forward/loss: outer axes p2 (threshold grid, dim=1) x p3 (substitution, dim=2) ---------
         # E4 = E1+E2-E3 (derived), p4 = sqrt(E4^2-m^2). E4 >= m bounds p2 from below, per (p1,p3).
-        # p2 is integrated FIRST here (unlike the shipped order): its grid depends on p3, so p3
-        # cannot be integrated out before it.
-        p3f_b = p3.reshape(c, 1, n_sub)
-        E3f = (p3f_b**2 + mass2).sqrt()
-        p2f = _threshold_grid(
-            _partner_floor((mass + E3f - E1v).clamp(min=mass).reshape(c, n_sub), mass2, p_min),
+        p3_fw = p3.reshape(c, 1, n_sub)
+        E3_fw = (p3_fw**2 + mass2).sqrt()
+        p2_fw = _threshold_grid(
+            _partner_floor((mass + E3_fw - E1v).clamp(min=mass).reshape(c, n_sub), mass2, p_min),
             p_max,
             n_F,
         ).transpose(1, 2)  # (c, n_F, n_sub)
-        E2f = (p2f**2 + mass2).sqrt()
-        E4f = E1v + E2f - E3f
-        p4f = (E4f**2 - mass2).clamp(min=0.0).sqrt()
-        gamma_fw = E1v * E2f - E1v * E3f - E2f * E3f
+        E2_fw = (p2_fw**2 + mass2).sqrt()
+        E4_fw = E1v + E2_fw - E3_fw
+        p4_fw = (E4_fw**2 - mass2).clamp(min=0.0).sqrt()
+        gamma_fw = E1v * E2_fw - E1v * E3_fw - E2_fw * E3_fw
 
-        F_fw = _kinematic_F(p1v, p3f_b, p2f, gamma_fw, Q, coupling2, tiny)  # (c, n_F, n_sub)
+        F_fw = _kinematic_F(p1v, p3_fw, p2_fw, gamma_fw, Q, coupling2, tiny)  # (c, n_F, n_sub)
 
-        f3b = f3.reshape(c, 1, n_sub)
-        f2b = get_f(p2f.reshape(c, n_F * n_sub)).reshape(c, n_F, n_sub)
-        f4b = get_f(p4f.reshape(c, n_F * n_sub)).reshape(c, n_F, n_sub)
+        f3_fw = f3.reshape(c, 1, n_sub)
+        # same flatten-then-restore as the backward branch (get_f only takes (B, N))
+        f2_fw = get_f(p2_fw.reshape(c, n_F * n_sub)).reshape(c, n_F, n_sub)
+        f4_fw = get_f(p4_fw.reshape(c, n_F * n_sub)).reshape(c, n_F, n_sub)
         integrand_fw = (
-            (p2f**2 / (2 * E2f)) * (p3f_b**2 / (2 * E3f)) * F_fw * f1 * f2b * (1 + f3b) * (1 + f4b)
+            (p2_fw**2 / (2 * E2_fw))
+            * (p3_fw**2 / (2 * E3_fw))
+            * F_fw
+            * f1
+            * f2_fw
+            * (1 + f3_fw)
+            * (1 + f4_fw)
         )
-        inner_fw = _trapz(integrand_fw, p2f, dim=1)  # (c, n_sub): the partner axis first
+        inner_fw = _trapz(integrand_fw, p2_fw, dim=1)  # (c, n_sub): the partner axis first
         result_fw = _trapz(inner_fw * jac3, t3, dim=1)  # (c,): substitution axis, Jacobian applied
         C_FW = (2.0 / (2 * math.pi) ** 4) / (2 * E1) * result_fw
 

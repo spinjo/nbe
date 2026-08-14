@@ -4,33 +4,70 @@ The collision is re-evaluated at the live iterate each Picard pass; the integrat
 (implicit Euler / Crank-Nicolson / BDF2) sets how the live + frozen-old-node terms assemble the
 target. Couples N species jointly (shared Hubble + each leg's f); a single particle is treated as N=1.
 
-Each Picard iteration is classified on a robust reduced chi^2 (see `_reduced_chi2`) into one of
-four exit flags: `noop` (converged at the MC floor on the first iterate), `healthy` (reached the
-floor or plateaued), `stall` (grew past `div_factor` with residual still above noise -> reject,
-non-contractive), `cap` (hit `max_iters` -> reject). In freeze-out the mixture can't fit the
-collision to full MC precision, so the solve plateaus above the noise floor rather than reaching
-chi2_acc; that plateau is accepted. SNR (|C/H|/std) is a reported diagnostic, not an acceptance gate."""
+Each Picard iteration exits into one of four flags: `noop` (converged on the first iterate),
+`healthy` (accepted), `stall` (non-contractive -> reject), `cap` (hit `max_iters` -> reject); the
+post-loop `err` and `cfl` gates can still turn an accepted iterate into a rejected step.
+`min_iters` floors every accept except `fixed_iters`, which is unconditional by design. In
+freeze-out the mixture can't fit the collision to full MC precision, so the solve plateaus above the
+noise floor rather than reaching chi2_acc; that plateau is accepted. SNR (|C/H|/std) is a reported
+diagnostic, not an acceptance gate.
+
+THE THREE RESIDUAL METRICS. All three reduce the same per-sample residual r = fit - g_target,
+maxed over species (the slowest horse sets the pace); they differ only in what they divide by, and
+each one gates a different criterion. `_residual_metrics` builds all three in one pass.
+
+  redchi2  ROBUST REDUCED CHI^2, r in MC-NOISE units. Noisy species: median_i(z_i^2)/median(chi^2_1)
+           with z = r/max(err_std, weight_rel_floor*max err_std) and median(chi^2_1) = 0.454936, so
+           a residual at the noise floor reads ~1. A noise-free species (max|err_std| <= eps) has no
+           MC floor to divide by and takes mean_i((r/sc)^2) on the noise-free scale instead.
+           GATES `mc-floor`: accept once redchi2 <= chi2_acc (1.2), i.e. the bulk residual has
+           reached the MC noise -- "cannot do better with this many samples".
+  sval     FISHER-WEIGHTED MEAN SQUARED RESIDUAL, sum_i w_i r_i^2 / Ns with w = 1/(q*g) -- the
+           optimizer's own objective up to the reduction, and UNNORMALIZED (no tolerance scale), so
+           only its RELATIVE motion is meaningful. Unlike redchi2 it descends smoothly and flattens
+           at the fixed point.
+           GATES `plateau`: accept once the TOTAL relative drop of sval over the last
+           `plateau_patience` iterates is <= eta_plateau (0.05) -- "will not do better with this
+           much capacity" (_windowed_plateau). Also gates the `diverged` reject via div_factor.
+  fres     r in LOCAL-ERROR-TOLERANCE units: mean_i((r/sc)^2) with the per-species convergence scale
+           sc = atol + rtol*|g_minus| + c_mc*err_std (_conv_scale). That is EXACTLY the scale
+           _error_norm builds for the embedded truncation error, so sqrt(fres) and `err` are the
+           same WRMS quantity and are directly comparable: sqrt(fres) is the solve's contribution to
+           the step error, `err` the scheme's. Reported as the step meter `fres`; also the
+           dimensionless "outside the tolerance band" half of the `diverged` reject (div_fres).
+           GATES `tol-conv`: accept once sqrt(fres) <= inner_tol*err. Because both sides carry the
+           same sc the scale cancels, leaving the scale-free ratio "solve residual / predictor
+           error" -- the kappa*tol rule of SUNDIALS / DASSL / RADAU with the scheme's own error in
+           place of the tolerance. Off (None) by default.
+
+Measured on production runs, sqrt(fres) at exit is ~1e-3 (best/phi4) to ~1e-2 (neff) against
+pi.tol = 1.0, and 1e-2 of `err` on neff -- i.e. wherever the step is accuracy-limited the Picard
+loop drives the residual ~2 decades tighter than the step can use, because the shipped exits are
+anchored to the MC noise floor (`mc-floor`) or the capacity floor (`plateau`), never to the error
+being committed. `inner_tol` is the opt-in exit that closes that gap."""
 
 import math
+import time
 
 import torch
 import torch.func
 
-from experiments.distributed import (
+from beans.distributed import (
     broadcast_,
     broadcast_floats,
     broadcast_int,
     broadcast_module_,
     is_master,
 )
-from experiments.logger import LOGGER
+from beans.logger import LOGGER
 
 from ..conditioning import legendre_features
+from ..estimators import ess, jackknife_ratio, max_share, pareto_k, ratio_flux
 from ..natgrad.moments import MomentChannel
 from ..particle import G_MEASURE_POWERS
 from ..stratified import sample_stratified
-from ..telemetry import Telemetry, ess, max_share, pareto_k
-from .nodes import FrozenSolution
+from ..telemetry import REASONS, Telemetry
+from .schemes import FrozenSolution, SchemeInputs
 
 # below this fraction of the outer batch a single heavy draw can swing a committed step; advisory
 _ESS_WARN_FRAC = 0.1
@@ -41,6 +78,9 @@ class ODEStepper:
     # else roll the whole move back (see _moment_solve)
     _MOMENT_BACKTRACKS = 12
     _MOMENT_MIN_DROP = 0.5
+    _MEM_POLL_EVERY = (
+        10  # committed steps between GPU-memory telemetry samples (mem_get_info syncs)
+    )
 
     def __init__(
         self,
@@ -54,15 +94,15 @@ class ODEStepper:
         nsamples,
         max_iters,
         accumulate_nsamples=1,
-        n_tol=None,
-        state_tol=None,
+        inner_tol=None,
+        div_factor=5.0,
+        div_fres=1.0,
         fixed_iters=None,
         min_iters=0,
         chi2_acc=1.2,
         eta_plateau=0.05,
-        patience=3,
-        div_factor=5.0,
-        div_fres=1.0,
+        plateau_patience=3,
+        conv_patience=1,
         weight_rel_floor=1e-4,
         pin_number=True,
         pin_energy=True,
@@ -80,7 +120,7 @@ class ODEStepper:
         rtol=1e-3,
         noisefree_atol=1e-12,
         noisefree_rtol=1e-10,
-        c_mc=1.0,
+        c_mc=2.0,
         cfl_guard=None,
         telemetry=None,
         stratified=False,
@@ -116,38 +156,61 @@ class ODEStepper:
             accumulate_nsamples  # inner-MC chunks averaged per collision (noise/sqrt)
         )
         self._ess_warned = False  # rate-limit the low-ESS advisory to once per march
-        # n_tol: convergence on the physical abundance n (an integral, so well-determined even when
-        # the per-sample shape residual stays noisy). Accept once |dn|/n < n_tol for `patience` iters.
-        # None -> off (shape-based exit only).
-        self.n_tol = n_tol
-        # state_tol: NOISE-INDEPENDENT acceptance -- the (n, E) fixed point. Accept once the max
-        # relative (n, E) movement across species between Picard iterates stays < state_tol for
-        # `patience` iters. Thresholds live in state units (not sigma units), so the exit cannot
-        # chase a favorable noise draw; the moments are integrals, well-determined below sigma.
-        self.state_tol = state_tol
-        # fixed_iters: fully deterministic budget -- run exactly this many iterates, accept
-        # unconditionally. NO accept/reject/plateau/divergence decision ever conditions on a noise
-        # realization (the selection-bias-free control arm; runaways still hit the post-loop
-        # err/cfl guards).
+        # inner_tol: INNER/OUTER TOLERANCE COUPLING. Accept once sqrt(fres) <= inner_tol * err for
+        # `conv_patience` iterates -- the kappa*tol rule every production implicit-ODE code
+        # (SUNDIALS, DASSL, RADAU) stops its Newton iteration on, with the SCHEME'S OWN embedded
+        # error in place of the tolerance. Both sides go through _conv_scale, so atol, rtol AND the
+        # c_mc*sigma noise term cancel per species: inner_tol is the pure, scale-free ratio
+        # "solve residual / predictor error".
+        #
+        # Measuring against `err` rather than against pi.tol is what makes it safe. dt is capped by
+        # dlogx_max on best/phi4, so err there is ~1e-3 of tol and a residual at 0.1*tol is 100x
+        # LARGER than the truncation it is supposed to hide under -- measured, inner_tol=0.03..0.3
+        # against pi.tol froze phi4_1 for 27/27 steps. Against `err` the ratio at iteration 0 is
+        # ~0.6 (the residual is the step's whole motion, which is what the predictor missed too), so
+        # no useful inner_tol can fire before a solve has happened.
+        #
+        # Its denominator is only a truncation meter while the history snapshots' own fit error is
+        # negligible: err/sqrt(fres) at exit is 83x on neff runC (clean) but 1.5x on phi4_1, where
+        # the extrapolation mostly differences the previous fits' residuals. Where that ratio is
+        # O(1) the criterion declines to fire, which is the intended behaviour -- widening inner_tol
+        # to buy savings there would be tuning against fit noise.
+        # None -> off (the residual is driven to the MC noise floor or the expressivity floor).
+        self.inner_tol = inner_tol
+        # fixed_iters: deterministic budget -- exactly this many iterates, accepted unconditionally,
+        # so no exit decision conditions on a noise realization. The post-loop err/cfl guards still apply.
         self.fixed_iters = fixed_iters
-        # min_iters: floor before ANY accept fires (mc-floor/plateau/n-conv/state-conv). Kills the
-        # it=0 "noop" class where a single consistent-within-sigma draw exits without absorbing
-        # anything, and de-biases early exits by letting the contraction settle first.
+        # min_iters: APPLIED GN steps before ANY accept may fire (mc-floor/plateau/n-conv/
+        # state-conv), so min_iters: 1 forces at least one real step and kills it == 0 noops; the
+        # contraction settles before an exit decision is trusted.
         self.min_iters = min_iters
         self.max_iters = max_iters
         self.chi2_acc = (
             chi2_acc  # MC-noise-floor acceptance bound (~1 == bulk residual at MC noise)
         )
-        self.eta_plateau = eta_plateau  # min relative redchi2 improvement that counts as progress
-        self.patience = (
-            patience  # iters without progress before declaring an expressivity-floor plateau
+        self.eta_plateau = (
+            eta_plateau  # min relative solve-loss improvement that counts as progress
         )
-        self.div_factor = (
-            div_factor  # redchi2 growth (vs the start) flagging a non-contractive solve
-        )
-        self.div_fres = div_fres  # absolute floor: divergence also needs fres > this (residual above noise scale)
+        # window length of the plateau test (iters without progress before declaring an
+        # expressivity floor) -- note it is also a FLOOR on the iteration count whenever plateau is
+        # the operative criterion, since _windowed_plateau needs more than this many samples
+        # div_factor / div_fres: the divergence reject. NOT deletable -- _windowed_plateau's test is
+        # one-sided (a GROWING solve loss trivially satisfies "improved by less than eta"), so with
+        # this branch gone a non-contractive Picard is accepted as an expressivity plateau. Measured:
+        # dlogx*lambda = 4 on the linear bath exits `healthy` instead of `cap`.
+        self.div_factor = div_factor  # solve-loss growth vs its start that counts as diverging
+        # ... AND the residual must be outside the local-error band. Despite the historical name this
+        # is dimensionless: fres is already normalized by sc, so fres > 1 means "the fit is worse than
+        # the tolerance the step is held to". It excludes a warm start sitting AT the fixed point,
+        # where sval0 is at the machine floor and relative growth is meaningless.
+        self.div_fres = div_fres
+        self.plateau_patience = plateau_patience
+        # consecutive confirmations a state-convergence criterion needs. Separate from
+        # plateau_patience: a noise-conditioned window needs several samples to outvote the
+        # draw-to-draw noise, a threshold on a noise-free movement needs none.
+        self.conv_patience = conv_patience
         self.weight_rel_floor = (
-            weight_rel_floor  # relative floor on the per-sample redchi2 std denom (_z2)
+            weight_rel_floor  # relative floor on the per-sample redchi2 std denom
         )
         # pin_number / pin_energy: constrain n and/or the intensive <E> to the target's, instead of
         # letting a naive joint fit distort these weak, near-degenerate directions. The shape GN step
@@ -165,24 +228,23 @@ class ODEStepper:
         self.moment_cfl = moment_cfl  # Fisher-Rao cap on one moment move (see MomentChannel.step)
         self.moment_rcond = moment_rcond  # relative eigenfilter on the k x k moment Gram, NOT on F
         self.moment_on_noop = moment_on_noop  # run the moment solve on a noop exit too (see _step)
-        # moment_on_exit: run the moment solve on the accepted TERMINAL iterate as well. Without it
-        # the exit iterate pushes its committed flux to the EM sink (_push_committed_flux) while the
-        # nu state keeps the previous iterate's moments -- the two sides of the energy books see
-        # different fluxes on every step's last iterate.
+        # moment_on_exit: run the moment solve on the accepted TERMINAL iterate too, so the state
+        # and the flux committed to the EM sink (_push_committed_flux) are from the same iterate.
         self.moment_on_exit = moment_on_exit
         # K Legendre coefficients of a moment's error curve over the prior that the pin matches; a
         # plain IS sum over many control points would pin only the prior average. K=1 == that sum.
-        self.moment_rho_order = int(moment_rho_order)
-        assert self.moment_rho_order >= 1, "moment_rho_order must be >= 1"
+        # A per-axis sequence builds the tensor-product basis (conditioning.legendre_features).
+        ks = [moment_rho_order] if isinstance(moment_rho_order, int) else list(moment_rho_order)
+        assert all(int(k) >= 1 for k in ks), "moment_rho_order must be >= 1"
+        self.moment_rho_order = int(ks[0]) if len(ks) == 1 else [int(k) for k in ks]
 
         # embedded-error acceptance (CN); tol=None -> accept on the exit flag alone (Euler/fixed/adaptive)
         self.tol = tol
         self.atol = atol
         self.rtol = rtol
         # noise-free convergence scale (std ~ 0 species): sc = noisefree_atol + noisefree_rtol*|g|.
-        # Kept OFF the global atol=1e-6, which can be ~|g| for such a species and would floor its exit
-        # residual, letting a one-signed per-step GN-inversion bias accumulate over the march. Tight ->
-        # the fit is driven to ~machine each step. Only touches noise-free species.
+        # Separate from the global atol, which can be ~|g| for such a species; tight enough that the
+        # fit is driven to ~machine precision each step. Only touches noise-free species.
         self.noisefree_atol = noisefree_atol
         self.noisefree_rtol = noisefree_rtol
         self.c_mc = c_mc  # noise-interlock factor on the L-inf scale
@@ -219,7 +281,7 @@ class ODEStepper:
 
         # un-marched equilibrium partners: enter the collision + shared Hubble, so
         # prepared at the resampled rho_s each step, but carry no trained params (kept out of the batch)
-        bath_particles = getattr(bath, "particles", None)
+        bath_particles = bath.particles
         marched = {id(p) for p in self.particles}
         self._extra_particles = (
             [p for p in bath_particles if id(p) not in marched] if bath_particles else []
@@ -247,21 +309,21 @@ class ODEStepper:
 
     def _resolve_measure(self, particle):
         # the OUTER measure is the particle's own g_measure (toy doubles without one default to "number")
-        return getattr(particle, "g_measure", "number")
+        return particle.g_measure
 
     @torch.no_grad()
-    def _draw_outer(self, particle, nsamples):
-        # one outer momentum batch per species slot, from the resolved measure. Both paths are pure
-        # functions of the live state, so _sampling_density recomputes the matching density -- no
-        # draw-time log_q threading needed. sample_stratified dispatches on measure itself and falls
-        # back to plain iid when the particle declares no stratified_law.
+    def _draw_outer(self, particle, n_per_row):
+        # n_per_row outer momenta per control point (NOT self.nsamples, the inner-MC budget). Both
+        # paths are pure functions of the live state, so _sampling_density recomputes the matching
+        # density -- no draw-time log_q threading needed. sample_stratified dispatches on measure
+        # itself and falls back to plain iid when the particle declares no stratified_law.
         measure = self._resolve_measure(particle)
         if self._stratified:
-            return sample_stratified(particle, nsamples, measure=measure)[0]
+            return sample_stratified(particle, n_per_row, measure=measure, return_log_q=False)[0]
         power = G_MEASURE_POWERS[measure]
         if power == 0:
-            return particle.sample(nsamples)[0]
-        return particle.sample_outer(nsamples, power=power)[0]
+            return particle.sample(n_per_row)[0]
+        return particle.sample_outer(n_per_row, power=power)[0]
 
     @torch.no_grad()
     def _sampling_density(self, particle, y):
@@ -274,22 +336,18 @@ class ODEStepper:
 
     @staticmethod
     def _weight_quantity(particle, g, y):
-        # the particle's POSITIVE weight quantity (AbstractParticle.weight_quantity); toy doubles
-        # without the hook fall back to g itself, the pre-hook behaviour
-        fn = getattr(particle, "weight_quantity", None)
-        return g if fn is None else fn(g, y)
+        # the particle's POSITIVE weight quantity (AbstractParticle.weight_quantity)
+        return particle.weight_quantity(g, y)
 
     @staticmethod
     def _limits_step(particle) -> bool:
         # does this species' error / move gate the step size? (AbstractParticle.limits_step)
-        fn = getattr(particle, "limits_step", None)
-        return True if fn is None else bool(fn())
+        return bool(particle.limits_step())
 
     @staticmethod
     def _moment_floor(particle, kind: str) -> float:
-        # positive floor for the relative n/E meters; 0 (unchanged |n| normalization) by default
-        fn = getattr(particle, f"{kind}_floor", None)
-        return 0.0 if fn is None else float(fn())
+        # positive floor for the relative n/E meters; 0 = unchanged |n| normalization
+        return float(getattr(particle, f"{kind}_floor")())
 
     @torch.no_grad()
     def _fisher_weight(self, m):
@@ -317,8 +375,9 @@ class ODEStepper:
 
     @torch.no_grad()
     def _weights_and_pre_gn(self, particle, rho_s, y, q=None):
-        # Like _weights, but also returns (g, q) -- the pre-GN IS-moment inputs -- from the same
-        # forward pass, so the pre-GN checkpoint costs zero extra fit_quantity calls.
+        # Fisher-Rao GN fit weights w = 1/(q*g), plus (g, q) -- the pre-GN IS-moment inputs -- from
+        # the same forward pass, so the pre-GN checkpoint costs zero extra fit_quantity calls.
+        # q: the density y was drawn from; None reads it at the live prepared state.
         # weight_quantity is a pure passthrough for every ordinary species; a SIGNED one substitutes
         # its positive envelope, keeping w = 1/(q*.) (and every downstream sum of it) positive.
         if q is None:
@@ -326,82 +385,90 @@ class ODEStepper:
         g = particle.fit_quantity(rho_s, y).reshape(-1).detach()
         return self._fisher_weight(q * self._weight_quantity(particle, g, y)), g, q
 
-    @torch.no_grad()
-    def _weights(self, particle, rho_s, y, q=None):
-        # Fisher-Rao GN fit weights w = 1/(q*g): the q-sampled MC estimate of <u,v> = int u v / g dy.
-        # The eta-channel stationarity sum_i w_i g_i r_i = 0 then reads sum_i r_i/q_i = 0, so the
-        # converged fit matches the model's IS-number to the target's IS-number exactly (dn flows
-        # through the flux channel only, not the shape step).
-        # q: sampling density y was drawn from. None -> read it at the live prepared state (implicit
-        # path). The explicit path draws y at logx_minus but weights at logx_new, so it precomputes q
-        # at logx_minus and passes it in; using the live q would bias the metric estimate.
-        return self._weights_and_pre_gn(particle, rho_s, y, q)[0]
-
     # median of a chi^2_1 variable: normalizes the robust reduced chi^2 to ~1 at the MC noise floor
     _CHI2_1_MEDIAN = 0.454936
 
-    @torch.no_grad()
-    def _z2(self, particle, rho_s, y_s, g_target, std, p_hat=None):
-        # per-sample standardized squared residuals; std floored as in _weights
-        r = (particle.fit_quantity(rho_s, y_s) if p_hat is None else p_hat) - g_target
-        floor = self.weight_rel_floor * std.max().clamp(min=self.eps)
-        z = r / std.clamp(min=floor)
-        return z * z  # (Ns,)
+    def _conv_scale(self, g_ref, err_std, noisefree=False):
+        """Per-species convergence scale for a tolerance-normalized residual (module docstring).
 
-    def _reduced_chi2_by_species(self, rho_s, ys, g_targets, stds, p_hats=None):
-        # per-species robust reduced chi^2 = median per-sample z^2 / median(chi^2_1). A noise-free
-        # species (std ~ 0) has no MC floor to divide by: judge convergence by the
-        # fit residual against the noise-free tol scale sc = noisefree_atol + noisefree_rtol|g| instead.
-        out = []
-        for j, p in enumerate(self.particles):
-            if float(stds[j].reshape(-1).abs().max()) <= self.eps:
-                p_hat = (p.fit_quantity(rho_s, ys[j]) if p_hats is None else p_hats[j]).reshape(-1)
-                r = p_hat - g_targets[j].reshape(-1)
-                sc = self.noisefree_atol + self.noisefree_rtol * g_targets[j].reshape(-1).abs()
-                out.append(float(((r / sc.clamp(min=self.eps)) ** 2).mean()))
-                continue
-            z2 = self._z2(
-                p, rho_s, ys[j], g_targets[j], stds[j], None if p_hats is None else p_hats[j]
-            )
-            out.append(float(z2.median()) / self._CHI2_1_MEDIAN)
-        return out
+        Ordinary species: sc = atol + rtol*|g_ref| + c_mc*err_std -- exactly the band _error_norm
+        builds for the embedded error, which is what makes sqrt(fres) and `err` comparable. err_std
+        is the scheme's DAMPED noise (the plain std overstates it by 1+c*h*kappa and would let the
+        chi2 gate accept at iteration 0 wherever the damping is strong).
 
-    def _reduced_chi2(self, rho_s, ys, g_targets, stds, p_hats=None):
-        # worst-species reduced chi^2: the joint mc-floor exit requires EVERY species at its floor.
-        by = self._reduced_chi2_by_species(rho_s, ys, g_targets, stds, p_hats)
-        return max(by) if by else 0.0
+        A NOISE-FREE species (max|err_std| <= eps, e.g. neff's EM sector) has no MC term to
+        interlock against and would stall at ~atol on the global band, so it carries its own much
+        tighter (noisefree_atol, noisefree_rtol)."""
+        if noisefree:
+            return (self.noisefree_atol + self.noisefree_rtol * g_ref.abs()).clamp(min=self.eps)
+        return self.atol + self.rtol * g_ref.abs() + self.c_mc * err_std
 
-    @torch.no_grad()
-    def _solve_loss(self, rho_s, ys, g_targets, weights, p_hats=None):
-        # Smooth convergence metric: the fisher-weighted mean squared residual Sum w_i r_i^2, exactly
-        # the optimizer's own objective. Unlike redchi2 (noisy at the expressivity-limited tail) it
-        # descends smoothly and flattens at the fixed point, giving a reliable plateau/divergence signal.
-        # Worst-species, so the slowest horse sets the pace.
-        worst = 0.0
-        for j in range(len(self.particles)):
-            p = self.particles[j]
-            p_hat = p.fit_quantity(rho_s, ys[j]) if p_hats is None else p_hats[j]
-            r = p_hat - g_targets[j]
-            worst = max(worst, float((r * r * weights[j]).sum()) / max(r.numel(), 1))
-        return worst
+    def _err_terms(self, errs, g_minuses, err_stds):
+        """Per-species mean((err/sc)^2) device scalars for the embedded local-error estimate, or None
+        when no estimate exists (a 1st-order scheme, or a multistep self-start rung: `errs` then
+        carries a None and the accuracy gate is inactive for that step).
+
+        Species that do not gate the step (limits_step() False) are dropped, so the list can be
+        empty. Single-sourced so `err` and `fres` are guaranteed to be the same WRMS quantity in the
+        same _conv_scale band -- the whole point of the inner/outer coupling is that their ratio is
+        meaningful."""
+        if any(e is None for e in errs):
+            return None
+        return [
+            (
+                (errs[j].reshape(-1) / self._conv_scale(g_minuses[j].reshape(-1), s.reshape(-1)))
+                ** 2
+            ).mean()
+            for j, s in enumerate(err_stds)
+            if self._limits_step(self.particles[j])
+        ]
 
     @torch.no_grad()
-    def _solve_loss_norm(self, rho_s, ys, g_targets, g_minuses, stds, p_hats=None):
-        # Reported stepping metric `fres`: the fit residual in err's noise scale, mean((r/sc)^2) with
-        # r = fit - target, sc = atol + rtol*|g| + c_mc*sigma. Dimensionless and comparable across x;
-        # <1 the fit beats the local noise/tol scale, >1 the pointwise fit is expressivity-limited
-        # (though the integral n can still conserve).
-        worst = 0.0
-        for j in range(len(self.particles)):
-            p_hat = self.particles[j].fit_quantity(rho_s, ys[j]) if p_hats is None else p_hats[j]
-            r = p_hat.reshape(-1) - g_targets[j].reshape(-1)
-            sc = (
-                self.atol
-                + self.rtol * g_minuses[j].reshape(-1).abs()
-                + self.c_mc * stds[j].reshape(-1)
-            )
-            worst = max(worst, float(((r / sc) ** 2).sum()) / max(r.numel(), 1))
-        return worst
+    def _residual_metrics(
+        self, rho_s, ys, g_targets, g_minuses, err_stds, weights, p_hats=None, errs=None
+    ):
+        """(redchi2, sval, fres, err, by_species) -- the three residual reductions defined in the
+        module docstring, from ONE pass over r = fit - g_target, plus the embedded local error when
+        `errs` is supplied. Each is maxed over species, so the slowest horse sets the pace and the
+        joint mc-floor exit requires EVERY species at its floor. `by_species` is the (redchi2, fres)
+        pair of per-species lists; sval is a bare progress signal, so only its max is recorded.
+        `err` is None when no embedded estimate exists.
+
+        Two device fetches (noise-free branch selection, then every metric of every species) rather
+        than the four the three separate reductions used to cost -- and `err` rides along in the
+        second one instead of paying a third."""
+        ps = self.particles
+        if not ps:
+            return 0.0, 0.0, 0.0, None, ([], [])
+        noisefree = [
+            v <= self.eps
+            for v in torch.stack([s.reshape(-1).abs().max() for s in err_stds]).tolist()
+        ]
+        chi, sv, fr, counts = [], [], [], []
+        for j, p in enumerate(ps):
+            p_hat = (p.fit_quantity(rho_s, ys[j]) if p_hats is None else p_hats[j]).reshape(-1)
+            r = p_hat - g_targets[j].reshape(-1)
+            std = err_stds[j].reshape(-1)
+            counts.append(max(r.numel(), 1))
+            sv.append((r * r * weights[j].reshape(-1)).sum())
+            fr.append(((r / self._conv_scale(g_minuses[j].reshape(-1), std)) ** 2).sum())
+            if noisefree[j]:
+                sc = self._conv_scale(g_targets[j].reshape(-1), std, noisefree=True)
+                chi.append(((r / sc) ** 2).mean())
+            else:  # err_std floored relative to its own max
+                floor = self.weight_rel_floor * std.max().clamp(min=self.eps)
+                z = r / std.clamp(min=floor)
+                chi.append((z * z).median())
+        n = len(ps)
+        et = None if errs is None else self._err_terms(errs, g_minuses, err_stds)
+        got = torch.stack(chi + sv + fr + (et or [])).tolist()  # one fetch for everything
+        # host arithmetic from here: a device divide differs from the host in the last ulp, and
+        # these numbers drive the exit decision
+        chi_by = [got[j] if noisefree[j] else got[j] / self._CHI2_1_MEDIAN for j in range(n)]
+        fres_by = [got[2 * n + j] / counts[j] for j in range(n)]
+        sval = max(got[n + j] / counts[j] for j in range(n))
+        err = None if et is None else max((math.sqrt(v) for v in got[3 * n :]), default=0.0)
+        return max(chi_by), sval, max(fres_by), err, (chi_by, fres_by)
 
     @torch.no_grad()
     def _fresh_fisher(self, p, q, g, y):
@@ -414,22 +481,27 @@ class ODEStepper:
         # (g_n = g_p*E^(1-p)), so the pin/telemetry moment sums (sum(g/q)==n, sum(E*g/q)==e) stay
         # correct at any g_measure -- the number pin must pin the PHYSICAL n, not whatever p fits.
         # p=1 (default) is an exact no-op.
-        g_power = getattr(p, "g_power", 1)
+        g_power = p.g_power
         if g_power == 1:
             return g
         E = p.get_energy(y.reshape(-1)).reshape(-1).clamp(min=self.eps)
         return g * E ** (1 - g_power)
 
     @torch.no_grad()
-    def _moment_functionals(self, p, y, q, h, targets, phi):
+    def _moment_functionals(self, p, y, q, h, targets, phi, number=None, energy=None):
         """(k,) row functionals m_k(h) of a NUMBER-units h, in _moment_rows' scaling and column order
-        (base row outer, Legendre feature inner)."""
+        (base row outer, Legendre feature inner).
+
+        number/energy override the configured pin bools exactly as in _moment_rows: the two must
+        agree on which rows exist, or ch.step(r) gets a residual of the wrong length."""
         n_t, e_t, ebar_t = targets[0], targets[1], targets[2]
+        do_number = self._do_number if number is None else number
+        do_energy = self._do_energy if energy is None else energy
         hq = h / q
         base = []
-        if self._do_number:
+        if do_number:
             base.append(hq / n_t)
-        if self._do_energy and abs(e_t) > self.eps:
+        if do_energy and abs(e_t) > self.eps:
             base.append(hq * (p.get_energy(y).reshape(-1) - ebar_t) / e_t)
         if not base:
             return None
@@ -446,13 +518,13 @@ class ODEStepper:
         delete-half jackknife. n_t is a plain sum and must not be touched."""
         tn = self._to_number_units(p, y, t.reshape(-1))
         inv_q = 1.0 / q
-        n_t = float((inv_q * tn).sum())
+        num = inv_q * p.get_energy(y).reshape(-1) * tn
+        n_t, e_sum = torch.stack([(inv_q * tn).sum(), num.sum()]).tolist()  # one fetch for both
         if n_t <= self.eps:
             return None
-        num = inv_q * p.get_energy(y).reshape(-1) * tn
-        ebar_t = float(num.sum()) / n_t
+        ebar_t = e_sum / n_t
         if self._debias_pin:
-            ebar_t -= self._jackknife_ratio(num, inv_q * tn)[1]
+            ebar_t -= jackknife_ratio(num, inv_q * tn)[1]
         targets = (n_t, n_t * ebar_t, ebar_t, None)
         if phi is None:
             return targets
@@ -475,7 +547,7 @@ class ODEStepper:
         n_t, e_t, ebar_t = targets[0], targets[1], targets[2]
         number = self._do_number if number is None else number
         energy = self._do_energy if energy is None else energy
-        g_power = getattr(p, "g_power", 1)
+        g_power = p.g_power
         E = p.get_energy(y).reshape(-1).clamp(min=self.eps)
         d_n = E ** (1 - g_power) / q
         sw = w.sqrt()
@@ -492,20 +564,31 @@ class ODEStepper:
 
     @torch.no_grad()
     def _moment_state(self, p, rho_s, y, q, targets, phi=None):
-        """(relative residual (k,), n, e) at the live iterate, in the rows' own scaling."""
+        """(relative residual (k,), n, e, max|residual|) at the live iterate, in the rows' own
+        scaling. max|residual| rides along in the same fetch -- the Newton loop needs it every
+        iterate and every backtrack."""
         n_t, e_t, ebar_t, m_t = targets
         g = self._to_number_units(p, y, p.fit_quantity(rho_s, y).reshape(-1).detach())
         inv_q = 1.0 / q
-        n = float((inv_q * g).sum())
-        e = float((inv_q * p.get_energy(y).reshape(-1) * g).sum())
+        n_dev = (inv_q * g).sum()
+        e_dev = (inv_q * p.get_energy(y).reshape(-1) * g).sum()
         if phi is not None:
-            return m_t - self._moment_functionals(p, y, q, g, targets, phi), n, e
+            if m_t is None:  # both pins off: no rows, so there is no residual to form
+                n, e = torch.stack([n_dev, e_dev]).tolist()
+                return torch.zeros(0, dtype=g.dtype, device=g.device), n, e, 0.0
+            residual = m_t - self._moment_functionals(p, y, q, g, targets, phi)
+            n, e, worst = torch.stack([n_dev, e_dev, residual.abs().max()]).tolist()
+            return residual, n, e, worst
+        n, e = torch.stack([n_dev, e_dev]).tolist()
+        # r stays HOST arithmetic: the device divides by a scalar via reciprocal-multiply, which
+        # differs from the host in the last ulp, and this residual drives the pin channel
         r = []
         if self._do_number:
             r.append((n_t - n) / n_t)
         if self._do_energy and abs(e_t) > self.eps:
             r.append((ebar_t * n - e) / e_t)  # target: e - <E>_t*n == 0, i.e. <E> == <E>_t
-        return torch.tensor(r, dtype=g.dtype, device=g.device), n, e
+        worst = max((abs(v) for v in r), default=0.0)  # same floats, no extra fetch
+        return torch.tensor(r, dtype=g.dtype, device=g.device), n, e, worst
 
     @torch.no_grad()
     def _relinearize(self, j, p, rho_s, y, q, targets):
@@ -515,7 +598,7 @@ class ODEStepper:
         w = self._fresh_fisher(p, q, g, y)
         rows = self._moment_rows(p, y, q, w, targets, phi=self._rho_features(rho_s))
         solver = self.optimizer.relinearize(j, rho_s, y, w)
-        return MomentChannel(rows, float((w * g * g).sum()), rcond=self.moment_rcond).bind(solver)
+        return MomentChannel(rows, (w * g * g).sum(), rcond=self.moment_rcond).bind(solver)
 
     @torch.no_grad()
     def _moment_solve(self, rho_s, ys, qs, channels, targets, pre_gn=None):
@@ -544,7 +627,7 @@ class ODEStepper:
             if tg is None:
                 continue
             y, q = ys[j].reshape(-1), qs[j]
-            r, gn_n, gn_E = self._moment_state(p, rho_s, y, q, tg, phi=phi)
+            r, gn_n, gn_E, r_worst = self._moment_state(p, rho_s, y, q, tg, phi=phi)
             # Divide by the same-batch pre-GN IS baseline so the raw sums' Ns/2pi^2/dofs/eta
             # conventions cancel and gn_*/pin_* become fractions comparable to dn/dE, telescoping to
             # (post_moment - pre)/pre.
@@ -560,7 +643,7 @@ class ODEStepper:
             if not ch.rank:  # no leverage on any row (e.g. a flat spectrum with energy alone)
                 self._mom_skipped[j] = True
                 continue
-            snap, worst, n2, e2 = self.optimizer.snapshot(j), float(r.abs().max()), gn_n, gn_E
+            snap, worst, n2, e2 = self.optimizer.snapshot(j), r_worst, gn_n, gn_E
             for it in range(self.moment_iters):
                 if worst <= self.moment_tol:
                     break
@@ -574,8 +657,7 @@ class ODEStepper:
                 for _ in range(self._MOMENT_BACKTRACKS):
                     self.optimizer.restore(j, snap)
                     self.optimizer.add_flat(j, dtheta, alpha=scale)
-                    r_try, n_try, e_try = self._moment_state(p, rho_s, y, q, tg, phi=phi)
-                    new = float(r_try.abs().max())
+                    r_try, n_try, e_try, new = self._moment_state(p, rho_s, y, q, tg, phi=phi)
                     if math.isfinite(new) and new <= self._MOMENT_MIN_DROP * worst:
                         break
                     scale *= 0.5
@@ -598,9 +680,9 @@ class ODEStepper:
         The 5th item element is the species' MomentChannel (None with nothing to pin): the optimizer
         binds it to that species' factorization and returns an exactly moment-free shape step,
         leaving (n, <E>) to _moment_solve. The 6th is a fresh-Fisher-weight closure
-        w_fn(g) = 1/(q*g), re-evaluated by the line search at each backtracking candidate instead of
-        the `weights` frozen at the pre-step state, fixing the stale-weight bias during a fast
-        transient (q is theta-independent within the iteration, so this is free)."""
+        w_fn(g) = 1/(q*g), re-evaluated by the line search at each backtracking candidate rather than
+        the `weights` frozen at the pre-step state (q is theta-independent within the iteration, so
+        this costs nothing)."""
 
         def w_fn(p, q, y):
             return lambda g_: 1.0 / (q * self._weight_quantity(p, g_, y)).clamp(min=self.eps)
@@ -611,11 +693,7 @@ class ODEStepper:
             y, q, w = ys[j].reshape(-1), qs_list[j], weights_list[j]
             # targets whenever the species has a channel at all (they also key the pins-off gn
             # checkpoint); rows only when something is actually pinned
-            tg = (
-                self._moment_targets(p, y, q, g_targets[j], phi=phi)
-                if getattr(p, "supports_pins", False)
-                else None
-            )
+            tg = self._moment_targets(p, y, q, g_targets[j], phi=phi) if p.supports_pins else None
             rows = (
                 None
                 if (tg is None or not self._pin_on)
@@ -624,9 +702,7 @@ class ODEStepper:
             ch = (
                 None
                 if rows is None
-                else MomentChannel(
-                    rows, float((w * gs_list[j] ** 2).sum()), rcond=self.moment_rcond
-                )
+                else MomentChannel(rows, (w * gs_list[j] ** 2).sum(), rcond=self.moment_rcond)
             )
             channels.append(ch)
             targets.append(tg)
@@ -635,8 +711,10 @@ class ODEStepper:
 
     def _sync_pin_diag(self):
         """Broadcast the master-only-computed per-species moment diagnostics (realized motion, move
-        length, checkpoint deltas) to worker ranks in one packed call. No-op single-process; called
-        unconditionally on every rank (worker input is ignored, only rank-0's content matters)."""
+        length, checkpoint deltas, the skip flag) to worker ranks in one packed call. No-op
+        single-process; called unconditionally on every rank (worker input is ignored, only rank-0's
+        content matters). _mom_skipped rides along as floats: the run_step caller's `pin_skipped`
+        warning is rank-dependent otherwise."""
         n = len(self.particles)
         lists = (
             self._mom_dn,
@@ -646,8 +724,9 @@ class ODEStepper:
             self._gn_E,
             self._pin_n,
             self._pin_E,
+            [float(v) for v in self._mom_skipped],
         )
-        flat = broadcast_floats([v for lst in lists for v in lst])
+        flat = broadcast_floats([v for lst in lists for v in lst], device=self.rho0.device)
         (
             self._mom_dn,
             self._mom_dE,
@@ -656,27 +735,29 @@ class ODEStepper:
             self._gn_E,
             self._pin_n,
             self._pin_E,
+            skipped,
         ) = (flat[k * n : (k + 1) * n] for k in range(len(lists)))
+        self._mom_skipped = [bool(v) for v in skipped]
 
     @torch.no_grad()
-    def _pin_load(self, rho_s, ys, g_targets):
+    def _pin_load(self, rho_s, ys, g_targets, qs_draw):
         """Species-0 pin-load: the fraction of the fit residual lying along the number / energy moment
         direction in the W-metric (a cosine; large -> the shape solve left number/energy on the table
         for the moment solve to absorb). In whitened coordinates the moment row IS that direction, so
         this is the cosine between the row and the whitened residual, and the row scaling drops out.
         Returns (None, None) without a moment channel. Computed independent of pin_number/pin_energy."""
         j, p = 0, self.particles[0]
-        if not getattr(p, "supports_pins", False):
+        if not p.supports_pins:
             return None, None
         y = ys[j].reshape(-1)
         g_native = p.fit_quantity(rho_s, y).reshape(-1).detach()
-        q = self._sampling_density(p, y)
+        q = qs_draw[j].reshape(-1)  # the draw density, as _record_flux
         w = self._fresh_fisher(p, q, g_native, y)  # NATIVE Fisher weight (pure at any g_measure)
         targets = self._moment_targets(p, y, q, g_targets[j])
         if targets is None:
             return None, None
         rows = self._moment_rows(p, y, q, w, targets, number=True, energy=True)
-        r = w.sqrt() * (g_targets[j].reshape(-1) - g_native)
+        r = w.sqrt() * (g_native - g_targets[j].reshape(-1))  # fit - target, as everywhere else
         rr = float(r.norm())
         out = [None, None]  # the energy row is absent without an energy scale to normalize it by
         for k in range(rows.shape[1]):
@@ -689,7 +770,28 @@ class ODEStepper:
         # per-species median per-sample z-score of C/H vs 0 (|step_term|/std; the y^2 factor cancels).
         # Under detailed balance the mean is consistent with zero -> median ~ 0.67; under real drift >> 1.
         # Kept per-species (not species-pooled) so one resolvable species is never outvoted by another.
-        return [float((s.step_term.abs() / s.std.clamp(min=self.eps)).median()) for s in live_steps]
+        if not live_steps:
+            return []
+        return torch.stack(
+            [(s.step_term.abs() / s.std.clamp(min=self.eps)).median() for s in live_steps]
+        ).tolist()
+
+    @torch.no_grad()
+    def _densities(self, number_only=False, energy_only=False):
+        """Per-species mean number / energy densities in ONE fetch. Returns a single list when
+        restricted to one of the two, else the (number, energy) pair of lists."""
+        ps = self.particles
+        if not ps:
+            return [] if (number_only or energy_only) else ([], [])
+        vals = []
+        if not energy_only:
+            vals += [p.get_number_density() for p in ps]
+        if not number_only:
+            vals += [p.get_energy_density() for p in ps]
+        out = torch.stack([v.mean() for v in vals]).tolist()
+        if number_only or energy_only:
+            return out
+        return out[: len(ps)], out[len(ps) :]
 
     @torch.no_grad()
     def _push_committed_flux(self, ip, y, live, g_target, g_live, kappa):
@@ -704,23 +806,20 @@ class ODEStepper:
         self.bath.set_committed_step_term(ip, y, s_eff)
 
     @torch.no_grad()
-    def _error_norm(self, errs, g_minuses, stds):
-        # Embedded per-sample error e_s vs a noise-interlocked tolerance scale
-        # sc_s = atol + rtol*|g| + c_mc*sigma_e (sigma_e == the target std for CN): a noise-dominated
-        # estimate (e_s ~ sigma_e, e.g. at detailed balance) lands at err ~ 1/c_mc, not a blow-up.
-        # WRMS taken per species and combined by MAX (not pooled over all samples), else a small
-        # heterogeneous block (e.g. a 1-DOF scalar species) gets diluted by 1/sqrt(N_total) and an
-        # under-resolved step hides behind well-fit samples elsewhere. Returns None for 1st-order schemes.
-        if any(e is None for e in errs):
+    def _error_norm(self, errs, g_minuses, err_stds):
+        # Embedded per-sample error e_s vs a noise-interlocked scale sc_s = atol + rtol*|g| +
+        # c_mc*sigma_e, with sigma_e the scheme's DAMPED err_std (err's own noise scale): a
+        # noise-dominated estimate lands at err ~ 1/c_mc rather than blowing up.
+        # WRMS per species combined by MAX, not pooled: pooling dilutes a small heterogeneous block
+        # by 1/sqrt(N_total) and hides an under-resolved step. None for 1st-order schemes.
+        # e_s is the PREDICTOR's error (~h^2*|g''|), not the h^3 one the scheme commits, so this
+        # runs ~1e2-1e3 above the true local error; rtol is calibrated against it (see march.yaml).
+        # run_step takes this number off _residual_metrics instead (same _err_terms, one fewer
+        # device fetch); this entry point is for direct callers.
+        terms = self._err_terms(errs, g_minuses, err_stds)
+        if terms is None:
             return None
-        worst = 0.0
-        for j in range(len(errs)):
-            if not self._limits_step(self.particles[j]):
-                continue
-            g_minus, std = g_minuses[j], stds[j]
-            sc = self.atol + self.rtol * g_minus.reshape(-1).abs() + self.c_mc * std.reshape(-1)
-            worst = max(worst, float(((errs[j].reshape(-1) / sc) ** 2).mean().sqrt()))
-        return worst
+        return max((math.sqrt(v) for v in torch.stack(terms).tolist()), default=0.0)
 
     @torch.no_grad()
     def _cfl_step(self, rho_s, ys, g_minuses, weights, p_hats=None):
@@ -740,96 +839,67 @@ class ODEStepper:
                 worst = max(worst, math.sqrt(float((w * dg * dg).sum()) / den))
         return worst
 
-    @staticmethod
-    def _ratio_flux(h, num_per, den_per):
-        # F = sum(h num)/sum(h den) with a linearized ratio-estimator SE from the per-sample scatter
-        # e_i = h_i num_i - F h_i den_i (no propagated std needed -- the realized scatter IS the error).
-        u = h * num_per
-        v = h * den_per
-        den = v.sum()
-        if den.abs() < 1e-300:
-            return 0.0, 0.0
-        F = u.sum() / den
-        se = (u - F * v).pow(2).sum().sqrt() / den.abs()
-        return float(F), float(se)
-
-    @staticmethod
-    def _jackknife_ratio(num_per, den_per):
-        # a* = sum(num)/sum(den) on the full batch and on each half; the half-vs-full gap estimates the
-        # O(1/B) self-normalized ratio bias (delta method). Returns (a_full, bias estimate
-        # mean-of-halves-minus-full, |a_h1 - a_h2|/2 as its SE).
-        a_full = float(num_per.sum() / den_per.sum().clamp(min=1e-300))
-        h = num_per.numel() // 2
-        if h < 1:
-            return a_full, 0.0, 0.0
-        a1 = float(num_per[:h].sum() / den_per[:h].sum().clamp(min=1e-300))
-        a2 = float(num_per[h : 2 * h].sum() / den_per[h : 2 * h].sum().clamp(min=1e-300))
-        return a_full, 0.5 * (a1 + a2) - a_full, 0.5 * abs(a1 - a2)
-
     @torch.no_grad()
-    def _record_flux(self, rho_s, ys, stages, g_targets, g_minuses):
+    def _record_flux(self, rho_s, ys, stages, g_targets, g_minuses, qs_draw):
         """Record the per-step MC-flux telemetry (axes B/E) into self.tel and RETURN the species-0
         injected-moment tuple (inj_n, inj_n_se, inj_E, inj_E_se) for run_march's selection-bias
         accounting (this quantity is NOT itself a stored curve).
 
-        `stages` are the fresh-stage CollisionStepTerm (s_n). Records: rate_n/E (+se, the raw
-        collision-flux estimator, renamed from flux), jack_n/E, joint_rate_n/E (+se, num/den
-        concatenated across LIVE species before the ratio -- the only channels that see cross-species
-        transfer; recorded only for n_species>1), and shadow_n/E (+se, the rate recomputed on one
-        independent outer redraw -- the sole extra collision eval per step, feeding the plot-time
-        is_stable discriminator). No extra collision evals beyond the single shadow redraw."""
+        `stages` are the live-iterate CollisionStepTerm. Records rate_n/E (+se, the raw collision-flux
+        estimator), jack_n/E, and joint_rate_n/E (+se, num/den concatenated across LIVE species before
+        the ratio -- the only channels that see cross-species transfer, so recorded only for
+        n_species>1). Costs no collision evaluations of its own.
+
+        Everything here is converted to NUMBER units first: under g_measure=eta|energy the native
+        g_p = y^2*E^(p-1)*f is not the physical flux, and inj_n/inj_E feed run_march's selection-bias
+        accounting, not just a plot. Exact no-op at the default g_power == 1."""
         tel = self.tel
-        qs = [
-            self._sampling_density(self.particles[jj], ys[jj].reshape(-1))
-            for jj in range(len(self.particles))
-        ]
+        # the density the batch was actually DRAWN from, not a re-evaluation at the current theta: a
+        # noop exit resolves its moments after the loop, so recomputing here would reweight every
+        # ratio below by q_draw/q'. Clamped like every other q consumer -- _sampling_density exp()s a
+        # log-density, which underflows to 0 in the far tail and would divide by zero.
+        qs = [q.reshape(-1).clamp(min=self.eps) for q in qs_draw]
         Es = [p.get_energy(ys[jj].reshape(-1)).reshape(-1) for jj, p in enumerate(self.particles)]
 
         j, p = 0, self.particles[0]
         q, E = qs[j], Es[j]
-        gm = g_minuses[j].reshape(-1)
-        s = stages[j].step_term.reshape(-1)
-        t = g_targets[j].reshape(-1)
+        yj = ys[j].reshape(-1)
+        gm = self._to_number_units(p, yj, g_minuses[j].reshape(-1))
+        s = self._to_number_units(p, yj, stages[j].step_term.reshape(-1))
+        t = self._to_number_units(p, yj, g_targets[j].reshape(-1))
         one = torch.ones_like(E)
         inj_tuple = {}
         for c, h in (("n", one), ("E", E)):
-            F, se = self._ratio_flux(h, s / q, gm / q)  # fresh-stage collision flux (rate)
+            F, se = ratio_flux(h, s / q, gm / q)  # live-iterate collision flux (rate)
             tel.rec(f"rate_{c}", F)
             tel.rec(f"rate_{c}_se", se)
-            inj_tuple[c] = self._ratio_flux(h, (t - gm) / q, gm / q)  # applied increment
+            inj_tuple[c] = ratio_flux(h, (t - gm) / q, gm / q)  # applied increment
         # jackknife ratio-bias, as a RELATIVE bias (bias/|a_full|) so jack_n/jack_E are dimensionless
-        a_n, jack, _ = self._jackknife_ratio(t / q, gm / q)
+        a_n, jack, _ = jackknife_ratio(t / q, gm / q)
         tel.rec("jack_n", jack / max(abs(a_n), self.eps))
-        a_E, jackE, _ = self._jackknife_ratio(E * t / q, t / q)
+        a_E, jackE, _ = jackknife_ratio(E * t / q, t / q)
         tel.rec("jack_E", jackE / max(abs(a_E), self.eps))
-
-        # shadow: the rate recomputed on ONE independent outer draw at the same state (always on).
-        y2 = self._draw_outer(p, 1).reshape(-1).detach()
-        q2 = self._sampling_density(p, y2)
-        g2 = p.fit_quantity(rho_s, y2).reshape(-1).detach()
-        # off-solution draw: guard any per-iterate bath cache the evaluation would overwrite
-        with self.bath.diagnostic_eval():
-            s2 = self.bath.get_collision_step_term(
-                y2, self.nsamples, ip=self.ips[j], accumulate=self.accumulate_nsamples
-            ).step_term.reshape(-1)
-        E2 = p.get_energy(y2).reshape(-1)
-        for c, h in (("n", torch.ones_like(E2)), ("E", E2)):
-            F, se = self._ratio_flux(h, s2 / q2, g2 / q2)
-            tel.rec(f"shadow_{c}", F)
-            tel.rec(f"shadow_{c}_se", se)
 
         # joint cross-species rate: per-species num/den concatenated (not averaged) before the ratio;
         # for n_species==1 identical to rate_*, so recorded only when there is transfer to probe.
         if len(self.particles) > 1:
             s_over_q = torch.cat(
-                [stages[jj].step_term.reshape(-1) / qs[jj] for jj in range(len(self.particles))]
+                [
+                    self._to_number_units(pp, ys[jj].reshape(-1), stages[jj].step_term.reshape(-1))
+                    / qs[jj]
+                    for jj, pp in enumerate(self.particles)
+                ]
             )
             g_over_q = torch.cat(
-                [g_minuses[jj].reshape(-1) / qs[jj] for jj in range(len(self.particles))]
+                [
+                    self._to_number_units(pp, ys[jj].reshape(-1), g_minuses[jj].reshape(-1))
+                    / qs[jj]
+                    for jj, pp in enumerate(self.particles)
+                ]
             )
             E_all = torch.cat([Es[jj] for jj in range(len(self.particles))])
             for c, h in (("n", torch.ones_like(E_all)), ("E", E_all)):
-                F, se = self._ratio_flux(h, s_over_q, g_over_q)
+                F, se = ratio_flux(h, s_over_q, g_over_q)
                 tel.rec(f"joint_rate_{c}", F)
                 tel.rec(f"joint_rate_{c}_se", se)
 
@@ -872,8 +942,7 @@ class ODEStepper:
 
     def _rec_iter_diag(self, info, redchi2, fres, sval, madnis_diag):
         # Record this Picard iteration's fit/conditioning (axis D) into the telemetry slot's ragged
-        # per-iteration trajectories. Optimizer diagnostics are folded worst-species; the *_s{j}
-        # variants keep the per-species split for the per-species panels (n_species>1).
+        # per-iteration trajectories. Optimizer diagnostics are folded worst-species.
         tel = self.tel
         tel.rec_iter("redchi2", redchi2)
         tel.rec_iter("fres", fres)
@@ -884,16 +953,15 @@ class ODEStepper:
         tel.rec_iter("cond", (smax / smin) if (smax and smin and smin > 0) else None)
         tel.rec_iter("rank_kept", self._fold(info, "rank", lambda v: int(min(v))))
         tel.rec_iter("rank_trunc", self._fold(info, "n_truncated", lambda v: int(max(v))))
+        # damped dof tr(F(F+lambda)^-1): unlike rank_kept it responds to diag_shift, which is
+        # what actually suppresses the tail when rcond is null
+        tel.rec_iter("dof", self._fold(info, "dof", lambda v: float(min(v))))
         tel.rec_iter(
             "tr_norm",
             self._fold(info, "metric_norm_sq", lambda v: math.sqrt(float(sum(v)))),
         )
-        tel.rec_iter("tr_scale", self._fold(info, "scale", lambda v: float(min(v))))
+        tel.rec_iter("tr_scale", self._fold(info, "cap_scale", lambda v: float(min(v))))
         tel.rec_iter("tr_capped", self._fold(info, "cap_active", lambda v: float(any(v))))
-        for j, ss in enumerate(self._by_species(info, "step_scale")):
-            tel.rec_iter(f"step_scale_s{j}", ss)
-        for j, rk in enumerate(self._by_species(info, "rank")):
-            tel.rec_iter(f"rank_kept_s{j}", rk)
         tel.rec_iter(
             "madnis_loss_pre",
             self._fold_madnis(madnis_diag, "loss_pre", lambda v: float(sum(v) / len(v))),
@@ -911,67 +979,50 @@ class ODEStepper:
             self._fold_madnis(madnis_diag, "step_scale", lambda v: float(sum(v) / len(v))),
         )
         tel.rec_iter("madnis_rank", self._fold_madnis(madnis_diag, "rank", lambda v: int(min(v))))
+        tel.rec_iter(
+            "madnis_loss_val",
+            self._fold_madnis(madnis_diag, "loss_val_post", lambda v: float(sum(v) / len(v))),
+        )
+        tel.rec_iter(
+            "madnis_diag_shift",
+            self._fold_madnis(madnis_diag, "diag_shift", lambda v: float(sum(v) / len(v))),
+        )
+        tel.rec_iter(
+            "madnis_cap_frac",
+            self._fold_madnis(madnis_diag, "cap_active", lambda v: float(sum(v) / len(v))),
+        )
+        tel.rec_iter(
+            "madnis_ess",
+            self._fold_madnis(madnis_diag, "ess", lambda v: float(sum(v) / len(v))),
+        )
 
     # exit-flag/reason <-> int codes for the defensive cross-rank broadcast (no-op single-process)
     _FLAG_CODES = {None: 0, "noop": 1, "healthy": 2, "stall": 3, "cap": 4}
     _FLAG_BY_CODE = {v: k for k, v in _FLAG_CODES.items()}
-    _REASON_CODES = {
-        None: 0,
-        "drift": 1,
-        "n-conv": 2,
-        "mc-floor": 3,
-        "plateau": 4,
-        "diverged": 5,
-        "max-iters": 6,
-        "cfl": 8,
-        "state-conv": 9,
-        "fixed-iters": 10,
-    }
+    _REASON_CODES = {None: 0, **{r: i for i, r in enumerate(REASONS, start=1)}}
     _REASON_BY_CODE = {v: k for k, v in _REASON_CODES.items()}
 
     def _sync_flag(self, flag, reason=None):
         # all ranks adopt the master's exit decision (flag AND reason) so the Picard loop breaks in
         # lockstep and every rank's telemetry agrees (the inputs are already identical via all-reduce,
         # but this guards against any rank-dependent drift)
-        flag = self._FLAG_BY_CODE[broadcast_int(self._FLAG_CODES[flag])]
-        reason = self._REASON_BY_CODE[broadcast_int(self._REASON_CODES[reason])]
+        dev = self.rho0.device
+        flag = self._FLAG_BY_CODE[broadcast_int(self._FLAG_CODES[flag], device=dev)]
+        reason = self._REASON_BY_CODE[broadcast_int(self._REASON_CODES[reason], device=dev)]
         return flag, reason
 
-    def run_step(self, logx_minus, logx_new, old_solutions=None, dlogx_prevs=None):
-        """One logx-step. Warm-starts from the live (logx_minus) params; on exit they are the logx_new
-        solution. `old_solutions` is `[FrozenSolution list at g_{n-1}, at g_{n-2}]` (newest first;
-        missing/short -> self-start one rung lower) and `dlogx_prevs` the parallel `[h_n, h_{n-1}]`,
-        for multistep schemes (BDF2, CrankNicolson). Returns a compact control-flow dict {flag,
-        reason, converged, iters, fres, err, cfl, dn, dE, solution_carry, pin_skipped,
-        telemetry_inj}; every metric curve is recorded into self.tel (opened here via begin_step).
-        Converged when the inner Picard loop accepts (flag healthy/noop) and -- when an embedded
-        estimate is available and tol is set -- the local error is within tolerance. `reason` names
-        which criterion fired (drift | n-conv | mc-floor | plateau | diverged | max-iters | cfl);
-        `dn`/`dE` are this step's per-species relative moment deltas (exact quadrature, no MC);
-        `telemetry_inj` is the species-0 injected-moment tuple for run_march's selection-bias
-        accounting (not itself a stored curve)."""
-        self.tel.begin_step()  # a retry re-opens: only the committed attempt reaches the curves
+    @torch.no_grad()
+    def _freeze_previous(self, logx_minus, rho_coll):
+        """Prepare every species at logx_minus and snapshot the previous solution.
 
-        def _at(lst, k):
-            return lst[k] if lst is not None and len(lst) > k else None
-
-        old_solution, old_solution2 = _at(old_solutions, 0), _at(old_solutions, 1)
-        dlogx_prev, dlogx_prev2 = _at(dlogx_prevs, 0), _at(dlogx_prevs, 1)
-        rho_coll = self._rho(self.batchsize)  # collision batch (B=Ns; the collision requires it)
-        rho_s = rho_coll  # fit/GN/pin/telemetry share the single outer batch
-        dlogx = logx_new - logx_minus
-
-        broadcast_module_(
-            self.particles
-        )  # multi-GPU: sync warm-start/restored params before freezing
-
-        # freeze the previous solution at logx_minus for every species + capture theta-independent consts
+        Returns (params_minus, consts_minus, n_old, e_old): the per-species theta snapshot and its
+        theta-independent constants (what _g_minus replays), plus the exact-quadrature number and
+        energy moments that are this step's dn/dE baseline.
+        """
         for p in (*self.particles, *self._extra_particles):
             p.set_logx(logx_minus)
             p.prepare(rho_coll)
-        # exact quadrature moments of the frozen previous solution (no MC) -- the dn/dE baseline
-        n_old = [float(p.get_number_density().mean()) for p in self.particles]
-        e_old = [float(p.get_energy_density().mean()) for p in self.particles]
+        n_old, e_old = self._densities()
         params_minus = [
             {n: t.detach().clone() for n, t in p.named_parameters()} for p in self.particles
         ]
@@ -982,14 +1033,45 @@ class ODEStepper:
                 "natgrad_constants vary across control points; _g_minus cannot collapse them"
             )
         consts_minus = [tuple(c.reshape(-1)[0].detach() for c in cs) for cs in consts_all]
+        return params_minus, consts_minus, n_old, e_old
+
+    def run_step(self, logx_minus, logx_new, old_solutions=None, dlogx_prevs=None):
+        """One logx-step. Warm-starts from the live (logx_minus) params; on exit they are the logx_new
+        solution. `old_solutions` is `[FrozenSolution list at g_{n-1}, at g_{n-2}]` (newest first;
+        missing/short -> self-start one rung lower) and `dlogx_prevs` the parallel `[h_n, h_{n-1}]`,
+        for multistep schemes (BDF2, CrankNicolson). Returns a compact control-flow dict {flag,
+        reason, converged, iters, fres, err, cfl, dn, dE, solution_carry, pin_skipped,
+        telemetry_inj}; every metric curve is recorded into self.tel (opened here via begin_step).
+        Converged when the inner Picard loop accepts (flag healthy/noop) and -- when an embedded
+        estimate is available and tol is set -- the local error is within tolerance. `reason` names
+        which criterion fired (one of beans.telemetry.REASONS);
+        `dn`/`dE` are this step's per-species relative moment deltas (exact quadrature, no MC);
+        `telemetry_inj` is the species-0 injected-moment tuple for run_march's selection-bias
+        accounting (not itself a stored curve)."""
+        self.tel.begin_step()  # a retry re-opens: only the committed attempt reaches the curves
+
+        def _at(lst, k):
+            return lst[k] if lst is not None and len(lst) > k else None
+
+        old_solution, old_solution2 = _at(old_solutions, 0), _at(old_solutions, 1)
+        dlogx_prev, dlogx_prev2 = _at(dlogx_prevs, 0), _at(dlogx_prevs, 1)
+        # one outer batch for everything: the collision requires B=Ns, and the fit/GN/pin/telemetry
+        # all read the same control points
+        rho_s = self._rho(self.batchsize)
+        dlogx = logx_new - logx_minus
+
+        broadcast_module_(
+            self.particles
+        )  # multi-GPU: sync warm-start/restored params before freezing
+
+        params_minus, consts_minus, n_old, e_old = self._freeze_previous(logx_minus, rho_s)
         # Picard iterations at logx_new
         for p in (*self.particles, *self._extra_particles):
             p.set_logx(logx_new)
         flag, reason, used, val, sval, mse = None, None, 0, math.inf, math.inf, math.inf
         sval_hist, sval0 = [], None  # windowed plateau tracker (see the exit block)
         theta_moved = False  # last iteration wrote theta -> the post-loop reads need a re-prepare
-        n_prev, n_conv, dn_iter = None, 0, None  # n-movement tracker (drives the n_tol exit)
-        e_prev, state_conv = None, 0  # (n, E)-movement tracker (drives the state_tol exit)
+        tol_conv = 0  # consecutive iterates with sqrt(fres) <= inner_tol*err
         # per-species sums over Picard iterations of this step's gn (true solve motion) / pin
         # (pin transmission) IS-moment deltas
         gn_n_sum = [0.0] * len(self.particles)
@@ -997,8 +1079,13 @@ class ODEStepper:
         pin_n_sum = [0.0] * len(self.particles)
         pin_E_sum = [0.0] * len(self.particles)
         # pre-loop defaults for the post-loop FSAL/err reads (rebound each iteration below)
-        ys, g_minuses, stds, errs, live_steps = [], [], [], [], []
+        ys, g_minuses, errs, err_stds, live_steps = [], [], [], [], []
+        res_by = ([], [])  # per-species (redchi2, fres) of the terminal iterate
+        err_now = None  # terminal iterate's embedded local error (None until a scheme supplies one)
         snr_by = []  # per-species diagnostics (last iterate; surfaced for the step log)
+        # per-attempt wall split: collision assembly (sampling+integrand; madspace syncs internally,
+        # so monotonic() around the call is meaningful on CUDA) vs madnis flow training
+        wall_coll = wall_train = 0.0
         it = 0
         while True:
             if it >= self.max_iters:
@@ -1008,60 +1095,27 @@ class ODEStepper:
             # prepare ALL species at the live iterate before assembling any step term (each collision
             # reads every species' f), else species 0's target would use species 1's stale distribution.
             for p in (*self.particles, *self._extra_particles):
-                p.prepare(rho_coll)
-            # n-movement: max relative change of the abundance across marched species since the previous
-            # Picard iterate (a low-noise integral). Drives the n_tol convergence exit AND the
-            # stepping.pdf per-iter curve; the abundance moment is cheap next to the collision MC.
-            n_now = [float(p.get_number_density().mean()) for p in self.particles]
-            # number_floor is 0 for every ordinary species (|n| normalization, unchanged); a SIGNED
-            # species whose n crosses zero returns its envelope abundance, else |dn|/|n| diverges
-            # and the max-over-species n-conv exit becomes unreachable for the WHOLE bath.
-            n_floor = [self._moment_floor(p, "number") for p in self.particles]
-            dn_iter = (
-                max(
-                    abs(a - b) / max(abs(a), fl, self.eps)
-                    for a, b, fl in zip(n_now, n_prev, n_floor, strict=True)
-                )
-                if n_prev is not None
-                else None
-            )
-            if self.n_tol is not None and dn_iter is not None:
-                n_conv = n_conv + 1 if dn_iter < self.n_tol else 0
-            n_prev = n_now
-            if self.state_tol is not None:
-                e_now = [float(p.get_energy_density().mean()) for p in self.particles]
-                e_floor = [self._moment_floor(p, "energy") for p in self.particles]
-                de_iter = (
-                    max(
-                        abs(a - b) / max(abs(a), fl, self.eps)
-                        for a, b, fl in zip(e_now, e_prev, e_floor, strict=True)
-                    )
-                    if e_prev is not None
-                    else None
-                )
-                if dn_iter is not None and de_iter is not None:
-                    state_conv = state_conv + 1 if max(dn_iter, de_iter) < self.state_tol else 0
-                e_prev = e_now
+                p.prepare(rho_s)
             # One outer batch (B=Ns) per species, from the resolved measure.
-            ys, g_targets, stds, errs, g_minuses, live_steps = [], [], [], [], [], []
+            ys, g_targets, errs, err_stds, g_minuses, live_steps = [], [], [], [], [], []
             for j, p in enumerate(self.particles):
                 y_c = self._draw_outer(p, 1).reshape(-1).detach()  # (Ns,) outer momenta
                 broadcast_(y_c)  # multi-GPU: all ranks integrate the SAME outer points
+                t_coll = time.monotonic()
                 live = self.bath.get_collision_step_term(
                     y_c, self.nsamples, ip=self.ips[j], accumulate=self.accumulate_nsamples
                 )
-                g_minus = self._g_minus(p, rho_coll, y_c, params_minus[j], consts_minus[j])
+                wall_coll += time.monotonic() - t_coll
+                g_minus = self._g_minus(p, rho_s, y_c, params_minus[j], consts_minus[j])
                 # solution-history: g_{n-1}/g_{n-2} at the resampled y, from the carried frozen
                 # snapshots (params + consts) -- no old-time collision evaluation, no interpolation.
                 g_minus2 = (
-                    self._g_minus(p, rho_coll, y_c, old_solution[j].params, old_solution[j].consts)
+                    self._g_minus(p, rho_s, y_c, old_solution[j].params, old_solution[j].consts)
                     if (self.scheme.n_prev_solutions >= 1 and old_solution is not None)
                     else None
                 )
                 g_minus3 = (
-                    self._g_minus(
-                        p, rho_coll, y_c, old_solution2[j].params, old_solution2[j].consts
-                    )
+                    self._g_minus(p, rho_s, y_c, old_solution2[j].params, old_solution2[j].consts)
                     if (self.scheme.n_prev_solutions >= 2 and old_solution2 is not None)
                     else None
                 )
@@ -1070,83 +1124,112 @@ class ODEStepper:
                 # same g_p units as g_minus/step_term), so it can rearrange to the contractive point.
                 if self.use_patankar:
                     kappa = live.kappa
-                    g_live = p.fit_quantity(rho_coll, y_c).reshape(-1).detach()
+                    g_live = p.fit_quantity(rho_s, y_c).reshape(-1).detach()
                 else:
                     kappa = g_live = None
-                g_target, std, err = self.scheme.build(
-                    g_minus,
-                    live,
-                    dlogx=dlogx,
-                    g_minus2=g_minus2,
-                    dlogx_prev=dlogx_prev,
-                    g_minus3=g_minus3,
-                    dlogx_prev2=dlogx_prev2,
-                    kappa=kappa,
-                    g_live=g_live,
+                g_target, _std, err, err_std = self.scheme.build(
+                    SchemeInputs(
+                        g_minus,
+                        live,
+                        dlogx,
+                        g_minus2=g_minus2,
+                        dlogx_prev=dlogx_prev,
+                        g_minus3=g_minus3,
+                        dlogx_prev2=dlogx_prev2,
+                        kappa=kappa,
+                        g_live=g_live,
+                    )
                 )
                 # before the next species is assembled (a coupled sink is marched last)
                 self._push_committed_flux(self.ips[j], y_c, live, g_target, g_live, kappa)
                 ys.append(y_c)
                 g_targets.append(g_target)
-                stds.append(std)
                 errs.append(err)
+                err_stds.append(err_std)
                 g_minuses.append(g_minus)
                 live_steps.append(live)
 
             weights_list, qs_list, gs_list, pre_gn = [], [], [], []
+            pinned, pre_dev = [], []  # collected first, fetched once below
             for j, p in enumerate(self.particles):
                 q_draw = self._sampling_density(p, ys[j])
                 w_j, g_pre_j, q_j = self._weights_and_pre_gn(p, rho_s, ys[j], q=q_draw)
                 weights_list.append(w_j)
                 qs_list.append(q_j)
                 gs_list.append(g_pre_j.reshape(-1))
-                if getattr(p, "supports_pins", False):
+                pinned.append(p.supports_pins)
+                if p.supports_pins:
                     E_j = p.get_energy(ys[j]).reshape(-1)
                     # NUMBER units, matching _moment_solve's post-GN baseline
                     g_pre_n = self._to_number_units(p, ys[j], g_pre_j)
-                    pre_gn.append(
-                        (float((g_pre_n / q_j).sum()), float((E_j * g_pre_n / q_j).sum()))
-                    )
-                else:
-                    pre_gn.append(None)
+                    pre_dev += [(g_pre_n / q_j).sum(), (E_j * g_pre_n / q_j).sum()]
+            fetched = torch.stack(pre_dev).tolist() if pre_dev else []
+            it_pre = iter(fetched)
+            pre_gn = [(next(it_pre), next(it_pre)) if on else None for on in pinned]
 
             # snr diagnostic: per-species median per-sample |C/H|/std (recorded per species at exit,
             # step log + stepping.pdf); does not gate a freeze.
             snr_by = self._snr_by_species(live_steps)
 
-            madnis_diag = (
-                self.bath.madnis_training_step()
+            t_train = time.monotonic()
+            madnis_diag = self.bath.madnis_training_step(
+                during_march=True
             )  # score-fit at the SAME state samples were drawn under
+            wall_train += time.monotonic() - t_train
 
-            val = self._reduced_chi2(rho_s, ys, g_targets, stds)
-            sval = self._solve_loss(rho_s, ys, g_targets, weights_list)
-            mse = self._solve_loss_norm(rho_s, ys, g_targets, g_minuses, stds)
+            # gs_list is fit_quantity at this theta and this draw; reuse it instead of three more
+            # vmapped forward passes (nothing writes theta since it was built)
+            val, sval, mse, err_now, res_by = self._residual_metrics(
+                rho_s, ys, g_targets, g_minuses, err_stds, weights_list, p_hats=gs_list, errs=errs
+            )
             if sval0 is None:
                 sval0 = sval
             sval_hist.append(sval)
-            plateaued = self._windowed_plateau(sval_hist, self.patience, self.eta_plateau)
+            plateaued = self._windowed_plateau(sval_hist, self.plateau_patience, self.eta_plateau)
+            # inner/outer coupling: the solve residual measured against the SCHEME'S OWN predictor
+            # error, both in the same _conv_scale band so the scale cancels per species. No estimate
+            # (1st-order scheme, or a multistep self-start rung) -> the criterion is simply inactive
+            # for that step and the old exits govern.
+            tol_conv = (
+                tol_conv + 1
+                if (
+                    self.inner_tol is not None
+                    and err_now is not None
+                    and math.sqrt(mse) <= self.inner_tol * err_now
+                )
+                else 0
+            )
 
-            # Classify the exit on the smooth solve loss `sval` (descends cleanly, flattens at the
-            # fixed point); redchi2 (`val`) stays noisy at the expressivity floor in freeze-out. Reject
-            # only on divergence (non-contractive Picard -> sval grows past div_factor*sval0) or the cap.
-            can_accept = used >= self.min_iters  # accept criteria gated; divergence reject is not
+            # Exit ladder. Every accept is gated on APPLIED GN steps (it, not used = it+1), so
+            # min_iters: 1 kills an it == 0 accept as documented; the divergence reject is not gated.
+            can_accept = it >= self.min_iters
             if self.fixed_iters is not None:
                 # deterministic budget: the ONLY exit is the iteration count -- no decision ever
                 # conditions on a noise realization (selection-bias-free control mode)
                 flag, reason = (
                     ("healthy", "fixed-iters") if used >= self.fixed_iters else (None, None)
                 )
-            elif self.n_tol is not None and can_accept and n_conv >= self.patience:
-                # abundance stopped moving between iterates -> converged, robust to shape-residual noise
-                flag, reason = "healthy", "n-conv"
-            elif self.state_tol is not None and can_accept and state_conv >= self.patience:
-                # (n, E) fixed point reached in STATE units (sigma-independent acceptance)
-                flag, reason = "healthy", "state-conv"
+            elif (
+                self.inner_tol is not None
+                and it >= max(1, self.min_iters)
+                and tol_conv >= self.conv_patience
+            ):
+                # Residual is a small enough fraction of the error the scheme is committing anyway:
+                # solving further buys accuracy this step size cannot use.
+                #
+                # The `it >= 1` floor is belt-and-braces (the err-relative ratio is ~0.6 at it == 0
+                # and cannot fire there): against the ABSOLUTE form it was load-bearing, because
+                # "do nothing" is inside atol + rtol*|g| on every step of a dlogx_max-limited march
+                # and phi4_1 froze 27/27 steps, cfl == 0 throughout, reporting a perfect n/n0 = 1
+                # because nothing moved. Keep it -- a frozen march is invisible to the leak meters.
+                # Also NOT a `noop` exit: a converged solve says nothing about the step's TRUNCATION
+                # error, so the err gate must still run.
+                flag, reason = "healthy", "tol-conv"
             elif val <= self.chi2_acc and can_accept:  # residual reached the MC noise floor
                 flag, reason = ("noop" if it == 0 else "healthy"), "mc-floor"
             elif it >= 1 and mse > self.div_fres and sval > self.div_factor * sval0:
-                # non-contractive; the fres floor excludes a warm start already at the fixed point
-                # (sval0 at the MC/machine floor makes relative growth spurious there)
+                # Non-contractive. MUST come before the plateau branch: _windowed_plateau is
+                # one-sided, so a growing sval reads as "stopped improving" and would be accepted.
                 flag, reason = "stall", "diverged"
             elif plateaued and can_accept:
                 # plateaued without reaching the MC floor: accept as the expressivity floor
@@ -1159,26 +1242,35 @@ class ODEStepper:
             # Natural-gradient solve runs on the master rank only; workers receive the updated theta.
             # apply=True only when stepping (flag None). The batch's 5th element is the species'
             # MomentChannel, which the optimizer binds and uses to make its step moment-free.
-            batch, channels, mom_targets = self._moment_batch(
-                rho_s, ys, g_targets, weights_list, qs_list, gs_list
-            )
             apply_now = flag is None
-            # A noop applied no shape step at all, so without this its one-signed moment drift would
-            # be dropped while logx still advances; rejected exits (stall/cap) must not move theta.
+            # a noop applies no shape step but still advances logx, so its moment drift is resolved
+            # here; rejected exits (stall/cap) must not move theta at all.
             did_pin = (
                 apply_now
                 or (self.moment_on_noop and flag == "noop")
                 or (self.moment_on_exit and flag == "healthy")
             )
-            info = (
-                (self.optimizer.step(lambda b=batch: b, apply=apply_now) or {})
-                if is_master()
-                else {}
-            )
+            # A terminal iteration that neither applies nor pins would pay a full Gauss-Newton
+            # factorization for one telemetry point (whose step_scale is None anyway) -- skip both it
+            # and the batch build. `flag` is decided above, so did_pin never depends on `info`.
+            info = {}
+            if apply_now or did_pin:
+                batch, channels, mom_targets = self._moment_batch(
+                    rho_s, ys, g_targets, weights_list, qs_list, gs_list
+                )
+                if is_master():
+                    info = self.optimizer.step_batch(batch, apply=apply_now) or {}
             # moment solve after the shape GN, master-only; the broadcast below propagates both.
             # Runs with both pins off too, to keep the gn checkpoint telemetry fresh.
             if did_pin and is_master():
                 self._moment_solve(rho_s, ys, qs_list, channels, mom_targets, pre_gn=pre_gn)
+            else:
+                # no solve this iteration: clear the pin diagnostics rather than re-reporting the
+                # previous iteration's. Under moment_on_exit=false this is the terminal iterate on
+                # essentially every step, so its optimizer conditioning curves (cond/rank/dof/tr_*)
+                # have no point there either -- stepping.pdf shows the LAST stepping iterate.
+                self._mom_len = [0.0] * len(self.particles)
+                self._mom_skipped = [False] * len(self.particles)
             theta_moved = did_pin
             broadcast_module_(
                 self.particles
@@ -1202,6 +1294,7 @@ class ODEStepper:
             else None
         )
         err = None
+        err_trusted = True  # set with the accuracy gate below; rejected exits never reach it
         accepted = flag in ("healthy", "noop")
         cfl = None
         dn = dE = None
@@ -1216,8 +1309,7 @@ class ODEStepper:
             # frozen (cfl ~ 0). Cheap (no collision MC), computed on every usable exit as a diagnostic
             # even when the guard is off.
             cfl = self._cfl_step(rho_s, ys, g_minuses, weights_list)
-            n_new = [float(p.get_number_density().mean()) for p in self.particles]
-            e_new = [float(p.get_energy_density().mean()) for p in self.particles]
+            n_new, e_new = self._densities()
             n_fl = [self._moment_floor(p, "number") for p in self.particles]
             e_fl = [self._moment_floor(p, "energy") for p in self.particles]
             dn = [
@@ -1229,18 +1321,32 @@ class ODEStepper:
                 for a, b, fl in zip(e_new, e_old, e_fl, strict=True)
             ]
         if accepted:
-            err = self._error_norm(errs, g_minuses, stds)
-            # A noop (drift below MC resolution) is trivially accurate -- never reject it on a noisy err.
-            if (
-                flag != "noop" and self.tol is not None and err is not None
-            ):  # accuracy floor (CN err)
+            # the terminal iterate already computed it (theta-independent, so nothing since then can
+            # have changed it) -- and taking it from there is what guarantees the accuracy gate and
+            # the inner_tol criterion are reading one and the same number
+            err = err_now
+            # A noop absorbed nothing, so err is the bare curvature ratio of a step the solve itself
+            # called a no-op: trivially accurate, never rejected on it. THE one definition of that
+            # exemption -- it rides out in the result so the step controller skips the same exits,
+            # since an err too untrusted to reject a step shrinks dt just as hard through the
+            # control law. `flag` is already rank-agreed here, so this is too.
+            err_trusted = flag != "noop"
+            if err_trusted and self.tol is not None and err is not None:  # accuracy floor (CN err)
                 accepted = err <= self.tol
+                if not accepted:
+                    # OVERWRITES the Picard exit reason, as the cfl stamp below does: post-loop
+                    # gates are the last writer, so a reason histogram cannot see what the inner
+                    # loop exited on for a step that a post-loop gate then rejected.
+                    reason = "err"
             # Fisher-Rao move-length cap (all exits, incl. noop): a runaway or stiff-tail creep shows
             # up as a huge relative move of g=y^2*f, which cfl already measures -- reject and retry at a
             # smaller dlogx.
-            if self.cfl_guard is not None and cfl is not None and cfl > self.cfl_guard:
+            # unconditional collective: a rank-dependent cfl must not decide whether _sync_flag is
+            # called, or disagreeing ranks deadlock instead of converging on one flag
+            runaway = self.cfl_guard is not None and cfl is not None and cfl > self.cfl_guard
+            flag, reason = self._sync_flag(flag, "cfl" if runaway else reason)
+            if runaway:
                 accepted = False
-                flag, reason = self._sync_flag(flag, "cfl")  # multi-GPU: every rank agrees
 
         # --- step-level telemetry (recorded into the open slot; not returned) ---------------------
         tel = self.tel
@@ -1255,6 +1361,11 @@ class ODEStepper:
             tel.rec_species("pin_E", list(pin_E_sum))
             tel.rec_species("drift_n", dn)
             tel.rec_species("drift_E", dE)
+            # D-axis: the terminal iterate's residual split by species. The step scalars `redchi2`
+            # and `fres` are maxes, so without this "which species is holding the exit up" (and
+            # whether a noise-free species is setting chi2 against a 1e-10 scale) is unanswerable.
+            tel.rec_species("redchi2", list(res_by[0]))
+            tel.rec_species("fres", list(res_by[1]))
             if len(self.particles) > 1:
                 n_tot0 = sum(abs(v) for v in n_old) or self.eps
                 e_tot0 = sum(abs(v) for v in e_old) or self.eps
@@ -1283,12 +1394,27 @@ class ODEStepper:
                 ],
             )
             tel.rec_species("snr", snr_by)
+            # IS-integrated relative MC sigma of the step term, sum(std/q)/sum(|s|/q): the in-march
+            # analogue of the paper sigma_bar -- per-sample sampling quality, comparable across runs
+            # at equal collision.nsamples (the madnis variance-reduction meter).
+            tel.rec_species(
+                "sigma_rel",
+                [
+                    float(
+                        (s.std.reshape(-1) / q.clamp(min=self.eps)).sum()
+                        / (s.step_term.reshape(-1).abs() / q.clamp(min=self.eps))
+                        .sum()
+                        .clamp(min=self.eps)
+                    )
+                    for s, q in zip(live_steps, qs_list, strict=True)
+                ],
+            )
             self._warn_low_ess(ess_list, tail_k_list)
-            # B/E flux telemetry (rate/jack/joint_rate/shadow); returns the species-0 inj tuple.
-            inj_tuple = self._record_flux(rho_s, ys, live_steps, g_targets, g_minuses)
+            # B/E flux telemetry (rate/jack/joint_rate); returns the species-0 inj tuple.
+            inj_tuple = self._record_flux(rho_s, ys, live_steps, g_targets, g_minuses, qs_list)
             # E-axis pin load (residual overlap with the moment direction, species-0) + the moment
             # move's Fisher-Rao length, which separates a physics-scale correction from a runaway.
-            pin_load_n, pin_load_E = self._pin_load(rho_s, ys, g_targets)
+            pin_load_n, pin_load_E = self._pin_load(rho_s, ys, g_targets, qs_list)
             tel.rec("pin_load_n", pin_load_n)
             tel.rec("pin_load_E", pin_load_E)
             tel.rec("mom_len", self._mom_len[0])
@@ -1296,12 +1422,32 @@ class ODEStepper:
             tel.rec_species(
                 "hkappa",
                 [
-                    float((dlogx * s.kappa).median())
-                    if getattr(s, "kappa", None) is not None
-                    else None
+                    float((dlogx * s.kappa).median()) if s.kappa is not None else None
                     for s in live_steps
                 ],
             )
+        # per-attempt wall split (committed attempt only; run_march's wall_dt covers the whole slot)
+        tel.rec("wall_coll", wall_coll)
+        if self.bath.madnis_cfg is not None:
+            tel.rec("wall_train", wall_train)
+        # GPU memory: device-wide used (mem_get_info; sees madspace's own allocations, which the
+        # torch allocator misses) + torch peak (monotone; NOT reset, so base_experiment's end-of-run
+        # report stays intact). Guarded on an initialized context so CPU runs never create one.
+        # mem_get_info is a driver call (implies a sync), so sample it rather than poll every step
+        self._mem_poll = getattr(self, "_mem_poll", 0) + 1
+        if (
+            torch.cuda.is_available()
+            and torch.cuda.is_initialized()
+            and self._mem_poll % self._MEM_POLL_EVERY == 1
+        ):
+            free_b, total_b = torch.cuda.mem_get_info()
+            tel.rec("gpu_used_gb", (total_b - free_b) / 1024**3)
+            tel.rec("gpu_peak_gb", torch.cuda.max_memory_allocated() / 1024**3)
+        # sampling guards deferred off the Picard loop: one host read per step, here
+        for p in (*self.particles, *self._extra_particles):
+            flush = getattr(p, "flush_warnings", None)  # duck-typed species need not have guards
+            if flush is not None:
+                flush()
         # scalar step meters (axes C/D/F).
         tel.rec("fres", mse)
         tel.rec("sval", sval)
@@ -1320,6 +1466,7 @@ class ODEStepper:
             "iters": used,
             "fres": mse,  # normalized fit residual at exit (kept for control-flow tests/logging)
             "err": err,
+            "err_trusted": err_trusted,  # False -> the accuracy gate skipped it, so must the controller
             "cfl": cfl,
             "dn": dn,  # per-species relative moment deltas this step (exact quadrature, no MC)
             "dE": dE,

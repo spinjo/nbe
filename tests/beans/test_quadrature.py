@@ -3,7 +3,25 @@ import math
 import pytest
 import torch
 
-from beans.quadrature import get_nodes_weights, resolve_use_hermgauss
+from beans.quadrature import (
+    _LAGUERRE_CACHE,
+    NUM_MAX,
+    _warn_capped,
+    get_legendre_nodes_weights,
+    get_nodes_weights,
+    resolve_use_hermgauss,
+)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_cap_warnings():
+    # both the warning memo and the node cache are process-global, so a test that counts entries in
+    # either is otherwise order-dependent (and fails under -k / --lf / xdist)
+    _warn_capped.cache_clear()
+    saved = dict(_LAGUERRE_CACHE)
+    yield
+    _LAGUERRE_CACHE.clear()
+    _LAGUERRE_CACHE.update(saved)
 
 
 @pytest.mark.parametrize("num", [1, 5, 16, 100, 186])
@@ -31,12 +49,72 @@ def test_quadrature_exactness(num):
         )
 
 
-def test_caching():
-    """Repeated calls with the same num return the same tensor objects."""
+def test_caching_returns_equal_but_independent_tensors():
+    """Repeated calls hit the cache but each gets its own copy: EMParticle registers these as module
+    buffers, and load_state_dict does buf.copy_(input) IN PLACE -- handing out the cached tensor lets
+    one restore (ParameterTrajectory.restore_nearest, every march rollback) rewrite the rule for every
+    later caller in the process."""
     nodes1, weights1 = get_nodes_weights(10)
     nodes2, weights2 = get_nodes_weights(10)
-    assert nodes1 is nodes2
-    assert weights1 is weights2
+    assert nodes1 is not nodes2 and weights1 is not weights2
+    torch.testing.assert_close(nodes1, nodes2)
+    torch.testing.assert_close(weights1, weights2)
+
+    nodes1.copy_(torch.zeros_like(nodes1))  # what load_state_dict does to a persistent buffer
+    weights1.zero_()
+    nodes3, weights3 = get_nodes_weights(10)
+    torch.testing.assert_close(nodes3, nodes2)
+    torch.testing.assert_close(weights3, weights2)
+
+
+def test_legendre_caching_returns_equal_but_independent_tensors():
+    nodes1, weights1 = get_legendre_nodes_weights(8)
+    nodes2, weights2 = get_legendre_nodes_weights(8)
+    assert nodes1 is not nodes2 and weights1 is not weights2
+    nodes1.zero_()
+    torch.testing.assert_close(get_legendre_nodes_weights(8)[0], nodes2)
+
+
+def test_hermite_is_capped_and_never_nan():
+    """The Hermite branch has its own ceiling: _np_hermgauss(2*num) overflows the weight recurrence
+    past it and returns all-NaN (numpy only warns), which would then be cached."""
+    with pytest.warns(RuntimeWarning, match="hermgauss num=256 capped"):
+        nodes, weights = get_nodes_weights(256, use_hermgauss=True)
+    cap = NUM_MAX[(True, torch.float64)]
+    assert nodes.shape == (cap,) and weights.shape == (cap,)
+    assert torch.isfinite(nodes).all() and (weights > 0).all()
+
+
+def test_cap_is_keyed_not_just_applied():
+    """Two over-cap requests must not create two cache entries holding the same capped rule."""
+    with pytest.warns(RuntimeWarning):
+        n200, w200 = get_nodes_weights(200)
+        n500, w500 = get_nodes_weights(500)
+    cap = NUM_MAX[(False, torch.float64)]
+    assert n200.shape == (cap,) and n500.shape == (cap,)
+    torch.testing.assert_close(n200, n500)
+    torch.testing.assert_close(w200, w500)
+    keys = [k for k in _LAGUERRE_CACHE if not k[0] and k[1] >= cap]
+    assert len(keys) == 1  # keyed on the CAPPED count, so both requests share one entry
+
+
+@pytest.mark.parametrize("dtype", [None, torch.float32, torch.float16])
+def test_cap_lookup_is_total_over_dtypes(dtype):
+    """dtype=None (keep numpy's fp64) and dtypes with no NUM_MAX entry fall back to the fp64 ceiling
+    rather than raising KeyError."""
+    with pytest.warns(RuntimeWarning):
+        nodes, weights = get_nodes_weights(500, dtype=dtype)
+    assert nodes.shape == (NUM_MAX[(False, torch.float64)] if dtype is not torch.float32 else 30,)
+    assert nodes.dtype == (torch.float64 if dtype is None else dtype)
+    assert weights.shape == nodes.shape
+
+
+def test_default_device_is_resolved_in_the_cache_key():
+    """device=None must key on the device the tensors actually land on, not on the literal None."""
+    nodes, _ = get_nodes_weights(12, device=None)
+    assert nodes.device == torch.empty(0).device
+    assert (True, 12, torch.float64, nodes.device) not in _LAGUERRE_CACHE
+    assert (False, 12, torch.float64, nodes.device) in _LAGUERRE_CACHE
 
 
 @pytest.mark.parametrize("num", [4, 16, 64])

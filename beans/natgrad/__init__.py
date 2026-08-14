@@ -1,8 +1,11 @@
-"""Natural-gradient (Gauss-Newton) optimizer for beans."""
+"""Natural-gradient (Gauss-Newton) machinery for beans: the distribution-function optimizer
+(NaturalGradientOptimizer + PerSampleJacobian + moments.MomentChannel), the shared regularized
+solvers, and the online MadNIS flow trainer (FlowTrainer + FlowScoreJacobian + the
+flow_mirror.FlowMirror it differentiates, conditioned by flow_condition).
+"""
 
 from .flow_trainer import FlowScoreJacobian, FlowTrainer
 from .jacobian import PerSampleJacobian
-from .moments import MomentChannel
 from .optimizer import NaturalGradientOptimizer
 from .solvers import (
     AssembledSVDSolver,
@@ -14,7 +17,6 @@ from .solvers import (
 
 __all__ = [
     "PerSampleJacobian",
-    "MomentChannel",
     "NaturalGradientOptimizer",
     "AssembledSVDSolver",
     "GradientSolver",

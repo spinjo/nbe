@@ -2,6 +2,7 @@
 #   venv/bin/python run.py --config-name=phi4_n_equi exp_type=phi4_n seed=0
 # init_physics_pre clones particle0 (the equilibrium_learned template) into num_particles species.
 # Pins ON -- the unified equilibrium-particle setting (see phi4_1_equi.yaml).
+# UNRUN: no scan, driver or test composes this; treat the command line above as untested.
 defaults:
  - phi4_n_base
  - equiparticle_learned@particle0

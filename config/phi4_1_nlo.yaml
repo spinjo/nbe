@@ -12,7 +12,8 @@ bath:
  include_NLO: true
  cfg_NLO:
   strategy: laggauss       # deterministic loop integral (mc also supported)
-  num_quad: 32
+  num_quad: 32             # nodes PER PANEL: the k range is split at the two-particle cut, where
+                           # log(N/D) has its branch points. 32 sits within ~5e-3 of converged.
   mc_samples: 1            # strategy=mc only: MC samples for the loop integral
 
 # NLO keeps the full natgrad batch (phi4_1_base tunes 300 for the LO fit)

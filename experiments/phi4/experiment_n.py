@@ -7,26 +7,26 @@ import torch
 from hydra.utils import instantiate
 from omegaconf import OmegaConf
 
+from beans.distributed import broadcast_
+from beans.logger import LOGGER
 from beans.ode import ParameterTrajectory
 from beans.pretrain import equilibrium_pretrain_closure, validation_grid
 from beans.telemetry import Telemetry
 from experiments.base_experiment import BaseExperiment
-from experiments.distributed import broadcast_
 from experiments.eval_utils import (
     collision_breakdown_features,
     record_feature,
-    restore_fn,
     setpoint_logxs,
     setpoint_vals,
     xdependence_point,
 )
-from experiments.logger import LOGGER
 from experiments.phi4.plots import plotter
 from experiments.utils import (
     build_stepper,
     committed_clock,
     enforce_pretrain_gate,
     log_step,
+    madnis_pretrain,
     make_controller,
     make_scheme,
     run_march,
@@ -35,11 +35,15 @@ from experiments.utils import (
 
 class Phi4NExperiment(BaseExperiment):
     _plotter = staticmethod(plotter)
+    _MARCH_REF_ATTRS = ("n_start", "e_start")  # per-species lists here
 
     def init_physics_pre(self):
-        # clone cfg.particle0 num_particles times, each with a seeded-Gaussian temperature
+        # clone cfg.particle0 num_particles times, each with a seeded-Gaussian temperature.
+        # Own stream label: NParticles seeds its coupling draws from the same model.seed, and a bare
+        # Random(seed) there would hand species i the SAME standardized deviate as coupling pair i --
+        # confounding "hot species" with "strongly-coupled species", the axis phi4_n_thermalize measures.
         m = self.cfg.model
-        rng = random.Random(m.seed)
+        rng = random.Random(f"phi4_n temperature {m.seed}")
         template = self.cfg.particle0
         for ip in range(m.num_particles):
             p = OmegaConf.to_container(template, resolve=True)
@@ -57,7 +61,6 @@ class Phi4NExperiment(BaseExperiment):
         self.bath = instantiate(
             self.cfg.bath,
             particles=self.particles,
-            use_gpu=self.cfg.gpus != 0,
             madnis=self.cfg.collision.madnis,
         )
         self.rho0 = torch.zeros(1, self.particles[0].num_rho, device=self.device)
@@ -81,7 +84,9 @@ class Phi4NExperiment(BaseExperiment):
         self.xdependence = [{} for _ in range(n)]
 
     def make_closure(self):
-        return equilibrium_pretrain_closure(self.particles, self.rho0, self.cfg.training.batchsize)
+        # pretrain may use a smaller batch than the march (training.pretrain_batchsize)
+        bs = self.cfg.training.pretrain_batchsize or self.cfg.training.batchsize
+        return equilibrium_pretrain_closure(self.particles, self.rho0, bs)
 
     @torch.no_grad()
     def validate(self, step):
@@ -107,21 +112,27 @@ class Phi4NExperiment(BaseExperiment):
         self.trajectory.snapshot(self.logx0)  # after the gate: a gate retry retrains the params
         for p in self.particles:
             p.use_equilibrium_self_energy = False  # march: in-medium lagged occupation
+        self._measure_start()  # AFTER the flip: the march's own regime, else n/n0 starts off 1.0
         self._march()
+
+    def _measure_start(self):
+        # per-species conserved references for the march's n(x)/n(x0) and total-energy meters
+        self.n_start, self.e_start = [], []
+        for p in self.particles:
+            p.set_logx(self.logx0)
+            p.prepare(self.rho0)
+            self.n_start.append(p.get_number_density().mean().item())
+            self.e_start.append(p.get_energy_density().mean().item())
 
     def _check_pretrain_gate(self):
         # refuse to march if any species missed equilibrium at x0; gate on max_ip |n/n_eq - 1|
         def evaluate():
             rels = []
-            self.n_start = []  # per-species boundary abundance for the conservation test n(x)/n(x0)
-            self.e_start = []  # per-species boundary energy density for the total-energy test
             for p in self.particles:
                 p.set_logx(self.logx0)
                 p.prepare(self.rho0)
                 n = p.get_number_density().mean().item()
                 n_eq = p.equilibrium_partner.get_number_density().mean().item()
-                self.n_start.append(n)
-                self.e_start.append(p.get_energy_density().mean().item())
                 rels.append(abs(n / n_eq - 1.0))
             desc = (
                 f"Pretrain gate at x0: max|n/n_eq-1|={max(rels):.2%} over "
@@ -154,6 +165,7 @@ class Phi4NExperiment(BaseExperiment):
             rho0=self.rho0,
             telemetry=self.telemetry,
         )
+        madnis_pretrain(self.stepper, self.bath, self.cfg, logx0=self.logx0, rho0=self.rho0)
 
         LOGGER.info(
             f"Marching logx: {self.logx0:.3f} -> {self.logx_max:.3f} "
@@ -172,42 +184,43 @@ class Phi4NExperiment(BaseExperiment):
             telemetry=self.telemetry,
         )
         held = committed = floor_commits = 0
-        for logx_new, dlogx, last, _retries, events in march:
-            held_slot = bool(last.get("rolled_back"))
-            # per-species evolution curve at the committed step (re-prepare at B=1; run_step left B=Ns)
-            for p in self.particles:
-                p.set_logx(logx_new)
-                p.prepare(self.rho0)
-            if not held_slot:  # a held slot's state sits at logx, not logx_new (see
-                # committed_clock), so recording it would be wrong n/e, not just mislabeled
+        for logx_new, dlogx, last, slot in march:
+            held_slot = slot.held
+            extra = None
+            # a held slot was rolled back to logx, so evaluating it at logx_new would move the mass
+            # and report WRONG n/e (committed_clock); leave the slot empty, telemetry back-pads
+            if not held_slot:
+                # per-species evolution curve at the committed step (re-prepare at B=1; run_step
+                # left B=Ns)
+                for p in self.particles:
+                    p.set_logx(logx_new)
+                    p.prepare(self.rho0)
                 self.march_logx.append(logx_new)
-            ratios, cons, ns, es = [], [], [], []
-            for ip, p in enumerate(self.particles):
-                n = p.get_number_density().mean().item()
-                n_eq = p.equilibrium_partner.get_number_density().mean().item()
-                ratios.append(n / n_eq)
-                cons.append(n / self.n_start[ip])
-                ns.append(n)
-                es.append(p.get_energy_density().mean().item())
-            # aggregate conservation: species-changing processes ("all") only conserve the TOTAL
-            # number/energy, so per-species n/n0 is a meter for self/elastic only.
-            n_ratio = sum(ns) / sum(self.n_start)
-            e_ratio = sum(es) / sum(self.e_start)
-            self.telemetry.rec("n_over_n0", n_ratio)
-            self.telemetry.rec("e_over_e0", e_ratio)
+                ratios, cons, ns, es = [], [], [], []
+                for ip, p in enumerate(self.particles):
+                    n = p.get_number_density().mean().item()
+                    n_eq = p.equilibrium_partner.get_number_density().mean().item()
+                    ratios.append(n / n_eq)
+                    cons.append(n / self.n_start[ip])
+                    ns.append(n)
+                    es.append(p.get_energy_density().mean().item())
+                # aggregate conservation: species-changing processes ("all") only conserve the TOTAL
+                # number/energy, so per-species n/n0 is a meter for self/elastic only.
+                self.telemetry.rec("n_over_n0", sum(ns) / sum(self.n_start))
+                self.telemetry.rec("e_over_e0", sum(es) / sum(self.e_start))
+                self.telemetry.rec_species("n_over_n0_species", cons)
+                self.telemetry.rec_species("n_over_neq_species", ratios)  # per-species relic
+                cons_s = " ".join(f"{c:.5f}" for c in cons)
+                ratios_s = " ".join(f"{r:.5f}" for r in ratios)
+                extra = f"n/n0=[{cons_s}] n/n_eq=[{ratios_s}]"
             self.telemetry.rec("dt", dlogx)
-            self.telemetry.rec_species("n_over_n0_species", cons)
-            self.telemetry.rec_species("n_over_neq_species", ratios)  # per-species freeze-out relic
-            cons_s = " ".join(f"{c:.5f}" for c in cons)
-            ratios_s = " ".join(f"{r:.5f}" for r in ratios)
-            extra = f"n/n0=[{cons_s}] n/n_eq=[{ratios_s}]"
             log_step(LOGGER, self.telemetry, f"logx={logx_new:.3f}", last, extra=extra, tol=tol)
             self.telemetry.end_step(math.exp(committed_clock(logx_new, dlogx, held_slot)))
             if held_slot:
                 held += 1
             else:
                 committed += 1
-                floor_commits += events.floor
+                floor_commits += slot.floor
         LOGGER.info(f"Finished marching {committed} committed steps ({held} held)")
         if committed and floor_commits / committed > 0.5:
             LOGGER.warning(
@@ -216,36 +229,14 @@ class Phi4NExperiment(BaseExperiment):
                 "convergence -- treat per-species accuracy with care."
             )
 
-    def _init_metrics(self):
-        from beans.natgrad import NaturalGradientOptimizer
-
-        if self.cfg.training.mode == "natgrad":
-            available = {"step_scale", *NaturalGradientOptimizer.DIAGNOSTIC_KEYS}
-            # pretraining.pdf page order: descent health, step length, solver conditioning, niche last
-            order = [
-                "step_scale",
-                "metric_norm_sq",
-                "sigma_max",
-                "sigma_min",
-                "rank",
-                "n_truncated",
-                "scale",
-                "cap_active",
-            ]
-            train_keys = [k for k in order if k in available]
-            train_keys += [k for k in available if k not in order]  # any new key falls through last
-        else:
-            train_keys = []
-        return {k: [] for k in train_keys}
-
     @torch.no_grad()
     def evaluate(self):
         # walk x and build the per-species xdependence feature curves (moments, (T,mu) fit, MC collision)
-        if not getattr(self, "trajectory", None) or not self.trajectory.logxs:
+        if self.trajectory is None or not self.trajectory.logxs:
             LOGGER.info("No trajectory recorded (training disabled?); nothing to evaluate")
             return
         n = len(self.particles)
-        restore = restore_fn(self.cfg, self.trajectory)
+        restore = self.trajectory.restore_nearest
         x_points = self.cfg.evaluation.x_points
         logxs = sorted(math.log(float(x)) for x in x_points) if x_points else self.trajectory.logxs
         Ns, nsamples = self.cfg.training.batchsize, self.cfg.evaluation.nsamples
@@ -286,9 +277,9 @@ class Phi4NExperiment(BaseExperiment):
     @torch.no_grad()
     def _eval_setpoints(self):
         # per-species learned-vs-equilibrium distribution (+ Phi fit) at each setpoint, keyed x -> {ip -> vals}
-        if not getattr(self, "trajectory", None) or not self.trajectory.logxs:
+        if self.trajectory is None or not self.trajectory.logxs:
             return {}
-        restore = restore_fn(self.cfg, self.trajectory)
+        restore = self.trajectory.restore_nearest
         z = validation_grid(self.cfg.evaluation.grid_size).to(self.device)
         out = {}
         for logx in setpoint_logxs(self.cfg, self.trajectory):
@@ -320,12 +311,14 @@ class Phi4NExperiment(BaseExperiment):
                 eval_x=self.eval_x,
                 xdependence=self.xdependence,
                 # thermalization-rate check: per-species boundary T0, plus a conjectured decay rate
-                # (overlaid against the empirical fit for comparison, not assumed correct)
+                # (overlaid against the empirical fit for comparison, not assumed correct).
+                # Gamma/H at x=1: Gamma/H grows LINEARLY in x (get_hubble's mP_eff = mP*x/mass0), so
+                # int (Gamma/H) dlogx = rate*(x - x0) -- the linear-in-x exponent plots.py fits.
                 t0_species=[p.temperature for p in self.particles],
                 thermalize_rate_theory=math.sqrt(n)
                 * m.coupling_mean**2
                 * m.mP
-                / m.temperature_mean,
+                / (m.mass0 * m.temperature_mean),
                 multi=True,
             )
         )

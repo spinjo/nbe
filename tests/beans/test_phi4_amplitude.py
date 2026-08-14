@@ -1,11 +1,13 @@
-"""NLO amplitude (experiments/phi4/amplitude.py): shape/finiteness gates; laggauss and mc both estimate
-E_gen[integrand] so they agree within MC tolerance."""
+"""NLO amplitude (experiments/phi4/amplitude.py): shape/finiteness gates; the panel quadrature and mc
+both estimate E_gen[integrand] so they agree within MC tolerance."""
+
+import math
 
 import pytest
 import torch
 
 from beans.particle import LearnedParticle
-from experiments.phi4.amplitude import get_amp_NLO
+from experiments.phi4.amplitude import get_amp_NLO, master_cut1_signed
 
 GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
 
@@ -59,7 +61,7 @@ def test_get_amp_NLO_shape_and_finite(process_type, n, idxa, idxb, strategy, Ns=
     mu2 = particles[0].temperature ** 2
     cfg_NLO = {"strategy": strategy, "num_quad": 32, "mc_samples": 80}
 
-    amp_NLO, log_prob = get_amp_NLO(p, process_type, couplings, particles, idxa, idxb, mu2, cfg_NLO)
+    amp_NLO = get_amp_NLO(p, process_type, couplings, particles, idxa, idxb, mu2, cfg_NLO)
 
     assert amp_NLO.shape == (Ns, N)
     assert torch.isfinite(amp_NLO).all()
@@ -67,8 +69,7 @@ def test_get_amp_NLO_shape_and_finite(process_type, n, idxa, idxb, strategy, Ns=
 
 
 def test_laggauss_self_convergence(Ns=3, N=5):
-    """Loop quadrature converges as nodes increase: successive differences shrink (log integrand ->
-    slow Gauss-Laguerre convergence, so monotone shrinkage is the deterministic signal, not a fixed tol)."""
+    """Loop quadrature converges as nodes per panel increase: successive differences shrink."""
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     particles = _prepared([1.0], Ns)
@@ -77,7 +78,7 @@ def test_laggauss_self_convergence(Ns=3, N=5):
     mu2 = particles[0].temperature ** 2
 
     def amp(nodes):
-        a, _ = get_amp_NLO(
+        a = get_amp_NLO(
             p,
             "self",
             couplings,
@@ -98,7 +99,8 @@ def test_laggauss_self_convergence(Ns=3, N=5):
 
 @pytest.mark.parametrize("process_type,n,idxa,idxb", PROCESSES)
 def test_laggauss_mc_agree(process_type, n, idxa, idxb, Ns=3, N=4):
-    """High-statistics mc matches laggauss: the loop integral is the thermal (proposal-weighted) form."""
+    """High-statistics mc matches the panel quadrature: both estimate E_q[integrand] over the same
+    bare generator measure."""
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     particles = _prepared([1.0] * n, Ns)
@@ -106,28 +108,76 @@ def test_laggauss_mc_agree(process_type, n, idxa, idxb, Ns=3, N=4):
     p = _fake_p(particles, Ns, N)
     mu2 = particles[0].temperature ** 2
 
-    lag, _ = get_amp_NLO(
-        p,
-        process_type,
-        couplings,
-        particles,
-        idxa,
-        idxb,
-        mu2,
-        {"strategy": "laggauss", "num_quad": 32},
-    )
-    torch.manual_seed(1)
-    mc, _ = get_amp_NLO(
-        p,
-        process_type,
-        couplings,
-        particles,
-        idxa,
-        idxb,
-        mu2,
-        {"strategy": "mc", "mc_samples": 500},
-    )
+    with torch.no_grad():  # the production collision path is no_grad too
+        lag = get_amp_NLO(
+            p,
+            process_type,
+            couplings,
+            particles,
+            idxa,
+            idxb,
+            mu2,
+            {"strategy": "laggauss", "num_quad": 64},
+        )
+        torch.manual_seed(1)
+        mc = get_amp_NLO(
+            p,
+            process_type,
+            couplings,
+            particles,
+            idxa,
+            idxb,
+            mu2,
+            {"strategy": "mc", "mc_samples": 4000},
+        )
     torch.testing.assert_close(mc, lag, rtol=1e-1, atol=1e-4)
+
+
+def test_laggauss_mc_agree_for_a_fermion(Ns=2, N=3):
+    """mc must draw from the BARE generator, as laggauss integrates against: a fermion's sample()
+    applies a Pauli rejection, i.e. a different density, and only a fermion can see the difference."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    particle = LearnedParticle(
+        num_rho=0,
+        mass=1.0,
+        is_boson=False,
+        temperature=1.0,
+        dofs=1,
+        generator_kwargs=dict(n_dist=8, **GEN_KWARGS),
+    )
+    particle.prepare(torch.zeros(Ns, 0))
+    p = _fake_p([particle], Ns, N)
+    Pabs = p[..., 0, 1:].norm(dim=-1)
+    P0 = p[..., 0, 0]
+
+    with torch.no_grad():
+        lag, _ = master_cut1_signed(
+            particle, particle, Pabs, P0, cfg_NLO={"strategy": "laggauss", "num_quad": 64}
+        )
+        torch.manual_seed(1)
+        mc, _ = master_cut1_signed(
+            particle, particle, Pabs, P0, cfg_NLO={"strategy": "mc", "mc_samples": 20000}
+        )
+    torch.testing.assert_close(mc, lag, rtol=5e-2, atol=1e-6)
+
+
+def test_loop_integral_scales_with_the_occupation():
+    """The matter cut is INT dk f(k)..., so it must track the particle's own eta; the normalized
+    E_q[.] the integrators return carries none of that scale on its own."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    particle = _boson(1.0)
+    particle.prepare(torch.zeros(1, 0))
+    Pabs, P0 = torch.tensor([[2.0]]), torch.tensor([[3.0]])
+    base, _ = master_cut1_signed(particle, particle, Pabs, P0)
+    eta0 = float(particle.get_eta_density().reshape(-1)[0])
+
+    particle.apply_eta_log_shift(math.log(2.0))  # doubles eta at fixed mixture shape
+    particle.prepare(torch.zeros(1, 0))
+    scaled, _ = master_cut1_signed(particle, particle, Pabs, P0)
+    assert float(particle.get_eta_density().reshape(-1)[0]) == pytest.approx(2 * eta0)
+    assert float(scaled.reshape(-1)[0]) == pytest.approx(2 * float(base.reshape(-1)[0]), rel=1e-6)
 
 
 def test_massless_boson_B0_branch_finite(Ns=3, N=5):
@@ -139,7 +189,7 @@ def test_massless_boson_B0_branch_finite(Ns=3, N=5):
     p = _fake_p(particles, Ns, N)
     mu2 = particles[0].temperature ** 2
 
-    amp, _ = get_amp_NLO(
+    amp = get_amp_NLO(
         p, "self", couplings, particles, 0, 0, mu2, {"strategy": "laggauss", "num_quad": 32}
     )
     assert amp.shape == (Ns, N)

@@ -1,5 +1,6 @@
 # Trainable EquilibriumParticle: (T, mu) as free params via direct nn.Parameter (num_rho=0), driven by
-# the same natgrad optimizer/ODEStepper and pins as LearnedParticle. Used by the *_equi experiment configs.
+# the same natgrad optimizer/ODEStepper and pins as LearnedParticle. Used by the *_equi experiment
+# configs only, none of which any scan, driver or test composes.
 defaults:
  - equiparticle
 

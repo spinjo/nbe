@@ -1,8 +1,9 @@
 """Integrator schemes: target assembly + embedded error (BDF2 and the solution-history CrankNicolson)."""
 
+import pytest
 import torch
 
-from beans.ode import BDF2, CrankNicolson, ImplicitEuler
+from beans.ode import BDF2, CrankNicolson, ImplicitEuler, SchemeInputs
 from beans.ode.schemes import _bdf2_target
 
 from .conftest import Step
@@ -23,7 +24,7 @@ def _coeffs(r1, r2):
 def test_implicit_euler_target_exact():
     g_minus = torch.tensor([0.5, 1.0, 2.0])
     live = _step([0.1, -0.2, 0.3], [0.01, 0.02, 0.03])
-    g_target, std, err = ImplicitEuler().build(g_minus, live, dlogx=0.25)
+    g_target, std, err, _ = ImplicitEuler().build(SchemeInputs(g_minus, live, dlogx=0.25))
     torch.testing.assert_close(g_target, g_minus + 0.25 * live.step_term, rtol=0, atol=0)
     torch.testing.assert_close(std, 0.25 * live.std, rtol=0, atol=0)
     assert err is None
@@ -33,7 +34,7 @@ def test_bdf2_self_starts_as_euler():
     # no g_{n-1} yet -> falls back to an implicit-Euler step (1st order), no error estimate
     g_minus = torch.tensor([0.5, 1.0])
     live = _step([0.1, -0.2], [0.01, 0.02])
-    g_target, std, err = BDF2().build(g_minus, live, dlogx=0.2)
+    g_target, std, err, _ = BDF2().build(SchemeInputs(g_minus, live, dlogx=0.2))
     torch.testing.assert_close(g_target, g_minus + 0.2 * live.step_term)
     torch.testing.assert_close(std, 0.2 * live.std)
     assert err is None
@@ -46,7 +47,9 @@ def test_bdf2_constant_step():
     g_minus2 = torch.tensor([0.4, 0.9])
     live = _step([0.1, -0.2], [0.01, 0.02])
     h = 0.3
-    g_target, std, err = BDF2().build(g_minus, live, dlogx=h, g_minus2=g_minus2, dlogx_prev=h)
+    g_target, std, err, _ = BDF2().build(
+        SchemeInputs(g_minus, live, dlogx=h, g_minus2=g_minus2, dlogx_prev=h)
+    )
     expected = (4 / 3) * g_minus - (1 / 3) * g_minus2 + (2 / 3) * h * live.step_term
     torch.testing.assert_close(g_target, expected)
     torch.testing.assert_close(std, (2 / 3) * h * live.std)  # err std == target std
@@ -67,7 +70,9 @@ def test_bdf2_variable_step():
     b = -(w**2) / (1 + 2 * w)
     c = (1 + w) / (1 + 2 * w)
     assert abs((a + b) - 1.0) < 1e-12
-    g_target, std, err = BDF2().build(g_minus, live, dlogx=h, g_minus2=g_minus2, dlogx_prev=h_prev)
+    g_target, std, err, _ = BDF2().build(
+        SchemeInputs(g_minus, live, dlogx=h, g_minus2=g_minus2, dlogx_prev=h_prev)
+    )
     torch.testing.assert_close(g_target, a * g_minus + b * g_minus2 + c * h * live.step_term)
     torch.testing.assert_close(std, c * h * live.std)
     torch.testing.assert_close(err, g_target - (g_minus + w * (g_minus - g_minus2)))
@@ -77,7 +82,7 @@ def test_crank_nicolson_self_starts_as_euler():
     # rung 1: no g_{n-1} yet -> falls back to an implicit-Euler step, no error estimate
     g_minus = torch.tensor([0.5])
     live = _step([0.1], [0.01])
-    g_target, std, err = CrankNicolson().build(g_minus, live, dlogx=0.2)
+    g_target, std, err, _ = CrankNicolson().build(SchemeInputs(g_minus, live, dlogx=0.2))
     torch.testing.assert_close(g_target, g_minus + 0.2 * live.step_term)
     assert err is None
 
@@ -89,8 +94,10 @@ def test_crank_nicolson_second_rung_matches_bdf2():
     g_minus2 = torch.tensor([0.4, 0.9])
     live = _step([0.1, -0.2], [0.01, 0.02])
     h, h_prev = 0.3, 0.2
-    cn = CrankNicolson().build(g_minus, live, dlogx=h, g_minus2=g_minus2, dlogx_prev=h_prev)
-    bdf2 = BDF2().build(g_minus, live, dlogx=h, g_minus2=g_minus2, dlogx_prev=h_prev)
+    cn = CrankNicolson().build(
+        SchemeInputs(g_minus, live, dlogx=h, g_minus2=g_minus2, dlogx_prev=h_prev)
+    )
+    bdf2 = BDF2().build(SchemeInputs(g_minus, live, dlogx=h, g_minus2=g_minus2, dlogx_prev=h_prev))
     direct = _bdf2_target(g_minus, g_minus2, live, h, h_prev, None, None)
     for a, b, c in zip(cn, bdf2, direct, strict=True):
         if a is None:
@@ -112,8 +119,16 @@ def test_crank_nicolson_constant_step_coefficients():
     torch.testing.assert_close(torch.tensor([cA, cB, cC]), torch.tensor([1.5, -2.0, 0.5]))
     assert abs(cA + cB + cC) < 1e-12
     assert abs((1.0 + 0.5 * (cA + cB + cC)) - 1.0) < 1e-12  # history weight sums to 1
-    g_target, std, err = CrankNicolson().build(
-        g_minus, live, dlogx=h, g_minus2=g_minus2, dlogx_prev=h, g_minus3=g_minus3, dlogx_prev2=h
+    g_target, std, err, _ = CrankNicolson().build(
+        SchemeInputs(
+            g_minus,
+            live,
+            dlogx=h,
+            g_minus2=g_minus2,
+            dlogx_prev=h,
+            g_minus3=g_minus3,
+            dlogx_prev2=h,
+        )
     )
     hist = g_minus + 0.5 * (cA * g_minus + cB * g_minus2 + cC * g_minus3)
     expected = hist + 0.5 * h * live.step_term
@@ -160,14 +175,16 @@ def test_crank_nicolson_exact_on_quadratics():
             torch.tensor([g(t2)]),
         )
         live = _step([gp(t3)], [0.0])  # exact derivative, zero noise
-        g_target, _, _ = CrankNicolson().build(
-            g_minus,
-            live,
-            dlogx=h,
-            g_minus2=g_minus2,
-            dlogx_prev=h1,
-            g_minus3=g_minus3,
-            dlogx_prev2=h2,
+        g_target, _, _, _ = CrankNicolson().build(
+            SchemeInputs(
+                g_minus,
+                live,
+                dlogx=h,
+                g_minus2=g_minus2,
+                dlogx_prev=h1,
+                g_minus3=g_minus3,
+                dlogx_prev2=h2,
+            )
         )
         torch.testing.assert_close(g_target, torch.tensor([g(t3)]), rtol=0, atol=1e-9)
 
@@ -186,14 +203,16 @@ def test_crank_nicolson_not_exact_on_cubics():
         t0 = 1.0  # offset away from the origin so the cubic curvature is generic
         t1, t2, t3 = t0 + h, t0 + 2 * h, t0 + 3 * h
         live = _step([gp(t3)], [0.0])
-        g_target, _, _ = CrankNicolson().build(
-            torch.tensor([g(t2)]),
-            live,
-            dlogx=h,
-            g_minus2=torch.tensor([g(t1)]),
-            dlogx_prev=h,
-            g_minus3=torch.tensor([g(t0)]),
-            dlogx_prev2=h,
+        g_target, _, _, _ = CrankNicolson().build(
+            SchemeInputs(
+                torch.tensor([g(t2)]),
+                live,
+                dlogx=h,
+                g_minus2=torch.tensor([g(t1)]),
+                dlogx_prev=h,
+                g_minus3=torch.tensor([g(t0)]),
+                dlogx_prev2=h,
+            )
         )
         return float(g_target[0] - g(t3))
 
@@ -201,3 +220,32 @@ def test_crank_nicolson_not_exact_on_cubics():
     assert abs(d1) > 1e-8  # a real, non-vanishing defect
     ratio = d1 / d2
     assert 6.0 < ratio < 10.0  # ~2^3 = 8 for an order-3 local truncation (order-2 method)
+
+
+@pytest.mark.parametrize("scheme", [BDF2(), CrankNicolson()])
+def test_err_std_is_the_damped_noise_scale(scheme):
+    """`err` rides on the Patankar-damped g_target, so its own MC fluctuation is damped by the same
+    1/(1+c*h*kappa). `std` stays plain (the chi2 / solve-loss gates are calibrated against it), so the
+    two must differ by exactly that factor -- otherwise the accuracy gate's noise term overstates
+    err's noise by orders of magnitude wherever the damping is strong."""
+    torch.set_default_dtype(torch.float64)
+    Ns, h = 6, 0.05
+    g = torch.linspace(1.0, 2.0, Ns)
+    kappa = torch.full((Ns,), 1e4)  # deep in the stiff regime, where the two scales diverge most
+    live = Step(
+        step_term=torch.full((Ns,), 0.3),
+        std=torch.full((Ns,), 0.02),
+        c_over_h=torch.full((Ns,), 0.3),
+    )
+    kw = dict(g_minus2=0.9 * g, dlogx_prev=h, g_minus3=0.8 * g, dlogx_prev2=h)
+
+    _, std_p, _, errstd_p = scheme.build(SchemeInputs(g, live, dlogx=h, **kw))
+    _, std_k, _, errstd_k = scheme.build(
+        SchemeInputs(g, live, dlogx=h, kappa=kappa, g_live=g, **kw)
+    )
+
+    torch.testing.assert_close(std_k, std_p, rtol=0, atol=0)  # std is untouched by the damping
+    torch.testing.assert_close(errstd_p, std_p, rtol=0, atol=0)  # plain path: the two coincide
+    ratio = (std_k / errstd_k).reshape(-1)
+    assert (ratio > 100).all()  # h*kappa = 500 here, so the damping is a large factor
+    torch.testing.assert_close(ratio, ratio[0].expand_as(ratio))  # one common denominator

@@ -12,4 +12,4 @@ lr: 3e-4              # fixed SGD step; the gradient has no natural scale, so th
 natgrad:
  step_control: none  # no line_search / norm_constraint: a plain fixed-step descent baseline
  solver:
-  name: gradient     # rcond/diag_shift/k accepted for ctor uniformity but IGNORED by GradientSolver
+  name: gradient     # rcond/diag_shift accepted for ctor uniformity but IGNORED by GradientSolver

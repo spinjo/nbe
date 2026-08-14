@@ -1,30 +1,52 @@
 """Integrator schemes for the x-evolution ODE dg/dlogx = s (g = y^2*f, s = y^2*(C/H)).
 
 build(g_minus, live, *, dlogx, ...) -> (g_target, std, err | None), each (Ns,).
-live = CollisionStepTerm at the live iterate (s_{n+1}). Multistep schemes (BDF2, CrankNicolson) take
-the previous COMMITTED solution snapshots g_minus2 = g_n, g_minus3 = g_{n-1} -- frozen fitted
-networks, evaluated at the live step's freshly resampled y (no old-time collision evaluation, no
-interpolation) -- plus the step sizes dlogx_prev, dlogx_prev2 that produced them. Missing history
-(start of the march, or a species with too few committed steps) self-starts one rung lower.
+live = CollisionStepTerm at the live iterate. The committed solution snapshots are g_minus = g_n,
+g_minus2 = g_{n-1}, g_minus3 = g_{n-2} -- frozen fitted networks, evaluated at the live step's
+freshly resampled y (no old-time collision evaluation, no interpolation) -- plus the step sizes
+dlogx_prev, dlogx_prev2 that produced them. BDF2 consumes g_minus2; only CrankNicolson reaches
+g_minus3. Missing history at the start of the march self-starts one rung lower.
 
 Semi-implicit (Patankar): if `kappa` (relaxation rate -d(s)/d(g) >= 0) and `g_live` are given,
 the implicit target becomes g_target = [history + c*h*(s_live + kappa*g_live)] / (1 + c*h*kappa);
 same fixed point as the plain scheme. `kappa=None` = plain. A COUPLED SECTOR passes kappa as a
 (Ns, m, m) relaxation MATRIX K over its m stacked species (g is then (Ns, m)); the division becomes
-one batched linear solve and nothing else changes. Only the L-stable schemes carry that branch.
+one batched linear solve and nothing else changes. Only the L-stable schemes carry that branch, and
+no live caller uses it yet.
 
-No production path currently passes a matrix kappa -- the neutrino-mixing sector that motivated it
-is parked (see experiments/neff/mixing_march.py). The branch is kept because it is inert for a
-scalar kappa (byte-identical fast path), independently tested, and the entry point the full mixing
-approach needs back. Its `l_stable` companion below is what refuses CrankNicolson for a sector.
+build returns (g_target, std, err, err_std). `std` is the PLAIN scheme std, the undamped collision
+noise; `err_std` is the target's own MC fluctuation after the Patankar denominator, i.e.
+std/(1+c*h*kappa) (equal to std on the plain path, propagated as a norm on the matrix branch --
+see _relax_noise). Every gate that compares a residual against g_target -- the accuracy norm, the
+chi2 accept, the fres/divergence signal -- uses err_std."""
 
-std is always the PLAIN scheme std (never divided by the Patankar denominator): downstream gates
-(chi2, solve-loss, PI) are calibrated against the plain noise scale, the noise damping lives in
-g_target only. err (the embedded local-error estimate) is g_target minus a noise-free predictor, so
-it inherits the Patankar damping through g_target -- intentional, keeps err/std comparable across
-schemes."""
+from collections import namedtuple
+from dataclasses import dataclass
 
 import torch
+
+# One species' frozen previous solution, the multistep history carry (BDF2, CrankNicolson).
+# params: theta-dependent; consts: theta-independent.
+FrozenSolution = namedtuple("FrozenSolution", ["params", "consts"])
+
+
+@dataclass(frozen=True)
+class SchemeInputs:
+    """One step's inputs for IntegratorScheme.build; every scheme reads the subset it needs.
+
+    g_minus/dlogx are the current step; g_minus2/g_minus3 (+ their step sizes) are the committed
+    history a multistep scheme differences; kappa/g_live arm the semi-implicit (Patankar) rearrangement.
+    """
+
+    g_minus: torch.Tensor
+    live: object  # CollisionStepTerm at the live iterate
+    dlogx: float
+    g_minus2: torch.Tensor | None = None
+    dlogx_prev: float | None = None
+    g_minus3: torch.Tensor | None = None
+    dlogx_prev2: float | None = None
+    kappa: torch.Tensor | None = None
+    g_live: torch.Tensor | None = None
 
 
 def _relax_apply(kappa, g):
@@ -32,6 +54,18 @@ def _relax_apply(kappa, g):
     if kappa.ndim < 3:
         return kappa * g
     return (kappa @ g.unsqueeze(-1)).squeeze(-1)
+
+
+def _relax_noise(kappa, std, coef):
+    # The TARGET's noise scale under the same rearrangement. A std is a norm, not a signed vector:
+    # with A = (1 + coef*K)^-1 the target's variance is (A**2) @ std**2. Identical to _relax_solve
+    # for a scalar (or diagonal, non-negative) kappa; a K with a rotational part would otherwise
+    # hand back NEGATIVE entries, which _error_norm folds into its tolerance band.
+    if kappa.ndim < 3:
+        return std / (1.0 + coef * kappa)
+    eye = torch.eye(kappa.shape[-1], dtype=kappa.dtype, device=kappa.device)
+    a = torch.linalg.inv(eye + coef * kappa)
+    return ((a**2) @ (std**2).unsqueeze(-1)).squeeze(-1).sqrt()
 
 
 def _relax_solve(kappa, rhs, coef):
@@ -47,10 +81,11 @@ def _relax_solve(kappa, rhs, coef):
 def _implicit_euler_target(g_minus, live, dlogx, kappa, g_live):
     """g_{n+1} = g_n + h*s_{n+1}, with the optional Patankar rearrangement (see module docstring).
     Shared by ImplicitEuler and the first self-start rung of BDF2/CrankNicolson."""
+    std = dlogx * live.std
     if kappa is not None and g_live is not None:
         rhs = g_minus + dlogx * (live.step_term + _relax_apply(kappa, g_live))
-        return _relax_solve(kappa, rhs, dlogx), dlogx * live.std, None
-    return g_minus + dlogx * live.step_term, dlogx * live.std, None
+        return _relax_solve(kappa, rhs, dlogx), std, None, _relax_noise(kappa, std, dlogx)
+    return g_minus + dlogx * live.step_term, std, None, std
 
 
 def _bdf2_target(g_minus, g_minus2, live, dlogx, dlogx_prev, kappa, g_live):
@@ -62,64 +97,50 @@ def _bdf2_target(g_minus, g_minus2, live, dlogx, dlogx_prev, kappa, g_live):
     b = -(w**2) / (1.0 + 2.0 * w)
     c = (1.0 + w) / (1.0 + 2.0 * w)
     g_pred = g_minus + w * (g_minus - g_minus2)  # noise-free linear extrapolation
-    std = (
-        c * dlogx * live.std
-    )  # only the live collision term is noisy; PLAIN (see module docstring)
+    std = c * dlogx * live.std  # only the live collision term is noisy
     if kappa is not None and g_live is not None:
         rhs = (
             a * g_minus + b * g_minus2 + c * dlogx * (live.step_term + _relax_apply(kappa, g_live))
         )
         g_target = _relax_solve(kappa, rhs, c * dlogx)
-        return g_target, std, g_target - g_pred
+        # err rides on the damped g_target, so its noise is damped by the same denominator
+        return g_target, std, g_target - g_pred, _relax_noise(kappa, std, c * dlogx)
     g_target = a * g_minus + b * g_minus2 + c * dlogx * live.step_term
-    err = g_target - g_pred  # Milne local-error estimate; std == target std
-    return g_target, std, err
+    err = g_target - g_pred  # 2nd-order corrector differenced against a 1st-order extrapolation
+    return g_target, std, err, std
 
 
 class IntegratorScheme:
     # L-stable: |R(z)| -> 0 as Re(z) -> -inf, AND |R(i w)| < 1 on the imaginary axis. A coupled
     # sector whose relaxation matrix ROTATES needs this -- see CrankNicolson's docstring.
     l_stable = True
-    needs_prev_solution = False  # whether the stepper must supply the previous solution g_{n-1}
     n_prev_solutions = 0  # how many committed snapshots (g_{n-1}, g_{n-2}, ...) the scheme consumes
-    has_embedded_error = False  # whether build() returns a non-None embedded error (enables pi)
+
+    @property
+    def needs_prev_solution(self):
+        return self.n_prev_solutions > 0
+
+    # whether build() returns a non-None embedded error (enables pi) ONCE the history rungs are
+    # filled: a multistep scheme self-starts on a lower rung whose err is None, and run_step
+    # then skips the accuracy gate for those opening steps.
+    has_embedded_error = False
     order = 1
 
-    def build(
-        self,
-        g_minus,
-        live,
-        *,
-        dlogx,
-        g_minus2=None,
-        dlogx_prev=None,
-        g_minus3=None,
-        dlogx_prev2=None,
-        kappa=None,
-        g_live=None,
-    ):
+    # order of the EMBEDDED ERROR estimate (err ~ h^(error_order+1)), which is what the PI
+    # controller's exponent needs -- NOT `order`, the advancing scheme's own order.
+    error_order = 1
+
+    def build(self, inp: SchemeInputs):
+        """(g_target, std, err | None, err_std) for one step, each (Ns,). err is None for 1st-order
+        schemes; err_std is the noise scale of err (damped on the Patankar path, else == std)."""
         raise NotImplementedError
 
 
 class ImplicitEuler(IntegratorScheme):
     """g_{n+1} = g_n + h*s_{n+1}; first-order, L-stable. The live term is the only collision."""
 
-    order = 1
-
-    def build(
-        self,
-        g_minus,
-        live,
-        *,
-        dlogx,
-        g_minus2=None,
-        dlogx_prev=None,
-        g_minus3=None,
-        dlogx_prev2=None,
-        kappa=None,
-        g_live=None,
-    ):
-        return _implicit_euler_target(g_minus, live, dlogx, kappa, g_live)
+    def build(self, inp: SchemeInputs):
+        return _implicit_euler_target(inp.g_minus, inp.live, inp.dlogx, inp.kappa, inp.g_live)
 
 
 class CrankNicolson(IntegratorScheme):
@@ -143,24 +164,15 @@ class CrankNicolson(IntegratorScheme):
     coupled sector's rotating K."""
 
     l_stable = False
-    needs_prev_solution = True
     n_prev_solutions = 2
     has_embedded_error = True
     order = 2
 
-    def build(
-        self,
-        g_minus,
-        live,
-        *,
-        dlogx,
-        g_minus2=None,
-        dlogx_prev=None,
-        g_minus3=None,
-        dlogx_prev2=None,
-        kappa=None,
-        g_live=None,
-    ):
+    def build(self, inp: SchemeInputs):
+        g_minus, live, dlogx = inp.g_minus, inp.live, inp.dlogx
+        g_minus2, dlogx_prev = inp.g_minus2, inp.dlogx_prev
+        g_minus3, dlogx_prev2 = inp.g_minus3, inp.dlogx_prev2
+        kappa, g_live = inp.kappa, inp.g_live
         if g_minus2 is None or dlogx_prev is None:  # rung 1: no g_{n-1} yet -> implicit Euler
             return _implicit_euler_target(g_minus, live, dlogx, kappa, g_live)
         if g_minus3 is None or dlogx_prev2 is None:  # rung 2: no g_{n-2} yet -> BDF2
@@ -171,22 +183,23 @@ class CrankNicolson(IntegratorScheme):
         cB = -r1 * (r2 + 1.0)
         cC = r1 * r2**2 / (r2 + 1.0)
         half = 0.5 * dlogx
-        # cA/cB/cC are dimensionless (already carry the h*stilde normalization) -- 0.5*, not half*
+        # cA/cB/cC are dimensionless: they already carry the h*stilde normalization
         hist = g_minus + 0.5 * (cA * g_minus + cB * g_minus2 + cC * g_minus3)
-        std = half * live.std  # only the live collision term is noisy; PLAIN (see module docstring)
+        std = half * live.std  # only the live collision term is noisy
         g_pred = g_minus + r1 * (g_minus - g_minus2)  # noise-free linear predictor, as BDF2
         if kappa is not None and g_live is not None:
             assert kappa.ndim < 3, (
                 "CrankNicolson has no matrix-relaxation branch: |R(i w)| = 1 leaves a rotating "
                 "sector's committed states ringing undamped, so a coupled sector pins the scheme "
-                "to the L-stable BDF2 (NEFF_MIXING_PLAN.md §4.1)"
+                "to the L-stable BDF2"
             )
-            denom = 1.0 + half * kappa  # own-f term is (h/2)*s_{n+1}; rearrange only that stage's f
-            g_target = (hist + half * (live.step_term + kappa * g_live)) / denom
-            return g_target, std, g_target - g_pred
+            # own-f term is (h/2)*s_{n+1}, so only that stage's f is rearranged
+            rhs = hist + half * (live.step_term + _relax_apply(kappa, g_live))
+            g_target = _relax_solve(kappa, rhs, half)
+            return g_target, std, g_target - g_pred, _relax_noise(kappa, std, half)
         g_target = hist + half * live.step_term
         err = g_target - g_pred
-        return g_target, std, err
+        return g_target, std, err, std
 
 
 class BDF2(IntegratorScheme):
@@ -199,24 +212,15 @@ class BDF2(IntegratorScheme):
     Embedded error vs the noise-free predictor g_pred = g_n + w*(g_n - g_{n-1}): err = g_target - g_pred,
     std == target std exactly. Zero-stability needs w < 1+sqrt(2); PI's rho_grow<=1.5 guarantees it."""
 
-    needs_prev_solution = True
     n_prev_solutions = 1
     has_embedded_error = True
     order = 2
 
-    def build(
-        self,
-        g_minus,
-        live,
-        *,
-        dlogx,
-        g_minus2=None,
-        dlogx_prev=None,
-        g_minus3=None,
-        dlogx_prev2=None,
-        kappa=None,
-        g_live=None,
-    ):
-        if g_minus2 is None or dlogx_prev is None:  # self-start: no g_{n-1} yet -> implicit Euler
-            return _implicit_euler_target(g_minus, live, dlogx, kappa, g_live)
-        return _bdf2_target(g_minus, g_minus2, live, dlogx, dlogx_prev, kappa, g_live)
+    def build(self, inp: SchemeInputs):
+        if (
+            inp.g_minus2 is None or inp.dlogx_prev is None
+        ):  # self-start: no g_{n-1} -> implicit Euler
+            return _implicit_euler_target(inp.g_minus, inp.live, inp.dlogx, inp.kappa, inp.g_live)
+        return _bdf2_target(
+            inp.g_minus, inp.g_minus2, inp.live, inp.dlogx, inp.dlogx_prev, inp.kappa, inp.g_live
+        )

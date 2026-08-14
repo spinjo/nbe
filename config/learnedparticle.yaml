@@ -6,7 +6,7 @@ pauli_oversample: 2
 
 generator_kwargs:
  n_dist: 50
- num_quad: 16   # moment quadrature nodes (get_number_density/get_Fdeg), class default; matches nl=64 to
+ num_quad: 16   # moment quadrature nodes (get_number_density/get_energy_density), class default; matches nl=64 to
                     # ~5e-4 at a quarter the memory (Ns*n_dist^2*num_quad is the batchsize memory wall).
  quadrature: adaptive  # laggauss | hermgauss | adaptive (default; mass/T vs mT_crit=0.1 -> massless
                     # species like the neutrino collapse to laguerre at 1x, no per-element compute-both)

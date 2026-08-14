@@ -95,10 +95,102 @@ def test_collision_npz_dir_off_by_default_on_for_the_paper_config():
 def test_march_npz_dir_off_by_default_in_every_neff_config():
     """The march export is opt-in (a scan of 40 arms must not overwrite one paper npz 40 times);
     the stem is shared, so the caller separates arms by directory or by overriding the name."""
-    for name in ("neff", "neff_runB", "neff_runC", "neff_emonly", "neff_mixing"):
+    for name in (
+        "neff",
+        "neff_runB",
+        "neff_runC",
+        "neff_runC_fd",
+        "neff_emonly",
+        "neff_mixing",
+        "neff_iia",
+        "neff_iia_emonly",
+        "neff_iia_rho",
+        "neff_iia_rho_emonly",
+        "neff_iia_rho2d",
+    ):
         cfg = _compose(name)
         assert cfg.evaluation.march_npz_dir is None, name
         assert cfg.evaluation.march_npz_name == "neff_evolution", name
+
+
+def test_neutrino_fd_is_declared_in_every_neff_config():
+    """The FD cross-check has to be reachable as a plain CLI override from any neff-family config --
+    hydra's struct mode rejects an override of a key that only neff_runC_fd.yaml introduces, so the
+    key is declared (false) in the base and the arm dies at config parse without it."""
+    for name in ("neff", "neff_runC", "neff_emonly", "neff_iia", "neff_iia_emonly"):
+        cfg = _compose(name)
+        assert cfg.model.neutrino_fd is False, name
+        # the richer (T, mu) ansatz is the default arm; false is the one-parameter T-only form
+        assert cfg.model.neutrino_fd_mu is True, name
+    assert _compose("neff_runC_fd").model.neutrino_fd is True
+
+
+def test_neff_iia_config_wires_the_bsm_species_to_the_em_node():
+    """model.bsm is the whole config surface of scenario iia: the experiment turns it into the two
+    equilibrium species on the EM node. The masses are physical (MeV), the A' mass is derived, and
+    `enabled: false` must leave a plain SM Run C behind."""
+    cfg = _compose("neff_iia")
+    b = cfg.model.bsm
+    assert bool(b.enabled) and float(b.m_phi) > 0
+    assert 2.0 <= float(b.r) <= 2.7  # 2 m_phi < m_A' <= 2.7 m_phi (their eq. 5)
+    assert (int(b.phi_dofs), int(b.ap_dofs)) == (2, 3)  # complex scalar, massive vector
+    # the paper's SM reference is the QED-inclusive 3.044, so the scan carries the QED EoS
+    assert cfg.model.background.qed_order == 3
+    assert not cfg.em_closure.enabled  # its rho_EM0 baseline does not know about the BSM species
+    # the first march step is committed with NO error estimate, and with BSM species x0 can already be
+    # inside the phi/A' annihilation: 0.2 costs -3.4e-3 in N_eff at m_phi=30, 0.02 costs +4e-5
+    assert cfg.evolution.dlogx <= 0.02 < _compose("neff_runC").evolution.dlogx
+    # the neutrino sector is untouched: same species, same processes as Run C
+    runc = _compose("neff_runC")
+    assert cfg.model.processes == runc.model.processes
+    assert len(cfg.particles.modules) == len(runc.particles.modules)
+    # Run A variant marches the EM sector alone on a dense fixed grid
+    emonly = _compose("neff_iia_emonly")
+    assert emonly.model.background.em_only and not emonly.model.background.coupling
+    assert emonly.model.bsm.m_phi == b.m_phi and emonly.evolution.step_control == "fixed"
+    # the per-point config must stay unconditional: one control point, no rho channel anywhere
+    assert b.log_mass_width == 0.0
+    assert cfg.evaluation.num_masses == 1
+    assert all(mod.num_rho == 0 for mod in cfg.particles.modules)
+
+
+def test_neff_iia_rho_config_carries_the_conditional_companions():
+    """log_mass_width is the on/off knob for the amortized march; the settings that make a
+    rho-conditional fit work (the resolved moment pins, the Ns-space solver, an odd control grid
+    that doubles as the discrete rho support) have to come with it or the run is silently
+    prior-averaged."""
+    cfg = _compose("neff_iia_rho")
+    assert cfg.model.bsm.log_mass_width > 0.0
+    assert cfg.evaluation.num_masses > 1 and cfg.evaluation.num_masses % 2 == 1
+    assert cfg.training.moment_rho_order > 1  # a single-point pin would pin the prior AVERAGE
+    assert cfg.training.natgrad.solver.name == "gram"  # MLP heads: Np >> Ns
+    # the mass prior spans [1, 30] MeV around its geometric centre
+    m, w = float(cfg.model.bsm.m_phi), float(cfg.model.bsm.log_mass_width)
+    assert m * 10.0**-w == pytest.approx(1.0, rel=1e-3)
+    assert m * 10.0**w == pytest.approx(30.0, rel=1e-3)
+    # the blind first step stays small: under conditioning it must suit the HEAVIEST mass in the prior
+    assert cfg.evolution.dlogx <= 0.02
+    emonly = _compose("neff_iia_rho_emonly")
+    assert emonly.model.background.em_only and emonly.model.bsm.log_mass_width == w
+    # the r axis is opt-in: 1-D configs must stay fixed-r (comparable to every existing arm)
+    assert cfg.model.bsm.r_bounds is None and cfg.evaluation.num_r == 1
+
+
+def test_neff_iia_rho2d_config_carries_the_r_axis_companions():
+    """r_bounds is the on/off knob for the joint (m_phi, r) march; the moment orders must become a
+    2-list (an int on a 2-column rho refuses in the stepper) and the eval grid gains its r points."""
+    cfg = _compose("neff_iia_rho2d")
+    b = cfg.model.bsm
+    assert b.r_bounds is not None and b.log_mass_width > 0.0
+    lo, hi = (float(v) for v in b.r_bounds)
+    assert 2.0 <= lo < hi <= 2.7  # the paper's viable band (their eq. 5)
+    assert cfg.evaluation.num_r >= 3  # both anchors plus the centre are eval points
+    orders = [int(k) for k in cfg.training.moment_rho_order]
+    assert len(orders) == 2 and orders[0] > 1 and orders[1] >= 1
+    # everything else rides on neff_iia_rho unchanged
+    rho1d = _compose("neff_iia_rho")
+    assert cfg.evaluation.num_masses == rho1d.evaluation.num_masses
+    assert cfg.training.natgrad.solver.name == "gram"
 
 
 def test_coupling_prior_off_by_default_and_wired_in_the_rho_configs():

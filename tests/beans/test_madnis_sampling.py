@@ -9,7 +9,9 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 
+import beans.bath as bath_mod
 from beans.bath import Bath, CollisionTerm
+from beans.natgrad.flow_condition import FlowCondition, automatic_names, forced_conditions
 from beans.particle import EquilibriumParticle, LearnedParticle
 
 UNIT_MAPS = ["exp", "scaled_exp", "weibull"]
@@ -23,15 +25,26 @@ MADNIS_CFG = OmegaConf.create(
         subnet_hidden_dim=16,
         subnet_layers=2,
         loss="variance",
-        cache_sample=False,
         training=dict(
             mode=None,
             lr=1e-3,
             train_samples=512,
             init_seed=None,
+            march_updates=True,
             line_search=True,
-            max_backtracks=30,
-            solver=dict(name="gram", diag_shift=1e-5, rcond=None),
+            max_backtracks=5,
+            holdout_frac=0.25,
+            accept_margin_sem=1.0,
+            trust_region_c=1e-2,
+            lm=dict(
+                enabled=True,
+                raise_factor=10.0,
+                decay_factor=2.0,
+                diag_shift_min=1e-8,
+                diag_shift_max=1e-1,
+                max_retries=2,
+            ),
+            solver=dict(name="gram", diag_shift=1e-5, rcond=None, k=None, power_iterations=2),
         ),
     )
 )
@@ -63,7 +76,7 @@ class _MadnisMockBath(Bath):
     def __init__(
         self, particles, idxs_in=(0, 0), idxs_out=(0, 0), madnis=None, cls=_PosLambdaCollision
     ):
-        super().__init__(particles, mP=1e10, mass0=1.0, use_gpu=False, madnis=madnis)
+        super().__init__(particles, mP=1e10, mass0=1.0, madnis=madnis)
         procs = [cls(idxs_in=idxs_in, idxs_out=idxs_out, particles=particles)]
         self.process_list = procs
         self.process_list_by_particle = {0: procs}
@@ -134,13 +147,18 @@ def test_transform_clamps_extremes(unit_map):
     assert torch.isfinite(y_back).all() and torch.isfinite(ld_from).all()
 
 
-def test_dynamic_map_params_track_energy_shift():
-    # apply_energy_shift changes E[z] -> scaled_exp's b = 1/E[z] must track it
+def test_dynamic_map_params_track_a_mixture_tilt():
+    # a rate-channel tilt changes E[z] -> scaled_exp's b = 1/E[z] must track it
     torch.set_default_dtype(torch.float64)
     p = _learned_particle(mass=0.0, is_boson=True, unit_map="scaled_exp")
     p.prepare(torch.zeros(4, 0))
     (b_before,) = p._unit_map_params
-    p.apply_energy_shift(0.5)  # cools -> shrinks E[z] -> raises b=1/E[z]
+    gen = p.generator.generator
+    with torch.no_grad():  # raise every rate -> shrinks E[z] -> raises b=1/E[z]
+        gp = p.net.generator_params
+        raw = gp.reshape(*gp.shape[:-1], gen.n_dist, gen.CHANNELS).clone()
+        raw[..., 1] += 0.5
+        gp.copy_(raw.reshape(gp.shape))
     p.prepare(torch.zeros(4, 0))
     (b_after,) = p._unit_map_params
     assert (b_after > b_before).all()
@@ -219,6 +237,91 @@ def test_unbiased_2to3():
     _unbiased((0, 0), (0, 0, 0))  # number-changing channel
 
 
+def test_unbiased_unconditional_flow():
+    """The estimator invariant does not depend on the condition set: same check with the flow forced
+    unconditional (the pre-conditioning proposal family)."""
+    with forced_conditions([]):
+        _unbiased((0, 0), (0, 0))
+
+
+# --------------------------------------------------------------------------- gauge fixing
+
+
+def test_get_Lambda_is_rotation_invariant():
+    """The premise the gauge-fixed parametrization rests on (bath._FlowLayout): the integrand is a
+    function of |p| and invariants only, so rotating the WHOLE configuration changes nothing -- which
+    is what makes pinning the observed leg to +z a free choice. If a species ever reads momentum
+    COMPONENTS, this is the test that catches it."""
+    torch.set_default_dtype(torch.float64)
+    p = _learned_particle(mass=1.0)
+    p.prepare(torch.zeros(4, 0))
+    torch.manual_seed(0)
+    y1, _ = p.sample(1)
+    proc = _MadnisMockBath([p], (0, 0), (0, 0), cls=_ConstAmpCollision).process_list[0]
+    torch.manual_seed(3)
+    p_lab, _ = proc.sample_phase_space(16, y1=y1, for_training=False)
+
+    g = torch.Generator().manual_seed(7)
+    rot, _ = torch.linalg.qr(torch.randn(3, 3, generator=g, dtype=p_lab.dtype))
+    rot = rot * torch.linalg.det(rot).sign()  # proper rotation, no parity flip
+    turned = p_lab.clone()
+    turned[..., 1:] = p_lab[..., 1:] @ rot.T
+
+    for before, after in zip(proc.get_Lambda(p_lab), proc.get_Lambda(turned), strict=True):
+        if before is not None:
+            torch.testing.assert_close(before, after, rtol=1e-11, atol=1e-11)
+
+
+def test_flow_layout_drops_exactly_one_gauge_azimuth():
+    """The first free leg's azimuth is the residual rotation about the observed leg and carries no
+    integrand dependence, so it is drawn but never flowed; every other integration variable is."""
+    for idxs_in, idxs_out, dim in (
+        ((0, 0), (0, 0), 4),  # 2->2: was 5
+        ((0, 0), (0, 0, 0), 7),  # 2->3: was 8
+        ((0, 0, 0), (0, 0, 0), 10),  # 3->3: was 11
+    ):
+        proc = CollisionTerm(idxs_in=idxs_in, idxs_out=idxs_out, particles=[_learned_particle()])
+        lay = proc._flow_layout
+        assert proc._madnis_D == dim == lay.dim
+        assert lay.dphi[0] is None and all(c is not None for c in lay.dphi[1:])
+        used = [*lay.y, *lay.costheta, *(c for c in lay.dphi if c is not None)]
+        used += list(range(lay.randoms.start, lay.randoms.stop))
+        assert sorted(used) == list(range(dim))  # a partition: no column reused or skipped
+
+
+def test_the_gauge_azimuth_cannot_reach_the_integrand():
+    """Freezing the gauge azimuth at two different values, everything else identical, must leave the
+    estimator bit-identical -- with a NON-identity flow, so this also proves the column really is
+    excluded from the flow's input (an identity flow would pass either way)."""
+    torch.set_default_dtype(torch.float64)
+    real_angles = bath_mod.sample_spherical_angles
+    p = _learned_particle(mass=1.0)
+    p.prepare(torch.zeros(6, 0))
+    torch.manual_seed(0)
+    y1, _ = p.sample(1)
+    # ONE bath: madspace's own parameter init is unseeded, so two flows are never comparable
+    bath = _MadnisMockBath([p], (0, 0), (0, 0), madnis=MADNIS_CFG)
+    bath._ensure_madnis(y1.device)
+    g = torch.Generator().manual_seed(11)  # a flow that actually moves the cube
+    with torch.no_grad():
+        for t in bath.process_list[0]._flow_fwd.global_params.values():
+            t.add_(0.05 * torch.randn(t.shape, generator=g, dtype=t.dtype))
+
+    def step_term_at(phi_value):
+        def fixed_phi(shape, device=None, dtype=None):
+            phi, theta, prob = real_angles(shape, device, dtype)
+            return torch.full_like(phi, phi_value), theta, prob
+
+        bath_mod.sample_spherical_angles = fixed_phi
+        try:
+            torch.manual_seed(5)
+            return bath.get_collision_step_term(y1, 128).step_term
+        finally:
+            bath_mod.sample_spherical_angles = real_angles
+
+    torch.testing.assert_close(step_term_at(0.3), step_term_at(2.1), rtol=1e-12, atol=0)
+
+
 def test_equilibrium_stationary_with_flow():
     """Exact equilibrium => Lambda=0 for any proposal => step term ~ 0 even with the flow on."""
     torch.set_default_dtype(torch.float64)
@@ -236,21 +339,24 @@ def test_equilibrium_stationary_with_flow():
 
 
 def test_score_matches_log_q_sample():
+    """The stashed log_q_sub equals get_madnis_score at the stashed v_sub (the score identity)."""
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     p = _learned_particle(mass=1.0, is_boson=True)
+    train = OmegaConf.merge(MADNIS_CFG.training, {"mode": "natgrad", "lr": 1.0})
     bath = _MadnisMockBath(
-        [p], (0, 0), (0, 0, 0), madnis=OmegaConf.merge(MADNIS_CFG, {"cache_sample": True})
+        [p], (0, 0), (0, 0, 0), madnis=OmegaConf.merge(MADNIS_CFG, {"training": train})
     )
-    p.prepare(torch.zeros(6, 0))
+    p.prepare(torch.zeros(1, 0))  # shape[0]=1 broadcasts against the flat stash rows
     y1, _ = p.sample(1)
     proc = bath.process_list[0]
     bath._ensure_madnis(y1.device)
     with torch.no_grad():
-        _, _ = proc.sample_phase_space(128, y1)
-        cache = proc._madnis_cache
-        score = proc.get_madnis_score(cache["v"])
-    torch.testing.assert_close(score, cache["log_q_sample"], rtol=1e-9, atol=1e-9)
+        proc.sample_phase_space(128, y1)
+        stash = proc._train_stash
+        score = proc.get_madnis_score(stash.v, stash.cond)
+    assert stash.cond.shape == (stash.v.shape[0], 1)  # y1-conditioned by default
+    torch.testing.assert_close(score, stash.log_q, rtol=1e-9, atol=1e-9)
     assert torch.isfinite(score.exp()).all() and (score.exp() > 0).all()
 
 
@@ -271,15 +377,72 @@ def test_exp_unit_map_truncates_far_tail():
         assert (rel > 1e-3) if lossy else (rel < 1e-12), f"z={z}: rel={rel:.3e}"
 
 
-def test_cache_off_by_default():
+# --------------------------------------------------------------------------- conditioning
+
+
+def _cond_proc(rho):
+    """A madnis term whose particle is prepared at `rho` (the march's control points)."""
     torch.set_default_dtype(torch.float64)
-    torch.manual_seed(0)
     p = _learned_particle(mass=1.0, is_boson=True)
-    bath = _MadnisMockBath([p], madnis=MADNIS_CFG)
-    p.prepare(torch.zeros(6, 0))
-    y1, _ = p.sample(1)
-    bath.get_collision_step_term(y1, 64)
-    assert bath.process_list[0]._madnis_cache is None  # no O(Ns*N*D) stash unless cache_sample=true
+    p.prepare(rho)
+    bath = _MadnisMockBath([p], (0, 0), (0, 0), madnis=MADNIS_CFG)
+    bath._ensure_madnis(torch.device("cpu"))
+    return bath.process_list[0]
+
+
+def test_automatic_condition_set_follows_the_march():
+    """y1 always; rho only when the march carries control points -- no config knob either way."""
+    proc = _cond_proc(torch.zeros(4, 0))
+    assert automatic_names(proc) == ["y1"]
+    assert proc._flow_cond.dim == 1 and proc._flow_fwd is not None
+
+    rho_proc = _cond_proc(torch.zeros(4, 2))  # a 2-wide rho-conditional march
+    assert automatic_names(rho_proc) == ["y1", "rho"]
+    assert rho_proc._flow_cond.dim == 3
+
+
+def test_forced_conditions_builds_an_unconditional_flow():
+    with forced_conditions([]):
+        proc = _cond_proc(torch.zeros(4, 0))
+    assert proc._flow_cond.dim == 0 and proc._flow_mirror.condition_dim == 0
+    assert automatic_names(proc) == ["y1"]  # the override is scoped to the block
+
+
+def test_y1_condition_columns_are_bounded_and_monotone():
+    """Both y1 parametrizations must be strictly increasing in y1 and live in (-1, 1) -- the flow's
+    subnets see them raw."""
+    proc = _cond_proc(torch.zeros(6, 0))
+    y1 = torch.logspace(-2, 1.5, 6).reshape(-1, 1)
+    for name in ("y1", "y1_unit"):
+        cols = FlowCondition([name], proc).columns(proc, y1).reshape(-1)
+        assert cols.shape == (6,) and (cols > -1).all() and (cols < 1).all()
+        assert (cols.diff() > 0).all(), name
+
+
+def test_condition_width_change_after_build_raises():
+    """A flow built before the control points were known must fail loudly, not silently drop rho."""
+    proc = _cond_proc(torch.zeros(4, 0))
+    cond = FlowCondition(["rho"], proc)  # width 0 at build time
+    proc.particles[0].prepare(torch.zeros(4, 2))  # ... the march turns out to be rho-conditional
+    with pytest.raises(RuntimeError, match="condition width changed"):
+        cond.columns(proc, torch.rand(4, 1))
+
+
+def test_flow_build_before_prepare_raises():
+    """The condition set is frozen at build time, so an unprepared particle (unknown control-point
+    width) must fail loudly instead of silently shipping a y1-only flow into a rho march."""
+    torch.set_default_dtype(torch.float64)
+    bath = _MadnisMockBath([_learned_particle()], (0, 0), (0, 0), madnis=MADNIS_CFG)
+    with pytest.raises(RuntimeError, match="before the particles were prepared"):
+        bath._ensure_madnis(torch.device("cpu"))
+
+
+def test_unknown_and_duplicate_conditions_raise():
+    proc = _cond_proc(torch.zeros(2, 0))
+    with pytest.raises(ValueError, match="unknown madnis flow condition"):
+        FlowCondition(["logx"], proc)
+    with pytest.raises(ValueError, match="duplicate"):
+        FlowCondition(["y1", "y1"], proc)
 
 
 # --------------------------------------------------------------------------- prefix independence
@@ -290,10 +453,11 @@ def test_two_flows_independent():
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     p = _learned_particle(mass=1.0, is_boson=True)
+    p.prepare(torch.zeros(4, 0))  # the flow build reads the march's control points off the particle
 
     class _TwoProc(Bath):
         def __init__(self, particles, madnis):
-            super().__init__(particles, mP=1e10, mass0=1.0, use_gpu=False, madnis=madnis)
+            super().__init__(particles, mP=1e10, mass0=1.0, madnis=madnis)
             procs = [  # same arity (=> same D) so the two flows are directly comparable
                 _PosLambdaCollision(idxs_in=(0, 0), idxs_out=(0, 0), particles=particles),
                 _PosLambdaCollision(idxs_in=(0, 0), idxs_out=(0, 0), particles=particles),

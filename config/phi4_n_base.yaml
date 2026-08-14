@@ -27,7 +27,6 @@ bath:
  mass0: ${model.mass0}
  include_NLO: false
  cfg_NLO: null
- num_streams: 1
 
 # pretrain early stopping (overrides training/natgrad); matches phi4_1_base
 training:
@@ -51,7 +50,6 @@ evaluation:
  x_points: null
  setpoints: null
  setpoints_from_training: false
- interpolate: false
 
 defaults:
  - march

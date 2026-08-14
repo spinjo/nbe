@@ -1,21 +1,40 @@
 """Basic plotting functions."""
 
-import matplotlib.pyplot as plt
 import numpy as np
 
 
 def plot_training_metric(
-    file, metrics, metric_label, rightmetric=None, rightlabel=None, labels=None, logy=False
+    file,
+    metrics,
+    metric_label,
+    rightmetric=None,
+    rightlabel=None,
+    labels=None,
+    logy=False,
+    xs=None,
 ):
+    """Training curves against the iteration axis.
+
+    `xs` gives each series its own abscissa (pass val_metrics["step"] for a curve recorded every
+    validate_interval steps). Without it a shorter series is drawn at its own indices, i.e. NOT
+    where it was measured -- there is no rescaling, because stretching a validation curve onto the
+    training curve's span puts every point one interval off."""
+    import matplotlib.pyplot as plt
+
     labels = [None for _ in range(len(metrics))] if labels is None else labels
     assert len(metrics) == len(labels)
+    xs = [None] * len(metrics) if xs is None else xs
+    assert len(metrics) == len(xs)
     fig, ax = plt.subplots()
-    max_len = max((len(m) for m in metrics if len(m) > 0), default=0)
-    for metric, label in zip(metrics, labels, strict=True):
+    for metric, label, x in zip(metrics, labels, xs, strict=True):
         if len(metric) == 0:
             continue
-        frac = max_len / len(metric)
-        its = np.arange(1, len(metric) + 1) * frac
+        its = np.arange(1, len(metric) + 1) if x is None else np.asarray(x)
+        if len(its) != len(metric):
+            raise ValueError(
+                f"plot_training_metric: series {label!r} has {len(metric)} points but "
+                f"{len(its)} abscissae"
+            )
         metric = np.where(np.isfinite(metric), metric, np.nan)
         ax.plot(its, metric, label=label)
 
@@ -30,6 +49,7 @@ def plot_training_metric(
         axright.set_ylabel(rightlabel)
     ax.set_ylabel(metric_label)
     ax.set_xlabel("Number of iterations")
-    ax.legend(frameon=False, loc="upper right")
+    if ax.get_legend_handles_labels()[1]:  # a label-less call would warn "No artists with labels"
+        ax.legend(frameon=False, loc="upper right")
     fig.savefig(file, format="pdf", bbox_inches="tight")
-    plt.close()
+    plt.close(fig)

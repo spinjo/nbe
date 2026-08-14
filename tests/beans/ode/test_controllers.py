@@ -27,6 +27,15 @@ def test_pi_grows_capped_when_error_below_tol():
     assert out == pytest.approx(0.2 * 1.5)
 
 
+def test_pi_holds_when_the_stepper_distrusts_err():
+    # the accept gate skipped this err (err_trusted=False), so the control law must too: an exit
+    # whose err cannot reject the step must not shrink it either
+    c = PIController(0.2, tol=1e-3, dlogx_min=0.01, dlogx_max=0.5, rho_min=0.1)
+    assert c.next_dlogx({"converged": True, "err": 1e-1, "err_trusted": False}) == 0.2
+    # and it left _err_prev clean, so the next trusted step is not dragged by the skipped one
+    assert c._err_prev is None
+
+
 def test_pi_never_grows_after_reject():
     # A jump-held step carries a tiny (frozen-sector) err that would otherwise grow dt every retry ->
     # the raw moment delta grows with it and the jump gate keeps firing (spiral). A non-converged step
@@ -77,14 +86,15 @@ def test_pi_falls_back_without_error_estimate():
 
 
 def test_on_reject_shrinks_and_floors():
-    # the controller owns dlogx: on_reject shrinks it and clamps at the floor (no external mutation)
+    # the controller owns dlogx AND its own floor: on_reject shrinks through _commit_dlogx, so a
+    # retry can never step below dlogx_floor (which run_march used to bypass by passing dlogx_min)
     c = PIController(0.2, tol=1e-3, dlogx_min=0.01, dlogx_max=0.5)
-    assert c.on_reject(shrink=0.5, floor=0.01) == pytest.approx(0.1)
+    assert c.on_reject(shrink=0.5) == pytest.approx(0.1)
     assert c.dlogx == pytest.approx(0.1)  # state updated in place
-    assert c.on_reject(shrink=0.5, floor=0.08) == pytest.approx(0.08)  # floored, not 0.05
-    # FixedStep inherits the same behaviour
+    assert c.on_reject(shrink=0.5) == pytest.approx(0.05)
+    # FixedStep's floor IS its step, so the inherited shrink is clamped straight back
     f = FixedStep(0.2)
-    assert f.on_reject(shrink=0.5, floor=0.01) == pytest.approx(0.1)
+    assert f.on_reject(shrink=0.5) == pytest.approx(0.2)  # FixedStep sits at its floor
 
 
 class _Logger:

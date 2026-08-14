@@ -6,7 +6,6 @@ Feature dicts are the eval_utils.record_feature shape: {name: {"mean": [...], "s
 Per-process features ("coll_over_h[2<->3]") inherit their base feature's label and sort right
 after it."""
 
-import matplotlib.pyplot as plt
 import numpy as np
 
 # phi4's feature set in relevance order: physics result, conservation meters, abundances, collision
@@ -55,12 +54,25 @@ def _expand_order(order, series):
         if base in present:
             out.append(base)
         out += sorted(n for n in present if n.startswith(f"{base}["))
-    out += [n for n in present if n not in out and "[" not in n]
+    out += [
+        n for n in present if n not in out
+    ]  # incl. per-process names whose base is not in order
     return out
 
 
 def _base_name(name):
     return name.split("[", 1)[0]
+
+
+def _checked(values, xa, name, what):
+    # named error rather than a raw matplotlib/broadcast failure: every curve on a page shares xa
+    arr = np.asarray(values, dtype=float)
+    if arr.shape[0] != xa.shape[0]:
+        raise ValueError(
+            f"feature {name!r} has {arr.shape[0]} {what} points for {xa.shape[0]} x-values: it was "
+            f"not recorded at every x (a per-process feature that appeared mid-walk?)"
+        )
+    return arr
 
 
 def _feature_label(name, labels):
@@ -89,6 +101,8 @@ def plot_xdependence(
     x: the shared clock values. series: list of per-species feature dicts (single species ->
     [feats]). overlays: {feature: [(y_values, style_dict, label)]} extra same-x reference lines
     (drawn after the data, excluded from the autoscale like the std bands)."""
+    import matplotlib.pyplot as plt
+
     if not x or not any(series):
         return
     labels = {**FEATURE_LABELS, **(labels or {})}
@@ -114,19 +128,20 @@ def plot_xdependence(
                 continue
             color = cmap(ip) if multi else cmap(0)
             label = rf"$p_{ip}$" if multi else None
-            mean = np.asarray(feat["mean"], dtype=float)
+            mean = _checked(feat["mean"], xa, name, "mean")
             ax.plot(xa, mean, "-", color=color, label=label)
             std = feat.get("std")
-            if std is not None:
-                lower = mean - np.asarray(std, dtype=float)
+            if std is not None:  # appended on its own branch, so it can be short independently
+                std = _checked(std, xa, name, "std")
+                lower = mean - std
                 if logy:  # mean-std can dip <= 0 near equilibrium
                     lower = np.maximum(lower, np.finfo(float).tiny)
-                bands.append((lower, mean + np.asarray(std, dtype=float), color))
+                bands.append((lower, mean + std, color))
         ylim = ax.get_ylim()  # lock to the mean lines, not the wide MC band / reference overlays
         for lower, upper, color in bands:
             ax.fill_between(xa, lower, upper, color=color, alpha=0.2, lw=0)
         for y_vals, style, olabel in (overlays or {}).get(name, []):
-            ax.plot(xa, np.asarray(y_vals, dtype=float), label=olabel, **style)
+            ax.plot(xa, _checked(y_vals, xa, name, "overlay"), label=olabel, **style)
         ax.set_ylim(ylim)
         hline = hlines.get(_base_name(name))
         if hline is not None:
@@ -136,4 +151,4 @@ def plot_xdependence(
         if multi or (overlays or {}).get(name):
             ax.legend(frameon=False, fontsize=7)
         fig.savefig(file, format="pdf", bbox_inches="tight")
-        plt.close()
+        plt.close(fig)

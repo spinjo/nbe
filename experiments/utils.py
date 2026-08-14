@@ -2,9 +2,12 @@ import collections
 import math
 import subprocess
 import time
+from pathlib import Path
 
 import torch
 
+from beans.logger import LOGGER
+from beans.natgrad import NaturalGradientOptimizer
 from beans.ode import (
     BDF2,
     CrankNicolson,
@@ -15,23 +18,31 @@ from beans.ode import (
 )
 from beans.particle import DegenerateProposalError
 from experiments.base_experiment import BaseExperiment
-from experiments.logger import LOGGER
 
-# Yielded per committed/held march slot. StepEvents fields are per-slot, not cumulative --
-# accumulating and resetting is the caller's job.
-RetryCounts = collections.namedtuple("RetryCounts", ["shrink", "resample"])
-StepEvents = collections.namedtuple("StepEvents", ["stall", "cap", "resample", "pin_skip", "floor"])
+# Yielded per committed/held march slot. held: rolled back, logx did not advance.
+# floor: committed despite missing the accuracy tolerance.
+StepSlot = collections.namedtuple("StepSlot", ["held", "floor"])
 
-# Winsorize a per-attempt selection-bias moment delta before summing (a diverged rejected Picard
-# iterate can be O(1e80)); matches the telemetry sanity bound.
+_TINY = torch.finfo(torch.float64).tiny  # denominator floor for the module's scalar ratios
+
+# Winsorize a per-attempt selection-bias moment delta before summing: a diverged rejected Picard
+# iterate can be O(1e80). NOTE it SATURATES rather than discards, so one such attempt still
+# contributes +-_SEL_CLIP to the meter.
 _SEL_CLIP = 1e3
 
 
 def git_sha():
-    """Short beans commit, "unknown" outside a git tree. Goes into every paper npz's meta: a figure is
-    only reproducible from the tree that produced its data."""
+    """Short beans commit with a "-dirty" suffix when the tree has uncommitted changes, "unknown"
+    outside a git tree. Provenance for the paper npz meta; source.zip is the authoritative record."""
+    repo = Path(__file__).resolve().parent.parent  # this repo, not the launcher's cwd
     try:
-        return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()[:7]
+        sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], text=True, cwd=repo, stderr=subprocess.DEVNULL
+        ).strip()[:7]
+        dirty = subprocess.check_output(
+            ["git", "status", "--porcelain"], text=True, cwd=repo, stderr=subprocess.DEVNULL
+        ).strip()
+        return f"{sha}-dirty" if dirty else sha
     except (subprocess.CalledProcessError, FileNotFoundError):
         return "unknown"
 
@@ -39,15 +50,10 @@ def git_sha():
 def make_scheme(cfg):
     """Integrator scheme from cfg.evolution.integrator (shared by the marching experiments).
 
-    Implicit (Picard fixed point per step): implicit_euler | crank_nicolson | bdf2 -- pins require
-    one of these. crank_nicolson is the solution-history variant: differences the last 2-3
-    committed snapshots, no old-time collision evaluation or interpolation."""
+    implicit_euler | crank_nicolson | bdf2, each a Picard fixed point per step. crank_nicolson is
+    the solution-history variant: differences the last 2-3 committed snapshots, no old-time collision
+    evaluation or interpolation."""
     integrator = cfg.evolution.integrator
-    if integrator in ("explicit_euler", "ab2"):
-        raise ValueError(
-            f"integrator {integrator!r} was removed (explicit schemes spike/leak number under pins); "
-            "use implicit_euler, crank_nicolson or bdf2"
-        )
     if integrator == "implicit_euler":
         return ImplicitEuler()
     if integrator == "crank_nicolson":
@@ -74,10 +80,11 @@ def make_controller(cfg, scheme):
             # variable-step zero-stability bound: BDF2 (1 history snapshot) needs w < 1+sqrt(2);
             # the solution-history CrankNicolson (2 snapshots) is tighter, exactly bounded at 1.5.
             bound = 1.5 if scheme.n_prev_solutions >= 2 else 1.0 + math.sqrt(2.0)
-            assert pi.rho_grow <= bound, (
-                f"{type(scheme).__name__}+pi needs rho_grow <= {bound:.4g} for zero-stability "
-                f"(got {pi.rho_grow})"
-            )
+            if pi.rho_grow > bound:
+                raise ValueError(
+                    f"{type(scheme).__name__}+pi needs evolution.pi.rho_grow <= {bound:.4g} for "
+                    f"zero-stability (got {pi.rho_grow})"
+                )
         return PIController(
             ev.dlogx,
             tol=pi.tol,
@@ -85,7 +92,7 @@ def make_controller(cfg, scheme):
             dlogx_max=ev.dlogx_max,
             dlogx_floor=pi.dlogx_floor,
             err_floor=pi.err_floor,
-            p=scheme.order,
+            p=scheme.error_order,
             beta=pi.beta,
             kI=pi.kI,
             kP=pi.kP,
@@ -99,81 +106,30 @@ def make_controller(cfg, scheme):
 def build_stepper(
     cfg, particles, bath, optimizer, scheme, *, rho0, telemetry, ip=None, rho_sampler=None
 ):
-    """ODEStepper wired from cfg (shared by phi4 / phi4_n / neff). The embedded-error acceptance gate
+    """ODEStepper wired from cfg (shared by phi4 / phi4_n / best / neff). The embedded-error acceptance gate
     (err, the blow-up + accuracy guard) needs the CN local-error estimate, so tol is passed only when
     step_control=pi; other modes accept on the exit flag alone (no embedded estimate available). The
     error-norm scale (atol/rtol/c_mc) also drives the reported fres metric, so it is read for all modes.
     `telemetry` is the experiment's per-march Telemetry collector (always on). `rho_sampler` gives
     each outer sample its own control point; None -> the single-control-point march at rho0."""
+    if not isinstance(optimizer, NaturalGradientOptimizer):
+        raise ValueError(
+            f"the march needs training.mode=natgrad: ODEStepper drives the optimizer through "
+            f"step_batch(apply=...)/relinearize/snapshot/restore, which "
+            f"{type(optimizer).__name__} does not have. training.mode=gd is pretrain/detbal-only."
+        )
     c = cfg.collision
     ev = cfg.evolution
     en = ev.error_norm
-    # telemetry is always on; a top-level `telemetry:` block in cfg is stale config (neff's
-    # em_closure lives in its own top-level em_closure: group).
-    if "telemetry" in cfg:
+    if c.madnis.enabled and not cfg.use_float64:
+        # madspace allocates the flow's global_params in float64 whatever the torch default dtype,
+        # so a float32 v raises inside the mirror/flow on the first draw
         raise ValueError(
-            "the telemetry: config block was removed (telemetry is always on); drop it. "
-            "neff's em_closure moved to a top-level em_closure: group."
+            "collision.madnis.enabled=true needs use_float64=true (madspace keeps the flow "
+            "parameters in float64 regardless of the torch default dtype)"
         )
     gated = ev.step_control == "pi"
     tol = ev.pi.tol if gated else None
-    # the flow trainer narrows the i_rest particles to a single rho row (bath.narrowed_i_rest_particles)
-    if rho_sampler is not None and rho_sampler.enabled and c.madnis.enabled:
-        raise ValueError(
-            "collision.madnis.enabled does not compose with a rho-conditional march "
-            "(the flow trainer requires one control point per batch); set one of them off"
-        )
-    # Picard damping was removed; fail loudly on stale config keys.
-    removed = {
-        "damping",
-        "damping_min",
-        "align_thresh",
-        "recover_iters",
-        "damping_iter_factor",
-        "warm_start_alpha",
-    } & set(cfg.picard.keys())
-    if removed:
-        raise ValueError(
-            f"picard damping was removed; drop these keys from the config: {sorted(removed)}"
-        )
-    # noop_reltol/noop_rtol are not valid picard keys; fail loudly on stale config.
-    stale_noop = {"noop_reltol", "noop_rtol"} & set(cfg.picard.keys())
-    if stale_noop:
-        raise ValueError(
-            f"picard {sorted(stale_noop)} gate(s) removed (the Patankar solve replaces them); "
-            "drop from the config"
-        )
-    # not a valid picard key: |C/H|/std stays as a reported diagnostic only.
-    if "snr_min" in cfg.picard:
-        raise ValueError(
-            "picard.snr_min was removed (the snr/noop freeze is retired); drop it from the config"
-        )
-    # the hkappa-gated shape freeze is retired (scan13: inert once the sink integrates s_eff).
-    stale_hk = {"shape_freeze_hk", "shape_freeze_hkappa", "hk_freeze"} & set(cfg.picard.keys())
-    if stale_hk:
-        raise ValueError(
-            f"picard {sorted(stale_hk)} was removed (the Patankar damping 1/(1+c*h*kappa) is "
-            "continuous and needs no threshold); drop from the config"
-        )
-    # accumulate_batchsize (outer batches concatenated per GN step) is redundant with batchsize;
-    # not a valid training key -- raise training.batchsize directly instead.
-    if "accumulate_batchsize" in cfg.training:
-        raise ValueError(
-            "training.accumulate_batchsize was removed (redundant with batchsize); "
-            "raise training.batchsize instead and drop this key"
-        )
-    # pure_commit was removed: an extra pure-weight step past the accept gate that destabilizes
-    # p41 and doesn't recover 2->3 accuracy.
-    if "pure_commit" in c:
-        raise ValueError("collision.pure_commit was removed; drop it from the config")
-    # Robust share-cap removed: it biases the low-q number flux LOW (fatal on 2->3, exactly
-    # unbiased only on conserved moments). GN weights are pure Fisher 1/(q*g); ESS is a
-    # diagnostic only.
-    for k in ("c_share", "cap_mode"):
-        if k in c:
-            raise ValueError(
-                f"collision.{k} was removed (share-cap deleted); drop it from the config"
-            )
     return ODEStepper(
         particles,
         bath,
@@ -183,14 +139,14 @@ def build_stepper(
         batchsize=cfg.training.batchsize,
         nsamples=c.nsamples,
         accumulate_nsamples=c.accumulate_nsamples,
-        n_tol=cfg.picard.n_tol,
-        state_tol=cfg.picard.state_tol,
+        inner_tol=cfg.picard.inner_tol,
         fixed_iters=cfg.picard.fixed_iters,
         min_iters=cfg.picard.min_iters,
         max_iters=cfg.picard.max_iters,
         chi2_acc=cfg.picard.chi2_acc,
         eta_plateau=cfg.picard.eta_plateau,
-        patience=cfg.picard.patience,
+        plateau_patience=cfg.picard.plateau_patience,
+        conv_patience=cfg.picard.conv_patience,
         div_factor=cfg.picard.div_factor,
         div_fres=cfg.picard.div_fres,
         use_patankar=cfg.picard.use_patankar,
@@ -203,7 +159,7 @@ def build_stepper(
         moment_cfl=cfg.training.moment_cfl,
         moment_rcond=cfg.training.moment_rcond,
         moment_on_noop=cfg.training.moment_on_noop,
-        moment_on_exit=cfg.training.moment_on_exit,
+        moment_on_exit=cfg.picard.moment_on_exit,
         moment_rho_order=cfg.training.moment_rho_order,
         rho_sampler=rho_sampler,
         stratified=cfg.training.stratified,
@@ -219,19 +175,153 @@ def build_stepper(
     )
 
 
+def _plateaued(history, patience, tol, window=25):
+    """Moving-average plateau test on a noisy per-iteration curve: True once the `window`-wide mean
+    has improved by less than `tol` (relative) over the last `patience` iterations."""
+    if len(history) < patience + window:
+        return False
+    mean = lambda h: sum(h) / len(h)  # noqa: E731
+    now, before = mean(history[-window:]), mean(history[-patience - window : -patience])
+    return abs(before - now) <= tol * max(abs(before), _TINY)
+
+
+@torch.no_grad()
+def _madnis_collision_std(bath, stepper, ys, nsamples):
+    """Mean per-outer-point MC std of the collision term at fixed y1 -- the flow's variance meter.
+    get_collision_breakdown keeps this diagnostic draw out of the trainer's stash itself."""
+    out = []
+    for j, y in enumerate(ys):
+        if not bath.process_list_by_particle.get(stepper.ips[j]):
+            # no own-leg collision processes (e.g. neff's EM species): nothing to meter
+            out.append(float("nan"))
+            continue
+        bd = bath.get_collision_breakdown(y, nsamples, ip=stepper.ips[j])
+        out.append(float(bd.net_std.mean()))
+    return out
+
+
+def madnis_pretrain(stepper, bath, cfg, *, logx0, rho0):
+    """Train the MadNIS flow against the collision integrand at the march's START state, before the
+    first step. No-op unless collision.madnis.pretrain.enabled.
+
+    Each iteration reproduces one Picard iterate's sampling exactly (ODEStepper.run_step): prepare
+    every particle at the pretrain batch, draw one outer y per species, evaluate the collision (which
+    arms the per-process training stashes), then take one trainer step per process. Leaves the
+    particles' parameters untouched -- only the flow moves -- and run_step re-prepares everything, so
+    nothing about the march setup depends on the state this leaves behind."""
+    mad = cfg.collision.madnis
+    if not (mad.enabled and mad.pretrain.enabled):
+        return None
+    pre = mad.pretrain
+    device = rho0.device
+    particles = [*stepper.particles, *stepper._extra_particles]
+    batchsize = int(pre.batchsize)
+    rho_ref = rho0.expand(batchsize, -1)  # fixed reference batch: the std meters must be comparable
+
+    def prepare(rho):
+        for p in particles:
+            p.set_logx(logx0)
+            p.prepare(rho)
+
+    # prepare BEFORE the first flow touch: the flow's condition width is read off the particles'
+    # control points at build time (beans/natgrad/flow_condition.py)
+    prepare(rho_ref)
+    trainers = bath.madnis_trainers(device)
+    if not trainers:
+        raise ValueError(
+            "collision.madnis.pretrain.enabled=true needs a flow trainer: set "
+            "collision.madnis.training.mode (NOT the top-level training.mode), and check the bath "
+            "actually builds collision processes"
+        )
+    saved_samples = [t.train_samples for t in trainers]
+    if pre.train_samples is not None:
+        for t in trainers:
+            t.train_samples = pre.train_samples
+
+    ys_fixed = [stepper._draw_outer(p, 1).reshape(-1).detach() for p in stepper.particles]
+    std_before = _madnis_collision_std(bath, stepper, ys_fixed, int(pre.nsamples))
+
+    curves = collections.defaultdict(list)  # metric -> per-iteration mean over terms
+    # gd+variance reports loss_pre == 1 identically (the c-resampled minibatch is a zero-variance
+    # estimator of its own loss), so the plateau must watch the pool concentration instead
+    plateau_key = (
+        "ess" if trainers[0].mode == "gd" and trainers[0].loss_name == "variance" else "loss_pre"
+    )
+    history = collections.defaultdict(list)  # process -> plateau_key trajectory (plateau rule)
+    t0 = time.time()
+    used = 0
+    try:
+        for used in range(1, int(pre.iterations) + 1):
+            # this iteration's control points: rho0 without a prior, a fresh prior draw with one
+            # (the march resamples per step too, and the flow is conditioned on rho)
+            prepare(stepper._rho(batchsize))
+            for j, p in enumerate(stepper.particles):
+                y = stepper._draw_outer(p, 1).reshape(-1).detach()
+                bath.get_collision_step_term(y, int(pre.nsamples), ip=stepper.ips[j])
+            diags = bath.madnis_training_step()
+            live = [d for d in diags.values() if d is not None]
+            if not live:
+                continue
+            for key in ("loss_pre", "ess", "step_scale", "diag_shift"):
+                vals = [d[key] for d in live if d.get(key) is not None]
+                curves[key].append(sum(vals) / len(vals) if vals else float("nan"))
+            for name, d in diags.items():
+                if d is not None:
+                    history[name].append(d[plateau_key])
+            if used % 25 == 0:
+                LOGGER.info(
+                    f"  madnis pretrain it {used}/{pre.iterations}: loss_pre={curves['loss_pre'][-1]:.4g} "
+                    f"ess={curves['ess'][-1]:.3f} step_scale={curves['step_scale'][-1]:.3g} "
+                    f"({time.time() - t0:.0f}s)"
+                )
+            if history and all(
+                _plateaued(h, int(pre.plateau_patience), float(pre.plateau_tol))
+                for h in history.values()
+            ):
+                LOGGER.info(f"  madnis pretrain plateaued after {used} iterations")
+                break
+    finally:
+        for t, n in zip(trainers, saved_samples, strict=True):
+            t.train_samples = n
+
+    prepare(rho_ref)
+    std_after = _madnis_collision_std(bath, stepper, ys_fixed, int(pre.nsamples))
+    ratios = [a / b if b > 0 else float("nan") for a, b in zip(std_after, std_before, strict=True)]
+    # a noise-free species (std at the eps floor) reads nan; it carries no variance to gate on
+    finite = [r for r in ratios if math.isfinite(r)]
+    worst = max(finite) if finite else 0.0
+    for name, h in history.items():
+        LOGGER.info(f"  madnis pretrain {name}: {plateau_key} {h[0]:.4g} -> {h[-1]:.4g}")
+    LOGGER.info(
+        f"MadNIS pretrain: {used} iterations, std_ratio={[f'{r:.3f}' for r in ratios]}, "
+        f"{time.time() - t0:.0f}s"
+    )
+    if not (worst <= float(pre.warn_ratio)):
+        # "pre-pretrain", not "identity": on a warm start std_before uses the LOADED flow
+        LOGGER.warning(
+            f"MadNIS pretrain left the collision std at {worst:.3f}x its pre-pretrain value "
+            f"(warn_ratio={pre.warn_ratio}) -- the flow is not paying for itself here"
+        )
+    for key, vals in curves.items():  # own-axis curves -> aux/ in the run's telemetry.npz
+        stepper.tel.set_aux(f"madnis_pretrain_{key}", vals)
+    stepper.tel.set_aux("madnis_pretrain_std_ratio", ratios)
+    stepper.tel.set_aux("madnis_pretrain_wall", [time.time() - t0])  # cost meter, scriptable
+    return dict(iterations=used, std_ratio=ratios, curves=dict(curves))
+
+
 def reinit_pretrain_particles(exp, attempt):
     """Redraw exp.particles' generator_params for pretrain-gate retry `attempt` (>=1), the bad-seed
     rescue behind pretrain.reinit_on_retry. Deterministic sub-seed per (rank, attempt, particle
     index); in-place, so the natgrad optimizer's captured Parameter identity survives. Particles
-    without a reinit-able generator (MLP heads, EquilibriumParticle/EMParticle) are skipped."""
+    without a reinit-able generator (MLP heads, EquilibriumParticle/EMParticle) are skipped.
+
+    Rank-independent by design: train() broadcasts the master's parameters to every worker, so a
+    per-rank sub-seed would be redrawn and thrown away."""
     base_seed = exp.cfg.seed if exp.cfg.seed is not None else 0
     for ip, particle in enumerate(exp.particles):
-        reinit = getattr(particle, "reinit_generator_params", None)
-        if reinit is None:
-            continue
-        sub_seed = int(base_seed) + exp.rank + 10_000 * attempt + 97 * ip
+        sub_seed = int(base_seed) + 10_000 * attempt + 97 * ip
         try:
-            reinit(sub_seed)
+            particle.reinit_generator_params(sub_seed)
         except NotImplementedError:
             continue
         LOGGER.info(
@@ -263,8 +353,10 @@ def enforce_pretrain_gate(exp, evaluate, retrain=None, *, fail_hint):
         if attempt < retries:
             LOGGER.warning(
                 f"{msg} -- re-entering the equilibrium fit "
-                f"(gate retry {attempt + 1}/{retries}, fresh early-stopping window)"
+                f"(gate retry {attempt + 1}/{retries}, fresh early-stopping window and lr schedule)"
             )
+            # fresh lr schedule too: the first attempt has already annealed it to its floor
+            exp._init_scheduler(reset=True)
             if retrain is not None:
                 retrain()
             else:
@@ -280,25 +372,23 @@ def enforce_pretrain_gate(exp, evaluate, retrain=None, *, fail_hint):
 
 
 def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0, telemetry=None):
-    """Shared x-march loop (phi4 / phi4_n / neff). Owns the step loop, reject-and-retry (shrink
-    and/or resample) with rollback, the multistep solution-history carries (BDF2, CrankNicolson),
-    and rejected-attempt selection-bias accounting. Yields (logx_new, dlogx, result, retries,
-    events) per COMMITTED-OR-HELD step;
-    the caller does its own bookkeeping/logging. Held steps don't advance logx: retried in place
-    with a fresh draw, hard-failing after `max_holds` consecutive holds. Stall-flagged attempts get
-    at most 1 resample.
+    """Shared x-march loop (phi4 / phi4_n / best / neff): the step loop, reject-and-retry with
+    rollback, the multistep solution-history carries (BDF2, CrankNicolson), and rejected-attempt
+    selection-bias accounting. Yields (logx_new, dlogx, result, StepSlot) per COMMITTED-OR-HELD step;
+    the caller does its own bookkeeping/logging. A held step does not advance logx -- it is retried
+    in place with a fresh draw, stopping gracefully after `max_holds` consecutive holds, and a
+    stall-flagged attempt gets at most 1 resample.
 
     Two retry actions, never both for the same attempt: shrink (pi-only, mutates dlogx permanently
     via controller.on_reject) and resample (same dlogx, fresh draw, no on_reject call; used by fixed
     control or by pi at dlogx_floor). Both draw from the shared `max_retries` pool.
 
-    Records this slot's F/E-axis telemetry into `telemetry` (the open slot the stepper began): retry
-    counts, held flag, wall-clock, and the selection-bias moment shift (summed over rejected
-    attempts). The A/C outcome + end_step are the caller's job.
+    Records this slot's F/E-axis telemetry into the open slot the stepper began: retry counts, held
+    flag, wall-clock, and the selection-bias moment shift summed over RESAMPLED attempts. The A/C
+    outcome + end_step are the caller's job.
     """
     retry_pi = ev.step_control == "pi"
     max_retries = int(ev.max_retries)
-    dlogx_min = float(ev.dlogx_min)
     max_holds = int(ev.max_holds)
 
     # 2-deep solution-history carry (g_{n-1}, g_{n-2}) + matching step sizes; None entries mean the
@@ -307,9 +397,12 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0, tel
     dlogx_prev, dlogx_prev2 = None, None
     logx, last = logx0, None
     holds = 0  # consecutive held slots at the same logx
-    while logx < logx_max - 1e-12:
+    no_err_logged = False  # one-shot: the self-start rungs return err=None
+    # relative epsilon: an absolute one is below the float64 spacing at best's t_max ~ 2e4
+    end_eps = 1e-9 * max(abs(logx_max), abs(logx0), 1.0)
+    while logx < logx_max - end_eps:
         slot_t0 = time.monotonic()
-        dlogx = controller.next_dlogx(last)
+        dlogx = min(controller.next_dlogx(last), logx_max - logx)  # clip to the remaining interval
         shrink_used = resample_used = 0
         rejected_tel = []  # telemetry_inj (inj_n, inj_n_se, inj_E, inj_E_se) of every discarded attempt
         while True:
@@ -325,6 +418,13 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0, tel
                 # The proposal collapsed at this state -- resampling cannot recover it (the sampler
                 # already exhausted its own rounds). Same contract as the stuck-march exit: stop
                 # gracefully so the caller saves the partial trajectory committed up to logx.
+                # Roll back first: run_step may already have written theta, and it opened a
+                # telemetry slot that no one will end. Discard that scratch rather than commit it --
+                # end_step's clock is the CALLER's (every stepping caller passes exp(logx)), so
+                # committing a raw logx here would put a negative point on a log clock axis.
+                trajectory.restore_nearest(logx, rho0)
+                if telemetry is not None:
+                    telemetry.begin_step()
                 LOGGER.warning(
                     f"MARCH INCOMPLETE: degenerate proposal at logx={logx:.4f} ({e}); stopping and "
                     f"saving the partial trajectory."
@@ -336,47 +436,57 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0, tel
             if last["converged"]:
                 break
             reason = last.get("reason")
-            at_floor = retry_pi and dlogx <= (
-                getattr(controller, "dlogx_floor", dlogx_min) * (1 + 1e-9)
-            )
+            at_floor = retry_pi and dlogx <= controller.dlogx_floor * (1 + 1e-9)
             action = "resample" if (not retry_pi or at_floor) else "shrink"
+            if reason == "err" and at_floor:
+                # the accuracy gate rejected at the step floor: shrinking is impossible and the only
+                # other action, a resample, redraws MC noise -- while a floor-locked err is
+                # curvature-dominated and does not move with the draw. The slot floor-commits
+                # either way, so retrying only pays for the Picard solves again.
+                break
             used, budget = shrink_used + resample_used, max_retries
             if action == "resample" and last["flag"] == "stall":
-                # a stall is Picard non-contraction, not a bad draw; resampling never rescues it
-                budget = min(budget, 1)
+                # a stall is Picard non-contraction, not a bad draw; resampling never rescues it, so
+                # cap the RESAMPLES (not the shared retry count -- a slot that already shrank once
+                # would otherwise get none at all)
+                used, budget = resample_used, 1
             if used >= budget:
                 break
+            # only a RESAMPLE is a like-for-like draw contrast: a shrink re-runs at a different
+            # dlogx, so folding it in would price a step-size change as selection bias
             inj = last.get("telemetry_inj")
-            if inj is not None:
+            if inj is not None and action == "resample":
                 rejected_tel.append(inj)  # (inj_n, inj_n_se, inj_E, inj_E_se)
             trajectory.restore_nearest(logx, rho0)  # roll back to logx_minus, retry
             if action == "shrink":
-                dlogx = controller.on_reject(shrink=float(ev.shrink), floor=dlogx_min)
+                # shrink what is IN USE, not just the controller's own dlogx: on the final partial
+                # step the latter is already larger than the remaining interval, so clipping its
+                # return alone would re-run the identical step and burn a retry
+                shrink = float(ev.shrink)
+                dlogx = min(controller.on_reject(shrink=shrink), dlogx * shrink, logx_max - logx)
                 shrink_used += 1
                 LOGGER.info(
-                    f"  RETRY {shrink_used}/{max_retries} shrink [{last['flag']}/{reason}] "
+                    f"  RETRY {shrink_used + resample_used}/{max_retries} shrink "
+                    f"[{last['flag']}/{reason}] "
                     f"dt->{dlogx:.3g}"
                 )
             else:
                 resample_used += 1
                 LOGGER.info(
-                    f"  RETRY {resample_used}/{max_retries} resample [{last['flag']}/{reason}]"
+                    f"  RETRY {shrink_used + resample_used}/{max_retries} resample "
+                    f"[{last['flag']}/{reason}]"
                 )
-        # A step with an exhausted retry budget still commits if the Picard iterate is usable (flag
-        # healthy/noop, cfl within guard), even if it missed the err tol (floor-commit). It rolls back
-        # and holds instead when the iterate is not usable (flag stall/cap, or cfl beyond guard). A
-        # held slot doesn't advance time: it's yielded, then retried in place with a fresh draw, up to
-        # max_holds times before hard-failing.
-        cfl_guard = ev.cfl_guard
-        cfl_runaway = (
-            cfl_guard is not None and last.get("cfl") is not None and last["cfl"] > float(cfl_guard)
-        )
-        rolled_back = last["flag"] in ("stall", "cap") or cfl_runaway
+        # An exhausted retry budget still commits a usable Picard iterate (healthy/noop within the cfl
+        # guard), even if it missed the err tol (floor-commit); an unusable one (stall/cap, or cfl
+        # beyond guard) rolls back and holds, to be retried in place up to max_holds times.
+        # The stepper owns the cfl policy and stamps reason="cfl", so read that rather than
+        # re-thresholding ev.cfl_guard here.
+        rolled_back = last["flag"] in ("stall", "cap") or last.get("reason") == "cfl"
         if rolled_back:
             # terminal attempt never got applied either -- one more rejected attempt, replacement =
-            # null move.
+            # null move. Only counted when the slot actually resampled (see above).
             inj = last.get("telemetry_inj")
-            if inj is not None:
+            if inj is not None and rejected_tel:
                 rejected_tel.append(inj)
             trajectory.restore_nearest(logx, rho0)
         else:
@@ -389,8 +499,8 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0, tel
         last["rolled_back"] = rolled_back  # let the caller log commit-at-floor vs held distinctly
 
         # Selection-bias (axis E): the per-step signed moment shift injected by reject-and-resample,
-        # summed over the slot's rejected attempts. Replacement = the committed attempt's own applied
-        # increment (commit case) or a null move (held case). Nonzero only on resampled slots.
+        # summed over the slot's resampled attempts. Replacement = the committed attempt's own
+        # applied increment (commit case) or a null move (held case).
         sel_n = sel_E = 0.0
         if rejected_tel:
             if rolled_back:
@@ -402,14 +512,18 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0, tel
                 sel_n += max(-_SEL_CLIP, min(_SEL_CLIP, inj_n - repl_n))
                 sel_E += max(-_SEL_CLIP, min(_SEL_CLIP, inj_E - repl_E))
 
-        retries = RetryCounts(shrink=shrink_used, resample=resample_used)
-        events = StepEvents(
-            stall=int(last["flag"] == "stall"),
-            cap=int(last["flag"] == "cap"),
-            resample=retries.resample,
-            pin_skip=int(bool(last.get("pin_skipped"))),
+        # held: the slot rolled back and did not advance. floor: committed despite missing the
+        # accuracy tolerance.
+        slot = StepSlot(
+            held=rolled_back,
             floor=int((not last["converged"]) and (not rolled_back)),
         )
+        if retry_pi and not rolled_back and last.get("err") is None and not no_err_logged:
+            no_err_logged = True
+            LOGGER.info(
+                "[event] committed with no embedded error estimate (multistep self-start rung); "
+                "the accuracy gate is inactive until the solution history fills"
+            )
         if telemetry is not None:  # record the slot's F/E-axis telemetry into the open slot
             telemetry.rec("n_retry_shrink", shrink_used)
             telemetry.rec("n_retry_resample", resample_used)
@@ -417,7 +531,7 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, rho0, tel
             telemetry.rec("select_bias_n", sel_n)
             telemetry.rec("select_bias_E", sel_E)
             telemetry.rec("wall_dt", time.monotonic() - slot_t0)
-        yield logx_new, logx_new - logx, last, retries, events
+        yield logx_new, logx_new - logx, last, slot
         if rolled_back:
             holds += 1
             if holds > max_holds:
@@ -444,11 +558,15 @@ def stepping_refs(cfg):
     """Guide-line reference values for Telemetry.plot (dt floor/ceiling, pi tol, cfl guard) pulled
     from cfg -- telemetry itself never reads cfg."""
     ev = cfg.evolution
+    # per-species number survives only without a species-changing channel: "all" moves it between
+    # species by (i,i)<->(j,j), so the unit guide line would assert a conservation law the run lacks
+    procs = cfg.model.processes if "processes" in cfg.model else None
     return {
         "dlogx_min": ev.dlogx_min,
         "dlogx_max": ev.dlogx_max,
         "pi_tol": float(ev.pi.tol) if ev.step_control == "pi" else None,
         "cfl_guard": ev.cfl_guard,
+        "n_species_unit": None if procs == "all" else 1.0,
     }
 
 
@@ -464,39 +582,17 @@ def log_step(logger, telemetry, clock_str, last, *, extra="", tol=None):
     slot). `clock_str` is caller-formatted (best/neff use f"t={t:.3e}", phi4/phi4_n use
     f"logx={x:.3f}"); `extra` is a caller-built physics suffix inserted after e/e0 (phi4's n/n_eq,
     neff's N_eff, phi4_n's per-species brackets). A clean commit logs the step_line at INFO; a held
-    step logs `-- HELD [flag/reason]` at WARNING; a floor-commit (accepted despite missing the pi err
-    tol) logs `-- FLOOR-COMMIT [flag/reason]` at INFO. Also emits the species-0 pin-skip event."""
+    step logs `-- HELD` at WARNING; a floor-commit (accepted despite missing the pi err tol) logs
+    `-- FLOOR-COMMIT` at INFO. The [flag/reason] bracket comes from step_line, on every line. Also
+    emits the species-0 pin-skip event."""
     line = telemetry.step_line(clock_str, extra=extra)
-    flag, reason = last.get("flag"), last.get("reason")
     if last["converged"]:
         logger.info(line)
     elif last.get("rolled_back"):
-        logger.warning(f"{line} -- HELD [{flag}/{reason}]")
+        logger.warning(f"{line} -- HELD")
     else:
         err = last.get("err")
         suffix = f" err={err:.2g}>tol={tol:.2g}" if (err is not None and tol is not None) else ""
-        logger.info(f"{line} -- FLOOR-COMMIT [{flag}/{reason}]{suffix}")
+        logger.info(f"{line} -- FLOOR-COMMIT{suffix}")
     if last.get("pin_skipped"):
         logger.warning("[event] pin-skip species=0 (no leverage)")
-
-
-def trapezoidal_weights(x):
-    dx = torch.zeros_like(x)
-    dx[..., 1:-1] = (x[..., 2:] - x[..., :-2]) / 2
-    dx[..., 0] = (x[..., 1] - x[..., 0]) / 2
-    dx[..., -1] = (x[..., -1] - x[..., -2]) / 2
-    return dx
-
-
-def least_squares_linear_fit(x, y, w):
-    W = w.sum(dim=-1)
-    Sx = (w * x).sum(dim=-1)
-    Sy = (w * y).sum(dim=-1)
-    Sxx = (w * x**2).sum(dim=-1)
-    Sxy = (w * x * y).sum(dim=-1)
-    slope = (W * Sxy - Sx * Sy) / (W * Sxx - Sx**2)
-    intercept = (Sy - slope * Sx) / W
-
-    yhat = slope.unsqueeze(-1) * x + intercept.unsqueeze(-1)
-    wrmse = torch.sqrt(torch.sum(w * (y - yhat) ** 2, dim=-1) / W)
-    return slope, intercept, wrmse

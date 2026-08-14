@@ -46,7 +46,7 @@ def test_num_rho0_builds_direct_parameter():
     p = particle.net.generator_params
     assert isinstance(p, torch.nn.Parameter)
     assert p.shape == (3 * n_dist,)
-    _, corr = particle._split_params(p)
+    _, corr = particle._params_and_corr(p)
     torch.testing.assert_close(corr, torch.zeros(()), atol=1e-9, rtol=0)  # zeroed at init
     assert "net.generator_params" in dict(particle.named_parameters())
     assert not torch.allclose(p, p[0])  # generator components not all identical
@@ -173,76 +173,6 @@ def test_num_rho_positive_still_builds_net():
     assert torch.isfinite(log_probs).all()
 
 
-def test_energy_shift():
-    """apply_energy_shift(b) applies the exp(-b*E) energy reweight as an EXACT mixture reparametrization
-    (folded into generator_params, not a separate buffer factor): b>0 lowers the mean energy per
-    particle, and every observable sees it consistently -- forward (fit_quantity) == y^2*get_f both
-    before and after, and the closed-form energy density stays valid on the reweighted params."""
-    torch.set_default_dtype(torch.float64)
-    torch.manual_seed(0)
-
-    p = LearnedParticle(
-        num_rho=0,
-        mass=1.0,
-        is_boson=True,
-        temperature=1.0,
-        dofs=1,
-        generator_kwargs=dict(n_dist=8, **GEN_KWARGS),
-    )
-    rho = torch.zeros(4, 0)
-    p.set_logx(0.0)
-    p.prepare(rho)
-
-    with torch.no_grad():
-        n0 = float(p.get_number_density().mean())
-        e0 = float(p.get_energy_density().mean())
-    y = torch.linspace(0.1, 8, 20).unsqueeze(0).expand(4, -1)
-
-    def assert_forward_matches_get_f():  # forward (fit_quantity) == y^2 * get_f
-        fq = p.fit_quantity(rho, y)[0]
-        gf = (y**2 * p.get_f(y))[0]
-        assert torch.allclose(fq, gf, rtol=1e-10, atol=1e-12)
-
-    assert_forward_matches_get_f()
-
-    # a positive reweight downweights high energy -> mean energy per particle drops; consistency holds
-    p.apply_energy_shift(0.3)
-    p.prepare(rho)  # refresh the cached state from the reparametrized params
-    with torch.no_grad():
-        ebar = float(p.get_energy_density().mean()) / float(p.get_number_density().mean())
-    assert ebar < e0 / n0
-    assert_forward_matches_get_f()
-
-
-def test_energy_shift_boson_exact_identity():
-    """apply_energy_shift(b) on a boson multiplies fit_quantity pointwise by exactly exp(-b*z),
-    z=(E-m)/T: corr = log_norm(params) - log(n_dist) and the reweight's own normalization shift move
-    by the identical amount and cancel exactly (see LearnedParticle.energy_reweight_response)."""
-    torch.set_default_dtype(torch.float64)
-    torch.manual_seed(1)
-    p = LearnedParticle(
-        num_rho=0,
-        mass=1.0,
-        is_boson=True,
-        temperature=1.0,
-        dofs=1,
-        generator_kwargs=dict(n_dist=8, **GEN_KWARGS),
-    )
-    rho = torch.zeros(4, 0)
-    p.set_logx(0.0)
-    p.prepare(rho)
-    y = torch.linspace(0.1, 8, 20).unsqueeze(0).expand(4, -1)
-    g_old = p.fit_quantity(rho, y)[0].detach().clone()
-    E = p.get_energy(y)[0]
-    z = (E - float(p.mass.reshape(-1)[0])) / p.temperature
-
-    b = 0.3
-    p.apply_energy_shift(b)
-    p.prepare(rho)
-    g_new = p.fit_quantity(rho, y)[0].detach()
-    torch.testing.assert_close(g_new, g_old * torch.exp(-b * z), rtol=1e-10, atol=1e-12)
-
-
 def test_eta_log_shift_scales_fit_quantity_exactly():
     """apply_eta_log_shift(delta) scales fit_quantity by exactly exp(delta), for both boson and
     fermion -- corr is a uniform logit shift (softmax-invariant on the mixture shape), so it factors
@@ -347,7 +277,7 @@ def test_reinit_generator_params_zeroes_corr_and_keeps_parameter_identity():
     p.reinit_generator_params(sub_seed=7)
     assert p.net.generator_params is gp_before  # same object, mutated in place
 
-    _, corr = p._split_params(p.net.generator_params)
+    _, corr = p._params_and_corr(p.net.generator_params)
     torch.testing.assert_close(corr, torch.zeros(()), atol=1e-9, rtol=0)
 
 

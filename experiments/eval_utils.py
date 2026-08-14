@@ -7,13 +7,7 @@ import math
 
 import torch
 
-from experiments.utils import least_squares_linear_fit, trapezoidal_weights
-
-
-def restore_fn(cfg, trajectory):
-    # nearest snapshot (default; param-space interpolation is unreliable, see trajectory.py) or interpolated
-    interp = getattr(cfg.evaluation, "interpolate", False)
-    return trajectory.restore_interpolated if interp else trajectory.restore_nearest
+from experiments.mathutils import least_squares_linear_fit, trapezoidal_weights
 
 
 def setpoint_logxs(cfg, trajectory):
@@ -22,9 +16,9 @@ def setpoint_logxs(cfg, trajectory):
     if not logxs:
         return []
     ev = cfg.evaluation
-    if getattr(ev, "setpoints_from_training", False):
+    if ev.setpoints_from_training:
         sel = list(logxs)
-    elif getattr(ev, "setpoints", None):
+    elif ev.setpoints:
         sel = sorted(math.log(float(s)) for s in ev.setpoints)
     else:
         idx = torch.linspace(0, len(logxs) - 1, min(5, len(logxs))).round().long().tolist()
@@ -43,44 +37,75 @@ def record_feature(feats, name, value, std=None):
         f.setdefault("std", []).append(std)
 
 
+def _se_of_mean(std):
+    # error bar on the PLOTTED value, which is a mean over the Ns outer samples: the per-sample MC
+    # errors add in quadrature and divide by Ns, so this is ~sqrt(Ns) below their mean
+    return float(std.reshape(-1).square().sum().sqrt() / std.numel())
+
+
+def _abs_std(bd):
+    # std of |C/H| from the signed per-sample mean/std, folded normal: Var|X| = Var X + (E X)^2
+    # - (E|X|)^2 with E|X| = s*sqrt(2/pi)*exp(-m^2/2s^2) + m*erf(m/(s*sqrt2)). Substituting
+    # E|X| ~ |E X| instead cancels the correction identically and leaves std(X).
+    m, s = bd.net, bd.net_std.clamp(min=torch.finfo(bd.net_std.dtype).tiny)
+    z = m / s
+    e_abs = s * math.sqrt(2 / math.pi) * torch.exp(-0.5 * z**2) + m * torch.erf(z / math.sqrt(2))
+    var = (s**2 + m**2 - e_abs**2).clamp(min=0.0)
+    return _se_of_mean(var.sqrt())
+
+
+def process_labels(bath, *, by_repr=None, by_class=None):
+    """Display label per `bath.process_keys()` entry, for collision_breakdown_features' `labels`.
+
+    The breakdown is keyed by process_keys() (class-qualified), so a table keyed by bare repr or by
+    class name has to be joined through process_list rather than looked up directly."""
+    out = {}
+    for proc, key in zip(bath.process_list, bath.process_keys(), strict=True):
+        label = (by_repr or {}).get(repr(proc)) or (by_class or {}).get(type(proc).__name__)
+        out[key] = label or key
+    return out
+
+
 def collision_breakdown_features(feats, breakdown, *, per_process=None, labels=None):
-    """Record the combined gain/loss/net rate features; `per_process` (dict repr -> CollisionBreakdown,
-    from Bath.get_collision_breakdown(by_process=True)) additionally records per-process copies under
-    bracketed names like "coll_over_h[2<->3]" -- the xdependence plotter matches them by prefix.
-    `labels` maps raw process reprs to display strings (defaults to the repr)."""
+    """Record the combined gain/loss/net rate features; `per_process` (dict process_key ->
+    CollisionBreakdown, from Bath.get_collision_breakdown(by_process=True)) additionally records
+    per-process copies under bracketed names like "coll_over_h[2<->3]" -- the xdependence plotter
+    matches them by prefix. `labels` maps process keys to display strings (see process_labels)."""
     record_feature(
-        feats, "gain_over_h", breakdown.gain.mean().item(), breakdown.gain_std.mean().item()
+        feats, "gain_over_h", breakdown.gain.mean().item(), _se_of_mean(breakdown.gain_std)
     )
     record_feature(
-        feats, "loss_over_h", breakdown.loss.mean().item(), breakdown.loss_std.mean().item()
+        feats, "loss_over_h", breakdown.loss.mean().item(), _se_of_mean(breakdown.loss_std)
     )
-    record_feature(
-        feats, "coll_over_h", breakdown.net.abs().mean().item(), breakdown.net_std.mean().item()
-    )
+    # |net| paired with the std of |net| (not of the signed net): near the freeze-out zero crossing
+    # the signed std exceeds E[|net|], and mean-std would go negative on a log axis
+    record_feature(feats, "coll_over_h", breakdown.net.abs().mean().item(), _abs_std(breakdown))
     record_feature(feats, "hubble", breakdown.hubble.mean().item())
     for key, bd in (per_process or {}).items():
         label = (labels or {}).get(key, key)
         record_feature(
-            feats, f"gain_over_h[{label}]", bd.gain.mean().item(), bd.gain_std.mean().item()
+            feats, f"gain_over_h[{label}]", bd.gain.mean().item(), _se_of_mean(bd.gain_std)
         )
         record_feature(
-            feats, f"loss_over_h[{label}]", bd.loss.mean().item(), bd.loss_std.mean().item()
+            feats, f"loss_over_h[{label}]", bd.loss.mean().item(), _se_of_mean(bd.loss_std)
         )
-        record_feature(
-            feats, f"coll_over_h[{label}]", bd.net.abs().mean().item(), bd.net_std.mean().item()
-        )
+        record_feature(feats, f"coll_over_h[{label}]", bd.net.abs().mean().item(), _abs_std(bd))
 
 
 def phi_fit(f_learned, energy, temperature, sign, *, form):
-    """Fit Phi(E) = (E + mu)/T to a line, weighted by f*dE; returns fit arrays + recovered (T, mu, wrmse).
+    """Fit Phi(E) = (E - mu)/T to a line, weighted by f*dE; returns fit arrays + recovered (T, mu, wrmse).
 
-    `log` keeps the whole grid; `linear` masks the high-E tail (z < 10) where f underflows."""
+    f = 1/(exp((E - mu)/T) - sign), so Phi = log((1 + sign*f)/f) = (E - mu)/T: slope = 1/T and
+    intercept = -mu/T, hence mu = -intercept*T. Same sign convention as particle.chem_pot.
+
+    The two forms differ ONLY in the fit range (Phi itself is the same expression either way):
+    `log` keeps the whole grid, `linear` drops the E/T >= 10 tail where f underflows. The names are
+    the downstream plot's axis scale, not two numerical routes."""
+    Phi = torch.log((1 + sign * f_learned) / f_learned)
     if form == "log":
-        Phi = torch.log((1 + sign * f_learned) / f_learned)
         mask = torch.ones_like(energy, dtype=torch.bool)
     else:
-        Phi = -torch.log(f_learned / (1 + sign * f_learned))
-        mask = (energy / temperature) < 10
+        mask = (energy / temperature) < 10  # E/T, not z: E != y for a massive species
     E, Phi_m = energy[mask], Phi[mask]
     w = f_learned[mask] * trapezoidal_weights(E)
     slope, intercept, wrmse = least_squares_linear_fit(E, Phi_m, w)
@@ -90,7 +115,7 @@ def phi_fit(f_learned, energy, temperature, sign, *, form):
         "Phi_learned": Phi_m.detach().cpu(),
         "Phi_fit": Phi_fit.detach().cpu(),
         "temperature": (1 / slope).item(),
-        "chem_potential": (intercept / slope).item(),  # mu = intercept*T, T = 1/slope
+        "chem_potential": (-intercept / slope).item(),  # mu = -intercept*T, T = 1/slope
         "wrmse": wrmse.item(),
     }
 
@@ -107,7 +132,7 @@ def setpoint_vals(particle, z, *, exact_eta=True):
     energy = particle.get_energy(y)
     # gamma-mixture components (LearnedParticle only); the trainable EquilibriumParticle has no mixture,
     # so it reports empty component arrays (n_dist=0 -> the mixture plot page is skipped for it).
-    gen = getattr(particle, "generator", None)
+    gen = particle.generator
     if gen is not None:
         log_w, conc, rate = gen.generator._unpack_params(particle._state.gen_params)
         weights, conc, rate = log_w.exp().squeeze(0), conc.squeeze(0), rate.squeeze(0)
@@ -140,10 +165,11 @@ def setpoint_vals(particle, z, *, exact_eta=True):
 def xdependence_point(particle, y_grid, n_start=None, e_start=None):
     """Scalar moments + (T, mu) from a log Phi fit at the particle's current x (B=1); caller adds |C/H|.
 
-    n_start/e_start = the boundary abundance/energy density at x0. The elastic 2<->2 collision
-    conserves both exactly, so n(x)/n(x0) and e(x)/e(x0) are pure solver-error meters (== 1 when the
-    solve is good) -- the honest accuracy tests, distinct from the relic n/n_eq (which rises as the
-    mass suppresses n_eq)."""
+    n_start/e_start = the boundary abundance/energy density at x0. Whether n(x)/n(x0) and e(x)/e(x0)
+    are conservation meters is the CALLER's physics, not this function's: for an elastic 2<->2
+    collision at fixed mass both are conserved exactly and the ratios are pure solver-error meters;
+    for neff (neutrino heating), best's 2<->3, or any massive species whose comoving mass grows they
+    are not. Distinct in any case from the relic n/n_eq, which rises as the mass suppresses n_eq."""
     T = particle.temperature
     n = particle.get_number_density().mean().item()
     n_eq = particle.equilibrium_partner.get_number_density().mean().item()

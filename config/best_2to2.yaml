@@ -24,8 +24,8 @@ model:
 bath:
  _target_: experiments.best.bath.Elastic2to2
  coupling: ${model.coupling}   # rho_prior is passed in code (init_physics_post), not from config
- mP: 1.0                  # unused (StaticBox.get_hubble is pinned to 1)
- mass0: ${model.mass0}
+ mP: 1.0                  # mP/mass0 are Bath ctor requirements, unused here (StaticBox.get_hubble
+ mass0: ${model.mass0}    # is pinned to 1)
 
 training:
  batchsize: 2000          # Ns outer samples; cuts the per-step variance of the 2->2 flux and the seed-fragile energy leak (unbiased)
@@ -39,9 +39,10 @@ evolution:
  dlogx: 25.0              # initial dt; the pi controller is inert here (96% of steps sit at dlogx_max
                           # with err ~1e-3 of tol=1.0), so dlogx_max is the de-facto accuracy knob
  dlogx_min: 5.0           # reject-and-retry floor; keeps the 5x shrink headroom the old 25/150 pair had
- dlogx_max: 25.0          # scan18 dt scan at fixed t_max/B: 150->25 cuts the number leak 6.3e-3->9.5e-4
-                          # (p=1.06) and the energy leak 5.8e-4->1.5e-5 (p=2.03), at ~5x the wall time.
-                          # error_norm.rtol does NOT reach this: c_mc*sigma_MC swamps the error scale.
+ dlogx_max: 25.0          # measured dt scan at fixed t_max/B: 150->25 cuts the number leak
+                          # 6.3e-3->9.5e-4 (p=1.06) and the energy leak 5.8e-4->1.5e-5 (p=2.03), at
+                          # ~5x the wall time. error_norm.rtol does NOT reach this: c_mc*sigma_MC
+                          # swamps the error scale.
  cfl_guard: 0.05
  pi:
   err_floor: 1e-3         # kill sub-tol MC-noise whiplash rejections on the heavy-tailed 2->2 flux
@@ -54,10 +55,10 @@ collision:
 pretrain:
  gate_tol: 5e-2           # relative L2(y^2 f, y^2 f0); the gamma mixture should fit the sigmoid easily
  gate_val_tol: 3e-5       # the fit is bimodal: clean seeds land at 9e-7 (worst 3e-6) and blown ones at
-                          # ~1e2, so any cut in that 4-decade gap classifies identically -- not a tuned
-                          # edge. gate_tol alone does not catch the blown basin (it reads 0.35%).
+                          # ~1e2, so any cut in that ~7.5-decade gap classifies identically -- not a
+                          # tuned edge. gate_tol alone does not catch the blown basin (it reads 0.35%).
                           # NOTE this grades the unweighted in-window grid loss, not the 1/t-weighted
-                          # functional the fit now minimizes; see PRETRAIN_TAIL_LEAK_FINDINGS.md.
+                          # functional the fit minimizes.
  gate_retries: 5          # a bad seed plateaus well short of the gate within the shared default of
                           # 2; redrawing needs more attempts to find a new basin
  reinit_on_retry: true    # each retry redraws the particle's weights + a fresh sub-seed

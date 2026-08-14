@@ -25,9 +25,8 @@ evolution:
  dlogx_min: 0.01
 
 picard:
- n_tol: 1e-3
  max_iters: 25
- patience: 5
+ plateau_patience: 5
  eta_plateau: 0.03
 
 evaluation:

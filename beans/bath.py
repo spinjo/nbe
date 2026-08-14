@@ -1,42 +1,50 @@
 import contextlib
 import itertools
 import math
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import torch
 from madspace import Flow, TPropagatorMapping, default_context, default_cuda_context
 from madspace.torch import FunctionModule
 
+from beans.distributed import all_reduce_sum_, get_world_size
 from beans.kinematics import (
     get_mass,
     sample_spherical_angles,
     spherical_to_cartesian,
     trafo_to_z_axis,
 )
+from beans.logger import LOGGER
 from beans.natgrad import FlowTrainer
-from experiments.distributed import all_reduce_sum_, get_world_size
-from experiments.logger import LOGGER
+from beans.natgrad.flow_condition import FlowCondition, automatic_names
+from beans.natgrad.flow_mirror import FlowMirror
+from beans.natgrad.flow_trainer import ArmedStash, TrainStash
 
 # unique per-flow prefix (two Flows sharing a prefix in one Context is a ValueError)
 _madnis_flow_counter = itertools.count()
+
+# t-propagator invariant sampling exponent; one value for every process in the repo
+_INVARIANT_POWER = 0.7
 
 
 def _madnis_context(device: torch.device):
     return default_cuda_context() if device.type == "cuda" else default_context()
 
 
+def _madnis_param_key(name):
+    # drop the build-order-dependent "flowN_:" prefix so saved flow params reload under any index
+    return name.split(":", 1)[1]
+
+
 @dataclass(frozen=True)
 class CollisionStepTerm:
-    """Per-outer-sample Euler step term y^2*(C/H). All shape (Ns,)."""
+    """Per-outer-sample Euler step term g_p*(C/H) in the particle's g_measure. All shape (Ns,)."""
 
-    step_term: torch.Tensor  # y^2 * (C/H)(y_s)
+    step_term: torch.Tensor  # y^2 * E^(p-1) * (C/H)(y_s), p = the particle's g_power
     std: torch.Tensor
     c_over_h: torch.Tensor  # C/H = df/dlogx
-    kappa: torch.Tensor = (
-        None  # (Gamma_-/H) d/df-style specific relaxation rate = -d(C/H)/df at the observed leg,
-        # >=0; the diagonal Jacobian for the semi-implicit (Patankar) solve. Unweighted (a rate on f).
-    )
+    # -d(C/H)/df at the observed leg, >=0: the Patankar diagonal, unweighted (a rate on f)
+    kappa: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -58,66 +66,52 @@ class Bath:
         particles,
         mP,
         mass0,
-        use_gpu=True,
-        num_streams=1,
         madnis=None,
     ):
-        # derived classes must set self.process_list and self.process_list_by_particle
         self.particles = particles
         self.mP = mP
         self.mass0 = mass0
+        # derived classes fill these; declared here so every Bath has them
+        self.process_list = []
+        self.process_list_by_particle = {}
 
         # optional MadNIS importance-sampling flow; off unless enabled
         self.madnis_cfg = madnis if (madnis and madnis.enabled) else None
+        self._madnis_state = {}  # warm-start flow params, applied at lazy build time
         if self.madnis_cfg is not None:
             loss = self.madnis_cfg.loss
-            assert loss in ("variance", "kl"), (
-                f"collision.madnis.loss must be variance|kl, got {loss}"
-            )
-            assert get_world_size() == 1, (
-                "MadNIS flow needs synced params across ranks (not yet); run single-process"
-            )
+            if loss not in ("variance", "kl"):
+                raise ValueError(f"collision.madnis.loss must be variance|kl, got {loss!r}")
+            if get_world_size() != 1:
+                raise ValueError(
+                    "MadNIS flow needs synced params across ranks (not yet); run single-process"
+                )
 
         self.tiny = self.particles[0].tiny
         self.eps = self.particles[0].eps
 
-        self.pool = (
-            CPUThreadPool(num_streams)
-            if not use_gpu or not torch.cuda.is_available()
-            else CUDAStreamThreadPool(num_streams)
-            if num_streams > 1
-            else CUDAStreamPool(num_streams)
-        )
-        LOGGER.info(f"Initialized {self.pool}")
-
-        self.results = None  # per-process collision results cache
-
-    def get_collision_operator(self, rho, *args, **kwargs):
-        raise NotImplementedError
-
     def reset(self):
         for proc in self.process_list:
             proc.reset()
-        self.results = None
 
     def prepare(self, rho):
         for particle in self.particles:
             particle.prepare(rho)
 
-            # force populate to avoid races (the cheap moments consumed downstream, e.g. in get_hubble)
+            # populate the cheap moments here, once, since every process below reads them
             particle.get_number_density()
             particle.get_energy_density()
 
     def get_hubble(self):
         rho = self.particles[0].rho
-        x = math.exp(self.particles[0]._logx) * rho.new_ones(rho.shape[0]).view(-1, 1, 1)
+        x = math.exp(self.particles[0].logx) * rho.new_ones(rho.shape[0]).view(-1, 1, 1)
         mP = (self.mP * x / self.mass0).clamp(min=self.tiny)
         grav = 1 / mP**2
         rho_total = 0.0
         for particle in self.particles:
             # a signed off-diagonal of a coupled matrix state carries no energy of its own -- the
             # bath's rho is the TRACE, so it opts out via in_energy_budget
-            if not getattr(particle, "in_energy_budget", True):
+            if not particle.in_energy_budget:
                 continue
             rho_total += particle.get_energy_density().view(-1, 1, 1)
         hubble = (8 * math.pi / 3 * grav * rho_total).clamp(min=self.tiny).sqrt()
@@ -129,22 +123,22 @@ class Bath:
 
     def _reduce_mc(self, delta):
         """Per-outer-sample inner-MC mean and standard error of `delta` (Ns, n_local), combined
-        across ranks. world_size==1 uses the direct two-pass mean/variance; world_size>1 all-reduces
-        the summary stats (s1, s2, count) and forms the pooled mean/variance."""
-        n_local = delta.shape[-1]
-        n_total = n_local * get_world_size()
+        across ranks. Single-rank keeps torch's own two-pass variance; multi-rank hands the local
+        (mean, M2, count) summary to the shared reducer."""
         if get_world_size() == 1:
-            mean = delta.mean(dim=-1)
+            n = delta.shape[-1]
             var = delta.var(dim=-1, correction=1)
-        else:
-            s1 = delta.sum(dim=-1)
-            s2 = delta.square().sum(dim=-1)
-            stats = all_reduce_sum_(torch.stack([s1, s2]))  # one collective for both moments
-            S1, S2 = stats[0], stats[1]
-            mean = S1 / n_total
-            var = (S2 - S1 * S1 / n_total) / (n_total - 1)
-        std = (var.clamp(min=self.tiny) / n_total).sqrt().clamp(min=self.eps)
-        return mean, std
+            std = (var.clamp(min=self.tiny) / n).sqrt().clamp(min=self.eps)
+            return delta.mean(dim=-1), std
+        return self._reduce_mc_stats(*self._chunk_stats(delta))
+
+    def _reduce_kappa(self, kappa_local):
+        """Cross-rank mean of a rank-local kappa mean. Every rank draws a different inner-MC subset
+        (see _split_nsamples) and all ranks hold the same local count, so a plain sum/world_size is
+        the pooled mean. Only the mean is reduced: kappa's variance never leaves this call."""
+        if get_world_size() == 1:
+            return kappa_local
+        return all_reduce_sum_(kappa_local.clone()) / get_world_size()
 
     @staticmethod
     def _chunk_stats(raw):
@@ -166,36 +160,104 @@ class Bath:
         return mean, m2, n
 
     def _reduce_mc_stats(self, mean, m2, n_local):
-        """Like `_reduce_mc`, but takes an already-combined local (mean, M2, count) summary instead
-        of a raw tensor -- lets a caller fold arbitrarily many chunks via `_combine_stats` at O(1)
-        memory instead of concatenating every chunk before reducing once."""
-        n_total = n_local * get_world_size()
-        if get_world_size() == 1:
+        """Per-outer-sample mean and standard error from an already-combined local (mean, M2, count)
+        summary -- lets a caller fold arbitrarily many chunks via `_combine_stats` at O(1) memory
+        instead of concatenating every chunk before reducing once.
+
+        Multi-rank uses the same Chan et al. combination as `_combine_stats`, in two collectives: the
+        global mean first, then Sum_r (M2_r + n_r*(mean_r - mean)^2). The one-pass (S2 - S1^2/n) form
+        cancels catastrophically on this estimator (large mean, small spread) and can go negative."""
+        world = get_world_size()
+        n_total = n_local * world
+        if world == 1:
             var = m2 / (n_local - 1)
         else:
-            s1, s2 = mean * n_local, m2 + mean * mean * n_local
-            stats = all_reduce_sum_(torch.stack([s1, s2]))
-            S1, S2 = stats[0], stats[1]
-            mean = S1 / n_total
-            var = (S2 - S1 * S1 / n_total) / (n_total - 1)
+            mean_local = mean
+            mean = all_reduce_sum_(mean_local * n_local) / n_total
+            m2_global = all_reduce_sum_(m2 + n_local * (mean_local - mean).square())
+            var = m2_global / (n_total - 1)
         std = (var.clamp(min=self.tiny) / n_total).sqrt().clamp(min=self.eps)
         return mean, std
 
+    def process_keys(self):
+        """One identity key per entry of `process_list`, used everywhere a process needs a name: the
+        madnis state dict, the training diagnostics and `get_collision_breakdown(by_process=True)`.
+
+        `repr(proc)` alone is only idxs_in<->idxs_out and genuinely collides (NeffMixingBath builds
+        MixingNuSelf and MixingNuPair on the same indices), which would cross-load flow parameters
+        and merge diagnostics. Qualifying by class separates those; a still-duplicate key falls back
+        to its position, so construction order is only load-bearing for true duplicates."""
+        keys, seen = [], set()
+        for i, p in enumerate(self.process_list):
+            k = f"{type(p).__name__}:{p!r}"
+            if k in seen:
+                k = f"{k}#{i}"
+            seen.add(k)
+            keys.append(k)
+        return keys
+
     def _ensure_madnis(self, device):
-        # build each flow once, serially outside the stream/thread pool (shared Context is not
-        # race-safe). No-op when madnis is off.
+        # build each flow once (two Flows may not share a Context prefix). No-op when madnis is off.
         if self.madnis_cfg is None:
             return
-        for proc in self.process_list:
-            proc._init_madnis(device, self.madnis_cfg)
+        for i, (key, proc) in enumerate(zip(self.process_keys(), self.process_list, strict=True)):
+            proc._init_madnis(
+                device, self.madnis_cfg, state=self._madnis_state.get(key), seed_index=i
+            )
+        if self._madnis_state and all(p._flow_fwd is not None for p in self.process_list):
+            # every flow is built: state keys no process consumed mean the process set / bath
+            # layout drifted since the save -- those flows silently started FRESH, so say so
+            unused = sorted(set(self._madnis_state) - set(self.process_keys()))
+            if unused:
+                LOGGER.warning(
+                    f"madnis warm-start state for {unused} matched no process (config drift since "
+                    "the save?) -- the unmatched flows started fresh"
+                )
+            self._madnis_state = {}  # applied (or reported); never re-checked
 
-    def madnis_training_step(self):
+    def madnis_trainers(self, device):
+        """Active FlowTrainers, building the flows if this is the first touch. The pretrain phase
+        needs them BEFORE its first collision call (train_samples override)."""
+        self._ensure_madnis(device)
+        if self.madnis_cfg is None:
+            return []
+        return [p._flow_trainer for p in self.process_list if p._flow_trainer is not None]
+
+    def madnis_state_dict(self):
+        """Flow parameters per process, for _save_state. `_flow_inv` shares storage with `_flow_fwd`,
+        so one copy serves both. Keyed by `process_keys`. The per-flow `flowN_:` prefix is stripped:
+        N is a per-bath build index, so it need not match on reload."""
+        return {
+            key: {
+                _madnis_param_key(k): v.detach().clone()
+                for k, v in p._flow_fwd.global_params.items()
+            }
+            for key, p in zip(self.process_keys(), self.process_list, strict=True)
+            if p._flow_fwd is not None
+        }
+
+    def load_madnis_state(self, state):
+        """Stash a madnis_state_dict for the lazy flow build to apply (warm start). Applied in
+        _init_madnis, which then skips the seeded reinit."""
+        self._madnis_state = dict(state or {})
+
+    def madnis_training_step(self, during_march=False):
         """One online update per CollisionTerm with an active flow trainer, consuming the stash left
-        by its last collision_contribution call. Needs grad, so not @no_grad."""
+        by its last collision_contribution call. Needs grad, so not @no_grad.
+        `during_march` marks the stepper's in-march call: terms with training.march_updates=false
+        drop their stash there (flow frozen after pretrain, sampling only)."""
         diagnostics = {}
-        for proc in self.process_list:
+        for key, proc in zip(self.process_keys(), self.process_list, strict=True):
             if proc._flow_trainer is not None and proc._train_stash is not None:
-                diagnostics[repr(proc)] = proc._flow_trainer.step(proc._train_stash)
+                if isinstance(proc._train_stash, ArmedStash):
+                    raise RuntimeError(
+                        f"{key}: collision_contribution left an armed stash -- its override must "
+                        "call _finish_train_stash(integrand) before returning"
+                    )
+                if during_march and not proc._madnis_march_updates:
+                    proc._train_stash = None
+                    continue
+                diagnostics[key] = proc._flow_trainer.step(proc._train_stash)
                 proc._train_stash = None
         return diagnostics
 
@@ -212,25 +274,34 @@ class Bath:
         yield
 
     @torch.no_grad()  # detached data; also keeps madspace off the autograd tape
-    def get_collision_step_term(self, y1, nsamples, ip=0, accumulate=1):
+    def get_collision_step_term(self, y1, nsamples, ip=0, accumulate=1, for_training=True):
         """Per-outer-sample step term y^2*(C/H) and its MC std, for particle `ip`.
 
         y1 (Ns,)/(Ns,1) is the fixed outer momentum; inner MC over nsamples. Requires particles
         prepared at batch B=Ns. Multi-GPU splits the inner MC across ranks; y1 must match across ranks.
 
         `accumulate` (>=1) draws that many independent inner-MC chunks and pools them once,
-        equivalent to a single nsamples*accumulate draw (std ~1/sqrt(accumulate))."""
+        equivalent to a single nsamples*accumulate draw (std ~1/sqrt(accumulate)).
+
+        `for_training=False` (diagnostic callers, e.g. the shadow redraw) must not arm the
+        flow-trainer stash: madnis would otherwise train on an off-solution draw."""
         y1 = y1.reshape(-1, 1)  # (Ns, 1)
         self._ensure_madnis(y1.device)
         E1 = self.particles[ip].get_energy(y1)
         H = self.get_hubble().reshape(-1, 1)  # global per outer sample
         n_local = self._split_nsamples(nsamples)
+        for proc in self.process_list_by_particle[ip]:
+            # the step term divides by 2*E1*H below; the training row weight must carry the SAME
+            # factor (deliverable weighting) -- hand it down so the two can never diverge
+            proc._train_denom = 2 * E1 * H
 
         def chunk():  # one inner-MC draw -> per-inner-sample (net, kappa) C/H estimators (Ns, n_local)
             integrand = 0.0
             kappa = 0.0
             for proc in self.process_list_by_particle[ip]:
-                proc.collision_contribution(n_local, y1=y1, breakdown=False, with_kappa=True)
+                proc.collision_contribution(
+                    n_local, y1=y1, breakdown=False, with_kappa=True, for_training=for_training
+                )
                 integrand = integrand + proc.results["integrand"]  # amp * Lambda * det (net)
                 kappa = (
                     kappa + proc.results["integrand_kappa"]
@@ -240,9 +311,7 @@ class Bath:
         if accumulate == 1:
             net_ch, kappa_ch = chunk()
             c_over_h, std = self._reduce_mc(net_ch)
-            kappa_over_h = kappa_ch.mean(
-                dim=-1
-            )  # relaxation rate: affects iteration only, mean is enough
+            kappa_over_h = self._reduce_kappa(kappa_ch.mean(dim=-1))
         else:
             # fold chunks via Chan et al.'s parallel-variance combination -- bounds memory to one
             # chunk regardless of `accumulate` (see get_collision_breakdown, same pattern).
@@ -253,7 +322,7 @@ class Bath:
                 stats = new_stats if stats is None else self._combine_stats(stats, new_stats)
                 kappas.append(kappa_ch.mean(dim=-1))
             c_over_h, std = self._reduce_mc_stats(*stats)
-            kappa_over_h = torch.stack(kappas).mean(dim=0)
+            kappa_over_h = self._reduce_kappa(torch.stack(kappas).mean(dim=0))
 
         y2 = y1.squeeze(-1) ** 2
         # g_p-weight y^2*E1^(p-1): p=1 (default) is the byte-identical y^2-only fast path; p=0/2 fold
@@ -280,7 +349,7 @@ class Bath:
         many independent inner-MC chunks (gain/loss/net drawn jointly, so net=gain-loss exactly),
         equivalent to one nsamples*accumulate draw at fixed per-chunk memory.
 
-        `by_process` returns (total, {repr(proc): CollisionBreakdown}) instead; total is identical
+        `by_process` returns (total, {process_keys() name: CollisionBreakdown}) instead; total is identical
         to by_process=False."""
         y1 = y1.reshape(-1, 1)  # (Ns, 1)
         self._ensure_madnis(y1.device)
@@ -351,31 +420,84 @@ class Bath:
         total = to_breakdown(reduced_total)
         if not by_process:
             return total
-        per = {}
-        for proc, r in zip(procs, reduced_per, strict=True):
-            key = repr(proc)
-            if key in per:  # two processes with identical index patterns: disambiguate
-                key = f"{key}#{len(per)}"
-            per[key] = to_breakdown(r)
+        keys = dict(zip(self.process_list, self.process_keys(), strict=True))
+        per = {keys[proc]: to_breakdown(r) for proc, r in zip(procs, reduced_per, strict=True)}
         return total, per
 
 
-class Task:
-    def execute(self, stream: torch.cuda.Stream | None = None, **kwargs):
-        if stream is None:
-            return self._execute(**kwargs)
-        else:
-            with torch.cuda.stream(stream):
-                self._execute(**kwargs)
+@dataclass(frozen=True)
+class _FlowLayout:
+    """Which MadNIS flow column carries which integration variable.
+
+    The observed leg is pinned to +z, so the integrand -- a function of |p| and invariants only --
+    still has a residual U(1) about that axis. The FIRST free leg's azimuth is that gauge angle: it is
+    drawn but never flowed, and the later legs' azimuths ride as differences against it. What is left
+    is exactly the variables the integrand depends on: each free leg's momentum, its polar angle
+    (= the relative angle to the observed leg) and its relative azimuth, then the final randoms.
+    """
+
+    y: tuple  # per free leg: column of its momentum
+    costheta: tuple  # per free leg: column of its polar angle
+    dphi: tuple  # per free leg: column of its relative azimuth; None for the gauge leg
+    randoms: slice  # trailing final-state randoms
+    dim: int
+
+    @classmethod
+    def build(cls, n_free, n_random):
+        y, costheta, dphi, col = [], [], [], 0
+        for j in range(n_free):
+            y.append(col)
+            costheta.append(col + 1)
+            dphi.append(None if j == 0 else col + 2)
+            col += 2 if j == 0 else 3
+        return cls(
+            tuple(y), tuple(costheta), tuple(dphi), slice(col, col + n_random), col + n_random
+        )
 
 
-class CollisionTerm(Task):
+_MADSPACE_MAX_ROWS = 131072  # per-call row cap: bounds the madspace pool's footprint per call
+
+
+def _madspace_call(n_rows, device):
+    """Row slices for one logical madspace call, carrying the ownership/sync discipline every
+    madspace call site MUST follow (scan26 postmortem). madspace's outputs are views into its
+    internal memory pool, and the NEXT madspace call resets/reuses that pool -- so the caller must
+    queue a torch-side clone() of every output inside the loop body, before advancing. This
+    generator then (a) host-syncs torch's current stream before the first chunk so the inputs
+    exist, and (b) device-syncs after every chunk so the clones have materialized before the next
+    call recycles the memory they read (torch's current-stream sync alone does not cover madspace's
+    own streams). Returning un-cloned madspace tensors is how scan26 died: the consumers raced the
+    following call's pool reuse (cudaErrorIllegalAddress at the next sync).
+
+    The per-chunk sync guards a SECOND hazard its placement makes easy to miss: releasing the last
+    python reference to a madspace output frees that storage host-side immediately, with no
+    ordering against a clone torch has merely ENQUEUED. So it must stay BETWEEN the caller's
+    clone() and the rebinding of the output names on the next iteration -- moving it, or eliding it
+    because the loop usually has one chunk, is enough to bring the crash back. Call sites that need
+    the rule without the chunking use flow_mirror._own_madspace."""
+    on_cuda = device.type == "cuda"
+    if on_cuda:
+        torch.cuda.current_stream(device).synchronize()
+    for lo in range(0, n_rows, _MADSPACE_MAX_ROWS):
+        yield slice(lo, min(lo + _MADSPACE_MAX_ROWS, n_rows))
+        if on_cuda:
+            torch.cuda.synchronize(device)
+
+
+def _lab_azimuths(phis):
+    # phis[0] is the residual gauge rotation about the observed leg's +z axis; the others are drawn
+    # RELATIVE to it. The shear (phi_0, dphi_k) -> (phi_0, phi_0 + dphi_k) preserves the measure on
+    # the torus, so every lab azimuth stays uniform with density 1/(2 pi) -- the draw is unchanged in
+    # law, only relabelled so the integrand's dependence sits in the flowed columns.
+    return [phis[0], *(phis[0] + phi for phi in phis[1:])]
+
+
+class CollisionTerm:
     def __init__(
         self,
         idxs_in,
         idxs_out,
         particles,
-        invariant_power=0.7,
         multiplicity=1.0,
         f_eval_floor=None,
     ):
@@ -400,18 +522,23 @@ class CollisionTerm(Task):
         # not phase-space-constrained); integration_order=[0..n_out-2] is always a valid t-propagator chain
         n_out = len(idxs_out)
         self.mapping = TPropagatorMapping(
-            integration_order=list(range(n_out - 1)), invariant_power=invariant_power
+            integration_order=list(range(n_out - 1)), invariant_power=_INVARIANT_POWER
         )
 
-        # MadNIS flow dims: 3 per free incoming leg (u_y, u_phi, u_costheta) + (3*n_out-4) final randoms.
-        # Observed leg i1 angles are excluded (pure gauge). Flow built lazily in _init_madnis.
-        self._madnis_D = 3 * (len(idxs_in) - 1) + 3 * n_out - 4
+        # MadNIS flow dims: 3 per free incoming leg (u_y, u_costheta, u_dphi) + (3*n_out-4) final
+        # randoms, MINUS the one gauge azimuth (see _FlowLayout; the observed leg's own angles are
+        # gauge too and were never in the flow). Flow built lazily in _init_madnis.
+        self._flow_layout = _FlowLayout.build(len(idxs_in) - 1, 3 * n_out - 4)
+        self._madnis_D = self._flow_layout.dim
         self._flow_fwd = None
         self._flow_inv = None
-        self._cache_sample = False
-        self._madnis_cache = None
+        self._flow_cond = None
+        self._flow_mirror = None
         self._flow_trainer = None
         self._train_stash = None
+        # (Ns,1) 2*E1*H handed down by the step term (see the arm site). Set on the first step-term
+        # call and never cleared, so a later breakdown-only call reuses the last step's factor.
+        self._train_denom = None
 
         self.results = None
 
@@ -423,40 +550,87 @@ class CollisionTerm(Task):
         string_out = "".join([str(idx) for idx in self.idxs_out])
         return f"{string_in}<->{string_out}"
 
-    def _init_madnis(self, device, cfg):
+    def _init_madnis(self, device, cfg, state=None, seed_index=0):
         # build this term's flow once (idempotent); see Bath._ensure_madnis for the serial-init constraint.
+        # `state` (warm start, from Bath.load_madnis_state) replaces the fresh parameters.
+        # `seed_index` is this term's position in its bath: the RNG seed must be reproducible from
+        # init_seed alone, so it cannot ride the process-global flow counter below (which only
+        # exists to keep madspace prefixes unique within a Context).
+        self._madnis_march_updates = bool(cfg.training.march_updates)
         if self._flow_fwd is not None:
             return
         ctx = _madnis_context(device)
         flow_index = next(_madnis_flow_counter)
+        # conditioning is automatic (no config knob): y1 always, rho when the march has control
+        # points -- see beans/natgrad/flow_condition.py
+        self._flow_cond = FlowCondition(automatic_names(self), self)
         flow = Flow(
             input_dim=self._madnis_D,
-            condition_dim=0,  # unconditioned
+            condition_dim=self._flow_cond.dim,
             prefix=f"flow{flow_index}_",
             bin_count=cfg.bin_count,
             subnet_hidden_dim=cfg.subnet_hidden_dim,
             subnet_layers=cfg.subnet_layers,
-            invert_spline=False,  # forward (sampling) is the cheap direction; inverse only in training
+            invert_spline=False,  # sampling only needs the forward direction; the inverse runs
+            # once, in FlowMirror.check_against
         )
         flow.initialize_globals(ctx)
         self._flow_fwd = FunctionModule(flow.forward_function(), context=ctx)
         self._flow_inv = FunctionModule(flow.inverse_function(), context=ctx)
-        # dedicated generator: training subsample draw stays off the global RNG stream
+        # torch mirror of the inverse pass: the natgrad score Jacobian needs PER-ROW parameter
+        # gradients, which madspace's batch-summed backward cannot give in one sweep (see flow_mirror)
+        self._flow_mirror = FlowMirror(
+            self._madnis_D,
+            cfg.bin_count,
+            cfg.subnet_layers,
+            prefix=f"flow{flow_index}_",
+            condition_dim=self._flow_cond.dim,
+        )
+        self._flow_mirror.check_against(self._flow_inv)
+        # dedicated generator: training subsample draw stays off the global RNG stream. Seeded
+        # HERE (not in the reinit below) so a warm-started flow gets the same stream as a fresh one.
         self._rng = torch.Generator(device=device)
-        # per-chunk (v, log q) stash for the training/score hook -- O(Ns*N*D) memory, so opt-in
-        self._cache_sample = cfg.cache_sample
+        if cfg.training.init_seed is not None:
+            self._rng.manual_seed(cfg.training.init_seed + seed_index)
         n_params = sum(p.numel() for p in self._flow_fwd.parameters())
-        LOGGER.info(f"MadNIS flow for {self!r}: D={self._madnis_D}, params={n_params}")
+        LOGGER.info(
+            f"MadNIS flow for {self!r}: D={self._madnis_D}, cond={self._flow_cond!r}, "
+            f"params={n_params}"
+        )
 
         training_cfg = cfg.training
         if training_cfg.mode:
             self._flow_trainer = FlowTrainer(self, cfg.loss, training_cfg)
 
-        init_seed = training_cfg.init_seed
-        if init_seed is not None:
+        if state is not None:
+            # a loaded flow replaces BOTH the madspace init and the seeded reinit below
+            gp = self._flow_fwd.global_params
+            by_key = {_madnis_param_key(k): k for k in gp.keys()}
+            if set(state) != set(by_key):
+                raise ValueError(
+                    f"madnis flow state for {self!r} does not match this flow's parameters "
+                    f"(missing {sorted(set(by_key) - set(state))}, "
+                    f"unexpected {sorted(set(state) - set(by_key))}) -- config changed, or the flow "
+                    f"dimension did (the coupling-block count follows D={self._madnis_D})?"
+                )
+            with torch.no_grad():
+                for key, tensor in state.items():
+                    param = gp[by_key[key]]
+                    if tuple(tensor.shape) != tuple(param.shape):
+                        raise ValueError(
+                            f"madnis flow state shape mismatch for {self!r}.{key}: "
+                            f"{tuple(tensor.shape)} vs {tuple(param.shape)} -- a different "
+                            f"condition set (now {self._flow_cond!r}) or phase-space "
+                            f"parametrization (now D={self._madnis_D}) changes the subnet inputs"
+                        )
+                    param.copy_(tensor.to(param.device, param.dtype))
+            LOGGER.info(f"Loaded MadNIS flow parameters for {self!r}")
+            return
+
+        if training_cfg.init_seed is not None:
             # seeded reinit of the (madspace-unseeded) hidden-layer weights for reproducibility;
-            # zero-init output layers (std==0) keep identity-at-init.
-            self._rng.manual_seed(init_seed + flow_index)
+            # zero-init output layers (std==0) keep identity-at-init. Draws from the freshly-seeded
+            # _rng above.
             with torch.no_grad():
                 for t in self._flow_fwd.global_params.values():
                     std = t.std(unbiased=False) if t.numel() > 1 else t.abs().max()
@@ -465,25 +639,16 @@ class CollisionTerm(Task):
                         * std
                     )
 
-    def _flow_apply(self, fn, x):
-        # (M, D) -> (y (M, D), det (M,)); madspace runs outside torch's stream discipline, so sync
-        # around the call on CUDA (mirrors _madspace_map).
-        on_cuda = x.device.type == "cuda"
-        if on_cuda:
-            current = torch.cuda.current_stream(x.device)
-            current.synchronize()
-        y, det = fn(x)
-        if on_cuda:
-            current.synchronize()
-        return y, det
-
-    def set_kwargs(self, **kwargs):
-        self.kwargs = kwargs
-
-    def _execute(self):
-        y1 = self.kwargs["y1"]
-        nsamples = self.kwargs["nsamples"]
-        return self.collision_contribution(nsamples, y1=y1)
+    def _flow_apply(self, fn, x, cond=None):
+        # (M, D) [+ (M, K) condition] -> (y (M, D), det (M,)); see _madspace_call for why every
+        # output is cloned inside the loop (mirrors _madspace_map)
+        rows = []
+        for sl in _madspace_call(x.shape[0], x.device):
+            y, det = fn(x[sl]) if cond is None else fn(x[sl], cond[sl])
+            rows.append((y.clone(), det.clone()))
+        if len(rows) == 1:
+            return rows[0]
+        return torch.cat([y for y, _ in rows]), torch.cat([d for _, d in rows])
 
     def collision_contribution(
         self, nsamples, y1, breakdown=True, for_training=True, with_kappa=False
@@ -508,21 +673,62 @@ class CollisionTerm(Task):
             self._finish_train_stash(self.results["integrand"])
 
     def _finish_train_stash(self, integrand):
-        """Rewrite `sample_phase_space`'s armed 4-tuple as the (v, log_q, hat_w) FlowTrainer.step
-        consumes. Every `collision_contribution` override MUST call this, or madnis training gets a
-        stash it cannot unpack (NEFF_MIXING_PLAN.md §0.7 F-S5)."""
-        if self._train_stash is None or len(self._train_stash) != 4:
+        """Rewrite sample_phase_space's ArmedStash as the TrainStash FlowTrainer.step consumes.
+
+        gd: IMPORTANCE-RESAMPLE the minibatch with p ~ c (c = the loss's own regression weight of
+        each pool row) and hand the trainer uniform rows (hat_w = +-1). Identical loss in
+        expectation to weighting a uniform subsample by c, but the deliverable weight's spread rides
+        in the row selection instead of starving the batch -- and for the variance loss p ~ c is
+        exactly zero-variance at arm time (the draw came from the current flow, so
+        exp(log_q_bar - log_g) = 1). natgrad: uniform subsample + weighted hat_w (its GN solve needs
+        g-distributed rows and the c variation across them -- see the mode fork below).
+        Every collision_contribution override must call this."""
+        if not isinstance(self._train_stash, ArmedStash):
             return
-        v_sub, log_q_sub, idx, base_shape = self._train_stash
-        row_norm = integrand.abs().mean(dim=-1, keepdim=True).expand(base_shape).reshape(-1)[idx]
-        # skip noise-floor rows (row mean ~0) so one huge sample can't blow up hat_w
-        degenerate = row_norm <= self.tiny
-        hat_w = torch.where(
-            degenerate,
-            torch.zeros_like(row_norm),
-            integrand.reshape(-1)[idx] / row_norm.clamp(min=self.tiny),
-        )
-        self._train_stash = (v_sub, log_q_sub, hat_w)
+        s = self._train_stash
+        self._train_stash = None  # a degenerate draw (no c mass) leaves no stash to train on
+        trainer = self._flow_trainer
+        if trainer is None:  # armed without a trainer (contract tests): nothing to resample FOR
+            return
+        with torch.no_grad():
+            weighted = (s.row_weight.reshape(-1, 1) * integrand.detach()).reshape(-1)
+            ok = torch.isfinite(weighted) & torch.isfinite(s.log_q) & torch.isfinite(s.v).all(-1)
+            weighted = torch.where(ok, weighted, torch.zeros_like(weighted))
+            # scale-free: c only sets a LAW, and the row weight carries 1/H which can be huge
+            weighted = weighted / weighted.abs().amax().clamp(min=self.tiny)
+            c = weighted.square() if trainer.loss_name == "variance" else weighted.abs()
+            total = float(c.sum())
+            if not math.isfinite(total) or total <= 0.0:
+                return
+            pool_ess = total**2 / (float(c.square().sum()) * c.numel())
+            n_train = min(trainer.train_samples, c.numel())
+            if trainer.mode == "natgrad":
+                # natgrad's GN solve regresses -c on the per-row scores: it needs rows ~ the flow's
+                # own draw and the c VARIATION across them (a c-resampled batch has c = const, i.e.
+                # a zero RHS, and its rows estimate the wrong Fisher metric). Uniform subsample
+                # without replacement; the tail n_val rows stay a disjoint holdout.
+                n_val = trainer.holdout_size(n_train)
+                idx = torch.randperm(c.numel(), generator=self._rng, device=c.device)[:n_train]
+                # mean|hat_w| = 1 keeps the trust region / LM scales unaffected
+                hat_w = weighted[idx] / weighted.abs().mean().clamp(min=self.tiny)
+            else:
+                # gd: resample with replacement -- duplicates are the faithful representation of a
+                # concentrated c, and gd has no holdout to keep disjoint
+                n_val = 0
+                idx = torch.multinomial(c, n_train, replacement=True, generator=self._rng)
+                hat_w = weighted[idx].sign()  # c[idx] > 0 guarantees +-1
+            # row = the OUTER sample each training row came from: its condition, and (in a
+            # rho-conditional march) the control point its i_rest particles must be prepared at
+            self._train_stash = TrainStash(
+                s.v[idx],
+                s.log_q[idx],
+                None if s.cond is None else s.cond[idx],
+                idx // s.base_shape[1],
+                hat_w,
+                n_val,
+                pool_ess,
+                idx,
+            )
 
     def sample_phase_space(self, nsamples, y1, for_training=True):
         # y1 is the outer momentum (B, 1) broadcast over inner N; p_lab is (B, N, n_in+n_out, 4).
@@ -533,68 +739,116 @@ class CollisionTerm(Task):
         n_out = len(idxs_out)
         n_random = 3 * n_out - 4
 
-        # draw all random variables: free-leg momenta, observed-leg + free-leg angles, final randoms
+        # draw all random variables: free-leg momenta, free-leg angles, final randoms. The observed
+        # leg needs NO angles: it is pinned to +z below, which is legal because the integrand is
+        # rotation-invariant (|p| and invariants only) and leg i1 carries no angular density. The
+        # payoff is that each free leg's polar angle then IS its relative angle to the observed leg --
+        # the variable the integrand actually depends on, and one the flow can now learn.
         ys_rest, log_prob_rest = [], []
         for idx in i_rest:
             y_k, log_prob_k = self.particles[idx].sample_partner(nsamples=nsamples)
             ys_rest.append(y_k)
             log_prob_rest.append(log_prob_k)
 
-        phi1, theta1, _ = sample_spherical_angles(y1.shape, y1.device, y1.dtype)
-
         angles_rest = [sample_spherical_angles(y_k.shape, y_k.device, y_k.dtype) for y_k in ys_rest]
         base_shape = ys_rest[0].shape  # (Ns, N); len(idxs_in)>=2 guarantees >=1 free leg
-        randoms = torch.rand((*base_shape, n_random), device=y1.device)
+        randoms = torch.rand((*base_shape, n_random), device=y1.device, dtype=y1.dtype)
 
-        # optional MadNIS flow: map the draws to the unit cube (per free leg [u_y, u_phi, u_costheta],
-        # then the final randoms), push jointly through the flow, and map back. The importance weight
-        # gains exp(ld_to+ld_from) per leg and det_flow overall; an identity flow is the plain path.
+        # optional MadNIS flow: map the draws to the unit cube (_FlowLayout: per free leg
+        # [u_y, u_costheta, u_dphi] minus the gauge azimuth, then the final randoms), push jointly
+        # through the flow, and map back. The importance weight gains exp(ld_to+ld_from) per leg and
+        # det_flow overall; an identity flow is the plain path.
+        lay = self._flow_layout
         flow_factor_rest = det_flow = None
         if self._flow_fwd is not None:
             u_cols, ld_to_rest = [], []
-            for idx, y_k, (phi_k, theta_k, _) in zip(i_rest, ys_rest, angles_rest, strict=True):
+            for j, (idx, y_k, (phi_k, theta_k, _)) in enumerate(
+                zip(i_rest, ys_rest, angles_rest, strict=True)
+            ):
                 u_yk, ld_to_k = self.particles[idx].map_to_unit(y_k)
                 ld_to_rest.append(ld_to_k)
-                u_cols += [u_yk, phi_k / (2 * math.pi), (theta_k.cos() + 1) / 2]
+                u_cols += [u_yk, (theta_k.cos() + 1) / 2]
+                if lay.dphi[j] is not None:  # leg 0's azimuth is the gauge angle: never flowed
+                    u_cols.append(phi_k / (2 * math.pi))
             u = torch.cat([torch.stack(u_cols, dim=-1), randoms], dim=-1)  # (Ns, N, D)
-            v_flat, det_flow_flat = self._flow_apply(self._flow_fwd, u.reshape(-1, self._madnis_D))
+            # per-outer-row condition, repeated over the inner-MC axis (the flow sees one condition
+            # per row of the (Ns*N, D) grid)
+            cond = self._flow_cond.columns(self, y1)
+            cond_grid = (
+                None
+                if cond is None
+                else cond.unsqueeze(1)
+                .expand(*base_shape, cond.shape[-1])
+                .reshape(-1, self._flow_cond.dim)
+            )
+            v_flat, det_flow_flat = self._flow_apply(
+                self._flow_fwd, u.reshape(-1, self._madnis_D), cond_grid
+            )
             v = v_flat.view(u.shape)
             det_flow = det_flow_flat.view(base_shape)
+            # mirror det_out's masking: a non-finite or underflowed flow det zeroes the row's
+            # weight instead of poisoning the inner-MC mean (the row's inf log q is dropped by
+            # FlowTrainer.step's row guard)
+            det_flow = torch.where(
+                torch.isfinite(det_flow) & (det_flow > self.tiny),
+                det_flow,
+                torch.zeros_like(det_flow),
+            )
 
-            ys_rest, angles_rest, flow_factor_rest = [], [], []
+            ys_rest, angles_flowed, flow_factor_rest = [], [], []
             for j, idx in enumerate(i_rest):
-                y_kp, ld_from_k = self.particles[idx].map_from_unit(v[..., 3 * j])
-                phi_k = 2 * math.pi * v[..., 3 * j + 1]
-                theta_k = torch.arccos((2 * v[..., 3 * j + 2] - 1).clamp(-1.0, 1.0))
+                y_kp, ld_from_k = self.particles[idx].map_from_unit(v[..., lay.y[j]])
+                theta_k = torch.arccos((2 * v[..., lay.costheta[j]] - 1).clamp(-1.0, 1.0))
+                # the gauge azimuth bypasses the flow, so it keeps its drawn value
+                phi_k = (
+                    angles_rest[j][0] if lay.dphi[j] is None else 2 * math.pi * v[..., lay.dphi[j]]
+                )
                 ys_rest.append(y_kp)
-                angles_rest.append((phi_k, theta_k, 1 / (4 * math.pi)))  # angle prob stays uniform
+                # angle prob stays the uniform BASE density; the flow's own volume change is det_flow
+                angles_flowed.append((phi_k, theta_k, 1 / (4 * math.pi)))
                 flow_factor_rest.append((ld_to_rest[j] + ld_from_k).exp())
-            randoms = v[..., -n_random:]
+            angles_rest = angles_flowed
+            randoms = v[..., lay.randoms]
 
-            if self._cache_sample or self._flow_trainer is not None:
+            if self._flow_trainer is not None and for_training:
                 # log q(v): base cube density (log_prob - ld_to per y-dim; uniform elsewhere) minus log det_flow
                 log_q_sample = -det_flow.log()
                 for log_prob_k, ld_to_k in zip(log_prob_rest, ld_to_rest, strict=True):
                     log_q_sample = log_q_sample + (log_prob_k - ld_to_k)
-                if self._cache_sample:
-                    self._madnis_cache = {"v": v, "log_q_sample": log_q_sample}
-                if self._flow_trainer is not None and for_training:
-                    # row-normalization needs the integrand (known only in collision_contribution):
-                    # stash the flat index + (Ns, N) shape here, finish there.
-                    n_flat = v.shape[0] * v.shape[1]
-                    n_train = min(self._flow_trainer.train_samples, n_flat)
-                    # with-replacement, off the global RNG stream
-                    idx = torch.randint(0, n_flat, (n_train,), generator=self._rng, device=v.device)
-                    v_sub = v.reshape(-1, self._madnis_D)[idx]
-                    log_q_sub = log_q_sample.reshape(-1)[idx]
-                    self._train_stash = (v_sub, log_q_sub, idx, base_shape)
+                # the DELIVERABLE weight of each outer row: w(y1)/(q(y1)*2*E1*H), exactly the factor
+                # the march's estimator and paper sigma_bar put on this row's inner samples
+                # (spec/sigma_rel = sum(std/q)/sum(|s|/q)). _train_denom hands down the step term's
+                # own 2*E1*H; unset (direct collision_contribution callers, no C/H context) the
+                # weight is w/q alone. Training with it makes the flow spend its capacity where the
+                # answer is made; without it every outer row counted the same.
+                p_obs = self.particles[i1]
+                y1_flat = y1.reshape(-1)
+                with torch.no_grad():  # an importance weight is DATA, never differentiated
+                    q_outer = p_obs.outer_log_prob(y1_flat).exp().clamp(min=self.tiny)
+                    row_weight = p_obs.g_weight(y1_flat) / q_outer
+                    if self._train_denom is not None:
+                        row_weight = row_weight / self._train_denom.reshape(-1)
+                # the minibatch is RESAMPLED by the integrand-weighted law in _finish_train_stash
+                # (the only place the integrand is known): stash the whole flattened draw
+                self._train_stash = ArmedStash(
+                    v.reshape(-1, self._madnis_D).detach(),
+                    log_q_sample.reshape(-1).detach(),
+                    cond_grid,
+                    base_shape,
+                    row_weight,
+                )
 
-        # initial state, lab frame
+        # initial state, lab frame. The observed leg defines the +z axis (gauge, see above); the free
+        # legs' drawn azimuths are sheared into lab azimuths about it.
         E1 = self.particles[i1].get_energy(y1)
-        p1 = torch.stack([E1, *spherical_to_cartesian(y1, phi1, theta1)], dim=-1)
+        zero = torch.zeros_like(y1)
+        p1 = torch.stack([E1, zero, zero, y1], dim=-1)
 
+        phis_lab = _lab_azimuths([angles[0] for angles in angles_rest])
         p_rest, E_rest = [], []
-        for idx, y_k, (phi_k, theta_k, _) in zip(i_rest, ys_rest, angles_rest, strict=True):
+        for idx, y_k, phi_k, (_, theta_k, _) in zip(
+            i_rest, ys_rest, phis_lab, angles_rest, strict=True
+        ):
             E_k = self.particles[idx].get_energy(y_k)
             p_rest.append(torch.stack([E_k, *spherical_to_cartesian(y_k, phi_k, theta_k)], dim=-1))
             E_rest.append(E_k)
@@ -643,36 +897,75 @@ class CollisionTerm(Task):
         return p_lab, det
 
     @contextlib.contextmanager
-    def narrowed_i_rest_particles(self):
-        """Temporarily re-prepare each i_rest particle at a single-row slice of its rho. Every outer
-        batch row is the same control point, so narrowing to size 1 lets prepared state broadcast
-        against the trainer's flat (n_train, D) subsample. Training path only."""
+    def i_rest_prepared(self, row):
+        """Temporarily re-prepare each i_rest particle so its state broadcasts against a flat
+        (n_train, D) training subsample, which mixes outer rows. `row` is the outer row each
+        subsample row came from: with no control points every row shares one state, so narrowing to
+        size 1 broadcasts (the cheap path); a rho-conditional march has one state PER row and
+        gathers them. `row=None` leaves the state alone (callers whose v already matches the
+        prepared batch). Restores on exit; not re-entrant."""
+        if row is None:
+            yield
+            return
         idxs = sorted(set(self.idxs_in[1:]))
         saved = [(i, self.particles[i].rho) for i in idxs]
-        for i, rho in saved:
-            assert (rho == rho[:1]).all(), (
-                f"particle {i}: batch rows are not the same control point"
-            )
-        for i, rho in saved:
-            self.particles[i].prepare(rho[:1])
+        # the prepared state is DATA for the score (never differentiated); keeping it off the tape
+        # also keeps a grad-enabled caller from writing .grad into the distribution function
+        with torch.no_grad():
+            for i, rho in saved:
+                self.particles[i].prepare(rho[:1] if rho.shape[-1] == 0 else rho[row])
         try:
             yield
         finally:
-            for i, rho in saved:
-                self.particles[i].prepare(rho)
+            with torch.no_grad():
+                for i, rho in saved:
+                    self.particles[i].prepare(rho)
 
-    def get_madnis_score(self, v):
-        # log q(v) under the current flow + current particle proposals, for the later MadNIS loss
-        # (arXiv:2212.06172). v: (Ns, N, D) post-flow unit-cube points (particles prepared at Ns).
-        # For fresh v from sample_phase_space this equals _madnis_cache["log_q_sample"].
-        i1, *i_rest = self.idxs_in
-        u_flat, det_inv_flat = self._flow_apply(self._flow_inv, v.reshape(-1, self._madnis_D))
-        u = u_flat.view(v.shape)
-        log_q = det_inv_flat.view(v.shape[:-1]).log()  # |du/dv| = 1/det_fwd
+    # --- public flow surface (beans/natgrad/flow_trainer.py is the only consumer) ---------------
+
+    @property
+    def flow_mirror(self):
+        """Plain-torch mirror of the flow's inverse pass; the only differentiable route (madspace's
+        own backward sums global gradients over the batch -- see beans/natgrad/flow_mirror.py)."""
+        return self._flow_mirror
+
+    def flow_params(self):
+        """The flow's global parameters as a name -> Parameter dict (writable in place)."""
+        return self._flow_inv.global_params
+
+    def flow_parameters(self):
+        """The flow's parameters as an iterable, for a torch optimizer."""
+        return self._flow_inv.parameters()
+
+    def score_from_unit(self, u, log_det_inv):
+        """log q of unit-cube points `u` given the inverse pass' log|du/dv|.
+
+        The non-flow tail of get_madnis_score, split out so the score Jacobian can differentiate it
+        with (u, log_det) as leaves. Angle and final dims are uniform-base and contribute 0.
+        Assumes the i_rest particles are already prepared to match u's rows (see i_rest_prepared).
+        """
+        _i1, *i_rest = self.idxs_in
+        log_q = log_det_inv
         for j, idx in enumerate(i_rest):
-            y_base, ld_from_k = self.particles[idx].map_from_unit(u[..., 3 * j])
+            # _FlowLayout, not a stride: the gauge azimuth is absent from the flow's columns
+            y_base, ld_from_k = self.particles[idx].map_from_unit(u[..., self._flow_layout.y[j]])
             log_q = log_q + self.particles[idx].partner_log_prob(y_base) + ld_from_k
-        return log_q  # angle & final dims are uniform-base -> contribute 0
+        return log_q
+
+    def get_madnis_score(self, v, cond=None, row=None):
+        # log q(v) under the current flow + current particle proposals, for the MadNIS loss
+        # (arXiv:2212.06172). v: (Ns, N, D) post-flow unit-cube points (particles prepared at Ns),
+        # cond: the matching (Ns, N, K) condition rows (see beans/natgrad/flow_condition.py).
+        # For fresh v from sample_phase_space this equals the stashed log_q_sub (the score identity).
+        # `row` re-prepares the i_rest particles to match v's flat rows (see i_rest_prepared).
+        u_flat, log_det_flat = self._flow_mirror.inverse(
+            dict(self.flow_params()),
+            v.reshape(-1, self._madnis_D),
+            None if cond is None else cond.reshape(-1, self._flow_cond.dim),
+        )
+        u = u_flat.view(v.shape)
+        with self.i_rest_prepared(row):
+            return self.score_from_unit(u, log_det_flat.view(v.shape[:-1]))  # |du/dv| = 1/det_fwd
 
     def get_Lambda(self, p, with_kappa=False):
         idxs = self.idxs_in + self.idxs_out
@@ -715,84 +1008,20 @@ class CollisionTerm(Task):
         raise NotImplementedError
 
     def _madspace_map(self, inputs, device):
-        on_cuda = device.type == "cuda"
-
-        if on_cuda:
-            current = torch.cuda.current_stream(device)
-            current.synchronize()
-        p_list, det_madspace = self.mapping.map_forward(inputs)
-
+        # see _madspace_call for why every output is cloned inside the loop (mirrors _flow_apply)
+        chunks = []
+        for sl in _madspace_call(inputs[0].shape[0], device):
+            p_list_c, det_c = self.mapping.map_forward([x[sl] for x in inputs])
+            chunks.append(([p.clone() for p in p_list_c], det_c.clone()))
+        if len(chunks) == 1:
+            p_list, det_madspace = chunks[0]
+        else:
+            p_list = [torch.cat(legs) for legs in zip(*(c[0] for c in chunks), strict=True)]
+            det_madspace = torch.cat([c[1] for c in chunks])
         p = torch.stack(p_list, dim=-2)
 
         # extreme e_cm yields unphysical nonzero values; zero them
         det = torch.where(
             torch.isfinite(det_madspace), det_madspace, torch.zeros_like(det_madspace)
         )
-
-        if on_cuda:
-            current.synchronize()
         return p, det
-
-
-class CPUThreadPool:
-    # not reproducible for num_workers>1
-    def __init__(self, num_workers: int):
-        self.num_workers = num_workers
-        self.threads_per_worker = max(1, torch.get_num_threads() // num_workers)
-        self.executor = ThreadPoolExecutor(max_workers=num_workers, initializer=self._init_worker)
-
-    def __repr__(self):
-        return f"CPUThreadPool(num_workers={self.executor._max_workers}, threads_per_worker={self.threads_per_worker})"
-
-    def _init_worker(self):
-        torch.set_num_threads(self.threads_per_worker)
-
-    def execute(self, processes: list):
-        futures = [self.executor.submit(proc.execute) for proc in processes]
-        for f in futures:
-            f.result()
-
-
-class CUDAStreamPool:
-    def __init__(self, num_streams: int, device: torch.device = None):
-        self.device = device or torch.device("cuda")
-        self.streams = [torch.cuda.Stream(device=self.device) for _ in range(num_streams)]
-
-    def __repr__(self):
-        return f"CUDAStreamPool(num_streams={len(self.streams)}, device={self.device})"
-
-    def execute(self, processes: list):
-        caller = torch.cuda.current_stream(self.device)
-        used = []
-        for i, proc in enumerate(processes):
-            stream = self.streams[i % len(self.streams)]
-            if stream not in used:
-                stream.wait_stream(caller)
-                used.append(stream)
-            proc.execute(stream=stream)
-        for stream in used:
-            caller.wait_stream(stream)
-
-
-class CUDAStreamThreadPool:
-    # not reproducible for num_workers>1
-    def __init__(self, num_workers: int, device: torch.device = None):
-        self.device = device or torch.device("cuda")
-        self.streams = [torch.cuda.Stream(device=self.device) for _ in range(num_workers)]
-        self.executor = ThreadPoolExecutor(max_workers=num_workers)
-
-    def __repr__(self):
-        return f"CUDAStreamThreadPool(num_streams={len(self.streams)}, device={self.device})"
-
-    def execute(self, processes: list):
-        caller = torch.cuda.current_stream(self.device)
-        for stream in self.streams:
-            stream.wait_stream(caller)
-        futures = [
-            self.executor.submit(proc.execute, stream=self.streams[i % len(self.streams)])
-            for i, proc in enumerate(processes)
-        ]
-        for f in futures:
-            f.result()
-        for stream in self.streams:
-            caller.wait_stream(stream)

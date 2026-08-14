@@ -104,13 +104,9 @@ def _make_telemetry(n_slots=4):
         tel.rec("converged", i != 1)  # slot 1 not converged -> red-cross overlay
         tel.rec("rate_n", 1e-4)
         tel.rec("rate_n_se", 2e-6)
-        tel.rec("shadow_n", 1.1e-4)
-        tel.rec("shadow_n_se", 3e-6)  # with rate_n_se: feeds the derived gap-z / rel-se pages
         tel.rec("jack_n", 1e-9)
         tel.rec("rate_E", 2e-4)  # both channels, so the E-side pages are covered too
         tel.rec("rate_E_se", 4e-6)
-        tel.rec("shadow_E", 2.1e-4)
-        tel.rec("shadow_E_se", 5e-6)
         tel.rec("jack_E", 2e-9)
         tel.rec("mom_len", 1e-3)
         tel.rec("n_over_neq", 1.02)

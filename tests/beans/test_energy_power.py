@@ -73,7 +73,7 @@ def test_g_measure_rejects_unknown_value():
         _learned(1.0, True, g_measure="boltzmann")  # unknown g_measure value must not silently work
 
 
-# --- T1: g_weight / f_from_g / equilibrium_g consistency across p in {0,1,2} -----------------
+# --- T1: g_weight / equilibrium_g consistency across p in {0,1,2} ----------------------------
 
 
 @pytest.mark.parametrize("mass,is_boson", [(0.0, True), (2.0, True), (1.0, False)])
@@ -86,9 +86,6 @@ def test_g_weight_matches_closed_form(mass, is_boson, measure):
         E = p.get_energy(y)
         expected = y**2 if power == 1 else (y**2 / E if power == 0 else y**2 * E)
         torch.testing.assert_close(p.g_weight(y), expected, rtol=1e-10, atol=1e-12)
-        f = p.get_f(y)
-        g = p.g_weight(y) * f
-        torch.testing.assert_close(p.f_from_g(g, y), f, rtol=1e-9, atol=1e-12)
         torch.testing.assert_close(
             p.equilibrium_g(y), p.g_weight(y) * p._equilibrium_f(y), rtol=1e-10, atol=1e-12
         )
@@ -241,7 +238,7 @@ def test_gn_direction_oracle_native_vs_folded_weights():
         def fn(th, *args_s):
             return torch.func.functional_call(p, th, args_s)
 
-        return PerSampleJacobian(fn, theta, args, flatten, unflatten)
+        return PerSampleJacobian(fn, theta, args, unflatten)
 
     g1, J1 = build(p1).value_and_jac()
     g2, J2 = build(p2).value_and_jac()

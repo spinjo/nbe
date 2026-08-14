@@ -1,7 +1,13 @@
 import pytest
 import torch
 
-from beans.natgrad import AssembledSVDSolver, GramEighSolver, NaiveEighSolver, TruncatedSVDSolver
+from beans.natgrad import (
+    AssembledSVDSolver,
+    GradientSolver,
+    GramEighSolver,
+    NaiveEighSolver,
+    TruncatedSVDSolver,
+)
 
 
 def _solvers():
@@ -195,6 +201,67 @@ def test_factorize_rhs_and_jvp(solver, dense_op):
     torch.testing.assert_close(solver.rhs, -r)
     v = torch.randn(4)
     torch.testing.assert_close(solver.jvp(v), J @ v)
+
+
+@pytest.mark.parametrize(
+    "solver",
+    [
+        AssembledSVDSolver(),
+        GramEighSolver(rcond=1e-12),
+        NaiveEighSolver(rcond=1e-12),
+        TruncatedSVDSolver(),
+        GradientSolver(),
+    ],
+)
+def test_apply_pinv_columnwise_on_a_block_rhs(solver, dense_op):
+    """apply_pinv((Ns, m)) == the same inverse applied column by column, for every solver: the
+    moment channel binds all its rows in one call, including the m == rank case."""
+    torch.manual_seed(4)
+    J = torch.randn(10, 6)
+    solver.factorize(dense_op(J), torch.randn(10))
+    for m in (3, 6, 10):  # 6 = min(Ns,Np) (the spectrum length that used to broadcast silently)
+        rhs = torch.randn(10, m)
+        block = solver.apply_pinv(rhs)
+        cols = torch.stack([solver.apply_pinv(rhs[:, j]) for j in range(m)], dim=1)
+        torch.testing.assert_close(block, cols, atol=1e-12, rtol=1e-10)
+
+
+def test_truncated_keeps_only_the_top_k_triplets(dense_op):
+    """The +5 oversampling block converges the top k and is then dropped: it must not be inverted."""
+    torch.manual_seed(5)
+    J = torch.randn(40, 20)
+    solver = TruncatedSVDSolver(k=4, rcond=1e-30)
+    solver.solve(dense_op(J), torch.randn(40))
+    assert solver.sigma.numel() == 4 and solver.rank == 4
+    exact = torch.linalg.svdvals(J)[:4]  # randomized: close, not exact, on a flat spectrum
+    torch.testing.assert_close(solver.sigma, exact, rtol=2e-2, atol=0)
+
+
+def test_damped_dof_tracks_diag_shift_where_rank_cannot(dense_op):
+    """rcond=None keeps every direction, so rank saturates at min(Ns,Np) however hard the damping;
+    dof = sum eval/(eval+lambda) is the diagnostic that moves."""
+    torch.manual_seed(6)
+    J = torch.randn(30, 8)
+    op = dense_op(J)
+    weak = AssembledSVDSolver(rcond=None, diag_shift=1e-8)
+    strong = AssembledSVDSolver(rcond=None, diag_shift=1e-1)
+    weak.solve(op, torch.randn(30))
+    strong.solve(op, torch.randn(30))
+    assert weak.rank == strong.rank == 8 and weak.n_truncated == strong.n_truncated == 0
+    assert strong.diagnostics()["dof"] < weak.diagnostics()["dof"] <= 8
+    strong.refilter(1e-8)  # refilter refreshes it too
+    assert strong.diagnostics()["dof"] == pytest.approx(weak.dof, rel=1e-9)
+
+
+@pytest.mark.parametrize("solver", _solvers())
+def test_release_drops_the_cached_factorization(solver, dense_op):
+    """release() frees the device-resident cache but keeps the scalar diagnostics readable."""
+    torch.manual_seed(7)
+    solver.factorize(dense_op(torch.randn(9, 4)), torch.randn(9))
+    diag = solver.diagnostics()
+    solver.release()
+    assert solver._J is None and solver._rhs is None and solver._op is None
+    assert solver.diagnostics() == diag
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

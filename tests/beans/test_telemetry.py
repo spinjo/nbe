@@ -6,7 +6,9 @@ import math
 import pytest
 import torch
 
-from beans.telemetry import Telemetry, _derived, ess, max_share, pareto_k
+from beans.estimators import ess, max_share, pareto_k
+from beans.telemetry import Telemetry
+from beans.telemetry_plots import _cumsum, _derived
 
 
 def _one_slot(tel, clock, **step):
@@ -67,19 +69,21 @@ def test_step_line_omits_absent_fields():
     tel.rec_species("ess", [3.0, 1000.0])
     line = tel.step_line("t=1.234e-03", extra="N_eff=3.04")
     assert "n/n0=0.99612" in line and "e/e0=0.99488" in line
-    assert "[healthy/mc-floor]" in line
+    assert line.endswith("[healthy/mc-floor]")  # every line carries the exit reason, once
     assert "N_eff=3.04" in line
     assert "ess=3" in line  # min over species; raw count when no batchsize is known
     assert "dn=-1.2e-05" in line
     assert "fres=0.31" in line
-    # a slot with no err recorded omits the field
+    # a field that is absent OR recorded as None is omitted
     tel.begin_step()
     tel.rec("flag", "noop")
     tel.rec("n_over_n0", 1.0)
-    tel.rec("e_over_e0", 1.0)
+    tel.rec("e_over_e0", None)
+    tel.rec("fres", None)
     line2 = tel.step_line("t=0")
     assert "err=" not in line2
-    assert "[noop/-]" in line2  # None reason renders as '-'
+    assert "fres=" not in line2
+    assert "e/e0=nan" in line2  # the always-on fields fall back to nan instead of raising
 
 
 def test_step_line_renders_ess_as_a_batch_percentage():
@@ -146,6 +150,15 @@ def test_derived_propagates_holes():
     _one_slot(tel, 2.0, a=1.0, b=0.0)  # division by zero -> hole, not a crash
     assert _derived(tel, lambda x, y: x / y, "a", "b") == [2.0, None, None]
     assert _derived(tel, lambda x: x, "missing") == []  # a curve never recorded
+
+
+def test_cumsum_skips_held_slots():
+    clock = [0.0, 1.0, 2.0, 3.0]
+    vals = [1.0, 10.0, None, 2.0]
+    assert _cumsum(clock, vals) == ([0.0, 1.0, 3.0], [1.0, 11.0, 13.0])
+    # a held slot was rolled back, so it contributes nothing to the running sum
+    assert _cumsum(clock, vals, skip=[False, True, False, False]) == ([0.0, 3.0], [1.0, 3.0])
+    assert _cumsum(clock, [], skip=[False] * 4) == ([], [])
 
 
 def test_max_share():

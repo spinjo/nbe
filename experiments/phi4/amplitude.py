@@ -11,47 +11,41 @@ def get_amp_NLO(p, process_type, couplings, particles, idxa, idxb, mu2, cfg_NLO=
     me_LO = -couplings[(idxa, idxb)]
     if process_type == "self":
         particle = particles[idxa]
-        s_real, _, log_prob_s = master_NLO(particle, particle, p1 + p2, **kwargs)
-        t_real, _, log_prob_t = master_NLO(particle, particle, p1 - p3, **kwargs)
-        u_real, _, log_prob_u = master_NLO(particle, particle, p1 - p4, **kwargs)
+        s_real, _ = master_NLO(particle, particle, p1 + p2, **kwargs)
+        t_real, _ = master_NLO(particle, particle, p1 - p3, **kwargs)
+        u_real, _ = master_NLO(particle, particle, p1 - p4, **kwargs)
         prefactor = couplings[(idxa, idxb)] ** 2 / 2
         me_NLO_real = prefactor * (s_real + t_real + u_real)
-        log_prob = log_prob_s + log_prob_t + log_prob_u
     elif process_type == "annihilation":
         prefactor1 = couplings[(idxa, idxb)] ** 2
-        t_real, _, log_prob_t = master_NLO(particles[idxa], particles[idxb], p1 - p3, **kwargs)
-        u_real, _, log_prob_u = master_NLO(particles[idxa], particles[idxb], p1 - p4, **kwargs)
+        t_real, _ = master_NLO(particles[idxa], particles[idxb], p1 - p3, **kwargs)
+        u_real, _ = master_NLO(particles[idxa], particles[idxb], p1 - p4, **kwargs)
         term1 = prefactor1 * (t_real + u_real)
-        log_prob = log_prob_t + log_prob_u
 
         term2 = 0.0
         for idx in range(len(particles)):
             prefactor2 = couplings[(idxa, idx)] * couplings[(idxb, idx)] / 2
-            s_real, _, log_prob_s = master_NLO(particles[idx], particles[idx], p1 + p2, **kwargs)
+            s_real, _ = master_NLO(particles[idx], particles[idx], p1 + p2, **kwargs)
             term2 += prefactor2 * s_real
-            log_prob += log_prob_s
 
         me_NLO_real = term1 + term2
     elif process_type == "scattering":
         prefactor1 = couplings[(idxa, idxb)] ** 2
-        s_real, _, log_prob_s = master_NLO(particles[idxa], particles[idxb], p1 + p2, **kwargs)
-        u_real, _, log_prob_u = master_NLO(particles[idxa], particles[idxb], p1 - p4, **kwargs)
+        s_real, _ = master_NLO(particles[idxa], particles[idxb], p1 + p2, **kwargs)
+        u_real, _ = master_NLO(particles[idxa], particles[idxb], p1 - p4, **kwargs)
         term1 = prefactor1 * (s_real + u_real)
-        log_prob = log_prob_s + log_prob_u
 
         term2 = 0.0
         for idx in range(len(particles)):
             prefactor2 = couplings[(idxa, idx)] * couplings[(idxb, idx)] / 2
-            t_real, _, log_prob_t = master_NLO(particles[idx], particles[idx], p1 - p3, **kwargs)
+            t_real, _ = master_NLO(particles[idx], particles[idx], p1 - p3, **kwargs)
             term2 += prefactor2 * t_real
-            log_prob += log_prob_t
 
         me_NLO_real = term1 + term2
     else:
         raise ValueError(f"Unknown process type: {process_type}")
 
-    amp_NLO = 2 * me_LO * me_NLO_real
-    return amp_NLO, log_prob
+    return 2 * me_LO * me_NLO_real
 
 
 def master_NLO(particle_a, particle_b, P, mu2, cfg_NLO=None):
@@ -61,12 +55,10 @@ def master_NLO(particle_a, particle_b, P, mu2, cfg_NLO=None):
     Pabs = P[..., 1:].norm(dim=-1)
     P2 = P0**2 - Pabs**2
     B0_real, B0_imaginary = B0_onshell(P2, ma, mb, mu2)
-    cut1_real, cut1_imaginary, log_prob = master_cut1(
-        particle_a, particle_b, Pabs, P0, cfg_NLO=cfg_NLO
-    )
+    cut1_real, cut1_imaginary = master_cut1(particle_a, particle_b, Pabs, P0, cfg_NLO=cfg_NLO)
     real = 1 / (16 * torch.pi**2) * B0_real + cut1_real
     imaginary = 1 / (16 * torch.pi**2) * B0_imaginary + cut1_imaginary
-    return real, imaginary, log_prob
+    return real, imaginary
 
 
 def B0_onshell(P2, ma, mb, mu2, guard=1e-6, eps=1e-50):
@@ -125,7 +117,14 @@ def B0_MSbar(P2, ma, mb, mu2, eps=1e-50):
 
 
 def master_cut1_signed(particle_a, particle_b, Pabs, P0, guard=1e-6, eps=1e-50, cfg_NLO=None):
-    prefactor = 1 / (16 * torch.pi**2 * Pabs.clamp(min=eps))
+    # The matter cut is INT dk (k/omega) f_a(k) L(k) / (16 pi^2 |P|), but the loop integrators below
+    # return a NORMALIZED expectation E_q[.] over the bare generator measure
+    # q = dofs*k^2*f/(4 pi^2 omega eta). Substituting, INT dk (k/omega) f L = (4 pi^2 eta/dofs) E_q[L/k],
+    # so the integrand carries L/k and the prefactor carries eta/(4*dofs*|P|). eta is the particle's
+    # own occupation scale: for the bosons phi4 ships get_eta_density() IS the bare eta the measure
+    # normalizes to (a fermion would additionally need the Pauli reweight q carries).
+    eta_a = particle_a.get_eta_density().reshape(-1, *([1] * (Pabs.ndim - 1)))
+    prefactor = eta_a / (4 * particle_a.dofs * Pabs.clamp(min=eps))
     P0, Pabs = P0.unsqueeze(-1), Pabs.unsqueeze(-1)
     P2 = P0**2 - Pabs**2
     # ma/mb shape (Ns, 1, 1) broadcast against (Ns, N, 1) kinematics
@@ -151,11 +150,11 @@ def master_cut1_signed(particle_a, particle_b, Pabs, P0, guard=1e-6, eps=1e-50, 
         use_log1p = (log1p_arg.abs() < 0.5) & (D.abs() > eps)
         log_ratio = torch.where(use_log1p, torch.log1p(log1p_arg), log_ratio)
 
-        normal = k / omega * log_ratio
+        normal = log_ratio / k.clamp(min=eps)
 
-        # |P| -> 0 limit
+        # |P| -> 0 limit: log_ratio -> 4*alpha*B/D with B = 2*k*|P|, D -> ApAm
         ApAm_safe = torch.where(ApAm.abs() > eps, ApAm, torch.ones_like(ApAm) * eps)
-        limit_inner = 8 * alpha * k**2 * Pabs.clamp(min=eps) / (omega * ApAm_safe)
+        limit_inner = 8 * alpha * Pabs.clamp(min=eps) / ApAm_safe
 
         result = torch.where(small_P, limit_inner, normal)
         return result
@@ -170,44 +169,60 @@ def master_cut1_signed(particle_a, particle_b, Pabs, P0, guard=1e-6, eps=1e-50, 
         theta_plus = (B_sq > A_plus**2).to(k.dtype)
         theta_minus = (B_sq > A_minus**2).to(k.dtype)
 
-        result = -torch.pi * k / omega * (theta_plus + theta_minus)
+        # same change of measure as integrand_real: (k/omega)*g -> g/k
+        result = -torch.pi * (theta_plus + theta_minus) / k.clamp(min=eps)
 
         result = torch.where(small_P, torch.zeros_like(result), result)
         return result
 
+    def cut_points():
+        """|roots| of N(k) = C2 k^2 + C1 k + C0 in k > 0 -- the two-particle cut, where log|N/D| has
+        its branch points and the imaginary part steps. D(k) = N(-k), so D contributes no further
+        points. Below threshold the discriminant is negative and both collapse to 0 (no split)."""
+        C2, C1, C0 = -4 * P2, 4 * alpha * Pabs, alpha**2 - 4 * P0**2 * ma**2
+        disc = C1**2 - 4 * C0 * C2
+        sqrt_disc = disc.clamp(min=0.0).sqrt()
+        quad = torch.where(C2.abs() > eps, 2 * C2, torch.ones_like(C2))
+        linear = -C0 / torch.where(C1.abs() > eps, C1, torch.ones_like(C1))  # C2 -> 0: one root
+        degenerate = C2.abs() <= guard * C1.abs()
+        roots = [
+            torch.where(degenerate, linear, (-C1 + sign * sqrt_disc) / quad) for sign in (1, -1)
+        ]
+        return torch.cat([torch.where(disc > 0, r.abs(), torch.zeros_like(r)) for r in roots], -1)
+
     cfg_NLO = OmegaConf.create(cfg_NLO or {"strategy": "laggauss", "num_quad": 32, "mc_samples": 1})
     strategy = cfg_NLO.strategy
-    if strategy == "laggauss":
+    if strategy == "laggauss":  # the deterministic branch; Gauss-Legendre panels split at the cut
+        breaks = cut_points()
         num_quad = cfg_NLO.num_quad
-        # extra_dims = external phase-space axes between Ns and the trailing singleton
-        extra_dims = Pabs.ndim - 2
-        integral_real = particle_a.loop_moment(integrand_real, extra_dims, num_quad)
-        integral_imaginary = particle_a.loop_moment(integrand_imaginary, extra_dims, num_quad)
-        log_prob = 0.0
+        integral_real = particle_a.loop_moment_panels(integrand_real, breaks, num_quad)
+        integral_imaginary = particle_a.loop_moment_panels(integrand_imaginary, breaks, num_quad)
     elif strategy == "mc":
         mc_samples = cfg_NLO.mc_samples
         num_samples = mc_samples * int(math.prod(P0.shape[1:-1]))
-        samples, log_prob = particle_a.sample(num_samples)
+        # the BARE generator measure loop_moment integrates against, not particle.sample(), whose
+        # fermion branch applies a Pauli rejection and so draws from a different density
+        state = particle_a._state
+        samples = particle_a.generator.sample(state.gen_params, state.mass_T, num_samples)
         samples = samples.reshape(*P0.shape[:-1], mc_samples)
-        log_prob = log_prob.reshape(*P0.shape[:-1], mc_samples)
 
-        # MC estimate of E_gen[integrand]: loop momentum drawn from the generator carries the
-        # phase-space weight, so average the integrand directly (do NOT divide by the proposal density)
+        # plain MC estimate of the same E_q[integrand]: the draw already carries q, so do NOT
+        # divide by the proposal density
         integral_real = integrand_real(samples).mean(dim=-1)
         integral_imaginary = integrand_imaginary(samples).mean(dim=-1)
-        log_prob = log_prob.sum(dim=-1)
     else:
         raise ValueError(f"Unknown loop integration strategy: {strategy}")
 
     real = prefactor * integral_real
     imaginary = prefactor * integral_imaginary
-    return real, imaginary, log_prob
+    return real, imaginary
 
 
 def master_cut1(particle_a, particle_b, *args, **kwargs):
-    real_1, imaginary_1, log_prob_1 = master_cut1_signed(particle_a, particle_b, *args, **kwargs)
-    real_2, imaginary_2, log_prob_2 = master_cut1_signed(particle_b, particle_a, *args, **kwargs)
-    real = real_1 + real_2
-    imaginary = imaginary_1 + imaginary_2
-    log_prob = log_prob_1 + log_prob_2
-    return real, imaginary, log_prob
+    real_1, imaginary_1 = master_cut1_signed(particle_a, particle_b, *args, **kwargs)
+    if (
+        particle_a is particle_b
+    ):  # the two orderings are the same quadrature (every self-energy leg)
+        return 2 * real_1, 2 * imaginary_1
+    real_2, imaginary_2 = master_cut1_signed(particle_b, particle_a, *args, **kwargs)
+    return real_1 + real_2, imaginary_1 + imaginary_2

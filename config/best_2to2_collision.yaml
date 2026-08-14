@@ -11,7 +11,10 @@ evolution:
  t_max: 0.0    # skip the march: run_march degrades to a no-op when t_max<=t0 (experiments/utils.py)
 
 evaluation:
- nsamples_collision: [10000, 1000000]  # MC budgets for the Fig 2 benchmark; one NBE_COLORS hue each
+ nsamples_collision: [1000000]  # MC budget for the Fig 2 benchmark; the figure's second NBE_COLORS
+                                # hue is the same budget through the MadNIS flow, which this config
+                                # cannot produce (t_max=0 skips madnis_pretrain) -- see
+                                # paper/collision_runs.sh's driver leg.
  collision_npz_dir: paper   # paper/beans_collision_*.npz, overwritten on every run
  plot_results: false                             # no march here, so results.pdf is a degenerate page
 

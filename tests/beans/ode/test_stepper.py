@@ -16,7 +16,6 @@ from beans.ode import (
     ParameterTrajectory,
 )
 from beans.particle import LearnedParticle
-from beans.telemetry import ess
 
 from .conftest import (
     ConstParticle,
@@ -45,7 +44,7 @@ def _stepper(particles, bath, scheme=None, solver=None, **over):
         max_iters=50,
         chi2_acc=1.2,
         eta_plateau=0.05,
-        patience=3,
+        plateau_patience=3,
     )
     kw.update(over)
     return ODEStepper(particles, bath, opt, scheme or ImplicitEuler(), **kw)
@@ -90,6 +89,24 @@ def test_stepper_integrates_constant_ode():
         assert traj._snaps[lxi]["theta"].item() == pytest.approx(g0 + k * dlogx * c, abs=1e-6)
 
 
+def test_sigma_rel_and_wall_meters_recorded():
+    """The scan25 cross-run meters land in the committed slot: per-species sigma_rel (IS-integrated
+    relative MC sigma = sum(std/q)/sum(|s|/q); the outer q cancels for a constant term, so the mock's
+    std/|const| is exact) and the per-attempt wall split (wall_train only under a madnis bath)."""
+    torch.set_default_dtype(torch.float64)
+    torch.manual_seed(0)
+    toy = ConstParticle(0.5)
+    stepper = _stepper(toy, MockBath(const=2.0, std=1.0), batchsize=8)
+    toy.set_logx(0.0)
+    toy.prepare(torch.zeros(1, 0).expand(8, -1))
+    res = stepper.run_step(0.0, 0.1)
+    assert res["converged"]
+    sig = stepper.tel.current_species("sigma_rel")
+    assert len(sig) == 1 and sig[0] == pytest.approx(0.5, rel=1e-9)
+    assert stepper.tel.current("wall_coll") >= 0.0
+    assert stepper.tel.current("wall_train") is None
+
+
 def test_stepper_number_measure_routes_and_integrates():
     """g_measure="number" routes draws through sample_outer + outer_log_prob. With a flat-E toy the
     tilt is the identity, so the integration result must match the eta measure (sample/get_log_prob)
@@ -115,7 +132,7 @@ def test_stepper_number_measure_routes_and_integrates():
 def test_stepper_g_measure_dispatch():
     """_draw_outer / _sampling_density route to sample+get_log_prob (eta, p=0) vs
     sample_outer+outer_log_prob (number/energy, p=1/2), driven by the particle's own g_measure.
-    A particle with no g_measure attribute falls back to "number" (getattr default)."""
+    Every particle declares g_measure, so all three values must route."""
     torch.set_default_dtype(torch.float64)
 
     class _RoutingSpy:  # not a real particle; only the 4 dispatch methods are exercised here
@@ -139,12 +156,6 @@ def test_stepper_g_measure_dispatch():
         assert torch.all(stepper._draw_outer(spy, 4) == draw_val)
         q = stepper._sampling_density(spy, y)
         torch.testing.assert_close(q, torch.full((4,), math.exp(dens_logval)))
-
-    # a particle with no g_measure attribute falls back to "number" (getattr default)
-    del spy.g_measure
-    assert torch.all(stepper._draw_outer(spy, 4) == 6.0)
-    q = stepper._sampling_density(spy, y)
-    torch.testing.assert_close(q, torch.full((4,), math.exp(9.0)))
 
 
 def test_stepper_two_species_independent():
@@ -267,7 +278,7 @@ def test_plateau_accepts_at_expressivity_floor():
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     toy = ConstParticle(0.3)
-    stepper = _stepper(toy, SplitBath(a=1.0, std=1e-2), patience=3)
+    stepper = _stepper(toy, SplitBath(a=1.0, std=1e-2), plateau_patience=3)
     toy.set_logx(0.0)
     toy.prepare(torch.zeros(1, 0).expand(8, -1))
 
@@ -277,6 +288,68 @@ def test_plateau_accepts_at_expressivity_floor():
         stepper.tel.current_picard("redchi2")[-1] > stepper.chi2_acc
     )  # plateaued above the MC noise floor (expressivity-limited)
     assert res["iters"] >= 2  # descended, then plateaued for `patience` iters
+
+
+def test_inner_tol_stops_the_solve_at_a_fraction_of_the_embedded_error():
+    """inner_tol couples the inner solve to the scheme's OWN embedded error: accept once
+    sqrt(fres) <= inner_tol*err. Both sides go through the same _conv_scale band, so the criterion is
+    the scale-free ratio "solve residual / predictor error". Off by default; a ratio the solve cannot
+    reach never fires (mc-floor still governs), so it can only ever exit EARLIER; and on a self-start
+    rung, where there is no embedded estimate at all, it is simply inactive."""
+    torch.set_default_dtype(torch.float64)
+
+    def run(**kw):
+        torch.manual_seed(0)
+        toy = ConstParticle(1.0)
+        # contracts ~10x per Picard iterate, std=1e-9 << the atol+rtol|g| band
+        stepper = _stepper(
+            toy, LinearBath(toy, lam=0.5), scheme=BDF2(), max_iters=20, plateau_patience=3, **kw
+        )
+        toy.set_logx(0.0)
+        toy.prepare(torch.zeros(1, 0).expand(8, -1))
+        r1 = stepper.run_step(0.0, 0.1)  # self-start rung: err is None
+        r2 = stepper.run_step(0.1, 0.2, old_solutions=[r1["solution_carry"]], dlogx_prevs=[0.1])
+        return r1, r2
+
+    (b1, b2) = run()
+    assert b1["err"] is None and b2["err"] is not None
+    assert b2["reason"] == "mc-floor"  # off by default: solves down to the noise
+    assert math.sqrt(b2["fres"]) < 1e-3 * b2["err"]  # ... decades below the committed error
+
+    for inner_tol in (0.1, 0.01):
+        r1, r2 = run(inner_tol=inner_tol)
+        # no embedded estimate on the self-start rung -> the criterion cannot have fired there
+        assert r1["reason"] != "tol-conv"
+        assert r2["flag"] == "healthy" and r2["converged"] and r2["reason"] == "tol-conv"
+        assert r2["iters"] < b2["iters"]
+        assert math.sqrt(r2["fres"]) <= inner_tol * r2["err"]  # inside the ratio it was asked for
+
+    assert run(inner_tol=0.1)[1]["iters"] < run(inner_tol=0.01)[1]["iters"]  # monotone
+    # unreachable ratio -> never fires, mc-floor governs exactly as with inner_tol off
+    assert run(inner_tol=1e-12)[1]["iters"] == b2["iters"]
+
+
+def test_inner_tol_never_accepts_before_a_gn_step():
+    """The FREEZE guard. A wide-open inner_tol still has to spend one applied GN step: at iteration 0
+    the residual measures the WARM START, not a solve, and a march whose whole per-step motion sits
+    inside the error band would otherwise never update theta at all -- measured, phi4_1 froze 27/27
+    steps under the absolute form, reporting a perfect n/n0 because nothing moved. `min_iters` can
+    raise the floor but never lower it."""
+    torch.set_default_dtype(torch.float64)
+
+    def run(**kw):
+        torch.manual_seed(0)
+        toy = ConstParticle(1.0)
+        stepper = _stepper(toy, LinearBath(toy, lam=0.5), scheme=BDF2(), inner_tol=1e6, **kw)
+        toy.set_logx(0.0)
+        toy.prepare(torch.zeros(1, 0).expand(8, -1))
+        r1 = stepper.run_step(0.0, 0.1)
+        return stepper.run_step(0.1, 0.2, old_solutions=[r1["solution_carry"]], dlogx_prevs=[0.1])
+
+    res = run()
+    assert res["converged"] and res["reason"] == "tol-conv"
+    assert res["iters"] == 2  # one applied GN step, then the exit test -- never 1
+    assert run(min_iters=3)["iters"] >= 4  # min_iters raises the floor
 
 
 def test_windowed_plateau_lets_steady_slow_descent_continue():
@@ -296,8 +369,12 @@ def test_windowed_plateau_lets_steady_slow_descent_continue():
 
 def test_diverging_step_rejected():
     """A non-contractive implicit map (dlogx*lambda = 4 > 1) makes the Picard solve blow up -> stall.
-    A GENUINE divergence sits far above the noise scale (fres >> div_fres), so the fres floor does not
-    rescue it."""
+    A GENUINE divergence sits outside the tolerance band (fres > div_fres), so that half of the test
+    does not rescue it.
+
+    This branch is NOT deletable, which is why it is still here: _windowed_plateau's test is
+    one-sided (a GROWING solve loss trivially "improved by less than eta_plateau"), so without the
+    divergence reject this very case exits `healthy`/plateau instead of rejecting."""
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     toy = ConstParticle(1.0)
@@ -308,43 +385,26 @@ def test_diverging_step_rejected():
     res = stepper.run_step(0.0, 0.1)  # dlogx*lambda = 0.1*40 = 4 -> diverges
     assert res["flag"] == "stall" and not res["converged"]
     assert res["reason"] == "diverged"
-    assert res["fres"] > stepper.div_fres  # above the noise scale -> a real divergence
+    assert res["fres"] > stepper.div_fres  # outside the tolerance band -> a real divergence
 
 
-def test_div_fres_defaults_and_plumbing():
-    """div_fres is wired with a default of 1.0 and stored as passed."""
-    toy = ConstParticle(1.0)
-    assert _stepper(toy, MockBath(const=0.0)).div_fres == 1.0
-    assert _stepper(toy, MockBath(const=0.0), div_fres=2.5).div_fres == 2.5
-
-
-def test_low_fres_growth_not_flagged_diverged():
-    """Near-fixed-point warm start (tiny sval0) + a resolved step-term jump spikes the Fisher
-    solve-loss past div_factor*sval0, but the residual stays far below the noise scale
-    (fres << 1) -- the relative test alone would reject; the fres floor must let it converge
-    and accept instead."""
+def test_solve_loss_spike_at_a_warm_start_still_accepts():
+    """The counter-case the deleted divergence branch needed its fres floor for: a near-fixed-point
+    warm start plus a resolved step-term jump spikes the Fisher solve loss by orders of magnitude
+    while the residual stays far below the tolerance band. That must converge and accept -- a growth
+    test on sval alone would have rejected it."""
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
-    # large g so sc ~ rtol*|g| ~ 0.1 dominates the MC std (1e-3): fres decouples from sval growth.
+    # large g so sc ~ rtol*|g| ~ 0.1 dominates the MC std (1e-3)
     seq = [0.01, 0.05, 0.05, 0.05, 0.05, 0.05]  # jump at iter 1 spikes sval, then settles
-    bath = RelapseBath(seq, std=1e-3)
-
     toy = ConstParticle(100.0)
-    stepper = _stepper(toy, bath, div_factor=5.0, div_fres=0.0)  # floor OFF -> old behavior
+    stepper = _stepper(toy, RelapseBath(seq, std=1e-3))
     toy.set_logx(0.0)
     toy.prepare(torch.zeros(1, 0).expand(8, -1))
-    res_off = stepper.run_step(0.0, 0.1)
-    assert res_off["flag"] == "stall" and res_off["reason"] == "diverged"
-    assert res_off["fres"] < 1.0  # ... yet the residual was below the noise scale all along
 
-    torch.manual_seed(0)
-    toy2 = ConstParticle(100.0)
-    stepper2 = _stepper(toy2, RelapseBath(seq, std=1e-3), div_factor=5.0)  # div_fres=1.0 default
-    toy2.set_logx(0.0)
-    toy2.prepare(torch.zeros(1, 0).expand(8, -1))
-    res_on = stepper2.run_step(0.0, 0.1)
-    assert res_on["converged"] and res_on["flag"] in ("healthy", "noop")
-    assert res_on["reason"] != "diverged"
+    res = stepper.run_step(0.0, 0.1)
+    assert res["converged"] and res["flag"] in ("healthy", "noop")
+    assert res["fres"] < 1.0
 
 
 def _integrate_linear(scheme, lam, h, n_steps, g0=1.0, Ns=8):
@@ -451,21 +511,12 @@ def test_crank_nicolson_self_start_chain_reaches_full_history():
     assert r3["converged"] and r3["err"] is not None and math.isfinite(r3["err"])  # full history
 
 
-def _count_optimizer_steps(stepper):
-    """Wrap optimizer.step to record each call's apply flag; returns the recording list."""
-    calls = []
-    orig = stepper.optimizer.step
-
-    def wrapped(closure, apply=True):
-        calls.append(apply)
-        return orig(closure, apply=apply)
-
-    stepper.optimizer.step = wrapped
-    return calls
-
-
 class _WeightP:  # minimal particle double exposing q = exp(log_prob) and g = fit_quantity
     g_measure = "eta"  # p=0: _sampling_density routes to get_log_prob (the only surface here)
+
+    @staticmethod
+    def weight_quantity(g, y):  # AbstractParticle's passthrough default
+        return g
 
     def __init__(self, q, g):
         self._logq, self._g = q.log(), g
@@ -484,43 +535,13 @@ def test_weights_are_pure_fisher():
     stepper = _stepper(ConstParticle(0.5), MockBath(const=1.0))
     q = torch.ones(6)
     g = torch.tensor([0.1, 0.2, 0.5, 1.0, 2.0, 5.0])
-    w = stepper._weights(_WeightP(q, g), rho_s=None, y=None)
+    w = stepper._weights_and_pre_gn(_WeightP(q, g), rho_s=None, y=None)[0]
     assert torch.allclose(w, 1.0 / (q * g))
 
     gh = torch.full((200,), 1.0)
     gh[0] = 1e-6
-    wh = stepper._weights(_WeightP(torch.ones(200), gh), rho_s=None, y=None)
+    wh = stepper._weights_and_pre_gn(_WeightP(torch.ones(200), gh), rho_s=None, y=None)[0]
     assert float((wh / wh.sum()).max()) > 0.9  # the dominator keeps its full share (no cap)
-
-
-def test_reported_ess_reads_the_flux_weights_not_a_degenerate_vector():
-    """The B-axis meters must read the collision-flux weights s/q; both obvious alternatives are
-    degenerate and would plot a constant. The outer proposal is the fitted quantity normalized
-    (q = g/Z), so the moment weights g/q are uniform by construction (ess == batchsize always) and
-    the GN metric weight 1/(q*g) is propto 1/g^2 (ess an O(1) constant, batch-independent). Only s/q
-    carries information: the collision term is not proportional to the density it was sampled from."""
-    torch.set_default_dtype(torch.float64)
-    torch.manual_seed(0)
-
-    def draw(n):
-        # massless Boltzmann at g_measure="number": g = y^2*exp(-y), Z = 2, so q = g/Z is Gamma(3, 1)
-        y = torch.distributions.Gamma(3.0, 1.0).sample((n,))
-        g = y**2 * torch.exp(-y)
-        return y, g, g / 2.0
-
-    n = 400
-    y, g, q = draw(n)
-    _, g4, q4 = draw(4 * n)
-
-    assert ess(g / q) == pytest.approx(n)
-    assert ess(g4 / q4) == pytest.approx(4 * n)
-    assert ess(1.0 / (q * g)) < 50.0  # same absolute bound at 4x the batch (median ~2.5 over seeds)
-    assert ess(1.0 / (q4 * g4)) < 50.0
-
-    s_broad = g * torch.ones_like(y)  # flux proportional to the density it was sampled from
-    s_tail = g * torch.exp(y / 2.0)  # flux living in the tail the proposal under-samples
-    assert ess(s_broad / q) == pytest.approx(n)
-    assert ess(s_tail / q) < 0.25 * n
 
 
 def test_natgrad_constants_batched():
@@ -566,6 +587,17 @@ def _eta_particle(seed=0, Ns=64, is_boson=True, mass=2.0):
     return p, rho_s
 
 
+def _tilt_rate(p, b):
+    """Shift every mixture component's rate channel by b -- a reachable distortion of the fit, used
+    to build a target the pin solve can actually hit. b > 0 sharpens (a colder spectrum)."""
+    gen = p.generator.generator
+    with torch.no_grad():
+        gp = p.net.generator_params
+        raw = gp.reshape(*gp.shape[:-1], gen.n_dist, gen.CHANNELS).clone()
+        raw[..., 1] += b
+        gp.copy_(raw.reshape(gp.shape))
+
+
 def _run_moment_solve(s, rho_s, ys, targets):
     """The production sequence minus the shape step: build the batch (which carries each species'
     MomentChannel), let the optimizer factorize and bind it, then run the moment solve."""
@@ -576,7 +608,7 @@ def _run_moment_solve(s, rho_s, ys, targets):
         qs.append(q_j)
         gs.append(g_j.reshape(-1))
     batch, channels, targs = s._moment_batch(rho_s, ys, targets, ws, qs, gs)
-    s.optimizer.step(lambda: batch, apply=False)
+    s.optimizer.step_batch(batch, apply=False)
     s._moment_solve(rho_s, ys, qs, channels, targs)
     return channels
 
@@ -609,23 +641,6 @@ def test_fermion_number_pin_matches_is_number_moment():
     assert n2 == pytest.approx(n_t2, rel=1e-9)
 
 
-@pytest.mark.parametrize("is_boson", [True, False])
-def test_energy_reweight_response_matches_apply(is_boson):
-    """energy_reweight_response(b) predicts exactly the fit AFTER apply_energy_shift(b): log(f_bare)
-    shifts by exactly -b*z with no separate log Z(b) term. (Particle API; no longer used by the
-    stepper, but the exponential tilt it implements is what the moment channel reproduces.)"""
-    torch.set_default_dtype(torch.float64)
-    Ns = 64
-    y = torch.linspace(0.05, 6.0, Ns)
-    p, rs = _eta_particle(Ns=Ns, is_boson=is_boson)
-    g = p.fit_quantity(rs, y).reshape(-1).detach()
-    b0 = 0.35
-    pred = p.energy_reweight_response(rs, y, g, b0).reshape(-1)
-    p.apply_energy_shift(b0)
-    actual = p.fit_quantity(rs, y).reshape(-1).detach()
-    torch.testing.assert_close(pred, actual)
-
-
 def test_fermion_energy_pin_recovers_reachable_target():
     """Both pins on a fermion match BOTH the number and the mean energy per particle. The two are
     coupled through Pauli blocking, and the target here is generated by a known reweight+fugacity --
@@ -638,8 +653,9 @@ def test_fermion_energy_pin_recovers_reachable_target():
     E = p0.get_energy(y).reshape(-1).detach()
 
     p_ref, _ = _eta_particle(Ns=Ns, is_boson=False)  # same seed -> same start
-    p_ref.apply_energy_shift(0.3)
+    _tilt_rate(p_ref, 0.3)  # a reachable distortion of the mixture
     p_ref.apply_eta_log_shift(0.2)
+    p_ref.prepare(rs)
     t = p_ref.fit_quantity(rs, y).reshape(-1).detach()
     n_t = float((t / q).sum())
     ebar_t = float((E * t / q).sum()) / n_t
@@ -810,8 +826,6 @@ def test_moment_channel_works_with_mlp_head():
     rs = torch.zeros(Ns, 0)
     p.prepare(rs)
     assert p.supports_pins and not hasattr(p.net, "generator_params")
-    with pytest.raises(NotImplementedError):  # the mixture reweight has no head-agnostic form
-        p.apply_energy_shift(0.1)
 
     q = p.outer_log_prob(y, power=1).reshape(-1).exp().detach()
     E = p.get_energy(y).reshape(-1).detach()
@@ -947,7 +961,9 @@ def test_rejected_exit_does_not_run_moment_channel():
     toy = ConstParticle(0.7)
     eta_p, _ = _eta_particle(Ns=8)
     particles = [toy, eta_p]
-    s = _stepper(particles, LinearBath([toy, toy], lam=40), pin_number=True, pin_energy=True)
+    s = _stepper(
+        particles, LinearBath([toy, toy], lam=40), max_iters=10, pin_number=True, pin_energy=True
+    )
     for p in particles:
         p.set_logx(0.0)
         p.prepare(torch.zeros(8, 0))
@@ -998,23 +1014,36 @@ def test_reduced_chi2_worst_species_and_noisefree_residual():
         p.prepare(torch.zeros(1, 0).expand(Ns, -1))
     ys = [torch.zeros(Ns), torch.zeros(Ns)]
 
+    g_minus = [0.7 * torch.ones(Ns), 0.7 * torch.ones(Ns)]
+    w = [torch.ones(Ns), torch.ones(Ns)]
+
     # noise-free species (std=0) whose fit ALREADY matches the target -> residual 0 -> reads 0 (no block)
     g_matched = [0.7 + 3.0 * torch.ones(Ns), 0.7 + torch.zeros(Ns)]
     stds = [torch.ones(Ns), torch.zeros(Ns)]
-    by = stepper._reduced_chi2_by_species(rho_s, ys, g_matched, stds)
+    chi, _sval, _fres, _err, (by, _by_fres) = stepper._residual_metrics(
+        rho_s, ys, g_matched, g_minus, stds, w
+    )
     assert by[1] == 0.0  # converged warm start: does not block the joint accept
     assert by[0] > 0.0
-    assert stepper._reduced_chi2(rho_s, ys, g_matched, stds) == max(by)  # worst-species
+    assert chi == max(by)  # worst-species
 
     # SAME noise-free species with an UNSOLVED target (residual = 0.35 >> sc) -> must read >> chi2_acc so
     # the step keeps solving to the SOLVER floor instead of accepting a frozen moment at the rtol scale.
     g_unsolved = [0.7 * torch.ones(Ns), (0.7 + 0.35) * torch.ones(Ns)]
-    by2 = stepper._reduced_chi2_by_species(rho_s, ys, g_unsolved, stds)
+    _chi2, _sval2, fres2, _err2, (by2, by_fres2) = stepper._residual_metrics(
+        rho_s, ys, g_unsolved, g_minus, stds, w
+    )
     sc = stepper.noisefree_atol + stepper.noisefree_rtol * (
         0.7 + 0.35
     )  # tight: solver floor, not rtol
     assert by2[1] == pytest.approx((0.35 / sc) ** 2, rel=1e-9)
     assert by2[1] > stepper.chi2_acc  # not at the floor -> the mc-floor exit will NOT accept yet
+
+    # ... while `fres` scores the SAME residual against the local-error band (atol + rtol|g_minus| +
+    # c_mc*std), which is the tolerance the step is actually held to -- decades looser.
+    sc_f = stepper.atol + stepper.rtol * 0.7  # std == 0 for the noise-free species
+    assert by_fres2[1] == pytest.approx((0.35 / sc_f) ** 2, rel=1e-9)
+    assert fres2 == max(by_fres2)
 
 
 def test_snr_by_species_is_per_species():

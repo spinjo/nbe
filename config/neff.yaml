@@ -44,6 +44,14 @@ model:
                             # gL=0.727, gLtilde=-0.273, gR=0.233); NC couplings scale with this
  mP: 1.22089e22             # Planck mass
  processes: self
+ neutrino_fd: false         # march the neutrinos as trainable Fermi-Diracs (the literature's
+                            # momentum-averaged ansatz) instead of LearnedParticle. Declared here, not
+                            # only in neff_runC_fd.yaml, so every neff-family config can set it from
+                            # the CLI -- hydra's struct mode rejects an override of an absent key.
+ neutrino_fd_mu: true       # give the FD arm a chemical potential as well as a temperature. True is
+                            # the RICHER ansatz (it matches n and rho separately, and the SM arm runs
+                            # at n/n_eq = 1.006, so mu carries real weight); false is the one-parameter
+                            # T-only form. Ignored unless neutrino_fd.
 
 electron_particle:
  num_quad: 32               # EM source-moment quadrature (separate from the collision MC); hermgauss
@@ -63,7 +71,9 @@ bath:
 evolution:
  logx_min: -2.0           # march start
  logx_max: 0.0            # march end
- dlogx_max: 0.5           # bdf2 is L-stable and tolerates a larger ceiling here
+ dlogx: 0.2               # the shared default is the phi4 ceiling; this ceiling admits a larger start
+ dlogx_max: 0.5           # a larger ceiling than the shared default (neff_runC/neff_mixing raise it
+                          # further to 1.5; neff_emonly runs fixed, so this binds nowhere in production)
  max_holds: 25
  pi:
   err_floor: 1e-3          # floor the control signal: kills frozen-tail dt whiplash on sub-tol noise
@@ -83,6 +93,14 @@ particles:
 evaluation:
  grid_size: 1000
  nsamples: 2000
+ num_masses: 1            # control points of a CONDITIONAL march (neff_iia with model.bsm.log_mass_width
+                          # > 0): the m_phi grid the endpoint curves are reported on and the pretrain
+                          # gate takes its worst point over. Keep it odd so the grids contain the
+                          # reference mass. Ignored by every unconditional run (one control point).
+ num_r: 1                 # r-axis eval points of a 2-D conditional march (neff_iia with
+                          # model.bsm.r_bounds set): the eval/gate grid is the num_masses x num_r
+                          # product, with the r grid INCLUDING the bounds (the fixed-r anchor arms
+                          # sit at them). Ignored without the r axis.
  x_points: null           # evaluate() walk x's; null -> the committed trajectory x's
  march_npz_dir: null      # dir (relative to base_dir) for the paper npz export of the march curves
                           # (x, T_EM/T0, N_eff, per-species rho_nu -> paper/neff_evolution.py); null = skip

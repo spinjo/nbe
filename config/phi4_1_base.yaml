@@ -45,7 +45,6 @@ evaluation:
  x_points: null           # evaluate() walk x's; null -> the committed trajectory x's
  setpoints: null          # per-setpoint distribution-plot x's; null -> ~5 spanning the march
  setpoints_from_training: false  # use ALL committed x's instead (data-heavy)
- interpolate: false       # restore between committed x's: false=nearest, true=param-space lerp
 
 defaults:
  - march

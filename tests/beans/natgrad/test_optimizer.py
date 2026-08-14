@@ -33,7 +33,7 @@ def test_closure_called_exactly_once(make_const_case):
         calls["n"] += 1
         return [(case["rho"], case["y"], ft, None)]
 
-    opt.step(closure)
+    opt.step_batch(closure())
     assert calls["n"] == 1  # line search re-evaluates op.values(), not the closure
 
 
@@ -54,7 +54,7 @@ def test_grad_equiv(make_const_case):
     lr = 0.05
     opt = NaturalGradientOptimizer([particle], solver=GradientSolver(), lr=lr)
     before = param.detach().clone()
-    info = opt.step(lambda: [(rho, y, target, None)])
+    info = opt.step_batch([(rho, y, target, None)])
     delta = param.detach() - before
     torch.testing.assert_close(delta, -lr * grad)
     # GradientSolver: J^T rhs, no spectrum -> None spectral diagnostics
@@ -81,7 +81,7 @@ def test_frozen_param_excluded_and_not_stepped(make_const_case):
 
     ft = _target(case)
     for _ in range(3):
-        opt.step(lambda: [(case["rho"], case["y"], ft, None)])
+        opt.step_batch([(case["rho"], case["y"], ft, None)])
     op = opt._build_op(0, case["rho"], case["y"])
     assert op.assemble().shape == (case["Ns"], case["Na"])  # Np == Na: no frozen column
     torch.testing.assert_close(particle.frozen.detach(), frozen_before, rtol=0, atol=0)
@@ -132,11 +132,36 @@ def test_norm_constraint_caps_applied_metric_norm(make_const_case):
     with torch.no_grad():
         J = opt._build_op(0, case["rho"], case["y"]).assemble()  # _DirectParams: J == J_alpha
     before = case["param"].detach().clone()
-    info = opt.step(lambda: [(case["rho"], case["y"], ft, None)])
+    info = opt.step_batch([(case["rho"], case["y"], ft, None)])
     dtheta = case["param"].detach() - before
     assert float(((J @ dtheta) ** 2).sum()) <= C * (1 + 1e-9)
-    assert info["cap_active"][0] is True and info["scale"][0] < 1.0
-    assert info["metric_norm_sq"][0] > C  # reported norm is the pre-cap one
+    assert info["cap_active"][0] is True and info["cap_scale"][0] < 1.0
+    # the reported norm describes the step actually applied, so a bound cap reports exactly C
+    assert info["metric_norm_sq"][0] == pytest.approx(C, rel=1e-9)
+
+
+def test_norm_constraint_realizes_the_trust_region_at_lr_below_one(make_const_case):
+    """lr scales the step ONCE. The cap and lr are folded into a single alpha, so the realized
+    budget is min(lr, sqrt(C/||.||))^2 * ||.||^2 <= C -- not lr^2*C, which is what capping the
+    direction and then multiplying by lr again would give."""
+    case = make_const_case()
+    C, lr = 1e-4, 0.25
+    opt = NaturalGradientOptimizer(
+        [case["particle"]],
+        solver=AssembledSVDSolver(),
+        lr=lr,
+        step_control="norm_constraint",
+        norm_constraint_C=C,
+    )
+    ft = _target(case, shift=1.0)
+    with torch.no_grad():
+        J = opt._build_op(0, case["rho"], case["y"]).assemble()
+    before = case["param"].detach().clone()
+    info = opt.step_batch([(case["rho"], case["y"], ft, None)])
+    applied = float(((J @ (case["param"].detach() - before)) ** 2).sum())
+    assert applied <= C * (1 + 1e-9)
+    assert applied == pytest.approx(info["metric_norm_sq"][0], rel=1e-9)
+    assert info["step_scale"][0] == pytest.approx(info["cap_scale"][0], rel=0, abs=0)
 
 
 # ---- fresh line-search weights (w_fn) ----------------------------------------------------------
@@ -160,8 +185,8 @@ def test_batch_item_without_w_fn_matches_shorter_tuple(make_const_case):
         lr=1.0,
         step_control="line_search",
     )
-    opt_a.step(lambda: [(ca["rho"], ca["y"], ft, None)])
-    opt_b.step(lambda: [(cb["rho"], cb["y"], ft, None, None, None)])
+    opt_a.step_batch([(ca["rho"], ca["y"], ft, None)])
+    opt_b.step_batch([(cb["rho"], cb["y"], ft, None, None, None)])
     torch.testing.assert_close(ca["param"].detach(), cb["param"].detach())
 
 
@@ -182,7 +207,7 @@ def test_fresh_line_search_rejects_overshoot_frozen_accepts(make_const_case):
         step_control="line_search",
         max_backtracks=40,
     )
-    info_frozen = opt_frozen.step(lambda: [(ca["rho"], ca["y"], target, weights)])
+    info_frozen = opt_frozen.step_batch([(ca["rho"], ca["y"], target, weights)])
 
     opt_fresh = NaturalGradientOptimizer(
         [cb["particle"]],
@@ -191,7 +216,7 @@ def test_fresh_line_search_rejects_overshoot_frozen_accepts(make_const_case):
         step_control="line_search",
         max_backtracks=40,
     )
-    info_fresh = opt_fresh.step(lambda: [(cb["rho"], cb["y"], target, weights, None, w_fn)])
+    info_fresh = opt_fresh.step_batch([(cb["rho"], cb["y"], target, weights, None, w_fn)])
 
     assert info_frozen["step_scale"][0] == 1.0  # frozen: accepts the raw overshooting step
     assert info_fresh["step_scale"][0] == 0.0  # fresh: correctly rejects it at every scale
@@ -214,7 +239,35 @@ def test_norm_constraint_inactive_matches_plain_step(make_const_case):
         lr=1.0,
         step_control="none",
     )
-    info = nc.step(lambda: [(ca["rho"], ca["y"], ft, None)])
-    plain.step(lambda: [(cb["rho"], cb["y"], ft, None)])
-    assert info["scale"][0] == 1.0 and info["cap_active"][0] is False
+    info = nc.step_batch([(ca["rho"], ca["y"], ft, None)])
+    plain.step_batch([(cb["rho"], cb["y"], ft, None)])
+    assert info["cap_scale"][0] == 1.0 and info["cap_active"][0] is False
     torch.testing.assert_close(ca["param"].detach(), cb["param"].detach())
+
+
+# ---- per-particle diag_shift override ---------------------------------------------------------
+
+
+def test_per_particle_diag_shift_override(make_const_case):
+    """particle.solver_diag_shift replaces the configured damping for that particle's solve only,
+    and the configured value survives for the next particle."""
+    ca, cb, cc = make_const_case(seed=3), make_const_case(seed=3), make_const_case(seed=3)
+    ft = _target(ca, shift=0.5)
+    heavy = 0.8  # strong enough that damped and undamped steps differ measurably
+
+    def step(case, solver, override=None):
+        if override is not None:
+            case["particle"].solver_diag_shift = override
+        opt = NaturalGradientOptimizer(
+            [case["particle"]], solver=solver, lr=1.0, step_control="none"
+        )
+        before = case["param"].detach().clone()
+        opt.step_batch([(case["rho"], case["y"], ft, None)])
+        return case["param"].detach() - before, opt.solver
+
+    d_damped, _ = step(ca, AssembledSVDSolver(diag_shift=heavy))
+    d_ref, _ = step(cb, AssembledSVDSolver())
+    d_over, solver = step(cc, AssembledSVDSolver(diag_shift=heavy), override=None or 0.0)
+    torch.testing.assert_close(d_over, d_ref)
+    assert not torch.allclose(d_over, d_damped)
+    assert solver.diag_shift == heavy  # restored for the next particle's factorize

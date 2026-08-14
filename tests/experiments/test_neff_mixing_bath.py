@@ -8,6 +8,7 @@ import math
 import pytest
 import torch
 
+from beans.natgrad.flow_trainer import ArmedStash
 from experiments.neff import mixing as mx
 from tests.experiments.neff_mixing_fixtures import NDIAG, NS
 from tests.experiments.neff_mixing_fixtures import build as _build
@@ -31,7 +32,7 @@ def test_bath_layout_is_the_plain_five_particle_one():
     assert bath.closure.particles == diag
     assert bath.photon is parts[-1]
     assert bath._nu_ips == [1, 2, 3]  # standard per-species EM flux path
-    assert bath._flux_keys == [1, 2, 3]
+    assert bath.flux_keys == [1, 2, 3]
     assert not hasattr(bath, "sector")
 
 
@@ -199,22 +200,24 @@ def test_the_breakdown_reports_a_real_gain_loss_split():
 
 
 def test_the_madnis_training_stash_is_left_consumable():
-    # §0.7 F-S5: FlowTrainer.step unpacks THREE values; sample_phase_space arms a four-tuple that
+    # §0.7 F-S5: FlowTrainer.step consumes a TrainStash; sample_phase_space arms an ArmedStash that
     # every collision_contribution override has to finish. No flow needed to check the contract.
     bath, _, diag, y = _build()
     proc = bath.process_list_by_particle[1][0]
     y1 = y.reshape(-1, 1)
-    n_train = 5
-    proc._train_stash = (
-        torch.zeros(n_train, 4),
-        torch.zeros(n_train),
-        torch.zeros(n_train, dtype=torch.long),
+    proc._train_stash = ArmedStash(  # full-grid stash: _finish_train_stash resamples from it
+        torch.zeros(NS * 8, proc._madnis_D),
+        torch.zeros(NS * 8),
+        None,
         (NS, 8),
+        torch.ones(NS),  # deliverable row weights (uniform here: only the contract is under test)
     )
     torch.manual_seed(31)
     proc.collision_contribution(8, y1=y1, breakdown=False, for_training=True)
-    assert len(proc._train_stash) == 3
-    assert torch.isfinite(proc._train_stash[2]).all()
+    # the override called _finish_train_stash: the armed stash was consumed (this fixture carries
+    # no trainer, so there is no minibatch to resample -- an ArmedStash left behind would raise in
+    # madnis_training_step)
+    assert not isinstance(proc._train_stash, ArmedStash)
 
 
 def test_no_oscillation_source_when_the_flavours_are_degenerate():
@@ -364,18 +367,9 @@ def test_h_eff_over_hubble_does_not_couple_its_y_to_the_prepared_batch():
     assert d["gap_over_H"] > 0.0 and math.isfinite(d["max_h_over_delta"])
 
 
-def test_the_regime_alarms_fire_once(caplog):
-    bath, _, diag, y = _build()
-    _degenerate(diag)
-    _heat(diag[1], 0.05)
-    with caplog.at_level("WARNING"):
-        for _ in range(3):
-            bath.mixing_diagnostics(y)
-    fired = [r for r in caplog.records if "mixing closure" in r.message]
-    assert len(fired) == len(bath._alarmed)  # a regime alarm repeats every step; warn once per run
-
-    # ...and osc_scale=0 makes H_eff diagonal AND degenerate, so gap/H is zero by construction:
-    # the null run must not report a false adiabaticity failure
+def test_the_null_regime_raises_no_alarm(caplog):
+    # osc_scale=0 makes H_eff diagonal AND degenerate, so gap/H is zero by construction: the null run
+    # must not report a false adiabaticity failure
     null, _, diag0, y0 = _build(osc_scale=0.0)
     _degenerate(diag0)
     with caplog.at_level("WARNING"):

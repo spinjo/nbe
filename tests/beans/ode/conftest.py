@@ -12,7 +12,33 @@ Step = namedtuple("Step", ["step_term", "std", "c_over_h", "kappa"], defaults=[N
 
 
 class ConstParticle(nn.Module):
-    """g_hat(rho, y) = theta, independent of y."""
+    """g_hat(rho, y) = theta, independent of y.
+
+    Not an AbstractParticle (that would drag in the mixture/madspace machinery these tests exist to
+    avoid), so it restates the plain-attribute surface the stepper reads. Keep in sync with
+    AbstractParticle's defaults.
+    """
+
+    g_measure = "eta"
+    g_power = 0
+    supports_pins = False
+    in_energy_budget = True
+
+    @staticmethod
+    def weight_quantity(g, y):
+        return g
+
+    @staticmethod
+    def limits_step():
+        return True
+
+    @staticmethod
+    def number_floor():
+        return 0.0
+
+    @staticmethod
+    def energy_floor():
+        return 0.0
 
     def __init__(self, g0: float):
         super().__init__()
@@ -57,9 +83,6 @@ class ConstParticle(nn.Module):
     def get_eta_density(self):
         return self.theta.detach().abs() / (2 * self.theta[0].detach().abs())
 
-    def mean_sampling_energy(self):
-        return self.get_energy(torch.zeros(self._rho.shape[0]))
-
     def outer_log_prob(self, y, power=None):
         return self.get_log_prob(y)
 
@@ -68,9 +91,16 @@ class ConstParticle(nn.Module):
 
 
 class BathDouble:
-    """Bath surface the stepper touches beyond get_collision_step_term."""
+    """Bath surface the stepper touches beyond get_collision_step_term.
 
-    def madnis_training_step(self):
+    `particles` is the bath's full species list (the stepper derives its un-marched extras from it);
+    subclasses that model a coupled bath override it.
+    """
+
+    particles = ()
+    madnis_cfg = None
+
+    def madnis_training_step(self, during_march=False):
         return {}
 
     def set_committed_step_term(self, ip, y, step_term):
@@ -89,7 +119,7 @@ class MockBath(BathDouble):
         self._std = float(std)
         self._kappa = kappa  # own-leg relaxation rate (Patankar/shape-freeze); None -> unset
 
-    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1):
+    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1, for_training=True):
         c = self.const[ip] if isinstance(self.const, (list, tuple, dict)) else self.const
         o = torch.ones_like(y)
         kp = None if self._kappa is None else float(self._kappa) * o
@@ -105,7 +135,7 @@ class LinearBath(BathDouble):
         self.lam = float(lam)
         self._std = float(std)
 
-    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1):
+    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1, for_training=True):
         g = self.particles[ip].theta[0]
         o = torch.ones_like(y)
         st = self.lam * g * o
@@ -120,7 +150,7 @@ class SplitBath(BathDouble):
         self.a = float(a)
         self._std = float(std)
 
-    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1):
+    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1, for_training=True):
         n = y.reshape(-1).shape[0]
         sign = torch.where(torch.arange(n, device=y.device) % 2 == 0, 1.0, -1.0).to(y)
         st = self.a * sign
@@ -138,7 +168,7 @@ class RelapseBath(BathDouble):
         self._std = float(std)
         self.calls = 0
 
-    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1):
+    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1, for_training=True):
         c = self.seq[min(self.calls, len(self.seq) - 1)]
         self.calls += 1
         o = torch.ones_like(y)

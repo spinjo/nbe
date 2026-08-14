@@ -17,7 +17,11 @@ import torch.distributed as dist
 
 from experiments.best.experiment import BestThermalizationExperiment
 from experiments.detbal.experiment import DetailedBalanceExperiment
-from experiments.neff.experiment import NeffMixingExperiment, NeffNoMixingExperiment
+from experiments.neff.experiment import (
+    NeffIIAExperiment,
+    NeffMixingExperiment,
+    NeffNoMixingExperiment,
+)
 from experiments.phi4.experiment import Phi4SingleExperiment
 from experiments.phi4.experiment_n import Phi4NExperiment
 
@@ -27,6 +31,7 @@ EXPERIMENTS = {
     "phi4_n": Phi4NExperiment,
     "neff": NeffNoMixingExperiment,
     "neff_mixing": NeffMixingExperiment,
+    "neff_iia": NeffIIAExperiment,
     "best_2to2": BestThermalizationExperiment,
     "best_2to3": BestThermalizationExperiment,
 }

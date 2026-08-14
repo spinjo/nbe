@@ -13,7 +13,7 @@ def _build_op(case, get_flat_funcs):
     def fn(th, *args_s):
         return torch.func.functional_call(particle, th, args_s)
 
-    return PerSampleJacobian(fn, theta, args, flatten, unflatten)
+    return PerSampleJacobian(fn, theta, args, unflatten)
 
 
 def _j_alpha(case):

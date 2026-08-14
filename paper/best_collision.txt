@@ -1,20 +1,21 @@
 2->2  (69 of 100 points with |C| > 2% of max)
 
-      series   N/point  sigma_bar  sqrt(N)*sb  err/quoted  pull/C_true  pull/C_fit  med|C/C_true-1|
-     NBE 1e4     1e+04      4.50%         4.5        1.01         1.05        1.05           0.0176
-     NBE 1e6     1e+06      0.45%         4.5        0.98         1.07        0.98           0.0019
-    BEST 1e6     4e+06      9.22%       184.5        1.30         1.05        1.05           0.0139
+           series   N/point  sigma_bar  sqrt(N)*sb  err/quoted  pull/C_true  pull/C_fit  med|C/C_true-1|
+          NBE 1e6     1e+06      0.45%         4.5        1.09         1.20        1.01           0.0021
+   NBE+MadNIS 1e6     1e+06      0.27%         2.7        1.07         2.56        1.07           0.0006
+         BEST 1e6     4e+06      9.22%       184.5        1.30         1.05        1.05           0.0139
 
 NBE fit error in C, C[f_fit]/C_true - 1: rms 0.09%, max |.| 0.37% at y = 0.100 (pretrain rel L2 = 2.90e-06)
-NBE 1e6 vs BEST 1e6: median pull +0.13, |pull| < 1 for 67%, < 2 for 94% of points
+NBE+MadNIS 1e6 vs BEST 1e6: median pull +0.24, |pull| < 1 for 72%, < 2 for 94% of points
 
 
 2->3  (100 points, no semi-analytical reference)
 
-      series   N/point  sigma_bar  sqrt(N)*sb
-     NBE 1e3     1e+03     12.58%         4.0
-     NBE 1e4     1e+04      4.07%         4.1
-     NBE 1e6     1e+06      0.41%         4.1
-    BEST 1e6     8e+06      6.77%       191.4
+           series   N/point  sigma_bar  sqrt(N)*sb
+          NBE 1e3     1e+03     12.47%         3.9
+          NBE 1e4     1e+04      4.10%         4.1
+          NBE 1e6     1e+06      0.41%         4.1
+   NBE+MadNIS 1e6     1e+06      0.18%         1.8
+         BEST 1e6     8e+06      6.77%       191.4
 
-NBE 1e6 vs BEST 1e6: median pull -0.02, |pull| < 1 for 68%, < 2 for 91% of points
+NBE+MadNIS 1e6 vs BEST 1e6: median pull -0.00, |pull| < 1 for 68%, < 2 for 91% of points

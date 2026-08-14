@@ -20,7 +20,7 @@ def _boson(mass, n_dist=8):
 
 
 def test_lagged_eta_fallback_then_learned():
-    """No state -> partner eta; after prepare -> learned eta; batch-size change -> partner fallback again."""
+    """No state -> partner eta; after prepare -> learned eta; unmappable batch -> partner fallback."""
     torch.set_default_dtype(torch.float64)
     p = _boson(1.0)
     B = 4
@@ -34,10 +34,29 @@ def test_lagged_eta_fallback_then_learned():
     eta1 = _lagged_self_energy_eta(p, rho)  # _state -> learned
     torch.testing.assert_close(eta1, p.get_eta_density().detach())
 
-    rho2 = torch.zeros(B + 1, 0)  # batch mismatch -> partner fallback
+    rho2 = torch.zeros(B + 1, 0)  # unmappable batch -> partner fallback
     eta2 = _lagged_self_energy_eta(p, rho2)
     assert eta2.shape[0] == B + 1
     torch.testing.assert_close(eta2, p.equilibrium_partner.eta_density.detach())
+
+
+def test_lagged_eta_survives_the_march_batch_alternation():
+    """The march alternates prepare(rho0) at B=1 with prepare(rho0.expand(Ns,-1)) at B=Ns, so a plain
+    shape-equality freshness test would silently drop to the equilibrium eta on EVERY transition."""
+    torch.set_default_dtype(torch.float64)
+    p = _boson(1.0)
+    Ns = 5
+
+    p.prepare(torch.zeros(1, 0))  # stale B=1 state, incoming B=Ns
+    learned_1 = p.get_eta_density().detach()
+    eta = _lagged_self_energy_eta(p, torch.zeros(Ns, 0))
+    torch.testing.assert_close(eta, learned_1)  # broadcasts over the Ns rows
+
+    p.prepare(torch.zeros(1, 0).expand(Ns, -1))  # stale B=Ns state, incoming B=1
+    learned_ns = p.get_eta_density().detach()
+    eta = _lagged_self_energy_eta(p, torch.zeros(1, 0))
+    assert eta.shape[0] == 1
+    torch.testing.assert_close(eta, learned_ns[:1])
 
 
 def test_self_energy_added_linearly_and_self_consistent():

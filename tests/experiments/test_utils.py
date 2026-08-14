@@ -24,19 +24,17 @@ class _Cfg(dict):
 
 
 def _ev(**kw):
-    base = dict(
-        step_control="fixed", max_retries=4, dlogx_min=0.0, shrink=0.5, cfl_guard=None, max_holds=5
-    )
+    # exactly the fields run_march reads; the retry floor comes from controller.dlogx_floor
+    base = dict(step_control="fixed", max_retries=4, shrink=0.5, max_holds=5)
     base.update(kw)
     return _Cfg(base)
 
 
-def _rec(converged, flag, reason=None, cfl=None, inj=None, pin_skipped=False, solution_carry=None):
+def _rec(converged, flag, reason=None, inj=None, pin_skipped=False, solution_carry=None):
     return {
         "converged": converged,
         "flag": flag,
         "reason": reason,
-        "cfl": cfl,
         "solution_carry": solution_carry,
         "telemetry_inj": inj,  # (inj_n, inj_n_se, inj_E, inj_E_se) species-0, or None
         "pin_skipped": pin_skipped,
@@ -62,14 +60,15 @@ class FakeStepper:
 class FakeFixedController:
     def __init__(self, dlogx):
         self.dlogx = dlogx
+        self.dlogx_floor = dlogx  # as FixedStep: on_reject is then a well-defined no-op
         self.on_reject_calls = 0
 
     def next_dlogx(self, last_result=None):
         return self.dlogx
 
-    def on_reject(self, *, shrink, floor):
+    def on_reject(self, *, shrink):
         self.on_reject_calls += 1
-        self.dlogx = max(self.dlogx * shrink, floor)
+        self.dlogx = max(self.dlogx * shrink, self.dlogx_floor)
         return self.dlogx
 
 
@@ -110,24 +109,19 @@ def test_fixed_control_resamples_without_on_reject():
         ]
     )
     controller = FakeFixedController(dlogx=1.0)
-    (logx_new, dlogx, last, retries, events), _traj = _run_one_slot(stepper, controller, _ev())
+    (logx_new, dlogx, last, slot), _traj = _run_one_slot(stepper, controller, _ev())
     assert controller.on_reject_calls == 0
-    assert stepper.calls == 3
-    assert retries.shrink == 0
-    assert retries.resample == 2
-    assert last["rolled_back"] is False
+    assert stepper.calls == 3  # 2 resampled attempts, then the commit
+    assert slot.held is False
 
 
 def test_stall_resample_budget_capped_at_one():
     # non-contraction is not a bad-draw problem: a stall gets exactly 1 resample, then holds
     stepper = FakeStepper([_rec(False, "stall", reason="diverged") for _ in range(3)])
     controller = FakeFixedController(dlogx=1.0)
-    (logx_new, dlogx, last, retries, events), _traj = _run_one_slot(
-        stepper, controller, _ev(max_retries=4)
-    )
-    assert stepper.calls == 2
-    assert retries.resample == 1
-    assert last["rolled_back"] is True
+    (logx_new, dlogx, last, slot), _traj = _run_one_slot(stepper, controller, _ev(max_retries=4))
+    assert stepper.calls == 2  # the attempt plus its single resample
+    assert slot.held is True
 
 
 def test_held_slot_does_not_advance_and_retries_in_place():
@@ -169,7 +163,7 @@ def test_consecutive_holds_exhaust_max_holds_and_stop_gracefully():
         telemetry=None,
     )
     held = 0
-    for _logx_new, _dlogx, last, _retries, _events in march:  # exhausts cleanly, no raise
+    for _logx_new, _dlogx, last, _slot in march:  # exhausts cleanly, no raise
         assert last["rolled_back"] is True
         held += 1
     assert held == 3  # max_holds+1 held yields, then the generator returns
@@ -201,13 +195,10 @@ def test_degenerate_proposal_stops_gracefully():
 def test_fixed_control_exhausts_retries_and_holds():
     stepper = FakeStepper([_rec(False, "cap", reason="max-iters") for _ in range(5)])
     controller = FakeFixedController(dlogx=1.0)
-    (logx_new, dlogx, last, retries, events), _traj = _run_one_slot(
-        stepper, controller, _ev(max_retries=4)
-    )
-    assert stepper.calls == 5
-    assert retries.resample == 4
-    assert last["rolled_back"] is True
-    assert events.cap == 1
+    (logx_new, dlogx, last, slot), _traj = _run_one_slot(stepper, controller, _ev(max_retries=4))
+    assert stepper.calls == 5  # the attempt plus max_retries resamples
+    assert slot.held is True
+    assert last["flag"] == "cap"
 
 
 def test_pi_shrinks_away_from_floor():
@@ -219,25 +210,35 @@ def test_pi_shrinks_away_from_floor():
         ]
     )
     controller = FakePIController(dlogx=1.0, dlogx_floor=0.01)
-    (logx_new, dlogx, last, retries, events), _traj = _run_one_slot(
-        stepper, controller, _ev(step_control="pi", dlogx_min=0.01)
+    (logx_new, dlogx, last, slot), _traj = _run_one_slot(
+        stepper, controller, _ev(step_control="pi")
     )
-    assert controller.on_reject_calls == 2
-    assert retries.shrink == 2
-    assert retries.resample == 0
+    assert controller.on_reject_calls == 2  # both retries shrank
     assert controller.dlogx == pytest.approx(1.0 * 0.5 * 0.5)
 
 
 def test_pi_resamples_once_at_floor_without_on_reject():
     stepper = FakeStepper([_rec(False, "stall", reason="diverged"), _rec(True, "healthy")])
     controller = FakePIController(dlogx=0.01, dlogx_floor=0.01)  # already at floor
-    (logx_new, dlogx, last, retries, events), _traj = _run_one_slot(
-        stepper, controller, _ev(step_control="pi", dlogx_min=0.01)
+    (logx_new, dlogx, last, slot), _traj = _run_one_slot(
+        stepper, controller, _ev(step_control="pi")
     )
-    assert controller.on_reject_calls == 0
-    assert retries.shrink == 0
-    assert retries.resample == 1
+    assert controller.on_reject_calls == 0  # at the floor, the retry resamples instead of shrinking
     assert controller.dlogx == pytest.approx(0.01)  # untouched by the resample
+
+
+def test_accuracy_gate_at_the_floor_commits_without_retrying():
+    # reason="err" at dlogx_floor: shrinking is impossible and a resample cannot move a
+    # curvature-dominated err, so the slot floor-commits instead of burning the retry budget
+    stepper = FakeStepper([_rec(False, "healthy", reason="err"), _rec(True, "healthy")])
+    controller = FakePIController(dlogx=0.01, dlogx_floor=0.01)  # already at floor
+    (_logx_new, _dlogx, last, slot), _traj = _run_one_slot(
+        stepper, controller, _ev(step_control="pi")
+    )
+    assert stepper.calls == 1  # no second attempt
+    assert controller.on_reject_calls == 0
+    assert not slot.held and slot.floor  # committed, flagged as missing the tolerance
+    assert last["reason"] == "err"
 
 
 def test_select_bias_commit_case():
@@ -279,7 +280,7 @@ def test_select_bias_zero_without_inj():
 def test_telemetry_none_default_never_crashes():
     stepper = FakeStepper([_rec(False, "stall", reason="diverged"), _rec(True, "healthy")])
     controller = FakeFixedController(dlogx=1.0)
-    (logx_new, dlogx, last, retries, events), _traj = _run_one_slot(stepper, controller, _ev())
+    (logx_new, dlogx, last, slot), _traj = _run_one_slot(stepper, controller, _ev())
     assert last["converged"] is True
 
 
@@ -295,17 +296,14 @@ def test_retry_and_held_telemetry_recorded():
     assert tel.current("wall_dt") >= 0.0
 
 
-def test_events_floor_and_pin_skip():
+def test_slot_reports_a_floor_commit():
     # converged=False, flag=healthy, no cfl -> commits at the floor (not held); reason=None so
     # max_retries=0 means the loop breaks immediately without a retry attempt.
-    stepper = FakeStepper([_rec(False, "healthy", pin_skipped=True)])
+    stepper = FakeStepper([_rec(False, "healthy")])
     controller = FakeFixedController(dlogx=1.0)
-    (logx_new, dlogx, last, retries, events), _traj = _run_one_slot(
-        stepper, controller, _ev(max_retries=0)
-    )
-    assert last["rolled_back"] is False
-    assert events.floor == 1
-    assert events.pin_skip == 1
+    (logx_new, dlogx, last, slot), _traj = _run_one_slot(stepper, controller, _ev(max_retries=0))
+    assert slot.held is False
+    assert slot.floor == 1
 
 
 def test_solution_history_carry_pairs_correctly_through_commit_hold_commit():
@@ -348,9 +346,9 @@ def test_solution_history_carry_pairs_correctly_through_commit_hold_commit():
 def test_yield_shape_and_field_names():
     stepper = FakeStepper([_rec(True, "healthy")])
     controller = FakeFixedController(dlogx=1.0)
-    (logx_new, dlogx, last, retries, events), _traj = _run_one_slot(stepper, controller, _ev())
-    assert retries._fields == ("shrink", "resample")
-    assert events._fields == ("stall", "cap", "resample", "pin_skip", "floor")
+    (logx_new, dlogx, last, slot), _traj = _run_one_slot(stepper, controller, _ev())
+    assert slot._fields == ("held", "floor")
+    assert slot.held is False
 
 
 class _Logger:
@@ -387,7 +385,8 @@ def test_log_step_held_logs_warning():
     last = {"converged": False, "rolled_back": True, "flag": "cap", "reason": "max-iters"}
     log_step(logger, tel, "t=1", last)
     assert logger.infos == []
-    assert logger.warnings[0].endswith("-- HELD [cap/max-iters]")
+    assert "[cap/max-iters]" in logger.warnings[0]  # the bracket comes from step_line
+    assert logger.warnings[0].endswith("-- HELD")
 
 
 def test_log_step_floor_commit_logs_info():
@@ -402,7 +401,8 @@ def test_log_step_floor_commit_logs_info():
     }
     log_step(logger, tel, "t=1", last, tol=1.0)
     assert logger.warnings == []
-    assert logger.infos[0].endswith("-- FLOOR-COMMIT [healthy/plateau] err=1.4>tol=1")
+    assert "[healthy/plateau]" in logger.infos[0]  # the bracket comes from step_line
+    assert logger.infos[0].endswith("-- FLOOR-COMMIT err=1.4>tol=1")
 
 
 def test_log_step_pin_skip_warning():
@@ -418,6 +418,10 @@ class _GateExp:
         self.cfg = _Cfg(
             pretrain=_Cfg(gate_tol=gate_tol, gate_strict=gate_strict, gate_retries=gate_retries)
         )
+        self.scheduler_resets = 0
+
+    def _init_scheduler(self, reset=False):
+        self.scheduler_resets += reset
 
 
 def _gate_evaluate(rels):
@@ -437,6 +441,7 @@ def test_pretrain_gate_retry_melts_a_convergence_miss():
         exp, _gate_evaluate([0.5, 0.05]), lambda: retrains.append(1), fail_hint="bad IC"
     )
     assert len(retrains) == 1
+    assert exp.scheduler_resets == 1  # every retry path gets a fresh lr schedule
     assert exp.pretrain_gate_passed is True
     assert exp.pretrain_gate_rel == pytest.approx(0.05)
 
@@ -486,8 +491,11 @@ def test_reinit_pretrain_particles_seeds_each_particle_distinctly():
 
 
 def test_reinit_pretrain_particles_skips_unsupported_particles():
+    # AbstractParticle.reinit_generator_params raises NotImplementedError; the retry treats that as
+    # "nothing to redraw" rather than a failure
     class _NoReinit:
-        pass
+        def reinit_generator_params(self, sub_seed=None):
+            raise NotImplementedError
 
     exp = _Cfg(rank=0, cfg=_Cfg(seed=7), particles=[_NoReinit(), _FakeParticle(unsupported=True)])
     reinit_pretrain_particles(exp, attempt=1)  # neither particle raises out of this call
@@ -506,6 +514,7 @@ def test_pretrain_gate_default_retrain_reinits_particles_when_flagged(monkeypatc
             pretrain=_Cfg(gate_tol=0.1, gate_strict=True, gate_retries=1, reinit_on_retry=True),
         ),
         particles=[_FakeParticle()],
+        _init_scheduler=lambda reset=False: None,  # the retry re-creates the lr schedule
     )
     enforce_pretrain_gate(exp, _gate_evaluate([0.5, 0.05]), fail_hint="bad IC")
     assert calls == [exp]
@@ -524,6 +533,96 @@ def test_pretrain_gate_default_retrain_skips_reinit_when_off(monkeypatch):
             pretrain=_Cfg(gate_tol=0.1, gate_strict=True, gate_retries=1, reinit_on_retry=False),
         ),
         particles=[_FakeParticle()],
+        _init_scheduler=lambda reset=False: None,
     )
     enforce_pretrain_gate(exp, _gate_evaluate([0.5, 0.05]), fail_hint="bad IC")
     assert exp.particles[0].seeds == []
+
+
+# --------------------------------------------------------------------------- madnis_pretrain (B1)
+
+
+class _StepperStub:
+    """The attributes madnis_pretrain reads off ODEStepper (it deliberately mirrors run_step's
+    per-iteration preparation instead of importing the stepper)."""
+
+    def __init__(self, particles, bath, num_rho=0):
+        self.particles = particles
+        self._extra_particles = []
+        self.ips = list(range(len(particles)))
+        self.tel = Telemetry(len(particles))
+        self.num_rho = num_rho
+
+    @staticmethod
+    def _draw_outer(particle, nsamples):
+        return particle.sample(nsamples)[0]
+
+    def _rho(self, n):  # ODEStepper._rho: the step's control points (rho0 without a prior)
+        import torch
+
+        return torch.zeros(n, self.num_rho)
+
+
+def _madnis_cfg(**pretrain):
+    import torch
+    from omegaconf import OmegaConf
+
+    from tests.beans.test_madnis_sampling import MADNIS_CFG
+    from tests.beans.test_madnis_training import TRAIN_CFG
+
+    torch.set_default_dtype(torch.float64)
+    base = dict(
+        enabled=True,
+        iterations=3,
+        batchsize=4,
+        nsamples=8,
+        train_samples=16,
+        plateau_patience=50,
+        plateau_tol=0.02,
+        warn_ratio=0.9,
+    )
+    base.update(pretrain)
+    madnis = OmegaConf.merge(MADNIS_CFG, {"training": TRAIN_CFG, "pretrain": base})
+    return OmegaConf.create({"collision": {"madnis": madnis}})
+
+
+def _pretrain_fixture(cfg):
+    import torch
+
+    from tests.beans.test_madnis_sampling import _learned_particle, _MadnisMockBath
+
+    particle = _learned_particle(mass=1.0, is_boson=True)
+    bath = _MadnisMockBath([particle], (0, 0), (0, 0, 0), madnis=cfg.collision.madnis)
+    return _StepperStub([particle], bath), bath, torch.zeros(1, 0)
+
+
+def test_madnis_pretrain_trains_and_records_curves():
+    from experiments.utils import madnis_pretrain
+    from tests.beans.test_madnis_training import TRAIN_CFG
+
+    cfg = _madnis_cfg()
+    stepper, bath, rho0 = _pretrain_fixture(cfg)
+    out = madnis_pretrain(stepper, bath, cfg, logx0=0.0, rho0=rho0)
+    assert out["iterations"] == 3
+    assert len(stepper.tel.get_aux("madnis_pretrain_loss_pre")) == 3
+    assert len(out["std_ratio"]) == 1
+    # the pretrain's train_samples override is restored for the march that follows
+    assert bath.process_list[0]._flow_trainer.train_samples == TRAIN_CFG["train_samples"]
+
+
+def test_madnis_pretrain_is_a_noop_when_disabled():
+    from experiments.utils import madnis_pretrain
+
+    cfg = _madnis_cfg(enabled=False)
+    stepper, bath, rho0 = _pretrain_fixture(cfg)
+    assert madnis_pretrain(stepper, bath, cfg, logx0=0.0, rho0=rho0) is None
+    assert bath.process_list[0]._flow_fwd is None  # not even built
+
+
+def test_plateaued_predicate():
+    from experiments.utils import _plateaued
+
+    flat = [1.0] * 80
+    assert _plateaued(flat, patience=50, tol=0.02)
+    assert not _plateaued(list(range(80, 0, -1)), patience=50, tol=0.02)
+    assert not _plateaued(flat[:60], patience=50, tol=0.02)  # not enough history yet

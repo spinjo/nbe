@@ -1,10 +1,11 @@
 #!/bin/bash
 # Produces every npz paper/best_collision.py reads, for both processes. Run from the repo root:
 #   bash paper/collision_runs.sh
-# ~20 min: ~3 min BEST 2->2, ~9 min BEST 2->3 (8 Vegas integrals per point in 9-D, not 4 in 6-D),
-# the rest beans. There is no march (t_max=0), only the pretrain and a t=0 collision sweep, so both
-# sides fit on one laptop GPU. 2->2 feeds best_collision.pdf; 2->3 has no figure and appears in
-# best_collision.txt alone.
+# ~35 min: ~5 min BEST 2->2, ~9 min BEST 2->3 (8 Vegas integrals per point in 9-D, not 4 in 6-D),
+# the rest beans -- plain sampling from the collision configs, then the same budget through a trained
+# MadNIS flow from the driver. There is no march anywhere here (t_max=0, and the driver stubs it
+# out), only the pretrain and a t=0 collision sweep, so every leg fits on one laptop GPU. 2->2 feeds
+# best_collision.pdf; 2->3 has no figure and appears in best_collision.txt alone.
 set -e
 
 EXP=paper_collision
@@ -38,5 +39,27 @@ venv/bin/python run.py --config-name=best_2to3_collision seed=0 \
 
 cp runs/$EXP3/collision/plots_0/beans_collision_2to3_*.npz paper/
 rm -rf "runs/$EXP3"
+
+# The NBE+MadNIS series: the same 1e6 budget drawn through the TRAINED flow. The collision configs
+# above cannot produce it -- their t_max=0 returns from _march before madnis_pretrain, so their flow
+# would stay at identity and reproduce the plain curve exactly. The driver runs the same production
+# path with the march stubbed out (DF pretrain, build_stepper, madnis_pretrain) and then calls the
+# same _eval_collision + npz writer on the pretrained flow, so only the sampler differs. Its own
+# analytic* copies stay in the scratch dir; only the MC curve belongs in paper/. Both legs want the
+# GPU to themselves: on a 6 GB card the flow pretrain OOMs (madspace's own allocator, not torch's)
+# when another job still holds memory -- rerun the leg rather than reading anything into the failure.
+MADDIR=$(mktemp -d)
+venv/bin/python scripts/madnis_sigma_driver.py --config-name best_2to2 --arm gd --seed 0 \
+  --paper-nsamples 1000000 --paper-dir "$MADDIR" --override \
+  evaluation.collision_npz_prefix=beans_collision_madnis \
+  collision.nsamples=500 collision.madnis.training.init_seed=0
+
+venv/bin/python scripts/madnis_sigma_driver.py --config-name best_2to3 --arm gd --seed 0 \
+  --paper-nsamples 1000000 --paper-dir "$MADDIR" --override \
+  evaluation.collision_npz_prefix=beans_collision_2to3_madnis \
+  collision.nsamples=500 collision.madnis.training.init_seed=0
+
+cp "$MADDIR"/beans_collision_madnis_n1000000.npz "$MADDIR"/beans_collision_2to3_madnis_n1000000.npz paper/
+rm -rf "$MADDIR"
 
 venv/bin/python paper/best_collision.py

@@ -1,9 +1,5 @@
-"""Energy-tilted outer sampler (g_measure="number"/"energy") on the neff sector.
-
-EMParticle's outer surface is the identity (dummy sample/get_log_prob -> dummy sample_outer/
-outer_log_prob), so a number/energy g_measure never draws real electron momenta with a bogus E/<E>
-density.
-"""
+"""EMParticle's outer surface is the identity: dummy sample/get_log_prob -> dummy sample_outer/
+outer_log_prob, so no g_measure can draw real electron momenta with a bogus E/<E> density."""
 
 import pytest
 import torch
@@ -19,9 +15,6 @@ def _fp64():
     torch.set_default_dtype(torch.float64)
     yield
     torch.set_default_dtype(prev)
-
-
-# --- EMParticle outer surface is the identity --------------------------------------------
 
 
 def test_emparticle_outer_sampler_is_identity():

@@ -1,7 +1,9 @@
 import math
 
+import numpy as np
 import pytest
 import torch
+from scipy.special import gammaln
 
 from beans.generator import GammaMixture, RelativeKineticEnergyGenerator
 
@@ -149,27 +151,17 @@ def test_sample_is_deterministic_given_params():
 
 
 @pytest.mark.parametrize("power", [1, 2.5, 7])
-def test_power_moment_matches_manual(power):
-    """power_moment(params, power) matches a manual unpack+compute."""
+def test_power_moment_matches_the_closed_form(power):
+    """power_moment(params, k) == sum_d w_d Gamma(c_d+k)/(Gamma(c_d) r_d^k), against an independent
+    scipy evaluation (re-running _power_moment itself cannot fail for any implementation of it)."""
     gm = _gamma(8)
     params = torch.randn(4, gm.num_params)
 
-    log_w, conc, rate = gm._unpack_params(params)
-    expected = gm._power_moment(power, log_w.exp(), conc, rate)
-    torch.testing.assert_close(gm.power_moment(params, power), expected, rtol=0, atol=0)
-
-
-def test_general_moment_matches_manual():
-    """general_moment(params, g) matches a manual unpack+compute."""
-    gm = _gamma(8)
-    params = torch.randn(4, gm.num_params)
-
-    def g_func(y):
-        return y**2 + y.clamp(min=gm.y_min).log()
-
-    log_w, conc, rate = gm._unpack_params(params)
-    expected = gm._general_moment(g_func, log_w.exp(), conc, rate)
-    torch.testing.assert_close(gm.general_moment(params, g_func), expected, rtol=0, atol=0)
+    log_w, conc, rate = (t.double().numpy() for t in gm._unpack_params(params))
+    expected = (np.exp(log_w + gammaln(conc + power) - gammaln(conc)) * rate**-power).sum(-1)
+    torch.testing.assert_close(
+        gm.power_moment(params, power).double(), torch.from_numpy(expected), rtol=1e-12, atol=0
+    )
 
 
 def test_general_moment_batched_matches_per_sample_vmap():
@@ -214,7 +206,7 @@ def test_general_moment_use_hermgauss_tensor_selects_per_element():
     params = 0.3 * torch.randn(4, gm.num_params)
 
     def g_func(y):
-        return y.clamp(min=gm.y_min).sqrt()  # sqrt(zeta) branch -> the rule actually matters
+        return y.clamp(min=gm.z_min).sqrt()  # sqrt(zeta) branch -> the rule actually matters
 
     lag = gm.general_moment(params, g_func, use_hermgauss=False)
     herm = gm.general_moment(params, g_func, use_hermgauss=True)
@@ -249,6 +241,12 @@ def test_rkeg_adaptive_quadrature_matches_static_per_mass():
     exp1 = rk_herm.general_moment(params[1:], g_func, mass_T[1:])
     torch.testing.assert_close(out[:1], exp0, rtol=0, atol=0)
     torch.testing.assert_close(out[1:], exp1, rtol=0, atol=0)
+
+    # (B, 1) is the shape production actually passes; the mask must still be per batch row, not
+    # broadcast into a (B, B) moment
+    out2d = rk_ad.general_moment(params, g_func, mass_T.reshape(-1, 1))
+    assert out2d.shape == out.shape
+    torch.testing.assert_close(out2d, out, rtol=0, atol=0)
 
 
 def test_rkeg_general_moment_grad_finite():

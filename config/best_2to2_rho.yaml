@@ -39,7 +39,8 @@ training:
 # lambda^2=10 arm still runs 10x coarser than best_2to2 does -- untested; scale it if that arm leaks.
 evolution:
  dlogx: 2.5
- dlogx_min: 2.5
+ dlogx_min: 0.5            # 10^-w of the parent's, keeping its 5x shrink headroom: at dlogx_min ==
+                           # dlogx every rejection is at_floor and resamples instead of shrinking
 
 # best_2to2's 3e-5 was calibrated for a single-control-point fit on a 150-parameter direct head; the
 # rho-averaged loss on an 18k MLP floors higher (measured 4.4e-5 at 600 iters / Ns=500). 1e-2 is a

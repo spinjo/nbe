@@ -15,12 +15,11 @@ class StaticBox(Bath):
 
 
 class Elastic2to2(StaticBox):
-    """BEST Fig 3: phi phi -> phi phi, |M|^2=coupling^2 flat, multiplicity=2. multiplicity is separate
-    from |M|^2's symmetry convention: it's BEST's count of phi on the pinned side (besthep.py's
-    _compute_rates_vegas/_compute_rates_all_species), independent of how |M|^2 is defined."""
+    """BEST Fig 3: phi phi -> phi phi, |M|^2=coupling^2 flat, multiplicity=2. multiplicity counts phi
+    on the pinned side, independent of |M|^2's symmetry convention."""
 
-    def __init__(self, coupling, *args, rho_prior=None, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, coupling, rho_prior=None, **kwargs):
+        super().__init__(**kwargs)
         assert len(self.particles) == 1
         proc = BestCollisionTerm(
             idxs_in=(0, 0),
@@ -39,8 +38,8 @@ class Cannibal2to3(StaticBox):
     Eq. 7): C2 = observed on the 2-side (idxs_in=(0,0), idxs_out=(0,0,0), multiplicity 2), C3 = observed
     on the 3-side (idxs_in=(0,0,0), idxs_out=(0,0), multiplicity 3). Both share |M|^2=coupling^2."""
 
-    def __init__(self, coupling, *args, rho_prior=None, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, coupling, rho_prior=None, **kwargs):
+        super().__init__(**kwargs)
         assert len(self.particles) == 1
         c2 = BestCollisionTerm(
             idxs_in=(0, 0),
