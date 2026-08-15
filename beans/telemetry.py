@@ -1,20 +1,8 @@
-"""Single-run stepping telemetry: collect every per-step / per-Picard metric curve, format the
-per-step log line, render stepping.pdf, and persist telemetry.npz. One instance per march, owned by
-the experiment and passed to ODEStepper + run_march.
+"""Single-run stepping telemetry: collect the per-step / per-Picard metric curves, format the
+per-step log line, render stepping.pdf, and persist telemetry.npz. One instance per march.
 
-Curves auto-register on first record and there is no fixed schema (the metric names are convention).
-The collector is GENERIC w.r.t. conservation -- it never knows which quantities are conserved; only
-the rendering half in telemetry_plots hardcodes number/energy semantics. Slot lifecycle:
-
-  begin_step()            # re-begin DISCARDS the open scratch, so a rejected retry attempt's
-                          # records vanish and only committed slots reach the stored curves
-  rec / rec_species / rec_iter
-  end_step(clock)         # commit the scratch, back-padding every known curve so all curves stay
-                          # index-aligned to `clock`
-
-Held slots ARE committed (with held=True) so curves stay aligned and the flag timeline still shows
-them. set_aux stores a whole curve on its own axis (the pretrain loss history), outside the clock
-alignment.
+Curves auto-register on first record; there is no fixed schema. The collector never knows which
+quantities are conserved -- only telemetry_plots hardcodes number/energy semantics.
 """
 
 import math
@@ -24,6 +12,7 @@ import math
 REASONS = (
     "fixed-iters",
     "tol-conv",
+    "res-conv",
     "mc-floor",
     "plateau",
     "diverged",
@@ -35,8 +24,8 @@ REASONS = (
 
 
 class Telemetry:
-    """Per-march metric-curve collector (see module docstring): step scalars, per-species step
-    vectors, and per-Picard ragged trajectories, and nothing else."""
+    """Per-march metric-curve collector: step scalars, per-species step vectors, per-Picard ragged
+    trajectories, and set_aux curves on their own axis."""
 
     def __init__(self, n_species, *, clock_label="clock", log_clock=False, batchsize=None):
         self.n_species = int(n_species)
@@ -59,6 +48,7 @@ class Telemetry:
     # --- collection ---------------------------------------------------------------------------
 
     def begin_step(self):
+        """Open a slot; re-begin DISCARDS the open scratch, so a rejected retry's records vanish."""
         self._reset_scratch()
 
     def rec(self, name, value):
@@ -74,6 +64,7 @@ class Telemetry:
         self.aux[name] = list(values)
 
     def end_step(self, clock):
+        """Commit the scratch at `clock`. Held slots ARE committed, so every curve stays aligned."""
         n = len(self.clock)
         for store, scratch in (
             (self.step, self._sstep),
@@ -118,10 +109,9 @@ class Telemetry:
     # --- logging ------------------------------------------------------------------------------
 
     def step_line(self, clock_str, extra=""):
-        """Canonical per-step INFO line from the OPEN slot scratch. Fields absent from the scratch
-        are omitted; `extra` is a caller-built physics suffix inserted after e/e0. Ends with the
-        Picard exit [flag/reason] when the slot recorded one, so EVERY step line carries it exactly
-        once -- the caller's held / floor-commit tags must not repeat it."""
+        """Canonical per-step INFO line from the OPEN slot; absent fields are omitted and `extra`
+        is a caller-built physics suffix. Ends with the Picard exit [flag/reason] when the slot
+        recorded one, so the caller's held / floor-commit tags must not repeat it."""
         s, sp = self._sstep, self._sspec
 
         def num(name, default=None):
@@ -139,8 +129,10 @@ class Telemetry:
             parts.append(f"dt={dt:.3g}")
         if iters is not None:
             parts.append(f"it={iters:.0f}")
-        parts.append(f"n/n0={num('n_over_n0', math.nan):.5f}")
-        parts.append(f"e/e0={num('e_over_e0', math.nan):.5f}")
+        for label, name in (("n/n0", "n_over_n0"), ("e/e0", "e_over_e0")):
+            value = num(name)
+            if value is not None:
+                parts.append(f"{label}={value:.5f}")
         if extra:
             parts.append(extra)
         dn, dE = spec0("drift_n"), spec0("drift_E")
@@ -175,11 +167,10 @@ class Telemetry:
         return float(v)
 
     def save_npz(self, path):
-        """Persist every curve to a single npz. Scalar step curves -> float64 with NaN holes;
-        string curves (flag/reason) -> int16 codes + a `legend/<name>` string array; per-species
-        curves -> (n_steps, n_species) NaN-padded; per-Picard curves -> flat `<name>_vals` +
-        per-slot `<name>_lens`; set_aux curves -> `aux/<name>` on their own axis. Strictly
-        single-run."""
+        """Persist every curve to one npz. Step scalars -> `step/<name>` float64 with NaN holes;
+        string curves -> int16 codes + a `legend/<name>` array; per-species -> `spec/<name>`
+        (n_steps, n_species); per-Picard -> flat `picard/<name>_vals` + `picard/<name>_lens`;
+        set_aux -> `aux/<name>`. This layout is the contract the scan/paper scripts read."""
         import numpy as np
 
         out = {
@@ -219,9 +210,8 @@ class Telemetry:
     # --- plotting -----------------------------------------------------------------------------
 
     def plot(self, pdf, *, refs=None):
-        """Render stepping.pdf into the caller-owned PdfPages `pdf`. `refs` is an optional dict of
-        reference values for guide lines (pi_tol, dlogx_min/max, cfl_guard; the batch guides come
-        from self.batchsize), so telemetry never reads cfg itself."""
+        """Render stepping.pdf into the caller-owned PdfPages `pdf`. `refs` supplies guide-line
+        values (pi_tol, dlogx_min/max, cfl_guard), so telemetry never reads cfg itself."""
         from .telemetry_plots import plot_pretrain, plot_stepping
 
         plot_pretrain(self, pdf)  # before plot_stepping, which returns early on an empty clock

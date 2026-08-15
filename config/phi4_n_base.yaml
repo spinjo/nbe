@@ -1,5 +1,11 @@
-# Particle-agnostic phi4_n base: physics + phi4_n-specific march overrides, no @particle0 template (see phi4_1_base.yaml).
-# phi4_n.yaml = base + learnedparticle; phi4_n_equi.yaml = base + equiparticle_learned; init_physics_pre clones particle0 into num_particles species; shared stepper/Picard/collision/telemetry/pretrain defaults live in march.yaml.
+# Particle-agnostic phi4_n base: physics + phi4_n-specific march overrides, no @particle0 template
+# (see phi4_1_base.yaml). init_physics_pre clones particle0 into num_particles species. Shared
+# stepper / Picard / collision / pretrain defaults live in march.yaml.
+defaults:
+ - march
+ - default
+ - _self_
+
 exp_type: phi4_n
 exp_name: phi4_n_debug
 
@@ -7,7 +13,7 @@ model:
  is_boson: true
  num_particles: 2
  processes: all            # self | elastic | all
- coupling_mean: 1e0
+ coupling_mean: 1.0
  coupling_std_rel: 0.1
  mass: 0.0
  mass0: 1.0
@@ -42,12 +48,12 @@ evolution:
 
 particles:
  _target_: torch.nn.ModuleList
- modules: []               # filled by init_physics_pre (num_particles clones of particle0)
+ modules: []              # filled by init_physics_pre (num_particles clones of particle0)
 
 collision:
- nsamples: 750            # TOTAL over the 2n-1 = 3 processes=all carriers per species (elastic (i,j)
-                          # for each j, plus (i,i)<->(j,j) for each j!=i), i.e. march.yaml's 250 each
-                          # at the uniform split. A child with another `processes` set overrides it.
+ nsamples: 750            # TOTAL over the 2n-1 = 3 processes=all carriers per species (elastic
+                          # (i,j) for each j, plus (i,i)<->(j,j) for each j!=i), i.e. 250 each at
+                          # the even split. A child with another `processes` set overrides it
 
 evaluation:
  grid_size: 1000
@@ -55,8 +61,3 @@ evaluation:
  x_points: null
  setpoints: null
  setpoints_from_training: false
-
-defaults:
- - march
- - default
- - _self_

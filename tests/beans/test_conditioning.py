@@ -6,6 +6,7 @@ from beans.conditioning import (
     LinearAxis,
     LogAxis,
     condition_groups,
+    group_sum,
     stratum_columns,
 )
 
@@ -85,7 +86,7 @@ def test_discrete_support_deals_balanced_rows_on_the_eval_grid():
     vals, counts = torch.unique(c, return_counts=True)
     assert torch.allclose(vals, prior.eval_grid(5).reshape(-1))
     assert counts.max() - counts.min() <= 1  # balanced deal, remainder spread by the shuffle
-    assert prior.support == 5
+    assert prior.stratified
     # a discrete axis is gated where it is drawn, a continuous one at its bounds
     assert torch.equal(prior.gate_grid(5), prior.eval_grid(5))
     assert ConditionPrior(mass=LogAxis(0.5)).sample(7).shape == (7, 1)
@@ -163,11 +164,9 @@ def test_condition_groups_recovers_the_strata_of_a_discrete_prior():
     # keyed on the FULL row by default, so a discrete x continuous product is NOT stratified
     prod = ConditionPrior(mass=LogAxis(0.5, support=4), r=LinearAxis(2.01, 2.7))
     assert condition_groups(prod.sample(40)) is None
-    assert prod.support == 0
-    assert (
-        ConditionPrior(mass=LogAxis(0.5, support=4), r=LinearAxis(2.01, 2.7, support=3)).support
-        == 12
-    )
+    assert not prod.stratified  # one continuous column makes every drawn row unique
+    both = ConditionPrior(mass=LogAxis(0.5, support=4), r=LinearAxis(2.01, 2.7, support=3))
+    assert both.stratified
 
 
 def test_condition_groups_declines_a_continuous_prior_and_an_empty_condition():
@@ -185,21 +184,20 @@ def test_condition_groups_declines_a_continuous_prior_and_an_empty_condition():
     assert condition_groups(None) is None
 
 
-def test_gate_counts_pin_a_discrete_axis_to_its_support():
-    """The gate must validate where the march DRAWS. A coarse `points` is for the continuous axes
-    only -- applying it to a discrete one gates masses the prior never samples, which is what a
-    975-point money-plot scan asks for when it shrinks the gate."""
+def test_gate_grid_pins_a_discrete_axis_to_its_support():
+    """The gate must validate where the march DRAWS. A coarse `continuous_points` is for the
+    continuous axes only -- applying it to a discrete one gates masses the prior never samples,
+    which is what a 975-point money-plot scan asks for when it shrinks the gate."""
     prior = ConditionPrior(mass=LogAxis(0.7, support=9), r=LinearAxis(2.01, 2.7))
     counts = {"mass": 39, "r": 25}
-    assert prior.gate_counts(counts, 5) == {"mass": 9, "r": 5}
-    assert prior.gate_counts(counts) == {"mass": 9, "r": 25}  # null -> the eval count
-    g = prior.gate_grid(prior.gate_counts(counts, 5))
-    assert g.shape == (45, 2)
+    g = prior.gate_grid(counts, 5)
+    assert g.shape == (45, 2)  # the discrete mass stays on its 9 points, r drops to 5
+    assert prior.gate_grid(counts).shape == (9 * 25, 2)  # null -> the eval count
     drawn = torch.unique(prior.sample(4000)[:, 0])
     assert torch.equal(torch.unique(g[:, 0]), drawn)  # every gate mass is a sampled mass
-    # a fully continuous prior has no support to pin to, so `points` reaches both axes
+    # a fully continuous prior has no support to pin to, so the count reaches both axes
     cont = ConditionPrior(mass=LogAxis(0.7), r=LinearAxis(2.01, 2.7))
-    assert cont.gate_counts(counts, 5) == {"mass": 5, "r": 5}
+    assert cont.gate_grid(counts, 5).shape == (25, 2)
 
 
 def test_stratum_columns_buys_the_axes_the_batch_can_afford():
@@ -220,3 +218,20 @@ def test_stratum_columns_buys_the_axes_the_batch_can_afford():
     # the key really is restricted to those columns
     inv, n_groups = condition_groups(torch.cat([mass, r], dim=-1), min_rows=1, columns=(0,))
     assert n_groups == 4 and torch.bincount(inv).tolist() == [n // 4] * 4
+
+
+def test_group_sum_matches_index_add_and_is_order_stable():
+    """The stratum sum must not depend on accumulation order: an ulp there flips the Picard exit
+    comparison, so two otherwise identical marches accept different iterates and diverge."""
+    torch.manual_seed(0)
+    n, n_groups = 2000, 9
+    v = torch.randn(n, dtype=torch.float64)
+    inv = torch.randint(0, n_groups, (n,))
+    got = group_sum(v, inv, n_groups)
+    assert torch.allclose(got, v.new_zeros(n_groups).index_add_(0, inv, v))
+    assert got.shape == (n_groups,)
+    # the contract is REPEAT-call bit-identity: the reduction order follows the shape, not a race
+    # between atomics. (Reordering the rows genuinely reorders the sum -- that is not claimed.)
+    assert all(torch.equal(got, group_sum(v, inv, n_groups)) for _ in range(50))
+    # empty strata contribute exactly zero, and one stratum degenerates to the total
+    assert group_sum(v, inv.new_zeros(n), 3).tolist() == [v.sum().item(), 0.0, 0.0]

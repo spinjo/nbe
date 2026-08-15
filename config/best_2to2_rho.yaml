@@ -1,25 +1,23 @@
-# BEST Fig 3, coupling-CONDITIONAL: one network amortized over a log-uniform coupling prior.
-#   venv/bin/python run.py --config-name=best_2to2_rho exp_type=best_2to2 seed=0
-# Inherits best_2to2 and turns on model.log_coupling_width, which switches the particle head from
-# direct nn.Parameters (Np=150) to a condition-conditioned MLP -- everything else here follows from that.
-
+# BEST Fig 3, coupling-CONDITIONAL: one network amortized over a log-uniform coupling prior. Turning
+# on model.log_coupling_width switches the particle head from direct nn.Parameters (Np=150) to a
+# condition-conditioned MLP, and everything else here follows from that.
+#   venv/bin/python run.py --config-name=best_2to2_rho seed=0
 defaults:
  - best_2to2
- - override /training: natgrad_gram   # Np >> Ns: the default `naive` solver forms an (Np, Np) matrix
+ - override /training: natgrad_gram   # Np >> Ns: the default naive solver forms an (Np, Np) matrix
  - _self_
 
 exp_name: best_2to2_rho
 
 model:
  log_coupling_width: 1.0   # lambda in [0.316, 3.16], i.e. lambda^2 in [0.1, 10]
- coupling_support: 5       # == evaluation.num_couplings: the condition rows land exactly on the eval grid,
-                           # so each control point's (n, <E>) gets its own pin row
+ coupling_support: 5       # == evaluation.num_couplings, so each control point gets its own pin row
 
 evaluation:
  num_couplings: 5
 
-# Np = 1*64+64 + 2*(64^2+64) + (64*150+150) = 18,198 (the shipped 128x5 head would be 85,526, and the
-# Jacobian is materialized dense at (Ns, Np) -- 2000x18198x8B = 291 MB per assemble as it is).
+# 64x3 head: Np = 18,198 against the shipped 128x5's 85,526, and the Jacobian is
+# materialized dense at (Ns, Np).
 particle0:
  net:
   hidden_channels: 64
@@ -28,21 +26,14 @@ particle0:
 training:
  natgrad:
   chunk_size: 250          # cap the vmap tape of the (Ns, Np) Jacobian assemble
-  solver:
-   diag_shift: 1.0e-5      # the documented MLP-head damping (gram squares kappa(J))
 
-# t_max stays at the paper's window (the arms relax at different speeds INSIDE it; they need not all
-# finish). Only the lower end moves, by 10^-w, so the fastest arm's transient is not crossed in one step.
-# The inherited dlogx_max=25 is a ceiling on the UNSCALED clock, so on the rescaled clock the
-# lambda^2=10 arm still runs 10x coarser than best_2to2 does -- untested; scale it if that arm leaks.
+# t_max stays at the paper's window (arms relax at different speeds inside it; they need not all
+# finish). The inherited dlogx_max=25 is a ceiling on the UNSCALED clock, so the fastest arm still
+# steps 10^w coarser than best_2to2 does -- untested; scale it if that arm leaks.
 evolution:
  dlogx: 2.5
- dlogx_min: 0.5            # 10^-w of the parent's, keeping its 5x shrink headroom: at dlogx_min ==
-                           # dlogx every rejection is at_floor and resamples instead of shrinking
+ dlogx_min: 0.5            # 10^-w of the parent's, keeping its 5x shrink headroom
 
-# best_2to2's 3e-5 was calibrated for a single-control-point fit on a 150-parameter direct head; the
-# condition-averaged loss on an 18k MLP floors higher (measured 4.4e-5 at 600 iters / Ns=500). 1e-2 is a
-# catastrophe catcher, not a tuned edge -- it still separates a blown basin by decades. Tighten it
-# once a production seed sweep has pinned the achieved floor.
 pretrain:
- gate_val_tol: 1.0e-2
+ gate_val_tol: 1e-2        # the condition-averaged loss on an 18k MLP floors well above best_2to2's
+                           # single-point direct-head fit; a catastrophe catcher, not a tuned edge

@@ -1,15 +1,10 @@
-# phi4_n: N species marched jointly, each a trainable equilibrium (T, mu) particle (cheap variant).
-#   venv/bin/python run.py --config-name=phi4_n_equi exp_type=phi4_n seed=0
-# init_physics_pre clones particle0 (the equilibrium_learned template) into num_particles species.
-# Pins ON -- the unified equilibrium-particle setting (see phi4_1_equi.yaml).
-# UNRUN: no scan, driver or test composes this; treat the command line above as untested.
+# phi4_n: N species marched jointly, each a trainable equilibrium (T, mu) particle (the cheap
+# variant). Pins stay on, the march.yaml default (see phi4_1_equi.yaml).
+#   venv/bin/python run.py --config-name=phi4_n_equi seed=0
+# UNRUN: no scan, driver or test composes this; treat the command above as untested.
 defaults:
  - phi4_n_base
  - equiparticle_learned@particle0
  - _self_
 
 exp_name: phi4_n_equi
-
-training:
- pin_number: true
- pin_energy: true

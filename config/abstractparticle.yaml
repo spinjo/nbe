@@ -2,7 +2,7 @@ is_boson: true
 mass: 0.0
 mass0: 1.0
 dofs: 1
-temperature: 1
+temperature: 1.0
 
 net:
  _target_: beans.mlp.MLP
@@ -10,7 +10,6 @@ net:
  in_channels: 1
  out_channels: null
  activation: tanh
-
  hidden_channels: 128
  hidden_layers: 5
  dropout_prob: null

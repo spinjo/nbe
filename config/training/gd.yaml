@@ -1,10 +1,9 @@
-mode: gd                     # pretrain / detbal only: the x-march needs mode=natgrad
-                             # (ODEStepper drives natgrad-only optimizer APIs)
+mode: gd                     # pretrain / detbal only: the x-march needs mode=natgrad (ODEStepper
+                             # drives natgrad-only optimizer APIs)
 
 iterations: 10000
 batchsize: 10000
 nsamples: 10000
-pretrain_batchsize: null
 
 optimizer: AdamW
 lr: 3e-4
@@ -17,17 +16,15 @@ es_patience: 100000000
 es_min_delta: 0.0
 clip_grad_norm: null
 
-# x-march outer-draw / preconditioner knobs (read by build_stepper); see training/natgrad.yaml for key semantics.
+# x-march outer-draw / preconditioner knobs; semantics in training/natgrad.yaml
 pin_number: true
 pin_energy: true
-pin_iters: 6                 # pin-solve knobs; see training/natgrad.yaml for key semantics
-pin_tol: 1.0e-8
+pin_iters: 6
+pin_tol: 1e-8
 pin_cfl: 1.0
-pin_rcond: 1.0e-6
+pin_rcond: 1e-6
 stratified: false
-outer_crn: false
-g_measure: number            # the TILT: fitted/sampled measure g_p = g_0*E^p, g_0 = y^2*f/E --
-                             # eta(p=0)|number(p=1)|energy(p=2). Canonical statement in beans/particle.py.
+g_measure: number
 
 scheduler: CosineAnnealingLR
 scheduler_scale: 1.0

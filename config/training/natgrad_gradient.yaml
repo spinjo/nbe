@@ -1,15 +1,12 @@
-# Plain-gradient probe: dtheta = -J^T(w r), no metric inverse, no regularization. A conditioning-free
-# baseline for isolating GN/solver pathologies (rank collapse, rcond/diag_shift sensitivity); NOT a
-# production optimizer -- expect far slower convergence than any GN solver. The raw gradient has no
-# natural step scale, so unlike the GN solvers (where lr=1 is the full Newton step) it needs a small
-# FIXED lr: step_control=none makes this ordinary SGD (theta += lr * -J^T(w r)). Tune lr to the run.
+# Plain-gradient probe: dtheta = -J^T(w r), no metric inverse, no regularization. A
+# conditioning-free baseline for isolating GN/solver pathologies; NOT a production optimizer.
 defaults:
  - natgrad
  - _self_
 
-lr: 3e-4              # fixed SGD step; the gradient has no natural scale, so this is problem-dependent
+lr: 3e-4              # fixed SGD step; the raw gradient has no natural scale, so tune it per run
 
 natgrad:
- step_control: none  # no line_search / norm_constraint: a plain fixed-step descent baseline
+ step_control: none   # plain fixed-step descent, theta += lr * -J^T(w r)
  solver:
-  name: gradient     # rcond/diag_shift accepted for ctor uniformity but IGNORED by GradientSolver
+  name: gradient      # rcond/diag_shift accepted for ctor uniformity but IGNORED

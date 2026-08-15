@@ -16,7 +16,8 @@ WHAT IT NEEDS TO COME BACK:
     g-distributed rows and the `c` variation across them; a c-resampled batch has a zero RHS) and
     `TrainStash.n_val`.
   * `FlowTrainer`: the mode dispatch at the end of `step`, `_NATGRAD_MAX_TRAIN` in `train_size`,
-    `_init_natgrad` from `__init__`, and the natgrad-only `_DIAG_KEYS`.
+    `_init_natgrad` and the `self.lr` attribute from `__init__`, and a `_DIAG_KEYS` tuple (the
+    shipped trainer no longer carries one).
   * `config/march.yaml`: `collision.madnis.training.{line_search,max_backtracks,holdout_frac,
     accept_margin_sem,trust_region_c,lm.*,solver.*}` and `mode: natgrad` + `lr: 1.0`.
 
@@ -361,9 +362,13 @@ class MadnisNatgradTrainer(FlowTrainer):
                 f"madnis solver.name must be one of {sorted(_SOLVER_CLASSES)}, "
                 f"got {solver_cfg.name!r}"
             )
-        solver_kwargs = dict(rcond=solver_cfg.rcond, diag_shift=solver_cfg.diag_shift)
-        if solver_cfg.name == "truncated":  # the only solver with a rank cap
-            solver_kwargs.update(k=solver_cfg.k, power_iterations=solver_cfg.power_iterations)
+        solver_kwargs = dict(diag_shift=solver_cfg.diag_shift)
+        if solver_cfg.name == "truncated":  # rank cap + its own sigma-space cut, not rcond
+            solver_kwargs.update(
+                rtol=solver_cfg.rtol, k=solver_cfg.k, power_iterations=solver_cfg.power_iterations
+            )
+        else:
+            solver_kwargs["rcond"] = solver_cfg.rcond
         self.solver = _SOLVER_CLASSES[solver_cfg.name](**solver_kwargs)
         self.line_search = training_cfg.line_search
         self.max_backtracks = training_cfg.max_backtracks
@@ -473,7 +478,6 @@ class MadnisNatgradTrainer(FlowTrainer):
         delta_flat = self.solver.apply_pinv(self.solver.rhs)
         for attempt in range(lm_retries + 1):
             if not bool(torch.isfinite(delta_flat).all()):
-                self.solver.release()
                 return None  # NaN direction (blown scores): the trust region cannot cap it
             # natural-metric trust region: delta^T F_hat delta / n_solve <= trust_region_c
             mns = float((self.solver.jvp(delta_flat) ** 2).sum()) / n_solve
@@ -511,8 +515,7 @@ class MadnisNatgradTrainer(FlowTrainer):
                 delta_flat = self.solver.apply_pinv(self.solver.rhs)
         if lm_retries and step_scale == 1.0 and scale_tr == 1.0:  # clean uncapped accept
             self.diag_shift = max(self.diag_shift / self.lm.decay_factor, self.lm.diag_shift_min)
-        diag = self.solver.diagnostics()  # scalars; safe to read after the release below
-        self.solver.release()  # the factorization (J, spectrum, op) is dead until the next step
+        diag = self.solver.diagnostics()
         return self._diagnostics(
             **diag,
             loss_pre=pre,

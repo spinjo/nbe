@@ -5,16 +5,12 @@ modules -- this file keeps only the phi4-specific pages (mixture, Phi fits, ther
 import numpy as np
 
 from experiments.distribution_plots import YREF, iter_setpoints, plot_three_panel, setpoint_tag
-from experiments.plots import plot_training_metric
-from experiments.utils import stepping_refs
+from experiments.plots import plot_common
 from experiments.xdependence_plots import plot_xdependence
 
 
 def plotter(cfg, plot_path, plot_dict):
-    if cfg.train and plot_dict.get("train_loss"):
-        _plot_pretraining(plot_path, plot_dict)
-    if plot_dict.get("telemetry") is not None:
-        _plot_stepping(cfg, plot_path, plot_dict)
+    plot_common(cfg, plot_path, plot_dict)
     if plot_dict.get("boundary"):
         _save_mixture_npz(plot_path, plot_dict)
     if plot_dict.get("setpoints"):
@@ -23,37 +19,6 @@ def plotter(cfg, plot_path, plot_dict):
         _plot_xdependence(plot_path, plot_dict)
         if plot_dict.get("multi"):
             _plot_thermalization(plot_path, plot_dict)
-
-
-def _plot_pretraining(plot_path, plot_dict):
-    from matplotlib.backends.backend_pdf import PdfPages
-
-    with PdfPages(f"{plot_path}/pretraining.pdf") as file:
-        plot_training_metric(
-            file=file,
-            metrics=[plot_dict["train_loss"], plot_dict["val_loss"]],
-            xs=[None, plot_dict["val_step"]],
-            metric_label="Pretrain loss",
-            labels=["train", "val"],
-            rightmetric=plot_dict["train_lr"],
-            rightlabel="Learning rate",
-            logy=True,
-        )
-        for key, vals in plot_dict.get("train_metrics", {}).items():
-            if len(vals):
-                plot_training_metric(file=file, metrics=[vals], metric_label=key, labels=[key])
-
-
-# --- stepping: per-ODE-step diagnostics via Telemetry.plot (also persists telemetry.npz) ---------
-
-
-def _plot_stepping(cfg, plot_path, plot_dict):
-    from matplotlib.backends.backend_pdf import PdfPages
-
-    tel = plot_dict["telemetry"]
-    tel.save_npz(f"{plot_path}/telemetry.npz")
-    with PdfPages(f"{plot_path}/stepping.pdf") as file:
-        tel.plot(file, refs=stepping_refs(cfg))
 
 
 # --- boundary condition: LearnedParticle.export_mixture, the data sibling of mixture.pdf ----------
@@ -215,11 +180,8 @@ def _plot_xdependence(plot_path, plot_dict):
     xd = plot_dict.get("xdependence")
     if not x or not xd:
         return
-    multi = plot_dict.get("multi", False)
     with PdfPages(f"{plot_path}/xdependence.pdf") as file:
-        plot_xdependence(
-            file, x, xd if multi else [xd], clock_label=r"$x$ (freeze-out clock)", log_clock=True
-        )
+        plot_xdependence(file, x, xd, clock_label=r"$x$ (freeze-out clock)", log_clock=True)
 
 
 # --- thermalization: N-species temperature convergence check ---------------------------------------

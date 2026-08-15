@@ -10,7 +10,7 @@ import math
 import torch
 
 from beans.bath import Bath, CollisionStepTerm, CollisionTerm
-from beans.conditioning import condition_groups, stratum_columns
+from beans.conditioning import condition_groups, group_sum, stratum_columns
 from beans.estimators import ratio_flux
 from beans.kinematics import minkowski_inner
 from beans.logger import LOGGER
@@ -117,8 +117,8 @@ class NeffBathBase(Bath):
         den = v.sum()
         if den.abs() < _TINY:
             return 0.0, 0.0
-        us = u.new_zeros(n_groups).index_add_(0, inv, u)
-        vs = v.new_zeros(n_groups).index_add_(0, inv, v)
+        us = group_sum(u, inv, n_groups)
+        vs = group_sum(v, inv, n_groups)
         Fg = torch.where(vs.abs() > _TINY, us / vs, us.new_zeros(()))
         F = Fg[inv].detach()  # a cached flux must never pin the previous iterate's autograd graph
         # This SE is a WITHIN-stratum spread, so it carries no information about a stratum of one:

@@ -1,13 +1,13 @@
 # Keep hydra from creating dirs, changing the cwd, or hijacking logging.
 hydra:
-  output_subdir: null
-  run:
-    dir: .
-  hydra_logging:
-    version: 1
-    root: null
-    disable_existing_loggers: false
-  job_logging:
-    version: 1
-    root: null
-    disable_existing_loggers: false
+ output_subdir: null
+ run:
+  dir: .
+ hydra_logging:
+  version: 1
+  root: null
+  disable_existing_loggers: false
+ job_logging:
+  version: 1
+  root: null
+  disable_existing_loggers: false

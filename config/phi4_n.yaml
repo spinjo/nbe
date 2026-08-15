@@ -1,7 +1,6 @@
-# phi4_n: N learned-mixture species marched jointly in logx.
-#   venv/bin/python run.py --config-name=phi4_n exp_type=phi4_n seed=0
-# All the physics / evolution / solver knobs live in phi4_n_base.yaml; this file only picks the
-# LearnedParticle representation. The cheap equilibrium-(T,mu) variant is config/phi4_n_equi.yaml.
+# phi4_n: N learned-mixture species marched jointly in logx. All the physics / evolution / solver
+# knobs live in phi4_n_base.yaml; this file only picks the representation.
+#   venv/bin/python run.py --config-name=phi4_n seed=0
 defaults:
  - phi4_n_base
  - learnedparticle@particle0

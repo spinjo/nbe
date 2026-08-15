@@ -1,39 +1,32 @@
-# Run B (fixed-background N_eff, step 2): + neutrino, processes=self, nu->EM coupling OFF.
-# Expected N_eff = 3 EXACTLY (any deviation is pure neutrino-solver error); T_EM sector is noise-free here.
-#   venv/bin/python run.py --config-name=neff_runB exp_type=neff
+# Run B (fixed-background N_eff, step 2): + neutrino, processes=self, nu->EM coupling OFF. Expected
+# N_eff = 3 EXACTLY, so any deviation is pure neutrino-solver error; the T_EM sector is noise-free.
+#   venv/bin/python run.py --config-name=neff_runB
 defaults:
  - neff
  - _self_
 
 exp_name: neff_runB
 
-model:
- processes: self
- background:
-  coupling: false
-  em_only: false
-
-# precision meter: a small FIXED dlogx from a deep start. Variable-step bdf2 evaluates its source only
-# at the new endpoint -> a +T_EM overshoot bias that fakes the meter. Override step_control=pi to stride.
+# precision meter: a small FIXED dlogx from a deep start. A variable step evaluates its
+# source only at the new endpoint -> a +T_EM overshoot bias that fakes the meter.
+# Override step_control=pi to stride.
 evolution:
- logx_min: -7.0             # x0 = 9.1e-4, deeper than FortEPiaNO's x_in=0.01: at larger x0 the electron
-                            # isn't yet fully relativistic, biasing the T_EM asymptote low; the finite-x0
-                            # IC error scales x0^2, so logx_min=-7 makes it negligible for ~240 extra cheap
-                            # deep-relativistic steps.
- logx_max: 5.0               # x ~ 148; T_EM/T0 asymptotic by logx~4.4
+ logx_min: -7.0            # x0 = 9.1e-4, deeper than FortEPiaNO's x_in=0.01: at larger x0 the
+                           # electron is not yet fully relativistic and biases the T_EM
+                           # asymptote low, and the IC error scales x0^2, so this is
+                           # negligible for a few cheap extra steps
+ logx_max: 5.0             # x ~ 148; T_EM/T0 asymptotic by logx ~ 4.4
  step_control: fixed
- dlogx: 0.01                # fixed grid; -5 -> 5 is 1000 steps
- dlogx_min: 0.01             # inert under fixed; kept for the pi override, whose floor would
-                             # otherwise be the shared 0.02 and silently double this step
- dlogx_max: 1.5              # inert under fixed; kept for the pi override
+ dlogx: 0.01               # fixed grid
+ dlogx_min: 0.01           # inert under fixed; kept for the pi override, whose floor would else
+ dlogx_max: 1.5            # be the shared 0.02 and silently double the step
 
 electron_particle:
  num_quad: 64
 
 collision:
- nsamples: 768               # neutrino is frozen for the whole march (coupling off, processes=self conserves
-                            # rho_nu); N_eff meter depends only on the noise-free T_EM solve, so this is
-                            # nsamples-independent. TOTAL over the three self carriers (256 each).
+ nsamples: 768             # the neutrino is frozen for the whole march, so the N_eff meter depends
+                           # only on the noise-free T_EM solve. TOTAL over the three self carriers
 
 em_closure:
- enabled: true            # null check: Q_fitted-Q ~ 0
+ enabled: true             # null check: Q_fitted - Q ~ 0

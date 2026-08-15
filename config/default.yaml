@@ -1,9 +1,14 @@
+defaults:
+ - training: natgrad
+ - hydra
+ - _self_
+
 exp_name: ???
 exp_type: ???
 run_name: null
 base_dir: .
 
-gpus: -1 # device type only: 0=cpu (gloo), else cuda (nccl). rank count = torchrun --nproc_per_node
+gpus: -1 # device type only: 0=cpu (gloo), else cuda (nccl); rank count = torchrun --nproc_per_node
 jobid: null
 seed: null
 use_float64: true
@@ -20,8 +25,3 @@ evaluate: true
 plot: true
 plotting:
  loss: true
-
-defaults:
- - training: natgrad
- - hydra
- - _self_

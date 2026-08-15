@@ -23,7 +23,6 @@ from beans.stratified import (
     mixture_cdf,
     mixture_icdf,
     sample_stratified,
-    stratified_uniforms,
 )
 
 GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
@@ -318,42 +317,6 @@ def test_hetero_robustness_no_cap_warning():
             torch.manual_seed(5000 + seed)
             y = sample_stratified(p, 1, tol=1e-9)
             assert torch.isfinite(y).all() and torch.isfinite(p.outer_log_prob(y)).all()
-
-
-def test_caller_held_grid_reproduces_the_internal_draw():
-    """Passing u is exactly "build the grid outside": same grid + same state -> same y, and the
-    draw stops consuming the RNG. This is the contract ODEStepper's outer_crn relies on."""
-    p = _particle(mass=1.0, g_measure="number")
-    B = 64
-    p.prepare(torch.zeros(B, 0))
-    torch.manual_seed(7)
-    y_internal = sample_stratified(p, 1)
-
-    torch.manual_seed(7)
-    u = stratified_uniforms(B)
-    torch.manual_seed(999)  # a caller-held grid must not depend on the ambient RNG state
-    y_held = sample_stratified(p, 1, u=u)
-    assert torch.equal(y_internal, y_held)
-    assert torch.equal(y_held, sample_stratified(p, 1, u=u))
-
-
-def test_held_grid_moves_only_with_the_state():
-    """The point of freezing u: across a state change the draw moves smoothly with the law instead
-    of resampling, so a frozen grid at two nearby states gives two nearby, ORDER-MATCHED batches."""
-    p = _particle(mass=1.0, g_measure="number")
-    B = 128
-    p.prepare(torch.zeros(B, 0))
-    torch.manual_seed(11)
-    u = stratified_uniforms(B)
-    y0 = sample_stratified(p, 1, u=u)
-    with torch.no_grad():  # one small theta move, as a Picard iterate makes
-        for t in p.parameters():
-            t.add_(1e-3 * torch.randn_like(t))
-    p.prepare(torch.zeros(B, 0))
-    y1 = sample_stratified(p, 1, u=u)
-    # slot-wise motion is tiny; a redraw would reorder the batch and give O(1) slot-wise motion
-    assert ((y1 - y0).abs() / y0).max() < 0.05
-    assert (y0.argsort() == y1.argsort()).all()
 
 
 # --- 4. guards / fallbacks ------------------------------------------------------

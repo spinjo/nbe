@@ -488,21 +488,6 @@ def test_allocation_minimizes_the_total_variance():
         assert _total_variance(var, counts) <= 1.001 * best  # integerization is the only slack
 
 
-def test_allocation_report():
-    """The report describes the LAST draw: count + committed sigma per process."""
-    torch.set_default_dtype(torch.float64)
-    p, y1 = _prepared()
-    bath = _two_proc_bath([p], noisy=True)
-    torch.manual_seed(3)
-    bath.get_collision_step_term(y1, 400)
-    bath.commit_allocation()
-
-    report = bath.allocation_report()
-    assert set(report) == set(bath.process_keys())
-    counts, sigmas = zip(*report.values(), strict=True)
-    assert sum(counts) == 400 and all(s > 0 for s in sigmas)
-
-
 def test_uniform_split_replays_the_old_summed_grid_draw():
     """The reduction changed: the per-sample grids of the processes used to be ADDED and reduced
     once; now each process is reduced on its own and the variances add. Same draw (same RNG order,

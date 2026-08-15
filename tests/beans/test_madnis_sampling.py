@@ -30,7 +30,6 @@ MADNIS_CFG = OmegaConf.create(
             lr=1e-3,
             train_fraction=0.01,
             init_seed=None,
-            march_updates=True,
         ),
     )
 )
@@ -383,7 +382,7 @@ def test_flow_build_before_prepare_raises():
     width) must fail loudly instead of silently shipping a y1-only flow into a condition march."""
     torch.set_default_dtype(torch.float64)
     bath = _MadnisMockBath([_learned_particle()], (0, 0), (0, 0), madnis=MADNIS_CFG)
-    with pytest.raises(RuntimeError, match="before the particles were prepared"):
+    with pytest.raises(RuntimeError, match="built before prepare"):
         bath.madnis.build(torch.device("cpu"))
 
 

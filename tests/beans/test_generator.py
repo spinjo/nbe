@@ -77,26 +77,6 @@ def test_moments_agreement(
     torch.testing.assert_close(moment_analytical, moment_laggauss, atol=1e-3, rtol=1e-5)
 
 
-def test_general_moment_extra_dims(batchsize=5, N=7, n_dist=8, num_quad=32):
-    """extra_dims=1: column j of the (B,N) moment equals the plain (B,) moment restricted to column j."""
-    torch.set_default_dtype(torch.float64)
-    torch.manual_seed(0)
-    generator = GammaMixture(
-        n_dist=n_dist, conc_mean=2, conc_std=1, rate_mean=1, rate_std=1, num_quad=num_quad
-    )
-    params = torch.randn(batchsize, generator.num_params)
-    ext = torch.rand(batchsize, N, 1) + 0.5  # external arg-grid, distinct per (B, N)
-
-    full = generator.general_moment(params, lambda z: ext * z**2, extra_dims=1)
-    assert full.shape == (batchsize, N)
-    assert torch.isfinite(full).all()
-
-    for j in range(N):
-        col = generator.general_moment(params, lambda z, j=j: ext[:, j, :] * z**2, extra_dims=0)
-        assert col.shape == (batchsize,)
-        torch.testing.assert_close(full[:, j], col, atol=1e-13, rtol=1e-13)
-
-
 def test_rate_floor_bounds_broad_components():
     """rate_floor>0 clamps the rate (mean=conc/rate), forbidding the far-tail components that blow up
     moments; default rate_floor=0 leaves the rate free down to the overflow guard."""

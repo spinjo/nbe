@@ -164,49 +164,6 @@ def test_stepper_g_measure_dispatch():
         torch.testing.assert_close(q, torch.full((4,), math.exp(dens_logval)))
 
 
-def test_outer_crn_holds_one_grid_per_species_for_the_step():
-    """outer_crn freezes the stratum grid for a whole step: every Picard iterate of a step sees the
-    same grid, each species gets its own, and the next step redraws."""
-    torch.set_default_dtype(torch.float64)
-    Ns = 32
-    particles = [_eta_particle(seed=0, Ns=Ns)[0], _eta_particle(seed=1, Ns=Ns, mass=1.0)[0]]
-    s = _stepper(
-        particles,
-        MockBath(const=[0.5, -0.3]),
-        batchsize=Ns,
-        stratified=True,
-        outer_crn=True,
-        picard=dict(fixed_iters=3),
-    )
-    for p in particles:
-        p.set_logx(0.0)
-        p.prepare(torch.zeros(Ns, 0))
-
-    seen, real_assemble = [], s._assemble
-
-    def spy(condition, dlogx, frozen, history, crn_u=None):
-        seen.append(crn_u)
-        return real_assemble(condition, dlogx, frozen, history, crn_u)
-
-    s._assemble = spy
-    s.run_step(0.0, 0.05)
-    n_first = len(seen)
-    s.run_step(0.05, 0.10)
-
-    assert n_first == 3, "fixed_iters=3 must give three iterates to compare across"
-    for grids in seen[:n_first]:  # held for the whole step
-        assert len(grids) == len(particles)
-        assert torch.equal(grids[0], seen[0][0]) and torch.equal(grids[1], seen[0][1])
-    assert not torch.equal(seen[0][0], seen[0][1]), "species must not share a grid"
-    assert not torch.equal(seen[n_first][0], seen[0][0]), "a new step must redraw"
-
-
-def test_outer_crn_requires_stratified():
-    torch.set_default_dtype(torch.float64)
-    with pytest.raises(AssertionError, match="outer_crn needs stratified"):
-        _stepper(ConstParticle(0.5), MockBath(const=0.0), stratified=False, outer_crn=True)
-
-
 def test_stepper_two_species_independent():
     """Two species integrate independently to g0_k + N*dlogx*c_k via the positional batch<->particle map."""
     torch.set_default_dtype(torch.float64)
@@ -397,6 +354,49 @@ def test_inner_tol_never_accepts_before_a_gn_step():
     assert res["converged"] and res["reason"] == "tol-conv"
     assert res["iters"] == 2  # one applied GN step, then the exit test -- never 1
     assert run(min_iters=3)["iters"] >= 4  # min_iters raises the floor
+
+
+def test_res_acc_accepts_at_an_absolute_residual_bar():
+    """res_acc is the same exit against a FIXED bar in the error band, for the regime where err is
+    floored by the committed fits' own residual and inner_tol therefore cannot fire. It still needs
+    one applied GN step, and armed together with inner_tol the looser bar wins."""
+    torch.set_default_dtype(torch.float64)
+
+    def run(**kw):
+        torch.manual_seed(0)
+        toy = ConstParticle(1.0)
+        stepper = _stepper(
+            toy,
+            LinearBath(toy, lam=0.5),
+            scheme=BDF2(),
+            picard=dict(max_iters=20, plateau_patience=3, **kw),
+        )
+        toy.set_logx(0.0)
+        toy.prepare(torch.zeros(1, 0).expand(8, -1))
+        r1 = stepper.run_step(0.0, 0.1)
+        return r1, stepper.run_step(0.1, 0.2, old_solutions=[r1["solution_carry"]], dlogx_prevs=[0.1])
+
+    base = run()[1]
+    for res_acc in (1e-2, 1e-4):
+        r1, r2 = run(res_acc=res_acc)
+        assert r2["flag"] == "healthy" and r2["converged"] and r2["reason"] == "res-conv"
+        assert math.sqrt(r2["fres"]) <= res_acc and r2["iters"] < base["iters"]
+    assert run(res_acc=1e-2)[1]["iters"] <= run(res_acc=1e-4)[1]["iters"]
+    # unlike inner_tol it fires on the self-start rung too, where there is no embedded estimate
+    assert run(res_acc=1e-2)[0]["reason"] == "res-conv"
+    # never before an applied GN step, however wide the bar
+    assert run(res_acc=1e9)[1]["iters"] == 2
+    # armed together: the absolute bar carries an err-relative ratio the solve cannot reach
+    assert run(res_acc=1e-2, inner_tol=1e-12)[1]["reason"] == "res-conv"
+
+
+def test_picard_config_rejects_an_iterate_floor_above_its_cap():
+    """min_iters >= max_iters would exit every step cap/max-iters, so the march could not advance."""
+    with pytest.raises(ValueError, match="collides with max_iters"):
+        PicardConfig(max_iters=30, min_iters=30)
+    with pytest.raises(ValueError, match="exceeds max_iters"):
+        PicardConfig(max_iters=30, fixed_iters=31)
+    PicardConfig(max_iters=30, min_iters=29, fixed_iters=30)
 
 
 def test_windowed_plateau_lets_steady_slow_descent_continue():
@@ -1026,7 +1026,7 @@ def test_embedded_error_combines_species_by_max_not_pooled():
     std_small = torch.ones(N_small)
     g_small = torch.ones(N_small)
     gs = [g_big, g_small]  # residual 0: only the embedded-error term is under test
-    _chi, _sval, _fres, norm, _by = stepper._residual_metrics(
+    _chi, _sval, _fres, norm = stepper._residual_metrics(
         gs, gs, [std_big, std_small], gs, gs, errs=[err_big, err_small]
     )
     assert norm == pytest.approx(10.0, rel=1e-9)  # max(1.0, 10.0), the least-converged species
@@ -1060,34 +1060,29 @@ def test_reduced_chi2_worst_species_and_noisefree_residual():
     # noise-free species (std=0) whose fit ALREADY matches the target -> residual 0 -> reads 0 (no block)
     g_matched = [0.7 + 3.0 * torch.ones(Ns), 0.7 + torch.zeros(Ns)]
     stds = [torch.ones(Ns), torch.zeros(Ns)]
-    chi, _sval, _fres, _err, (by, _by_fres) = stepper._residual_metrics(
-        g_matched, g_minus, stds, w, p_hats
-    )
-    assert by[1] == 0.0  # converged warm start: does not block the joint accept
-    assert by[0] > 0.0
-    assert chi == max(by)  # worst-species
+    chi, _sval, _fres, _err = stepper._residual_metrics(g_matched, g_minus, stds, w, p_hats)
+    # the max is the noisy species' z^2 alone, so the matched noise-free one read 0
+    assert chi == pytest.approx(9.0 / stepper._CHI2_1_MEDIAN, rel=1e-9)
+    both_matched = [0.7 * torch.ones(Ns), 0.7 * torch.ones(Ns)]
+    assert stepper._residual_metrics(both_matched, g_minus, stds, w, p_hats)[0] == 0.0
 
     # SAME noise-free species with an UNSOLVED target (residual = 0.35 >> sc) -> must read >> chi2_acc so
     # the step keeps solving to the SOLVER floor instead of accepting a frozen moment at the rtol scale.
+    # Species 0 is matched here, so the worst-species max IS the noise-free species' own score.
     g_unsolved = [0.7 * torch.ones(Ns), (0.7 + 0.35) * torch.ones(Ns)]
-    _chi2, _sval2, fres2, _err2, (by2, by_fres2) = stepper._residual_metrics(
-        g_unsolved, g_minus, stds, w, p_hats
-    )
+    chi2, _sval2, fres2, _err2 = stepper._residual_metrics(g_unsolved, g_minus, stds, w, p_hats)
     sc = stepper.error_norm.noisefree_atol + stepper.error_norm.noisefree_rtol * (
         0.7 + 0.35
     )  # tight: solver floor, not rtol
-    assert by2[1] == pytest.approx((0.35 / sc) ** 2, rel=1e-9)
-    assert (
-        by2[1] > stepper.picard.chi2_acc
-    )  # not at the floor -> the mc-floor exit will NOT accept yet
+    assert chi2 == pytest.approx((0.35 / sc) ** 2, rel=1e-9)
+    assert chi2 > stepper.picard.chi2_acc  # not at the floor -> mc-floor will NOT accept yet
 
     # ... while `fres` scores the SAME residual against the local-error band (atol + rtol|g_minus| +
     # c_mc*std), which is the tolerance the step is actually held to -- decades looser.
     sc_f = (
         stepper.error_norm.atol + stepper.error_norm.rtol * 0.7
     )  # std == 0 for the noise-free species
-    assert by_fres2[1] == pytest.approx((0.35 / sc_f) ** 2, rel=1e-9)
-    assert fres2 == max(by_fres2)
+    assert fres2 == pytest.approx((0.35 / sc_f) ** 2, rel=1e-9)
 
 
 def test_both_pins_land_on_the_two_raw_unbiased_target_sums():

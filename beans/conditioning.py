@@ -1,34 +1,21 @@
-"""The prior over a network's condition input: named axes, their sampling, and their eval grids.
-
-An axis is a prior on a latent ``c in [-1, 1]`` plus the map from that latent to a physical value;
-[ConditionPrior] is the only container, holding zero or more of them in order, one tensor column
-each. No axes is the unconditional path and costs nothing.
-"""
+"""Named condition axes: their priors, their physical maps, and the grids a run reports on."""
 
 from __future__ import annotations
-
-import math
 
 import torch
 
 
 class Axis:
-    """One condition channel; subclass for a new prior (`value` is the physical map, `sample`/`grid`
-    the latent law).
+    """One condition channel: a prior on a latent c in [-1, 1] plus its map to a physical value."""
 
-    `support` > 0 makes the axis DISCRETE on that many eval points: sample() deals rows to them in
-    balanced counts, so every point is a stratum of ~n/S rows. Per-point ratio estimators (the
-    nu->EM flux) are then unbiased, and every per-control-point meter reads at a sampled point."""
-
-    interior = False  # this axis's own eval-grid spacing; see grid()
+    interior = False
 
     def __init__(self, support: int = 0):
-        self.support = int(support or 0)
+        self.support = int(support)
         assert self.support >= 0, "support is a point count, so >= 0"
 
     def sample(self, n, *, device=None, dtype=None):
-        """(n, 1) latent: iid U(-1, 1), or -- discrete -- a balanced shuffled deal onto the eval
-        grid, so rows coincide EXACTLY and can be pooled (the flux needs several per point)."""
+        """(n, 1) latent: iid U(-1, 1), or a balanced deal onto the eval grid when discrete."""
         if self.support:
             g = self.grid(self.support, self.interior, device=device, dtype=dtype)
             idx = (torch.arange(n, device=device) % self.support)[torch.randperm(n, device=device)]
@@ -36,8 +23,7 @@ class Axis:
         return 2.0 * torch.rand(n, 1, device=device, dtype=dtype) - 1.0
 
     def grid(self, n, interior=False, *, device=None, dtype=None):
-        """(n, 1) evenly spaced latent grid; `interior` keeps it strictly inside (-1, 1), where a
-        uniform draw supports the points best. Odd n keeps c = 0 either way."""
+        """(n, 1) evenly spaced latent grid, strictly inside (-1, 1) if `interior`; odd n hits 0."""
         n = max(int(n), 1)
         if n == 1:
             return torch.zeros(1, 1, device=device, dtype=dtype)
@@ -50,10 +36,9 @@ class Axis:
 
 
 class LogAxis(Axis):
-    """Log-uniform prior on a multiplicative factor 10**(width*c). `width` is a half-width in decades
-    OF THE FACTOR ITSELF: a coupling^2 in experiments/best, a mass in experiments/neff scenario iia."""
+    """Log-uniform prior on the factor 10**(width*c); `width` is a half-width in decades."""
 
-    interior = True  # a curve reported at the prior's edge measures the edge, not the interior
+    interior = True
 
     def __init__(self, width: float, support: int = 0):
         super().__init__(support)
@@ -67,10 +52,7 @@ class LogAxis(Axis):
 
 
 class LinearAxis(Axis):
-    """Uniform prior on a LINEAR coordinate v = mid + half*c, v in [lo, hi].
-
-    [LogAxis]'s sibling for a range too narrow for a log scale (the A' mass ratio r in
-    experiments/neff scenario iia). Its eval anchors sit AT the bounds, so it keeps the endpoints."""
+    """Uniform prior on v = mid + half*c in [lo, hi]; its eval anchors sit AT the bounds."""
 
     def __init__(self, lo: float, hi: float, support: int = 0):
         super().__init__(support)
@@ -86,10 +68,7 @@ class LinearAxis(Axis):
 
 
 class ConditionPrior:
-    """The prior over a network's condition input: ordered NAMED axes, one tensor column each.
-
-    A `None` axis is dropped, so a knob turned off at the config surface needs no downstream branch.
-    No axes -> the unconditional path: an (n, 0) sample with NO RNG draw and a single-row grid."""
+    """The prior over a network's condition input: ordered named axes, one tensor column each."""
 
     def __init__(self, **axes):
         self.axes = {k: a for k, a in axes.items() if a is not None}
@@ -103,11 +82,9 @@ class ConditionPrior:
         return len(self.axes)
 
     @property
-    def support(self) -> int:
-        """Product of the axis supports, or 0 if ANY axis is continuous -- one continuous column
-        makes every drawn row unique, so the product is not a stratification."""
-        counts = [a.support for a in self.axes.values()]
-        return math.prod(counts) if counts and all(counts) else 0
+    def stratified(self) -> bool:
+        """Every axis discrete, so drawn rows land on control points several rows can share."""
+        return bool(self.axes) and all(a.support for a in self.axes.values())
 
     def zeros(self, n: int = 1, *, device=None, dtype=None):
         """(n, dim) reference control point: the centre of every axis."""
@@ -124,36 +101,26 @@ class ConditionPrior:
         return self.axes[name].value(condition[..., self._col[name]])
 
     def eval_grid(self, counts, *, device=None, dtype=None):
-        """(prod(counts), dim) product grid to report on, axis 0 varying SLOWEST. `counts` is an int
-        for every axis or a dict keyed by axis name (extra keys ignored, so one dict serves a prior
-        whether or not it carries the axis). Each axis contributes its own eval spacing."""
-        return self._grid(counts, [a.interior for a in self.axes.values()], device, dtype)
+        """(prod(counts), dim) report grid, axis 0 slowest; `counts` int or a dict by axis name."""
+        return self._grid(counts, None, False, device, dtype)
 
-    def gate_counts(self, counts, points=None):
-        """Per-axis point counts for gate_grid. A DISCRETE axis is gated on its SUPPORT whatever is
-        asked for -- the march draws no other value there, so a gate anywhere else validates a
-        control point nothing ever marches. A continuous axis takes `points` when given (the gate
-        walks its grid in a Python loop, so a fine eval scan cannot be followed) and its eval count
-        otherwise."""
-        return {k: a.support or int(points or counts[k]) for k, a in self.axes.items()}
+    def gate_grid(self, counts, continuous_points=None, *, device=None, dtype=None):
+        """Gate grid: discrete axes on their eval points, continuous ones spanning their bounds."""
+        return self._grid(counts, continuous_points, True, device, dtype)
 
-    def gate_grid(self, counts, *, device=None, dtype=None):
-        """The pretrain gate's grid: the eval points on a DISCRETE axis (the march draws no other),
-        the endpoint-inclusive span on a continuous one (the gate rejects on the worst point, and a
-        uniform draw supports the bounds least)."""
-        interior = [a.interior and bool(a.support) for a in self.axes.values()]
-        return self._grid(counts, interior, device, dtype)
-
-    def _grid(self, counts, interior, device, dtype):
+    def _grid(self, counts, continuous_points, gate, device, dtype):
         counts = (
             [int(counts[k]) for k in self.axes]
             if isinstance(counts, dict)
             else [int(counts)] * self.dim
         )
-        cols = [
-            a.grid(n, i, device=device, dtype=dtype)[:, 0]
-            for a, n, i in zip(self.axes.values(), counts, interior, strict=True)
-        ]
+        cols = []
+        for a, n in zip(self.axes.values(), counts, strict=True):
+            interior = a.interior
+            if gate:
+                n = a.support or int(continuous_points or n)
+                interior = interior and bool(a.support)
+            cols.append(a.grid(n, interior, device=device, dtype=dtype)[:, 0])
         if not cols:
             return torch.zeros(1, 0, device=device, dtype=dtype)
         mesh = torch.meshgrid(*cols, indexing="ij")
@@ -161,14 +128,7 @@ class ConditionPrior:
 
 
 def condition_groups(condition, min_rows=2.0, columns=None):
-    """(inverse indices (Ns,), n_groups) of a batch's condition strata -- rows sharing a control
-    point EXACTLY on every column of `columns` (all of them by default) -- or None when there is
-    nothing to resolve. Keyed off the drawn tensor, not the prior, so the pin rows and the flux can
-    stratify without holding one.
-
-    None means one global group: no condition channel, a single unique point, or fewer than
-    `min_rows` rows per point on average, which is what a CONTINUOUS prior gives. Pass `min_rows=1`
-    to accept those one-row strata anyway (the nu->EM flux does, and warns instead)."""
+    """(inverse indices, n_groups) of the condition strata, or None below `min_rows` rows each."""
     if condition is None or condition.ndim != 2 or condition.shape[-1] == 0:
         return None
     key = condition if columns is None else condition[:, list(columns)]
@@ -176,19 +136,31 @@ def condition_groups(condition, min_rows=2.0, columns=None):
     n_groups = int(vals.shape[0])
     if n_groups <= 1 or condition.shape[0] < min_rows * n_groups:
         return None
-    return inv.reshape(-1), n_groups
+    return inv, n_groups
+
+
+def group_sum(v, inv, n_groups):
+    """(n_groups,) per-stratum sums of the per-row `v`, REPRODUCIBLY.
+
+    `index_add_` accumulates through CUDA atomics, so its summation order varies between otherwise
+    identical calls and the result moves by an ulp. That ulp is not noise here: the Picard exit
+    compares consecutive solve residuals against a relative threshold, so a tie-breaking bit decides
+    whether a step accepts at iterate 4 or 8 -- states that differ by an O(1) factor in the residual
+    while the solve is far from converged. A masked reduction has a shape-determined order instead,
+    and costs ~20us against a march that spends hours.
+
+    The mask is (n_groups, len(v)), so this trades index_add_'s O(N) working set for O(G*N): fine at
+    the strata a batch can actually support (G <= 27 here, under 0.5 MB) and worth revisiting if a
+    support ever reaches thousands. `condition_groups` caps G on its own -- it returns None once the
+    rows per group fall below min_rows, so a continuous axis collapses to the global sum, not to
+    G = N."""
+    assert v.ndim == 1, f"group_sum takes a per-row vector; got shape {tuple(v.shape)}"
+    idx = torch.arange(n_groups, device=v.device).unsqueeze(-1)
+    return torch.where(inv == idx, v.unsqueeze(0), v.new_zeros(())).sum(dim=-1)
 
 
 def stratum_columns(condition, min_rows):
-    """The columns a batch can afford to stratify on at `min_rows` rows per stratum, coarsest axis
-    first, as a sorted index tuple -- empty when even the coarsest cannot be afforded.
-
-    A discrete axis contributes a handful of distinct values; a continuous one contributes a value
-    per row and so shatters any stratum it enters. Dropping it from the key instead leaves the
-    stratum carrying a PRIOR AVERAGE over that axis -- second order in the axis width -- where
-    keeping it leaves a ratio of integrands, which is first order. Coarsest first, because a
-    stratum count is the product over the kept axes and the coarse ones buy the most resolution
-    per row spent."""
+    """The coarsest columns a batch can afford to stratify on at `min_rows` rows per stratum."""
     if condition is None or condition.ndim != 2 or condition.shape[-1] == 0:
         return ()
     n_rows = condition.shape[0]

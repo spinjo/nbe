@@ -1,7 +1,7 @@
 # Neutrino mixing (PDF Sec. 5.1) with the V6 adiabatic closure and the V8 two-state march: the
 # flavour DIAGONALS are ordinary marched species, the six off-diagonals are derived from the
 # quasi-static attractor of the damped oscillation balance.
-#   venv/bin/python run.py --config-name=neff_mixing exp_type=neff_mixing
+#   venv/bin/python run.py --config-name=neff_mixing
 defaults:
  - neff
  - _self_
@@ -11,29 +11,22 @@ exp_name: neff_mixing
 
 model:
  processes: all             # NOT 'self': flavour-blind nu-nu kernels leave the diagonals
-                            # degenerate, so the closure is inert (§0.7 F-S6)
- # the two marched species are neff.yaml's own nu_e (dofs=2) and nu_x (dofs=4) -- the SAME layout as
- # the validated no-mixing Run C. nu_x carries the mu and tau flavour slots with f_mu = f_tau, the
- # V8 (B) reduction: it is what makes the flavour source non-stiff (R_ex/D <= 1.43) and so lets the
- # committed exchange stay zero-sum. Its price is 10-11% of the mixing imprint (§0.14 e). A
- # three-diagonal run (dofs 2/2/2, three particle modules) makes no mu-tau approximation and is
- # still supported by the bath, at the cost of the leak the two-state march removes.
+                            # degenerate, so the closure would be inert
+ # The two marched species are neff.yaml's own nu_e (dofs=2) and nu_x (dofs=4), the same layout as
+ # the validated no-mixing Run C. nu_x carries the mu and tau slots with f_mu = f_tau (the V8 (B)
+ # reduction): that is what makes the flavour source non-stiff and lets the committed exchange stay
+ # zero-sum, at the price of ~10% of the mixing imprint. A three-diagonal run is still supported.
  mixing:
-  osc_scale: 1.0            # multiplies dM^2; 0 = the null test (H_eff stays diagonal -> the
+  osc_scale: 1.0            # multiplies dM^2; 0 = the null test (H_eff stays diagonal, so the
                             # closure and its source vanish and the diagonals track no-mixing)
-  osc_implicit: 0.0         # the flavour exchange's share of the per-species Patankar rate.
-                            # 0 = fully explicit: the ONLY value for which the committed exchange is
-                            # exactly zero-sum, so the -2.4e-3 energy leak vanishes by construction
-                            # (§0.13 g). Costs a Picard contraction radius of 1.5*(R_ex/D)*hk/(1+hk)
-                            # instead of 0 -- measured sub-critical over the whole Run C window but
-                            # with only ~10% margin near T ~ 2.6 MeV, so watch `osc_picard_rho`.
-                            # 1 = the V6 spelling (own-slope implicit, radius <= 0.59), which leaks
-                            # linearly in this value. Read it as: robustness bought with energy.
-  kernel_offdiag: true      # feed the closure's off-diagonals to the collision kernels. ON by
-                            # default: Bennett et al. 2012.02726 measured the diagonal-only-condition
-                            # variant of {I_nunu}_aa at |dNeff| ~ 2e-4, twice the 1e-4 target.
-  psd_cap: 1.0              # clamp |F*_ab| <= cap*sqrt(f_a f_b), the Cauchy-Schwarz bound the exact
-                            # solution obeys; a nonzero psd_clamped meter argues for the ATAO closure
+  osc_implicit: 0.0         # the flavour exchange's share of the per-species Patankar rate. 0 =
+                            # fully explicit, the ONLY value for which the committed exchange is
+                            # exactly zero-sum; >0 buys Picard contraction with a linear energy leak
+  kernel_offdiag: true      # feed the closure's off-diagonals to the collision kernels; the
+                            # diagonal-only variant sits at twice the |dNeff| target
+  psd_cap: 1.0              # clamp |F*_ab| <= cap*sqrt(f_a f_b), the Cauchy-Schwarz
+                            # bound the exact solution obeys; a nonzero psd_clamped
+                            # meter argues for the ATAO closure
   # NuFIT normal ordering, delta_CP = 0 (upper theta23 octant)
   sin2_th12: 0.307
   sin2_th13: 0.0220
@@ -42,24 +35,6 @@ model:
   dm2_31: 2.51e-15          # MeV^2 (2.51e-3 eV^2)
   m_W: 80379.0
   m_Z: 91187.6
-
-# the Run C window, restated rather than inherited (neff.yaml's [-2, 0] is a DEBUG window that
-# crosses neither decoupling nor annihilation; inheriting neff_runC would also pull its electron
-# quadrature and em_closure). Kept in sync with config/neff_runC.yaml.
-collision:
- nsamples: 4000            # TOTAL over the four mixing carriers per flavour diagonal (MixingNuSelf,
-                           # MixingNuPair, MixingNuElectron, MixingNuAnnihilation), i.e. neff.yaml's
-                           # 1000 each at the uniform split
-
-evaluation:
- nsamples: 8000            # likewise TOTAL over the four carriers (2000 each)
-
-evolution:
- logx_min: -4.605           # x0 = 1e-2, as 2012.02726 / FortEPiaNO
- logx_max: 5.0              # x ~ 148; T_EM/T0 asymptotic by logx~4.4
- dlogx_max: 1.5             # shrinks toward dlogx_min in the stiff start + annihilation
- error_norm:
-  rtol: 1e-4                # the pi controller actually binds on this window
 
 bath:
  _target_: experiments.neff.bath.NeffMixing
@@ -74,3 +49,21 @@ bath:
  dm2_31: ${model.mixing.dm2_31}
  m_W: ${model.mixing.m_W}
  m_Z: ${model.mixing.m_Z}
+
+# The Run C window, restated rather than inherited: neff.yaml's [-2, 0] is a DEBUG window crossing
+# neither decoupling nor annihilation, and inheriting neff_runC would also pull its electron
+# quadrature and em_closure. Kept in sync with config/neff_runC.yaml.
+evolution:
+ logx_min: -4.605           # x0 = 1e-2, as 2012.02726 / FortEPiaNO
+ logx_max: 5.0              # x ~ 148; T_EM/T0 asymptotic by logx ~ 4.4
+ dlogx_max: 1.5             # shrinks toward dlogx_min in the stiff start + annihilation
+ error_norm:
+  rtol: 1e-4                # the pi controller actually binds on this window
+
+collision:
+ nsamples: 4000             # TOTAL over the four mixing carriers per flavour diagonal
+                            # (MixingNuSelf, MixingNuPair, MixingNuElectron,
+                            # MixingNuAnnihilation), i.e. 1000 each
+
+evaluation:
+ nsamples: 8000             # likewise TOTAL over the four carriers (2000 each)

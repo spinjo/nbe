@@ -1,6 +1,5 @@
-# Gram solver: pseudo-inverse via eigh of K = J J^T (Ns x Ns). Use when Np >> Ns, e.g. an MLP head
-# (force_mlp / condition_dim>0) where J^T J would be huge. K squares the condition number, so a
-# rank-deficient J needs Tikhonov damping to avoid amplifying spurious tiny eigenvalues.
+# Gram solver: pseudo-inverse via eigh of K = J J^T (Ns x Ns). Use when Np >> Ns, e.g. an MLP head,
+# where J^T J would be huge. K squares the condition number, so a rank-deficient J needs damping.
 defaults:
  - natgrad
  - _self_
@@ -8,5 +7,4 @@ defaults:
 natgrad:
  solver:
   name: gram
-  diag_shift: 1e-5    # relative Tikhonov lambda = diag_shift * eval_max; sweet spot (~1e-6 under-
-                      # conserves, ~1e-4 over-damps/stalls)
+  diag_shift: 1e-5    # sweet spot: smaller under-conserves, larger over-damps and stalls

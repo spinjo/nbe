@@ -1,7 +1,6 @@
-"""BEST benchmark: H=0 thermalization-in-a-box, static march in physical time t (no logx/Hubble; the
-Boltzmann eq loses its clock at H=0, so t replaces logx as beans' march variable). Reuses beans'
-ODEStepper/natgrad/pretrain stack wholesale via experiments/utils.py; only the boundary condition
-(sigmoid, not equilibrium) and the bath (StaticBox, no Hubble) are new."""
+"""BEST benchmark: H=0 thermalization-in-a-box, marched in physical time t (the Boltzmann eq loses
+its clock at H=0, so t takes logx's place in the generic step-size machinery). Only the boundary
+condition (sigmoid, not equilibrium) and the bath (StaticBox, no Hubble) are new."""
 
 import math
 import os
@@ -9,14 +8,10 @@ import time
 
 import numpy as np
 import torch
-from hydra.utils import instantiate
 
 from beans.conditioning import ConditionPrior, LogAxis
 from beans.distributed import broadcast_
 from beans.logger import LOGGER
-from beans.ode import ParameterTrajectory
-from beans.pretrain import validation_grid
-from beans.telemetry import Telemetry
 from experiments.base_experiment import BaseExperiment
 from experiments.best.analytic import analytic_collision_2to2
 from experiments.best.export import write_collision_npz
@@ -28,18 +23,12 @@ from experiments.eval_utils import (
     process_labels,
     record_feature,
 )
+from experiments.march_experiment import MarchingExperiment
 from experiments.utils import (
-    build_stepper,
-    committed_clock,
+    apply_species_spec,
     enforce_pretrain_gate,
-    git_sha,
-    log_step,
-    madnis_pretrain,
-    make_controller,
-    make_scheme,
     reinit_pretrain_particles,
-    report_floor_commits,
-    run_march,
+    run_meta,
 )
 
 
@@ -48,18 +37,18 @@ def _gate_val_fail(val_final, val_tol):
     return val_tol is not None and val_final >= float(val_tol)
 
 
-class BestThermalizationExperiment(BaseExperiment):
+class BestThermalizationExperiment(MarchingExperiment):
     _plotter = staticmethod(plotter)
-    _MARCH_REF_ATTRS = ("n_start", "e_start", "n_start_lam", "e_start_lam")
+    _MARCH_REF_ATTRS = (*MarchingExperiment._MARCH_REF_ATTRS, "n_start_lam", "e_start_lam")
+    CLOCK = "t"
+    CLOCK_FMT = ".3e"
+    CLOCK_LABEL = r"$t$ (physical time)"
+    LOG_CLOCK = False
+    RELIC_METER = False  # thermalizing box: no equilibrium reference until it has thermalized
 
     def init_physics_pre(self):
         m = self.cfg.model
-        p0 = self.cfg.particles.modules[0]
-        p0.is_boson = m.is_boson
-        p0.mass = m.mass
-        p0.mass0 = m.mass0
-        p0.temperature = m.temperature
-        p0.dofs = m.dofs
+        p0 = apply_species_spec(self.cfg.particles.modules[0], m)
         # width is in decades of coupling^2, the flat rate factor; >0 turns on the condition input
         # and the MLP head, 0 drops the axis and keeps the direct params. coupling_support > 0 makes
         # the axis discrete on the eval grid, so the pin rows split per control point instead of
@@ -71,53 +60,31 @@ class BestThermalizationExperiment(BaseExperiment):
         p0.condition_dim = self.condition_prior.dim
 
     def init_physics_post(self):
-        particle = self.particles[0]
         self.collision_data = {}  # filled by evaluate(); empty when the collision eval is skipped
         self.collision_meta = {}  # per-curve chunking, recorded as it runs (never re-derived)
-        self.bath = instantiate(
-            self.cfg.bath,
-            particles=self.particles,
-            condition_prior=self.condition_prior,
-            madnis=self.cfg.collision.madnis,
-            allocate_dynamic=self.cfg.collision.allocate_dynamic,
-        )
-        n_lam = int(self.cfg.evaluation.num_couplings)
-        assert not self.condition_prior.dim or n_lam % 2 == 1, (
-            f"evaluation.num_couplings must be odd so both grids contain condition=0, got {n_lam}"
-        )
-        grid_kw = {"device": self.device, "dtype": self.dtype}
-        self.eval_conditions = self.condition_prior.eval_grid(n_lam, **grid_kw)
-        self.gate_conditions = self.condition_prior.gate_grid(n_lam, **grid_kw)
+        self.bath = self._make_bath(self.particles, condition_prior=self.condition_prior)
+        # evolution.{dlogx,dlogx_min,dlogx_max,pi,...} are reused verbatim as the generic step-size
+        # fields; here they mean dt, not dlog(m/T). t_max is best/'s own field (t0 is always 0).
+        self._init_march()
         self.eval_couplings = self._couplings(self.eval_conditions)
         self.gate_couplings = self._couplings(self.gate_conditions)
-
         # number-changing bath (2<->3) <=> more than one process on the observed particle; the BE
         # endpoint fit, the N/N0 labels and the analytic reference all key off this
         self.number_changing = len(self.bath.process_list_by_particle[0]) > 1
-        self.trajectory = ParameterTrajectory(particle)
-        self.scheme = make_scheme(self.cfg)
-        self.controller = make_controller(self.cfg, self.scheme)
-        # validation_grid is z = y/T; f0 and every boundary metric live in absolute momentum
-        self.val_grid = validation_grid(self.cfg.evaluation.grid_size).to(self.device) * float(
-            particle.temperature
-        )
-        self.t0 = 0.0
-        self.t_max = float(self.cfg.evolution.t_max)
-        # evolution.{dlogx,dlogx_min,dlogx_max,pi,...} are reused verbatim as the generic step-size
-        # fields (run_march/build_stepper/make_controller hardcode those names); here they mean dt, not
-        # dlog(m/T). t_max is best/'s own field (the march always starts at t0=0).
 
-        self.march_t, self.march_n, self.march_e = [], [], []
+        self.march_n, self.march_e = [], []
         # one (K,) row per committed step -> coupling.pdf
         self.march_n_lam, self.march_e_lam, self.march_T_lam = [], [], []
         self.n_start_lam = self.e_start_lam = None
         self.gate_rel_by_coupling, self.gate_val_by_coupling = [], []
-        self.n_start = None
-        self.e_start = None
         self.pretrain_rel_l2 = None  # measured L2(y^2 f, y^2 f0); never overloaded by the val veto
         self.pretrain_val_failed = False
-        self.telemetry = None  # Telemetry collector, built once _march() runs
-        self.eval_t, self.xdependence = [], []
+
+    def _clock_range(self):
+        return 0.0, float(self.cfg.evolution.t_max)
+
+    def _condition_counts(self):
+        return {"coupling": int(self.cfg.evaluation.num_couplings)}, None
 
     def _couplings(self, condition):
         """The coupling each condition row stands for: |M|^2 = coupling^2 * the axis factor."""
@@ -126,14 +93,14 @@ class BestThermalizationExperiment(BaseExperiment):
             return [g] * condition.shape[0]
         return [g * float(v) ** 0.5 for v in self.condition_prior.value("coupling", condition)]
 
-    @property
-    def _pretrain_bs(self):
-        return self.cfg.training.pretrain_batchsize or self.cfg.training.batchsize
-
     def make_closure(self):
         return sigmoid_pretrain_closure(
-            self.particles, self.condition0, self._pretrain_bs, self.condition_prior
+            self.particles, self.condition0, self.cfg.training.batchsize, self.condition_prior
         )
+
+    def _pretrain_prepare(self):
+        super()._pretrain_prepare()
+        warm_start_eta(self.particles[0], self.condition0)
 
     @torch.no_grad()
     def _boundary_metrics(self):
@@ -143,7 +110,7 @@ class BestThermalizationExperiment(BaseExperiment):
         every condition."""
         particle = self.particles[0]
         particle.set_logx(0.0)
-        y = self.val_grid
+        y = self.val_grids[0]
         f_ref = f0(y)
         target = y**2 * f_ref
         denom = target.square().sum().sqrt().clamp(min=particle.tiny)
@@ -196,15 +163,6 @@ class BestThermalizationExperiment(BaseExperiment):
         i = int(np.argmax(vals))
         return self._record_validation(step, vals[i], maes[i])
 
-    def train(self):
-        particle = self.particles[0]
-        particle.set_logx(0.0)
-        warm_start_eta(particle, self.condition0)
-        super().train()  # sigmoid fit at t=0 (the boundary condition)
-        self._check_pretrain_gate()
-        self.trajectory.snapshot(self.t0)  # after the gate: a gate retry retrains the params
-        self._march()
-
     def _check_pretrain_gate(self):
         # Gate on the L2 residual to f0 (NOT n/n_eq -- there is no equilibrium reference here, the gas
         # has no well-defined T until it thermalizes).
@@ -215,9 +173,6 @@ class BestThermalizationExperiment(BaseExperiment):
             self.gate_rel_by_coupling, self.gate_val_by_coupling, _ = self._boundary_metrics()
             rel = max(self.gate_rel_by_coupling)
             particle.prepare(self.condition0)
-            self.n_start = particle.get_number_density().mean().item()
-            self.e_start = particle.get_energy_density().mean().item()
-            self.n_start_lam, self.e_start_lam, _ = self._meters_by_coupling()
             # both gates read the SAME freshly measured state: val_loss[-1] is up to
             # validate_interval iterations stale, and a retry must be judged on the basin it landed
             # in, not on wherever the last validation tick happened to fall.
@@ -255,7 +210,7 @@ class BestThermalizationExperiment(BaseExperiment):
             if self.cfg.pretrain.reinit_on_retry:
                 reinit_pretrain_particles(self, attempt)
                 warm_start_eta(self.particles[0], self.condition0)
-            BaseExperiment.train(self)
+            BaseExperiment.train(self)  # the x0 fit alone, not the gate/march template
 
         enforce_pretrain_gate(
             self,
@@ -264,88 +219,32 @@ class BestThermalizationExperiment(BaseExperiment):
             fail_hint="boundary condition did not match the sigmoid IC; refusing to march",
         )
 
-    def _march(self):
-        particle = self.particles[0]
-        self.telemetry = Telemetry(
-            1,
-            clock_label=r"$t$ (physical time)",
-            log_clock=False,
-            batchsize=self.cfg.training.batchsize,
-        )
-        self.stepper = build_stepper(
-            self.cfg,
-            particle,
-            self.bath,
-            self.optimizer,
-            self.scheme,
-            condition0=self.condition0,
-            telemetry=self.telemetry,
-            ip=0,
-            condition_prior=self.condition_prior,
-        )
-        # BEFORE the t_max gate: best_*_collision has no march, and its t=0 benchmark is exactly the
-        # curve the trained flow has to be measured on -- plain and MadNIS-sampled at one budget is
-        # the figure. The flow never touches the particles, so a skipped march is unaffected.
-        madnis_pretrain(
-            self.stepper, self.bath, self.cfg, logx0=self.t0, condition0=self.condition0
-        )
-        if self.t_max <= self.t0:
-            LOGGER.info(f"Skipping march (t_max={self.t_max:.3g} <= t0={self.t0:.3g})")
-            return
-        LOGGER.info(
-            f"Marching t: {self.t0:.3g} -> {self.t_max:.3g} "
-            f"(integrator={self.cfg.evolution.integrator}, dt={self.cfg.evolution.dlogx}, "
-            f"step_control={self.cfg.evolution.step_control}), "
-            f"n_start={self.n_start:.3e}, e_start={self.e_start:.3e}"
-        )
-        tol = float(self.cfg.evolution.pi.tol) if self.cfg.evolution.step_control == "pi" else None
-        march = run_march(
-            self.stepper,
-            self.controller,
-            self.trajectory,
-            self.cfg.evolution,
-            logx0=self.t0,
-            logx_max=self.t_max,
-            condition0=self.condition0,
-            telemetry=self.telemetry,
-        )
-        held = committed = floor_commits = 0
-        for t_new, dt, last, slot in march:
-            held_slot = slot.held
-            particle.set_logx(
-                t_new
-            )  # inert (StaticParticle); kept for symmetry with run_march's API
-            particle.prepare(self.condition0)
-            n = particle.get_number_density().mean().item()
-            e = particle.get_energy_density().mean().item()
-            if not held_slot:  # a held slot's state sits at t, not t_new (see committed_clock), so
-                # recording it would be a wrong n(t)/e(t), not just a mislabeled one
-                self.march_t.append(t_new)
-                self.march_n.append(n)
-                self.march_e.append(e)
-                if self.condition_prior.dim:  # per-coupling meters for coupling.pdf
-                    n_lam, e_lam, T_lam = self._meters_by_coupling(with_fit=True)
-                    self.march_n_lam.append(n_lam)
-                    self.march_e_lam.append(e_lam)
-                    self.march_T_lam.append(T_lam)
-            self.telemetry.rec("n_over_n0", n / self.n_start)
-            self.telemetry.rec("e_over_e0", e / self.e_start)
-            self.telemetry.rec("dt", dt)
-            log_step(LOGGER, self.telemetry, f"t={t_new:.3e}", last, tol=tol)
-            self.telemetry.end_step(committed_clock(t_new, dt, held_slot))
-            if held_slot:
-                held += 1
-            else:
-                committed += 1
-                floor_commits += slot.floor
-        LOGGER.info(f"Finished marching {committed} committed steps ({held} held)")
-        report_floor_commits(self.cfg, committed, floor_commits)
+    def post_pretrain(self):
+        super().post_pretrain()
+        self.n_start_lam, self.e_start_lam, _ = self._meters_by_coupling()
 
-    @torch.no_grad()
-    def evaluate(self):
-        if self.trajectory is None or not self.trajectory.logxs:
-            LOGGER.info("No trajectory recorded (training disabled?); nothing to evaluate")
+    def _march(self):
+        # the stepper is built BEFORE the t_max gate: best_*_collision has no march, and its t=0
+        # benchmark is exactly the curve the trained flow has to be measured on. The flow never
+        # touches the particles, so a skipped march is unaffected.
+        self._build_stepper()
+        if self._march_skipped():
             return
+        self._drive_march()
+
+    def _record_start(self):
+        LOGGER.info(f"Marching from n_start={self.n_start:.3e}, e_start={self.e_start:.3e}")
+
+    def _append_march_curves(self, t, dt, state):
+        self.march_n.append(state["n"])
+        self.march_e.append(state["e"])
+        if self.condition_prior.dim:  # per-coupling meters for coupling.pdf
+            n_lam, e_lam, T_lam = self._meters_by_coupling(with_fit=True)
+            self.march_n_lam.append(n_lam)
+            self.march_e_lam.append(e_lam)
+            self.march_T_lam.append(T_lam)
+
+    def _evaluate(self):
         if self.march_n:
             LOGGER.info(
                 f"Recorded {len(self.trajectory.logxs)} states ({len(self.march_n)} committed "
@@ -354,7 +253,7 @@ class BestThermalizationExperiment(BaseExperiment):
             )
         else:
             LOGGER.info(f"Recorded {len(self.trajectory.logxs)} states (march skipped)")
-        self.eval_t, self.xdependence = self._eval_xdependence()
+        self.eval_x, self.xdependence = self._eval_xdependence()
         t_collision = time.time()
         self.collision_data = self._eval_collision()
         self._save_collision_npz(time.time() - t_collision)
@@ -368,30 +267,27 @@ class BestThermalizationExperiment(BaseExperiment):
         n_grid = self.cfg.evaluation.grid_size if n_grid is None else n_grid
         return (10 ** torch.linspace(-2, math.log10(30.0), n_grid)).to(self.device)
 
+    def _eval_logxs(self):
+        t_points = self.cfg.evaluation.t_points
+        if t_points:
+            return sorted(float(t) for t in t_points)
+        # a full best march commits O(10^3) steps; walking each one is evaluation overkill
+        ts_all = list(self.trajectory.logxs)
+        idx = torch.linspace(0, len(ts_all) - 1, min(48, len(ts_all))).round().long().tolist()
+        return [ts_all[i] for i in dict.fromkeys(idx)]
+
     @torch.no_grad()
     def _eval_xdependence(self):
         """phi4-style feature walk over the trajectory: fitted (T, mu) approach to the BE endpoint,
         conservation meters, moments, and the MC collision rates incl. per-process sizes."""
-        if self.trajectory is None or not self.trajectory.logxs:
-            return [], []
         particle = self.particles[0]
-        t_points = self.cfg.evaluation.t_points
-        if t_points:
-            targets = sorted(float(t) for t in t_points)
-        else:
-            # a full best march commits O(10^3) steps; walking each one is evaluation overkill
-            ts_all = list(self.trajectory.logxs)
-            idx = torch.linspace(0, len(ts_all) - 1, min(48, len(ts_all))).round().long().tolist()
-            targets = [ts_all[i] for i in dict.fromkeys(idx)]
         Ns = self.cfg.training.batchsize
         nsamples = int(self.cfg.evaluation.nsamples)
         y_grid = self._snapshot_grid()
-        eval_t, feats = (
-            [],
-            {},
-        )  # at condition0 only; the coupling axis comes off the march, not this walk
+        # at condition0 only; the coupling axis comes off the march, not this walk
+        eval_t, feats = [], {}
         LOGGER.info("Evaluation walk (t, T_fit, mu_fit, N/N0, E/E0, |C|):")
-        for target in targets:
+        for target in self._eval_logxs():
             t = self.trajectory.restore_nearest(target, self.condition0)
             if eval_t and t <= eval_t[-1]:  # neighboring targets snapped to the same state
                 continue
@@ -435,9 +331,7 @@ class BestThermalizationExperiment(BaseExperiment):
                 f"N/N0={point['n_over_n_start']:.4f}  "
                 f"E/E0={point['e_over_e_start']:.4f}  |C|={bd.net.abs().mean().item():.2e}"
             )
-        self.trajectory.restore_nearest(
-            self.t0, self.condition0
-        )  # leave the particle at the boundary
+        self.trajectory.restore_nearest(self.logx0, self.condition0)  # leave it at the boundary
         return eval_t, [feats]
 
     # BEST Fig 2 (right/massive panel), reported on a subrange of the paper's grid
@@ -478,9 +372,8 @@ class BestThermalizationExperiment(BaseExperiment):
         if not nsamples_list:
             return {}
         particle = self.particles[0]
-        self.trajectory.restore_nearest(
-            self.t0, self.condition0
-        )  # the pretrained (t=0) boundary condition
+        # the pretrained (t=0) boundary condition
+        self.trajectory.restore_nearest(self.logx0, self.condition0)
         n_grid = self._COLLISION_N_GRID
         y = (
             10
@@ -570,12 +463,12 @@ class BestThermalizationExperiment(BaseExperiment):
         if not npz_dir or not self.collision_data:
             return
         meta_common = dict(
-            source=f"beans experiments/best, config {self.cfg.exp_name}",
-            beans_git_sha=git_sha(),
-            exp_name=self.cfg.exp_name,
-            run_name=os.path.basename(self.cfg.run_dir),
-            run_idx=self.cfg.run_idx,
-            seed=self.cfg.seed,
+            run_meta(
+                self.cfg,
+                f"beans experiments/best, config {self.cfg.exp_name}",
+                device=self.device,
+                wall_s=wall_s,
+            ),
             p_min=self._COLLISION_P_MIN,
             p_max=self._COLLISION_P_MAX,
             n_grid=self._COLLISION_N_GRID,
@@ -594,9 +487,6 @@ class BestThermalizationExperiment(BaseExperiment):
             # this is the relative L2 of the fit, i.e. the honest size of beans' IC mismatch.
             pretrain_rel_l2=self.pretrain_rel_l2,
             pretrain_val_failed=bool(self.pretrain_val_failed),
-            dtype=str(torch.get_default_dtype()).removeprefix("torch."),
-            device=str(self.device),
-            wall_s=round(wall_s, 1),
         )
 
         # the analytic entries are inert when the curves are absent (2->3): write_collision_npz only
@@ -646,54 +536,37 @@ class BestThermalizationExperiment(BaseExperiment):
     @torch.no_grad()
     def _eval_setpoints(self):
         # learned distribution at the results.pdf snapshot times, at condition0; restore_nearest
-        # snaps each
-        # target to the closest committed step and the plotter re-derives the same list from cfg
-        if self.trajectory is None or not self.trajectory.logxs:
+        # snaps each target to the closest committed step and the plotter re-derives the same list
+        if not self._has_trajectory():
             return {}
         particle = self.particles[0]
         z = self._snapshot_grid()
         out = {}
-        for target in snapshot_times(self.t_max):
+        for target in snapshot_times(self.logx_max):
             t = self.trajectory.restore_nearest(target, self.condition0)  # returns the snapped time
             out[t] = setpoint_vals(particle, z)
-        self.trajectory.restore_nearest(
-            self.t0, self.condition0
-        )  # leave the particle at the boundary
+        self.trajectory.restore_nearest(self.logx0, self.condition0)  # leave it at the boundary
         return out
 
-    def plot_training(self):
-        self._render_plots(
-            dict(
-                train_loss=self.train_loss,
-                val_loss=self.val_loss,
-                train_lr=self.train_lr,
-                train_metrics=self.train_metrics,
-                march_t=self.march_t,
-                number_changing=self.number_changing,
-                telemetry=self.telemetry,
-                setpoints=self._eval_setpoints(),
-                n_start=self.n_start,
-                e_start=self.e_start,
-                couplings=self.eval_couplings,
-                march_n_lam=self.march_n_lam,
-                march_e_lam=self.march_e_lam,
-                march_T_lam=self.march_T_lam,
-                n_start_lam=self.n_start_lam,
-                e_start_lam=self.e_start_lam,
-                gate_couplings=self.gate_couplings,
-                gate_rel_by_coupling=self.gate_rel_by_coupling,
-                gate_val_by_coupling=self.gate_val_by_coupling,
-            ),
-            "Creating training plots",
+    def _training_plot_extra(self):
+        return dict(
+            number_changing=self.number_changing,
+            n_start=self.n_start,
+            e_start=self.e_start,
+            couplings=self.eval_couplings,
+            march_n_lam=self.march_n_lam,
+            march_e_lam=self.march_e_lam,
+            march_T_lam=self.march_T_lam,
+            n_start_lam=self.n_start_lam,
+            e_start_lam=self.e_start_lam,
+            gate_couplings=self.gate_couplings,
+            gate_rel_by_coupling=self.gate_rel_by_coupling,
+            gate_val_by_coupling=self.gate_val_by_coupling,
         )
 
-    def plot(self):
-        self._render_plots(
-            dict(
-                eval_t=self.eval_t,
-                xdependence=self.xdependence,
-                collision_data=self.collision_data,
-                couplings=self.eval_couplings,
-                number_changing=self.number_changing,
-            )
+    def _plot_extra(self):
+        return dict(
+            collision_data=self.collision_data,
+            couplings=self.eval_couplings,
+            number_changing=self.number_changing,
         )

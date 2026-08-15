@@ -15,7 +15,7 @@ import beans.logger as logger_module
 from beans.bath import Bath
 from beans.conditioning import ConditionPrior
 from beans.distributed import broadcast_module_
-from beans.logger import FORMATTER, LOGGER, MEMORY_HANDLER, FanOutHandler, RankFilter
+from beans.logger import FORMATTER, LOGGER, MEMORY_HANDLER, RankFilter, rank_formatter
 from beans.natgrad import (
     AssembledSVDSolver,
     GradientSolver,
@@ -59,7 +59,7 @@ class BaseExperiment:
         self.bath = None
         self.trajectory = None
         self.telemetry = None
-        self.val_grid = None
+        self.val_grids = []  # deterministic validation grid per species
         self.pretrain_gate_rel = None
         self.pretrain_gate_passed = None
 
@@ -84,6 +84,7 @@ class BaseExperiment:
             if not logger_module.LOGGING_INITIALIZED:
                 stream_handler = logging.StreamHandler()
                 stream_handler.setLevel(logging.DEBUG)
+                stream_handler.setFormatter(FORMATTER)
                 MEMORY_HANDLER.setTarget(stream_handler)
                 MEMORY_HANDLER.close()
 
@@ -236,7 +237,6 @@ class BaseExperiment:
             LOGGER.info("Logger already initialized")
             return
 
-        file_handler = None
         if self.cfg.save and self.is_master:  # only the master writes the log file
             file_handler = logging.FileHandler(
                 Path(self.cfg.run_dir) / f"out_{self.cfg.run_idx}.log"
@@ -247,19 +247,15 @@ class BaseExperiment:
 
         stream_handler = logging.StreamHandler()
         stream_handler.setLevel(LOGGER.level)
-        stream_handler.setFormatter(FORMATTER)
-        # on the HANDLER, not the logger: a logger filter applies at emission time, so it would not
-        # see the records MEMORY_HANDLER replays below (which every rank buffered before this point)
-        stream_handler.addFilter(RankFilter(self.is_master, self.rank))
+        stream_handler.setFormatter(FORMATTER if self.is_master else rank_formatter(self.rank))
+        stream_handler.addFilter(RankFilter(self.is_master))  # the log file keeps every level
         LOGGER.addHandler(stream_handler)
 
-        # flush pre-init buffered logs (run identity, seed) to BOTH handlers
-        handlers = [stream_handler] if file_handler is None else [file_handler, stream_handler]
-        MEMORY_HANDLER.setTarget(FanOutHandler(handlers))
-        MEMORY_HANDLER.close()
-        LOGGER.removeHandler(MEMORY_HANDLER)
-
         LOGGER.propagate = False  # avoid duplicate log outputs
+        LOGGER.removeHandler(MEMORY_HANDLER)
+        for record in MEMORY_HANDLER.buffer:  # pre-init logs: run identity, seed
+            LOGGER.handle(record)
+        MEMORY_HANDLER.close()
 
         logger_module.LOGGING_INITIALIZED = True
         LOGGER.debug("Logger initialized")
@@ -405,7 +401,9 @@ class BaseExperiment:
         if self.warm_start and not reset and self.scheduler is not None:
             self.scheduler.load_state_dict(self._warm_state()["scheduler"])
 
-    def train(self):
+    def _init_train_curves(self):
+        """Empty pretrain history. Every plot and telemetry consumer reads these, so a run that
+        skips the fit entirely (neff's em_only) initializes them too."""
         (
             self.train_lr,
             self.train_loss,
@@ -417,6 +415,9 @@ class BaseExperiment:
         self.train_metrics = self._init_metrics()
         self.val_metrics = self._init_metrics()
         self.val_metrics["step"] = []
+
+    def train(self):
+        self._init_train_curves()
 
         # Pretrain (equilibrium fit) is collision-free, so the master runs it alone; the workers wait
         # at the broadcast below and receive the pretrained params. The subsequent march is collective.
@@ -533,9 +534,8 @@ class BaseExperiment:
         tel.set_aux("pretrain_val_step", self.val_metrics.get("step", []))
         tel.set_aux("pretrain_train_time", self.train_time)
         tel.set_aux("pretrain_lr", self.train_lr)
-        grid = self.val_grid  # val_loss is a half-sum, so mse = 2*val_loss/size
-        if grid is not None:
-            tel.set_aux("pretrain_val_grid_size", [len(grid)])
+        if self.val_grids:  # val_loss is a half-sum, so mse = 2*val_loss/size
+            tel.set_aux("pretrain_val_grid_size", [len(self.val_grids[0])])
 
     def _step(self, step):
         batch = self.make_closure()()

@@ -1,7 +1,6 @@
 # BEST Fig 4: phi phi <-> phi phi phi (2C2+3C3 cannibal), thermalization-in-a-box (H=0), sigmoid IC.
-#   venv/bin/python run.py --config-name=best_2to3 exp_type=best_2to3 seed=0
-# Inherits best_2to2 and overrides only the number-changing bath + heavier 3-body MC budget.
-
+#   venv/bin/python run.py --config-name=best_2to3 seed=0
+# Inherits best_2to2 and overrides only the number-changing bath + the heavier 3-body MC budget.
 defaults:
  - best_2to2
  - _self_
@@ -9,34 +8,18 @@ defaults:
 exp_type: best_2to3
 exp_name: best_2to3
 
-model:
- coupling: 1.0            # BEST examples/2to3m1.py: coupling=1.0, |M|^2=lambda_5^2=coupling^2 flat
-
 bath:
  _target_: experiments.best.bath.Cannibal2to3
- coupling: ${model.coupling}
- mP: 1.0
- mass0: ${model.mass0}
 
 collision:
- nsamples: 4000           # the 9-dim 2->3 MC is noisier than 2->2 (BEST uses neval=1e7 vs 1e6). TOTAL
-                          # over the two processes (C2, C3), i.e. 2000 each at the uniform split
- accumulate_nsamples: 3   # effective 6000 inner samples per process: cuts the Picard-non-contractive stalls
+ nsamples: 4000           # the 9-dim 2->3 MC is noisier than 2->2 (BEST uses neval=1e7 vs 1e6).
+                          # TOTAL over the two processes (C2, C3), i.e. 2000 each at the even split
  madnis:
   pretrain:
    nsamples: 500          # total over the two processes, matching the 250-per-process default
 
-evaluation:
- nsamples: 4000           # likewise TOTAL over the two processes (best_2to2's 2000 each) for the
-                          # xdependence walk
-
-# H=0 static box: batchsize lowered for the heavier 5-leg 3-body collision (4x costlier per outer point than 2->2);
-# the seed-fragile leak fix was diagnosed on elastic 2->2, not here.
 training:
- batchsize: 300
+ batchsize: 300           # lowered for the 5-leg 3-body collision, ~4x costlier per outer point
 
-# Stepper: march.yaml crank_nicolson + pi, with best_2to2's dlogx_min=5 / dlogx_max=25 pair.
-# The conc floor is inherited; the 2->3 soft-final f(y->0) blow-up is handled in
-# BestCollisionTerm.get_Lambda instead.
-evolution:
- dlogx: 25.0                  # initial dt = best_2to2's dlogx_max; the controller is inert here too
+evaluation:
+ nsamples: 4000           # likewise TOTAL over the two processes, for the xdependence walk

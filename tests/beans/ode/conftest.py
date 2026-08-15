@@ -105,13 +105,10 @@ class BathDouble:
     """
 
     particles = ()
-    madnis = SimpleNamespace(enabled=False, training_step=lambda during_march=False: {})
+    madnis = SimpleNamespace(enabled=False, training_step=lambda: {})
 
     def set_committed_step_term(self, ip, y, step_term):
         pass
-
-    def allocation_report(self):
-        return {}  # single-process doubles never allocate
 
     def commit_allocation(self):
         pass

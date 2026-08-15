@@ -1,13 +1,4 @@
-"""The MadNIS importance sampler for the collision integral: flow layout, conditioning, online
-training, and the per-process control surface.
-
-Two objects. [MadnisSampler] is one CollisionTerm's flow -- it maps that term's phase-space draw
-through the flow and leaves the training stash behind. [MadnisFlows] is one Bath's control surface --
-it owns the config, the warm-start state and the lazy build, and is inert when madnis is off.
-
-A natural-gradient training mode lived here too and lost every measured comparison; it is archived
-in parked/madnis_natgrad.py.
-"""
+"""MadNIS importance sampler for the collision integral."""
 
 from __future__ import annotations
 
@@ -24,8 +15,6 @@ from beans import phasespace
 from beans.distributed import get_world_size
 from beans.logger import LOGGER
 
-_TINY = torch.finfo(torch.float64).tiny  # denominator / degeneracy floor for the scalar meters
-
 # unique per-flow prefix (two Flows sharing a prefix in one Context is a ValueError)
 _flow_counter = itertools.count()
 
@@ -40,14 +29,9 @@ def _param_key(name):
 
 @dataclass(frozen=True)
 class FlowLayout:
-    """Which flow column carries which integration variable.
-
-    The observed leg is pinned to +z, leaving the integrand -- a function of |p| and invariants only
-    -- a residual U(1) about that axis. The FIRST free leg's azimuth is that gauge angle: drawn but
-    never flowed, with the later legs' azimuths riding as differences against it. What is left is
-    exactly what the integrand depends on: per free leg a momentum, a polar angle (= the relative
-    angle to the observed leg) and a relative azimuth, then the final randoms.
-    """
+    """Which flow column carries which integration variable. The first free leg's azimuth is the
+    residual U(1) gauge angle about the pinned observed leg: drawn, never flowed; the later legs'
+    azimuths ride as differences against it."""
 
     y: tuple  # per free leg: column of its momentum
     costheta: tuple  # per free leg: column of its polar angle
@@ -73,16 +57,13 @@ class FlowLayout:
 
 
 def _observed(term):
-    # the observed incoming leg: the particle whose y1 is the outer variable (idxs_in[0] == the ip
-    # this term is registered under, see Bath.process_list_by_particle)
+    # the incoming leg whose y1 is the outer variable (see Bath.process_list_by_particle)
     return term.particles[term.idxs_in[0]]
 
 
 def _y1_columns(term, y1):
-    # map_to_unit's own variable z = y^2/(E+m)/T, on a bounded log scale: tanh(log(z)/2) is ~linear
-    # over z ~ 0.1-10 and saturates gently, unlike the unit-map coordinate whose 1-exp(-z) compresses
-    # a whole tail decade into the last percent of its range. T is read LIVE, like the map itself: a
-    # learned-T species drifts away from its static config value along the march.
+    # map_to_unit's own z = y^2/(E+m)/T on a bounded log scale; T is read LIVE, like the map itself,
+    # so a learned-T species tracks its drift along the march
     p = _observed(term)
     mass = p.mass.view(-1, *([1] * (y1.ndim - 1)))  # broadcast the per-row mass against y1
     temperature = p.get_temperature().view(-1, *([1] * (y1.ndim - 1)))
@@ -90,31 +71,18 @@ def _y1_columns(term, y1):
     return torch.tanh(0.5 * z.clamp(min=torch.finfo(z.dtype).tiny).log())
 
 
-def _condition_columns(term, y1):
-    c = _observed(term).condition
-    # a (1, condition_dim) state broadcasts against an Ns-point grid elsewhere (particle._pad_like)
-    return c if c.shape[0] != 1 else c.expand(y1.shape[0], -1)
-
-
 class FlowCondition:
-    """One flow's condition columns, frozen at build time: y1 always, then the march's control
-    points when it carries any.
+    """One flow's condition columns, frozen at build time: y1, then the march's control points.
 
-    There is no config knob -- every LEGAL march variable is conditioned on. Legal means known per
-    outer row BEFORE the flow call and not a function of the flow's own outputs, which rules out the
-    free-leg momenta / angles / e_cm / final randoms (q(v|cond) would be circular), FlowLayout's
-    gauge azimuth (the integrand does not depend on it), and logx with its monotone relabelings (one
-    model per logx, as for the distribution function)."""
+    No knob: every LEGAL march variable is conditioned on. Legal means known per outer row before
+    the flow call and not a function of the flow's own outputs, which rules out the free-leg
+    momenta / angles / e_cm / final randoms, the gauge azimuth, and logx."""
 
     def __init__(self, term):
-        # resolved once, HERE: madspace freezes condition_dim at build time, so an unprepared
-        # particle is an error rather than "no condition columns" -- that would silently ship a
-        # y1-only flow into a condition-conditional march
+        # madspace freezes condition_dim at build time, so an unprepared particle must be an error
+        # rather than "no condition columns"
         if _observed(term).condition is None:
-            raise RuntimeError(
-                f"madnis flow for {term!r} is being built before the particles were prepared, so "
-                "the march's control points are unknown -- prepare() first"
-            )
+            raise RuntimeError(f"madnis flow for {term!r} built before prepare() -- prepare first")
         self.term = term
         self.n_condition = int(_observed(term).condition.shape[-1])
         self.dim = 1 + self.n_condition
@@ -127,7 +95,9 @@ class FlowCondition:
         y1 = y1.reshape(-1, 1)
         cols = _y1_columns(self.term, y1)
         if self.n_condition:
-            cols = torch.cat([cols, _condition_columns(self.term, y1)], dim=-1)
+            c = _observed(self.term).condition
+            # a (1, condition_dim) state broadcasts against an Ns-point grid (particle._pad_like)
+            cols = torch.cat([cols, c if c.shape[0] != 1 else c.expand(y1.shape[0], -1)], dim=-1)
         return cols
 
 
@@ -136,9 +106,8 @@ class FlowCondition:
 
 @dataclass(frozen=True)
 class ArmedStash:
-    """What `MadnisSampler.transform` leaves behind: the FULL flattened draw plus each outer row's
-    deliverable weight. `finish_stash` turns it into a TrainStash once the integrand its resampling
-    law needs is known."""
+    """What `MadnisSampler.transform` leaves behind: the full flattened draw plus each outer row's
+    deliverable weight. `finish_stash` turns it into a TrainStash."""
 
     v: torch.Tensor  # (Ns*N, D) post-flow points, the whole grid
     log_q: torch.Tensor  # (Ns*N,) log q of the draw
@@ -149,8 +118,8 @@ class ArmedStash:
 
 @dataclass(frozen=True)
 class TrainStash:
-    """What `FlowTrainer.step` consumes: rows IMPORTANCE-RESAMPLED from the full draw with p ~ c
-    (c = the loss's own regression weight), handed on at UNIFORM weight -- see `finish_stash`."""
+    """What `FlowTrainer.step` consumes: rows importance-resampled from the full draw with p ~ c,
+    handed on at uniform weight (see `finish_stash`)."""
 
     v: torch.Tensor
     log_q: torch.Tensor
@@ -164,15 +133,8 @@ class TrainStash:
 
 
 class FlowTrainer:
-    """One flow's online trainer: Adam on the 'variance' or 'kl' loss.
-
-    Trainer state is NOT checkpointed: `MadnisFlows.state_dict` persists the flow's global_params
-    only, so a warm start resets Adam's moments (deliberately carried across steps) to their config
-    values.
-    """
-
-    # the keys `step` returns, and the names the step telemetry records them under
-    _DIAG_KEYS = ("loss_pre", "loss_post", "gnorm", "ess")
+    """One flow's online trainer: Adam on the 'variance' or 'kl' loss. Trainer state is not
+    checkpointed, so a warm start resets Adam's moments to their config values."""
 
     def __init__(self, sampler, loss, training_cfg):
         if loss not in ("variance", "kl"):
@@ -181,12 +143,8 @@ class FlowTrainer:
         self.loss_name = loss
         self.train_fraction = training_cfg.train_fraction
         if not 0.0 < self.train_fraction <= 1.0:
-            raise ValueError(
-                f"madnis training.train_fraction={self.train_fraction} must be in (0, 1] -- it is "
-                "the share of the (batchsize*nsamples) collision pool each update trains on"
-            )
-        self.lr = training_cfg.lr
-        self.optimizer = torch.optim.Adam(sampler.parameters(), lr=self.lr)
+            raise ValueError(f"madnis training.train_fraction={self.train_fraction} not in (0, 1]")
+        self.optimizer = torch.optim.Adam(sampler.parameters(), lr=training_cfg.lr)
 
     def regression_weight(self, w):
         """c, the loss's own weight of a row whose deliverable weight is `w`."""
@@ -197,10 +155,8 @@ class FlowTrainer:
         return rows.mean()
 
     def train_size(self, pool):
-        """Rows one update trains on, out of a `pool`-row collision draw. A SHARE, so the flow's cut
-        of the available information is fixed as `collision.nsamples` moves; the useful ceiling is
-        the pool's EFFECTIVE size (its `ess` times `pool`), past which resampling with replacement
-        only returns duplicates."""
+        """Rows one update trains on, out of a `pool`-row collision draw -- a share, so the flow's
+        cut of the draw is fixed as `collision.nsamples` moves."""
         return min(pool, max(2, int(round(self.train_fraction * pool))))
 
     def _host_step_state(self):
@@ -215,25 +171,25 @@ class FlowTrainer:
         self._step_state_hosted = True
 
     @staticmethod
-    def _drop_bad_rows(v, log_q_bar, cond, row, hat_w):
-        """Mask out non-finite rows: a det_flow underflow (log q = inf) or a blown flow (NaN v) would
-        poison theta permanently. Returns None when fewer than 2 rows survive."""
-        ok = torch.isfinite(hat_w) & torch.isfinite(log_q_bar) & torch.isfinite(v).all(dim=-1)
-        if bool(ok.all()):
-            return v, log_q_bar, cond, row, hat_w
-        if int(ok.sum()) < 2:
-            return None
-        return v[ok], log_q_bar[ok], cond[ok], row[ok], hat_w[ok]
+    def _finite_rows(stash):
+        """Rows safe to train on -- an inf log q or NaN v poisons theta permanently. None when
+        fewer than 2 survive."""
+        ok = (
+            torch.isfinite(stash.hat_w)
+            & torch.isfinite(stash.log_q)
+            & torch.isfinite(stash.v).all(dim=-1)
+        )
+        return ok if int(ok.sum()) >= 2 else None
 
     def step(self, stash):
         """One Adam update off a finished TrainStash. Returns a diagnostics dict, or None if the
         batch is degenerate (skipped)."""
-        rows = self._drop_bad_rows(stash.v, stash.log_q, stash.cond, stash.row, stash.hat_w)
-        if rows is None:
+        ok = self._finite_rows(stash)
+        if ok is None:
             return None
-        v, log_q_bar, cond, row, hat_w = rows
-        if float(hat_w.abs().mean()) < _TINY:
-            return None
+        v, log_q_bar, cond, row, hat_w = (
+            t[ok] for t in (stash.v, stash.log_q, stash.cond, stash.row, stash.hat_w)
+        )
         c = self.regression_weight(hat_w)
         # v mixes rows across the outer batch (Ns) and inner MC (N) axes, so every score eval below
         # passes its rows' `row` and lets the sampler re-prepare the i_rest particles to match.
@@ -252,9 +208,8 @@ class FlowTrainer:
                 return None
             self.optimizer.step()
             self._host_step_state()
-        # loss_post on the SAME rows: under the shipped variance loss, loss_pre is c*(q_bar/g) at the
-        # theta the rows were scored at, which is mean(c) -- identically 1 for the +-1 hat_w. Only
-        # the post-step re-score carries information, and it is the whole flow telemetry here.
+        # under the variance loss loss_pre is mean(c), identically 1 for the +-1 hat_w; only the
+        # post-step re-score on the SAME rows carries information
         with torch.no_grad():
             post = float(self._loss(self.sampler.score(v, cond, row), c, log_q_bar))
         return {
@@ -269,7 +224,7 @@ class FlowTrainer:
         """The score graph also touches the distribution-function parameters, whose .grad the flow
         loss must not accumulate into. backward(inputs=...) cannot fence that off: madspace's
         backward writes the flow's own .grad from outside the torch graph, so restricting the
-        inputs leaves the flow with no gradient at all. Freeze the particles for the sweep instead."""
+        inputs leaves the flow with no gradient at all. Freeze the particles for the sweep."""
         frozen = [
             p
             for particle in self.sampler.term.particles
@@ -300,22 +255,18 @@ class FlowedDraw:
 
 
 class MadnisSampler:
-    """One CollisionTerm's MadNIS flow: build, sample through, score, train.
-
-    `term.madnis is None` is the plain path; the flow is built lazily (MadnisFlows.build) because its
-    condition width is only known once the particles carry the march's control points."""
+    """One CollisionTerm's MadNIS flow: build, sample through, score, train. `term.madnis is None`
+    is the plain path; the flow is built lazily once the particles carry the control points."""
 
     def __init__(self, term, cfg, device, state=None, seed_index=0):
-        # `state` (warm start) replaces the fresh parameters. `seed_index` is this term's position in
-        # its bath: the RNG seed must be reproducible from init_seed alone, so it cannot ride the
-        # process-global flow counter below (which only keeps madspace prefixes unique in a Context).
+        # `seed_index` is this term's position in its bath: the RNG seed must be reproducible from
+        # init_seed alone, so it cannot ride the process-global flow counter below
         self.term = term
         self.layout = FlowLayout.of(term)
         self.dim = self.layout.dim
-        self.march_updates = bool(cfg.training.march_updates)
         self.stash = None
-        # (Ns,1) 2*E1*H handed down by the step term (see MadnisFlows.set_train_denom). Set on the
-        # first step-term call and never cleared, so a later breakdown-only call reuses it.
+        # (Ns,1) 2*E1*H from the step term; set on its first call and never cleared, so a later
+        # breakdown-only call reuses it
         self.train_denom = None
 
         ctx = phasespace.context(device)
@@ -327,14 +278,12 @@ class MadnisSampler:
             bin_count=cfg.bin_count,
             subnet_hidden_dim=cfg.subnet_hidden_dim,
             subnet_layers=cfg.subnet_layers,
-            invert_spline=False,  # the analytic RQS inverse: sampling runs the forward direction,
-            # score() the inverse one
+            invert_spline=False,  # analytic RQS inverse: sampling is forward, score() inverse
         )
         flow.initialize_globals(ctx)
         self.flow_fwd = FunctionModule(flow.forward_function(), context=ctx)
         self.flow_inv = FunctionModule(flow.inverse_function(), context=ctx)
-        # dedicated generator: training subsample draw stays off the global RNG stream. Seeded
-        # HERE (not in the reinit below) so a warm-started flow gets the same stream as a fresh one.
+        # seeded HERE, not in the reinit below, so a warm-started flow gets the same stream
         self.rng = torch.Generator(device=device)
         if cfg.training.init_seed is not None:
             self.rng.manual_seed(cfg.training.init_seed + seed_index)
@@ -352,8 +301,8 @@ class MadnisSampler:
     # --- parameters and state ------------------------------------------------------------------
 
     def _reinit_seeded(self):
-        # seeded redraw of the (madspace-unseeded) hidden-layer weights for reproducibility;
-        # zero-init output layers (std == 0) keep identity-at-init
+        # seeded redraw of the (madspace-unseeded) hidden layers; zero-init output layers
+        # (std == 0) keep identity-at-init
         with torch.no_grad():
             for t in self.flow_fwd.global_params.values():
                 std = t.std(unbiased=False) if t.numel() > 1 else t.abs().max()
@@ -366,8 +315,8 @@ class MadnisSampler:
         return self.flow_inv.parameters()
 
     def state_dict(self):
-        """The flow parameters, keyed without the build-order `flowN_:` prefix. `flow_inv` shares
-        storage with `flow_fwd`, so one copy serves both."""
+        """The flow parameters, keyed without the build-order `flowN_:` prefix (fwd and inv share
+        storage, so one copy serves both)."""
         return {_param_key(k): v.detach().clone() for k, v in self.flow_fwd.global_params.items()}
 
     def _load(self, state):
@@ -375,7 +324,7 @@ class MadnisSampler:
         by_key = {_param_key(k): k for k in gp}
         if set(state) != set(by_key):
             raise ValueError(
-                f"madnis flow state for {term!r} does not match this flow's parameters (missing "
+                f"madnis flow state for {term!r} does not match this flow (missing "
                 f"{sorted(set(by_key) - set(state))}, extra {sorted(set(state) - set(by_key))})"
             )
         with torch.no_grad():
@@ -384,8 +333,8 @@ class MadnisSampler:
                 if tuple(tensor.shape) != tuple(param.shape):
                     raise ValueError(
                         f"madnis flow state shape mismatch for {term!r}.{key}: "
-                        f"{tuple(tensor.shape)} vs {tuple(param.shape)} -- a different condition set "
-                        f"(now {self.condition!r}) or phase-space dimension (now D={self.dim})"
+                        f"{tuple(tensor.shape)} vs {tuple(param.shape)} -- a different condition "
+                        f"set (now {self.condition!r}) or dimension (now D={self.dim})"
                     )
                 param.copy_(tensor.to(param.device, param.dtype))
         LOGGER.info(f"Loaded MadNIS flow parameters for {term!r}")
@@ -422,7 +371,7 @@ class MadnisSampler:
         v = v_flat.view(u.shape)
         det = det_flat.view(base_shape)
         # mirror det_out's masking: a non-finite or underflowed flow det zeroes the row's weight
-        # instead of poisoning the inner-MC mean (its inf log q is dropped by FlowTrainer's row guard)
+        # instead of poisoning the inner-MC mean
         det = torch.where(torch.isfinite(det) & (det > term.tiny), det, torch.zeros_like(det))
 
         ys_out, angles_out, factors = [], [], []
@@ -447,11 +396,9 @@ class MadnisSampler:
         log_q = -det.log()
         for log_prob_k, ld_to_k in zip(log_probs, ld_to, strict=True):
             log_q = log_q + (log_prob_k - ld_to_k)
-        # each outer row's DELIVERABLE weight w(y1)/(q(y1)*2*E1*H) -- exactly the factor the march's
-        # estimator and the paper sigma_bar put on this row's inner samples. `train_denom` hands down
-        # the step term's own 2*E1*H; unset (direct collision_contribution callers, no C/H context)
-        # the weight is w/q alone. Training with it spends the flow's capacity where the answer is
-        # made.
+        # each outer row's DELIVERABLE weight w(y1)/(q(y1)*2*E1*H) -- the same factor the march's
+        # estimator puts on this row, so training spends the flow's capacity where the answer is
+        # made. Without a train_denom (direct collision_contribution callers) it is w/q alone.
         term = self.term
         p_obs = term.particles[term.idxs_in[0]]
         y1_flat = y1.reshape(-1)
@@ -473,18 +420,17 @@ class MadnisSampler:
     @contextlib.contextmanager
     def i_rest_prepared(self, row):
         """Temporarily re-prepare each i_rest particle so its state broadcasts against a flat
-        (n_train, D) training subsample, which mixes outer rows. `row` is the outer row each
-        subsample row came from: with no control points every row shares one state, so narrowing to
-        size 1 broadcasts (the cheap path); a condition-conditional march has one state PER row and
-        gathers them. `row=None` leaves the state alone. Restores on exit; not re-entrant."""
+        (n_train, D) training subsample, which mixes outer rows. With no control points every row
+        shares one state (narrow to size 1 and broadcast); a condition-conditional march gathers
+        one state per `row`. `row=None` leaves the state alone. Restores on exit; not re-entrant."""
         if row is None:
             yield
             return
         particles = self.term.particles
         idxs = sorted(set(self.term.idxs_in[1:]))
         saved = [(i, particles[i].condition) for i in idxs]
-        # the prepared state is DATA for the score (never differentiated); keeping it off the tape
-        # also keeps a grad-enabled caller from writing .grad into the distribution function
+        # the prepared state is DATA for the score; keeping it off the tape also keeps a
+        # grad-enabled caller from writing .grad into the distribution function
         with torch.no_grad():
             for i, condition in saved:
                 particles[i].prepare(condition[:1] if condition.shape[-1] == 0 else condition[row])
@@ -497,11 +443,10 @@ class MadnisSampler:
 
     def score(self, v, cond, row=None):
         """log q(v) under the current flow + current particle proposals, for the MadNIS loss
-        (arXiv:2212.06172). Differentiable w.r.t. the flow parameters (Adam trains through it).
+        (arXiv:2212.06172). Differentiable w.r.t. the flow parameters.
 
-        v: post-flow unit-cube points, cond: the matching condition rows, `row`: the outer row each
-        came from (re-prepares the i_rest particles to match; None leaves them alone). For fresh v
-        from transform() the result equals the stashed log_q -- the score identity."""
+        `row` is the outer row each point came from (re-prepares the i_rest particles to match).
+        For fresh v from transform() the result equals the stashed log_q -- the score identity."""
         u_flat, det_flat = phasespace.apply_function(
             self.flow_inv, v.reshape(-1, self.dim), cond.reshape(-1, self.condition.dim)
         )
@@ -519,12 +464,11 @@ class MadnisSampler:
 
     def finish_stash(self, integrand):
         """Rewrite transform()'s ArmedStash as the TrainStash FlowTrainer.step consumes:
-        IMPORTANCE-RESAMPLE the minibatch with p ~ c and hand the trainer uniform rows (hat_w = +-1).
+        importance-resample the minibatch with p ~ c and hand the trainer uniform rows (+-1).
 
-        Identical in expectation to weighting a uniform subsample by c, but the deliverable weight's
-        spread rides in the row SELECTION instead of starving the batch -- and for the variance loss
-        p ~ c is exactly zero-variance at arm time (the draw came from the current flow, so
-        exp(log_q_bar-log_g) = 1). Every collision_contribution override must call this."""
+        Identical in expectation to weighting a uniform subsample by c, but the deliverable
+        weight's spread rides in the row SELECTION instead of starving the batch. Every
+        collision_contribution override must call this."""
         if not isinstance(self.stash, ArmedStash):
             return
         s, trainer = self.stash, self.trainer
@@ -549,8 +493,6 @@ class MadnisSampler:
                 s.v[idx],
                 s.log_q[idx],
                 s.cond[idx],
-                # the OUTER sample each training row came from: its condition, and (in a
-                # condition-conditional march) the control point its i_rest particles need
                 row=idx // s.base_shape[1],
                 hat_w=weighted[idx].sign(),  # c[idx] > 0 guarantees +-1
                 pool_ess=pool_ess,
@@ -562,9 +504,7 @@ class MadnisSampler:
 
 class MadnisFlows:
     """One Bath's MadNIS control surface: config, warm-start state, and the per-process samplers.
-
-    Always present on a Bath; `enabled` is False when the config is off or absent, and then every
-    method here is inert."""
+    Always present on a Bath; every method is inert while `enabled` is False."""
 
     def __init__(self, bath, cfg):
         self.bath = bath
@@ -590,8 +530,8 @@ class MadnisFlows:
             proc._init_madnis(device, self.cfg, state=self._state.get(key), seed_index=i)
 
     def trainers(self, device):
-        """Active FlowTrainers, building the flows if this is the first touch. The pretrain phase
-        needs them BEFORE its first collision call (train_fraction override)."""
+        """Active FlowTrainers, building the flows if this is the first touch (the pretrain phase
+        needs them before its first collision call)."""
         self.build(device)
         return [
             p.madnis.trainer
@@ -615,11 +555,9 @@ class MadnisFlows:
         seeded reinit."""
         self._state = dict(state or {})
 
-    def training_step(self, during_march=False):
+    def training_step(self):
         """One online update per process with an active trainer, consuming the stash its last
-        collision_contribution left. Needs grad, so not @no_grad. `during_march` marks the stepper's
-        in-march call: processes with training.march_updates=false drop their stash there (flow
-        frozen after pretrain, sampling only)."""
+        collision_contribution left. Needs grad, so not @no_grad."""
         diagnostics = {}
         for key, proc in self._by_key():
             m = proc.madnis
@@ -630,9 +568,6 @@ class MadnisFlows:
                     f"{key}: collision_contribution left an armed stash -- its override must call "
                     "madnis.finish_stash(integrand) before returning"
                 )
-            if during_march and not m.march_updates:
-                m.stash = None
-                continue
             diagnostics[key] = m.trainer.step(m.stash)
             m.stash = None
         return diagnostics

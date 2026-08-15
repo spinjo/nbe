@@ -5,6 +5,9 @@ restoring it, which would otherwise leak into later tests and make the suite ord
 import pytest
 import torch
 
+# Test tensors are small enough that the thread pool costs an order of magnitude more than the math.
+torch.set_num_threads(1)
+
 
 @pytest.fixture(autouse=True)
 def _restore_torch_global_state():

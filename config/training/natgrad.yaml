@@ -4,44 +4,32 @@ lr: 1.0                      # full Gauss-Newton step at 1.0
 iterations: 1500
 batchsize: 1000              # Ns: MC y-support points sampled each step
 nsamples: 1000               # per-validate() collision-diagnostic budget
-pretrain_batchsize: null     # override Ns during the x0 equilibrium pretrain; null -> use batchsize
 
 validate_interval: 100
 es_patience: 10
 es_min_delta: 0.0            # min relative val improvement to reset ES patience
 
-# x-march outer-draw / preconditioner knobs (read by build_stepper). The pins constrain the
-# collision-unconstrained moments: the shape GN step is made exactly free of them and they are
-# resolved by a rank-k solve on the autodiff moment gradients (beans/natgrad/pins.py), so the
-# mechanism is parametrization-agnostic (direct params, MLP head, equilibrium (T, mu) alike).
-# Under a DISCRETE condition prior the rows split per control point automatically -- no knob.
+# x-march outer-draw / preconditioner knobs (read by build_stepper). The pins constrain
+# the collision-unconstrained moments by a rank-k solve on autodiff moment gradients
+# (beans/natgrad/pins.py), so the mechanism is parametrization-agnostic and the rows
+# follow the prior's own support.
 pin_number: true             # pin the IS number moment n = sum(g/q) to the target's
-pin_energy: true             # pin the INTENSIVE mean energy <E> = e/n to the target's. With both on the
-                             # pinned pair is exactly the two raw target sums (n_t, e_t), which are plain
-                             # unbiased IS sums -- there is no ratio here to debias.
-pin_iters: 6                 # chord-Newton residual refreshes per solve (the first reuses the shape GN's
-                             # factorization; later ones relinearize)
-pin_tol: 1.0e-8              # relative pin residual for early exit; decades below the target's own O(1/B)
-                             # sampling uncertainty, so tighter buys nothing.
-pin_cfl: 1.0                 # cap on one pin move's relative Fisher-Rao length sqrt(r^T G^-1 r / <g,g>_W).
-                             # Never binds on a healthy step, but it is what keeps an unreachable ask's
-                             # refusal all-or-nothing: at alpha=1 a saturating move clears the backtracking
-                             # drop test on one component while walking theta arbitrarily far.
-pin_rcond: 1.0e-6            # eigenfilter on the k x k pin GRAM, NOT natgrad.solver.rcond (which filters
-                             # F). det G ~ n^2*Var(E), so it cuts on relative energy spread: a flat spectrum
-                             # drops the energy row and the number pin still lands.
-stratified: false            # draw the outer batch by exact stratified inverse-CDF instead of iid -- same
-                             # density, lower estimator variance; composes with any tilt and particle class.
-                             # Under g_measure=number the NUMBER pin sum is exactly constant (q propto g),
-                             # so the whole outer-batch variance sits in the ENERGY moment: measured 557x
-                             # on b23's B=300. It cannot reach the inner-MC noise or the heavy-tailed
-                             # collision flux weights, which is why the deliverable need not follow.
-outer_crn: false             # sample-average approximation: hold ONE stratum grid per species for a whole
-                             # step so every Picard iterate resamples nothing and the map is deterministic
-                             # in theta -- the residual then measures the solve, not a redraw. Needs
-                             # stratified (a frozen iid set is the poor rule stratifying is there to avoid).
+pin_energy: true             # pin the INTENSIVE mean energy <E> = e/n to the target's;
+                             # with both on the pinned pair is the two raw target sums,
+                             # so there is no ratio to debias
+pin_iters: 6                 # chord-Newton residual refreshes per solve (the first reuses the shape
+                             # GN's factorization; later ones relinearize)
+pin_tol: 1e-8                # relative pin residual for early exit, decades below the target's
+                             # own O(1/B) sampling uncertainty
+pin_cfl: 1.0                 # cap on one pin move's relative Fisher-Rao length; never binds on a
+                             # healthy step, but keeps an unreachable ask's refusal all-or-nothing
+pin_rcond: 1e-6              # eigenfilter on the k x k pin GRAM, NOT
+                             # natgrad.solver.rcond: it cuts on relative energy spread,
+                             # dropping the energy row before the number one
+stratified: false            # draw the outer batch by exact stratified inverse-CDF instead of iid
+                             # -- same density, lower estimator variance; composes with any tilt
 g_measure: number            # the TILT: fitted/sampled measure g_p = g_0*E^p, g_0 = y^2*f/E --
-                             # eta(p=0)|number(p=1)|energy(p=2). Canonical statement in beans/particle.py.
+                             # eta(p=0) | number(p=1) | energy(p=2); canonical in beans/particle.py
 
 weight_decay: 0
 clip_grad_norm: null
@@ -53,16 +41,15 @@ plateau_factor: 0.5          # plateau: lr *= factor on a stalled val_loss
 plateau_patience: 5          # plateau: validations without val_loss improvement
 
 natgrad:
-  chunk_size: null           # caps the assemble() vmap tape; raise if Ns is large
-  step_control: line_search  # none | line_search | norm_constraint
-  norm_constraint_C: 1.0e-3  # norm_constraint only: trust-region budget on ||J.dtheta||^2
-  solver:                    # for an MLP head (Np >> Ns) use training=natgrad_gram: naive's (Np, Np)
-                             # matrix does not fit and assembled's thin SVD is ~8x slower
-    name: naive              # gram | naive | assembled | truncated | gradient (unregularized probe)
-    rcond: 1e-12             # drop eigenvalues below rcond*max
-    diag_shift: 1e-8         # relative Tikhonov damping (lambda = diag_shift*emax); tiny by design, just
-                             # enough to tame the near-null tail. Raise to ~1e-6 for a rank-deficient MLP head.
-    k: null                  # truncated only: rank cap
-    power_iterations: 2      # truncated only: randomized-SVD power iterations
-    rtol: 1e-4               # truncated only: its cut is in SINGULAR-value space (the Sven paper's
-                             # rtol), and REPLACES rcond -- rcond above is ignored by that solver
+ chunk_size: null            # caps the assemble() vmap tape; raise if Ns is large
+ step_control: line_search   # none | line_search | norm_constraint
+ norm_constraint_C: 1e-3     # norm_constraint only: trust-region budget on ||J.dtheta||^2
+ solver:                     # for an MLP head (Np >> Ns) use training=natgrad_gram: naive's (Np,
+                             # Np) matrix does not fit and assembled's thin SVD is far slower
+  name: naive                # gram | naive | assembled | truncated | gradient
+  rcond: 1e-12               # drop eigenvalues below rcond*max
+  diag_shift: 1e-8           # relative Tikhonov damping, just enough to tame the near-null tail;
+                             # raise to ~1e-6 for a rank-deficient MLP head
+  k: null                    # truncated only: rank cap
+  power_iterations: 2        # truncated only: randomized-SVD power iterations
+  rtol: 1e-4                 # truncated only: a cut in SINGULAR-value space that REPLACES rcond

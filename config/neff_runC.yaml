@@ -1,7 +1,7 @@
-# Run C (fixed-background N_eff, step 2): + neutrino, processes=all, nu->EM coupling ON (PDF eq. 242).
-# Expected N_eff = 3.0341 +- 2e-4 no-QED/no-osc (scan21b: 3.0343); with model.background.qed_order=3
-# expect 3.04341 (Bennett 2012.02726 no-osc; scan21b: 3.0436). Neutrino mixing NOT modelled.
-#   venv/bin/python run.py --config-name=neff_runC exp_type=neff
+# Run C (fixed-background N_eff, step 2): + neutrino, processes=all, nu->EM coupling ON (PDF eq.
+# 242). Expected N_eff = 3.0341 +- 2e-4 no-QED/no-osc, or 3.04341 with model.background.qed_order=3
+# (Bennett 2012.02726 no-osc). Neutrino mixing NOT modelled.
+#   venv/bin/python run.py --config-name=neff_runC
 defaults:
  - neff
  - _self_
@@ -11,29 +11,26 @@ exp_name: neff_runC
 model:
  processes: all
  background:
-  coupling: true             # subtract flux_E*rho_nu (current-iterate) in the T_EM solve
-  em_only: false
+  coupling: true           # subtract flux_E*rho_nu (current iterate) in the T_EM solve
 
 evolution:
- logx_min: -4.605            # x0 = 1e-2 (2012.02726 / FortEPiaNO x_in=0.01); starting before the |C/H|=1
-                            # decoupling crossing (x~0.1) captures the full e+- entropy transfer (N_eff=3.044 signal)
- logx_max: 5.0               # x ~ 148; T_EM/T0 asymptotic by logx~4.4
- dlogx_max: 1.5              # ceiling; shrinks toward dlogx_min in the stiff start + annihilation
+ logx_min: -4.605          # x0 = 1e-2 (2012.02726 / FortEPiaNO x_in=0.01): starting before the
+                           # |C/H|=1 decoupling crossing captures the full e+- entropy transfer
+ logx_max: 5.0             # x ~ 148; T_EM/T0 asymptotic by logx ~ 4.4
+ dlogx_max: 1.5            # ceiling; shrinks toward dlogx_min in the stiff start + annihilation
  error_norm:
-  rtol: 1e-4                 # runC is the one config whose pi controller actually binds (err rides at
-                            # ~0.7*tol through the coupled window), so rtol IS its accuracy knob.
-                            # scan18: 1e-3 -> 1e-4 moves N_eff by ~1e-3 and matches convergence to 1e-4.
+  rtol: 1e-4               # runC is the one config whose pi controller actually binds, so rtol IS
+                           # its accuracy knob and 1e-4 is where it converges
 
 electron_particle:
  num_quad: 64
 
 collision:
- nsamples: 5000           # TOTAL over the five processes=all carriers per neutrino species (self,
-                          # cross, fcann, e-scattering, e-annihilation), i.e. neff.yaml's 1000 each at
-                          # the uniform split
+ nsamples: 5000            # TOTAL over the five processes=all carriers per neutrino species (self,
+                           # cross, fcann, e-scattering, e-annihilation), i.e. 1000 each
 
 evaluation:
- nsamples: 10000          # likewise TOTAL over the five carriers (2000 each)
+ nsamples: 10000           # likewise TOTAL over the five carriers (2000 each)
 
 em_closure:
- enabled: true            # the real leak measurement: Q_fitted-Q (neutrino energy accuracy meter)
+ enabled: true             # the real leak measurement: Q_fitted - Q, the neutrino accuracy meter

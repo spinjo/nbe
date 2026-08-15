@@ -1,11 +1,9 @@
 """stepping.pdf rendering for beans.telemetry.
 
-matplotlib is imported lazily inside each entry point so `import beans` stays light and
-headless-safe. Every page is ONE standalone plot of a single quantity, all the same size/layout
-(differing only in x/y axes and content). The page title is the plain "class" (MC variance, Time
-discretization, ...); a subtitle explains the y-quantity when not obvious. Signed quantities are
-drawn as log|y| split into a positive and a negative line rather than symlog through zero, and a
-curve with no finite data is skipped rather than emitting a blank page.
+Every page is one standalone plot of a single quantity, titled by its class (MC variance, Time
+discretization, ...) with a subtitle explaining the y-quantity. Signed quantities are drawn as
+log|y| split into positive and negative lines rather than symlog through zero; a curve with no
+finite data emits no page. matplotlib is imported lazily so `import beans` stays headless-safe.
 """
 
 import math
@@ -17,8 +15,7 @@ _LW = 1.4
 
 
 def _xy(clock, vals):
-    # [] = never recorded; anything else is clock-aligned by end_step, so strict= catches a desync.
-    # None/NaN slots are dropped, so a sparse curve still plots cleanly.
+    # [] = never recorded; anything else is clock-aligned, so strict= catches a desync
     if not vals:
         return [], []
     pts = [
@@ -86,9 +83,8 @@ def _hlines(ax, values):
 
 
 def plot_pretrain(tel, pdf):
-    # pretrain loss history on the iteration axis. train = Fisher-weighted half-sum over the MC
-    # batch, val = UNWEIGHTED half-sum over the deterministic val grid: same fit, different
-    # reductions, so the two levels are not comparable (only their trends are).
+    # train is a Fisher-weighted half-sum over the MC batch, val an UNWEIGHTED one over the val
+    # grid: different reductions of the same fit, so only their trends are comparable
     import matplotlib.pyplot as plt
 
     train, val, val_step = (
@@ -123,10 +119,8 @@ def plot_pretrain(tel, pdf):
 
 
 class _Pages:
-    """Page factory for one stepping.pdf: every page is one standalone plot, same size and layout.
-
-    `page` renders; `scalar`/`species`/`multi` return the `draw(ax)` callables it takes.
-    """
+    """Page factory for one stepping.pdf: `page` renders, `scalar`/`species`/`multi` build the
+    `draw(ax)` callables it takes."""
 
     def __init__(self, tel, pdf, plt):
         self.tel = tel
@@ -353,7 +347,7 @@ def _flux_pages(pg):
             pg.scalar(f"rate_{c}", ylabel=f"rate_{c}", signed=True),
         )
         # NOT the flux estimator's bias, and not the same ratio in the two channels: see the writer
-        # (ODEStepper._record_flux). Both are relative (divided by |a_full|).
+        # (ODEStepper._record_step_telemetry). Both are relative (divided by |a_full|).
         jack_of = {
             "n": r"the step's number ratio $\sum t/\sum g^-$",
             "E": "the target-weighted mean energy per particle",

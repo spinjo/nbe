@@ -1,39 +1,39 @@
-exp_name: phi4_1_nlo_debug
-
-# NLO: thermal self-energy shifts the effective mass (m^2 = m_vac^2 + coupling*eta) plus a 1-loop
-# amplitude correction; thermal mass solved self-consistently, decoupled from the network during
-# pretrain. rate_floor (below) tames the resulting massive-boson fit. Inherits phi4_1_base, overrides only NLO deltas.
+# NLO phi4_1: the thermal self-energy shifts the effective mass (m^2 = m_vac^2 + coupling*eta) and a
+# 1-loop amplitude correction is added; the thermal mass is solved self-consistently, decoupled from
+# the network during pretrain. Inherits phi4_1_base and overrides only the NLO deltas.
 defaults:
  - phi4_1_base
  - learnedparticle@particle0
  - _self_
+
+exp_name: phi4_1_nlo_debug
 
 bath:
  include_NLO: true
  cfg_NLO:
   mc_samples: 32           # MC draws per phase-space point for the 1-loop k-integral
 
-# NLO keeps the full natgrad batch (phi4_1_base tunes 300 for the LO fit)
 training:
- batchsize: 1000
+ batchsize: 1000           # NLO keeps the full natgrad batch (phi4_1_base tunes 300 for the LO fit)
 
-# the thermal mass is x-independent (T fixed) -> equilibrium x-independent -> "nothing happens" gate,
-# now at the massive m_eff* instead of 0
+# The thermal mass is x-independent (T fixed), so equilibrium is too: a "nothing happens" gate, now
+# at the massive m_eff* instead of 0.
 evolution:
  integrator: implicit_euler
  step_control: fixed
  dlogx_max: 0.5
- cfl_guard: null           # NLO equilibrium is x-independent; no CFL cap needed
+ cfl_guard: null           # x-independent equilibrium; no CFL cap needed
 
 collision:
  nsamples: 500
 
 pretrain:
- gate_tol: 0.02          # looser than the LO 1e-3 ON PURPOSE: the thermal-partner reference carries a
-                         # documented ~0.4% systematic, so a correct NLO IC reads n/n_eq~1.004
+ gate_tol: 0.02            # looser than the LO 1e-3 ON PURPOSE: the thermal-partner
+                           # reference carries a documented ~0.4% systematic, so a
+                           # correct NLO IC reads n/n_eq ~ 1.004
 
-# forbid far-tail gamma components that fit y^2*f but blow up the number density; regime m_eff/T ~ 0.2.
-# OFF (0) for LO where the fit is already clean.
+# forbid far-tail gamma components that fit y^2*f but blow up the number density (regime m_eff/T ~
+# 0.2); off for LO, where the fit is already clean
 particle0:
  generator_kwargs:
   rate_floor: 0.2

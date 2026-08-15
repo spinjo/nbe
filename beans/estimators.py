@@ -1,8 +1,4 @@
-"""Monte-Carlo estimator diagnostics and self-normalized ratio estimators.
-
-Leaf module (torch only): the importance-sampling health meters the stepper and the telemetry both
-read, plus the ratio-flux estimators the stepper and the neff bath share.
-"""
+"""IS health meters and self-normalized ratio estimators (torch-only leaf module)."""
 
 import math
 
@@ -13,15 +9,14 @@ _TAIL_FRAC = 0.2  # upper fraction of the weight vector pareto_k fits its genera
 
 
 def _as_weights(weights):
-    # on CPU: these are small diagnostic reductions with float() syncs anyway, and it keeps the
-    # helpers usable without a global default device
+    # on CPU: these reductions sync on float() anyway, and it keeps the helpers usable without a
+    # global default device
     w = torch.as_tensor(weights).reshape(-1).double().cpu()
     return w[torch.isfinite(w)]
 
 
 def ess(weights):
-    """Effective sample size (sum|w|)^2 / sum w^2 of an estimand's per-sample terms (the stepper
-    passes the collision-flux weights s/q)."""
+    """Effective sample size (sum|w|)^2 / sum w^2 of an estimand's per-sample terms."""
     w = _as_weights(weights).abs()
     if not w.numel():
         return float("nan")
@@ -34,7 +29,7 @@ def ess(weights):
 
 
 def max_share(weights):
-    """Largest single-sample weight fraction max|w| / sum|w| ("one draw carries X% of the estimate")."""
+    """Largest single-sample weight fraction max|w| / sum|w|."""
     w = _as_weights(weights).abs()
     s = float(w.sum())
     return float(w.max()) / s if (w.numel() and s > 0) else float("nan")
@@ -42,8 +37,7 @@ def max_share(weights):
 
 def _gpdfit(x):
     # Generalized-Pareto shape k for the positive exceedances x (ascending), Zhang & Stephens (2009)
-    # empirical-Bayes profile estimator (the PSIS `khat` fit; ~arviz._gpdfit). k>0.7 => the IS
-    # estimator's variance is unreliable.
+    # empirical-Bayes profile estimator (the PSIS `khat` fit; ~arviz._gpdfit).
     n = int(x.numel())
     m = 30 + int(math.isqrt(n))
     # on x's device, not the default one: _as_weights hands us a CPU tensor while a run has
@@ -63,11 +57,9 @@ def _gpdfit(x):
 
 
 def pareto_k(weights):
-    """PSIS Pareto-k (khat) of an importance-sampling weight vector: fit a generalized Pareto to the
-    upper tail. k <~ 0.5 reliable, 0.5-0.7 marginal, > 0.7 the IS estimator is unreliable (a fat
-    tail one ess can miss). Fitted to |w|, like `ess`: PSIS khat is defined for positive weights, and
-    on a sign-definite flux the signed upper tail is the block nearest zero. Returns nan when the
-    batch is too small to fit."""
+    """PSIS Pareto-k of an IS weight vector: k <~ 0.5 reliable, > 0.7 unreliable (a fat tail ess can
+    miss). Fitted to |w|, since PSIS khat is defined for positive weights and on a sign-definite
+    flux the signed upper tail is the block nearest zero. nan when the batch is too small to fit."""
     w = _as_weights(weights).abs()
     n = w.numel()
     if n < 20:
@@ -85,10 +77,10 @@ def pareto_k(weights):
 
 
 def ratio_flux(h, num_per, den_per):
-    """Self-normalized ratio F = sum(h*num)/sum(h*den) and its linearized SE.
+    """Self-normalized ratio F = sum(h*num)/sum(h*den) and its linearized SE, as floats.
 
-    The SE comes from the per-sample scatter e_i = h_i num_i - F h_i den_i: the realized scatter IS
-    the error, so no propagated std is needed. Returns (F, se) as floats; (0, 0) on a null denominator.
+    The SE is the per-sample scatter e_i = h_i num_i - F h_i den_i: the realized scatter IS the
+    error, so no propagated std is needed. Returns (0, 0) on a null denominator.
     """
     u = h * num_per
     v = h * den_per
@@ -105,15 +97,15 @@ def ratio_flux(h, num_per, den_per):
 
 
 def jackknife_ratio(num_per, den_per):
-    """(a_full, bias, se) of the self-normalized ratio a = sum(num)/sum(den).
+    """(a_full, bias) of the self-normalized ratio a = sum(num)/sum(den).
 
     a is computed on the full batch and on each half; the half-vs-full gap is the delta-method
-    estimate of the O(1/B) ratio bias, and |a_h1 - a_h2|/2 its SE.
+    estimate of the O(1/B) ratio bias.
     """
     full = num_per.sum() / den_per.sum().clamp(min=_TINY)
     h = num_per.numel() // 2  # a shape read, not a value read
     if h < 1:
-        return float(full), 0.0, 0.0
+        return float(full), 0.0
     a_full, a1, a2 = torch.stack(  # one stacked fetch for all three ratios
         [
             full,
@@ -121,4 +113,4 @@ def jackknife_ratio(num_per, den_per):
             num_per[h : 2 * h].sum() / den_per[h : 2 * h].sum().clamp(min=_TINY),
         ]
     ).tolist()
-    return a_full, 0.5 * (a1 + a2) - a_full, 0.5 * abs(a1 - a2)
+    return a_full, 0.5 * (a1 + a2) - a_full

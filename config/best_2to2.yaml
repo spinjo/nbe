@@ -1,24 +1,26 @@
+# BEST Fig 3: phi phi -> phi phi thermalization-in-a-box (H=0), sigmoid non-thermal IC.
+#   venv/bin/python run.py --config-name=best_2to2 seed=0
+# Static box: the march has no logx clock, so evolution.{dlogx,dlogx_min,...} mean dt and the range
+# is best's own t_max. Shared stepper defaults come from march.yaml.
+defaults:
+ - learnedparticle@particle0
+ - march
+ - default
+ - _self_
+
 exp_type: best_2to2
 exp_name: best_2to2
 
-# BEST Fig 3: phi phi -> phi phi thermalization-in-a-box (H=0), sigmoid non-thermal IC.
-#   venv/bin/python run.py --config-name=best_2to2 exp_type=best_2to2 seed=0
-# Static box (H=0): the march has no logx clock; evolution.{dlogx,dlogx_min,...} mean dt, t_max is
-# best's own range field. Shared stepper defaults come from march.yaml.
-
 model:
  is_boson: true
- coupling: 1.0            # BEST examples/2to2m1.py: coupling=1.0, |M|^2=coupling^2 flat
- log_coupling_width: 0.0  # half-width in decades OF coupling^2 of the log-uniform coupling prior:
-                          # log10(lambda^2/coupling^2) ~ U(-w, +w), so w=1 -> lambda in [0.316, 3.16].
-                          # >0 conditions the network on the coupling (condition_dim=1, MLP head, use
-                          # training=natgrad_gram); 0 = fixed coupling, direct params. |M|^2 is a flat
-                          # rate factor, so lambda is exactly the time rescale t -> lambda^2*t: lower
-                          # evolution.{dlogx,dlogx_min} by 10^-w to resolve the fastest arm, and read
-                          # the collapse in coupling.pdf as a reference-free accuracy meter.
- coupling_support: 0      # >0 -> the prior is DISCRETE on that many interior control points
-                          # (balanced deal), so per-point meters and the pin rows sit exactly AT
-                          # sampled points; 0 = continuous, i.e. a prior-average pin.
+ coupling: 1.0            # BEST examples/2to2m1.py: coupling=1.0, |M|^2 = coupling^2 flat
+ log_coupling_width: 0.0  # half-width in decades of coupling^2 of the log-uniform coupling
+                          # prior, so w=1 -> lambda in [0.316, 3.16]. >0 conditions the network
+                          # on the coupling (condition_dim=1, MLP head: use
+                          # training=natgrad_gram); 0 = direct params
+ coupling_support: 0      # >0 -> the prior is DISCRETE on that many interior control
+                          # points, so the per-point meters and pin rows sit exactly AT
+                          # sampled points; 0 = continuous
  mass: 1.0
  mass0: 1.0
  temperature: 1.0         # a momentum unit here, not the gas temperature
@@ -26,77 +28,49 @@ model:
 
 bath:
  _target_: experiments.best.bath.Elastic2to2
- coupling: ${model.coupling}   # condition_prior is passed in code (init_physics_post), not from config
- mP: 1.0                  # mP/mass0 are Bath ctor requirements, unused here (StaticBox.get_hubble
- mass0: ${model.mass0}    # is pinned to 1)
+ coupling: ${model.coupling}   # condition_prior is passed in init_physics_post, not from config
+ mP: 1.0                  # mP/mass0 are Bath ctor requirements, unused here (StaticBox pins H to 1)
+ mass0: ${model.mass0}
 
 training:
- batchsize: 2000          # Ns outer samples; cuts the per-step variance of the 2->2 flux and the seed-fragile energy leak (unbiased)
+ batchsize: 2000          # Ns outer samples; cuts the per-step variance of the 2->2 flux (unbiased)
  validate_interval: 25
  es_patience: 8
  es_min_delta: 3e-2
 
 evolution:
  t_max: 2.0e4             # the paper's Fig 3/4 window (arXiv:2603.28848); results.pdf snapshots it
-                          # at the paper's (0, 5e3, 1e4, 1.5e4, 2e4)
- dlogx: 25.0              # initial dt; the pi controller is inert here (96% of steps sit at dlogx_max
-                          # with err ~1e-3 of tol=1.0), so dlogx_max is the de-facto accuracy knob
- dlogx_min: 5.0           # reject-and-retry floor; keeps the 5x shrink headroom the old 25/150 pair had
- dlogx_max: 25.0          # measured dt scan at fixed t_max/B: 150->25 cuts the number leak
-                          # 6.3e-3->9.5e-4 (p=1.06) and the energy leak 5.8e-4->1.5e-5 (p=2.03), at
-                          # ~5x the wall time. error_norm.rtol does NOT reach this: c_mc*sigma_MC
-                          # swamps the error scale.
+ dlogx: 25.0              # initial dt
+ dlogx_min: 5.0           # reject-and-retry floor, keeping 5x shrink headroom
+ dlogx_max: 25.0          # the de-facto accuracy knob: the pi controller is inert here, and
+                          # error_norm.rtol cannot reach it (c_mc*sigma_MC swamps the error scale)
  cfl_guard: 0.05
  pi:
   err_floor: 1e-3         # kill sub-tol MC-noise whiplash rejections on the heavy-tailed 2->2 flux
 
 collision:
- nsamples: 2000           # BEST uses neval=1e6 (Vegas); at 1000 the embedded error is noise-dominated
- accumulate_nsamples: 3   # effective 6000 inner samples (std ~1/sqrt tighter, no extra per-chunk memory)
- madnis:                  # ON for the best family: scan29 measures sigma_rel 0.22-0.24 against the
-                          # seed-matched off arm at 2.3-3.7x the slot, i.e. 5-10x equal-wall, on both
-                          # 2->2 and 2->3 -- these are the nsamples-limited cards. neff and phi4 keep
-                          # march.yaml's enabled: false (neff is dt-limited, phi4 blows the flow up).
+ nsamples: 2000           # BEST uses Vegas neval=1e6; at 1000 the embedded error is noise-dominated
+ accumulate_nsamples: 3   # effective 6000 inner samples, at no extra per-chunk memory
+ madnis:                  # ON for the best family: these are the nsamples-limited
+                          # cards and the flow buys several-x on equal wall. neff
+                          # (dt-limited) and phi4 keep it off
   enabled: true
   pretrain:
    enabled: true          # without it the march starts at an identity flow and pays for the lag
 
 # pretrain quality gate at t=0: the march preserves this boundary condition
 pretrain:
- gate_tol: 5e-2           # relative L2(y^2 f, y^2 f0); the gamma mixture should fit the sigmoid easily
- gate_val_tol: 3e-5       # the fit is bimodal: clean seeds land at 9e-7 (worst 3e-6) and blown ones at
-                          # ~1e2, so any cut in that ~7.5-decade gap classifies identically -- not a
-                          # tuned edge. gate_tol alone does not catch the blown basin (it reads 0.35%).
-                          # NOTE this grades the unweighted in-window grid loss, not the 1/t-weighted
-                          # functional the fit minimizes.
- gate_retries: 5          # a bad seed plateaus well short of the gate within the shared default of
-                          # 2; redrawing needs more attempts to find a new basin
+ gate_tol: 5e-2           # relative L2(y^2 f, y^2 f0); the gamma mixture fits the sigmoid easily
+ gate_val_tol: 3e-5       # the fit is bimodal, clean and blown basins separated by
+                          # decades, so any cut in the gap classifies identically;
+                          # gate_tol alone misses the blown one
+ gate_retries: 5          # a bad seed needs more redraws than the shared default of 2
  reinit_on_retry: true    # each retry redraws the particle's weights + a fresh sub-seed
 
 particles:
  _target_: torch.nn.ModuleList
  modules:
   - ${particle0}
-
-evaluation:
- num_couplings: 1         # log-spaced coupling values. coupling.pdf reports them STRICTLY INSIDE the
-                          # prior (its edges are the least-supported control points); the pretrain gate
-                          # uses the same count across the full span, since it gates on the worst one.
-                          # Keep it odd so both grids contain the reference point condition=0.
- grid_size: 1000          # deterministic y-grid for pretrain validation + snapshot plots
- nsamples: 2000           # MC collision budget per point of the xdependence.pdf evaluation walk
- t_points: null           # xdependence walk t's; null -> <=48 evenly spaced committed steps
- nsamples_collision: null # MC sample-budget list for the Fig 2 |C[f](p)| benchmark; null = skip
- collision_npz_dir: null  # dir (relative to base_dir) for the paper npz export; null = skip
- collision_npz_prefix: beans_collision  # npz basename stem; one stem per process, since 2->2 and
-                          # 2->3 export into the same paper/ directory
- plot_results: true       # set false to skip results/distribution/density.pdf (collision-only configs)
-
-defaults:
- - learnedparticle@particle0
- - march
- - default
- - _self_
 
 # StaticParticle: set_logx is a no-op (no logx clock at H=0). Both floors are offsets under
 # (conc_mean, rate_mean), not clamps.
@@ -105,3 +79,15 @@ particle0:
  generator_kwargs:
   conc_floor: 0.5
   rate_floor: 0.2
+
+evaluation:
+ num_couplings: 1         # log-spaced coupling values, reported STRICTLY INSIDE the
+                          # prior (its edges are the least-supported points). Keep it odd
+                          # so the grids contain condition=0
+ grid_size: 1000          # deterministic y-grid for pretrain validation + snapshot plots
+ nsamples: 2000           # MC collision budget per point of the xdependence.pdf evaluation walk
+ t_points: null           # xdependence walk t's; null -> <=48 evenly spaced committed steps
+ nsamples_collision: null # MC sample-budget list for the Fig 2 |C[f](p)| benchmark; null = skip
+ collision_npz_dir: null  # dir (relative to base_dir) for the paper npz export; null = skip
+ collision_npz_prefix: beans_collision  # npz basename stem; one stem per process
+ plot_results: true       # false skips results/distribution/density.pdf (collision-only configs)

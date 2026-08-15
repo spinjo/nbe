@@ -8,7 +8,7 @@ from dataclasses import dataclass, fields
 
 import torch
 
-from ..conditioning import condition_groups
+from ..conditioning import condition_groups, group_sum
 from ..distributed import broadcast_list
 from .solvers import filtered_inverse, robust_eigh
 
@@ -45,8 +45,7 @@ def _by_stratum(v, strata):
     """(S,) per-stratum sums of a per-sample quantity; strata None -> the (1,) global sum."""
     if strata is None:
         return v.sum().reshape(1)
-    inv, n_groups = strata
-    return v.new_zeros(n_groups).index_add_(0, inv, v)
+    return group_sum(v, *strata)
 
 
 def _spread(v, strata):

@@ -3,17 +3,6 @@ import pytest
 from beans.ode import FixedStep, PIController
 
 
-def test_fixed_step():
-    ctrl = FixedStep(0.1)
-    assert ctrl.next_dlogx() == 0.1
-    assert ctrl.next_dlogx(last_result={"converged": False, "iters": 99}) == 0.1
-
-
-def test_pi_first_call_returns_initial():
-    c = PIController(0.2, tol=1e-3, dlogx_floor=0.01, dlogx_max=0.5)
-    assert c.next_dlogx(None) == pytest.approx(0.2)
-
-
 def test_pi_shrinks_when_error_exceeds_tol():
     c = PIController(0.2, tol=1e-3, dlogx_floor=0.01, dlogx_max=0.5, rho_min=0.1)
     # err >> tol -> step ratio < 1

@@ -2,7 +2,9 @@
 
 Replaces B iid outer-momentum draws with an equal-mass stratified draw (one jittered point per
 1/B-quantile stratum), which keeps every weighted sum S[h] = sum_i h(y_i)/(B q(y_i)) unbiased while
-cutting its variance toward O(1/B^3) for smooth integrands.
+cutting its variance from the iid O(1/B) to O(1/B^2). Not the O(1/B^3) a bounded-derivative
+integrand would give: the exponential momentum tail makes h/q polylog rather than smooth in
+quantile space, and that sets the realized rate (STRATIFIED_THEORY.md).
 
 Every outer-draw law is, in z = kin/T space, q(z) = M(z)*w(z)/Z: a Gamma mixture M times an
 optional bounded acceptance weight w in (0,1]. w=None means an exact closed-form CDF; w!=None needs
@@ -287,22 +289,17 @@ _WEIGHTED_N_TAB = 64
 
 def stratified_uniforms(B, device=None):
     """The (B,) jittered one-point-per-stratum grid sample_stratified inverts: perm assigns strata to
-    slots (IS the shuffle), xi jitters within the assigned stratum. Exposed so a caller can hold one
-    grid fixed across several draws (see sample_stratified's `u`)."""
+    slots (IS the shuffle), xi jitters within the assigned stratum."""
     perm = torch.randperm(B, device=device).double()
     xi = torch.rand(B, device=device, dtype=torch.float64)
     return (perm + xi) / B
 
 
 @torch.no_grad()
-def sample_stratified(particle, nsamples, *, u=None, tol=DEFAULT_TOL):
+def sample_stratified(particle, nsamples, *, tol=DEFAULT_TOL):
     """Stratified analogue of particle.sample_outer(nsamples), in the particle's own tilted measure
     -> y of shape (Ns, nsamples); mechanism in the module docstring. A particle declaring no law
-    falls back to an iid draw.
-
-    `u` reuses a caller-held (Ns*nsamples,) grid from stratified_uniforms instead of drawing a fresh
-    one, so repeated calls differ only through the particle's state -- one grid per particle, never
-    shared between species (a shared grid would pair their slots comonotonically)."""
+    falls back to an iid draw."""
     law = particle.stratified_law()
     if law is None:
         return particle.sample_outer(nsamples)[0]
@@ -311,7 +308,7 @@ def sample_stratified(particle, nsamples, *, u=None, tol=DEFAULT_TOL):
     B = Ns * nsamples
     dev = law.log_weights.device
 
-    u = stratified_uniforms(B, dev) if u is None else u.reshape(B).double()
+    u = stratified_uniforms(B, dev)
 
     if law.weight_fn is None:
         # .expand(Ns, -1) is a no-op once the law carries Ns rows; it broadcasts a pooled (R=1)

@@ -138,7 +138,7 @@ def test_coupling_page_collapses_an_exactly_rescaled_family(
         dict(
             couplings=lams,
             number_changing=exp_type == "best_2to3",
-            march_t=t.tolist(),
+            march_logx=t.tolist(),
             march_n_lam=curves,
             n_start_lam=[1.0] * 3,
             march_e_lam=curves,

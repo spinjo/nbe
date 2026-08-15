@@ -35,8 +35,6 @@ def weighted_moment(
     rate: torch.Tensor,
     g_func_y: callable,
     mass_T: torch.Tensor,
-    num_quad=None,
-    extra_dims=0,
 ):
     """sum_k weights_k * E_{p_k}[g] over explicit component tables, i.e. RelativeKineticEnergyGenerator
     .general_moment without the params unpacking -- so `weights` may be SIGNED (the moment is linear
@@ -47,13 +45,13 @@ def weighted_moment(
         manager.generator.quadrature, mass_T=mass_T, mT_crit=manager.generator.mT_crit
     )
     if mass_T.ndim:
-        mass_T = mass_T.reshape(mass_T.shape[0], *([1] * extra_dims), 1)
+        mass_T = mass_T.reshape(-1, 1)
 
     def g_func_kin_T(kin_T):
         return g_func_y(manager._y_from_kin_T(kin_T, mass_T))
 
     return manager.generator._general_moment(
-        g_func_kin_T, weights, conc, rate, num_quad, extra_dims, use_hermgauss=use_hermgauss
+        g_func_kin_T, weights, conc, rate, use_hermgauss=use_hermgauss
     )
 
 

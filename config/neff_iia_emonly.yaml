@@ -1,24 +1,11 @@
-# Run A analogue for the BSM EM sector: march T_EM alone (electron + photon + phi + A'), no neutrino,
-# validated against the BSM-aware entropy reference. This is the LOCAL validation vehicle -- a full
-# Run C OOMs on the laptop and belongs on the cluster.
+# Run A analogue for the BSM EM sector: march T_EM alone (electron + photon + phi + A'), validated
+# against the BSM-aware entropy reference. The LOCAL validation vehicle -- a full Run C OOMs on the
+# laptop. With logx_min = ln(m_e/T_dec) the final T_EM/T0 is exactly the instantaneous-decoupling
+# heating ratio, so N_eff is comparable against scripts/neff_iia_reference.py.
 #   venv/bin/python run.py --config-name=neff_iia_emonly model.bsm.m_phi=10
-# With evolution.logx_min = ln(m_e/T_dec), the final T_EM/T0 is exactly the instantaneous-decoupling
-# heating ratio, so N_eff = 3*(11/4)^(4/3)*(T0/T_EM)^4 can be compared against the independent
-# scripts/neff_iia_reference.py estimator.
 defaults:
  - neff_iia
+ - emonly
  - _self_
 
 exp_name: neff_iia_emonly
-
-model:
- processes: none
- background:
-  coupling: false
-  em_only: true
-
-evolution:
- logx_min: -4.6              # x0 = 1e-2  (T_phys ~ 51 MeV)
- logx_max: 6.9               # x  = 1e3
- dlogx: 0.05                 # dense fixed grid; the 1-D solve is cheap
- step_control: fixed

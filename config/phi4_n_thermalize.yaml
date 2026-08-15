@@ -1,7 +1,7 @@
 # N=2 elastic thermalization demo: two species start ~2.5% apart in temperature and relax toward
-# their mean under elastic scattering.
-#   venv/bin/python run.py --config-name=phi4_n_thermalize exp_type=phi4_n seed=0
-# Inherits phi4_n and dials coupling up (mP down, to stay non-stiff) so the T-gap closes over the march range; rate/H scales as coupling^2.
+# their mean under elastic scattering. Dials the coupling up (and mP down, to stay non-stiff) so the
+# T-gap closes over the march range; rate/H scales as coupling^2.
+#   venv/bin/python run.py --config-name=phi4_n_thermalize seed=0
 defaults:
  - phi4_n
  - _self_
@@ -15,8 +15,8 @@ model:
  temperature_std_rel: 0.2
 
 collision:
- nsamples: 500            # TOTAL over the n = 2 elastic carriers per species (250 each), matching the
-                          # per-process budget phi4_n_base sets for its three
+ nsamples: 500            # TOTAL over the n = 2 elastic carriers per species (250 each), matching
+                          # the per-process budget phi4_n_base sets for its three
 
 evaluation:
  nsamples: 1000           # likewise TOTAL over the two carriers (500 each)

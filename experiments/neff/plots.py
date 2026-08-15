@@ -10,8 +10,7 @@ import numpy as np
 
 from experiments.distribution_plots import plot_three_panel
 from experiments.neff.analytic import T_EM_ASYMPTOTE
-from experiments.plots import plot_training_metric
-from experiments.utils import stepping_refs
+from experiments.plots import plot_common
 from experiments.xdependence_plots import plot_xdependence
 
 _YREF = [1e0, 1e-2, 1e-4, 1e-6]  # grid lines on the log relative-deviation panel
@@ -37,10 +36,7 @@ def conservation_flags(cfg):
 
 
 def plotter(cfg, plot_path, plot_dict):
-    if cfg.train and plot_dict.get("train_loss"):
-        _plot_pretraining(plot_path, plot_dict)
-    if plot_dict.get("telemetry") is not None:
-        _plot_stepping(cfg, plot_path, plot_dict)
+    plot_common(cfg, plot_path, plot_dict, extra_pages=_pages_closure)
     if plot_dict.get("endpoint_spectra"):
         np.savez(f"{plot_path}/endpoint_spectra.npz", **plot_dict["endpoint_spectra"])
     _plot_results(cfg, plot_path, plot_dict)
@@ -48,38 +44,6 @@ def plotter(cfg, plot_path, plot_dict):
         _plot_xdependence(cfg, plot_path, plot_dict)
     if plot_dict.get("setpoints"):
         _plot_setpoints(plot_path, plot_dict)
-
-
-def _plot_pretraining(plot_path, plot_dict):
-    from matplotlib.backends.backend_pdf import PdfPages
-
-    with PdfPages(f"{plot_path}/pretraining.pdf") as file:
-        plot_training_metric(
-            file=file,
-            metrics=[plot_dict["train_loss"], plot_dict["val_loss"]],
-            xs=[None, plot_dict["val_step"]],
-            metric_label="Pretrain loss",
-            labels=["train", "val"],
-            rightmetric=plot_dict["train_lr"],
-            rightlabel="Learning rate",
-            logy=True,
-        )
-        for key, vals in plot_dict.get("train_metrics", {}).items():
-            if len(vals):
-                plot_training_metric(file=file, metrics=[vals], metric_label=key, labels=[key])
-
-
-# --- stepping: shared per-ODE-step diagnostics ------------------------------------------------------
-
-
-def _plot_stepping(cfg, plot_path, plot_dict):
-    from matplotlib.backends.backend_pdf import PdfPages
-
-    tel = plot_dict["telemetry"]
-    tel.save_npz(f"{plot_path}/telemetry.npz")
-    with PdfPages(f"{plot_path}/stepping.pdf") as file:
-        tel.plot(file, refs=stepping_refs(cfg))
-        _pages_closure(file, plot_dict)
 
 
 # --- results: the money pages, quantitative legends, ordered by relevance --------------------------
@@ -91,7 +55,7 @@ def _plot_results(cfg, plot_path, plot_dict):
 
     if not (
         plot_dict.get("march_neff")
-        or plot_dict.get("em_logx")
+        or plot_dict.get("march_logx")
         or (plot_dict.get("y2f_snapshots") or {}).get("snaps")
         or plot_dict.get("telemetry") is not None
     ):
@@ -106,13 +70,13 @@ def _plot_results(cfg, plot_path, plot_dict):
 def _page_neff(file, plot_dict):
     # N_eff(x) against 3 (instant decoupling) plus this run's own expected value, which depends on
     # the QED order and on any BSM EM sector -- so the experiment supplies it (neff_expected).
-    # em_logx is the committed-step axis (held slots are skipped), so it pairs with march_neff/T_EM.
+    # march_logx is the committed-step axis (held slots are skipped), so it pairs with march_neff/T_EM.
     import matplotlib.pyplot as plt
 
     neff = plot_dict.get("march_neff")
     if not neff:
         return
-    x = [math.exp(lx) for lx in plot_dict["em_logx"]]
+    x = [math.exp(lx) for lx in plot_dict["march_logx"]]
     expected, exp_label = plot_dict.get("neff_expected") or (None, None)
     fig, ax = plt.subplots(figsize=(5, 3))
     ax.set_xscale("log")
@@ -133,9 +97,9 @@ def _page_background(file, plot_dict):
     # coupling ON (Run C) the reference is invalid, so plot the main panel alone.
     import matplotlib.pyplot as plt
 
-    if not plot_dict.get("em_logx"):
+    if not plot_dict.get("march_logx"):
         return
-    x = [math.exp(lx) for lx in plot_dict["em_logx"]]
+    x = [math.exp(lx) for lx in plot_dict["march_logx"]]
     ratio = plot_dict["march_T_EM_ratio"]
     T_ref = plot_dict.get("march_T_ref") or []
     T0 = plot_dict["T0"]
@@ -308,22 +272,24 @@ def _plot_xdependence(cfg, plot_path, plot_dict):
     xd = plot_dict.get("xdependence")
     if not x or not xd:
         return
+    feats = xd[0]  # the walk records nu_e alone; the other species have no feature curves
     # the neutrino fitted T vs the EM temperature on one page (the decoupling picture), and the
     # entropy-reference overlay on the T_EM ratio page (Runs A/B; empty when coupling is on)
     overlays = {}
-    T_EM = (xd.get("T_EM") or {}).get("mean")
-    if T_EM and "temperature" in xd:
+    T_EM = (feats.get("T_EM") or {}).get("mean")
+    if T_EM and "temperature" in feats:
         overlays["temperature"] = [(T_EM, dict(color="C1", ls="-", lw=1), r"$T_\mathrm{EM}$")]
     ref = plot_dict.get("eval_T_ref_ratio")
     if ref and len(ref) == len(x):
         overlays["T_EM_ratio"] = [(ref, dict(color="k", ls="--", lw=1), "entropy reference")]
-    xd_pages = {k: v for k, v in xd.items() if k != "T_EM"}  # T_EM only overlays the T_nu page
+    # T_EM only overlays the T_nu page
+    xd_pages = [{k: v for k, v in feats.items() if k != "T_EM"}]
     labels, hlines = _neff_labels(cfg)
     with PdfPages(f"{plot_path}/xdependence.pdf") as file:
         plot_xdependence(
             file,
             x,
-            [xd_pages],
+            xd_pages,
             clock_label=r"$x$ (freeze-out clock)",
             log_clock=True,
             feature_order=_NEFF_ORDER,

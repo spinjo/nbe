@@ -1,7 +1,6 @@
-# phi4_1 massless-gate baseline: the learned-mixture particle marched in logx.
-#   venv/bin/python run.py --config-name=phi4_1 exp_type=phi4_1 seed=0
-# All the physics / evolution / solver knobs live in phi4_1_base.yaml; this file only picks the
-# LearnedParticle representation. The cheap equilibrium-(T,mu) variant is config/phi4_1_equi.yaml.
+# phi4_1 massless-gate baseline: the learned-mixture particle marched in logx. All the physics /
+# evolution / solver knobs live in phi4_1_base.yaml; this file only picks the representation.
+#   venv/bin/python run.py --config-name=phi4_1 seed=0
 defaults:
  - phi4_1_base
  - learnedparticle@particle0

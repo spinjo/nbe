@@ -1,3 +1,9 @@
+# Detailed-balance check: no x-march, so march.yaml is not composed.
+defaults:
+ - learnedparticle@particle0
+ - default
+ - _self_
+
 exp_type: detbal
 exp_name: detbal_debug
 
@@ -12,8 +18,3 @@ evaluation:
 
 plotting:
  gifs: false
-
-defaults:
- - learnedparticle@particle0
- - default
- - _self_

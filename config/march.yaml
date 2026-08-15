@@ -1,155 +1,107 @@
-# Shared x-march defaults: the stepper / Picard / collision / telemetry / pretrain knobs every
-# stepping experiment composes (phi4 / phi4_n / neff / best). Non-stepping configs (detbal) do NOT
-# include this. Canonical explanations live here once; derived configs override only their diffs.
-# The march RANGE (logx_min/logx_max or best's t_max) is experiment-specific and stays in each config.
+# Shared x-march defaults every stepping experiment composes (phi4 / phi4_n / neff / best); detbal
+# does not. The march RANGE (logx_min/logx_max, or best's t_max) stays in each experiment config.
 
-# x-evolution step-size machinery. For H!=0 experiments the clock is logx=log(m(x)/T); best's static
-# box (H=0) reuses the same fields verbatim with dlogx meaning dt.
+# Step-size machinery on the logx = log(m(x)/T) clock; best's static box (H=0) reuses these fields
+# verbatim with dlogx meaning dt.
 evolution:
- dlogx: 0.075             # initial step; pi adapts it between dlogx_min and dlogx_max (and the
-                          # controller clamps it into that interval, so a larger value is inert)
- integrator: crank_nicolson # crank_nicolson (2nd, solution-history, A(79deg)-stable, damped at stiff infinity, C*=1/6) | implicit_euler (1st, L-stable) | bdf2 (2nd, L-stable). scan12: CN matches-or-beats bdf2 on every meter at equal cost.
+ dlogx: 0.075             # initial step; the controller clamps it into [dlogx_min, dlogx_max]
+ integrator: crank_nicolson  # crank_nicolson (2nd, A(79deg)-stable) | implicit_euler (1st,
+                             # L-stable) | bdf2 (2nd, L-stable)
  step_control: pi         # pi (embedded-error adaptive; needs crank_nicolson or bdf2) | fixed
- dlogx_min: 0.02          # dlogx floor (also the reject-and-retry floor)
- dlogx_max: 0.075         # dlogx ceiling
- shrink: 0.5              # retry: shrink dlogx on a rejected step (pi only; inert under fixed)
- max_retries: 4           # retry: max reject-and-retry attempts per step
+ dlogx_min: 0.02          # floor, and the reject-and-retry floor
+ dlogx_max: 0.075         # ceiling
+ shrink: 0.5              # shrink dlogx on a rejected step (pi only; inert under fixed)
+ max_retries: 4           # reject-and-retry attempts per step
  max_holds: 5             # consecutive held (rolled-back) slots before the march stops gracefully
- cfl_guard: 0.5           # reject a step whose Fisher-Rao length (relative move of g=y^2*f) exceeds this -> retry smaller (also the blow-up backstop). null -> off; experiments tighten it (best 0.05, phi4 0.03)
- # Local-error scale sc = atol + rtol*|g| + c_mc*sigma_MC; also the reported fres. NOTE what `err`
- # measures: g_target minus a LINEAR extrapolation of the committed history. In the smooth limit that
- # is ~h^2*|g''| -- the PREDICTOR's error, not the h^3 local error crank_nicolson/bdf2 actually
- # commit -- so it overstates the committed per-step error by ~1e2-1e3 at production h (the ratio
- # grows like 1/h). That identity needs the history snapshots' own FIT error to be negligible, which
- # is family-dependent: measured err/sqrt(fres) at exit is 83x on Run C (clean separation) but 1.5x
- # on phi4_1, where the extrapolation is mostly differencing the previous fits' residuals.
- # Either way the knobs below are calibrated against THIS meter, not against a textbook LTE: on Run C's
- # scan14 rtol ladder, N_eff = 3.0308 at rtol 1e-3 and 3.0320 from 1e-4 down through 1e-5, so the
- # converged plateau starts at 1e-4 with ~one decade of margin. pi.p follows suit
- # (scheme.error_order = 1, see PIController).
+ cfl_guard: 0.5           # reject a step whose Fisher-Rao length exceeds this, and the blow-up
+                          # backstop; null -> off. Experiments tighten it
+ # `err` is the PREDICTOR error (g_target minus a linear extrapolation of the committed history),
+ # not the local error the scheme commits, so atol/rtol are calibrated against THIS meter.
  error_norm:
-  atol: 1e-6             # absolute tolerance band for the per-step local error in g=y^2*f
-  rtol: 1e-3             # relative tolerance band (vs |g|) -- the accuracy knob; see the note above
-  c_mc: 2.0             # noise-interlock factor: folds c_mc*sigma_e into the error scale
-  noisefree_atol: 1e-12 # convergence scale for a noise-free species (std~0, e.g. neff EM): sc = noisefree_atol + noisefree_rtol*|g|
-  noisefree_rtol: 1e-10 # kept off atol/rtol so a noise-free GN solve converges to ~machine each step instead of stalling at ~atol
- pi:                      # embedded-error controller (used only when step_control=pi)
-  tol: 1.0               # normalized WRMS setpoint AND hard accept threshold; the physical scale is
-                         # error_norm's. The control law settles at beta^((p+1)/kI) = 0.74*tol, so a
-                         # healthy march sits just under the gate by construction (measured: Run C
-                         # err_med 0.75, 0% rejections) -- err ~ tol is the design point, not a warning.
-  beta: 0.9              # safety factor
-  kI: 0.7                # integral gain
-  kP: 0.4                # proportional gain
-  rho_min: 0.5           # min step ratio per accept
-  rho_grow: 1.5          # growth cap per accept
-  dlogx_floor: null      # MC-noise floor on dlogx; null -> use dlogx_min
-  err_floor: 0.0         # floor the control signal; >0 kills frozen-tail dt whiplash on sub-tol noise
+  atol: 1e-6              # absolute band for the per-step local error in g = y^2*f
+  rtol: 1e-3              # relative band (vs |g|) -- the accuracy knob
+  c_mc: 2.0               # noise interlock: folds c_mc*sigma_e into the error scale
+  noisefree_atol: 1e-12   # convergence scale for a noise-free species (std ~ 0, e.g. neff EM); kept
+  noisefree_rtol: 1e-10   # off atol/rtol so a noise-free GN solve reaches ~machine each step
+ pi:                      # embedded-error controller (step_control=pi only)
+  tol: 1.0                # normalized WRMS setpoint and hard accept threshold; the control law
+                          # settles just under it, so err ~ tol is the design point, not a warning
+  beta: 0.9               # safety factor
+  kI: 0.7                 # integral gain
+  kP: 0.4                 # proportional gain
+  rho_min: 0.5            # min step ratio per accept
+  rho_grow: 1.5           # growth cap per accept
+  dlogx_floor: null       # MC-noise floor on dlogx; null -> dlogx_min
+  err_floor: 0.0          # floor the control signal; >0 kills frozen-tail dt whiplash on MC noise
 
-# Picard inner loop per x-step (4-flag exit: noop / healthy -> accept, stall / cap -> reject).
-# Accept criteria: tol-conv (inner_tol) | mc-floor (chi2_acc) | plateau (eta_plateau) |
-# fixed-iters. See beans/ode/stepper.py's module docstring for what each residual measures.
+# Picard inner loop per x-step; 4-flag exit (noop / healthy -> accept, stall / cap -> reject).
+# Accept criteria: inner_tol | chi2_acc | eta_plateau | fixed_iters -- see beans/ode/stepper.py.
 picard:
  max_iters: 30
- chi2_acc: 1.2           # accept at the MC noise floor when robust (median) reduced chi^2 <= this
- eta_plateau: 0.05       # min relative solve-loss improvement that counts as progress
- plateau_patience: 3     # iters without progress -> accept (healthy) at the expressivity-floor
-                          # plateau. ALSO a floor on the iteration count wherever plateau is the
-                          # operative criterion: the windowed test needs more than this many samples
- conv_patience: 1         # consecutive iterates inner_tol must hold for. Separate from
-                          # plateau_patience because the plateau window is noise-conditioned and
-                          # a threshold on a ratio of two measured norms is not
- div_factor: 5.0         # reject (stall) when the solve loss grows past this x its start -> dlogx too large
- div_fres: 1.0           # ...and only once fres exceeds this. Despite the name it is NOT an
-                          # absolute number: fres is already normalized by the error band, so
-                          # fres > 1 means "the fit is worse than the tolerance the step is held
-                          # to". Excludes a warm start sitting AT the fixed point, where sval0 is
-                          # at the machine floor and relative growth is meaningless.
- inner_tol: null          # INNER/OUTER TOLERANCE COUPLING: accept once sqrt(fres) <= inner_tol*err
-                          # for `conv_patience` iterates -- the kappa*tol rule of SUNDIALS / DASSL /
-                          # RADAU, with the scheme's OWN embedded error in place of the tolerance.
-                          # Both sides go through the same _conv_scale band, so atol, rtol and the
-                          # c_mc*sigma noise term all cancel: this is the pure, scale-free ratio
-                          # "solve residual / predictor error", and needs no per-config calibration.
-                          # null -> off: the residual is then driven to the MC noise floor
-                          # (chi2_acc) or the capacity floor (eta_plateau), which measure ~2 decades
-                          # tighter than the step needs (neff runC: err 0.75 vs sqrt(fres) 0.009).
-                          # Measured against pi.tol INSTEAD OF err this knob freezes a
-                          # dlogx_max-limited march outright -- phi4_1 at 0.03-0.3 never updated the
-                          # network for 27/27 steps and reported a perfect n/n0 -- because there the
-                          # whole per-step motion sits inside atol + rtol*|g|. Against err the ratio
-                          # at iteration 0 is ~0.6, so it cannot fire before a solve happens.
-                          # It only means "fraction of the truncation" while the history's own fit
-                          # error is negligible (err/sqrt(fres) at exit: 83x on runC, 1.5x on
-                          # phi4_1); where that ratio is O(1) it declines to fire, by design.
- fixed_iters: null        # deterministic budget: run EXACTLY this many Picard iterates, accept
-                          # unconditionally -- no accept/reject/plateau decision conditions on a noise
-                          # realization (selection-bias-free control mode; err/cfl guards still apply)
- min_iters: 0             # APPLIED GN steps before ANY accept criterion may fire, so min_iters: 1
-                          # forces one real step and kills it=0 noops, and the contraction settles
-                          # before an exit decision is trusted
- pin_on_exit: false       # also run the pin solve on the accepted TERMINAL iterate: without it the
-                          # exit iterate's committed flux reaches the EM sink while the nu state still
-                          # carries the previous iterate's moments (the two book sides then see
-                          # different fluxes every step). Picard-EXIT policy, hence here and not under
-                          # training: -- the rest of the pin_* family stays with the solve.
- use_patankar: true      # false -> plain Picard instead of the semi-implicit (Patankar) solve
+ chi2_acc: 1.2            # accept at the MC noise floor when robust (median) reduced chi^2 <= this
+ eta_plateau: 0.05        # min relative solve-loss improvement that counts as progress
+ plateau_patience: 3      # iters without progress -> accept at the expressivity-floor plateau; also
+                          # a floor on the iteration count, since the windowed test needs samples
+ conv_patience: 1         # consecutive iterates inner_tol must hold for; separate from
+                          # plateau_patience, whose window is noise-conditioned and this is not
+ div_factor: 5.0          # reject (stall) when the solve loss grows past this x its start
+ div_fres: 1.0            # ...and only once fres exceeds this. fres is already normalized by the
+                          # error band, so >1 means the fit is worse than the step's own tolerance
+ inner_tol: null          # accept once sqrt(fres) <= inner_tol*err for conv_patience iterates: the
+                          # SUNDIALS/DASSL kappa*tol rule, scale-free because both sides share the
+                          # error band. null -> off, driving the residual to chi2_acc/eta_plateau
+ res_acc: null            # the same accept against an ABSOLUTE bar, sqrt(fres) <= res_acc. Use where
+                          # err is floored by the committed fits' residual (err/sqrt(fres) ~ 1), which
+                          # leaves inner_tol with no fixed point; armed together, the looser one wins
+ fixed_iters: null        # run EXACTLY this many iterates and accept unconditionally: no exit
+                          # decision conditions on a noise realization (err/cfl guards still apply)
+ min_iters: 0             # applied GN steps before any accept may fire, so 1 kills it=0 noops
+ pin_on_exit: false       # also pin the accepted terminal iterate, so the committed flux and the
+                          # species moments come from the same iterate
+ use_patankar: true       # false -> plain Picard instead of the semi-implicit (Patankar) solve
 
 # collision step term y^2*(C/H)
 collision:
- nsamples: 250            # TOTAL inner MC samples per outer point, split across the species' collision
-                          # processes (see `allocate_dynamic`); a COST knob, not an n-conservation
-                          # lever (that's training.batchsize)
- accumulate_nsamples: 1   # average this many independent inner-MC chunks per eval: effective nsamples*accumulate_nsamples, std down by sqrt, at one chunk's peak memory. INNER-MC memory lever; for OUTER batch use training.batchsize
- allocate_dynamic: true   # re-split `nsamples` across a species' processes every committed step, at
-                          # N_i ~ sigma_i (MadNIS Reloaded eq. 25) measured on the LAST COMMITTED
-                          # step so the split is frozen inside a step. false -> a static even split.
-                          # Inert at one process
- weight_rel_floor: 1e-4   # relative floor on the per-sample redchi2 std denominator (telemetry/accept)
- madnis:                  # optional MadNIS importance-sampling flow for the collision integral
-                          # (conditioned automatically on y1 + the march's condition -- no knob, see
-                          # beans/madnis.py; flows saved before that are unloadable)
-  enabled: false          # collision.madnis.enabled=true to switch on
+ nsamples: 250            # TOTAL inner MC samples per outer point, split across the species'
+                          # processes; a COST knob, not an n-conservation lever (that's batchsize)
+ accumulate_nsamples: 1   # independent inner-MC chunks averaged per eval: effective nsamples*this,
+                          # std down by sqrt, at one chunk's peak memory
+ allocate_dynamic: true   # re-split nsamples at N_i ~ sigma_i (MadNIS Reloaded eq.
+                          # 25) measured on the last committed step; false -> a static
+                          # even split. Inert at 1 process
+ weight_rel_floor: 1e-4   # relative floor on the per-sample redchi2 std denominator
+ madnis:                  # optional MadNIS importance-sampling flow for the collision integral,
+                          # conditioned automatically on y1 + the march's condition (no knob)
+  enabled: false
   bin_count: 10
   subnet_hidden_dim: 32
   subnet_layers: 3
   loss: variance          # variance | kl
   training:
-   enabled: true           # false -> sampling only, the flow never trains
-   lr: 1e-3                # Adam learning rate
-   train_fraction: 0.001   # share of the (batchsize*nsamples) chunk each update trains on. A share,
-                           # not a count, so the flow's slice of the draw is fixed as nsamples moves
-                           # (0.001 is ~4000 rows on b22, ~600 on b23). MEASURED FLAT: 0.002 -> 0.2,
-                           # a 100x sweep, moves sigma by less than its own seed noise while training
-                           # goes from 2% to 32% of the slot, so the cheap end wins on equal wall.
-                           # The useful ceiling, if a future flow ever is gradient-noise-limited, is
-                           # the pool's EFFECTIVE size (its `ess` diagnostic times the pool), past
-                           # which the resampling only returns duplicates.
-   init_seed: ${seed}      # seed the (madspace-unseeded) hidden-layer reinit; null = unseeded, and
-                           # then a madnis run is not reproducible from cfg.seed at all
-   march_updates: true     # false -> freeze the flow after pretrain (sampling only in-march)
-  pretrain:               # flow-only phase against the collision integrand at the march START state:
-                          # without it the flow starts every march at exact identity (the DF pretrain
-                          # is collision-free and never touches it)
-   enabled: false          # opt-in even when madnis is on
-   iterations: 300         # cap; the plateau rule usually exits earlier
-   batchsize: 128          # outer y1 rows per term per iteration
-   nsamples: 250           # inner MC per outer row
-   train_fraction: null    # override training.train_fraction during pretrain; null -> same. The
-                           # pretrain pool is batchsize*nsamples BELOW, far smaller than the march's
-   plateau_patience: 50    # iters without >plateau_tol relative improvement (25-wide MA) -> stop
+   enabled: true          # false -> sampling only, the flow never trains
+   lr: 1e-3               # Adam learning rate
+   train_fraction: 0.001  # share of the (batchsize*nsamples) chunk each update trains
+                          # on -- a share, not a count, so the flow's slice is fixed
+                          # as nsamples moves. Measured flat
+   init_seed: ${seed}     # seeds the (madspace-unseeded) hidden-layer reinit; null -> the run is
+                          # not reproducible from cfg.seed at all
+  pretrain:               # flow-only phase against the collision integrand at the march START
+                          # state; without it the flow starts every march at exact identity
+   enabled: false         # opt-in even when madnis is on
+   iterations: 300        # cap; the plateau rule usually exits earlier
+   batchsize: 128         # outer y1 rows per term per iteration
+   nsamples: 250          # inner MC per outer row
+   train_fraction: null   # override training.train_fraction during pretrain; null -> same
+   plateau_patience: 50   # iters without >plateau_tol relative improvement (25-wide MA) -> stop
    plateau_tol: 0.02
-   warn_ratio: 0.9         # WARN-only: post/pre collision-std ratio above this means no variance gain
-
-# Telemetry (per-step / per-Picard metric curves -> stepping.pdf + telemetry.npz) is always on (beans/telemetry.py).
+   warn_ratio: 0.9        # WARN-only: a post/pre collision-std ratio above this means no gain
 
 # pretrain quality gate at x0: the march preserves the boundary condition, so refuse a bad IC fit
 pretrain:
  gate_tol: 1e-3           # reject the x0 IC if the relative pretrain residual exceeds this
- gate_val_tol: null       # optional 2nd gate on the pretrain val-loss floor (best/ only, tune_best
-                          # campaign: catches seed-fragile bad natgrad basins the L2 gate is blind to);
-                          # null = off
+ gate_val_tol: null       # optional 2nd gate on the pretrain val-loss floor, catching seed-fragile
+                          # bad natgrad basins the L2 gate is blind to; null = off
  gate_strict: true        # true -> raise on a bad IC; false -> warn and march anyway
- gate_retries: 2          # gate FAIL re-enters the equilibrium fit (fresh ES window) this many times
- reinit_on_retry: false   # retry re-initializes the particle's weights + a fresh sub-seed instead of
-                          # continuing to train the same (possibly stuck) basin in place
+ gate_retries: 2          # gate FAIL re-enters the equilibrium fit (fresh ES window) this often
+ reinit_on_retry: false   # retry redraws the particle's weights + a fresh sub-seed instead of
+                          # continuing in the same (possibly stuck) basin

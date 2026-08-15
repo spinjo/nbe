@@ -16,8 +16,8 @@ maxed over species so the slowest horse sets the pace:
            relative motion means anything. Gates `plateau` and the `diverged` reject.
   fres     r in local-error-tolerance units (_conv_scale) -- the same band the embedded truncation
            error `err` divides by, so sqrt(fres) and `err` are the same WRMS quantity: the solve's
-           contribution to the step error against the scheme's. Gates `tol-conv`, the kappa*tol rule
-           of SUNDIALS / DASSL / RADAU, whose scale-free ratio needs no per-config calibration."""
+           contribution to the step error against the scheme's. Gates `tol-conv` (relative to `err`)
+           and `res-conv` (absolute), the kappa*tol rule of SUNDIALS / DASSL / RADAU."""
 
 import math
 import time
@@ -36,14 +36,9 @@ from beans.distributed import (
 from ..conditioning import ConditionPrior
 from ..estimators import ess, jackknife_ratio, max_share, pareto_k, ratio_flux
 from ..natgrad.pins import Pins
-from ..stratified import sample_stratified, stratified_uniforms
+from ..stratified import sample_stratified
 from ..telemetry import REASONS, Telemetry
 from .schemes import FrozenSolution, SchemeInputs
-
-
-def _slug(key):
-    # a process key ("NeutrinoSelfInteraction:11<->11") becomes a telemetry (and npz array) name
-    return "".join(c if c.isalnum() else "_" for c in key).strip("_")
 
 
 def _at(items, k):
@@ -70,12 +65,26 @@ class PicardConfig:
     eta_plateau: float = 0.05  # plateau: min relative solve-loss drop that counts as progress
     plateau_patience: int = 3  # ... over this window, which also floors the iteration count
     inner_tol: float | None = None  # tol-conv: accept at sqrt(fres) <= inner_tol*err
+    # res-conv: the same accept against an ABSOLUTE bar in the error band. err is floored by the
+    # committed fits' own residual, so where the two coincide inner_tol has no fixed point.
+    res_acc: float | None = None
     conv_patience: int = 1  # ... for this many consecutive iterates
     # NOT deletable: _windowed_plateau is one-sided, so a growing solve loss reads as a plateau
     div_factor: float = 5.0  # solve-loss growth vs its start that counts as diverging
     div_fres: float = 1.0  # ... and only once the residual leaves the local-error band
     # false -> plain Picard; the semi-implicit form is contractive at any h*kappa (see schemes.py)
     use_patankar: bool = True
+
+    def __post_init__(self):
+        if self.min_iters >= self.max_iters:
+            raise ValueError(
+                f"picard.min_iters={self.min_iters} collides with max_iters={self.max_iters}: "
+                f"every step would exit cap/max-iters and the march cannot advance"
+            )
+        if self.fixed_iters is not None and self.fixed_iters > self.max_iters:
+            raise ValueError(
+                f"picard.fixed_iters={self.fixed_iters} exceeds max_iters={self.max_iters}"
+            )
 
 
 @dataclass
@@ -113,7 +122,7 @@ class _Progress:
 
     sval_hist: list = field(default_factory=list)
     sval0: float | None = None
-    tol_conv: int = 0  # consecutive iterates with sqrt(fres) <= inner_tol*err
+    tol_conv: int = 0  # consecutive iterates inside the inner_tol / res_acc residual bar
 
 
 class ODEStepper:
@@ -140,7 +149,6 @@ class ODEStepper:
         cfl_guard=None,
         telemetry=None,
         stratified=False,
-        outer_crn=False,
         ip=None,
     ):
         if isinstance(particles, (list, tuple, torch.nn.ModuleList)):
@@ -174,13 +182,6 @@ class ODEStepper:
         self.tel = telemetry or Telemetry(len(self.particles), batchsize=batchsize)
         # exact stratified inverse-CDF outer draw instead of iid: same density, lower variance
         self._stratified = stratified
-        # sample-average approximation: hold one stratum grid per species for the whole step, so the
-        # Picard map is deterministic in theta and its residual measures the solve, not a resample
-        assert stratified or not outer_crn, (
-            "outer_crn needs stratified: a frozen iid set is precisely the poor quadrature rule "
-            "that stratifying the grid is there to avoid"
-        )
-        self._outer_crn = outer_crn
         self._mem_poll = 0
         self.eps = self.particles[0].eps
 
@@ -214,12 +215,11 @@ class ODEStepper:
         return torch.func.vmap(f)(condition, y).detach()
 
     @torch.no_grad()
-    def _draw_outer(self, particle, n_per_row, u=None):
-        # per control point, NOT self.nsamples. A pure function of the live state (and of `u`, this
-        # step's held stratum grid under outer_crn), so _gn_inputs can recompute the matching density
-        # instead of threading log_q from the draw.
+    def _draw_outer(self, particle, n_per_row):
+        # per control point, NOT self.nsamples. A pure function of the live state, so _gn_inputs can
+        # recompute the matching density instead of threading log_q from the draw.
         if self._stratified:
-            return sample_stratified(particle, n_per_row, u=u)
+            return sample_stratified(particle, n_per_row)
         return particle.sample_outer(n_per_row)[0]
 
     @torch.no_grad()
@@ -245,9 +245,8 @@ class ODEStepper:
 
     @torch.no_grad()
     def _residual_metrics(self, g_targets, g_minuses, err_stds, weights, gs, errs=None):
-        """(redchi2, sval, fres, err, by_species) from ONE pass over r = g - g_target, plus the
-        embedded local error when `errs` is supplied. `by_species` is the (redchi2, fres) pair of
-        per-species lists; the joint mc-floor exit requires EVERY species at its floor.
+        """(redchi2, sval, fres, err) from ONE pass over r = g - g_target, plus the embedded local
+        error when `errs` is supplied.
 
         `err` is None when no embedded estimate exists (a 1st-order scheme, or a multistep self-start
         rung). Species that do not gate the step are dropped from it, so it can be 0.0 with none
@@ -257,7 +256,7 @@ class ODEStepper:
         Two device fetches rather than the four the separate reductions would cost."""
         n = len(self.particles)
         if not n:
-            return 0.0, 0.0, 0.0, None, ([], [])
+            return 0.0, 0.0, 0.0, None
         noisefree = [
             v <= self.eps
             for v in torch.stack([s.reshape(-1).abs().max() for s in err_stds]).tolist()
@@ -290,7 +289,7 @@ class ODEStepper:
         fres_by = [got[2 * n + j] / counts[j] for j in range(n)]
         sval = max(got[n + j] / counts[j] for j in range(n))
         err = None if err_terms is None else max((math.sqrt(v) for v in got[3 * n :]), default=0.0)
-        return max(chi_by), sval, max(fres_by), err, (chi_by, fres_by)
+        return max(chi_by), sval, max(fres_by), err
 
     @staticmethod
     def _windowed_plateau(sval_hist, patience, eta_plateau):
@@ -308,25 +307,17 @@ class ODEStepper:
         progress.sval_hist.append(sval)
         if progress.sval0 is None:
             progress.sval0 = sval
-        progress.tol_conv = (
-            progress.tol_conv + 1
-            if (
-                c.inner_tol is not None and err is not None and math.sqrt(fres) <= c.inner_tol * err
-            )
-            else 0
-        )
+        rel = c.inner_tol is not None and err is not None and math.sqrt(fres) <= c.inner_tol * err
+        absolute = c.res_acc is not None and math.sqrt(fres) <= c.res_acc
+        progress.tol_conv = progress.tol_conv + 1 if (rel or absolute) else 0
         can_accept = it >= c.min_iters
         if c.fixed_iters is not None:
             # the ONLY exit is the count, so no decision conditions on a noise realization
             return ("healthy", "fixed-iters") if it + 1 >= c.fixed_iters else (None, None)
-        if (
-            c.inner_tol is not None
-            and it >= max(1, c.min_iters)
-            and progress.tol_conv >= c.conv_patience
-        ):
+        if it >= max(1, c.min_iters) and progress.tol_conv >= c.conv_patience:
             # solving further buys accuracy this step size cannot use. The it >= 1 floor stops a march
             # freezing at iterate 0; NOT a noop exit, since a converged solve says nothing about truncation.
-            return "healthy", "tol-conv"
+            return "healthy", "tol-conv" if rel else "res-conv"
         if redchi2 <= c.chi2_acc and can_accept:  # the residual reached the MC noise floor
             return ("noop" if it == 0 else "healthy"), "mc-floor"
         if it >= 1 and fres > c.div_fres and sval > c.div_factor * progress.sval0:
@@ -444,7 +435,7 @@ class ODEStepper:
         consts_minus = [tuple(c.reshape(-1)[0].detach() for c in cs) for cs in consts_all]
         return params_minus, consts_minus, n_old, e_old
 
-    def _assemble(self, condition, dlogx, frozen, history, crn_u=None):
+    def _assemble(self, condition, dlogx, frozen, history):
         """One Picard iterate: draw the outer batch, evaluate the collision at the live state, build
         each species' scheme target and its GN fit weights. Returns (_Iterate, collision seconds)."""
         params_minus, consts_minus = frozen
@@ -455,7 +446,7 @@ class ODEStepper:
         ys, g_targets, errs, err_stds, g_minuses, live_steps = [], [], [], [], [], []
         n_prev, wall = self.scheme.n_prev_solutions, 0.0
         for j, p in enumerate(self.particles):
-            y = self._draw_outer(p, 1, _at(crn_u, j)).reshape(-1).detach()  # (Ns,) outer momenta
+            y = self._draw_outer(p, 1).reshape(-1).detach()  # (Ns,) outer momenta
             broadcast_(y)  # multi-GPU: all ranks integrate the SAME outer points
             t_coll = time.monotonic()
             live = self.bath.get_collision_step_term(
@@ -520,7 +511,7 @@ class ODEStepper:
         return itr, wall
 
     @torch.no_grad()
-    def _record_step_telemetry(self, itr, residual_by_species, dn, dE, n_old, e_old, dlogx):
+    def _record_step_telemetry(self, itr, dn, dE, n_old, e_old, dlogx):
         """Per-species step telemetry (axes B/D/E/F) into the open slot. Returns the species-0
         injected-moment tuple (inj_n, inj_n_se, inj_E, inj_E_se) for run_march's selection-bias
         accounting -- not itself a stored curve. Costs no collision evaluations."""
@@ -528,9 +519,6 @@ class ODEStepper:
         self.pins.record(tel, n_old, e_old)  # E-axis: solve/pin motion, lengths, joint totals
         tel.rec_species("drift_n", dn)
         tel.rec_species("drift_E", dE)
-        # the step scalars are maxes, so without this "which species holds the exit up" is unanswerable
-        tel.rec_species("redchi2", list(residual_by_species[0]))
-        tel.rec_species("fres", list(residual_by_species[1]))
         # B-axis reliability on the flux weights s/q. Clamped like every other q consumer, since
         # outer_log_prob exp()s a log-density that underflows to 0 in the far tail.
         qs = [q.reshape(-1).clamp(min=self.eps) for q in itr.qs]
@@ -568,10 +556,6 @@ class ODEStepper:
             "hkappa",
             [float((dlogx * s.kappa).median()) if s.kappa is not None else None for s in itr.live],
         )
-        # inner-MC budget split per collision process (empty unless a species has >1 process)
-        for key, (count, sigma) in self.bath.allocation_report().items():
-            tel.rec(f"alloc_n_{_slug(key)}", count)
-            tel.rec(f"alloc_sigma_{_slug(key)}", sigma)
 
         # MC-flux telemetry (B/E), untilted to NUMBER units: at g_power != 1 g_p is not the flux
         Es, sn, gmn, tn = [], [], [], []
@@ -589,9 +573,9 @@ class ODEStepper:
             tel.rec(f"rate_{c}_se", se)
             inj[c] = ratio_flux(h, (tn[0] - gmn[0]) / q, gmn[0] / q)  # applied increment
         # jackknife ratio-bias, RELATIVE so jack_n/jack_E are dimensionless
-        a_n, jack, _ = jackknife_ratio(tn[0] / q, gmn[0] / q)
+        a_n, jack = jackknife_ratio(tn[0] / q, gmn[0] / q)
         tel.rec("jack_n", jack / max(abs(a_n), self.eps))
-        a_E, jackE, _ = jackknife_ratio(E * tn[0] / q, tn[0] / q)
+        a_E, jackE = jackknife_ratio(E * tn[0] / q, tn[0] / q)
         tel.rec("jack_E", jackE / max(abs(a_E), self.eps))
         # num/den concatenated before the ratio: the only channel that sees cross-species transfer
         if len(self.particles) > 1:
@@ -635,14 +619,6 @@ class ODEStepper:
         )
         # one outer batch for everything: the collision requires B=Ns and the rest reads the same rows
         condition = self._condition(self.batchsize)
-        # one stratum grid per species, held for every Picard iterate of this attempt (a retry
-        # re-enters here and redraws). Per species, never shared: one grid across species would pair
-        # their slots comonotonically and correlate the joint moments.
-        crn_u = (
-            [stratified_uniforms(self.batchsize, condition.device) for _ in self.particles]
-            if self._outer_crn
-            else None
-        )
         dlogx = logx_new - logx_minus
 
         broadcast_module_(self.particles)  # sync warm-start params before freezing
@@ -652,7 +628,6 @@ class ODEStepper:
         flag, reason, used = None, None, 0
         redchi2, sval, fres = math.inf, math.inf, math.inf
         err_now = None  # terminal iterate's embedded local error
-        residual_by_species = ([], [])
         progress = _Progress()
         theta_moved = False  # last iteration wrote theta -> the post-loop reads need a re-prepare
         itr = None  # terminal iterate's per-species state; stays None if no pass ever ran
@@ -664,20 +639,18 @@ class ODEStepper:
                 flag, reason = "cap", "max-iters"
                 break
             used = it + 1
-            itr, dt_coll = self._assemble(
-                condition, dlogx, (params_minus, consts_minus), history, crn_u
-            )
+            itr, dt_coll = self._assemble(condition, dlogx, (params_minus, consts_minus), history)
             wall_coll += dt_coll
             # the pin's same-batch pre-GN moment checkpoint, off the forward pass just taken
             pre_gn = self.pins.baseline(itr.ys, itr.qs, itr.gs)
 
             t_train = time.monotonic()
             # score-fit at the SAME state the samples were drawn under
-            madnis_diag = self.bath.madnis.training_step(during_march=True)
+            madnis_diag = self.bath.madnis.training_step()
             wall_train += time.monotonic() - t_train
 
             # itr.gs is fit_quantity at this theta and this draw; nothing wrote theta since
-            redchi2, sval, fres, err_now, residual_by_species = self._residual_metrics(
+            redchi2, sval, fres, err_now = self._residual_metrics(
                 itr.g_targets, itr.g_minuses, itr.err_stds, itr.weights, itr.gs, itr.errs
             )
             flag, reason = self._exit_decision(it, redchi2, fres, sval, err_now, progress)
@@ -754,9 +727,7 @@ class ODEStepper:
 
         tel = self.tel
         if itr is not None:
-            inj_tuple = self._record_step_telemetry(
-                itr, residual_by_species, dn, dE, n_old, e_old, dlogx
-            )
+            inj_tuple = self._record_step_telemetry(itr, dn, dE, n_old, e_old, dlogx)
         tel.rec("wall_coll", wall_coll)
         if self.bath.madnis.enabled:
             tel.rec("wall_train", wall_train)

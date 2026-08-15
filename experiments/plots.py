@@ -1,6 +1,48 @@
-"""Basic plotting functions."""
+"""Basic plotting functions and the pages every marching experiment renders the same way."""
 
 import numpy as np
+
+from experiments.utils import stepping_refs
+
+
+def plot_pretraining(plot_path, plot_dict, metric_label="Pretrain loss"):
+    """pretraining.pdf: the loss curves against the lr, then one page per training metric."""
+    from matplotlib.backends.backend_pdf import PdfPages
+
+    with PdfPages(f"{plot_path}/pretraining.pdf") as file:
+        plot_training_metric(
+            file=file,
+            metrics=[plot_dict["train_loss"], plot_dict["val_loss"]],
+            xs=[None, plot_dict["val_step"]],
+            metric_label=metric_label,
+            labels=["train", "val"],
+            rightmetric=plot_dict["train_lr"],
+            rightlabel="Learning rate",
+            logy=True,
+        )
+        for key, vals in plot_dict.get("train_metrics", {}).items():
+            if len(vals):
+                plot_training_metric(file=file, metrics=[vals], metric_label=key, labels=[key])
+
+
+def plot_stepping(cfg, plot_path, plot_dict, extra_pages=None):
+    """stepping.pdf: the per-ODE-step diagnostics via Telemetry.plot; also persists telemetry.npz."""
+    from matplotlib.backends.backend_pdf import PdfPages
+
+    tel = plot_dict["telemetry"]
+    tel.save_npz(f"{plot_path}/telemetry.npz")
+    with PdfPages(f"{plot_path}/stepping.pdf") as file:
+        tel.plot(file, refs=stepping_refs(cfg))
+        if extra_pages is not None:
+            extra_pages(file, plot_dict)
+
+
+def plot_common(cfg, plot_path, plot_dict, *, metric_label="Pretrain loss", extra_pages=None):
+    """The two files every marching experiment renders the same way, guarded on their data."""
+    if cfg.train and plot_dict.get("train_loss"):
+        plot_pretraining(plot_path, plot_dict, metric_label)
+    if plot_dict.get("telemetry") is not None:
+        plot_stepping(cfg, plot_path, plot_dict, extra_pages=extra_pages)
 
 
 def plot_training_metric(

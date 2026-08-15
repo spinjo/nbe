@@ -1,11 +1,17 @@
-# Particle-agnostic phi4_1 base: physics + phi4_1-specific march overrides; no @particle0 template, so
-# phi4_1.yaml/phi4_1_equi.yaml each pick their own particle. Shared stepper/Picard/collision/pretrain defaults live in march.yaml.
+# Particle-agnostic phi4_1 base: physics + phi4_1-specific march overrides, with no @particle0
+# template, so phi4_1.yaml / phi4_1_equi.yaml each pick their own. Shared stepper / Picard /
+# collision / pretrain defaults live in march.yaml.
+defaults:
+ - march
+ - default
+ - _self_
+
 exp_type: phi4_1
 exp_name: phi4_1_debug
 
 model:
  is_boson: true
- coupling: 1e0
+ coupling: 1.0
  mass: 0.0
  mass0: 1.0
  mP: 1e4
@@ -22,13 +28,13 @@ bath:
 
 # pretrain early stopping (overrides training/natgrad)
 training:
- batchsize: 300           # Ns outer samples; bs=1000 changes the march results ~nothing at 3x cost
+ batchsize: 300           # Ns outer samples; 1000 changes the march results ~nothing at 3x the cost
  validate_interval: 25
  es_patience: 8
  es_min_delta: 3e-2       # stop once a validation improves val by less than this fraction
 
-# march in logx = log(m(x)/T). The elastic 2<->2 bath conserves n EXACTLY, so n(x)/n(x0) is a pure
-# solver-error meter.
+# march in logx = log(m(x)/T). The elastic 2<->2 bath conserves n EXACTLY, so
+# n(x)/n(x0) is a pure solver-error meter.
 evolution:
  logx_min: -2.0           # march start; massless-gate baseline
  logx_max: 0.0            # march end
@@ -45,8 +51,3 @@ evaluation:
  x_points: null           # evaluate() walk x's; null -> the committed trajectory x's
  setpoints: null          # per-setpoint distribution-plot x's; null -> ~5 spanning the march
  setpoints_from_training: false  # use ALL committed x's instead (data-heavy)
-
-defaults:
- - march
- - default
- - _self_

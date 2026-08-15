@@ -14,13 +14,11 @@ def standard_gamma(conc: torch.Tensor):
 
 
 class GammaMixture(Module):
-    """Stateless mixture-of-Gammas density; every entry point takes the mixture `params` explicitly
-    and is torch.func-safe (vmappable) except `_sample`, whose Categorical draw is not."""
+    """Stateless mixture-of-Gammas density; every entry point takes `params` explicitly and is
+    torch.func-safe (vmappable) except `_sample`, whose Categorical draw is not."""
 
-    # flat parameter layout: (n_dist, CHANNELS) with channel 0 = logit, 1 = rate, 2 = concentration.
-    # Anything indexing the flat buffer by hand must stride by CHANNELS off LOGIT_CHANNEL.
+    # flat parameter layout: (n_dist, CHANNELS), channel 0 = logit, 1 = rate, 2 = concentration
     CHANNELS = 3
-    LOGIT_CHANNEL = 0
     MAX_RAW = 20.0  # ceiling on a raw channel about to be exp()'d
 
     def __init__(
@@ -42,80 +40,66 @@ class GammaMixture(Module):
         finfo = torch.finfo(torch.get_default_dtype())
         self.tiny = finfo.tiny**0.2  # log-density / node floor, softened away from underflow
         self._log_tiny = math.log(self.tiny)
-        # cap on an exponent about to be exp()'d, from the OVERFLOW limit -- -log(self.tiny) is six
-        # orders below it in float32 and would clip legitimate Gamma kernels there
+        # from the OVERFLOW limit; -log(self.tiny) sits six orders below it in fp32 and would clip
+        # legitimate Gamma kernels
         self._exp_max = math.log(finfo.max) - 10.0
         self.z_min = finfo.eps
 
         self.num_params = self.CHANNELS * n_dist
         self.n_dist = n_dist
 
-        # conc_mean == 1 makes concentration = 1 + softplus(.)*0 constant, i.e. a null Jacobian block
+        # conc_mean == 1 would make concentration constant, i.e. a null Jacobian block
         assert conc_mean > 1, f"conc_mean must exceed 1, got {conc_mean}"
-        assert conc_std > 0
-        assert rate_mean > 0
-        assert rate_std > 0
-        assert rate_floor >= 0
-        assert conc_floor >= 0
-        assert rate_ceil >= 0
-        assert conc_ceil >= 0
+        assert conc_std > 0 and rate_mean > 0 and rate_std > 0
+        assert rate_floor >= 0 and conc_floor >= 0 and rate_ceil >= 0 and conc_ceil >= 0
         self.conc_mean = conc_mean
         self.conc_std = conc_std
         self.rate_mean = rate_mean
         self.rate_std = rate_std
 
-        # TRAP: the rate_* knobs are RELATIVE TO rate_mean (multiplicative), the conc_* knobs are an
-        # OFFSET FROM 1 (additive). Same-looking config keys, deliberately different meanings, because
-        # rate is a scale and concentration is a shape with a hard floor at 1. All default to 0 = off.
-        # conc_floor forbids conc < 1+conc_floor: raw f(y) ~ y^(2*conc-3) as y->0 non-relativistically,
-        # so conc<1.5 diverges there (massless: f ~ y^(conc-3), threshold conc<3).
-        # rate_ceil/conc_ceil keep every component resolvable (one near overflow has a dead Jacobian).
+        # TRAP: rate_floor/rate_ceil are RELATIVE to rate_mean (multiplicative), conc_floor/
+        # conc_ceil are an OFFSET FROM 1 (additive). Same-looking keys, different meanings.
+        # conc<1.5 diverges as y->0 non-relativistically (raw f ~ y^(2*conc-3)), massless below 3.
         self._rate_min = max(finfo.tiny, rate_floor * rate_mean)
         self._conc_min = 1.0 + conc_floor
         self._rate_max = rate_ceil * rate_mean if rate_ceil > 0 else math.inf
         self._conc_max = 1.0 + conc_ceil if conc_ceil > 0 else math.inf
 
         self.num_quad = num_quad
-        # general_moment quadrature (power_moment is closed-form, unaffected): "laggauss" is exact for
-        # the Gamma kernel; "hermgauss" resolves a sqrt(zeta) factor spectrally (for massive species);
-        # "adaptive" picks per-element by mass/T vs mT_crit (only the kinematic wrapper knows the mass).
+        # general_moment rule (power_moment is closed-form): "laggauss" is exact for the Gamma
+        # kernel, "hermgauss" resolves a sqrt(zeta) factor spectrally, "adaptive" picks by mass/T
         assert quadrature in QUADRATURES, f"quadrature={quadrature!r} not in {QUADRATURES}"
         self.quadrature = quadrature
         self.mT_crit = mT_crit
 
     def _channels(self, params: torch.Tensor):
-        # flat buffer -> (..., n_dist, CHANNELS); reshape (not view) for vmap-safety
+        # reshape, not view, for vmap-safety
         return params.reshape(*params.shape[:-1], self.n_dist, self.CHANNELS)
 
     def _raw_logits(self, params: torch.Tensor):
-        # the one source of the clamped logits, so the normalized weights and log_norm/shift_log_norm
-        # can never diverge on where the clamp bites
+        # the one source of the clamped logits, so the weights and log_norm agree on where it bites
         return self._channels(params)[..., 0].clamp(max=self.MAX_RAW)
 
     def _unpack_params(self, params: torch.Tensor):
-        # channels 0/1/2 = logits/rate/conc
         log_weights = F.log_softmax(self._raw_logits(params), dim=-1)
-        params = self._channels(params)
-        # conc clamps PRE-scale: the overflow ceiling is then 1 + softplus(conc_std*MAX_RAW)*
-        # (conc_mean-1)/log(2) (~145 at the shipped 5/20/2), leaving conc_ceil binding rather than inert
-        arg = F.softplus(self.conc_std * params[..., 2].clamp(max=self.MAX_RAW))
+        channels = self._channels(params)
+        # conc clamps PRE-scale, so conc_ceil stays binding rather than inert behind the raw clamp
+        arg = F.softplus(self.conc_std * channels[..., 2].clamp(max=self.MAX_RAW))
         concentration = 1 + arg * (self.conc_mean - 1) / math.log(2)
         concentration = concentration.clamp(min=self._conc_min, max=self._conc_max)
-        rate = params[..., 1].mul(self.rate_std).clamp(max=self.MAX_RAW).exp() * self.rate_mean
+        rate = channels[..., 1].mul(self.rate_std).clamp(max=self.MAX_RAW).exp() * self.rate_mean
         rate = rate.clamp(min=self._rate_min, max=self._rate_max)
         return log_weights, concentration, rate
 
     def log_norm(self, params: torch.Tensor):
-        # un-normalized log-total of the mixture; shift_log_norm moves it by exactly delta
         return torch.logsumexp(self._raw_logits(params), dim=-1)
 
     def shift_log_norm(self, params: torch.Tensor, delta):
-        # Uniform logit shift: softmax-invariant on the normalized weights, but moves log_norm by
-        # exactly delta -- a scale knob for a caller whose scale parameter IS log_norm (particle.corr).
-        # TRAP: a logit saturating _raw_logits' clamp breaks that exactness; detecting it costs a host
-        # sync, so it is left to the clamp.
+        # softmax-invariant on the normalized weights, but moves log_norm by exactly delta -- a
+        # scale knob for a caller whose scale parameter IS log_norm (particle.corr). A logit
+        # saturating _raw_logits' clamp breaks that exactness; detecting it costs a host sync.
         p = self._channels(params).clone()
-        p[..., self.LOGIT_CHANNEL] = p[..., self.LOGIT_CHANNEL] + delta
+        p[..., 0] = p[..., 0] + delta
         return p.reshape(params.shape)
 
     @staticmethod
@@ -124,8 +108,7 @@ class GammaMixture(Module):
         return conc * rate.log() - torch.lgamma(conc) + (conc - 1) * z.log() - rate * z
 
     def _log_prob_comp(self, params: torch.Tensor, z: torch.Tensor):
-        # per-component log-densities, (..., n_dist). params are padded with singletons (extras =
-        # z's trailing axes beyond the param batch) so they broadcast against z.unsqueeze(-1).
+        # (..., n_dist); params get singletons for z's trailing axes beyond the param batch
         log_weights, conc, rate = self._unpack_params(params)
         n_extras = max(0, z.ndim - (log_weights.ndim - 1))
         target = (*log_weights.shape[:-1], *([1] * n_extras), log_weights.shape[-1])
@@ -136,11 +119,9 @@ class GammaMixture(Module):
         return torch.logsumexp(self._log_prob_comp(params, z), dim=-1).clamp(min=self._log_tiny)
 
     def log_prob_components(self, params: torch.Tensor, z: torch.Tensor):
-        """Additive terms of log_prob: (..., n_dist). logsumexp over the last axis == log_prob,
-        including its log(tiny) floor -- without it the two disagree in the far tail."""
+        """Additive terms of log_prob: (..., n_dist), logsumexp over the last axis == log_prob."""
         comp = self._log_prob_comp(params, z)
-        # lift the whole set by the deficit so the floor is reproduced additively, not by clipping one
-        # component: logsumexp(comp + d) == logsumexp(comp) + d
+        # lift the whole set so log_prob's floor is reproduced additively, not by clipping a term
         total = torch.logsumexp(comp, dim=-1, keepdim=True)
         return comp + (total.clamp(min=self._log_tiny) - total)
 
@@ -152,8 +133,7 @@ class GammaMixture(Module):
         return z.clamp(min=self.z_min)
 
     def sample(self, params: torch.Tensor, nsamples: int):
-        z = self._sample(*self._unpack_params(params), nsamples)
-        return z.to(dtype=params.dtype, device=params.device)
+        return self._sample(*self._unpack_params(params), nsamples)
 
     # the _-prefixed moments take EXPLICIT component tables, so parked/signed_particle can pass
     # SIGNED weights (the moment is linear in them, and _unpack_params can never produce those)
@@ -173,86 +153,61 @@ class GammaMixture(Module):
         weights: torch.Tensor,
         conc: torch.Tensor,
         rate: torch.Tensor,
-        num_quad: int | None = None,
-        extra_dims: int = 0,
         use_hermgauss=False,
     ):
-        """E[g] over the mixture by Gauss quadrature. extra_dims>0 inserts that many singleton axes
-        between the batch axis and n_dist so g_func can broadcast over an external arg-grid of that
-        rank (one moment per phase-space point); the output carries those axes. use_hermgauss
-        (bool | per-batch-row bool Tensor) selects the rule."""
-        num_quad = self.num_quad if num_quad is None else num_quad
-
-        shape = (*weights.shape[:-1], *([1] * extra_dims), weights.shape[-1], 1)
-        weights = weights.reshape(shape)  # broadcasts against (num_quad,) nodes
+        """E[g] over the mixture by Gauss quadrature; use_hermgauss is a bool or a per-batch-row
+        bool Tensor selecting the rule."""
+        shape = (*weights.shape, 1)  # broadcasts against (num_quad,) nodes
+        weights = weights.reshape(shape)
         conc = conc.reshape(shape)
         rate = rate.reshape(shape)
 
         def _quad(uh: bool):
             lg_nodes, lg_weights = get_nodes_weights(
-                num_quad, dtype=rate.dtype, device=rate.device, use_hermgauss=uh
+                self.num_quad, dtype=rate.dtype, device=rate.device, use_hermgauss=uh
             )
             arg = lg_nodes / rate
+            # flattened so a caller's (B, 1) mass_T still broadcasts against the node grid
             g_val = g_func(arg.flatten(start_dim=-2))
             g_val = g_val.reshape(*g_val.shape[:-1], *arg.shape[-2:])
-            # Both rules integrate INT e^{-zeta} f dzeta ~ sum w f (same convention), so the Gamma base
-            # kernel zeta^{conc-1} is identical -- the hermite nodes only differ in WHERE they sit
-            # (chosen so a sqrt(zeta) integrand factor is resolved spectrally; a massive species' y-map
-            # supplies it, a massless one does not -> quadrature.resolve_use_hermgauss).
-            # conc >= 1 by construction, so lgamma needs no guard; only the node can reach 0
+            # both rules integrate INT e^{-zeta} f dzeta ~ sum w f, so the zeta^(conc-1) kernel is
+            # identical; hermite nodes only sit where a sqrt(zeta) factor resolves spectrally
             log_kernel = (conc - 1) * lg_nodes.clamp(min=self.tiny).log() - torch.lgamma(conc)
             term = weights * log_kernel.clamp(max=self._exp_max).exp() * g_val
             return (lg_weights * term).sum([-1, -2])
 
-        # A bool tensor is a per-batch-element rule (different particle masses in one batch): compute
-        # both and select. torch.where keeps it vmap/grad-safe (no data-dependent control flow); the
-        # doubled cost is g_func over the whole node grid.
+        # a bool tensor is a per-batch-element rule (mixed particle masses): compute both and
+        # select; torch.where keeps it vmap/grad-safe, at the cost of g_func over the whole grid
         if torch.is_tensor(use_hermgauss):
-            # trailing singletons align the batch-axis mask against the (batch..., *extra) moment;
-            # a tuple arg keeps reshape valid for a 0-dim (vmap-traced, uniform-mass) mask too.
             assert use_hermgauss.ndim <= 1, (
                 f"the adaptive-rule mask must be per batch row, got shape "
                 f"{tuple(use_hermgauss.shape)}: anything wider silently adds an axis to the moment"
             )
-            mask = use_hermgauss.to(torch.bool).reshape(
-                tuple(use_hermgauss.shape) + (1,) * extra_dims
-            )
-            return torch.where(mask, _quad(True), _quad(False))
+            return torch.where(use_hermgauss.to(torch.bool), _quad(True), _quad(False))
         return _quad(bool(use_hermgauss))
 
-    def general_moment(
-        self,
-        params: torch.Tensor,
-        g_func: callable,
-        num_quad=None,
-        extra_dims: int = 0,
-        use_hermgauss=False,
-    ):
+    def general_moment(self, params: torch.Tensor, g_func: callable, use_hermgauss=False):
         log_weights, conc, rate = self._unpack_params(params)
-        return self._general_moment(
-            g_func, log_weights.exp(), conc, rate, num_quad, extra_dims, use_hermgauss=use_hermgauss
-        )
+        return self._general_moment(g_func, log_weights.exp(), conc, rate, use_hermgauss)
 
 
 def z_to_unit(z: torch.Tensor, b: torch.Tensor):
-    # z=(E-m)/T>=0 -> unit cube: u = 1-exp(-b*z), the MadNIS flow's base transform. b is the
-    # per-control-point scale prepare() fits (1/E[z]); b=1 is the state-free reference map. u is
-    # clamped open for the RQ-spline, the log-det deliberately is NOT so it stays finite there.
+    # z=(E-m)/T>=0 -> unit cube, the MadNIS flow's base transform; b is the per-control-point scale
+    # prepare() fits. u is clamped open for the RQ-spline, the log-det deliberately is NOT.
     eps = torch.finfo(z.dtype).eps
     bz = b * z
     return (-torch.expm1(-bz)).clamp(min=eps, max=1 - eps), b.log() - bz
 
 
 def z_from_unit(u: torch.Tensor, b: torch.Tensor):
-    # inverse of z_to_unit
     eps = torch.finfo(u.dtype).eps
     bz = -torch.log1p(-u.clamp(min=eps, max=1 - eps))
     return bz / b, bz - b.log()
 
 
 class RelativeKineticEnergyGenerator(Module):
-    """Stateless kinematic transform (y <-> relative kinetic energy) wrapping a GammaMixture.
-    mass_T = m/T is passed explicitly by the caller."""
+    """Stateless y <-> relative-kinetic-energy transform wrapping a GammaMixture; mass_T = m/T is
+    passed explicitly by the caller."""
 
     def __init__(self, generator: GammaMixture, temperature: float):
         super().__init__()
@@ -286,46 +241,35 @@ class RelativeKineticEnergyGenerator(Module):
         return self.generator.log_prob_components(params, kin_T) + log_jac.unsqueeze(-1)
 
     def general_moment(
-        self,
-        params: torch.Tensor,
-        g_func_y: callable,
-        mass_T: torch.Tensor,
-        num_quad=None,
-        extra_dims=0,
-        use_hermgauss=None,
+        self, params: torch.Tensor, g_func_y: callable, mass_T: torch.Tensor, use_hermgauss=None
     ):
         # use_hermgauss=None resolves the "adaptive" policy here, since only the kinematic wrapper
-        # knows the mass (mass/T sets whether the momentum distribution is exponential -> laguerre or
-        # Gaussian -> hermite). The resolve syncs on "adaptive" and the answer only moves with mass_T,
-        # so the particle hoists it to once per prepare() and passes it in.
-        # TRAP: the mask must be per BATCH ROW -- production passes mass_T as (B, 1), and a (B, 1) mask
-        # broadcasts general_moment's torch.where against a (B, *extra) moment one axis too far left.
+        # knows the mass. The resolve syncs, so the particle hoists it to once per prepare().
+        # TRAP: the mask must be per BATCH ROW -- production passes mass_T as (B, 1), and a (B, 1)
+        # mask broadcasts general_moment's torch.where one axis too far left.
         if use_hermgauss is None:
             mT_rows = mass_T.reshape(-1) if torch.is_tensor(mass_T) and mass_T.ndim > 1 else mass_T
             use_hermgauss = resolve_use_hermgauss(
                 self.generator.quadrature, mass_T=mT_rows, mT_crit=self.generator.mT_crit
             )
 
-        if mass_T.ndim:  # align against kin_T's extra_dims arg-grid axes
-            mass_T = mass_T.reshape(mass_T.shape[0], *([1] * extra_dims), 1)
+        if mass_T.ndim:  # align against the flattened (component, node) grid
+            mass_T = mass_T.reshape(-1, 1)
 
         def g_func_kin_T(kin_T):
             return g_func_y(self._y_from_kin_T(kin_T, mass_T))
 
-        return self.generator.general_moment(
-            params, g_func_kin_T, num_quad, extra_dims=extra_dims, use_hermgauss=use_hermgauss
-        )
+        return self.generator.general_moment(params, g_func_kin_T, use_hermgauss)
 
     def sample(self, params: torch.Tensor, mass_T: torch.Tensor, nsamples: int):
         kin_T = self.generator.sample(params, nsamples)
         return self._y_from_kin_T(kin_T, self._align_mass_T(mass_T, kin_T))
 
     def tilt_energy(self, params: torch.Tensor, mass_T: torch.Tensor, power: int = 1):
-        """Expanded mixture tables for the E^power reweighting, E = m_eff + T*z affine in z=kin_T.
-        With E^power = sum_k a_k*z^k (a_k>=0), E^power*mixture is exactly a (power+1)*n_dist mixture:
-        component (c_d+k, r_d) with weight pi_d*a_k*(Gamma(c_d+k)/Gamma(c_d))/r_d^k. power=1 gives the
-        y^2*f outer measure (q' propto E*q), power=2 the matched sampler for a y^2*E*f measure.
-        Returns (log_weights normalized, conc, rate, log_norm = log<E^power>)."""
+        """Expanded mixture tables for the E^power reweighting: with E = m_eff + T*z affine in
+        z=kin_T, E^power*mixture is exactly a (power+1)*n_dist mixture. power=1 gives the y^2*f
+        outer measure, power=2 the sampler matched to a y^2*E*f measure. Returns (normalized
+        log_weights, conc, rate, log_norm = log<E^power>)."""
         m_eff = mass_T * self.temperature
         if isinstance(m_eff, torch.Tensor) and m_eff.ndim:  # (B,) -> (B, 1) to broadcast on n_dist
             m_eff = m_eff.reshape(m_eff.shape[0], 1)
@@ -337,12 +281,12 @@ class RelativeKineticEnergyGenerator(Module):
         else:
             raise ValueError(f"tilt_energy supports power in {{1, 2}}, got {power!r}")
 
-        log_weights, conc, rate = self.generator._unpack_params(params)  # same clamps as everywhere
+        log_weights, conc, rate = self.generator._unpack_params(params)
         log_rate, lgamma_c = rate.log(), torch.lgamma(conc)
         logw_parts, conc_parts = [], []
         for k, a_k in enumerate(coeffs):
             a_k = torch.as_tensor(a_k, dtype=rate.dtype, device=rate.device)
-            # log(a_k)=-inf when a_k=0 (massless m_eff) -> that branch gets weight 0, correct
+            # log(a_k)=-inf for a massless m_eff -> that branch gets weight 0, correct
             logw_parts.append(
                 log_weights + a_k.log() + (torch.lgamma(conc + k) - lgamma_c) - k * log_rate
             )
@@ -354,8 +298,8 @@ class RelativeKineticEnergyGenerator(Module):
         return logw - log_norm, conc, rate, log_norm.squeeze(-1)
 
     def square_moment(self, params: torch.Tensor, mass_T: torch.Tensor):
-        """E[y^2] from the z-space mixture, via y^2 = T^2*z*(z + 2*mass_T). Boson convention: the
-        caller supplies the Pauli correction for a fermion."""
+        """E[y^2] via y^2 = T^2*z*(z + 2*mass_T); boson convention, a fermion's Pauli correction is
+        the caller's."""
         m1 = self.generator.power_moment(params, 1)
         m2 = self.generator.power_moment(params, 2)
         return self.temperature**2 * (m2 + 2 * self._align_mass_T(mass_T, m1) * m1)

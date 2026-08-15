@@ -62,20 +62,6 @@ def test_direct_params_trains_eta_via_corr():
     assert particle.net.generator_params.shape == (3 * n_dist,)
 
 
-def test_accumulate_batchsize_and_jump_guard_removed():
-    """accumulate_batchsize (redundant with batchsize) and the jump_guard block are both removed:
-    neither key survives in any composed config."""
-    base = _compose("phi4_1_base")
-    assert "accumulate_batchsize" not in base.training
-    assert "pool" not in base.training
-    assert "jump_guard" not in base.evolution
-
-    best = _compose("best_2to2")
-    assert "accumulate_batchsize" not in best.training
-    assert best.training.batchsize == 2000
-    assert "jump_guard" not in best.evolution
-
-
 def test_inner_mc_allocation_is_one_bool():
     """The per-process inner-MC split is a single bool: the old `collision.allocation` section
     (mode/floor/halflife) is gone, so a stale override of it fails to compose instead of silently

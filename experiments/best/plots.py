@@ -14,8 +14,7 @@ from scipy.optimize import brentq, fsolve
 from beans.bessel import bessel_z2k2, bessel_zk1
 from beans.logger import LOGGER
 from experiments.distribution_plots import plot_three_panel
-from experiments.plots import plot_training_metric
-from experiments.utils import stepping_refs
+from experiments.plots import plot_common
 from experiments.xdependence_plots import plot_xdependence
 
 _N_DIST = 100  # Bose k-series terms (matches beans.particle.EquilibriumParticle default)
@@ -121,56 +120,19 @@ def _lam_label(lam):
 
 
 def plotter(cfg, plot_path, plot_dict):
-    if cfg.train and plot_dict.get("train_loss"):
-        _plot_pretraining(plot_path, plot_dict)
-        if len(_couplings(plot_dict)) > 1:
-            _plot_boundary_by_coupling(cfg, plot_path, plot_dict)
-    if plot_dict.get("telemetry") is not None:
-        _plot_stepping(cfg, plot_path, plot_dict)
+    plot_common(cfg, plot_path, plot_dict, metric_label="Pretrain loss (L2 to sigmoid IC)")
+    if cfg.train and plot_dict.get("train_loss") and len(_couplings(plot_dict)) > 1:
+        _plot_boundary_by_coupling(cfg, plot_path, plot_dict)
     if len(_couplings(plot_dict)) > 1 and plot_dict.get("march_n_lam"):
         _plot_coupling(cfg, plot_path, plot_dict)
     if cfg.evaluation.plot_results and plot_dict.get("setpoints"):
         be_fit, be_label = _be_fit(cfg, plot_dict)
         _plot_results(cfg, plot_path, plot_dict, be_fit, be_label)
         _plot_distributions(cfg, plot_path, plot_dict, be_fit, be_label)
-    if plot_dict.get("eval_t"):
+    if plot_dict.get("eval_x"):
         _plot_xdependence(cfg, plot_path, plot_dict)
     if plot_dict.get("collision_data"):
         _plot_collision(plot_path, plot_dict)
-
-
-# --- pretraining: sigmoid-IC fit + natgrad diagnostics (same layout as phi4) ------------------------
-
-
-def _plot_pretraining(plot_path, plot_dict):
-    from matplotlib.backends.backend_pdf import PdfPages
-
-    with PdfPages(f"{plot_path}/pretraining.pdf") as file:
-        plot_training_metric(
-            file=file,
-            metrics=[plot_dict["train_loss"], plot_dict["val_loss"]],
-            xs=[None, plot_dict["val_step"]],
-            metric_label="Pretrain loss (L2 to sigmoid IC)",
-            labels=["train", "val"],
-            rightmetric=plot_dict["train_lr"],
-            rightlabel="Learning rate",
-            logy=True,
-        )
-        for key, vals in plot_dict.get("train_metrics", {}).items():
-            if len(vals):
-                plot_training_metric(file=file, metrics=[vals], metric_label=key, labels=[key])
-
-
-# --- stepping: per-ODE-step diagnostics (shared Telemetry.plot; also persists telemetry.npz) ----
-
-
-def _plot_stepping(cfg, plot_path, plot_dict):
-    from matplotlib.backends.backend_pdf import PdfPages
-
-    tel = plot_dict["telemetry"]
-    tel.save_npz(f"{plot_path}/telemetry.npz")
-    with PdfPages(f"{plot_path}/stepping.pdf") as file:
-        tel.plot(file, refs=stepping_refs(cfg))
 
 
 # --- results: the paper's Fig 3/4 pages over the paper's [0, t_max] window --------------------------
@@ -387,7 +349,7 @@ _XDEP_ORDER = [
 def _plot_xdependence(cfg, plot_path, plot_dict):
     from matplotlib.backends.backend_pdf import PdfPages
 
-    t = plot_dict.get("eval_t")
+    t = plot_dict.get("eval_x")
     xd = plot_dict.get("xdependence")
     if not t or not xd:
         return
@@ -443,7 +405,7 @@ def _plot_coupling(cfg, plot_path, plot_dict):
     from matplotlib.backends.backend_pdf import PdfPages
 
     lams = _couplings(plot_dict)
-    t = np.asarray(plot_dict.get("march_t") or [], dtype=float)
+    t = np.asarray(plot_dict.get("march_logx") or [], dtype=float)
     if len(lams) < 2 or t.size == 0:
         return
     number_changing = bool(plot_dict.get("number_changing"))

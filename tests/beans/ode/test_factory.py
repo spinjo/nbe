@@ -1,8 +1,16 @@
-"""make_scheme / make_controller wiring from cfg.evolution (the integrator + step-control selection)."""
+"""make_scheme / make_controller / build_stepper wiring from cfg (integrator, step control, pins)."""
+
+import inspect
+from pathlib import Path
+from unittest import mock
 
 import pytest
+from hydra import compose, initialize_config_dir
+from hydra.core.global_hydra import GlobalHydra
 from omegaconf import OmegaConf
 
+from beans.natgrad import NaturalGradientOptimizer
+from beans.natgrad.pins import Pins
 from beans.ode import (
     BDF2,
     CrankNicolson,
@@ -10,7 +18,10 @@ from beans.ode import (
     ImplicitEuler,
     PIController,
 )
+from experiments import utils
 from experiments.utils import make_controller, make_scheme
+
+CONFIG_DIR = str(Path(__file__).resolve().parents[3] / "config")
 
 
 def _cfg(integrator, step_control="fixed"):
@@ -60,3 +71,32 @@ def test_pi_needs_embedded_error():
 
 def test_fixed_controller_for_implicit():
     assert isinstance(make_controller(_cfg("implicit_euler", "fixed"), ImplicitEuler()), FixedStep)
+
+
+def test_build_stepper_wires_every_pin_knob():
+    """Every training.pin_* key must reach Pins. A knob the config declares but build_stepper drops
+    is a silent no-op -- it keeps Pins' own default, so nothing fails and the override does nothing
+    (pin_cfl was exactly that). Composes the real config so a new knob is caught on either side."""
+    GlobalHydra.instance().clear()
+    with initialize_config_dir(config_dir=CONFIG_DIR, version_base=None):
+        cfg = compose(config_name="phi4_1")
+
+    captured = {}
+
+    def _stub(*args, **kwargs):
+        captured.update(kwargs)
+
+    optimizer = NaturalGradientOptimizer.__new__(NaturalGradientOptimizer)  # isinstance gate only
+    with mock.patch.object(utils, "ODEStepper", _stub):
+        utils.build_stepper(cfg, [], None, optimizer, None, condition0=None, telemetry=None)
+
+    pins = captured["pins"]
+    # on_exit is the one pin knob under picard: it is Picard-EXIT policy, not a solve knob
+    assert pins["on_exit"] == cfg.picard.pin_on_exit
+    assert set(pins) - {"on_exit"} == {
+        k[len("pin_") :] for k in cfg.training if k.startswith("pin_")
+    }
+    for name, value in pins.items():
+        if name != "on_exit":
+            assert value == cfg.training[f"pin_{name}"], f"pin_{name} wired to the wrong value"
+    assert set(pins) <= set(inspect.signature(Pins.__init__).parameters)

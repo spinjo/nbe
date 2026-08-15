@@ -49,6 +49,36 @@ def git_sha():
         return "unknown"
 
 
+SPECIES_KEYS = ("is_boson", "mass", "mass0", "dofs", "temperature")
+
+
+def apply_species_spec(module_cfg, spec, **overrides):
+    """Copy the physical species keys a model spec declares onto a particle module node, before
+    init_particles instantiates it. `overrides` replace individual entries (phi4_n draws its own
+    per-species temperature)."""
+    values = {key: spec[key] for key in SPECIES_KEYS if key in spec}
+    values.update(overrides)
+    for key, value in values.items():
+        module_cfg[key] = value
+    return module_cfg
+
+
+def run_meta(cfg, source, *, device, wall_s):
+    """Provenance every beans-produced npz carries: which tree, which run, which arithmetic (see
+    paper/README.md). The physics keys are the caller's."""
+    return dict(
+        source=source,
+        beans_git_sha=git_sha(),
+        exp_name=cfg.exp_name,
+        run_name=Path(cfg.run_dir).name,
+        run_idx=cfg.run_idx,
+        seed=cfg.seed,
+        dtype=str(torch.get_default_dtype()).removeprefix("torch."),
+        device=str(device),
+        wall_s=round(wall_s, 1),
+    )
+
+
 def make_scheme(cfg):
     """Integrator scheme from cfg.evolution.integrator (shared by the marching experiments).
 
@@ -153,6 +183,7 @@ def build_stepper(
             eta_plateau=cfg.picard.eta_plateau,
             plateau_patience=cfg.picard.plateau_patience,
             inner_tol=cfg.picard.inner_tol,
+            res_acc=cfg.picard.res_acc,
             conv_patience=cfg.picard.conv_patience,
             div_factor=cfg.picard.div_factor,
             div_fres=cfg.picard.div_fres,
@@ -171,12 +202,12 @@ def build_stepper(
             energy=cfg.training.pin_energy,
             iters=cfg.training.pin_iters,
             tol=cfg.training.pin_tol,
+            cfl=cfg.training.pin_cfl,
             rcond=cfg.training.pin_rcond,
             on_exit=cfg.picard.pin_on_exit,
         ),
         condition_prior=condition_prior,
         stratified=cfg.training.stratified,
-        outer_crn=cfg.training.outer_crn,
         tol=tol,
         cfl_guard=ev.cfl_guard,
         telemetry=telemetry,

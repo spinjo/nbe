@@ -22,7 +22,6 @@ TRAIN_CFG = dict(
     lr=1e-3,
     train_fraction=0.25,
     init_seed=None,
-    march_updates=True,
 )
 
 
@@ -114,30 +113,6 @@ def test_no_stash_when_training_is_disabled():
     assert proc.madnis.stash is None
 
 
-def test_march_updates_false_freezes_the_flow_in_march():
-    """training.march_updates=false: the stepper's during_march call drops the stash without
-    touching the flow (frozen after pretrain); the pretrain-style call still trains."""
-    torch.set_default_dtype(torch.float64)
-    p = _learned_particle(mass=1.0, is_boson=True)
-    train_cfg = OmegaConf.merge(TRAIN_CFG, {"lr": 1e-3, "march_updates": False})
-    cfg = OmegaConf.merge(MADNIS_CFG, {"loss": "variance", "training": train_cfg})
-    bath = _MadnisMockBath([p], (0, 0), (0, 0, 0), madnis=cfg)
-    p.prepare(torch.zeros(6, 0))
-    bath.madnis.build(torch.device("cpu"))
-    proc = bath.process_list[0]
-    y1, _ = p.sample(1)
-    proc.collision_contribution(32, y1=y1, breakdown=False)
-    assert proc.madnis.stash is not None
-    theta0 = {k: t.clone() for k, t in proc.madnis.flow_fwd.global_params.items()}
-    assert bath.madnis.training_step(during_march=True) == {}
-    assert proc.madnis.stash is None
-    for k, t in proc.madnis.flow_fwd.global_params.items():
-        torch.testing.assert_close(t, theta0[k], rtol=0, atol=0)
-    proc.collision_contribution(32, y1=y1, breakdown=False)
-    diags = bath.madnis.training_step()  # the pretrain call carries no during_march
-    assert diags and all(d is not None for d in diags.values())
-
-
 def test_training_enabled_does_not_change_this_calls_integrand():
     """Enabling the trainer only records a stash for the NEXT external step -- it must not perturb the
     current collision_contribution call's result (same seed => byte-identical integrand)."""
@@ -196,7 +171,8 @@ def test_step_diagnostics_report_the_pool_ess():
     proc = _flow_proc(loss="variance")
     diag = proc.madnis.trainer.step(_stash(proc, 16, seed=17, pool_ess=0.37))
     assert diag["ess"] == 0.37
-    assert set(diag) == set(FlowTrainer._DIAG_KEYS)
+    # the keys stepper.py records under madnis_*
+    assert set(diag) == {"loss_pre", "loss_post", "gnorm", "ess"}
 
 
 def test_det_fwd_inv_roundtrip_survives_a_training_update():

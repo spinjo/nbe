@@ -83,7 +83,8 @@ def test_step_line_omits_absent_fields():
     line2 = tel.step_line("t=0")
     assert "err=" not in line2
     assert "fres=" not in line2
-    assert "e/e0=nan" in line2  # the always-on fields fall back to nan instead of raising
+    assert "n/n0=1.00000" in line2
+    assert "e/e0" not in line2  # a species-less march (neff's EM-only run) records neither
 
 
 def test_step_line_renders_ess_as_a_batch_percentage():

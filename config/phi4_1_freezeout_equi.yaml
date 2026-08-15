@@ -1,7 +1,6 @@
-# Massive (mass=1) phi4 boson freeze-out marched as a trainable equilibrium (T, mu) particle.
+# Massive (mass=1) phi4 boson freeze-out marched as a trainable equilibrium (T, mu) particle: the
+# freeze-out deltas of phi4_1_freezeout re-applied on top of phi4_1_equi.
 #   venv/bin/python run.py --config-name=phi4_1_freezeout_equi seed=0
-# Inherits phi4_1_equi and re-applies the freeze-out deltas (mirrors phi4_1_freezeout on the
-# learned-mixture phi4_1). Pins ON (inherited): the number pin keeps n conserved as the collision drives it.
 defaults:
  - phi4_1_equi
  - _self_
@@ -11,17 +10,13 @@ exp_name: phi4_1_freezeout_equi
 model:
  mass: 1.0
 
-# The freeze-out boundary condition is the hard part: at 150 iterations the gate walks 24.7% -> 0.26%
-# -> 0.96% over its three attempts and FAILS, reproducibly and bit-for-bit. The same raise that fixed
-# phi4_1_freezeout (150 -> 1500 reaches n/n_eq=1.0000 on the first attempt) applies here; the budget is
-# headroom for a slow basin, not a per-run cost. validate_interval MUST stay below iterations: at 200 it
-# validated only at step 0, so the three failed attempts left no loss trace to diagnose from.
+# The freeze-out boundary condition is the hard part: the shared pretrain budget fails the gate
+# reproducibly, and the same raise that fixed phi4_1_freezeout applies here.
 training:
  iterations: 1500
  validate_interval: 100
  es_patience: 10000
  es_min_delta: 0.0
- pretrain_batchsize: 200
  batchsize: 600
 
 evolution:

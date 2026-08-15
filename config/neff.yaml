@@ -1,17 +1,24 @@
+# N_eff base: the neff physics plus its march overrides (softer dlogx_max, more holds, an
+# err_floor). Shared stepper / Picard / collision / pretrain defaults live in march.yaml.
+defaults:
+ - learnedparticle@particle0        # nu_e template
+ - learnedparticle@particle1        # nu_x template
+ - equiparticle@electron_particle   # the electron equilibrium node (instantiated, not trained)
+ - march
+ - default
+ - _self_
+
 exp_type: neff
 exp_name: neff_debug
-
-# Shared stepper/Picard/collision/telemetry/pretrain defaults live in march.yaml; this file keeps the
-# neff physics + its march overrides (softer dlogx_max, more holds, a control-signal err_floor).
 
 model:
  neutrino:                  # nu_e: CC+NC coupling (bath idx 1). dofs=2 (nu_e + nu-bar_e)
   is_boson: false
   mass: 0.0
   mass0: ${model.me}
-  dofs: 2                    # f is per-dof; dofs only enters density conversions (Hubble/rho_nu/coupling)
+  dofs: 2                   # f is per-dof; dofs only enters density conversions
   temperature: 1.0
- neutrino_x:                # nu_x = nu_mu + nu_tau: NC-only coupling (bath idx 2). dofs=4 (2 flavors x nu/nu-bar)
+ neutrino_x:                # nu_x = nu_mu + nu_tau: NC-only (bath idx 2). dofs=4
   is_boson: false
   mass: 0.0
   mass0: ${model.me}
@@ -32,26 +39,22 @@ model:
  background:                # EM sector energy-balance solve
   coupling: false           # include the nu->EM energy flux Q in the T_EM source (Run C)
   em_only: false            # Run A: march T_EM alone (electron + photon), no neutrino
-  qed_order: 0              # finite-T QED EoS corrections: 0=off, 2=O(e^2), 3=O(e^2)+O(e^3).
-                            # 0 reproduces the ideal-gas EM sector (every archived benchmark is no-QED)
-  qed_num_quad_2d: 32       # nodes per axis for the 2D log-kernel L_e integrals -- the cost driver
-                            # (an N x N field per (T,m) eval). Measured rel. error of the full order-3
-                            # EoS: N=16 2e-5, N=24 9e-7, N=32 2e-8, N=64 8e-11; the correction is ~1e-3
-                            # of rho_EM and moves N_eff by ~1e-2, so N=32 is ~1e6 inside what N_eff needs
+  qed_order: 0              # finite-T QED EoS corrections: 0=off, 2=O(e^2), 3=O(e^2)+O(e^3). 0
+                            # reproduces the ideal-gas EM sector every archived benchmark used
+  qed_num_quad_2d: 32       # nodes per axis for the 2D log-kernel L_e integrals -- the cost driver,
+                            # an N x N field per (T, m) eval. 32 is far inside what N_eff needs
  me: 0.51099895             # electron mass (also mass0, the x-clock reference scale)
  GF: 1.1663787e-11          # Fermi constant
- sin2w: 0.23871             # weak mixing angle, zero-momentum MSbar value (Bennett 2012.02726 Table 1;
-                            # gL=0.727, gLtilde=-0.273, gR=0.233); NC couplings scale with this
+ sin2w: 0.23871             # weak mixing angle, zero-momentum MSbar (Bennett 2012.02726 Table 1);
+                            # the NC couplings scale with this
  mP: 1.22089e22             # Planck mass
  processes: self
  neutrino_fd: false         # march the neutrinos as trainable Fermi-Diracs (the literature's
-                            # momentum-averaged ansatz) instead of LearnedParticle. Declared here, not
-                            # only in neff_runC_fd.yaml, so every neff-family config can set it from
-                            # the CLI -- hydra's struct mode rejects an override of an absent key.
- neutrino_fd_mu: true       # give the FD arm a chemical potential as well as a temperature. True is
-                            # the RICHER ansatz (it matches n and condition separately, and the SM arm runs
-                            # at n/n_eq = 1.006, so mu carries real weight); false is the one-parameter
-                            # T-only form. Ignored unless neutrino_fd.
+                            # momentum-averaged ansatz) instead of LearnedParticle. Declared here so
+                            # every neff-family config can set it from the CLI
+ neutrino_fd_mu: true       # give the FD arm a chemical potential as well as a
+                            # temperature -- the RICHER ansatz, matching n and condition
+                            # separately. Ignored unless neutrino_fd
 
 electron_particle:
  num_quad: 32               # EM source-moment quadrature (separate from the collision MC)
@@ -64,57 +67,45 @@ bath:
  mP: ${model.mP}
  mass0: ${model.me}
  processes: ${model.processes}
- em_coupling: ${model.background.coupling}   # include Q = sum_j drho_nu/dlogx in the T_EM source (Run C)
+ em_coupling: ${model.background.coupling}   # include Q = sum_j drho_nu/dlogx in the T_EM source
 
 evolution:
- logx_min: -2.0           # march start
- logx_max: 0.0            # march end
- dlogx: 0.2               # the shared default is the phi4 ceiling; this ceiling admits a larger start
- dlogx_max: 0.5           # a larger ceiling than the shared default (neff_runC/neff_mixing raise it
-                          # further to 1.5; neff_emonly runs fixed, so this binds nowhere in production)
+ logx_min: -2.0            # march start
+ logx_max: 0.0             # march end
+ dlogx: 0.2                # the shared default is the phi4 ceiling; this one admits a larger start
+ dlogx_max: 0.5            # a larger ceiling than the shared default; runC/mixing raise it further
  max_holds: 25
  pi:
-  err_floor: 1e-3          # floor the control signal: kills frozen-tail dt whiplash on sub-tol noise
+  err_floor: 1e-3          # floor the control signal: kills frozen-tail dt whiplash on MC noise
 
 collision:
- nsamples: 3000            # TOTAL over the three processes=self carriers (self, cross, fcann), i.e. 1000
-                           # each at the uniform split. A child with a different `processes` set has a
-                           # different count and overrides this (neff_runC: all=5, neff_mixing: 4).
+ nsamples: 3000            # TOTAL over the three processes=self carriers (self, cross,
+                           # fcann), i.e. 1000 each at the even split. A child with
+                           # another `processes` overrides it
 
 em_closure:
- enabled: false         # debug: accumulate the W/Q energy-balance closure integrals (Runs B/C)
+ enabled: false            # debug: accumulate the W/Q energy-balance closure integrals (Runs B/C)
 
 particles:
  _target_: torch.nn.ModuleList
  modules:
-  - ${particle0}           # nu_e  (trained/marched species, CC+NC)
-  - ${particle1}           # nu_x  (trained/marched species, NC only)
+  - ${particle0}           # nu_e (trained/marched species, CC+NC)
+  - ${particle1}           # nu_x (trained/marched species, NC only)
 
 evaluation:
  grid_size: 1000
  nsamples: 6000           # likewise TOTAL over the three processes=self carriers (2000 each)
- num_masses: 1            # control points of a CONDITIONAL march (neff_iia with model.bsm.log_mass_width
-                          # > 0): the m_phi grid the endpoint curves are reported on and the pretrain
-                          # gate takes its worst point over. Keep it odd so the grids contain the
-                          # reference mass. Ignored by every unconditional run (one control point).
- num_r: 1                 # r-axis eval points of a 2-D conditional march (neff_iia with
-                          # model.bsm.r_bounds set): the eval/gate grid is the num_masses x num_r
-                          # product, with the r grid INCLUDING the bounds (the fixed-r anchor arms
-                          # sit at them). Ignored without the r axis.
- gate_points: null        # per-axis control points the PRETRAIN GATE walks (it loops in Python, so it
-                          # cannot follow a 1000-point scan grid). null -> the gate uses the eval grid,
-                          # which is what every campaign before the (m_phi, r) scan did.
+ num_masses: 1            # control points of a CONDITIONAL march (neff_iia with
+                          # log_mass_width > 0): the m_phi grid the endpoints are reported on
+                          # and the pretrain gate takes its worst point over. Keep it odd so
+                          # the grids contain the reference mass
+ num_r: 1                 # r-axis eval points of a 2-D conditional march (neff_iia with r_bounds):
+                          # the grid is the num_masses x num_r product, r INCLUDING the bounds
+ gate_points: null        # per-axis control points the PRETRAIN GATE walks (it loops in Python, so
+                          # it cannot follow a 1000-point scan grid); null -> the eval grid
  x_points: null           # evaluate() walk x's; null -> the committed trajectory x's
  march_npz_dir: null      # dir (relative to base_dir) for the paper npz export of the march curves
-                          # (x, T_EM/T0, N_eff, per-species rho_nu -> paper/neff_evolution.py); null = skip
+                          # (x, T_EM/T0, N_eff, per-species rho_nu); null = skip
  march_npz_name: neff_evolution  # npz basename stem, no extension
  setpoints: null          # distribution/density-plot x's; null -> ~5 spanning the march
  setpoints_from_training: false  # use ALL committed x's instead (data-heavy)
-
-defaults:
- - learnedparticle@particle0        # nu_e template
- - learnedparticle@particle1        # nu_x template
- - equiparticle@electron_particle   # the electron equilibrium node (instantiated separately, not trained)
- - march
- - default
- - _self_
