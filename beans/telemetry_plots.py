@@ -3,75 +3,46 @@
 matplotlib is imported lazily inside each entry point so `import beans` stays light and
 headless-safe. Every page is ONE standalone plot of a single quantity, all the same size/layout
 (differing only in x/y axes and content). The page title is the plain "class" (MC variance, Time
-discretization, ...); a subtitle explains the y-quantity when not obvious.
+discretization, ...); a subtitle explains the y-quantity when not obvious. Signed quantities are
+drawn as log|y| split into a positive and a negative line rather than symlog through zero, and a
+curve with no finite data is skipped rather than emitting a blank page.
 """
 
 import math
 
 from .telemetry import REASONS
 
-# Signed quantities are drawn as log|y| split into a positive and a negative coloured line (rather
-# than symlog through zero). A curve with no finite data is skipped rather than emitting a blank page.
-
 _FIGSIZE = (7.0, 4.0)  # every page, so the pdf is a uniform list of plots
 _LW = 1.4
 
 
 def _xy(clock, vals):
-    # (xs, ys) dropping slots whose value is None or NaN, so a sparse curve still plots cleanly.
     # [] = never recorded; anything else is clock-aligned by end_step, so strict= catches a desync.
+    # None/NaN slots are dropped, so a sparse curve still plots cleanly.
     if not vals:
         return [], []
-    xs, ys = [], []
-    for x, v in zip(clock, vals, strict=True):
-        if v is None:
-            continue
-        try:
-            if math.isnan(float(v)):
-                continue
-        except (TypeError, ValueError):
-            continue
-        xs.append(x)
-        ys.append(float(v))
-    return xs, ys
+    pts = [
+        (x, float(v))
+        for x, v in zip(clock, vals, strict=True)
+        if v is not None and not math.isnan(v)
+    ]
+    return [p[0] for p in pts], [p[1] for p in pts]
 
 
 def _cumsum(clock, vals, skip=None):
-    # running sum of a per-step curve, skipping None/NaN holes (for the cumulative-drift meters).
-    # `skip` is an optional per-slot curve; truthy entries contribute nothing to the sum.
+    # running sum of a per-step curve for the cumulative-drift meters. `skip` is an optional
+    # per-slot curve; truthy entries contribute nothing to the sum.
     if not vals:
         return [], []
     drop = {i for i, h in enumerate(skip or ()) if h}
-    pairs = [(x, v) for i, (x, v) in enumerate(zip(clock, vals, strict=True)) if i not in drop]
-    xs, ys, tot = [], [], 0.0
-    for x, y in zip(*_xy([p[0] for p in pairs], [p[1] for p in pairs]), strict=True):
-        tot += y
+    xs, ys, total = [], [], 0.0
+    for i, (x, v) in enumerate(zip(clock, vals, strict=True)):
+        if i in drop or v is None or math.isnan(v):
+            continue
+        total += float(v)
         xs.append(x)
-        ys.append(tot)
+        ys.append(total)
     return xs, ys
-
-
-def _derived(tel, fn, *names):
-    """fn(v1, v2, ...) per slot over named step curves; None where an input is missing/NaN or fn is
-    undefined there. [] if any curve is absent."""
-    cols = [tel.get(n) for n in names]
-    if any(not c for c in cols):
-        return []
-    out = []
-    for row in zip(*cols, strict=True):
-        try:
-            vals = [float(v) for v in row]
-        except (TypeError, ValueError):
-            out.append(None)
-            continue
-        if any(math.isnan(v) for v in vals):
-            out.append(None)
-            continue
-        try:
-            out.append(fn(*vals))
-        except (ValueError, ZeroDivisionError):
-            out.append(None)
-    return out
 
 
 def _positive(xs, ys):
@@ -186,10 +157,9 @@ class _Pages:
         self.pdf.savefig(fig)
         self.plt.close(fig)
 
-    def scalar(self, name, *, ylabel, scale="linear", hlines=(), signed=False, vals=None):
-        # `vals` overrides tel.get(name), for a derived curve
+    def scalar(self, name, *, ylabel, scale="linear", hlines=(), signed=False):
         def draw(ax):
-            xs, ys = _xy(self.clock, self.tel.get(name) if vals is None else vals)
+            xs, ys = _xy(self.clock, self.tel.get(name))
             if signed:
                 drew = _draw_signed(ax, xs, ys)
             else:
@@ -228,7 +198,7 @@ class _Pages:
 
         return draw
 
-    def multi(self, series, *, ylabel, scale="linear", hlines=()):
+    def multi(self, series, *, ylabel, scale="linear"):
         # series = [(label, colour, vals)], vals None -> tel.get(label)
         def draw(ax):
             drew = False
@@ -239,7 +209,6 @@ class _Pages:
                 drew |= _draw(ax, xs, ys, color=col, label=lbl)
             if drew and scale == "log":
                 ax.set_yscale("log")
-            _hlines(ax, hlines)
             ax.set_ylabel(ylabel)
             return drew
 
@@ -249,7 +218,6 @@ class _Pages:
 def plot_stepping(tel, pdf, refs):
     """Render every stepping.pdf page, one section at a time (see the module docstring)."""
     import matplotlib.pyplot as plt
-    from matplotlib.colors import LogNorm, Normalize
 
     if not tel.clock:
         return
@@ -259,8 +227,7 @@ def plot_stepping(tel, pdf, refs):
     _flux_pages(pg)
     _time_pages(pg, refs)
     _fit_quality_pages(pg)
-    # x = Picard iteration, one polyline per step, coloured by clock
-    _picard_pages(tel, pdf, plt, LogNorm, Normalize)
+    _picard_pages(tel, pdf, plt)
     _invariant_drift_pages(pg)
     _pin_tracking_pages(pg)
     _stepper_health_pages(pg, refs)
@@ -360,15 +327,21 @@ def _flux_pages(pg):
     """The collision-flux estimator and its MC precision."""
     tel = pg.tel
     channels = (("n", "C0"), ("E", "C1"))
-    rel_se = {
-        c: _derived(tel, lambda f, se: se / abs(f), f"rate_{c}", f"rate_{c}_se")
-        for c, _ in channels
-    }
+
+    def rel_se(channel):
+        # se/|rate| per slot; None where either curve has a hole or the rate vanishes
+        rate, se = tel.get(f"rate_{channel}"), tel.get(f"rate_{channel}_se")
+        if not rate or not se:
+            return []
+        return [
+            (s / abs(f) if s is not None and f else None) for f, s in zip(rate, se, strict=True)
+        ]
+
     pg.page(
         "Flux",
         "relative MC precision of the collision flux, se/|rate| (the meter that responds to batchsize)",
         pg.multi(
-            [(f"rel_se_{c}", col, rel_se[c]) for c, col in channels],
+            [(f"rel_se_{c}", col, rel_se(c)) for c, col in channels],
             ylabel="se / |rate|",
             scale="log",
         ),
@@ -585,21 +558,18 @@ _PICARD_SPAGHETTI = [
     # recorded only when a collision flow is enabled
     ("madnis_loss_pre", "madnis flow loss before the step", True),
     ("madnis_loss_post", "madnis flow loss after the step", True),
-    ("madnis_loss_val", "madnis flow held-out loss after the step", True),
     # gd reports the raw grad norm and a constant Adam lr; natgrad the APPLIED update norm
     # (0 on rejection) and the backtracking scale in [0, 1] -- not comparable across modes
-    ("madnis_gnorm", "madnis flow gradient / applied-update norm (mode-dependent)", True),
-    ("madnis_step_scale", "madnis flow step scale (gd: lr; natgrad: backtracking)", False),
-    ("madnis_rank", "madnis flow retained rank", False),
-    ("madnis_diag_shift", "madnis LM diag_shift", True),
-    ("madnis_cap_frac", "madnis trust-region cap active fraction", False),
+    ("madnis_gnorm", "madnis flow gradient norm", True),
     ("madnis_ess", "madnis regression-weight ESS", False),
 ]
 
 
-def _picard_pages(tel, pdf, plt, LogNorm, Normalize):
+def _picard_pages(tel, pdf, plt):
     # One standalone page per Picard metric: a polyline per step over the Picard iterations,
     # coloured by the march clock (colorbar). x-axis is the iteration index, not the clock.
+    from matplotlib.colors import LogNorm, Normalize
+
     clock = tel.clock
     metrics = [(k, lab, logy) for k, lab, logy in _PICARD_SPAGHETTI if tel.get_picard(k)]
     if not metrics:

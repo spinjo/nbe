@@ -60,7 +60,7 @@ def _relax_noise(kappa, std, coef):
     # The TARGET's noise scale under the same rearrangement. A std is a norm, not a signed vector:
     # with A = (1 + coef*K)^-1 the target's variance is (A**2) @ std**2. Identical to _relax_solve
     # for a scalar (or diagonal, non-negative) kappa; a K with a rotational part would otherwise
-    # hand back NEGATIVE entries, which _error_norm folds into its tolerance band.
+    # hand back NEGATIVE entries, which _err_terms folds into its tolerance band.
     if kappa.ndim < 3:
         return std / (1.0 + coef * kappa)
     eye = torch.eye(kappa.shape[-1], dtype=kappa.dtype, device=kappa.device)

@@ -9,6 +9,7 @@ import math
 import torch
 
 _TINY = torch.finfo(torch.float64).tiny  # denominator floor for every ratio below
+_TAIL_FRAC = 0.2  # upper fraction of the weight vector pareto_k fits its generalized Pareto to
 
 
 def _as_weights(weights):
@@ -33,8 +34,7 @@ def ess(weights):
 
 
 def max_share(weights):
-    """Largest single-sample weight fraction max|w| / sum|w| of an importance-sampling weight vector
-    ("one draw carries X% of the estimate"). Companion to ess/pareto_k from the same weights."""
+    """Largest single-sample weight fraction max|w| / sum|w| ("one draw carries X% of the estimate")."""
     w = _as_weights(weights).abs()
     s = float(w.sum())
     return float(w.max()) / s if (w.numel() and s > 0) else float("nan")
@@ -62,7 +62,7 @@ def _gpdfit(x):
     return (n * k_post + prior_k * 0.5) / (n + prior_k)  # weak prior toward 0.5
 
 
-def pareto_k(weights, tail_frac=0.2):
+def pareto_k(weights):
     """PSIS Pareto-k (khat) of an importance-sampling weight vector: fit a generalized Pareto to the
     upper tail. k <~ 0.5 reliable, 0.5-0.7 marginal, > 0.7 the IS estimator is unreliable (a fat
     tail one ess can miss). Fitted to |w|, like `ess`: PSIS khat is defined for positive weights, and
@@ -73,7 +73,7 @@ def pareto_k(weights, tail_frac=0.2):
     if n < 20:
         return float("nan")
     x, _ = torch.sort(w)
-    m = int(min(tail_frac * n, 3.0 * math.sqrt(n)))
+    m = int(min(_TAIL_FRAC * n, 3.0 * math.sqrt(n)))
     if m < 5:
         return float("nan")
     threshold = x[n - m - 1]

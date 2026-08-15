@@ -129,6 +129,14 @@ class ConditionPrior:
         whether or not it carries the axis). Each axis contributes its own eval spacing."""
         return self._grid(counts, [a.interior for a in self.axes.values()], device, dtype)
 
+    def gate_counts(self, counts, points=None):
+        """Per-axis point counts for gate_grid. A DISCRETE axis is gated on its SUPPORT whatever is
+        asked for -- the march draws no other value there, so a gate anywhere else validates a
+        control point nothing ever marches. A continuous axis takes `points` when given (the gate
+        walks its grid in a Python loop, so a fine eval scan cannot be followed) and its eval count
+        otherwise."""
+        return {k: a.support or int(points or counts[k]) for k, a in self.axes.items()}
+
     def gate_grid(self, counts, *, device=None, dtype=None):
         """The pretrain gate's grid: the eval points on a DISCRETE axis (the march draws no other),
         the endpoint-inclusive span on a continuous one (the gate rejects on the worst point, and a
@@ -152,18 +160,45 @@ class ConditionPrior:
         return torch.stack([m.reshape(-1) for m in mesh], dim=-1)
 
 
-def condition_groups(condition, min_rows=2.0):
+def condition_groups(condition, min_rows=2.0, columns=None):
     """(inverse indices (Ns,), n_groups) of a batch's condition strata -- rows sharing a control
-    point EXACTLY on every column -- or None when there is nothing to resolve. Keyed off the drawn
-    tensor, not the prior, so the pin rows and the flux can stratify without holding one.
+    point EXACTLY on every column of `columns` (all of them by default) -- or None when there is
+    nothing to resolve. Keyed off the drawn tensor, not the prior, so the pin rows and the flux can
+    stratify without holding one.
 
     None means one global group: no condition channel, a single unique point, or fewer than
     `min_rows` rows per point on average, which is what a CONTINUOUS prior gives. Pass `min_rows=1`
     to accept those one-row strata anyway (the nu->EM flux does, and warns instead)."""
     if condition is None or condition.ndim != 2 or condition.shape[-1] == 0:
         return None
-    vals, inv = torch.unique(condition, dim=0, return_inverse=True)
+    key = condition if columns is None else condition[:, list(columns)]
+    vals, inv = torch.unique(key, dim=0, return_inverse=True)
     n_groups = int(vals.shape[0])
     if n_groups <= 1 or condition.shape[0] < min_rows * n_groups:
         return None
     return inv.reshape(-1), n_groups
+
+
+def stratum_columns(condition, min_rows):
+    """The columns a batch can afford to stratify on at `min_rows` rows per stratum, coarsest axis
+    first, as a sorted index tuple -- empty when even the coarsest cannot be afforded.
+
+    A discrete axis contributes a handful of distinct values; a continuous one contributes a value
+    per row and so shatters any stratum it enters. Dropping it from the key instead leaves the
+    stratum carrying a PRIOR AVERAGE over that axis -- second order in the axis width -- where
+    keeping it leaves a ratio of integrands, which is first order. Coarsest first, because a
+    stratum count is the product over the kept axes and the coarse ones buy the most resolution
+    per row spent."""
+    if condition is None or condition.ndim != 2 or condition.shape[-1] == 0:
+        return ()
+    n_rows = condition.shape[0]
+    sizes = sorted(
+        (int(torch.unique(condition[:, j]).numel()), j) for j in range(condition.shape[-1])
+    )
+    keep, n_groups = [], 1
+    for size, j in sizes:
+        if n_groups * size * min_rows > n_rows:
+            break
+        n_groups *= size
+        keep.append(j)
+    return tuple(sorted(keep))

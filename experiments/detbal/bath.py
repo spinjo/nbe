@@ -4,6 +4,7 @@ import math
 
 import torch
 
+from beans import phasespace
 from beans.bath import CollisionTerm
 from beans.kinematics import (
     get_mass,
@@ -52,7 +53,7 @@ class SingleParticleBath(CollisionTerm):
         r1, r2 = torch.rand((*e_cm.shape, 2), device=y1.device, dtype=y1.dtype).unbind(dim=-1)
         inputs = [r1, r2, e_cm, *masses]
         inputs = [x.reshape(-1) for x in inputs]
-        p, det_out = self._madspace_map(inputs, y1.device)
+        p, det_out = phasespace.map_forward(self.mapping, inputs, y1.device)
         p = p.view(y1.shape[0], nsamples, 4, 4)
         det_out = det_out.view(p.shape[0], nsamples)
         det_out *= (2 * math.pi) ** -2  # madspace convention

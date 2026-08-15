@@ -24,30 +24,17 @@ from beans.natgrad import (
     NaturalGradientOptimizer,
     TruncatedSVDSolver,
 )
-from beans.particle import LearnedParticle
 
 # True to debug autograd issues (slow)
 torch.autograd.set_detect_anomaly(False)
 
 
-def _migrate_legacy_particle_state(state_dict, current_state_dict):
-    """Old LearnedParticle direct-params checkpoints carried a leading eta-correction channel later
-    folded into corr (see LearnedParticle._params_and_corr / migrate_legacy_generator_params). Patch any
-    net.generator_params entry whose loaded length is exactly one more than the freshly-instantiated
-    particles expect (the EquilibriumParticle (T[, mu]) buffers are unaffected -- their shape never
-    changed, so they never mismatch here) before load_state_dict."""
+def _drop_nonpersistent_buffers(state_dict):
+    # the EM quadrature buffers are non-persistent (they alias a shared module-level cache), so a
+    # checkpoint written before that change carries keys no module registers any more
     for key in [k for k in state_dict if k.endswith(("_em_nodes", "_em_weights"))]:
-        # the EM quadrature buffers are non-persistent (they alias a shared module-level cache), so
-        # a checkpoint written before that change carries keys no module registers any more
         LOGGER.info(f"Dropping non-persistent quadrature buffer {key} from the checkpoint")
         del state_dict[key]
-    for key, tensor in state_dict.items():
-        if not key.endswith("generator_params"):
-            continue
-        cur = current_state_dict.get(key)
-        if cur is not None and tensor.shape[-1] == cur.shape[-1] + 1:
-            LOGGER.info(f"Migrating legacy generator_params checkpoint entry {key}")
-            state_dict[key] = LearnedParticle.migrate_legacy_generator_params(tensor)
     return state_dict
 
 
@@ -517,10 +504,6 @@ class BaseExperiment:
         if best_state is not None:  # both exits, not just the early-stopping break
             self.particles.load_state_dict(best_state)
 
-        for p in self.particles:  # sampling guards deferred off the training loop
-            flush = getattr(p, "flush_warnings", None)
-            if flush is not None:
-                flush()
         full_time = time.time() - self.training_start_time
         LOGGER.info(
             f"Finished training for {n_done} iterations after "
@@ -649,7 +632,7 @@ class BaseExperiment:
             return
         state = self._warm_state()
         modules = self._state_modules()
-        particle_state = _migrate_legacy_particle_state(state["particles"], modules.state_dict())
+        particle_state = _drop_nonpersistent_buffers(state["particles"])
         # non-strict for checkpoints predating a module set change; say which keys that covers
         incompatible = modules.load_state_dict(particle_state, strict=False)
         if incompatible.missing_keys or incompatible.unexpected_keys:
@@ -669,9 +652,7 @@ class BaseExperiment:
         # flows are built lazily at the first collision, so the bath applies them then
         bath, flows = self.bath, state.get("madnis_flows")
         if bath is not None and flows:
-            bath.load_madnis_state(flows)
-        if isinstance(bath, Bath):
-            bath.load_allocation_state(state.get("collision_allocation"))
+            bath.madnis.load_state(flows)
 
     def _save_state(self, filename=None):
         if not self.cfg.save or not self.is_master:
@@ -684,8 +665,7 @@ class BaseExperiment:
         # detbal has no trajectory, and its bath is a single CollisionTerm, not a multi-process Bath
         bath, trajectory = self.bath, self.trajectory
         save_trajectory = trajectory is not None and self.cfg.save_trajectory
-        madnis_flows = bath.madnis_state_dict() if isinstance(bath, Bath) else {}
-        allocation = bath.allocation_state_dict() if isinstance(bath, Bath) else {}
+        madnis_flows = bath.madnis.state_dict() if isinstance(bath, Bath) else {}
         torch.save(
             {
                 "particles": self._state_modules().state_dict(),
@@ -693,8 +673,6 @@ class BaseExperiment:
                 "scheduler": (self.scheduler.state_dict() if self.scheduler is not None else None),
                 # trained flows, so a warm start resumes the proposal instead of re-pretraining
                 "madnis_flows": madnis_flows,
-                # committed per-process sigma, so a warm start resumes the inner-MC budget split
-                "collision_allocation": allocation,
                 # converged state per committed step: a reload replays the march
                 "trajectory": (trajectory.state_dict() if save_trajectory else None),
                 "march_refs": self._march_refs(),

@@ -174,9 +174,9 @@ def test_positive_condition_dim_still_builds_net():
 
 
 def test_eta_log_shift_scales_fit_quantity_exactly():
-    """shift_corr(delta) scales fit_quantity by exactly exp(delta), for both boson and
-    fermion -- corr is a uniform logit shift (softmax-invariant on the mixture shape), so it factors
-    out of f_bare exactly regardless of which parametrization carries it."""
+    """A uniform logit shift of the direct params scales fit_quantity by exactly exp(delta), for both
+    boson and fermion -- it is softmax-invariant on the mixture shape, so it factors out of f_bare
+    exactly and lands entirely in corr."""
     torch.set_default_dtype(torch.float64)
     for is_boson in (True, False):
         torch.manual_seed(2)
@@ -197,45 +197,11 @@ def test_eta_log_shift_scales_fit_quantity_exactly():
         )  # eta_bare*mixture, pre-Pauli for fermions
 
         delta = 0.4
-        p.shift_corr(delta)
+        gp = p.net.generator_params
+        gp.data.copy_(p.generator.generator.shift_log_norm(gp.data, delta))
         p.prepare(condition)
         f_bare_new = p._get_f_bare(y)[0].detach()
         torch.testing.assert_close(f_bare_new, f_bare_old * math.exp(delta), rtol=1e-10, atol=1e-12)
-
-
-def test_migrate_legacy_generator_params_round_trip():
-    """Old direct-params format: a leading channel c (eta correction) + the (3*n_dist,) mixture
-    buffer. Migrating reproduces the SAME normalized mixture (log_softmax is invariant to the uniform
-    logit shift) and moves corr by exactly c -- an exact round-trip of the old two-part
-    eta_bare = eta_equi*exp(c)*mixture(new_params) into the new single-buffer parametrization."""
-    torch.set_default_dtype(torch.float64)
-    torch.manual_seed(3)
-    p = LearnedParticle(
-        condition_dim=0,
-        mass=1.0,
-        is_boson=True,
-        temperature=1.0,
-        dofs=1,
-        generator_kwargs=dict(n_dist=8, **GEN_KWARGS),
-    )
-    new_params = p.net.generator_params.detach().clone()  # corr == 0 at init
-    c = 0.73
-    old = torch.cat([torch.tensor([c]), new_params])
-
-    migrated = LearnedParticle.migrate_legacy_generator_params(old)
-    assert migrated.shape == new_params.shape
-
-    inner = p.generator.generator
-    lw_new, conc_new, rate_new = inner._unpack_params(new_params)
-    lw_mig, conc_mig, rate_mig = inner._unpack_params(migrated)
-    torch.testing.assert_close(lw_mig, lw_new, rtol=0, atol=1e-12)  # softmax-invariant shift
-    torch.testing.assert_close(conc_mig, conc_new, rtol=0, atol=1e-12)
-    torch.testing.assert_close(rate_mig, rate_new, rtol=0, atol=1e-12)
-
-    corr_new = float(inner.log_norm(new_params)) - math.log(inner.n_dist)
-    corr_mig = float(inner.log_norm(migrated)) - math.log(inner.n_dist)
-    assert abs(corr_new) < 1e-9  # fresh init -> corr 0
-    assert abs(corr_mig - c) < 1e-9  # migration reproduces the old eta_bare exactly
 
 
 def test_reinit_generator_params_same_seed_is_deterministic():
@@ -295,31 +261,6 @@ def test_reinit_generator_params_redraws_an_mlp_head_in_place():
     after = live.detach().clone()
     particle.reinit_generator_params(sub_seed=1)  # same sub-seed -> same draw
     assert torch.equal(after, live)
-
-
-def test_shift_corr_on_an_mlp_head_shifts_corr_at_every_rho():
-    """The uniform-logit shift has a head-agnostic form: the output bias' logit channels. It must
-    move log_norm by exactly delta at EVERY control point, which is what warm_start_eta needs on a
-    condition-conditional head."""
-    torch.set_default_dtype(torch.float64)
-    torch.manual_seed(0)
-    particle = LearnedParticle(
-        net=_mlp_net,
-        condition_dim=1,
-        mass=0.0,
-        is_boson=True,
-        temperature=1.0,
-        dofs=1,
-        generator_kwargs=dict(n_dist=8, **GEN_KWARGS),
-    )
-    condition = torch.linspace(-1.0, 1.0, 4).unsqueeze(-1)
-    particle.prepare(condition)
-    n_before = particle.get_number_density().detach().clone()
-    delta = 0.37
-    particle.shift_corr(delta)
-    particle.prepare(condition)
-    ratio = particle.get_number_density().detach() / n_before
-    assert torch.allclose(ratio, torch.full_like(ratio, math.exp(delta)), rtol=1e-10)
 
 
 def _stat_particle(is_boson, mass, n_dist=8):

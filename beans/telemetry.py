@@ -1,27 +1,20 @@
 """Single-run stepping telemetry: collect every per-step / per-Picard metric curve, format the
-per-step log line, render stepping.pdf, and persist telemetry.npz.
+per-step log line, render stepping.pdf, and persist telemetry.npz. One instance per march, owned by
+the experiment and passed to ODEStepper + run_march.
 
-One instance per march, owned by the experiment and passed to ODEStepper + run_march. The collector
-class below is GENERIC w.r.t. conservation (it never knows or labels which quantities are conserved)
--- the rendering half in telemetry_plots does hardcode number/energy semantics. Single-run either
-way (no cross-run/seed aggregation): it stores only curves, and every whole-run number (min/max/
-fraction/significance) is a report-time derivation of these.
+Curves auto-register on first record and there is no fixed schema (the metric names are convention).
+The collector is GENERIC w.r.t. conservation -- it never knows which quantities are conserved; only
+the rendering half in telemetry_plots hardcodes number/energy semantics. Slot lifecycle:
 
-Slot lifecycle:
-  begin_step()            # ODEStepper.run_step entry; re-begin DISCARDS the open scratch, so a
-                          # rejected retry attempt's records vanish (only the committed slot lands)
-  rec(name, value)        # per-step scalar (float/int/bool/str), last-write-wins within the slot
-  rec_species(name, seq)  # per-step per-species vector (list; None holes allowed)
-  rec_iter(name, value)   # append one value to this slot's Picard trajectory for `name` (scalar)
-  end_step(clock)         # experiment call, once per yielded slot: commits the scratch and pads
-                          # every known curve to keep all curves index-aligned to `clock`
+  begin_step()            # re-begin DISCARDS the open scratch, so a rejected retry attempt's
+                          # records vanish and only committed slots reach the stored curves
+  rec / rec_species / rec_iter
+  end_step(clock)         # commit the scratch, back-padding every known curve so all curves stay
+                          # index-aligned to `clock`
 
-Curves on their own iteration axis (the pretrain loss history) go through set_aux(), outside the
-clock alignment.
-
-Curves auto-register on first `rec`; there is no fixed schema (the metric names are convention).
-Held slots ARE committed (with held=True) so curves stay aligned and the flag timeline still
-shows them.
+Held slots ARE committed (with held=True) so curves stay aligned and the flag timeline still shows
+them. set_aux stores a whole curve on its own axis (the pretrain loss history), outside the clock
+alignment.
 """
 
 import math
@@ -42,8 +35,8 @@ REASONS = (
 
 
 class Telemetry:
-    """Per-march metric-curve collector (see module docstring). Stores step scalars, per-species
-    step vectors, and per-Picard ragged trajectories; nothing else."""
+    """Per-march metric-curve collector (see module docstring): step scalars, per-species step
+    vectors, and per-Picard ragged trajectories, and nothing else."""
 
     def __init__(self, n_species, *, clock_label="clock", log_clock=False, batchsize=None):
         self.n_species = int(n_species)
@@ -66,8 +59,6 @@ class Telemetry:
     # --- collection ---------------------------------------------------------------------------
 
     def begin_step(self):
-        """Open a fresh slot scratch. Re-calling before end_step discards the previous scratch (a
-        rejected retry attempt): only committed slots reach the stored curves."""
         self._reset_scratch()
 
     def rec(self, name, value):
@@ -80,12 +71,9 @@ class Telemetry:
         self._spic.setdefault(name, []).append(value)
 
     def set_aux(self, name, values):
-        """Store a whole curve at once on its own axis, outside the slot lifecycle. Last-write-wins."""
         self.aux[name] = list(values)
 
     def end_step(self, clock):
-        """Commit the open scratch as one slot at march-time `clock`, back-padding any newly-seen
-        curve with None so every curve stays aligned to the clock axis."""
         n = len(self.clock)
         for store, scratch in (
             (self.step, self._sstep),
@@ -102,14 +90,8 @@ class Telemetry:
 
     # --- access -------------------------------------------------------------------------------
 
-    def n_steps(self):
-        return len(self.clock)
-
     def get(self, name):
         return self.step.get(name, [])
-
-    def get_species(self, name):
-        return self.species.get(name, [])
 
     def get_species_line(self, name, j):
         """Column j of a per-species curve as a flat list (None where the slot/species is absent)."""
@@ -123,26 +105,23 @@ class Telemetry:
     def get_aux(self, name):
         return self.aux.get(name, [])
 
+    # the open, not-yet-committed slot
     def current(self, name):
-        """The open (not-yet-committed) slot's step scalar for `name` (None if unset)."""
         return self._sstep.get(name)
 
     def current_species(self, name):
-        """The open slot's per-species vector for `name` (None if unset)."""
         return self._sspec.get(name)
 
     def current_picard(self, name):
-        """The open slot's Picard trajectory for `name` (empty list if unset)."""
         return self._spic.get(name, [])
 
     # --- logging ------------------------------------------------------------------------------
 
     def step_line(self, clock_str, extra=""):
-        """Canonical per-step INFO line from the OPEN slot scratch: n/n0, e/e0 (axis A) plus one
-        meter per other axis (ess, err, fres, dn/dE, dt/it). Fields absent from the scratch are
-        omitted. `extra` is a caller-built physics suffix inserted after e/e0. Ends with the Picard
-        exit [flag/reason] when the slot recorded one, so EVERY step line carries it exactly once --
-        the caller's held / floor-commit tags must not repeat it."""
+        """Canonical per-step INFO line from the OPEN slot scratch. Fields absent from the scratch
+        are omitted; `extra` is a caller-built physics suffix inserted after e/e0. Ends with the
+        Picard exit [flag/reason] when the slot recorded one, so EVERY step line carries it exactly
+        once -- the caller's held / floor-commit tags must not repeat it."""
         s, sp = self._sstep, self._sspec
 
         def num(name, default=None):
@@ -237,56 +216,12 @@ class Telemetry:
             out[f"aux/{name}"] = np.asarray([self._to_float(v) for v in col], dtype=np.float64)
         np.savez_compressed(path, **out)
 
-    @classmethod
-    def load_npz(cls, path):
-        """Reconstruct a Telemetry from save_npz output (post-hoc analysis + round-trip tests).
-        NaN holes become None; coded string curves are decoded via their legend."""
-        import numpy as np
-
-        data = np.load(path, allow_pickle=True)
-        n_species = int(data["meta/n_species"])
-        clock_label = str(data["meta/clock_label"])
-        log_clock = bool(int(data["meta/log_clock"]))
-        batchsize = int(data["meta/batchsize"]) if "meta/batchsize" in data.files else None
-        tel = cls(n_species, clock_label=clock_label, log_clock=log_clock, batchsize=batchsize)
-        tel.clock = [None if math.isnan(c) else float(c) for c in data["clock"]]
-        n = len(tel.clock)
-        for key in data.files:
-            if key.startswith("step/"):
-                name = key[len("step/") :]
-                if f"legend/{name}" in data.files:
-                    legend = [str(v) for v in data[f"legend/{name}"]]
-                    tel.step[name] = [(legend[int(c)] if int(c) >= 0 else None) for c in data[key]]
-                else:
-                    tel.step[name] = [None if math.isnan(v) else float(v) for v in data[key]]
-            elif key.startswith("spec/"):
-                name = key[len("spec/") :]
-                arr = data[key]
-                tel.species[name] = [
-                    [None if math.isnan(v) else float(v) for v in arr[i]] for i in range(n)
-                ]
-            elif key.startswith("picard/") and key.endswith("_vals"):
-                name = key[len("picard/") : -len("_vals")]
-                lens = data[f"picard/{name}_lens"]
-                flat = [None if math.isnan(v) else float(v) for v in data[key]]
-                col, pos = [], 0
-                for length in lens:
-                    col.append(flat[pos : pos + int(length)])
-                    pos += int(length)
-                tel.picard[name] = col
-            elif key.startswith("aux/"):
-                tel.aux[key[len("aux/") :]] = [
-                    None if math.isnan(v) else float(v) for v in data[key]
-                ]
-        return tel
-
     # --- plotting -----------------------------------------------------------------------------
 
     def plot(self, pdf, *, refs=None):
-        """Render stepping.pdf into the caller-owned PdfPages `pdf`: one standalone plot per page,
-        every page the same size/layout. `refs` is an optional dict of reference values for guide
-        lines (pi_tol, dlogx_min/max, cfl_guard; the batch guides come from self.batchsize), so
-        telemetry never reads cfg itself."""
+        """Render stepping.pdf into the caller-owned PdfPages `pdf`. `refs` is an optional dict of
+        reference values for guide lines (pi_tol, dlogx_min/max, cfl_guard; the batch guides come
+        from self.batchsize), so telemetry never reads cfg itself."""
         from .telemetry_plots import plot_pretrain, plot_stepping
 
         plot_pretrain(self, pdf)  # before plot_stepping, which returns early on an empty clock

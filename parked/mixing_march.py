@@ -130,7 +130,7 @@ class SectorMixingCollisionTerm(mx.MixingCollisionTerm):
         super().__init__(*args, **kwargs)
         self.sector = sector
 
-    def _init_madnis(self, device, cfg, state=None):
+    def _init_madnis(self, device, cfg, state=None, seed_index=0):
         raise NotImplementedError(
             "MadNIS flow unsupported for the sector march: the (Ns, 9, N) matrix integrand has no "
             "single training weight (needs component-reduced training)"
@@ -207,7 +207,7 @@ class NeffMixingSectorMixin:
     @torch.no_grad()
     def get_sector_step_terms(self, y1, nsamples, accumulate=1):
         y1 = y1.reshape(-1, 1)
-        self._ensure_madnis(y1.device)
+        self.madnis.build(y1.device)
         y = y1.squeeze(-1)
         E1 = self.particles[self.sector.draw_ip].get_energy(y1)
         H = self.get_hubble().reshape(-1, 1)

@@ -1,16 +1,13 @@
 #!/bin/bash
 # Produces every npz paper/best_collision.py reads, for both processes. Run from the repo root:
 #   bash paper/collision_runs.sh
-# ~35 min: ~5 min BEST 2->2, ~9 min BEST 2->3 (8 Vegas integrals per point in 9-D, not 4 in 6-D),
-# the rest beans -- plain sampling from the collision configs, then the same budget through a trained
-# MadNIS flow from the driver. There is no march anywhere here (t_max=0, and the driver stubs it
-# out), only the pretrain and a t=0 collision sweep, so every leg fits on one laptop GPU. 2->2 feeds
-# best_collision.pdf; 2->3 has no figure and appears in best_collision.txt alone.
+# ~25 min on one laptop GPU: ~5 min BEST 2->2, ~9 min BEST 2->3 (8 Vegas integrals per point in 9-D,
+# not 4 in 6-D), the rest beans -- each collision config run TWICE, once sampling plainly and once
+# through its own trained MadNIS flow. There is no march anywhere here (t_max=0), only the pretrain
+# and a t=0 collision sweep. 2->2 feeds best_collision.pdf; 2->3 has no figure and appears in
+# best_collision.txt alone.
 set -e
 
-EXP=paper_collision
-EXP3=paper_collision_2to3
-rm -rf "runs/$EXP" "runs/$EXP3"  # a leftover dir from a crashed attempt aborts run.py
 export BEST_DIR=${BEST_DIR:-../best}
 
 # the reference the figure is measured against, from the official solver cloned next to this repo
@@ -21,47 +18,47 @@ export BEST_DIR=${BEST_DIR:-../best}
 venv/bin/python paper/best_baseline.py
 venv/bin/python paper/best_baseline.py --process 2to3
 
-# evaluation.nsamples only feeds the xdependence walk (batchsize x nsamples phase-space points at
+# stale curves from an earlier, differently-budgeted run would survive the copies below (the npz name
+# carries the budget, so a changed nsamples_collision list does not overwrite), and best_collision.py
+# hard-errors on a mixed set rather than plotting one
+rm -f paper/beans_collision_*.npz
+
+# a CUDA madnis run aborts at teardown with 134 (SIGABRT) after every output is on disk; that must not
+# take `set -e` down with it. Nothing else may be swallowed.
+run_leg() {
+  local rc=0
+  venv/bin/python run.py "$@" || rc=$?
+  [ "$rc" = 0 ] || [ "$rc" = 134 ] || return $rc
+}
+
+# The pair of legs per process IS the figure: same seed, same pretrain, same budget, one sampled
+# plainly and one through the flow that madnis_pretrain trains at t=0 (it runs before _march's
+# t_max gate, so a t_max=0 config trains it too). best_collision.py checks the pair came from the
+# same system -- pretrain_rel_l2 to rtol=1e-9 -- and refuses to plot it otherwise.
+#   evaluation.nsamples only feeds the xdependence walk (batchsize x nsamples phase-space points at
 # once, which OOMs a 6 GB GPU); no paper npz depends on it. The npz budgets are nsamples_collision,
 # drawn in chunks of collision.nsamples, and those keep their config values.
-venv/bin/python run.py --config-name=best_2to2_collision seed=0 \
-  exp_name=$EXP run_name=collision \
-  evaluation.nsamples=200 evaluation.collision_npz_dir="runs/$EXP/collision/plots_0"
+MAD="collision.madnis.enabled=true collision.madnis.pretrain.enabled=true
+     collision.madnis.training.init_seed=0"
 
-cp runs/$EXP/collision/plots_0/beans_collision_*.npz paper/
-rm -rf "runs/$EXP"
+for spec in "paper_collision best_2to2_collision beans_collision" \
+            "paper_collision_2to3 best_2to3_collision beans_collision_2to3"; do
+  set -- $spec
+  exp=$1 config=$2 prefix=$3
+  rm -rf "runs/$exp"   # a leftover dir from a crashed attempt aborts run.py
 
-# same sweep on the number-changing bath. The npz stem differs (beans_collision_2to3_*), so the two
-# file sets share paper/ without overwriting each other; there is no semi-analytical curve here.
-venv/bin/python run.py --config-name=best_2to3_collision seed=0 \
-  exp_name=$EXP3 run_name=collision \
-  evaluation.nsamples=200 evaluation.collision_npz_dir="runs/$EXP3/collision/plots_0"
+  run_leg --config-name=$config seed=0 exp_name=$exp run_name=plain \
+    evaluation.nsamples=200 evaluation.collision_npz_dir="runs/$exp/plain/plots_0"
 
-cp runs/$EXP3/collision/plots_0/beans_collision_2to3_*.npz paper/
-rm -rf "runs/$EXP3"
+  # the flow leg. Only the sampler differs, so the analytic* curves it rewrites are identical to the
+  # plain leg's; the prefix keeps this leg's files apart and only its MC curve is copied out.
+  run_leg --config-name=$config seed=0 exp_name=$exp run_name=madnis $MAD \
+    evaluation.nsamples=200 evaluation.collision_npz_dir="runs/$exp/madnis/plots_0" \
+    evaluation.collision_npz_prefix=${prefix}_madnis
 
-# The NBE+MadNIS series: the same 1e6 budget drawn through the TRAINED flow. The collision configs
-# above cannot produce it -- their t_max=0 returns from _march before madnis_pretrain, so their flow
-# would stay at identity and reproduce the plain curve exactly. The driver runs the same production
-# path with the march stubbed out (DF pretrain, build_stepper, madnis_pretrain) and then calls the
-# same _eval_collision + npz writer on the pretrained flow, so only the sampler differs. Its own
-# analytic* copies stay in the scratch dir; only the MC curve belongs in paper/. Both legs want the
-# GPU to themselves: on a 6 GB card the flow pretrain OOMs (madspace's own allocator, not torch's)
-# when another job still holds memory -- rerun the leg rather than reading anything into the failure.
-MADDIR=$(mktemp -d)
-venv/bin/python scripts/madnis_sigma_driver.py --config-name best_2to2 --arm gd --seed 0 \
-  --paper-nsamples 1000000 --paper-dir "$MADDIR" --override \
-  evaluation.collision_npz_prefix=beans_collision_madnis \
-  collision.nsamples=500 collision.madnis.training.init_seed=0
-
-# the 2->3 budgets are TOTALS over its two processes (collision.nsamples is split across them), so
-# both numbers are twice the 2->2 leg's to draw the same 1e6 per process in the same 500-sized chunks
-venv/bin/python scripts/madnis_sigma_driver.py --config-name best_2to3 --arm gd --seed 0 \
-  --paper-nsamples 2000000 --paper-dir "$MADDIR" --override \
-  evaluation.collision_npz_prefix=beans_collision_2to3_madnis \
-  collision.nsamples=1000 collision.madnis.training.init_seed=0
-
-cp "$MADDIR"/beans_collision_madnis_n1000000.npz "$MADDIR"/beans_collision_2to3_madnis_n2000000.npz paper/
-rm -rf "$MADDIR"
+  cp runs/$exp/plain/plots_0/${prefix}_*.npz paper/
+  cp runs/$exp/madnis/plots_0/${prefix}_madnis_n*.npz paper/
+  rm -rf "runs/$exp"
+done
 
 venv/bin/python paper/best_collision.py

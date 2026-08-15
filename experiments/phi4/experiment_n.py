@@ -62,7 +62,7 @@ class Phi4NExperiment(BaseExperiment):
             self.cfg.bath,
             particles=self.particles,
             madnis=self.cfg.collision.madnis,
-            allocation=self.cfg.collision.allocation,
+            allocate_dynamic=self.cfg.collision.allocate_dynamic,
         )
         # ODEStepper needs self.optimizer, so it is built in _march()
         self.trajectory = ParameterTrajectory(self.particles, particles=list(self.particles))

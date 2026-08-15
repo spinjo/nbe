@@ -8,8 +8,9 @@ import math
 import pytest
 import torch
 
-from beans.natgrad.flow_trainer import ArmedStash
+from beans.madnis import ArmedStash
 from experiments.neff import mixing as mx
+from tests.beans.test_madnis_sampling import MADNIS_CFG
 from tests.experiments.neff_mixing_fixtures import NDIAG, NS
 from tests.experiments.neff_mixing_fixtures import build as _build
 from tests.experiments.neff_mixing_fixtures import degenerate as _degenerate
@@ -200,24 +201,25 @@ def test_the_breakdown_reports_a_real_gain_loss_split():
 
 
 def test_the_madnis_training_stash_is_left_consumable():
-    # §0.7 F-S5: FlowTrainer.step consumes a TrainStash; sample_phase_space arms an ArmedStash that
-    # every collision_contribution override has to finish. No flow needed to check the contract.
+    # §0.7 F-S5: FlowTrainer.step consumes a TrainStash; the sampler arms an ArmedStash that every
+    # collision_contribution override has to finish. One flow, no trainer (training disabled), so
+    # the draw arms nothing itself and the hand-made stash is the only thing under test.
     bath, _, diag, y = _build()
     proc = bath.process_list_by_particle[1][0]
+    proc._init_madnis(torch.device("cpu"), MADNIS_CFG)
     y1 = y.reshape(-1, 1)
-    proc._train_stash = ArmedStash(  # full-grid stash: _finish_train_stash resamples from it
-        torch.zeros(NS * 8, proc._madnis_D),
+    proc.madnis.stash = ArmedStash(  # full-grid stash: finish_stash resamples from it
+        torch.zeros(NS * 8, proc.madnis.dim),
         torch.zeros(NS * 8),
-        None,
+        torch.zeros(NS * 8, proc.madnis.condition.dim),
         (NS, 8),
         torch.ones(NS),  # deliverable row weights (uniform here: only the contract is under test)
     )
     torch.manual_seed(31)
     proc.collision_contribution(8, y1=y1, breakdown=False, for_training=True)
-    # the override called _finish_train_stash: the armed stash was consumed (this fixture carries
-    # no trainer, so there is no minibatch to resample -- an ArmedStash left behind would raise in
-    # madnis_training_step)
-    assert not isinstance(proc._train_stash, ArmedStash)
+    # the override called finish_stash: the armed stash was consumed (no trainer here, so there is
+    # no minibatch to resample -- an ArmedStash left behind would raise in madnis.training_step)
+    assert not isinstance(proc.madnis.stash, ArmedStash)
 
 
 def test_no_oscillation_source_when_the_flavours_are_degenerate():

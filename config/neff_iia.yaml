@@ -25,9 +25,11 @@ model:
   phi_dofs: 2        # complex scalar
   ap_dofs: 3         # massive vector
   n_dist: 100        # Bessel k-series truncation; 3e-7 relative at the smallest m/T the scan reaches
-  r_support: null        # same for the r axis. The flux strata are the PRODUCT of the two supports,
-                         # so leaving either continuous collapses them to one row per stratum --
-                         # scan28 wave C's smoothed r-slope was exactly this, hidden in column 0.
+  r_support: null        # same for the r axis. The flux keys on the axes the batch can afford
+                         # (bath._flux_groups): a continuous axis is DROPPED from the key and prior-
+                         # averaged instead of shattering the strata, so null keeps r continuous in
+                         # training at full mass-stratum width -- which is what the money plot needs,
+                         # since a network trained on 3 r values invents the 22 in between (scan31).
   mass_support: null     # discrete support of the mass prior: null/0 = a CONTINUOUS draw (every
                          # batch row its own m_phi), an int = that many strata on the eval grid.
                          # Strata exist only for the nu->EM flux, which is a ratio of two y-integrals

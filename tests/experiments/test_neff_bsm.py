@@ -31,9 +31,10 @@ def _fp64():
     torch.set_default_dtype(torch.float64)
 
 
-def _flux_groups(condition):
-    """_flux_groups off an instance-free stub, with the warn path satisfied but silent."""
-    stub = SimpleNamespace(condition=condition, flux_min_rows=0, _flux_rows_warned=True)
+def _flux_groups(condition, min_rows=0):
+    """_flux_groups off an instance-free stub, with the warn path satisfied but silent. min_rows=0
+    keeps every column in the stratum key (the shipped default is `flux_min_rows`)."""
+    stub = SimpleNamespace(condition=condition, flux_min_rows=min_rows, _flux_rows_warned=True)
     return NeffBathBase._flux_groups(stub, stub)
 
 
@@ -494,18 +495,21 @@ def test_the_r_axis_needs_a_second_channel_and_an_r_scaled_species():
         )
 
 
-def test_flux_groups_are_exact_rows_across_every_column():
-    """A stratum is rows sharing the control point on EVERY column. With a continuous r beside the
-    discrete mass the rows stop coinciding, so the mass strata dissolve into one row each -- that is
-    the r-slope smoothing scan28 measured, made explicit rather than hidden in column 0."""
+def test_flux_groups_spend_the_batch_on_the_axes_it_can_afford():
+    """A stratum is rows sharing the control point on every column the batch can AFFORD. A continuous
+    r beside a discrete mass is dropped from the key, so the mass strata survive at full width and
+    the flux carries a prior average over r; keeping it would shatter them to one row each. Both
+    columns discrete gives the product grid."""
     torch.manual_seed(0)
     n, S = 400, 4
     support = torch.linspace(-0.8, 0.8, S)
     mass = support[torch.arange(n) % S]
-    assert _flux_groups(torch.stack([mass, 2 * torch.rand(n) - 1], dim=-1))[1] == n
+    inv, n_groups = _flux_groups(torch.stack([mass, 2 * torch.rand(n) - 1], dim=-1), min_rows=4)
+    assert n_groups == S  # r dropped: the mass strata keep all n/S rows
+    assert torch.bincount(inv).tolist() == [n // S] * S
     # both columns discrete -> the product grid's strata, each with its own exact ratio
     r = torch.tensor([-1.0, 1.0])[torch.arange(n) // S % 2]
-    inv, n_groups = _flux_groups(torch.stack([mass, r], dim=-1))
+    inv, n_groups = _flux_groups(torch.stack([mass, r], dim=-1), min_rows=4)
     assert n_groups == 2 * S
     assert torch.bincount(inv).tolist() == [n // (2 * S)] * (2 * S)
 

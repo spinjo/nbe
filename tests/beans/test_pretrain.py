@@ -7,7 +7,7 @@ from beans.pretrain import (
     Z_DECADES,
     equilibrium_pretrain_closure,
     fisher_rao_weights,
-    pretrain_support,
+    pretrain_batch,
     validation_grid,
 )
 
@@ -39,16 +39,15 @@ def test_validation_grid_spans_the_fit_window():
     torch.testing.assert_close(dlog, dlog[0].expand_as(dlog))
 
 
-def test_pretrain_support_returns_its_own_sampling_log_density():
-    """The draw is the particle's own outer law, and log_q is the LOG density it was drawn from --
+def test_pretrain_batch_draws_from_the_particles_own_law():
+    """The draw is the particle's own outer law, weighted by the LOG density it was drawn from --
     never exponentiated, so a tail sample with q below the dtype's tiny stays exact."""
     torch.manual_seed(0)
     p = _particle()
     condition0 = torch.zeros(1, p.condition_dim)
-    p.prepare(condition0)
-    y, log_q = pretrain_support(p, 2000)
-    assert y.shape == (2000,) and log_q.shape == (2000,)
-    torch.testing.assert_close(log_q, p.outer_log_prob(y).reshape(-1))
+    _, y, target, w = pretrain_batch(p, condition0, 2000, p.equilibrium_g, ConditionPrior())
+    assert y.shape == (2000,) and w.shape == (2000,)
+    torch.testing.assert_close(w, fisher_rao_weights(p.outer_log_prob(y), target))
 
 
 def test_pretrain_support_follows_the_model():
@@ -56,15 +55,13 @@ def test_pretrain_support_follows_the_model():
     the line is left unsampled by construction (a fixed window leaves everything outside it free)."""
     p = _particle(temperature=2.5)
     condition0 = torch.zeros(1, p.condition_dim)
-    p.prepare(condition0)
 
     torch.manual_seed(0)
-    y_before, _ = pretrain_support(p, 4000)
+    y_before = pretrain_batch(p, condition0, 4000, p.equilibrium_g, ConditionPrior())[1]
     with torch.no_grad():  # a large move of the fitted parameters
         p.net.generator_params.add_(torch.randn_like(p.net.generator_params))
-    p.prepare(condition0)
     torch.manual_seed(0)
-    y_after, _ = pretrain_support(p, 4000)
+    y_after = pretrain_batch(p, condition0, 4000, p.equilibrium_g, ConditionPrior())[1]
     assert abs(float(y_after.median() / y_before.median()) - 1.0) > 0.05
 
 

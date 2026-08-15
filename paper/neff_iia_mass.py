@@ -155,14 +155,19 @@ def check_reference():
 # --- the runs -------------------------------------------------------------------------------------
 
 
-def load(npz_dir):
+def load(npz_dir, prior=None):
     """Every npz in the directory, split into the marched band, the momentum-averaged cross-check and
-    the Standard Model anchors."""
+    the Standard Model anchors.
+
+    `prior` = "<mass_support>,<r_support>" keeps only AMORTIZED arms drawn from that condition prior.
+    Two amortized marches can report the same (m_phi, r) and still be different estimators -- the
+    prior is part of the estimator -- so pooling them turns an estimator difference into a fake seed
+    spread. A directory holding more than one is a hard error until this says which."""
     paths = sorted(glob.glob(os.path.join(npz_dir, "*.npz")))
     if not paths:
         raise SystemExit(f"no npz files in {npz_dir}: run scan23.sh first")
     band, amortized, fd = defaultdict(list), defaultdict(list), defaultdict(list)
-    sm, extra, skipped = [], [], []
+    sm, extra, skipped, priors = [], [], [], set()
     for path in paths:
         with np.load(path, allow_pickle=False) as f:
             if "meta" not in f:
@@ -202,6 +207,11 @@ def load(npz_dir):
         # an amortized arm is kept SEPARATE from the per-point band: averaging the two together
         # would hide the very difference Phase 1 exists to measure.
         target = fd if meta.get("neutrino_fd") else (amortized if by_mass else band)
+        if target is amortized:
+            tag = f"{meta.get('bsm_mass_support', 0)},{meta.get('bsm_r_support', 0)}"
+            if prior is not None and tag != prior:
+                continue
+            priors.add(tag)
         points = by_mass or [(float(meta["bsm_m_phi"]), neff, None)]
         for m_phi, value, r_pt in points:
             # the conditional grids are deterministic; round to key the seeds together
@@ -214,6 +224,8 @@ def load(npz_dir):
         print(f"skipped {name}: {why}")
     if not band and not amortized:
         raise SystemExit("no BSM arms found (every run had model.bsm.enabled=false)")
+    if len(priors) > 1:
+        raise SystemExit(f"amortized arms span priors {sorted(priors)} -- pass --prior to pick one")
     return band, amortized, fd, sm, extra
 
 
@@ -368,10 +380,15 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--npz-dir", default=os.path.join(HERE, "neff_iia"))
     ap.add_argument("--out", default=os.path.join(HERE, "neff_iia_mass.pdf"))
+    ap.add_argument(
+        "--prior",
+        default=None,
+        help="'<mass_support>,<r_support>' -- keep only amortized arms drawn from that prior",
+    )
     args = ap.parse_args()
 
     check_reference()
-    band, amortized, fd, sm, extra = load(args.npz_dir)
+    band, amortized, fd, sm, extra = load(args.npz_dir, args.prior)
     cur = curves(band or amortized)  # an amortized-only directory still draws its curve
     sm_mean = check_runs(cur, sm, fd)
     summarize(cur, sm_mean, amortized, fd, extra)

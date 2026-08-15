@@ -98,9 +98,8 @@ defaults:
  - default
  - _self_
 
-# StaticParticle: set_logx is a no-op (no logx clock at H=0). conc_floor=0.5 bounds f(y) as y->0
-# (blind spot of the y^2*f pretrain loss); rate_floor=0.2 forbids overly broad components that blow up
-# the energy-density moment. Both are offsets under (conc_mean, rate_mean), not clamps.
+# StaticParticle: set_logx is a no-op (no logx clock at H=0). Both floors are offsets under
+# (conc_mean, rate_mean), not clamps.
 particle0:
  _target_: experiments.best.particle.StaticParticle
  generator_kwargs:

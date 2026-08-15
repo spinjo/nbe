@@ -1,14 +1,13 @@
 """Fermion-focused coverage for LearnedParticle / EquilibriumParticle (particle.py) and the
 stepper pins. Boson corners are kept alongside so shared-code regressions surface here too."""
 
-import warnings
 from functools import partial
 
 import pytest
 import torch
 
 from beans.mlp import MLP
-from beans.particle import EquilibriumParticle, LearnedParticle
+from beans.particle import DegenerateProposalError, EquilibriumParticle, LearnedParticle
 
 
 def _equi_moments(mass, T, mu, nlag, quadrature="adaptive"):
@@ -103,48 +102,44 @@ def test_equilibrium_sample_fractional_factor(is_boson):
     assert y.shape == (1, 17)
 
 
-# --- degenerate fermion (mu-m)/T -- quadrature escalation + warnings ------------------------
+# --- degenerate fermion (mu-m)/T -- quadrature escalation ------------------------------------
 
 
-def test_degenerate_fermion_escalates_and_warns():
-    """Above (mu-m)/T = 6 the 16-node moment quadrature auto-escalates to 128 nodes and warns; the
-    escalated moments match an explicit 128-node reference. (laggauss: the escalation guard exists for
-    the Laguerre branch, where the Fermi surface sits off the exp(-zeta) node support.)"""
+def test_degenerate_fermion_escalates():
+    """Above (mu-m)/T = 6 the 16-node moment quadrature auto-escalates to 128 nodes; the escalated
+    moments match an explicit 128-node reference. (laggauss: the escalation guard exists for the
+    Laguerre branch, where the Fermi surface sits off the exp(-zeta) node support.)"""
     torch.set_default_dtype(torch.float64)
     mass, T, deg = 1.0, 1.0, 10.0
     mu = mass + deg * T
-    with pytest.warns(UserWarning, match="Degenerate fermion"):
-        _, m16 = _equi_moments(mass, T, mu, 16, "laggauss")  # 16 -> auto-escalates internally
+    _, m16 = _equi_moments(mass, T, mu, 16, "laggauss")  # 16 -> auto-escalates internally
     _, m128 = _equi_moments(mass, T, mu, 128, "laggauss")
     for a, b in zip(m16, m128, strict=True):
         torch.testing.assert_close(a, b)
 
 
 def test_below_threshold_no_escalation():
-    """Below the threshold the configured node count is used and no warning fires (moments differ
-    from the escalated reference, confirming 16 nodes were actually used)."""
+    """Below the threshold the configured node count is used (moments differ from the escalated
+    reference, confirming 16 nodes were actually used)."""
     torch.set_default_dtype(torch.float64)
     mass, T, deg = 1.0, 1.0, 2.0  # deg < 6
     mu = mass + deg * T
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")  # any warning -> test failure
-        _, m16 = _equi_moments(mass, T, mu, 16, "laggauss")
+    _, m16 = _equi_moments(mass, T, mu, 16, "laggauss")
     _, m128 = _equi_moments(mass, T, mu, 128, "laggauss")
     # 16 vs 128 must actually differ here (else the escalation guard would be untested). laggauss
     # pinned: adaptive at m/T=1 now picks hermgauss (mT_crit=0.1), where 16 nodes already ~= 128.
     assert abs(float(m16[1] / m128[1]) - 1.0) > 1e-5
 
 
-def test_degenerate_learned_fermion_sample_warns():
-    """LearnedParticle.sample warns when the mean Pauli acceptance (norm) collapses -- driven by a
-    large forced eta so f -> 1."""
+def test_degenerate_learned_fermion_sample_runs_dry():
+    """LearnedParticle.sample raises DegenerateProposalError when the mean Pauli acceptance (norm)
+    collapses -- driven by a large forced eta so f -> 1."""
     torch.set_default_dtype(torch.float64)
     p = _mlp_particle(is_boson=False, condition_dim=0, mass=0.2, seed=7)
     p.prepare(torch.zeros(1, 0))
-    p.shift_corr(15.0)  # force a huge eta scale -> f_bare >> 1 -> tiny acceptance norm
+    gp = p.net.generator_params  # force a huge eta scale -> f_bare >> 1 -> tiny acceptance norm
+    gp.data.copy_(p.generator.generator.shift_log_norm(gp.data, 15.0))
     p.prepare(torch.zeros(1, 0))
     assert float(p.norm.detach().min()) < 1.0 / (p.pauli_oversample * 200)
-    # the warning precedes the documented rejection-sampling exhaustion it exists to pre-explain
-    with pytest.warns(UserWarning, match="degenerate occupancy"):
-        with pytest.raises(RuntimeError, match="acceptance probability is ~0"):
-            p.sample(nsamples=4)
+    with pytest.raises(DegenerateProposalError, match="acceptance probability is ~0"):
+        p.sample(nsamples=4)

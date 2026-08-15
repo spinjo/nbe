@@ -226,13 +226,6 @@ def test_noop_leaves_theta_unmoved():
     assert toy.theta.item() == pytest.approx(0.7, abs=1e-12)
 
 
-def test_by_species_fold_keeps_per_species_list():
-    """_history_entry's *_by channels expose the raw per-species optimizer lists (None-padded)."""
-    assert ODEStepper._by_species({"rank": [11, None, 1]}, "rank") == [11, None, 1]
-    assert ODEStepper._by_species({}, "rank") == []
-    assert ODEStepper._by_species({"rank": None}, "rank") == []
-
-
 def test_zero_drift_both_species_is_immediate_noop():
     """When every species sits at its target (zero drift), the warm start is already at the fixed
     point: iteration-0 mc-floor accept (flag 'noop'), nothing solved, both thetas untouched."""
@@ -663,7 +656,8 @@ def test_fermion_energy_pin_recovers_reachable_target():
 
     p_ref, _ = _eta_particle(Ns=Ns, is_boson=False)  # same seed -> same start
     _sharpen_rate(p_ref, 0.3)  # a reachable distortion of the mixture
-    p_ref.shift_corr(0.2)
+    gp = p_ref.net.generator_params
+    gp.data.copy_(p_ref.generator.generator.shift_log_norm(gp.data, 0.2))
     p_ref.prepare(rs)
     t = p_ref.fit_quantity(rs, y).reshape(-1).detach()
     n_t = float((t / q).sum())
@@ -936,7 +930,7 @@ def test_noop_exit_runs_the_pin_channel():
 
     res = s.run_step(0.0, 0.05)
     assert res["flag"] == "noop" and res["converged"] and res["iters"] == 1
-    assert abs(res["dn"][0]) > 1e-6  # transported, not dropped
+    assert abs(s.tel.current_species("drift_n")[0]) > 1e-6  # transported, not dropped
     assert abs(s.pins.diag[0].pin_n) > 1e-6 and s.pins.diag[0].skipped == 0.0
 
 
@@ -964,7 +958,7 @@ def test_rejected_exit_does_not_run_the_pin_channel():
     assert s.pins.diag[1].pin_n == 0.0 and s.pins.diag[1].gn_n == 0.0
 
 
-def test_error_norm_is_max_over_species_not_pooled():
+def test_err_terms_combine_species_by_max_not_pooled():
     """The WRMS local-error norm combines species by MAX, not by a pooled RMS over all samples. A
     small heterogeneous block (e.g. a 1-DOF sector) must not be diluted by 1/sqrt(N) behind many
     well-fit samples -- the controller tracks whichever species is least converged."""
@@ -980,7 +974,8 @@ def test_error_norm_is_max_over_species_not_pooled():
     err_small = 10.0 * torch.ones(N_small)
     std_small = torch.ones(N_small)
     g_small = torch.ones(N_small)
-    norm = stepper._error_norm([err_big, err_small], [g_big, g_small], [std_big, std_small])
+    terms = stepper._err_terms([err_big, err_small], [g_big, g_small], [std_big, std_small])
+    norm = max(math.sqrt(v) for v in torch.stack(terms).tolist())
     assert norm == pytest.approx(10.0, rel=1e-9)  # max(1.0, 10.0), the least-converged species
     # a pooled RMS over the concatenation would bury the lone bad sample: sqrt((400*1 + 100)/401) ~ 1.12
     pooled = math.sqrt((N_big * 1.0 + N_small * 100.0) / (N_big + N_small))
@@ -1007,12 +1002,13 @@ def test_reduced_chi2_worst_species_and_noisefree_residual():
 
     g_minus = [0.7 * torch.ones(Ns), 0.7 * torch.ones(Ns)]
     w = [torch.ones(Ns), torch.ones(Ns)]
+    p_hats = [p.fit_quantity(condition_s, ys[j]).reshape(-1) for j, p in enumerate((a, b))]
 
     # noise-free species (std=0) whose fit ALREADY matches the target -> residual 0 -> reads 0 (no block)
     g_matched = [0.7 + 3.0 * torch.ones(Ns), 0.7 + torch.zeros(Ns)]
     stds = [torch.ones(Ns), torch.zeros(Ns)]
     chi, _sval, _fres, _err, (by, _by_fres) = stepper._residual_metrics(
-        condition_s, ys, g_matched, g_minus, stds, w
+        ys, g_matched, g_minus, stds, w, p_hats
     )
     assert by[1] == 0.0  # converged warm start: does not block the joint accept
     assert by[0] > 0.0
@@ -1022,7 +1018,7 @@ def test_reduced_chi2_worst_species_and_noisefree_residual():
     # the step keeps solving to the SOLVER floor instead of accepting a frozen moment at the rtol scale.
     g_unsolved = [0.7 * torch.ones(Ns), (0.7 + 0.35) * torch.ones(Ns)]
     _chi2, _sval2, fres2, _err2, (by2, by_fres2) = stepper._residual_metrics(
-        condition_s, ys, g_unsolved, g_minus, stds, w
+        ys, g_unsolved, g_minus, stds, w, p_hats
     )
     sc = stepper.noisefree_atol + stepper.noisefree_rtol * (
         0.7 + 0.35

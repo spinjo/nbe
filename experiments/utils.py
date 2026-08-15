@@ -226,14 +226,14 @@ def madnis_pretrain(stepper, bath, cfg, *, logx0, condition0):
             p.prepare(condition)
 
     # prepare BEFORE the first flow touch: the flow's condition width is read off the particles'
-    # control points at build time (beans/natgrad/flow_condition.py)
+    # control points at build time (beans/madnis.py)
     prepare(condition_ref)
-    trainers = bath.madnis_trainers(device)
+    trainers = bath.madnis.trainers(device)
     if not trainers:
         raise ValueError(
             "collision.madnis.pretrain.enabled=true needs a flow trainer: set "
-            "collision.madnis.training.mode (NOT the top-level training.mode), and check the bath "
-            "actually builds collision processes"
+            "collision.madnis.training.enabled=true, and check the bath actually builds collision "
+            "processes"
         )
     saved_fractions = [t.train_fraction for t in trainers]
     if pre.train_fraction is not None:
@@ -258,11 +258,11 @@ def madnis_pretrain(stepper, bath, cfg, *, logx0, condition0):
             for j, p in enumerate(stepper.particles):
                 y = stepper._draw_outer(p, 1).reshape(-1).detach()
                 bath.get_collision_step_term(y, int(pre.nsamples), ip=stepper.ips[j])
-            diags = bath.madnis_training_step()
+            diags = bath.madnis.training_step()
             live = [d for d in diags.values() if d is not None]
             if not live:
                 continue
-            for key in ("loss_pre", "ess", "step_scale"):
+            for key in ("loss_pre", "ess"):
                 vals = [d[key] for d in live if d.get(key) is not None]
                 curves[key].append(sum(vals) / len(vals) if vals else float("nan"))
             for name, d in diags.items():
@@ -270,8 +270,8 @@ def madnis_pretrain(stepper, bath, cfg, *, logx0, condition0):
                     history[name].append(d[plateau_key])
             if used % 25 == 0:
                 LOGGER.info(
-                    f"  madnis pretrain it {used}/{pre.iterations}: loss_pre={curves['loss_pre'][-1]:.4g} "
-                    f"ess={curves['ess'][-1]:.3f} step_scale={curves['step_scale'][-1]:.3g} "
+                    f"  madnis pretrain it {used}/{pre.iterations}: "
+                    f"loss_pre={curves['loss_pre'][-1]:.4g} ess={curves['ess'][-1]:.3f} "
                     f"({time.time() - t0:.0f}s)"
                 )
             if history and all(
@@ -336,8 +336,8 @@ def enforce_pretrain_gate(exp, evaluate, retrain=None, *, fail_hint):
 
     `retrain` defaults to None: re-run BaseExperiment.train(exp), first reinitializing the particles
     (reinit_pretrain_particles) when pretrain.reinit_on_retry is set. Pass an explicit closure only
-    for extra pre-retrain setup (best's sigmoid warm_start_eta rescale). `evaluate` must be
-    deterministic across ranks (same retry count) in distributed mode."""
+    for extra pre-retrain setup. `evaluate` must be deterministic across ranks (same retry count) in
+    distributed mode."""
     pre = exp.cfg.pretrain
     tol = float(pre.gate_tol)
     retries = int(pre.gate_retries)

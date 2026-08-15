@@ -2,6 +2,7 @@
 
 import contextlib
 from collections import namedtuple
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -104,10 +105,7 @@ class BathDouble:
     """
 
     particles = ()
-    madnis_cfg = None
-
-    def madnis_training_step(self, during_march=False):
-        return {}
+    madnis = SimpleNamespace(enabled=False, training_step=lambda during_march=False: {})
 
     def set_committed_step_term(self, ip, y, step_term):
         pass

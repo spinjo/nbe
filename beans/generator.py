@@ -67,8 +67,6 @@ class GammaMixture(Module):
         # TRAP: the rate_* knobs are RELATIVE TO rate_mean (multiplicative), the conc_* knobs are an
         # OFFSET FROM 1 (additive). Same-looking config keys, deliberately different meanings, because
         # rate is a scale and concentration is a shape with a hard floor at 1. All default to 0 = off.
-        # rate_floor forbids unphysically broad components (mean = conc/rate): they sit far in the tail
-        # where y^2*f ~ 0 (invisible to the loss) yet blow up moments like the number density.
         # conc_floor forbids conc < 1+conc_floor: raw f(y) ~ y^(2*conc-3) as y->0 non-relativistically,
         # so conc<1.5 diverges there (massless: f ~ y^(conc-3), threshold conc<3).
         # rate_ceil/conc_ceil keep every component resolvable (one near overflow has a dead Jacobian).

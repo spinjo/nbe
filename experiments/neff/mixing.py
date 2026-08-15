@@ -943,8 +943,8 @@ class MixingCollisionTerm(CollisionTerm):
             gain, loss = collision_gain_loss_re(re_g, im_g, re_l, im_l, R1, I1)
             self.results["integrand_pls"] = self.multiplicity * self._observed(gain) * det
             self.results["integrand_mns"] = self.multiplicity * self._observed(loss) * det
-        if for_training:  # same MadNIS contract as the base term: leave a CONSUMABLE stash
-            self._finish_train_stash(self.results["integrand"])
+        if for_training and self.madnis is not None:  # same contract as the base term
+            self.madnis.finish_stash(self.results["integrand"])
 
 
 class MixingNuElectron(MixingCollisionTerm):

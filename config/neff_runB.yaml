@@ -28,7 +28,6 @@ evolution:
  dlogx_max: 1.5              # inert under fixed; kept for the pi override
 
 electron_particle:
- quadrature: hermgauss       # resolves the rho_e-3P_e=2m^2 eta_e sqrt(zeta) branch; laguerre is insufficient here
  num_quad: 64
 
 collision:

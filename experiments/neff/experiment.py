@@ -145,7 +145,7 @@ class NeffNoMixingExperiment(BaseExperiment):
             self.cfg.bath,
             particles=bath_particles,
             madnis=self.cfg.collision.madnis,
-            allocation=self.cfg.collision.allocation,
+            allocate_dynamic=self.cfg.collision.allocate_dynamic,
             em_marched=True,  # get_collision_step_term(ip=em_ip) returns the EM source
         )
         # Control-point grids for a conditional march; no axis -> both collapse to condition0, so
@@ -157,12 +157,14 @@ class NeffNoMixingExperiment(BaseExperiment):
         )
         # evaluation.gate_points decouples the two: the eval grid is a scan the money plot reads at
         # whatever resolution it wants, while the gate walks its points in a PYTHON loop and has to
-        # stay small. null keeps them the same grid (every campaign before the 2-D scan).
+        # stay small. null keeps them the same grid (every campaign before the 2-D scan). It applies
+        # only to a CONTINUOUS axis: a discrete one is gated on its support, because those are the
+        # only values the march ever draws and a gate elsewhere validates a mass nothing marches.
         g_pts = self.cfg.evaluation.gate_points
         counts = {"mass": n_pts, "r": int(self.cfg.evaluation.num_r)}
         grid_kw = {"device": self.device, "dtype": self.dtype}
         self.eval_conditions = self.condition_prior.eval_grid(counts, **grid_kw)
-        gate_counts = counts if g_pts is None else dict.fromkeys(counts, int(g_pts))
+        gate_counts = self.condition_prior.gate_counts(counts, g_pts)
         self.gate_conditions = self.condition_prior.gate_grid(gate_counts, **grid_kw)
 
         # the EM sector and any coupled-sector species march too, so they need the run's fit metric
@@ -1290,5 +1292,9 @@ class NeffIIAExperiment(NeffNoMixingExperiment):
             bsm_dofs=[int(b.phi_dofs), int(b.ap_dofs)],
             bsm_n_dist=int(b.n_dist),
             bsm_log_mass_width=float(b.log_mass_width),
+            # the condition PRIOR, not the eval grid: two marches can report the same (m_phi, r)
+            # points off different priors, and averaging those together is averaging two estimators
+            bsm_mass_support=int(b.mass_support or 0),
+            bsm_r_support=int(b.r_support or 0),
             T_EM_asymptote=float(self.T_EM_asymptote),
         )

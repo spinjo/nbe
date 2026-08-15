@@ -3,10 +3,13 @@
 # bound matches the r=2.01 anchor arms). Eval/gate grids are the num_masses x num_r product with the
 # r grid including the bounds, so the fixed-r anchors are eval points.
 #
-# BOTH axes are stratified: the nu->EM flux is a ratio of two y-integrals at FIXED condition, so its strata
-# are the PRODUCT support (9 x 3 = 27 points, batchsize/27 rows each). Leaving r continuous instead
-# collapses that to one row per stratum -- which is what scan28 ran, and its wave C measured the
-# resulting r-smoothing as +0.02 in N_eff below m_phi ~ 3 MeV.
+# ONLY the mass axis is stratified. The nu->EM flux is a ratio of two y-integrals at FIXED condition,
+# so it keys on the axes the batch can afford and prior-averages the rest: with r continuous the mass
+# strata keep their full batchsize/9 rows and the flux carries an r average, which is second order in
+# the (weak) r direction. Stratifying r too (r_support: 3) costs three ways -- 3x fewer rows per
+# stratum, an r-slope measured at 0.45-0.75x of the per-point truth, and a network that has only seen
+# 3 r values, which then invents +-0.09 in N_eff between them (scan31 wave B/C, against a total
+# physical r-range of 0.105). The plane needs r continuous in TRAINING.
 #   venv/bin/python run.py --config-name=neff_iia_rho2d
 defaults:
  - neff_iia_rho
@@ -17,7 +20,7 @@ exp_name: neff_iia_rho2d
 model:
  bsm:
   r_bounds: [2.01, 2.7]
-  r_support: 3          # == evaluation.num_r, so the flux strata sit on the eval grid in r too
+  r_support: null       # continuous: the plane is evaluated at r values no support could cover
 
 evaluation:
  num_r: 3               # r eval points {2.01, 2.355, 2.7}: both anchor arms plus the centre

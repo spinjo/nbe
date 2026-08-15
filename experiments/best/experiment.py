@@ -79,7 +79,7 @@ class BestThermalizationExperiment(BaseExperiment):
             particles=self.particles,
             condition_prior=self.condition_prior,
             madnis=self.cfg.collision.madnis,
-            allocation=self.cfg.collision.allocation,
+            allocate_dynamic=self.cfg.collision.allocate_dynamic,
         )
         n_lam = int(self.cfg.evaluation.num_couplings)
         assert not self.condition_prior.dim or n_lam % 2 == 1, (
@@ -199,7 +199,7 @@ class BestThermalizationExperiment(BaseExperiment):
     def train(self):
         particle = self.particles[0]
         particle.set_logx(0.0)
-        warm_start_eta(particle, self.condition0, self._pretrain_bs, self.condition_prior)
+        warm_start_eta(particle, self.condition0)
         super().train()  # sigmoid fit at t=0 (the boundary condition)
         self._check_pretrain_gate()
         self.trajectory.snapshot(self.t0)  # after the gate: a gate retry retrains the params
@@ -249,15 +249,12 @@ class BestThermalizationExperiment(BaseExperiment):
 
         attempt = 0
 
-        def retrain():
+        def retrain():  # reinit wipes the eta correction; redo it
             nonlocal attempt
             attempt += 1
             if self.cfg.pretrain.reinit_on_retry:
                 reinit_pretrain_particles(self, attempt)
-                # reinit wiped the correction; redo it over the SAME prior the main path used
-                warm_start_eta(
-                    self.particles[0], self.condition0, self._pretrain_bs, self.condition_prior
-                )
+                warm_start_eta(self.particles[0], self.condition0)
             BaseExperiment.train(self)
 
         enforce_pretrain_gate(
@@ -268,9 +265,6 @@ class BestThermalizationExperiment(BaseExperiment):
         )
 
     def _march(self):
-        if self.t_max <= self.t0:
-            LOGGER.info(f"Skipping march (t_max={self.t_max:.3g} <= t0={self.t0:.3g})")
-            return
         particle = self.particles[0]
         self.telemetry = Telemetry(
             1,
@@ -289,9 +283,15 @@ class BestThermalizationExperiment(BaseExperiment):
             ip=0,
             condition_prior=self.condition_prior,
         )
+        # BEFORE the t_max gate: best_*_collision has no march, and its t=0 benchmark is exactly the
+        # curve the trained flow has to be measured on -- plain and MadNIS-sampled at one budget is
+        # the figure. The flow never touches the particles, so a skipped march is unaffected.
         madnis_pretrain(
             self.stepper, self.bath, self.cfg, logx0=self.t0, condition0=self.condition0
         )
+        if self.t_max <= self.t0:
+            LOGGER.info(f"Skipping march (t_max={self.t_max:.3g} <= t0={self.t0:.3g})")
+            return
         LOGGER.info(
             f"Marching t: {self.t0:.3g} -> {self.t_max:.3g} "
             f"(integrator={self.cfg.evolution.integrator}, dt={self.cfg.evolution.dlogx}, "

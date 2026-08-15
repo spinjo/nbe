@@ -5,7 +5,7 @@ import math
 
 import torch
 
-from beans.pretrain import pretrain_batch
+from beans.pretrain import TARGET_REL_FLOOR, pretrain_closure, validation_grid
 
 
 def f0(y, p0=3.0, w=2.0):
@@ -19,36 +19,37 @@ def _sigmoid_target(particle):
     return lambda y: particle.g_weight(y) * f0(y)
 
 
-@torch.no_grad()
-def warm_start_eta(particle, condition0, batchsize, condition_prior):
-    """One closed-form eta rescale a* = <g,t>_w/<g,g>_w, correcting corr's initial scale before the
-    sigmoid pretrain (corr inits to the mu=0,T=1 BE reference, off by ~10x from the sigmoid IC's
-    normalization, so the fit would otherwise start a decade away in scale).
+def _shift_eta_scale(particle, delta: float):
+    # scale eta by exp(delta) at fixed mixture shape: a uniform logit shift is softmax-invariant, so it
+    # lands entirely in corr. Direct params carry it in the raw buffer, an MLP head in the output bias.
+    buffer = getattr(particle.net, "generator_params", None)
+    if buffer is None:
+        buffer = particle.net.output_layer.bias
+    buffer.copy_(particle.generator.generator.shift_log_norm(buffer, delta))
 
-    a* is the exact single-scalar least-squares minimizer under the SAME Fisher-Rao inner product the
-    fit itself minimizes, and the shift is uniform in condition, so one rescale serves the whole prior (f0
-    is condition-independent). Runs once per process before train(), plus once per pretrain retry that
-    reinits (pretrain.reinit_on_retry). Unrelated to the march's pin channel, which needs no
-    reparametrization."""
-    condition, y, t, w = pretrain_batch(
-        particle, condition0, batchsize, _sigmoid_target(particle), condition_prior
-    )
-    g = particle.fit_quantity(condition, y).reshape(-1).detach()
-    t = t.reshape(-1)
-    num, den = float((w * g * t).sum()), float((w * g * g).sum())
-    if den > 0.0 and num > 0.0:
-        particle.shift_corr(math.log(num / den))
+
+@torch.no_grad()
+def warm_start_eta(particle, condition0):
+    """Rescale eta onto the sigmoid IC before the fit: a* = int g dy / int g^2/t dy, the exact
+    single-scalar minimizer of the SAME Fisher-Rao objective (w = 1/t) the pretrain minimizes,
+    integrated on the validation grid rather than sampled. Condition-independent (f0 is), so one
+    rescale serves the whole prior.
+
+    corr inits at eta_equi, ~8x off a non-thermal IC -- best is the only experiment whose pretrain
+    target is not its own equilibrium. Not required for correctness (the gate retry absorbs it), but
+    over 12 seeds it takes the retry rate from 4/12 to 1/12 and the mean fit from 1065 to 733
+    iterations; the plain unweighted int g / int t ratio only reaches 2/12, so the weight is the
+    operative part."""
+    particle.prepare(condition0)
+    y = validation_grid(1000).to(condition0) * particle.temperature
+    t = (particle.g_weight(y) * f0(y)).abs()
+    t = t.clamp(min=TARGET_REL_FLOOR * t.max())
+    g = particle.live_g(y)
+    num, den = float(torch.trapezoid(g, y)), float(torch.trapezoid(g * g / t, y))
+    if num > 0.0 and den > 0.0:
+        _shift_eta_scale(particle, math.log(num / den))
 
 
 def sigmoid_pretrain_closure(particles, condition0, batchsize, condition_prior):
-    """Zero-arg closure -> per-particle [(condition, y, g_weight(y)*f0(y), w)] for optimizer.step (mirrors
-    beans/pretrain.py::equilibrium_pretrain_closure but regresses onto the sigmoid IC, not the BE
-    occupancy -- the boundary condition here is BEST's non-thermal f0, not equilibrium)."""
-
-    def closure():
-        return [
-            pretrain_batch(p, condition0, batchsize, _sigmoid_target(p), condition_prior)
-            for p in particles
-        ]
-
-    return closure
+    """pretrain_closure regressing onto BEST's non-thermal f0, not the equilibrium occupancy."""
+    return pretrain_closure(particles, condition0, batchsize, condition_prior, _sigmoid_target)

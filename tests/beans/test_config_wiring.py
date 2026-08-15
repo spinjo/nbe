@@ -4,6 +4,7 @@ import pytest
 import torch
 from hydra import compose, initialize_config_dir
 from hydra.core.global_hydra import GlobalHydra
+from hydra.errors import ConfigCompositionException
 from hydra.utils import instantiate
 
 from beans.mlp import MLP
@@ -73,6 +74,19 @@ def test_accumulate_batchsize_and_jump_guard_removed():
     assert "accumulate_batchsize" not in best.training
     assert best.training.batchsize == 2000
     assert "jump_guard" not in best.evolution
+
+
+def test_inner_mc_allocation_is_one_bool():
+    """The per-process inner-MC split is a single bool: the old `collision.allocation` section
+    (mode/floor/halflife) is gone, so a stale override of it fails to compose instead of silently
+    doing nothing."""
+    for name in ("best_2to3", "neff_runC", "phi4_1"):
+        cfg = _compose(name)
+        assert "allocation" not in cfg.collision
+        assert cfg.collision.allocate_dynamic is True
+
+    with pytest.raises(ConfigCompositionException):
+        _compose("best_2to3", ["collision.allocation.mode=uniform"])
 
 
 def test_collision_npz_dir_off_by_default_on_for_the_paper_config():
@@ -180,19 +194,18 @@ def test_neff_iia_rho_config_carries_the_conditional_companions():
 
 
 def test_neff_iia_rho2d_config_carries_the_r_axis_companions():
-    """r_bounds is the on/off knob for the joint (m_phi, r) march; BOTH axes must then be discrete
-    (one continuous column makes every row unique, which collapses both the flux strata and the pin
-    rows) and the eval grid gains its r points."""
+    """r_bounds is the on/off knob for the joint (m_phi, r) march. The MASS axis is stratified, the r
+    axis is not: the flux keys on the axes the batch can afford and prior-averages the rest, so a
+    continuous r keeps the mass strata at full width -- and the plane is evaluated at r values no
+    3-point support could have trained (scan31: +-0.09 in N_eff invented between them)."""
     cfg = _compose("neff_iia_rho2d")
     b = cfg.model.bsm
     assert b.r_bounds is not None and b.log_mass_width > 0.0
     lo, hi = (float(v) for v in b.r_bounds)
     assert 2.0 <= lo < hi <= 2.7  # the paper's viable band (their eq. 5)
     assert cfg.evaluation.num_r >= 3  # both anchors plus the centre are eval points
-    # BOTH axes stratified: the flux strata are the product support, and each must sit on the eval
-    # grid or the reported points are not sampled points
-    assert b.r_support == cfg.evaluation.num_r
-    assert b.mass_support == cfg.evaluation.num_masses
+    assert b.r_support is None
+    assert b.mass_support == cfg.evaluation.num_masses  # reported points must be sampled points
     # everything else rides on neff_iia_rho unchanged
     rho1d = _compose("neff_iia_rho")
     assert cfg.evaluation.num_masses == rho1d.evaluation.num_masses

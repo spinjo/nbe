@@ -78,7 +78,9 @@ matplotlib.rcParams.update(
 def _history(tel):
     """One run's validation MAE against the cumulative training seconds that bought it."""
     step = tel["aux/pretrain_val_step"].astype(int)
-    t = tel["aux/pretrain_train_time"][step]
+    # the step axis is a 1-based iteration COUNT (base_experiment._record_validation), train_time a
+    # 0-based per-iteration array, so the last validation indexes one past the end without the shift
+    t = tel["aux/pretrain_train_time"][step - 1]
     # zero on iteration 0, which carries the one-off CUDA warmup rather than either optimizer's cost
     return dict(step=step, mae=tel["aux/pretrain_val_mae"], time=t - t[0])
 

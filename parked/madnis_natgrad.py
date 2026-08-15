@@ -1,18 +1,18 @@
 """PARKED: MadNIS flow training by natural gradient, and the torch flow mirror it needs.
 
 Nothing in the production path imports this module. The shipped trainer is Adam-only
-(`beans/natgrad/flow_trainer.py`, `collision.madnis.training.mode=gd`): natgrad lost every measured
+(`beans/madnis.py`, `collision.madnis.training.mode=gd`): natgrad lost every measured
 in-march comparison (scan25/scan26_b -- its Gauss-Newton solve is rank-starved at any affordable
 batch), and its per-sample score Jacobian is the ONLY thing that needed a torch mirror of the flow.
 madspace's own backward sums global gradients over the batch, so isolating row i there costs one
 `call_backward` per row; the mirror's graph composes with `torch.func.vmap` instead, giving all n
-scores in one sweep. Values-only uses run on madspace directly (`CollisionTerm.get_madnis_score`).
+scores in one sweep. Values-only uses run on madspace directly (`MadnisSampler.score`).
 
 WHAT IT NEEDS TO COME BACK:
-  * `CollisionTerm`: a `flow_mirror` property (build a `FlowMirror` in `_init_madnis` alongside the
-    FunctionModules and `check_against` it), and `score_from_unit` split back out of
-    `get_madnis_score` so the Jacobian can differentiate the non-flow tail with (u, log_det) leaves.
-  * `CollisionTerm._finish_train_stash`: the uniform-subsample fork (the GN solve needs
+  * `MadnisSampler`: a `flow_mirror` attribute (build a `FlowMirror` in `__init__` alongside the
+    FunctionModules and `check_against` it), and `score_from_unit` split back out of `score` so the
+    Jacobian can differentiate the non-flow tail with (u, log_det) leaves.
+  * `MadnisSampler.finish_stash`: the uniform-subsample fork (the GN solve needs
     g-distributed rows and the `c` variation across them; a c-resampled batch has a zero RHS) and
     `TrainStash.n_val`.
   * `FlowTrainer`: the mode dispatch at the end of `step`, `_NATGRAD_MAX_TRAIN` in `train_size`,
@@ -22,7 +22,7 @@ WHAT IT NEEDS TO COME BACK:
 
 The mirror also sidestepped madspace's multi-threaded CPU backward, which drops gradient
 contributions at fan-out locals (fixed upstream, unreleased as of 0.1.2); the live tree pins CPU
-madspace to one thread instead (`beans/bath.py::_madnis_context`).
+madspace to one thread instead (`beans/phasespace.py::context`).
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ import math
 
 import torch
 
-from beans.natgrad.flow_trainer import FlowTrainer
+from beans.madnis import FlowTrainer
 from beans.natgrad.solvers import (
     AssembledSVDSolver,
     GradientSolver,
@@ -66,12 +66,12 @@ def _own_madspace(outputs, device):
     with no ordering against copies torch has merely ENQUEUED. Taking `outputs` as an argument is
     what holds them across the drain, so the caller cannot get the order wrong; it may drop them
     once this returns. The clone is unconditional: on CPU the next madspace call still recycles the
-    pool out from under the view. bath._madspace_call carries the same rule for the chunked sites.
+    pool out from under the view. phasespace.row_chunks carries the same rule for the chunked sites.
     """
     owned = [t.clone() for t in outputs]
     if device.type == "cuda":
         # a current-stream sync would cover the clones on their own; device-wide is the
-        # conservative match to _madspace_call, and free at the rate this helper is called
+        # conservative match to phasespace.MAX_ROWS, and free at the rate this helper is called
         torch.cuda.synchronize(device)
     return owned
 
@@ -263,7 +263,7 @@ class FlowMirror:
 
 class FlowScoreJacobian:
     """Per-sample parameter score S[i,:] = d/dtheta log g_theta(v_i) for a CollisionTerm's inverse
-    flow, from ONE vmapped backward sweep over the term's ``FlowMirror``. Cost is O(n_train):
+    flow, from ONE vmapped backward sweep over the sampler's ``FlowMirror``. Cost is O(n_train):
     madspace's own backward sums global gradients over the whole batch, so isolating one row there
     costs a full sweep per row.
 
@@ -271,14 +271,14 @@ class FlowScoreJacobian:
     the distribution-function fit.
     """
 
-    def __init__(self, term, v, cond=None, row=None):
-        # term: CollisionTerm; v: (n_train, D); cond: (n_train, K) per-row flow condition (None for
-        # an unconditional flow); row: the outer row of each training row (see i_rest_prepared)
-        self.term = term
+    def __init__(self, sampler, v, cond=None, row=None):
+        # sampler: MadnisSampler; v: (n_train, D); cond: (n_train, K) per-row flow condition (None
+        # for an unconditional flow); row: the outer row of each training row (see i_rest_prepared)
+        self.sampler = sampler
         self.v = v.detach()
         self.cond = None if cond is None else cond.detach()
         self.row = row
-        gp = term.flow_params()
+        gp = sampler.flow_inv.global_params
         self._names = list(gp.keys())
         self._shapes = [gp[n].shape for n in self._names]
         self._numel = [s.numel() for s in self._shapes]
@@ -287,20 +287,23 @@ class FlowScoreJacobian:
     @torch.no_grad()
     def values(self):
         """Score at the LIVE theta, no grad -- the post-step loss eval on the no-line-search path."""
-        return self.term.get_madnis_score(self.v, self.cond, self.row)
+        return self.sampler.score(self.v, self.cond, self.row)
 
     def assemble(self, chunk_size=None):
         """S (n_train, Np). chunk_size caps the rows vmap batches at once (pure memory knob)."""
-        mirror = self.term.flow_mirror
-        params = dict(self.term.flow_params())
+        mirror = self.sampler.flow_mirror
+        params = dict(self.sampler.flow_inv.global_params)
         # values pass: its theta-graph is never used (vmap rebuilds one per row below)
         with torch.no_grad():
             u, log_det = mirror.inverse(params, self.v, self.cond)
         # only the particle tail below reads prepared state; the vmapped mirror sweep does not
-        with self.term.i_rest_prepared(self.row), torch.enable_grad():  # robust to a no_grad caller
+        with (
+            self.sampler.i_rest_prepared(self.row),
+            torch.enable_grad(),
+        ):  # robust to a no_grad caller
             u_d = u.detach().requires_grad_(True)
             ld_d = log_det.detach().requires_grad_(True)
-            log_g = self.term.score_from_unit(u_d, ld_d)
+            log_g = self.sampler.score_from_unit(u_d, ld_d)
             # elementwise postprocessing (no cross-row mixing) -> sum-then-grad gives the exact
             # PER-ROW local cotangent in one cheap plain-torch call
             du, dld = torch.autograd.grad(log_g.sum(), [u_d, ld_d])
@@ -326,7 +329,7 @@ class FlowScoreJacobian:
         return S
 
     def unflatten(self, flat):
-        """flat (Np,) -> dict matching term.flow_params()' keys/shapes (the update to apply)."""
+        """flat (Np,) -> dict matching the flow's global_params keys/shapes (the update to apply)."""
         out, off = {}, 0
         for n, sh, ne in zip(self._names, self._shapes, self._numel, strict=True):
             out[n] = flat[off : off + ne].reshape(sh)
@@ -342,7 +345,7 @@ class MadnisNatgradTrainer(FlowTrainer):
     adaptation (lm.*) keyed to the accept/reject signal.
 
     Not runnable as it stands -- `FlowTrainer.__init__`/`step`/`train_size` no longer branch on the
-    mode, and the CollisionTerm surface `FlowScoreJacobian` reads is gone (see the module docstring).
+    mode, and the MadnisSampler surface `FlowScoreJacobian` reads is gone (see the module docstring).
     """
 
     def _init_natgrad(self, training_cfg):
@@ -408,7 +411,7 @@ class MadnisNatgradTrainer(FlowTrainer):
         of their difference, not of the loss level (which is ~14x larger here and would accept
         anything short of a blow-up)."""
         v_cat, cond_cat, row_cat, n_solve = split
-        gp = self.term.flow_params()
+        gp = self.sampler.flow_inv.global_params
         names = list(delta.keys())
         snap = {n: gp[n].detach().clone() for n in names}
         held = v_cat.shape[0] > n_solve
@@ -417,7 +420,7 @@ class MadnisNatgradTrainer(FlowTrainer):
         for _ in range(self.max_backtracks):
             for n in names:
                 gp[n].data.copy_(snap[n]).add_(delta[n], alpha=scale)
-            log_g = self.term.get_madnis_score(v_cat, cond_cat, row_cat)
+            log_g = self.sampler.score(v_cat, cond_cat, row_cat)
             post = float(self._loss(log_g[:n_solve], c_solve, lqb_solve))
             if held:
                 post_rows = self._loss_rows(log_g[n_solve:], c_val, lqb_val)
@@ -446,7 +449,7 @@ class MadnisNatgradTrainer(FlowTrainer):
         def sub(t, s):  # slice that tolerates an absent condition
             return None if t is None else t[s]
 
-        op = FlowScoreJacobian(self.term, v[:n_solve], sub(cond, slice(n_solve)), row[:n_solve])
+        op = FlowScoreJacobian(self.sampler, v[:n_solve], sub(cond, slice(n_solve)), row[:n_solve])
         # E_g[s]=0 -> centering is a no-op in expectation; kept for variance reduction
         c_centered = c_solve - c_solve.mean()
         self.solver.diag_shift = self.diag_shift  # persist LM adaptation across steps
@@ -458,7 +461,7 @@ class MadnisNatgradTrainer(FlowTrainer):
             with torch.no_grad():
                 val_slice = slice(n_solve, None)
                 val_rows = self._loss_rows(
-                    self.term.get_madnis_score(v[val_slice], sub(cond, val_slice), row[val_slice]),
+                    self.sampler.score(v[val_slice], sub(cond, val_slice), row[val_slice]),
                     c_val,
                     lqb_val,
                 )
@@ -479,7 +482,7 @@ class MadnisNatgradTrainer(FlowTrainer):
             delta_norm = float(capped.norm())
             delta = op.unflatten(capped)
             if not self.line_search:
-                gp = self.term.flow_params()
+                gp = self.sampler.flow_inv.global_params
                 with torch.no_grad():
                     for n in delta:
                         gp[n].data.add_(delta[n])

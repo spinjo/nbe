@@ -13,11 +13,11 @@ from omegaconf import OmegaConf
 
 import beans.bath as bath_mod
 from beans.bath import Bath, CollisionTerm
-from beans.natgrad.flow_condition import FlowCondition, automatic_names, forced_conditions
+from beans.madnis import FlowCondition, FlowLayout
 from beans.particle import EquilibriumParticle, LearnedParticle
 
 GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
-# full config (as the bath receives from cfg.collision.madnis); training.mode=None -> no FlowTrainer
+# full config (as the bath receives from cfg.collision.madnis); training off -> no FlowTrainer
 MADNIS_CFG = OmegaConf.create(
     dict(
         enabled=True,
@@ -26,7 +26,7 @@ MADNIS_CFG = OmegaConf.create(
         subnet_layers=2,
         loss="variance",
         training=dict(
-            mode=None,
+            enabled=False,
             lr=1e-3,
             train_fraction=0.01,
             init_seed=None,
@@ -167,7 +167,7 @@ def test_off_path_builds_no_flow():
 
     torch.manual_seed(3)
     a = bath.get_collision_step_term(y1, 64)
-    assert bath.process_list[0]._flow_fwd is None  # nothing constructed when disabled
+    assert bath.process_list[0].madnis is None  # nothing constructed when disabled
     torch.manual_seed(3)
     b = bath.get_collision_step_term(y1, 64)
     torch.testing.assert_close(a.step_term, b.step_term, rtol=0, atol=0)  # deterministic
@@ -177,7 +177,7 @@ def test_disabled_flag_is_off():
     torch.set_default_dtype(torch.float64)
     p = _learned_particle()
     bath = _MadnisMockBath([p], madnis=OmegaConf.merge(MADNIS_CFG, {"enabled": False}))
-    assert bath.madnis_cfg is None
+    assert not bath.madnis.enabled
 
 
 # --------------------------------------------------------------------------- unbiasedness
@@ -211,18 +211,11 @@ def test_unbiased_2to3():
     _unbiased((0, 0), (0, 0, 0))  # number-changing channel
 
 
-def test_unbiased_unconditional_flow():
-    """The estimator invariant does not depend on the condition set: same check with the flow forced
-    unconditional (the pre-conditioning proposal family)."""
-    with forced_conditions([]):
-        _unbiased((0, 0), (0, 0))
-
-
 # --------------------------------------------------------------------------- gauge fixing
 
 
 def test_get_Lambda_is_rotation_invariant():
-    """The premise the gauge-fixed parametrization rests on (bath._FlowLayout): the integrand is a
+    """The premise the gauge-fixed parametrization rests on (madnis.FlowLayout): the integrand is a
     function of |p| and invariants only, so rotating the WHOLE configuration changes nothing -- which
     is what makes pinning the observed leg to +z a free choice. If a species ever reads momentum
     COMPONENTS, this is the test that catches it."""
@@ -255,8 +248,8 @@ def test_flow_layout_drops_exactly_one_gauge_azimuth():
         ((0, 0, 0), (0, 0, 0), 10),  # 3->3: was 11
     ):
         proc = CollisionTerm(idxs_in=idxs_in, idxs_out=idxs_out, particles=[_learned_particle()])
-        lay = proc._flow_layout
-        assert proc._madnis_D == dim == lay.dim
+        lay = FlowLayout.of(proc)
+        assert dim == lay.dim
         assert lay.dphi[0] is None and all(c is not None for c in lay.dphi[1:])
         used = [*lay.y, *lay.costheta, *(c for c in lay.dphi if c is not None)]
         used += list(range(lay.randoms.start, lay.randoms.stop))
@@ -275,10 +268,10 @@ def test_the_gauge_azimuth_cannot_reach_the_integrand():
     y1, _ = p.sample(1)
     # ONE bath: madspace's own parameter init is unseeded, so two flows are never comparable
     bath = _MadnisMockBath([p], (0, 0), (0, 0), madnis=MADNIS_CFG)
-    bath._ensure_madnis(y1.device)
+    bath.madnis.build(y1.device)
     g = torch.Generator().manual_seed(11)  # a flow that actually moves the cube
     with torch.no_grad():
-        for t in bath.process_list[0]._flow_fwd.global_params.values():
+        for t in bath.process_list[0].madnis.flow_fwd.global_params.values():
             t.add_(0.05 * torch.randn(t.shape, generator=g, dtype=t.dtype))
 
     def step_term_at(phi_value):
@@ -313,22 +306,22 @@ def test_equilibrium_stationary_with_flow():
 
 
 def test_score_matches_log_q_sample():
-    """The stashed log_q_sub equals get_madnis_score at the stashed v_sub (the score identity)."""
+    """The stashed log_q equals MadnisSampler.score at the stashed v (the score identity)."""
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     p = _learned_particle(mass=1.0, is_boson=True)
-    train = OmegaConf.merge(MADNIS_CFG.training, {"mode": "gd"})
+    train = OmegaConf.merge(MADNIS_CFG.training, {"enabled": True})
     bath = _MadnisMockBath(
         [p], (0, 0), (0, 0, 0), madnis=OmegaConf.merge(MADNIS_CFG, {"training": train})
     )
     p.prepare(torch.zeros(1, 0))  # shape[0]=1 broadcasts against the flat stash rows
     y1, _ = p.sample(1)
     proc = bath.process_list[0]
-    bath._ensure_madnis(y1.device)
+    bath.madnis.build(y1.device)
     with torch.no_grad():
         proc.sample_phase_space(128, y1)
-        stash = proc._train_stash
-        score = proc.get_madnis_score(stash.v, stash.cond)
+        stash = proc.madnis.stash
+        score = proc.madnis.score(stash.v, stash.cond)
     assert stash.cond.shape == (stash.v.shape[0], 1)  # y1-conditioned by default
     torch.testing.assert_close(score, stash.log_q, rtol=1e-9, atol=1e-9)
     assert torch.isfinite(score.exp()).all() and (score.exp() > 0).all()
@@ -360,48 +353,29 @@ def _cond_proc(condition):
     p = _learned_particle(mass=1.0, is_boson=True)
     p.prepare(condition)
     bath = _MadnisMockBath([p], (0, 0), (0, 0), madnis=MADNIS_CFG)
-    bath._ensure_madnis(torch.device("cpu"))
+    bath.madnis.build(torch.device("cpu"))
     return bath.process_list[0]
 
 
-def test_automatic_condition_set_follows_the_march():
+def test_condition_set_follows_the_march():
     """y1 always; condition only when the march carries control points -- no config knob either way."""
     proc = _cond_proc(torch.zeros(4, 0))
-    assert automatic_names(proc) == ["y1"]
-    assert proc._flow_cond.dim == 1 and proc._flow_fwd is not None
+    assert proc.madnis is not None and proc.madnis.condition.dim == 1
+    assert repr(proc.madnis.condition) == "[y1:1]"
 
     condition_proc = _cond_proc(torch.zeros(4, 2))  # a 2-wide condition-conditional march
-    assert automatic_names(condition_proc) == ["y1", "condition"]
-    assert condition_proc._flow_cond.dim == 3
-
-
-def test_forced_conditions_builds_an_unconditional_flow():
-    with forced_conditions([]):
-        proc = _cond_proc(torch.zeros(4, 0))
-    assert proc._flow_cond.dim == 0
-    assert automatic_names(proc) == ["y1"]  # the override is scoped to the block
+    assert condition_proc.madnis.condition.dim == 3
+    assert repr(condition_proc.madnis.condition) == "[y1:1,condition:2]"
 
 
 def test_y1_condition_columns_are_bounded_and_monotone():
-    """Both y1 parametrizations must be strictly increasing in y1 and live in (-1, 1) -- the flow's
-    subnets see them raw."""
+    """The y1 column must be strictly increasing in y1 and live in (-1, 1) -- the flow's subnets
+    see it raw."""
     proc = _cond_proc(torch.zeros(6, 0))
     y1 = torch.logspace(-2, 1.5, 6).reshape(-1, 1)
-    for name in ("y1", "y1_unit"):
-        cols = FlowCondition([name], proc).columns(proc, y1).reshape(-1)
-        assert cols.shape == (6,) and (cols > -1).all() and (cols < 1).all()
-        assert (cols.diff() > 0).all(), name
-
-
-def test_condition_width_change_after_build_raises():
-    """A flow built before the control points were known must fail loudly, not silently drop condition."""
-    proc = _cond_proc(torch.zeros(4, 0))
-    cond = FlowCondition(["condition"], proc)  # width 0 at build time
-    proc.particles[0].prepare(
-        torch.zeros(4, 2)
-    )  # ... the march turns out to be condition-conditional
-    with pytest.raises(RuntimeError, match="condition width changed"):
-        cond.columns(proc, torch.rand(4, 1))
+    cols = FlowCondition(proc).columns(y1).reshape(-1)
+    assert cols.shape == (6,) and (cols > -1).all() and (cols < 1).all()
+    assert (cols.diff() > 0).all()
 
 
 def test_flow_build_before_prepare_raises():
@@ -410,15 +384,7 @@ def test_flow_build_before_prepare_raises():
     torch.set_default_dtype(torch.float64)
     bath = _MadnisMockBath([_learned_particle()], (0, 0), (0, 0), madnis=MADNIS_CFG)
     with pytest.raises(RuntimeError, match="before the particles were prepared"):
-        bath._ensure_madnis(torch.device("cpu"))
-
-
-def test_unknown_and_duplicate_conditions_raise():
-    proc = _cond_proc(torch.zeros(2, 0))
-    with pytest.raises(ValueError, match="unknown madnis flow condition"):
-        FlowCondition(["logx"], proc)
-    with pytest.raises(ValueError, match="duplicate"):
-        FlowCondition(["y1", "y1"], proc)
+        bath.madnis.build(torch.device("cpu"))
 
 
 # --------------------------------------------------------------------------- prefix independence
@@ -442,8 +408,8 @@ def test_two_flows_independent():
             self.process_list_by_particle = {0: procs}
 
     bath = _TwoProc([p], MADNIS_CFG)
-    bath._ensure_madnis(torch.device("cpu"))  # builds without a prefix-collision ValueError
-    f0, f1 = bath.process_list[0]._flow_fwd, bath.process_list[1]._flow_fwd
+    bath.madnis.build(torch.device("cpu"))  # builds without a prefix-collision ValueError
+    f0, f1 = bath.process_list[0].madnis.flow_fwd, bath.process_list[1].madnis.flow_fwd
     assert f0 is not None and f1 is not None
     # independent random inits: the sorted parameter vectors differ (names carry distinct prefixes)
     v0 = torch.sort(torch.cat([p.flatten() for p in f0.parameters()])).values

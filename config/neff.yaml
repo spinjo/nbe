@@ -54,9 +54,7 @@ model:
                             # T-only form. Ignored unless neutrino_fd.
 
 electron_particle:
- num_quad: 32               # EM source-moment quadrature (separate from the collision MC); hermgauss
-                            # resolves the massive-electron source rho_e-3P_e=2m^2 eta_e spectrally
- quadrature: hermgauss
+ num_quad: 32               # EM source-moment quadrature (separate from the collision MC)
 
 bath:
  _target_: experiments.neff.bath.NeffNoMixing

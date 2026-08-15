@@ -10,7 +10,7 @@ import math
 import torch
 
 from beans.bath import Bath, CollisionStepTerm, CollisionTerm
-from beans.conditioning import condition_groups
+from beans.conditioning import condition_groups, stratum_columns
 from beans.estimators import ratio_flux
 from beans.kinematics import minkowski_inner
 from beans.logger import LOGGER
@@ -132,16 +132,19 @@ class NeffBathBase(Bath):
 
     def _flux_groups(self, p):
         """(inverse indices, n_groups) of the outer batch's condition strata -- rows sharing a
-        control point EXACTLY, on every column -- or None when the flux is the plain scalar ratio
-        (unconditional march).
+        control point EXACTLY on every column the batch can afford to resolve -- or None when the
+        flux is the plain scalar ratio (unconditional march).
 
         The flux is a ratio of two y-integrals at fixed condition, so a stratum needs several rows to
-        average the y direction over. A continuous prior gives one row per stratum, which estimates
-        the ratio of the integrands rather than the ratio of the integrals; `flux_min_rows` warns
-        once when that is what the run is doing (the pin rows, being linear, keep their strata at
-        one row and so use `condition_groups` unguarded)."""
+        average the y direction over. `stratum_columns` spends the batch on the axes it can afford
+        and drops the rest, which keeps a continuous axis continuous IN TRAINING while the flux
+        carries a prior average over it. When not even the coarsest axis fits, the full key is used
+        anyway -- one row per stratum, a ratio of integrands rather than of integrals -- and
+        `flux_min_rows` warns once (the pin rows, being linear, keep their one-row strata and so use
+        `condition_groups` unguarded)."""
         condition = p.condition
-        groups = condition_groups(condition, min_rows=1)
+        columns = stratum_columns(condition, self.flux_min_rows)
+        groups = condition_groups(condition, min_rows=1, columns=columns or None)
         if groups is None:
             return None
         inv, n_groups = groups
@@ -614,14 +617,13 @@ class NeffMixing(NeffBathBase):
         needs the off-diagonal D_ab at these nodes) and the deterministic oscillation source S_a is
         added to the step."""
         y1 = y1.reshape(-1, 1)
-        self._ensure_madnis(y1.device)
+        self.madnis.build(y1.device)
         p = self.particles[ip]
         E1 = p.get_energy(y1)
         H = self.get_hubble().reshape(-1, 1)
         denom = 2 * E1 * H
-        for proc in self.process_list_by_particle[ip]:
-            # deliverable row weight needs the step term's own 2*E1*H (see Bath.get_collision_step_term)
-            proc._train_denom = denom
+        # deliverable row weight needs the step term's own 2*E1*H (see Bath.get_collision_step_term)
+        self.madnis.set_train_denom(self.process_list_by_particle[ip], denom)
 
         # net (Ns, N) and kappa (Ns, 9, N) -- the kappa grid carries the flavour axis, hence its own
         # divisor. Budget split and per-process reduction are the base Bath's (see _draw_species).

@@ -25,15 +25,12 @@ evolution:
                             # scan18: 1e-3 -> 1e-4 moves N_eff by ~1e-3 and matches convergence to 1e-4.
 
 electron_particle:
- quadrature: hermgauss       # resolves the rho_e-3P_e=2m^2 eta_e sqrt(zeta) branch; laguerre is insufficient
- num_quad: 64                # here, and the rule is fixed at construction (m/T sweeps the whole march)
+ num_quad: 64
 
 collision:
  nsamples: 5000           # TOTAL over the five processes=all carriers per neutrino species (self,
                           # cross, fcann, e-scattering, e-annihilation), i.e. neff.yaml's 1000 each at
-                          # the uniform split. This is the config the variance split pays off on: the
-                          # sigma sits in self+cross while fcann and e-annihilation take 20% of the
-                          # budget each for 1-5% of the sigma.
+                          # the uniform split
 
 evaluation:
  nsamples: 10000          # likewise TOTAL over the five carriers (2000 each)

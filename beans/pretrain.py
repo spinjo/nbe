@@ -1,4 +1,4 @@
-"""Pretrain particles to the x0 boundary condition, at condition0 alone or over a ConditionPrior.
+"""Fit particles to the x0 boundary condition, at condition0 alone or over a ConditionPrior.
 
 Support comes from the particle's OWN outer law under the target-anchored Fisher-Rao weight
 w = 1/(q*t): the 1/q cancels the draw density as ODEStepper._weights does for the march, so the
@@ -7,11 +7,7 @@ objective is the fixed functional int (g-t)^2/t dy however training moves the mo
 import torch
 
 Z_DECADES = (-2.0, 2.0)  # log10(y/T) window the validation grid and the boundary metrics span
-
-# Relative floor on the Fisher-Rao denominator (the march's weight_rel_floor idiom): int r^2/t dy
-# diverges once the model's tail decays slower than sqrt(t), so flooring t at rel_floor*max(t) keeps
-# the objective relative-error where t is resolvable and plain L2 below that.
-TARGET_REL_FLOOR = 1e-8
+TARGET_REL_FLOOR = 1e-8  # int r^2/t dy diverges once the tail decays slower than sqrt(t)
 
 
 def validation_grid(n=1000):
@@ -20,22 +16,10 @@ def validation_grid(n=1000):
 
 
 @torch.no_grad()
-def pretrain_support(particle, batchsize):
-    """(y, log_q): outer draw from the prepared particle's own law and the LOG density it was drawn
-    from, one sample per prepared control point (ODEStepper._draw_outer / _sampling_density for the
-    march). Log, not q: the tail densities underflow, and fisher_rao_weights needs their log anyway."""
-    nsamples = max(1, batchsize // particle.condition.shape[0])
-    # the draw already returns its own log-density; recomputing it costs a second mixture log_prob
-    # (plus the Pauli-norm chain for a fermion) over the whole batch, every pretrain step
-    y, lp = particle.sample_outer(nsamples)
-    return y.reshape(-1), lp.reshape(-1)
-
-
-@torch.no_grad()
 def fisher_rao_weights(log_q, target, rel_floor=TARGET_REL_FLOOR):
-    """w = 1/(q*max(t, rel_floor*t_max)), normalized to mean 1 so the loss scale matches an unweighted
-    fit. Consumes log q, and builds the product in log space: q and t both decay exponentially in the
-    tail, where q alone already underflows fp32."""
+    """w = 1/(q*max(t, rel_floor*t_max)), mean-1 normalized; flooring t keeps the objective
+    relative-error where t is resolvable and plain L2 below that. Built in log space and consuming
+    log q, because q and t both decay exponentially and their product underflows in the tail."""
     t = target.reshape(-1).abs()
     t = t.clamp(min=rel_floor * t.max()) if rel_floor > 0.0 else t
     log_w = -(log_q.reshape(-1) + t.clamp(min=torch.finfo(t.dtype).tiny).log())
@@ -43,36 +27,39 @@ def fisher_rao_weights(log_q, target, rel_floor=TARGET_REL_FLOOR):
     return w / w.mean()
 
 
-def pretrain_condition(particle, condition0, batchsize, condition_prior):
-    """(batchsize, condition_dim) control points for one pretrain batch, `particle` prepared there.
-
-    No axes -> condition0 alone, prepared at B=1 and broadcast by natgrad_constants; a prior with
-    axes gives every row its own control point, fitting the boundary condition across all of it."""
-    if not condition_prior.dim:
-        particle.prepare(condition0)
-        return condition0.expand(batchsize, -1)
-    condition = condition_prior.sample(batchsize, device=condition0.device, dtype=condition0.dtype)
-    particle.prepare(condition)
-    return condition
-
-
 def pretrain_batch(particle, condition0, batchsize, target_fn, condition_prior):
-    """One (condition, y, target, weights) fit batch for `particle`: prepare, self-draw, evaluate
-    the target on that support, weight it Fisher-Rao. `target_fn` maps (Ns,) y -> the target in the particle's
-    own fit_quantity units."""
-    condition = pretrain_condition(particle, condition0, batchsize, condition_prior)
-    y, log_q = pretrain_support(particle, batchsize)
+    """One (condition, y, target, w) fit batch: prepare `particle`, draw its own outer support (as
+    ODEStepper._draw_outer does), evaluate `target_fn` there and weight it Fisher-Rao.
+
+    No prior axes -> condition0 alone, prepared at B=1 and broadcast by natgrad_constants; a prior
+    with axes gives every row its own control point. `target_fn` maps (Ns,) y -> the target in the
+    particle's own fit_quantity units."""
+    if condition_prior.dim:
+        condition = condition_prior.sample(
+            batchsize, device=condition0.device, dtype=condition0.dtype
+        )
+        particle.prepare(condition)
+    else:
+        particle.prepare(condition0)
+        condition = condition0.expand(batchsize, -1)
+    with (
+        torch.no_grad()
+    ):  # the draw returns its own log-density; recomputing it costs a second pass
+        y, log_q = particle.sample_outer(max(1, batchsize // particle.condition.shape[0]))
+    y, log_q = y.reshape(-1), log_q.reshape(-1)
     target = target_fn(y)
     return condition, y, target, fisher_rao_weights(log_q, target)
 
 
+def pretrain_closure(particles, condition0, batchsize, condition_prior, target_for):
+    """Zero-arg closure -> per-particle [(condition, y, target, w)] for optimizer.step."""
+    return lambda: [
+        pretrain_batch(p, condition0, batchsize, target_for(p), condition_prior) for p in particles
+    ]
+
+
 def equilibrium_pretrain_closure(particles, condition0, batchsize, condition_prior):
-    """Zero-arg closure -> per-particle [(condition, y, equilibrium_g(y), w)] for optimizer.step."""
-
-    def closure():
-        return [
-            pretrain_batch(p, condition0, batchsize, p.equilibrium_g, condition_prior)
-            for p in particles
-        ]
-
-    return closure
+    """pretrain_closure regressing each particle onto its own equilibrium occupancy."""
+    return pretrain_closure(
+        particles, condition0, batchsize, condition_prior, lambda p: p.equilibrium_g
+    )

@@ -651,7 +651,7 @@ def test_madnis_pretrain_trains_and_records_curves():
     assert len(stepper.tel.get_aux("madnis_pretrain_loss_pre")) == 3
     assert len(out["std_ratio"]) == 1
     # the pretrain's train_fraction override is restored for the march that follows
-    assert bath.process_list[0]._flow_trainer.train_fraction == TRAIN_CFG["train_fraction"]
+    assert bath.process_list[0].madnis.trainer.train_fraction == TRAIN_CFG["train_fraction"]
 
 
 def test_madnis_pretrain_is_a_noop_when_disabled():
@@ -660,7 +660,7 @@ def test_madnis_pretrain_is_a_noop_when_disabled():
     cfg = _madnis_cfg(enabled=False)
     stepper, bath, condition0 = _pretrain_fixture(cfg)
     assert madnis_pretrain(stepper, bath, cfg, logx0=0.0, condition0=condition0) is None
-    assert bath.process_list[0]._flow_fwd is None  # not even built
+    assert bath.process_list[0].madnis is None  # not even built
 
 
 def test_plateaued_predicate():

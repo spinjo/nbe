@@ -1,14 +1,15 @@
-"""Telemetry collection-class unit tests: slot lifecycle, curve alignment, step_line, npz
-round-trip, and the ess / pareto_k / max_share / _derived helpers."""
+"""Telemetry collection-class unit tests: slot lifecycle, curve alignment, step_line, the npz
+layout, and the ess / pareto_k / max_share / _cumsum helpers."""
 
 import math
 
+import numpy as np
 import pytest
 import torch
 
 from beans.estimators import ess, max_share, pareto_k
 from beans.telemetry import Telemetry
-from beans.telemetry_plots import _cumsum, _derived
+from beans.telemetry_plots import _cumsum
 
 
 def _one_slot(tel, clock, **step):
@@ -26,7 +27,6 @@ def test_slot_alignment_and_backpad():
     tel.rec("fres", 0.5)
     tel.rec("err", 0.3)
     tel.end_step(1.0)
-    assert tel.n_steps() == 2
     assert tel.get("fres") == [1.0, 0.5]
     assert tel.get("err") == [None, 0.3]
     assert tel.clock == [0.0, 1.0]
@@ -49,8 +49,8 @@ def test_species_and_picard():
     tel.rec_iter("step_scale", 1.0)
     tel.rec_iter("step_scale", 0.5)
     tel.end_step(0.0)
-    assert tel.get_species("ess") == [[1.0, 2.0, None]]
     assert tel.get_species_line("ess", 1) == [2.0]
+    assert tel.get_species_line("ess", 2) == [None]
     assert tel.get_picard("step_scale") == [[1.0, 0.5]]
 
 
@@ -98,7 +98,8 @@ def test_step_line_renders_ess_as_a_batch_percentage():
     assert "ess=98%" in tel.step_line("t=0")  # min over species, as a fraction of the batch
 
 
-def test_npz_roundtrip(tmp_path):
+def test_npz_layout(tmp_path):
+    """The saved layout is the contract the scan/paper analysis scripts read with a plain np.load."""
     tel = Telemetry(n_species=2, clock_label="x", log_clock=True, batchsize=64)
     tel.begin_step()
     tel.rec("fres", 0.5)
@@ -119,20 +120,22 @@ def test_npz_roundtrip(tmp_path):
 
     path = tmp_path / "telemetry.npz"
     tel.save_npz(str(path))
-    back = Telemetry.load_npz(str(path))
+    back = np.load(str(path), allow_pickle=True)
 
-    assert back.n_species == 2
-    assert back.clock_label == "x"
-    assert back.log_clock is True
-    assert back.batchsize == 64
-    assert back.clock == [0.1, 0.2]
-    assert back.get("fres") == [0.5, 0.2]
-    assert back.get("flag") == ["healthy", None]  # string hole preserved
-    assert back.get("held") == [0.0, 1.0]  # bools -> 0/1 float
-    assert back.get_species("drift_n")[0] == [1e-3, -2e-3]
-    assert back.get_picard("step_scale") == [[1.0, 0.5], [1.0]]
-    assert back.get_picard("cond") == [[3.0], []]  # a None trajectory saves/loads as empty
-    assert back.get_aux("pretrain_val_loss") == [1e-2, 1e-4, 1e-6]  # 3 entries vs 2 clock slots
+    assert int(back["meta/n_species"]) == 2
+    assert str(back["meta/clock_label"]) == "x"
+    assert int(back["meta/log_clock"]) == 1
+    assert int(back["meta/batchsize"]) == 64
+    assert back["clock"].tolist() == [0.1, 0.2]
+    assert back["step/fres"].tolist() == [0.5, 0.2]
+    assert back["legend/flag"].tolist() == ["healthy"]
+    assert back["step/flag"].tolist() == [0, -1]  # string hole -> code -1
+    assert back["step/held"].tolist() == [0.0, 1.0]  # bools -> 0/1 float
+    assert back["spec/drift_n"][0].tolist() == [1e-3, -2e-3]
+    assert back["picard/step_scale_lens"].tolist() == [2, 1]
+    assert back["picard/step_scale_vals"].tolist() == [1.0, 0.5, 1.0]
+    assert back["picard/cond_lens"].tolist() == [1, 0]  # a None trajectory saves as length 0
+    assert back["aux/pretrain_val_loss"].tolist() == [1e-2, 1e-4, 1e-6]  # 3 entries, 2 clock slots
 
 
 def test_ess():
@@ -141,15 +144,6 @@ def test_ess():
     assert ess([2.0, 2.0, 0.0, 0.0]) == pytest.approx(2.0)  # zero weights don't count
     assert math.isnan(ess([]))
     assert math.isnan(ess([0.0, 0.0]))
-
-
-def test_derived_propagates_holes():
-    tel = Telemetry(n_species=1)
-    _one_slot(tel, 0.0, a=4.0, b=2.0)
-    _one_slot(tel, 1.0, a=9.0)  # b missing -> hole
-    _one_slot(tel, 2.0, a=1.0, b=0.0)  # division by zero -> hole, not a crash
-    assert _derived(tel, lambda x, y: x / y, "a", "b") == [2.0, None, None]
-    assert _derived(tel, lambda x: x, "missing") == []  # a curve never recorded
 
 
 def test_cumsum_skips_held_slots():

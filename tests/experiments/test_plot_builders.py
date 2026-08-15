@@ -6,6 +6,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 
+import numpy as np
 from matplotlib.backends.backend_pdf import PdfPages
 
 from beans.telemetry import Telemetry
@@ -149,10 +150,10 @@ def test_stepping_pages_render_with_not_converged_crosses(tmp_path):
     assert out.stat().st_size > 0
 
 
-def test_telemetry_npz_written_and_reloadable(tmp_path):
+def test_telemetry_npz_written(tmp_path):
     tel = _make_telemetry()
     path = tmp_path / "telemetry.npz"
     tel.save_npz(str(path))
-    back = Telemetry.load_npz(str(path))
-    assert back.n_steps() == tel.n_steps()
-    assert back.get("fres") == tel.get("fres")
+    back = np.load(str(path), allow_pickle=True)
+    assert back["clock"].tolist() == tel.clock
+    assert back["step/fres"].tolist() == tel.get("fres")

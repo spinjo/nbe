@@ -50,7 +50,7 @@ class Phi4SingleExperiment(BaseExperiment):
             self.cfg.bath,
             particles=self.particles,
             madnis=self.cfg.collision.madnis,
-            allocation=self.cfg.collision.allocation,
+            allocate_dynamic=self.cfg.collision.allocate_dynamic,
         )
         # ODEStepper needs self.optimizer, so it is built in _march()
         self.trajectory = ParameterTrajectory(particle)
@@ -150,6 +150,11 @@ class Phi4SingleExperiment(BaseExperiment):
         )
 
     def _march(self):
+        # logx_max == logx_min is the pretrain-only mode paper/equilibrium_runs.sh runs in, and it is
+        # the only mode an Adam optimizer is legal in -- build_stepper refuses one outright.
+        if self.logx_max <= self.logx0:
+            LOGGER.info(f"Skipping march (logx_max={self.logx_max:.3g} <= logx0={self.logx0:.3g})")
+            return
         particle = self.particles[0]
         self.stepper = build_stepper(
             self.cfg,

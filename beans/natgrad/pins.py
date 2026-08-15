@@ -28,7 +28,7 @@ from dataclasses import dataclass, fields
 import torch
 
 from ..conditioning import condition_groups
-from ..distributed import broadcast_floats
+from ..distributed import broadcast_list
 from .solvers import filtered_inverse, robust_eigh
 
 
@@ -209,7 +209,7 @@ class Pins:
         add them into the step totals. Called on EVERY rank, else a rank-dependent `skipped` would
         make the caller's warning rank-dependent too."""
         k = len(fields(PinDiag))
-        flat = broadcast_floats([v for d in self.diag for v in d.flatten()], device=self._device)
+        flat = broadcast_list([v for d in self.diag for v in d.flatten()], self._device)
         self.diag = [PinDiag(*flat[i * k : (i + 1) * k]) for i in range(len(self.diag))]
         if accumulate:
             for tot, d in zip(self.total, self.diag, strict=True):

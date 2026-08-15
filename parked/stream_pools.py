@@ -12,7 +12,7 @@ in `get_collision_step_term` / `get_collision_breakdown` with `pool.execute(proc
 
 Two caveats that were true then and still are: the thread pools are NOT reproducible for
 num_workers > 1, and the madspace `Context` is not race-safe, so flows must still be built serially
-(that is what `Bath._ensure_madnis` is for).
+(that is what `MadnisFlows.build` is for).
 """
 
 from concurrent.futures import ThreadPoolExecutor

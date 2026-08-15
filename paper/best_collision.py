@@ -11,9 +11,8 @@ precision meter both blocks quote, sigma_bar, is each series' own MC error over 
 needs no reference curve and reads the same on both processes -- see `_sigma_bar`.
 
 NBE runs at one budget in two sampling modes: plain phase-space sampling and the same budget drawn
-through the trained MadNIS flow (`beans_collision_madnis_*`, a separate run by construction -- the
-shipped collision config's t_max=0 skips the flow pretrain, so paper/collision_runs.sh trains it
-through scripts/madnis_sigma_driver.py). Both are unbiased for the same integral, so the pair reads
+through the trained MadNIS flow (`beans_collision_madnis_*`, the same config re-run with madnis on;
+paper/collision_runs.sh does both legs). Both are unbiased for the same integral, so the pair reads
 as a precision ladder at fixed N: what the flow buys is entirely in sigma_bar.
 Run: venv/bin/python paper/best_collision.py
 """

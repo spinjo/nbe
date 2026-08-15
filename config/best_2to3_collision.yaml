@@ -14,12 +14,12 @@ evolution:
 
 collision:
  madnis:
-  enabled: false   # as in best_2to2_collision: t_max=0 skips madnis_pretrain, so the inherited
-                   # enabled: true would benchmark an untrained flow
+  enabled: false   # as in best_2to2_collision: OFF is the plain leg, on is the MadNIS one
 
 evaluation:
- nsamples_collision: [2000, 20000, 2000000]   # MC budgets, TOTAL over the two processes -- 1e6 each,
-                                              # the budget BEST's own run is set to
+ nsamples_collision: [1000, 10000, 1000000]   # MC budgets, TOTAL phase-space points over the two
+                                              # processes (5e5 each at the even split), so the
+                                              # quoted N means the same thing here as on 2->2
  collision_npz_dir: paper   # paper/beans_collision_2to3_*.npz, overwritten on every run
  collision_npz_prefix: beans_collision_2to3   # keeps the 2->2 file set in paper/ untouched
  plot_results: false        # no march here, so results.pdf is a degenerate page

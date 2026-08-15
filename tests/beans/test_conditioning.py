@@ -1,7 +1,13 @@
 import pytest
 import torch
 
-from beans.conditioning import ConditionPrior, LinearAxis, LogAxis, condition_groups
+from beans.conditioning import (
+    ConditionPrior,
+    LinearAxis,
+    LogAxis,
+    condition_groups,
+    stratum_columns,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -154,7 +160,7 @@ def test_condition_groups_recovers_the_strata_of_a_discrete_prior():
     assert n_groups == 4 and inv.shape == (40,)
     for k in range(n_groups):
         assert torch.unique(c[inv == k], dim=0).shape[0] == 1  # one control point per stratum
-    # strata are the FULL row, so a discrete x continuous product is NOT stratified
+    # keyed on the FULL row by default, so a discrete x continuous product is NOT stratified
     prod = ConditionPrior(mass=LogAxis(0.5, support=4), r=LinearAxis(2.01, 2.7))
     assert condition_groups(prod.sample(40)) is None
     assert prod.support == 0
@@ -177,3 +183,40 @@ def test_condition_groups_declines_a_continuous_prior_and_an_empty_condition():
     single = ConditionPrior(mass=LogAxis(0.5, support=1)).sample(8)
     assert condition_groups(single) is None  # a single point
     assert condition_groups(None) is None
+
+
+def test_gate_counts_pin_a_discrete_axis_to_its_support():
+    """The gate must validate where the march DRAWS. A coarse `points` is for the continuous axes
+    only -- applying it to a discrete one gates masses the prior never samples, which is what a
+    975-point money-plot scan asks for when it shrinks the gate."""
+    prior = ConditionPrior(mass=LogAxis(0.7, support=9), r=LinearAxis(2.01, 2.7))
+    counts = {"mass": 39, "r": 25}
+    assert prior.gate_counts(counts, 5) == {"mass": 9, "r": 5}
+    assert prior.gate_counts(counts) == {"mass": 9, "r": 25}  # null -> the eval count
+    g = prior.gate_grid(prior.gate_counts(counts, 5))
+    assert g.shape == (45, 2)
+    drawn = torch.unique(prior.sample(4000)[:, 0])
+    assert torch.equal(torch.unique(g[:, 0]), drawn)  # every gate mass is a sampled mass
+    # a fully continuous prior has no support to pin to, so `points` reaches both axes
+    cont = ConditionPrior(mass=LogAxis(0.7), r=LinearAxis(2.01, 2.7))
+    assert cont.gate_counts(counts, 5) == {"mass": 5, "r": 5}
+
+
+def test_stratum_columns_buys_the_axes_the_batch_can_afford():
+    """Which columns a ratio estimator may key on: a continuous axis costs one stratum per row, so
+    it is dropped and its axis is prior-averaged instead of shattering the strata. Coarsest first,
+    and the budget is the PRODUCT over the kept axes."""
+    torch.manual_seed(0)
+    n = 400
+    mass = ConditionPrior(mass=LogAxis(0.5, support=4)).sample(n)
+    r = ConditionPrior(r=LinearAxis(2.01, 2.7)).sample(n)
+    r3 = ConditionPrior(r=LinearAxis(2.01, 2.7, support=3)).sample(n)
+    assert stratum_columns(torch.cat([mass, r], dim=-1), 4) == (0,)  # continuous r dropped
+    assert stratum_columns(torch.cat([mass, r3], dim=-1), 4) == (0, 1)  # 12 strata, 33 rows each
+    assert stratum_columns(torch.cat([mass, r3], dim=-1), 40) == (1,)  # coarsest axis first
+    assert stratum_columns(torch.cat([r, r], dim=-1), 4) == ()  # nothing affordable
+    assert stratum_columns(torch.zeros(8, 0), 4) == ()
+    assert stratum_columns(None, 4) == ()
+    # the key really is restricted to those columns
+    inv, n_groups = condition_groups(torch.cat([mass, r], dim=-1), min_rows=1, columns=(0,))
+    assert n_groups == 4 and torch.bincount(inv).tolist() == [n // 4] * 4
