@@ -1,6 +1,6 @@
-# Truncated solver: pseudo-inverse via a top-k randomized SVD of J (Halko), O(Ns*Np*k) -- cheapest
-# of the three but least precise. k must cover the effective rank above the noise floor; raise it
-# (the one problem-specific knob) if the fit stalls.
+# Truncated solver: pseudo-inverse via a top-k randomized SVD of J (Sven, arXiv:2604.01279),
+# O(Ns*Np*k) once J is assembled -- cheapest of the three decompositions but least precise. k must
+# cover the effective rank above the cut; raise it (the one problem-specific knob) if the fit stalls.
 defaults:
  - natgrad
  - _self_
@@ -9,5 +9,7 @@ natgrad:
  solver:
   name: truncated
   k: 64               # rank cap; must cover the effective rank (~output dim). Problem-specific.
+  rtol: 1e-4          # sigma-space cut, sigma_i < rtol*sigma_max drops. The paper sweeps 1e-4..1e-2
+                      # and finds the choice decisive; at the diag_shift below it is nearly inert.
   diag_shift: 1e-5    # relative Tikhonov lambda = diag_shift * eval_max
   power_iterations: 2  # randomized-SVD accuracy; raise if the top-k spectrum is poorly separated

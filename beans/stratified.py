@@ -1,23 +1,18 @@
 """Stratified outer y-sampling for the natgrad Boltzmann solve.
 
-Replaces B iid outer-momentum draws with an equal-mass stratified draw (one jittered point
-per 1/B-quantile stratum), which keeps every weighted sum S[h] = sum_i h(y_i)/(B q(y_i))
-unbiased while cutting its variance toward O(1/B^3) for smooth integrands. sample_stratified
-draws each row's law by inverse CDF (safeguarded Newton to CDF residual <= tol) and returns
-(y, log_q) -- log_q is the particle's own outer_log_prob; the O(tol) inversion residual is
-the only bias.
+Replaces B iid outer-momentum draws with an equal-mass stratified draw (one jittered point per
+1/B-quantile stratum), which keeps every weighted sum S[h] = sum_i h(y_i)/(B q(y_i)) unbiased while
+cutting its variance toward O(1/B^3) for smooth integrands.
 
 Every outer-draw law is, in z = kin/T space, q(z) = M(z)*w(z)/Z: a Gamma mixture M times an
-optional bounded acceptance weight w in (0,1] (w=None means an exact closed-form CDF; w!=None
-needs anchored Gauss-Legendre quadrature, see _weighted_cdf_table/_sample_weighted). Each
-particle class declares its law via stratified_law() (see StratifiedLaw); None means "not
-stratifiable", an iid fallback. Rows sharing one law are pooled into a single stratified draw
-of B = Ns*nsamples points; heterogeneous rows each get their own one of B equal strata via a
-random permutation (a 1-D Latin hypercube) and invert their own row's law -- unbiased per row
-regardless of heterogeneity.
+optional bounded acceptance weight w in (0,1]. w=None means an exact closed-form CDF; w!=None needs
+anchored Gauss-Legendre quadrature (see _weighted_cdf_table/_sample_weighted). Each particle class
+declares its law via stratified_law() (see StratifiedLaw); None means "not stratifiable", an iid
+fallback. Every slot gets its own one of B equal strata via a random permutation (a 1-D Latin
+hypercube) and inverts its own row's law -- unbiased per row regardless of heterogeneity. The
+O(tol) inverse-CDF residual is the only bias.
 """
 
-import math
 import warnings
 from dataclasses import dataclass
 
@@ -27,53 +22,25 @@ from beans.generator import GammaMixture
 from beans.quadrature import get_legendre_nodes_weights
 
 # CDF-residual accuracy of the inverse-CDF solve: a BIAS knob (the sampling density is displaced
-# from the reported log_q by O(tol)), not a variance knob. 1e-6 sits well below the solve's own MC
-# accuracy floor.
+# from the outer_log_prob its consumer evaluates by O(tol)), not a variance knob. 1e-6 sits well
+# below the solve's own MC accuracy floor.
 DEFAULT_TOL = 1e-6
-
-_WARNED = set()
-
-
-def _warn_once(key, msg):
-    # the residual is interpolated into the message, and Python's default filter keys on the TEXT --
-    # so a varying residual would warn on every non-converged call and flood a long march. The key
-    # carries the call site and the residual decade, so a different solver or a worsening residual
-    # is still reported once each.
-    if key not in _WARNED:
-        _WARNED.add(key)
-        warnings.warn(msg, stacklevel=3)
-
-
-def systematic_counts(weights, B):
-    """Systematic sampling of a categorical: (n_dist,) int counts, sum B, with E[n_d] = B*w_d.
-
-    One shared uniform xi places B evenly-spaced probes (k+xi)/B against cumsum(w); n_d is the
-    number of probes landing in component d's interval, so n_d in {floor(B w_d), ceil(B w_d)}.
-    """
-    weights = weights / weights.sum()
-    cw = torch.cumsum(weights, dim=-1)
-    xi = torch.rand((), device=weights.device, dtype=weights.dtype)
-    probes = (torch.arange(B, device=weights.device, dtype=weights.dtype) + xi) / B
-    idx = torch.searchsorted(cw, probes, right=True).clamp(max=weights.shape[-1] - 1)
-    return torch.bincount(idx, minlength=weights.shape[-1])
-
 
 # rate-parameterized Gamma log-density; the mixture's own staticmethod, not a second copy of it
 _gamma_log_pdf = GammaMixture._gamma_log_prob
 
 
-def _safeguarded_newton(z, cdf_fn, pdf_fn, u, iters, tol=1e-13, lo=None, hi=None, tag=""):
+def _safeguarded_newton(z, cdf_fn, pdf_fn, u, iters, tol=1e-13):
     """Bracketing Newton for a monotone CDF: solves cdf_fn(z)=u, pdf_fn=cdf_fn'. Globally convergent.
 
     Maintains a bracket [lo, hi] from the residual sign; takes a Newton step only when it stays
-    inside the bracket, else bisects. While hi is still infinite the upward step is capped at 4x
-    so a near-zero pdf cannot fling z past the root. Stops once every element's CDF residual is
-    within tol (iters is the safety cap). lo/hi optionally seed a tighter starting bracket than
-    the default [0, inf]; this changes only the iteration path, never the root.
+    inside the bracket, else bisects. While hi is still infinite the upward step is capped at 4x so
+    a near-zero pdf cannot fling z past the root. Stops once every element's CDF residual is within
+    tol (iters is the safety cap).
     """
     tiny = torch.finfo(torch.float64).tiny
-    lo = torch.zeros_like(z) if lo is None else lo
-    hi = torch.full_like(z, float("inf")) if hi is None else hi
+    lo = torch.zeros_like(z)
+    hi = torch.full_like(z, float("inf"))
     for _ in range(iters):
         resid = cdf_fn(z) - u
         if bool((resid.abs() <= tol).all()):
@@ -89,40 +56,26 @@ def _safeguarded_newton(z, cdf_fn, pdf_fn, u, iters, tol=1e-13, lo=None, hi=None
             z_newton, 4.0 * z
         )  # resid<0 here so z_newton>z; just cap growth
         z = torch.where(torch.isfinite(hi), z_bounded, z_unbounded)
-    else:  # cap hit without convergence: O(tol) bias guarantee no longer holds silently -> warn
-        worst = (
-            float((cdf_fn(z) - u).abs().max()) if iters > 0 else 0.0
-        )  # iters=0 = init-only, no claim
-        if worst > tol:
-            _warn_once(
-                (tag, iters, tol, math.floor(math.log10(worst))),
-                f"_safeguarded_newton({tag}): iteration cap {iters} reached at CDF residual "
-                f"{worst:.1e} > tol {tol:.1e}; sampling bias may exceed O(tol)",
+    else:  # cap hit without convergence: the O(tol) bias guarantee no longer holds
+        if bool(((cdf_fn(z) - u).abs() > tol).any()):
+            warnings.warn(
+                f"inverse-CDF Newton hit its {iters}-iteration cap; sampling bias may exceed tol",
+                stacklevel=3,
             )
     return z
 
 
-def gamma_icdf(conc, rate, u, *, iters=40, tol=1e-13):
-    """Single-Gamma quantile z with P(conc, rate*z) = u, elementwise over broadcast shapes.
+def _wilson_hilferty(conc, rate, u):
+    """Approximate Gamma quantile z with P(conc, rate*z) ~ u, elementwise over broadcast shapes.
 
-    Wilson-Hilferty initializer + safeguarded Newton on the regularized lower incomplete gamma.
-    fp64; robust across the full conc/rate clamp range and u in (0, 1).
+    The standard-normal quantile through the cube-root variance stabilizer; fp64. Init only --
+    every caller either polishes it with Newton or needs no more than quantile-space ordering.
     """
     conc, rate, u = torch.broadcast_tensors(conc, rate, u)
     conc, rate = conc.double(), rate.double()
     u = u.double().clamp(1e-12, 1 - 1e-12)
-    # Wilson-Hilferty: standard-normal quantile through the cube-root variance-stabilizer.
     t = 2.0 / (9.0 * conc)
-    z = (conc / rate) * (1.0 - t + torch.special.ndtri(u) * t.sqrt()).clamp(min=1e-4) ** 3
-    return _safeguarded_newton(
-        z,
-        lambda z: torch.special.gammainc(conc, rate * z),
-        lambda z: _gamma_log_pdf(z, conc, rate).exp(),
-        u,
-        iters,
-        tol,
-        tag="gamma_icdf",
-    )
+    return (conc / rate) * (1.0 - t + torch.special.ndtri(u) * t.sqrt()).clamp(min=1e-4) ** 3
 
 
 def _align_row_params(log_weights, conc, rate, ref):
@@ -172,112 +125,39 @@ def _gl16_panel_integrate(z_lo, z_hi, integrand_fn):
     return (width * weights * integrand_fn(z)).sum(-1)
 
 
-def _solve_half(mask, target, complementary, z, log_weights, pi, conc, rate, per_row, iters, tol):
-    """Invert one tail of the mixture over the masked elements (see mixture_icdf).
-
-    complementary=False solves F(z)=u via gammainc; True solves the increasing -Fc(z)=-(1-u)
-    via gammaincc, so the deep upper tail keeps full precision. per_row selects each masked
-    element's own param row, so the cdf/pdf closures never mix different rows' mixtures.
-    """
-    if per_row:
-        log_weights, pi, conc, rate = log_weights[mask], pi[mask], conc[mask], rate[mask]
-    pdf = lambda zz: _mixture_log_pdf(log_weights, conc, rate, zz).exp()  # noqa: E731
-    if complementary:
-        cdf = lambda zz: -(pi * torch.special.gammaincc(conc, rate * zz.unsqueeze(-1))).sum(-1)  # noqa: E731
-    else:
-        cdf = lambda zz: (pi * torch.special.gammainc(conc, rate * zz.unsqueeze(-1))).sum(-1)  # noqa: E731
-    return _safeguarded_newton(z[mask], cdf, pdf, target, iters, tol, tag="mixture_icdf")
-
-
-def mixture_icdf(log_weights, conc, rate, u, *, one_minus_u=None, init=None, iters=40, tol=1e-13):
+def mixture_icdf(log_weights, conc, rate, u, *, init=None, iters=40, tol=1e-13):
     """Mixture quantile z with F(z) = u (safeguarded Newton).
 
-    params are (n_dist,), shared by every element of u, OR (B, n_dist), one row per element of
-    u (u must then be (B,)), inverting a different mixture per batch element.
-
-    The batch is split at u = 1/2: the lower part solves F(z)=u via gammainc, the upper part
-    solves the complementary Fc(z)=1-u via gammaincc, so neither tail loses precision to
-    cancellation. Pass one_minus_u when the caller knows 1-u exactly (stratified grids do) to
-    keep full precision in the deep upper tail. tol is the CDF-residual convergence target.
+    params are (n_dist,), shared by every element of u, OR (B, n_dist), one row per element of u
+    (u must then be (B,)), inverting a different mixture per batch element. tol is the CDF-residual
+    convergence target; init defaults to the mixture mean.
     """
     log_weights, conc, rate = log_weights.double(), conc.double(), rate.double()
-    # renormalize before the split: the lower branch solves sum(pi)*P = u and the upper
-    # sum(pi)*P = sum(pi) - omu, so any residual in sum(pi) becomes a jump at u = 0.5
     log_weights = log_weights - torch.logsumexp(log_weights, dim=-1, keepdim=True)
     pi = log_weights.exp()
     u = u.double().clamp(1e-12, 1 - 1e-12)
-    omu = (1.0 - u) if one_minus_u is None else one_minus_u.double().clamp(1e-12, 1 - 1e-12)
-    per_row = pi.dim() == u.dim() + 1  # (B, n_dist) params, one row per u-element
 
-    if init is None:
-        mean = (pi * conc / rate).sum(-1)  # E[z]; refined by the solve
-        z = mean.expand_as(u).clone().clamp(min=torch.finfo(torch.float64).tiny)
-    else:
-        z = init.double().clamp(min=torch.finfo(torch.float64).tiny)
+    z = (pi * conc / rate).sum(-1).expand_as(u).clone() if init is None else init.double()
+    z = z.clamp(min=torch.finfo(torch.float64).tiny)
 
-    # Both branches always run (empty masks are cheap no-ops) so no .any() sync is needed to
-    # gate them; the lower/upper split is precision, not a control-flow decision.
-    out = z.clone()
-    lower = u <= 0.5
-    out[lower] = _solve_half(
-        lower, u[lower], False, z, log_weights, pi, conc, rate, per_row, iters, tol
-    )
-    upper = ~lower
-    out[upper] = _solve_half(
-        upper, -omu[upper], True, z, log_weights, pi, conc, rate, per_row, iters, tol
-    )
-    return out
+    def cdf(zz):
+        return (pi * torch.special.gammainc(conc, rate * zz.unsqueeze(-1))).sum(-1)
 
+    def pdf(zz):
+        return _mixture_log_pdf(log_weights, conc, rate, zz).exp()
 
-def rows_identical(gen_params):
-    """True iff every row of gen_params is the same. stride(0)==0 (an expand()-view of one shared
-    row -- the direct-params march case) proves it from tensor metadata with no GPU sync; only a
-    genuinely materialized multi-row tensor falls through to the syncing torch.equal check."""
-    if gen_params.shape[0] == 1 or gen_params.stride(0) == 0:
-        return True
-    return bool(torch.equal(gen_params, gen_params[:1].expand_as(gen_params)))
-
-
-def _interp_inverse(z_pts, F_pts, u):
-    """Piecewise-linear inverse of a tabulated monotone CDF (both ascending): z with F(z) ~ u.
-
-    u need not be sorted -- searchsorted queries independently per element.
-    """
-    idx = torch.searchsorted(F_pts, u).clamp(1, z_pts.shape[0] - 1)
-    frac = (u - F_pts[idx - 1]) / (F_pts[idx] - F_pts[idx - 1]).clamp(
-        min=torch.finfo(torch.float64).tiny
-    )
-    return z_pts[idx - 1] + frac.clamp(0.0, 1.0) * (z_pts[idx] - z_pts[idx - 1])
-
-
-def _wh_nodes(log_weights, conc, rate, B):
-    """B CDF-tabulation nodes: systematic component allocation + raw Wilson-Hilferty quantiles.
-
-    ~Equidistributed in mixture-quantile space, which is all the tabulation needs -- the CDF is
-    evaluated exactly (gammainc) at whatever nodes this returns, so node placement only affects
-    init quality, never correctness.
-    """
-    counts = systematic_counts(log_weights.exp(), B)
-    conc_rep = torch.repeat_interleave(conc, counts)
-    rate_rep = torch.repeat_interleave(rate, counts)
-    n_rep = torch.repeat_interleave(counts, counts)  # component size for each slot
-    offset = torch.repeat_interleave(counts.cumsum(0) - counts, counts)  # component start index
-    dev = conc.device
-    local = torch.arange(B, device=dev) - offset  # 0..n_d-1 within component
-    # drawn in float64 but immediately downcast to conc's dtype; the nodes only seed a Newton polish
-    xi = torch.rand(B, device=dev, dtype=torch.float64).to(conc.dtype)
-    u_within = (local + xi) / n_rep  # one jittered point per within-component stratum
-    return gamma_icdf(conc_rep, rate_rep, u_within, iters=0)
+    return _safeguarded_newton(z, cdf, pdf, u, iters, tol)
 
 
 def _twostage_init(log_weights, conc, rate, u):
     """Per-row init for mixture_icdf: (B, n_dist) params, (B,) u -> (B,) z0.
 
-    Batched two-stage point: searchsorted each row's own cumulative component weight at u to
-    pick a component, then a raw within-component Wilson-Hilferty quantile (gamma_icdf iters=0).
-    Unlike _wh_nodes (which tabulates one SHARED cdf for the self-grid), this is elementwise --
-    no B^2 blowup when every row differs. Init err ~1e-3 in CDF units -> ~3-6 Newton polish iters.
+    Batched two-stage point: searchsorted each row's own cumulative component weight at u to pick a
+    component, then a raw within-component Wilson-Hilferty quantile. Elementwise, so no B^2 blowup
+    when every row differs. Init err ~1e-3 in CDF units -> ~3-6 Newton polish iters.
     """
+    log_weights, conc, rate = log_weights.double(), conc.double(), rate.double()
+    u = u.double()
     # renormalize once, as mixture_icdf does: the cumulative table below is normalized either way,
     # so an unnormalized pi_d would put the within-component level off by 1/sum(pi)
     log_weights = log_weights - torch.logsumexp(log_weights, dim=-1, keepdim=True)
@@ -290,13 +170,11 @@ def _twostage_init(log_weights, conc, rate, u):
     pi_d = pi.gather(-1, d).squeeze(-1)
     conc_d = conc.gather(-1, d).squeeze(-1)
     rate_d = rate.gather(-1, d).squeeze(-1)
-    u_within = ((u - lo_d) / pi_d.clamp(min=torch.finfo(torch.float64).tiny)).clamp(
-        1e-12, 1 - 1e-12
-    )
-    return gamma_icdf(conc_d, rate_d, u_within, iters=0)
+    u_within = (u - lo_d) / pi_d.clamp(min=torch.finfo(torch.float64).tiny)
+    return _wilson_hilferty(conc_d, rate_d, u_within)
 
 
-def pad_row(x, ref):
+def _pad_row(x, ref):
     """Reshape a (R,) per-row tensor to broadcast against ref: any rank, leading axis R."""
     return x.reshape(x.shape[0], *([1] * (ref.ndim - 1)))
 
@@ -305,12 +183,12 @@ def pad_row(x, ref):
 class StratifiedLaw:
     """Declares an outer-draw law q(z) = M(z)*w(z)/Z in kin/T space (see sample_stratified).
 
-    log_weights/conc/rate: (R, C) Gamma-mixture M, R = 1 (pooled, every batch row shares this
-    law) or R = Ns (one law per control point). temperature/mass_T: (R,), the z->y kinematic
-    map y = T*sqrt(z*(z+2*mass_T)). weight_fn(z) -> Tensor broadcasting against z (leading axis
-    R): the acceptance weight w in (0,1]; None means w==1 (closed-form path). n_rows: the true batch-row count
-    (0 -> log_weights.shape[0]); a particle sets this to Ns while slicing its own state to R=1
-    tables when every row provably shares one law, so the sampler can tabulate once and reshape
+    log_weights/conc/rate: (R, C) Gamma-mixture M, R = 1 (pooled, every batch row shares this law)
+    or R = Ns (one law per control point). temperature/mass_T: (R,), the z->y kinematic map
+    y = T*sqrt(z*(z+2*mass_T)). weight_fn(z) -> Tensor broadcasting against z (leading axis R): the
+    acceptance weight w in (0,1]; None means w==1 (closed-form path). n_rows: the true batch-row
+    count (0 -> log_weights.shape[0]); a particle sets this to Ns while slicing its own state to
+    R=1 tables when every row provably shares one law, so the sampler can tabulate once and reshape
     the draw back to (Ns, nsamples).
     """
 
@@ -324,33 +202,25 @@ class StratifiedLaw:
     n_rows: int = 0
 
 
-def _law_rows_identical(law):
-    return all(
-        rows_identical(t)
-        for t in (
-            law.log_weights,
-            law.conc,
-            law.rate,
-            law.temperature,
-            law.mass_T,
-        )
-    )
-
-
 def _law_y_from_z(law, z):
-    T, a = pad_row(law.temperature, z), pad_row(law.mass_T, z)
+    T, a = _pad_row(law.temperature, z), _pad_row(law.mass_T, z)
     return (T * (z * (z + 2 * a)).sqrt()).clamp(min=law.y_min)
 
 
-def _row_quantile_nodes(log_weights, conc, rate, N_tab):
-    """N_tab per-row quantile nodes of the MIXTURE ALONE (ignoring w), spanning CDF levels
-    [1e-9, 1-1e-9] (endpoints double as _weighted_cdf_table's tail anchors). (R, n_dist) params
-    -> (R, N_tab) nodes, ascending per row.
+def _law_pdf(law, z):
+    # unnormalized q(z) = M(z)*w(z); only the weighted path calls this, so weight_fn is never None
+    lp = _mixture_log_pdf(law.log_weights, law.conc, law.rate, z)
+    return lp.exp() * law.weight_fn(z)
 
-    Uses the cheap approximate _twostage_init rather than an exact mixture_icdf solve -- node
-    placement only affects panel resolution, never correctness, since _weighted_cdf_table
-    evaluates the CDF exactly at whatever nodes come out. Endpoints still get an exact solve
-    (2*R inversions, negligible) so the tail-anchor levels are hit precisely.
+
+def _row_quantile_nodes(log_weights, conc, rate, N_tab):
+    """N_tab per-row tabulation nodes of the MIXTURE ALONE (ignoring w), nominally spanning CDF
+    levels [1e-9, 1-1e-9] (the endpoints double as _weighted_cdf_table's tail anchors).
+    (R, n_dist) params -> (R, N_tab) nodes, ascending per row.
+
+    Approximate (_twostage_init) rather than an exact mixture_icdf solve: node placement only sets
+    panel resolution, never correctness, since _weighted_cdf_table evaluates the CDF exactly at
+    whatever nodes come out.
     """
     R = log_weights.shape[0]
     v = torch.linspace(1e-9, 1 - 1e-9, N_tab, dtype=torch.float64, device=log_weights.device)
@@ -359,15 +229,12 @@ def _row_quantile_nodes(log_weights, conc, rate, N_tab):
     conc_flat = conc.repeat_interleave(N_tab, dim=0)
     rate_flat = rate.repeat_interleave(N_tab, dim=0)
     z_flat = _twostage_init(lw_flat, conc_flat, rate_flat, v_flat)
-    z = z_flat.reshape(R, N_tab).sort(dim=-1).values
-    lo = mixture_icdf(log_weights, conc, rate, v[0].expand(R), tol=1e-10).unsqueeze(-1)
-    hi = mixture_icdf(log_weights, conc, rate, v[-1].expand(R), tol=1e-10).unsqueeze(-1)
-    z = torch.cat([lo, z[:, 1:-1].clamp(min=lo, max=hi), hi], dim=-1)
-    return z
+    return z_flat.reshape(R, N_tab).sort(dim=-1).values
 
 
 def _interp_inverse_rows(z_pts, F_pts, u):
-    """Per-row analogue of _interp_inverse: z_pts, F_pts (R, M) ascending per row, u (R, K) -> z."""
+    """Piecewise-linear inverse of a tabulated monotone CDF: z_pts, F_pts (R, M) ascending per row,
+    u (R, K) -> z. u need not be sorted."""
     idx = torch.searchsorted(F_pts, u).clamp(1, z_pts.shape[-1] - 1)
     F_lo, F_hi = F_pts.gather(-1, idx - 1), F_pts.gather(-1, idx)
     z_lo, z_hi = z_pts.gather(-1, idx - 1), z_pts.gather(-1, idx)
@@ -377,17 +244,11 @@ def _interp_inverse_rows(z_pts, F_pts, u):
 
 def _weighted_cdf_table(law, N_tab):
     """Anchored panel-quadrature CDF table for q(z) = M(z)*w(z)/Z: (R, N_tab) nodes/cumulative-F
-    (unnormalized) and (R,) the normalizer Z. Nodes are exact mixture quantiles
-    (_row_quantile_nodes); panels between them integrate M*w via 16-pt Gauss-Legendre. The two
-    tail masses beyond the outermost nodes are folded in via a closed-form mixture-CDF anchor
-    times w at that endpoint (w varies negligibly over a <1e-9 mass tail)."""
+    (unnormalized) and (R,) the normalizer Z. Panels between the nodes integrate M*w via 16-pt
+    Gauss-Legendre; the two tail masses beyond the outermost nodes are folded in via a closed-form
+    mixture-CDF anchor times w at that endpoint (w varies negligibly over so thin a tail)."""
     z_pts = _row_quantile_nodes(law.log_weights, law.conc, law.rate, N_tab).contiguous()
-
-    def pdf_w(zz):
-        lp = _mixture_log_pdf(law.log_weights, law.conc, law.rate, zz)
-        return lp.exp() * law.weight_fn(zz)
-
-    panel = _gl16_panel_integrate(z_pts[:, :-1], z_pts[:, 1:], pdf_w)
+    panel = _gl16_panel_integrate(z_pts[:, :-1], z_pts[:, 1:], lambda zz: _law_pdf(law, zz))
     F_tab = torch.cat([torch.zeros_like(z_pts[:, :1]), panel.cumsum(-1)], dim=-1)
     F_M_lo = mixture_cdf(law.log_weights, law.conc, law.rate, z_pts[:, 0])
     F_M_hi = mixture_cdf(law.log_weights, law.conc, law.rate, z_pts[:, -1])
@@ -398,42 +259,23 @@ def _weighted_cdf_table(law, N_tab):
 
 
 def _sample_weighted(law, u, *, N_tab, iters=40, tol=DEFAULT_TOL):
-    """Solve q(z)=u row-wise for a weighted law (w != 1), via anchored GL-quadrature CDF tables +
+    """Solve q(z)=u row-wise for a weighted law (w != 1), via an anchored GL-quadrature CDF table +
     safeguarded Newton. u: (R, K), one row per law row (R=1 pooled, R=Ns heterogeneous -- see
-    sample_stratified). No closed-form complementary tail here (unlike mixture_icdf's gammainc/
-    gammaincc split), so this solves F(z)=u directly for every u.
-
-    The Newton polish is warm-started from an EXACT panel bracket [z_pts[k-1], z_pts[k]] of the
-    same monotone cdf_fn, so this changes only the iteration path, never the fixed point. The bracket
-    is finite except past the last node: u > Fn[-1] (measured 1 - Fn[0,-1] ~ 1e-9, so u ~ 1-1e-12
-    reaches it) leaves hi infinite and does enter _safeguarded_newton's unbounded-growth branch.
-    """
+    sample_stratified)."""
     u = u.clamp(1e-12, 1 - 1e-12)
     z_pts, F_tab, Z_tab = _weighted_cdf_table(law, N_tab)
     Z_col = Z_tab.unsqueeze(-1)
-    Fn = F_tab / Z_col
-    z_init = _interp_inverse_rows(z_pts, Fn, u)
-
-    n_pts = z_pts.shape[-1]
-    k = torch.searchsorted(Fn, u)
-    lo = torch.where(k > 0, z_pts.gather(-1, (k - 1).clamp(min=0)), z_pts.new_zeros(()))
-    hi = torch.where(
-        k < n_pts, z_pts.gather(-1, k.clamp(max=n_pts - 1)), z_pts.new_full((), float("inf"))
-    )
-
-    def pdf_w(zz):
-        lp = _mixture_log_pdf(law.log_weights, law.conc, law.rate, zz)
-        return lp.exp() * law.weight_fn(zz)
+    z_init = _interp_inverse_rows(z_pts, F_tab / Z_col, u)
 
     def cdf_fn(zz):
         idx = torch.searchsorted(z_pts, zz).clamp(1, z_pts.shape[-1] - 1)
         lo_p, F_lo = z_pts.gather(-1, idx - 1), F_tab.gather(-1, idx - 1)
-        return (F_lo + _gl16_panel_integrate(lo_p, zz, pdf_w)) / Z_col
+        return (F_lo + _gl16_panel_integrate(lo_p, zz, lambda t: _law_pdf(law, t))) / Z_col
 
     def pdf_fn(zz):
-        return pdf_w(zz) / Z_col
+        return _law_pdf(law, zz) / Z_col
 
-    return _safeguarded_newton(z_init, cdf_fn, pdf_fn, u, iters, tol, lo=lo, hi=hi, tag="weighted")
+    return _safeguarded_newton(z_init, cdf_fn, pdf_fn, u, iters, tol)
 
 
 # Weighted-law tabulation node count. cdf_fn integrates an exact panel from the nearest node at
@@ -443,67 +285,49 @@ def _sample_weighted(law, u, *, N_tab, iters=40, tol=DEFAULT_TOL):
 _WEIGHTED_N_TAB = 64
 
 
-@torch.no_grad()
-def sample_stratified(particle, nsamples, *, tol=DEFAULT_TOL, return_log_q=True):
-    """Stratified analogue of particle.sample_outer(nsamples), in the particle's own tilted measure ->
-    (y, log_q), shape (Ns, nsamples); mechanism in the module docstring. return_log_q=False returns
-    (y, None) and skips the density evaluation entirely.
+def stratified_uniforms(B, device=None):
+    """The (B,) jittered one-point-per-stratum grid sample_stratified inverts: perm assigns strata to
+    slots (IS the shuffle), xi jitters within the assigned stratum. Exposed so a caller can hold one
+    grid fixed across several draws (see sample_stratified's `u`)."""
+    perm = torch.randperm(B, device=device).double()
+    xi = torch.rand(B, device=device, dtype=torch.float64)
+    return (perm + xi) / B
 
-    An exact-CDF law (w==None) falls back to an iid draw when the particle declares none; a weighted
-    one (w!=None) has no fallback, and its table rows are R=1 (pooled) iff the particle sliced its own
-    state to row 0 before building weight_fn (law.n_rows), else R=Ns.
-    """
+
+@torch.no_grad()
+def sample_stratified(particle, nsamples, *, u=None, tol=DEFAULT_TOL):
+    """Stratified analogue of particle.sample_outer(nsamples), in the particle's own tilted measure
+    -> y of shape (Ns, nsamples); mechanism in the module docstring. A particle declaring no law
+    falls back to an iid draw.
+
+    `u` reuses a caller-held (Ns*nsamples,) grid from stratified_uniforms instead of drawing a fresh
+    one, so repeated calls differ only through the particle's state -- one grid per particle, never
+    shared between species (a shared grid would pair their slots comonotonically)."""
     law = particle.stratified_law()
-    if law is None:  # no stratified law for this species -> iid draw, same (y, log_q|None) contract
-        y, log_q = particle.sample_outer(nsamples)
-        return (y, log_q) if return_log_q else (y, None)
+    if law is None:
+        return particle.sample_outer(nsamples)[0]
 
     Ns = law.n_rows or law.log_weights.shape[0]
     B = Ns * nsamples
     dev = law.log_weights.device
 
-    # perm assigns strata to slots (IS the shuffle); xi jitters within the assigned stratum.
-    perm = torch.randperm(B, device=dev).double()
-    xi = torch.rand(B, device=dev, dtype=torch.float64)
-    u = (perm + xi) / B
-    omu = (B - perm - xi) / B  # exact 1-u, avoids tail cancellation in the gammaincc branch
+    u = stratified_uniforms(B, dev) if u is None else u.reshape(B).double()
 
     if law.weight_fn is None:
-        # only the closed-form branch can pool rows, so the (syncing) check lives inside it. A
-        # weighted law is never row-collapsed here -- whatever its weight_fn closes over stays safe.
-        if _law_rows_identical(law):
-            # Tabulate the mixture CDF at B Wilson-Hilferty nodes (self-scaling grid, ~equidistributed
-            # in quantile space), interp-invert for the init, Newton-polish (~1-2 iters).
-            log_weights, conc, rate = (
-                law.log_weights[0],
-                law.conc[0],
-                law.rate[0],
-            )  # (C,) shared row
-            z_pts = _wh_nodes(log_weights, conc, rate, B).sort().values
-            F_pts = mixture_cdf(log_weights, conc, rate, z_pts)
-            z_init = _interp_inverse(z_pts, F_pts, u)
-            z = mixture_icdf(log_weights, conc, rate, u, one_minus_u=omu, init=z_init, tol=tol)
-        else:
-            # .expand(Ns, -1) is a no-op once the law carries Ns rows; it broadcasts a pooled
-            # (R=1) law out to Ns before repeat_interleave.
-            log_weights = law.log_weights.expand(Ns, -1).repeat_interleave(
-                nsamples, dim=0
-            )  # -> (B, C)
-            conc = law.conc.expand(Ns, -1).repeat_interleave(nsamples, dim=0)
-            rate = law.rate.expand(Ns, -1).repeat_interleave(nsamples, dim=0)
-            z_init = _twostage_init(log_weights, conc, rate, u)
-            z = mixture_icdf(log_weights, conc, rate, u, one_minus_u=omu, init=z_init, tol=tol)
-        z = z.reshape(Ns, nsamples)
+        # .expand(Ns, -1) is a no-op once the law carries Ns rows; it broadcasts a pooled (R=1)
+        # law out to Ns before repeat_interleave.
+        log_weights = law.log_weights.expand(Ns, -1).repeat_interleave(nsamples, dim=0)  # (B, C)
+        conc = law.conc.expand(Ns, -1).repeat_interleave(nsamples, dim=0)
+        rate = law.rate.expand(Ns, -1).repeat_interleave(nsamples, dim=0)
+        z_init = _twostage_init(log_weights, conc, rate, u)
+        z = mixture_icdf(log_weights, conc, rate, u, init=z_init, tol=tol)
     else:
-        # Weighted-law table rows: R=1 iff the particle emitted a pooled law (see law.n_rows
-        # above), else R=Ns (one law per row, correct either way -- see the docstring). Pooled
-        # solves the whole (B,) batch as one row; per-row keeps the (Ns, nsamples) row-major shape
-        # both _sample_weighted and _law_y_from_z already expect.
+        # Table rows: R=1 iff the particle emitted a pooled law (see law.n_rows above), else R=Ns
+        # (one law per row, correct either way). Pooled solves the whole (B,) batch as one row;
+        # per-row keeps the (Ns, nsamples) row-major shape _law_y_from_z already expects.
         R = law.log_weights.shape[0]
         u_w = u.reshape(1, B) if R == 1 else u.reshape(Ns, nsamples)
-        z = _sample_weighted(law, u_w, N_tab=_WEIGHTED_N_TAB, tol=tol).reshape(Ns, nsamples)
+        z = _sample_weighted(law, u_w, N_tab=_WEIGHTED_N_TAB, tol=tol)
 
-    y = _law_y_from_z(law, z).detach().to(law.log_weights.dtype)
-    if not return_log_q:
-        return y, None
-    return y, particle.outer_log_prob(y).detach()
+    y = _law_y_from_z(law, z.reshape(Ns, nsamples))
+    return y.detach().to(law.log_weights.dtype)

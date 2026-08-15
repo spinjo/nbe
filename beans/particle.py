@@ -17,7 +17,7 @@ from beans.generator import (
     z_to_unit,
 )
 from beans.quadrature import get_nodes_weights, resolve_use_hermgauss
-from beans.stratified import StratifiedLaw, rows_identical
+from beans.stratified import StratifiedLaw
 
 # THE TILT (canonical statement; the rest of the tree points here).
 #
@@ -40,6 +40,15 @@ def tilt_weight(y2: torch.Tensor, E: torch.Tensor, p: int) -> torch.Tensor:
 def _pad_like(t: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
     # (B,) -> (B, 1, ..., 1) to broadcast against ref's trailing axes
     return t.reshape(t.shape[0], *([1] * (ref.ndim - 1)))
+
+
+def rows_identical(t: torch.Tensor) -> bool:
+    """True iff every row of t is the same. stride(0)==0 (an expand()-view of one shared row -- the
+    direct-params march case) proves it from tensor metadata with no GPU sync; only a genuinely
+    materialized multi-row tensor falls through to the syncing torch.equal check."""
+    if t.shape[0] == 1 or t.stride(0) == 0:
+        return True
+    return bool(torch.equal(t, t[:1].expand_as(t)))
 
 
 @dataclass(frozen=True)

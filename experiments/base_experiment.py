@@ -326,9 +326,15 @@ class BaseExperiment:
         elif mode == "natgrad":
             natgrad_cfg = self.cfg.training.natgrad
             solver_cfg = natgrad_cfg.solver
-            solver_kwargs = dict(rcond=solver_cfg.rcond, diag_shift=solver_cfg.diag_shift)
-            if solver_cfg.name == "truncated":  # the only solver with a rank cap
-                solver_kwargs.update(k=solver_cfg.k, power_iterations=solver_cfg.power_iterations)
+            solver_kwargs = dict(diag_shift=solver_cfg.diag_shift)
+            if solver_cfg.name == "truncated":  # rank cap + its own sigma-space cut, not rcond
+                solver_kwargs.update(
+                    rtol=solver_cfg.rtol,
+                    k=solver_cfg.k,
+                    power_iterations=solver_cfg.power_iterations,
+                )
+            else:
+                solver_kwargs["rcond"] = solver_cfg.rcond
             if solver_cfg.name not in self._SOLVER_CLASSES:
                 raise ValueError(
                     f"training.natgrad.solver.name {solver_cfg.name!r} not implemented; expected "

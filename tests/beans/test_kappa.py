@@ -140,13 +140,13 @@ def test_scheme_kappa_none_is_plain():
         (ImplicitEuler(), {}),
         (
             CrankNicolson(),
-            dict(g_minus2=g_minus - 0.1, dlogx_prev=h, g_minus3=g_minus - 0.2, dlogx_prev2=h),
+            dict(g_prev=g_minus - 0.1, dlogx_prev=h, g_prev2=g_minus - 0.2, dlogx_prev2=h),
         ),
-        (BDF2(), dict(g_minus2=g_minus - 0.1, dlogx_prev=h)),
+        (BDF2(), dict(g_prev=g_minus - 0.1, dlogx_prev=h)),
     ]:
         plain = sch.build(SchemeInputs(g_minus, live, dlogx=h, **kw))
         also = sch.build(SchemeInputs(g_minus, live, dlogx=h, kappa=None, g_live=g_minus, **kw))
-        torch.testing.assert_close(plain[0], also[0])
+        torch.testing.assert_close(plain.g_target, also.g_target)
 
 
 def test_scheme_patankar_same_fixed_point():
@@ -162,21 +162,19 @@ def test_scheme_patankar_same_fixed_point():
     pat = ImplicitEuler().build(
         SchemeInputs(g_minus, live, dlogx=h, kappa=kappa, g_live=plain_target)
     )
-    torch.testing.assert_close(pat[0], plain_target)
+    torch.testing.assert_close(pat.g_target, plain_target)
 
 
-def test_scheme_patankar_drift_damped_std_plain():
+def test_scheme_patankar_drift_and_noise_are_damped_alike():
     """At g_live == g_minus the committed drift g_target - g_minus = h*s/(1+h*kappa) is damped by the
-    Patankar factor (noise suppression lives HERE, in the state), while the returned std stays the PLAIN
-    scheme noise scale h*live.std (NOT divided) -- so the stepper's chi2/fres/PI gates keep their scale."""
+    Patankar factor, and err_std carries exactly the same denominator so the stepper's chi2/fres/PI
+    gates measure the residual against the target's OWN noise."""
     torch.set_default_dtype(torch.float64)
     N, h = 3, 0.2
     g_minus = torch.linspace(0.5, 1.5, N)
     s = torch.full((N,), 0.4)
     kappa = torch.full((N,), 1.0e4)
     live = _MockStep(s, torch.full((N,), 1.0), kappa=kappa)
-    g_target, std, _, _ = ImplicitEuler().build(
-        SchemeInputs(g_minus, live, dlogx=h, kappa=kappa, g_live=g_minus)
-    )
-    torch.testing.assert_close(g_target - g_minus, h * s / (1.0 + h * kappa))  # damped drift
-    torch.testing.assert_close(std, h * live.std)  # PLAIN std, not divided
+    out = ImplicitEuler().build(SchemeInputs(g_minus, live, dlogx=h, kappa=kappa, g_live=g_minus))
+    torch.testing.assert_close(out.g_target - g_minus, h * s / (1.0 + h * kappa))
+    torch.testing.assert_close(out.err_std, h * live.std / (1.0 + h * kappa))

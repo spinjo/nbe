@@ -73,7 +73,7 @@ def test_matrix_branch_reduces_to_the_scalar_branch_at_zero_rotation():
                 g_minus,
                 live,
                 dlogx=0.3,
-                g_minus2=g_minus * 0.9,
+                g_prev=g_minus * 0.9,
                 dlogx_prev=0.25,
                 kappa=d,
                 g_live=g_live,
@@ -84,24 +84,25 @@ def test_matrix_branch_reduces_to_the_scalar_branch_at_zero_rotation():
                 g_minus,
                 live,
                 dlogx=0.3,
-                g_minus2=g_minus * 0.9,
+                g_prev=g_minus * 0.9,
                 dlogx_prev=0.25,
                 kappa=torch.diag_embed(d),
                 g_live=g_live,
             )
         )
-        for a, b in zip(scalar, matrix, strict=True):
-            if a is None:
-                assert b is None
-            else:
-                assert torch.allclose(a, b, rtol=1e-13)
+        assert torch.allclose(scalar.g_target, matrix.g_target, rtol=1e-13)
+        assert torch.allclose(scalar.err_std, matrix.err_std, rtol=1e-13)
+        if scalar.err is None:  # implicit Euler self-starts without an embedded error
+            assert matrix.err is None
+        else:
+            assert torch.allclose(scalar.err, matrix.err, rtol=1e-13)
 
 
 def test_fixed_point_is_unchanged_by_the_matrix_rearrangement():
     # at Picard convergence (g_live == g_target) the K terms cancel: g_t = hist + c*h*s_live
     torch.manual_seed(1)
     K = _rotation_K(1e3, 40.0)
-    g_minus, g_minus2 = torch.randn(1, 2), torch.randn(1, 2)
+    g_minus, g_prev = torch.randn(1, 2), torch.randn(1, 2)
     s = torch.randn(1, 2)
     live = _Live(s, torch.zeros(1, 2))
     h, h_prev = 0.2, 0.2
@@ -109,14 +110,14 @@ def test_fixed_point_is_unchanged_by_the_matrix_rearrangement():
     a = (1 + w) ** 2 / (1 + 2 * w)
     b = -(w**2) / (1 + 2 * w)
     c = (1 + w) / (1 + 2 * w)
-    plain = a * g_minus + b * g_minus2 + c * h * s
+    plain = a * g_minus + b * g_prev + c * h * s
     # feed g_live = the plain target: the rearranged form must return it unchanged
-    got, _, _, _ = BDF2().build(
+    got = BDF2().build(
         SchemeInputs(
-            g_minus, live, dlogx=h, g_minus2=g_minus2, dlogx_prev=h_prev, kappa=K, g_live=plain
+            g_minus, live, dlogx=h, g_prev=g_prev, dlogx_prev=h_prev, kappa=K, g_live=plain
         )
     )
-    assert torch.allclose(got, plain, atol=1e-10 * float(plain.abs().max()))
+    assert torch.allclose(got.g_target, plain, atol=1e-10 * float(plain.abs().max()))
 
 
 def _march(scheme, K, source, steps, h, g0, n_picard=3):
@@ -128,19 +129,19 @@ def _march(scheme, K, source, steps, h, g0, n_picard=3):
         g_live = g.clone()
         for _ in range(n_picard):
             live = _Live(source - _relax_apply(K, g_live), torch.zeros_like(source))
-            g_live, _, _, _ = scheme.build(
+            g_live = scheme.build(
                 SchemeInputs(
                     g,
                     live,
                     dlogx=h,
-                    g_minus2=hist_prev[0] if len(hist_prev) > 0 else None,
+                    g_prev=hist_prev[0] if len(hist_prev) > 0 else None,
                     dlogx_prev=h if len(hist_prev) > 0 else None,
-                    g_minus3=hist_prev[1] if len(hist_prev) > 1 else None,
+                    g_prev2=hist_prev[1] if len(hist_prev) > 1 else None,
                     dlogx_prev2=h if len(hist_prev) > 1 else None,
                     kappa=K,
                     g_live=g_live,
                 )
-            )
+            ).g_target
         hist_prev = [g, *hist_prev][:2]
         g = g_live
         out.append(g.clone())
@@ -219,8 +220,10 @@ def test_wrong_K_sign_destroys_the_picard_contraction():
                 - beta * g_live * (g_live * g_live).sum(-1, keepdim=True)
             )
             live = _Live(s_live, torch.zeros_like(source))
-            g_new, _, _, _ = ImplicitEuler().build(
-                SchemeInputs(g_minus, live, dlogx=h, kappa=K_used, g_live=g_live)
+            g_new = (
+                ImplicitEuler()
+                .build(SchemeInputs(g_minus, live, dlogx=h, kappa=K_used, g_live=g_live))
+                .g_target
             )
             ratios.append(float((g_new - g_live).norm()))
             g_live = g_new
@@ -242,9 +245,9 @@ def test_crank_nicolson_refuses_a_matrix_kappa_outright():
                 g,
                 live,
                 dlogx=0.1,
-                g_minus2=g,
+                g_prev=g,
                 dlogx_prev=0.1,
-                g_minus3=g,
+                g_prev2=g,
                 dlogx_prev2=0.1,
                 kappa=K,
                 g_live=g,

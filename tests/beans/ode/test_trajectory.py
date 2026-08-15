@@ -1,4 +1,4 @@
-"""ParameterTrajectory: snapshot/restore-nearest + log-x interpolation + state_dict round-trip."""
+"""ParameterTrajectory: snapshot / restore-nearest / state_dict round-trip."""
 
 import math
 

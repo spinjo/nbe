@@ -23,6 +23,7 @@ from experiments.utils import (
     build_stepper,
     committed_clock,
     enforce_pretrain_gate,
+    git_sha,
     log_step,
     madnis_pretrain,
     make_controller,
@@ -113,6 +114,9 @@ class Phi4SingleExperiment(BaseExperiment):
                     "run_name": self.cfg.run_name,
                     "logx": self.logx0,
                     "seed": self.cfg.seed,
+                    # paper/equilibrium.pdf is built from this npz, and paper/README.md's rule is
+                    # that every beans-produced npz names the tree it came from
+                    "beans_git_sha": git_sha(),
                 },
             )
         particle.use_equilibrium_self_energy = False  # march: in-medium lagged occupation

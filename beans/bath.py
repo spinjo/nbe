@@ -26,8 +26,8 @@ def _product(factors):
 def _largest_remainder(shares, total):
     """Integerize `shares` (summing to 1) into counts summing exactly to `total`.
 
-    Deterministic, unlike stratified.systematic_counts: that draws a uniform, which would jitter the
-    split on every step and consume from the global RNG stream inside the solve path."""
+    Deterministic on purpose: a randomized (systematic-sampling) split would jitter on every step
+    and consume from the global RNG stream inside the solve path."""
     exact = [s * total for s in shares]
     counts = [int(e) for e in exact]  # shares >= 0, so int() is floor
     order = sorted(range(len(exact)), key=lambda i: exact[i] - counts[i], reverse=True)

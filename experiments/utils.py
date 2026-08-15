@@ -11,9 +11,11 @@ from beans.natgrad import NaturalGradientOptimizer
 from beans.ode import (
     BDF2,
     CrankNicolson,
+    ErrorNorm,
     FixedStep,
     ImplicitEuler,
     ODEStepper,
+    PicardConfig,
     PIController,
 )
 from beans.particle import DegenerateProposalError
@@ -63,6 +65,11 @@ def make_scheme(cfg):
     raise NotImplementedError(f"integrator {integrator!r} not implemented")
 
 
+def pi_dlogx_floor(ev):
+    """The resolved pi step floor: evolution.pi.dlogx_floor, defaulting to evolution.dlogx_min."""
+    return float(ev.dlogx_min if ev.pi.dlogx_floor is None else ev.pi.dlogx_floor)
+
+
 def make_controller(cfg, scheme):
     """Step-size controller from cfg.evolution.step_control (fixed | pi). pi needs an embedded error
     estimate (scheme.has_embedded_error) and controls on the scheme's order p."""
@@ -76,7 +83,7 @@ def make_controller(cfg, scheme):
                 "(integrator=crank_nicolson or bdf2)"
             )
         pi = ev.pi
-        if scheme.needs_prev_solution:
+        if scheme.n_prev_solutions:
             # variable-step zero-stability bound: BDF2 (1 history snapshot) needs w < 1+sqrt(2);
             # the solution-history CrankNicolson (2 snapshots) is tighter, exactly bounded at 1.5.
             bound = 1.5 if scheme.n_prev_solutions >= 2 else 1.0 + math.sqrt(2.0)
@@ -88,9 +95,8 @@ def make_controller(cfg, scheme):
         return PIController(
             ev.dlogx,
             tol=pi.tol,
-            dlogx_min=ev.dlogx_min,
+            dlogx_floor=pi_dlogx_floor(ev),
             dlogx_max=ev.dlogx_max,
-            dlogx_floor=pi.dlogx_floor,
             err_floor=pi.err_floor,
             p=scheme.error_order,
             beta=pi.beta,
@@ -98,7 +104,6 @@ def make_controller(cfg, scheme):
             kP=pi.kP,
             rho_min=pi.rho_min,
             rho_grow=pi.rho_grow,
-            logger=LOGGER,
         )
     raise NotImplementedError(f"step_control {ev.step_control!r} not implemented")
 
@@ -140,35 +145,39 @@ def build_stepper(
         batchsize=cfg.training.batchsize,
         nsamples=c.nsamples,
         accumulate_nsamples=c.accumulate_nsamples,
-        inner_tol=cfg.picard.inner_tol,
-        fixed_iters=cfg.picard.fixed_iters,
-        min_iters=cfg.picard.min_iters,
-        max_iters=cfg.picard.max_iters,
-        chi2_acc=cfg.picard.chi2_acc,
-        eta_plateau=cfg.picard.eta_plateau,
-        plateau_patience=cfg.picard.plateau_patience,
-        conv_patience=cfg.picard.conv_patience,
-        div_factor=cfg.picard.div_factor,
-        div_fres=cfg.picard.div_fres,
-        use_patankar=cfg.picard.use_patankar,
+        picard=PicardConfig(
+            max_iters=cfg.picard.max_iters,
+            min_iters=cfg.picard.min_iters,
+            fixed_iters=cfg.picard.fixed_iters,
+            chi2_acc=cfg.picard.chi2_acc,
+            eta_plateau=cfg.picard.eta_plateau,
+            plateau_patience=cfg.picard.plateau_patience,
+            inner_tol=cfg.picard.inner_tol,
+            conv_patience=cfg.picard.conv_patience,
+            div_factor=cfg.picard.div_factor,
+            div_fres=cfg.picard.div_fres,
+            use_patankar=cfg.picard.use_patankar,
+        ),
+        error_norm=ErrorNorm(
+            atol=en.atol,
+            rtol=en.rtol,
+            c_mc=en.c_mc,
+            noisefree_atol=en.noisefree_atol,
+            noisefree_rtol=en.noisefree_rtol,
+        ),
         weight_rel_floor=c.weight_rel_floor,
         pins=dict(  # beans.natgrad.pins.Pins' keyword-only knobs
             number=cfg.training.pin_number,
             energy=cfg.training.pin_energy,
             iters=cfg.training.pin_iters,
             tol=cfg.training.pin_tol,
-            cfl=cfg.training.pin_cfl,
             rcond=cfg.training.pin_rcond,
             on_exit=cfg.picard.pin_on_exit,
         ),
         condition_prior=condition_prior,
         stratified=cfg.training.stratified,
+        outer_crn=cfg.training.outer_crn,
         tol=tol,
-        atol=en.atol,
-        rtol=en.rtol,
-        noisefree_atol=en.noisefree_atol,
-        noisefree_rtol=en.noisefree_rtol,
-        c_mc=en.c_mc,
         cfl_guard=ev.cfl_guard,
         telemetry=telemetry,
         ip=ip,
@@ -614,14 +623,14 @@ def report_floor_commits(cfg, committed, floor_commits):
     ev = cfg.evolution
     at_floor = False
     if ev.step_control == "pi":
-        floor = ev.dlogx_min if ev.pi.dlogx_floor is None else float(ev.pi.dlogx_floor)
-        at_floor = float(ev.dlogx) <= float(floor) * (1 + 1e-9)
+        floor = pi_dlogx_floor(ev)
+        at_floor = float(ev.dlogx) <= floor * (1 + 1e-9)
     head = (
         f"{floor_commits}/{committed} committed steps were FLOOR-COMMITs (accepted despite err>tol)"
     )
     if at_floor:
         LOGGER.info(
-            f"{head}: dlogx starts at the {float(floor):g} step floor, so the controller has no "
+            f"{head}: dlogx starts at the {floor:g} step floor, so the controller has no "
             "shrink room -- expected for this config, not a tolerance relaxation."
         )
     else:

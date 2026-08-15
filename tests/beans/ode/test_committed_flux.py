@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from beans.natgrad import NaturalGradientOptimizer
-from beans.ode import ImplicitEuler, ODEStepper
+from beans.ode import ImplicitEuler, ODEStepper, PicardConfig
 
 from .conftest import ConstParticle, LinearBath, MockBath
 
@@ -36,16 +36,9 @@ class _PatankarLinearBath(LinearBath):
 
 def _stepper(particles, bath, **over):
     opt = NaturalGradientOptimizer(particles, step_control="line_search")
-    kw = dict(
-        condition0=torch.zeros(1, 0),
-        batchsize=8,
-        nsamples=4,
-        max_iters=50,
-        chi2_acc=1.2,
-        eta_plateau=0.05,
-        plateau_patience=3,
-    )
+    kw = dict(condition0=torch.zeros(1, 0), batchsize=8, nsamples=4)
     kw.update(over)
+    kw["picard"] = PicardConfig(**{"max_iters": 50, **kw.pop("picard", {})})
     return ODEStepper(particles, bath, opt, ImplicitEuler(), **kw)
 
 
@@ -99,5 +92,5 @@ def test_no_committed_push_without_patankar():
     toy2 = ConstParticle(0.7)
     bath2 = _RecordingBath(MockBath(const=2.0, std=1e-6, kappa=5.0e3))
     _prep([toy2])
-    _stepper([toy2], bath2, use_patankar=False).run_step(0.0, 0.1)
+    _stepper([toy2], bath2, picard=dict(use_patankar=False)).run_step(0.0, 0.1)
     assert bath2.pushed == []

@@ -17,20 +17,14 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
 
     Each particle exposes a pure per-sample ``forward(condition_s, y_s, *consts_s)`` plus
     ``natgrad_constants(condition)``; theta is its requires_grad ``named_parameters()``. Each step
-    builds a
-    ``PerSampleJacobian``, forms the update direction, and applies it to the live parameters.
-
-    The update direction is the ``solver``'s (Gauss-Newton for the spectral solvers, plain gradient
-    for ``GradientSolver``); step_control "none"|"line_search"|"norm_constraint" (caps the Fisher
-    metric norm ||W^0.5.J.dtheta||^2 at norm_constraint_C -- solver.jvp multiplies by _J, which
-    _weighted_J_rhs has already scaled by sqrt(weights)).
+    builds a ``PerSampleJacobian``, asks the ``solver`` for an update direction, and applies it to
+    the live parameters under ``step_control`` "none" | "line_search" | "norm_constraint" (which
+    caps the Fisher metric norm ||W^0.5.J.dtheta||^2 at ``norm_constraint_C``).
     """
 
-    # diagnostics surfaced per step; experiments build their metric set from these.
     _SOLVER_DIAG_KEYS = ("sigma_min", "rank", "n_truncated", "sigma_max", "dof")
-    # cap_scale, not "scale": it is the norm-constraint cap and is None under line_search, where
-    # "step_scale" (the backtracking scale) is the live quantity -- two near-identical names for
-    # mutually exclusive things.
+    # cap_scale is the norm-constraint cap, None under line_search where "step_scale" (the
+    # backtracking scale) is the live quantity instead
     _STEP_CONTROL_KEYS = ("metric_norm_sq", "cap_scale", "cap_active")
     DIAGNOSTIC_KEYS = _SOLVER_DIAG_KEYS + _STEP_CONTROL_KEYS
 
@@ -93,8 +87,8 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
 
     @torch.no_grad()
     def add_flat(self, i, delta_flat, alpha=1.0):
-        """theta += alpha*delta in place, from a FLAT vector. alpha is a plain scale, not lr: this is
-        for pin solves (see natgrad.pins), which are not learning steps."""
+        """theta += alpha*delta in place, from a FLAT vector. alpha is a plain scale, not lr: pin
+        solves are not learning steps."""
         for name, upd in self.unflatten(i, delta_flat).items():
             self._params[i][name].add_(upd, alpha=alpha)
 
@@ -122,17 +116,13 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
     def _direction(self, i, op, r, weights, pins=None):
         """(direction pytree, alpha to apply it with, step-control diagnostics).
 
-        `alpha` already carries lr, so the caller applies the direction once and only once: under
-        norm_constraint the cap and lr are folded into a single scale, because capping the direction
-        and then multiplying by lr again would realize a trust region of lr^2*C.
-
-        pins: a PinChannel bound here, while this particle's factorization is the cached one; the
-        returned step is exactly free of the pinned moments, leaving those to the channel's own solve."""
+        `alpha` already carries lr: under norm_constraint the cap and lr fold into a single scale,
+        because capping the direction and then multiplying by lr again would realize a trust region
+        of lr^2*C. `pins` is a PinChannel bound here, while this particle's factorization is the
+        cached one, so the returned step is exactly free of the pinned moments."""
         extra = dict.fromkeys(self._STEP_CONTROL_KEYS)
         self.solver.factorize(op, r, weights=weights, chunk_size=self.chunk_size)
-        # per-particle damping override (particle.solver_diag_shift): a compact head solved to the
-        # noise-free tolerance wants ~0 damping, while the configured diag_shift is tuned for the
-        # noisy MLP species. Restore the configured value so the next particle is unaffected.
+        # particle.solver_diag_shift overrides the configured damping for this particle only
         ds_cfg = self.solver.diag_shift
         ds = getattr(self._particles[i], "solver_diag_shift", None)
         if ds is not None and ds != ds_cfg:
@@ -163,10 +153,10 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
 
     @torch.no_grad()
     def relinearize(self, i, condition, y, weights):
-        """Factorize a fresh Jacobian at the LIVE theta and return the solver, for a constraint solve
-        that has walked away from the shape step's linearization (see natgrad.pins). Overwrites
-        the shared solver's cached factorization, so bind what you need before calling it again.
-        `weights` must not be None here (it sets the rhs dtype/shape), unlike step_batch/_direction."""
+        """Factorize a fresh Jacobian at the LIVE theta and return the solver, for a pin solve that
+        has walked away from the shape step's linearization. Overwrites the shared solver's cached
+        factorization, so bind what you need before calling it again. `weights` must not be None
+        here (it sets the rhs dtype/shape), unlike step_batch/_direction."""
         self.solver.factorize(
             self._build_op(i, condition, y),
             torch.zeros_like(weights),  # rhs unused: the caller supplies its own right-hand sides
@@ -177,15 +167,11 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
 
     @torch.no_grad()
     def step_batch(self, batch, apply=True):
-        """One optimization step over all particles.
+        """One optimization step over all particles, keyed "loss", "step_scale", DIAGNOSTIC_KEYS.
 
-        batch: one per-particle ``(condition, y, target, weights[, pins, w_fn])`` (see the optional
-        comments below), in self._particles order. Named step_batch, not step, because it takes the
-        batch directly rather than torch.optim's re-evaluating closure.
-        apply=False reports diagnostics without moving theta (step_scale is None). It still binds each
-        item's PinChannel to that species' factorization -- Pins.solve reuses it.
-        Returns dict keyed by "loss", "step_scale", DIAGNOSTIC_KEYS.
-        """
+        batch: one per-particle ``(condition, y, target, weights[, pins, w_fn])`` in
+        self._particles order. apply=False reports diagnostics without moving theta (step_scale is
+        None) but still binds each item's PinChannel, which Pins.solve then reuses."""
         if len(batch) != len(self._particles):
             raise ValueError(
                 f"step_batch got {len(batch)} items for {len(self._particles)} particles"
@@ -195,8 +181,7 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         for i, item in enumerate(batch):
             condition, y, target, weights = item[:4]
             pins = item[4] if len(item) > 4 else None
-            # optional 6th element: fresh-weight closure w_fn(values) -> weights, re-evaluated at each
-            # line-search candidate. None -> everything is weighted by the frozen `weights`.
+            # optional w_fn(values) -> weights, re-evaluated at each line-search candidate
             w_of = (item[5] if len(item) > 5 else None) or (lambda _vals, w=weights: w)
             op = self._build_op(i, condition, y)
             p_hat = op.value_and_jac(self.chunk_size)[0]
@@ -206,8 +191,8 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
             if not apply:  # diagnostics-only: leave theta as-is
                 step_scale = None
             elif alpha == 0.0:
-                # refused: theta stays put. Not routed through _apply/_line_search, since add_(nan,
-                # alpha=0) is nan rather than a no-op, and a search from lr would find nothing.
+                # refused: theta stays put. Not routed through _apply, since add_(nan, alpha=0) is
+                # nan rather than a no-op.
                 step_scale = 0.0
             elif self.step_control == "line_search":
                 step_scale = self._line_search(i, op, target, w_of, dtheta, pre)
@@ -222,14 +207,11 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
             for k in self.DIAGNOSTIC_KEYS:
                 info[k].append(diag[k])
         info["loss"] = torch.stack(pres).tolist() if pres else []
-        # what torch's Optimizer.step wrapper sets; a scheduler warns without it, and step_batch
-        # takes the batch directly rather than going through step()
-        self._opt_called = True
+        self._opt_called = True  # what step() would set; a scheduler warns without it
         return info
 
     def _warn_refused(self, i):
-        # a refused step leaves the species frozen at its previous shape; rate-limited so a long
-        # frozen stretch does not flood the log
+        # a refused step leaves the species frozen at its previous shape; rate-limited
         self._zero_scale_hits += 1
         if self._zero_scale_hits == 1 or self._zero_scale_hits % 50 == 0:
             LOGGER.warning(
@@ -240,10 +222,8 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
     def _line_search(self, i, op, target, w_of, dtheta, pre):
         """Halve the step until the weighted loss does not increase; return that scale, or 0.0.
 
-        Writes theta in place rather than through _apply, since the backtracking scale already
-        starts at lr. NOTE the accept test weights `post` with w_of(candidate) while `_direction`
-        solved the Gauss-Newton problem for the frozen `weights`, so a rejection is possible even
-        for a descent direction of the frozen-weight objective."""
+        The accept test weights `post` with w_of(candidate) while `_direction` solved for the frozen
+        `weights`, so even a descent direction of the frozen-weight objective can be rejected."""
         snap = self.snapshot(i)
         scale = self.lr
         for _ in range(self.max_backtracks):

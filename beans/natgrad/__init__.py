@@ -1,7 +1,5 @@
-"""Natural-gradient (Gauss-Newton) machinery for beans: the distribution-function optimizer
-(NaturalGradientOptimizer + PerSampleJacobian + the pins.Pins n/E channel) and the shared
-regularized solvers.
-"""
+"""Natural-gradient (Gauss-Newton) machinery: the optimizer, its per-sample Jacobian, the pin
+channel (`pins`) and the shared regularized solvers."""
 
 from .jacobian import PerSampleJacobian
 from .optimizer import NaturalGradientOptimizer

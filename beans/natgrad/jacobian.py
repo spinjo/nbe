@@ -9,9 +9,8 @@ class PerSampleJacobian:
 
     ``fn(theta, *args_s) -> scalar`` must be ``torch.func``-pure (no BatchNorm, no dim-0 reductions,
     no data-dependent control flow). ``args`` are ``(Ns, ...)`` tensors vmapped over dim 0; ``theta``
-    is shared (``in_dims=None``), so the chain rule through the net runs inside ``grad``. ``theta``
-    and ``unflatten`` both use the OPTIMIZER-owned key order, which is what makes the flat R^Np
-    vector the solver returns unpack correctly.
+    is shared (``in_dims=None``). ``theta`` and ``unflatten`` both use the OPTIMIZER-owned key order,
+    which is what makes the flat R^Np vector the solver returns unpack correctly.
     """
 
     def __init__(self, fn, theta, args, unflatten):
@@ -32,9 +31,8 @@ class PerSampleJacobian:
         return self._batched(self.theta, chunk_size)
 
     def value_and_jac(self, chunk_size=None):
-        """(values (Ns,), J (Ns, Np)) at the theta of the FIRST call, cached; the op is rebuilt each
-        step and consumed before theta writes (which is why ``values()`` must re-evaluate). Later
-        calls return the cache, so a changed ``chunk_size`` has no effect."""
+        """(values (Ns,), J (Ns, Np)) at the theta of the FIRST call, cached -- so a later call's
+        ``chunk_size`` has no effect."""
         if self._cache is None:
             rows = torch.func.vmap(
                 torch.func.grad_and_value(self.fn), in_dims=self._in_dims, chunk_size=chunk_size

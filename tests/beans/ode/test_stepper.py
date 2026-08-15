@@ -14,6 +14,7 @@ from beans.ode import (
     ImplicitEuler,
     ODEStepper,
     ParameterTrajectory,
+    PicardConfig,
 )
 from beans.particle import G_MEASURE_POWERS, LearnedParticle
 
@@ -23,7 +24,6 @@ from .conftest import (
     MockBath,
     RelapseBath,
     SplitBath,
-    Step,
 )
 
 GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
@@ -37,16 +37,9 @@ def _stepper(particles, bath, scheme=None, solver=None, **over):
         solver=solver or NaiveEighSolver(rcond=1e-12, diag_shift=1e-8),
         step_control="line_search",
     )
-    kw = dict(
-        condition0=torch.zeros(1, 0),
-        batchsize=8,
-        nsamples=4,
-        max_iters=50,
-        chi2_acc=1.2,
-        eta_plateau=0.05,
-        plateau_patience=3,
-    )
+    kw = dict(condition0=torch.zeros(1, 0), batchsize=8, nsamples=4)
     kw.update(over)
+    kw["picard"] = PicardConfig(**{"max_iters": 50, **kw.pop("picard", {})})
     return ODEStepper(particles, bath, opt, scheme or ImplicitEuler(), **kw)
 
 
@@ -130,12 +123,19 @@ def test_stepper_number_measure_routes_and_integrates():
 
 
 def test_stepper_g_measure_dispatch():
-    """_draw_outer / _sampling_density always call sample_outer/outer_log_prob, which resolve the
+    """_draw_outer / _gn_inputs always call sample_outer/outer_log_prob, which resolve the
     tilt from the particle's OWN g_power -- p=0 falling back to sample/get_log_prob internally.
     Every particle declares g_measure, so all three values must route."""
     torch.set_default_dtype(torch.float64)
 
     class _RoutingSpy:  # not a real particle; only the outer draw/density surface is exercised
+        @staticmethod
+        def weight_quantity(g, y):
+            return g
+
+        def fit_quantity(self, condition, y):
+            return torch.ones_like(y)
+
         def sample(self, n):
             return torch.full((1, n), 2.0), torch.full((1, n), -2.0)
 
@@ -160,8 +160,51 @@ def test_stepper_g_measure_dispatch():
     for measure, draw_val, dens_logval in cases:
         spy.g_power = G_MEASURE_POWERS[measure]  # the particle's own measure selects the surface
         assert torch.all(stepper._draw_outer(spy, 4) == draw_val)
-        q = stepper._sampling_density(spy, y)
+        q = stepper._gn_inputs(spy, None, y)[2]
         torch.testing.assert_close(q, torch.full((4,), math.exp(dens_logval)))
+
+
+def test_outer_crn_holds_one_grid_per_species_for_the_step():
+    """outer_crn freezes the stratum grid for a whole step: every Picard iterate of a step sees the
+    same grid, each species gets its own, and the next step redraws."""
+    torch.set_default_dtype(torch.float64)
+    Ns = 32
+    particles = [_eta_particle(seed=0, Ns=Ns)[0], _eta_particle(seed=1, Ns=Ns, mass=1.0)[0]]
+    s = _stepper(
+        particles,
+        MockBath(const=[0.5, -0.3]),
+        batchsize=Ns,
+        stratified=True,
+        outer_crn=True,
+        picard=dict(fixed_iters=3),
+    )
+    for p in particles:
+        p.set_logx(0.0)
+        p.prepare(torch.zeros(Ns, 0))
+
+    seen, real_assemble = [], s._assemble
+
+    def spy(condition, dlogx, frozen, history, crn_u=None):
+        seen.append(crn_u)
+        return real_assemble(condition, dlogx, frozen, history, crn_u)
+
+    s._assemble = spy
+    s.run_step(0.0, 0.05)
+    n_first = len(seen)
+    s.run_step(0.05, 0.10)
+
+    assert n_first == 3, "fixed_iters=3 must give three iterates to compare across"
+    for grids in seen[:n_first]:  # held for the whole step
+        assert len(grids) == len(particles)
+        assert torch.equal(grids[0], seen[0][0]) and torch.equal(grids[1], seen[0][1])
+    assert not torch.equal(seen[0][0], seen[0][1]), "species must not share a grid"
+    assert not torch.equal(seen[n_first][0], seen[0][0]), "a new step must redraw"
+
+
+def test_outer_crn_requires_stratified():
+    torch.set_default_dtype(torch.float64)
+    with pytest.raises(AssertionError, match="outer_crn needs stratified"):
+        _stepper(ConstParticle(0.5), MockBath(const=0.0), stratified=False, outer_crn=True)
 
 
 def test_stepper_two_species_independent():
@@ -277,14 +320,14 @@ def test_plateau_accepts_at_expressivity_floor():
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     toy = ConstParticle(0.3)
-    stepper = _stepper(toy, SplitBath(a=1.0, std=1e-2), plateau_patience=3)
+    stepper = _stepper(toy, SplitBath(a=1.0, std=1e-2), picard=dict(plateau_patience=3))
     toy.set_logx(0.0)
     toy.prepare(torch.zeros(1, 0).expand(8, -1))
 
     res = stepper.run_step(0.0, 0.1)
     assert res["flag"] == "healthy" and res["converged"]
     assert (
-        stepper.tel.current_picard("redchi2")[-1] > stepper.chi2_acc
+        stepper.tel.current_picard("redchi2")[-1] > stepper.picard.chi2_acc
     )  # plateaued above the MC noise floor (expressivity-limited)
     assert res["iters"] >= 2  # descended, then plateaued for `patience` iters
 
@@ -302,7 +345,10 @@ def test_inner_tol_stops_the_solve_at_a_fraction_of_the_embedded_error():
         toy = ConstParticle(1.0)
         # contracts ~10x per Picard iterate, std=1e-9 << the atol+rtol|g| band
         stepper = _stepper(
-            toy, LinearBath(toy, lam=0.5), scheme=BDF2(), max_iters=20, plateau_patience=3, **kw
+            toy,
+            LinearBath(toy, lam=0.5),
+            scheme=BDF2(),
+            picard=dict(max_iters=20, plateau_patience=3, **kw),
         )
         toy.set_logx(0.0)
         toy.prepare(torch.zeros(1, 0).expand(8, -1))
@@ -339,7 +385,9 @@ def test_inner_tol_never_accepts_before_a_gn_step():
     def run(**kw):
         torch.manual_seed(0)
         toy = ConstParticle(1.0)
-        stepper = _stepper(toy, LinearBath(toy, lam=0.5), scheme=BDF2(), inner_tol=1e6, **kw)
+        stepper = _stepper(
+            toy, LinearBath(toy, lam=0.5), scheme=BDF2(), picard=dict(inner_tol=1e6, **kw)
+        )
         toy.set_logx(0.0)
         toy.prepare(torch.zeros(1, 0).expand(8, -1))
         r1 = stepper.run_step(0.0, 0.1)
@@ -377,14 +425,14 @@ def test_diverging_step_rejected():
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     toy = ConstParticle(1.0)
-    stepper = _stepper(toy, LinearBath(toy, lam=40.0), max_iters=10, div_factor=5.0)
+    stepper = _stepper(toy, LinearBath(toy, lam=40.0), picard=dict(max_iters=10, div_factor=5.0))
     toy.set_logx(0.0)
     toy.prepare(torch.zeros(1, 0).expand(8, -1))
 
     res = stepper.run_step(0.0, 0.1)  # dlogx*lambda = 0.1*40 = 4 -> diverges
     assert res["flag"] == "stall" and not res["converged"]
     assert res["reason"] == "diverged"
-    assert res["fres"] > stepper.div_fres  # outside the tolerance band -> a real divergence
+    assert res["fres"] > stepper.picard.div_fres  # outside the tolerance band -> a real divergence
 
 
 def test_solve_loss_spike_at_a_warm_start_still_accepts():
@@ -408,7 +456,9 @@ def test_solve_loss_spike_at_a_warm_start_still_accepts():
 
 def _integrate_linear(scheme, lam, h, n_steps, g0=1.0, Ns=8):
     toy = ConstParticle(g0)
-    stepper = _stepper(toy, LinearBath(toy, lam), scheme=scheme, batchsize=Ns, max_iters=80)
+    stepper = _stepper(
+        toy, LinearBath(toy, lam), scheme=scheme, batchsize=Ns, picard=dict(max_iters=80)
+    )
     toy.set_logx(0.0)
     toy.prepare(torch.zeros(1, 0).expand(Ns, -1))
     # 2-deep solution-history carry (inert for ImplicitEuler; BDF2 uses only the first slot; CN
@@ -537,12 +587,12 @@ def test_weights_are_pure_fisher():
     stepper = _stepper(ConstParticle(0.5), MockBath(const=1.0))
     q = torch.ones(6)
     g = torch.tensor([0.1, 0.2, 0.5, 1.0, 2.0, 5.0])
-    w = stepper._weights_and_pre_gn(_WeightP(q, g), condition_s=None, y=None)[0]
+    w = stepper._gn_inputs(_WeightP(q, g), None, None)[0]
     assert torch.allclose(w, 1.0 / (q * g))
 
     gh = torch.full((200,), 1.0)
     gh[0] = 1e-6
-    wh = stepper._weights_and_pre_gn(_WeightP(torch.ones(200), gh), condition_s=None, y=None)[0]
+    wh = stepper._gn_inputs(_WeightP(torch.ones(200), gh), None, None)[0]
     assert float((wh / wh.sum()).max()) > 0.9  # the dominator keeps its full share (no cap)
 
 
@@ -573,7 +623,7 @@ def test_natgrad_constants_batched():
 
 def _eta_particle(seed=0, Ns=64, is_boson=True, mass=2.0):
     """A prepared massive LearnedParticle with the eta/scale channel live (supports_pins=True). It keeps
-    the default g_measure="number", so the outer draw density (_sampling_density) is outer_log_prob
+    the default g_measure="number", so the outer draw density (_gn_inputs) is outer_log_prob
     at power=1 -- the density the pin tests below reference directly as `q`."""
     torch.manual_seed(seed)
     p = LearnedParticle(
@@ -605,7 +655,7 @@ def _run_pin_solve(s, condition_s, ys, targets):
     PinChannel), let the optimizer factorize and bind it, then run the pin solve."""
     ws, qs, gs = [], [], []
     for j, p in enumerate(s.particles):
-        w_j, g_j, q_j = s._weights_and_pre_gn(p, condition_s, ys[j])
+        w_j, g_j, q_j = s._gn_inputs(p, condition_s, ys[j])
         ws.append(w_j)
         qs.append(q_j)
         gs.append(g_j.reshape(-1))
@@ -683,7 +733,7 @@ def test_pin_rows_fermion_two_rows():
     y = torch.linspace(0.05, 6.0, Ns)
     p, rs = _eta_particle(Ns=Ns, is_boson=False)
     s = _stepper(p, MockBath(const=0.0), pins=dict(number=True, energy=True))
-    w, _, q = s._weights_and_pre_gn(p, rs, y)
+    w, _, q = s._gn_inputs(p, rs, y)
     t = p.fit_quantity(rs, y).reshape(-1).detach() * 1.1
     rows = s.pins.rows(p, y, q, w, s.pins.targets(p, y, q, t))
     assert rows.shape == (Ns, 2)
@@ -875,7 +925,7 @@ def test_solve_motion_recorded_when_pin_off():
 
 def test_gn_pin_zero_for_species_without_supports_pins():
     """A species with no pin channel (supports_pins False, e.g. a plain ConstParticle) never
-    participates in the checkpoint decomposition -- its gn_n/pin_n stay exactly 0.0."""
+    participates in the checkpoint decomposition -- its solve_mot_n/pin_n stay exactly 0.0."""
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     toy = ConstParticle(0.7)
@@ -888,7 +938,7 @@ def test_gn_pin_zero_for_species_without_supports_pins():
 
     s.run_step(0.0, 0.05)
     assert (
-        s.pins.diag[0].gn_n == 0.0 and s.pins.diag[0].pin_n == 0.0
+        s.pins.diag[0].solve_mot_n == 0.0 and s.pins.diag[0].pin_n == 0.0
     )  # species 0 (ConstParticle): no supports_pins
 
 
@@ -905,7 +955,7 @@ def test_shape_direction_is_pin_free_end_to_end():
     s = _stepper(p, MockBath(const=0.0), batchsize=Ns, pins=dict(number=True, energy=True))
     target = p.fit_quantity(condition_s, y).reshape(-1).detach() * 1.05
 
-    w, g, q = s._weights_and_pre_gn(p, condition_s, y)
+    w, g, q = s._gn_inputs(p, condition_s, y)
     ch = s._pin_batch(condition_s, [y], [target], [w], [q], [g.reshape(-1)])[0][4]
 
     op = s.optimizer._build_op(0, condition_s, y)
@@ -946,7 +996,7 @@ def test_rejected_exit_does_not_run_the_pin_channel():
     s = _stepper(
         particles,
         LinearBath([toy, toy], lam=40),
-        max_iters=10,
+        picard=dict(max_iters=10),
         pins=dict(number=True, energy=True),
     )
     for p in particles:
@@ -955,16 +1005,17 @@ def test_rejected_exit_does_not_run_the_pin_channel():
 
     res = s.run_step(0.0, 0.1)
     assert res["flag"] == "stall" and not res["converged"]
-    assert s.pins.diag[1].pin_n == 0.0 and s.pins.diag[1].gn_n == 0.0
+    assert s.pins.diag[1].pin_n == 0.0 and s.pins.diag[1].solve_mot_n == 0.0
 
 
-def test_err_terms_combine_species_by_max_not_pooled():
+def test_embedded_error_combines_species_by_max_not_pooled():
     """The WRMS local-error norm combines species by MAX, not by a pooled RMS over all samples. A
     small heterogeneous block (e.g. a 1-DOF sector) must not be diluted by 1/sqrt(N) behind many
     well-fit samples -- the controller tracks whichever species is least converged."""
     torch.set_default_dtype(torch.float64)
     stepper = _stepper([ConstParticle(0.5), ConstParticle(0.5)], MockBath(const=[0.0, 0.0]))
-    stepper.atol, stepper.rtol, stepper.c_mc = 0.0, 0.0, 1.0  # sc = std -> err = rms(e/std)
+    en = stepper.error_norm
+    en.atol, en.rtol, en.c_mc = 0.0, 0.0, 1.0  # sc = std -> err = rms(e/std)
     N_big, N_small = 400, 1
     # neutrino-like block: many samples, all at the noise scale (per-sample e/std = 1) -> WRMS = 1.
     err_big = torch.ones(N_big)
@@ -974,8 +1025,10 @@ def test_err_terms_combine_species_by_max_not_pooled():
     err_small = 10.0 * torch.ones(N_small)
     std_small = torch.ones(N_small)
     g_small = torch.ones(N_small)
-    terms = stepper._err_terms([err_big, err_small], [g_big, g_small], [std_big, std_small])
-    norm = max(math.sqrt(v) for v in torch.stack(terms).tolist())
+    gs = [g_big, g_small]  # residual 0: only the embedded-error term is under test
+    _chi, _sval, _fres, norm, _by = stepper._residual_metrics(
+        gs, gs, [std_big, std_small], gs, gs, errs=[err_big, err_small]
+    )
     assert norm == pytest.approx(10.0, rel=1e-9)  # max(1.0, 10.0), the least-converged species
     # a pooled RMS over the concatenation would bury the lone bad sample: sqrt((400*1 + 100)/401) ~ 1.12
     pooled = math.sqrt((N_big * 1.0 + N_small * 100.0) / (N_big + N_small))
@@ -991,7 +1044,7 @@ def test_reduced_chi2_worst_species_and_noisefree_residual():
     torch.manual_seed(0)
     a, b = ConstParticle(0.7), ConstParticle(0.7)
     stepper = _stepper([a, b], MockBath(const=[0.0, 0.0]))
-    stepper.atol = 1e-6
+    stepper.error_norm.atol = 1e-6
     Ns = 8
     condition_s = torch.zeros(
         Ns, 0
@@ -1008,7 +1061,7 @@ def test_reduced_chi2_worst_species_and_noisefree_residual():
     g_matched = [0.7 + 3.0 * torch.ones(Ns), 0.7 + torch.zeros(Ns)]
     stds = [torch.ones(Ns), torch.zeros(Ns)]
     chi, _sval, _fres, _err, (by, _by_fres) = stepper._residual_metrics(
-        ys, g_matched, g_minus, stds, w, p_hats
+        g_matched, g_minus, stds, w, p_hats
     )
     assert by[1] == 0.0  # converged warm start: does not block the joint accept
     assert by[0] > 0.0
@@ -1018,64 +1071,23 @@ def test_reduced_chi2_worst_species_and_noisefree_residual():
     # the step keeps solving to the SOLVER floor instead of accepting a frozen moment at the rtol scale.
     g_unsolved = [0.7 * torch.ones(Ns), (0.7 + 0.35) * torch.ones(Ns)]
     _chi2, _sval2, fres2, _err2, (by2, by_fres2) = stepper._residual_metrics(
-        ys, g_unsolved, g_minus, stds, w, p_hats
+        g_unsolved, g_minus, stds, w, p_hats
     )
-    sc = stepper.noisefree_atol + stepper.noisefree_rtol * (
+    sc = stepper.error_norm.noisefree_atol + stepper.error_norm.noisefree_rtol * (
         0.7 + 0.35
     )  # tight: solver floor, not rtol
     assert by2[1] == pytest.approx((0.35 / sc) ** 2, rel=1e-9)
-    assert by2[1] > stepper.chi2_acc  # not at the floor -> the mc-floor exit will NOT accept yet
+    assert (
+        by2[1] > stepper.picard.chi2_acc
+    )  # not at the floor -> the mc-floor exit will NOT accept yet
 
     # ... while `fres` scores the SAME residual against the local-error band (atol + rtol|g_minus| +
     # c_mc*std), which is the tolerance the step is actually held to -- decades looser.
-    sc_f = stepper.atol + stepper.rtol * 0.7  # std == 0 for the noise-free species
+    sc_f = (
+        stepper.error_norm.atol + stepper.error_norm.rtol * 0.7
+    )  # std == 0 for the noise-free species
     assert by_fres2[1] == pytest.approx((0.35 / sc_f) ** 2, rel=1e-9)
     assert fres2 == max(by_fres2)
-
-
-def test_snr_by_species_is_per_species():
-    """The per-species SNR diagnostic (|C/H|/std) resolves each species independently -- one
-    well-resolved species does not lift a co-marched sub-resolution species' reported value; the
-    recorded curve keeps both so the least-resolved species is visible."""
-    torch.set_default_dtype(torch.float64)
-    stepper = _stepper([ConstParticle(0.7), ConstParticle(0.7)], MockBath(const=[0.0, 0.0]))
-    N = 64
-    loud = Step(step_term=5.0 * torch.ones(N), std=torch.ones(N), c_over_h=torch.zeros(N))
-    quiet = Step(step_term=0.01 * torch.ones(N), std=torch.ones(N), c_over_h=torch.zeros(N))
-    by = stepper._snr_by_species([loud, quiet])
-    assert by[0] == pytest.approx(5.0, rel=1e-9)  # loud species
-    assert min(by) < 0.1  # driven by the quiet species
-
-
-def test_low_ess_warns_once_with_tail_k(caplog):
-    """When the fit-weight ESS collapses far below the outer batch, the stepper logs an advisory to
-    widen the proposal tail (NOT to raise batchsize, which backfires at tail_k>=1), reports the worst
-    tail_k alongside -- rate-limited to one per march, and silent when the ESS is healthy."""
-    import logging
-
-    toy = ConstParticle(1.0)
-    s = _stepper(toy, MockBath(const=1.0), scheme=ImplicitEuler(), batchsize=100)
-
-    with caplog.at_level(logging.WARNING, logger="beans.ode.stepper"):
-        s._warn_low_ess([3.0, 80.0], [1.4, float("nan")])  # min 3 << 0.1*100 -> warns
-        s._warn_low_ess([1.0], [0.2])  # already warned this march -> silent (rate-limited)
-    warnings = [r for r in caplog.records if "ESS" in r.message]
-    assert len(warnings) == 1
-    assert "tail coverage" in warnings[0].message
-    assert "tail_k=1.40" in warnings[0].message  # nan skipped, worst finite k reported
-    assert "Raise training.batchsize" not in warnings[0].message
-
-    caplog.clear()
-    s2 = _stepper(toy, MockBath(const=1.0), scheme=ImplicitEuler(), batchsize=100)
-    with caplog.at_level(logging.WARNING, logger="beans.ode.stepper"):
-        s2._warn_low_ess([50.0, 90.0], [0.1, 0.1])  # all >= 0.1*100 -> healthy, no warning
-    assert not [r for r in caplog.records if "ESS" in r.message]
-
-    caplog.clear()
-    s3 = _stepper(toy, MockBath(const=1.0), scheme=ImplicitEuler(), batchsize=100)
-    with caplog.at_level(logging.WARNING, logger="beans.ode.stepper"):
-        s3._warn_low_ess([3.0], [float("nan")])  # no fittable tail -> still warns, k=nan
-    assert "tail_k=nan" in [r for r in caplog.records if "ESS" in r.message][0].message
 
 
 def test_both_pins_land_on_the_two_raw_unbiased_target_sums():

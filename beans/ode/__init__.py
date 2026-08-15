@@ -10,8 +10,9 @@ from .schemes import (
     ImplicitEuler,
     IntegratorScheme,
     SchemeInputs,
+    SchemeTarget,
 )
-from .stepper import ODEStepper
+from .stepper import ErrorNorm, ODEStepper, PicardConfig
 from .trajectory import ParameterTrajectory
 
 __all__ = [
@@ -21,9 +22,12 @@ __all__ = [
     "BDF2",
     "FrozenSolution",
     "SchemeInputs",
+    "SchemeTarget",
     "StepController",
     "FixedStep",
     "PIController",
     "ParameterTrajectory",
     "ODEStepper",
+    "PicardConfig",
+    "ErrorNorm",
 ]

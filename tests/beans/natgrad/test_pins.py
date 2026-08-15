@@ -48,7 +48,7 @@ def _bound(solver, J, w, rows, gnorm, rcond=1e-10):
     from tests.beans.natgrad.conftest import DenseOp
 
     solver.factorize(DenseOp(J), torch.zeros(NS), weights=w, chunk_size=None)
-    return PinChannel(rows, gnorm, rcond=rcond).bind(solver)
+    return PinChannel(rows, torch.as_tensor(gnorm), rcond=rcond).bind(solver)
 
 
 @pytest.mark.parametrize(
@@ -165,7 +165,7 @@ def test_truncated_solver_binds():
     """The randomized-SVD solver reaches the same contract (it caps rank, so assert on its own k)."""
     J, w, q, E, g = _case(seed=13)
     ch = _bound(
-        TruncatedSVDSolver(k=NP, rcond=1e-12, diag_shift=1e-8),
+        TruncatedSVDSolver(k=NP, rtol=1e-6, diag_shift=1e-8),
         J,
         w,
         _rows(w, q, E, g, 1.6, (3.0, 5.0)),

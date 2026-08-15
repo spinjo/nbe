@@ -167,8 +167,7 @@ class NeffBathBase(Bath):
         y = y.reshape(-1)
         E = p.get_energy(y).reshape(-1)
         # q must match the TILTED outer measure the y were drawn from, else the ratio picks up a
-        # spurious factor of E; outer_log_prob is that density, matching the stepper's
-        # _sampling_density.
+        # spurious factor of E; outer_log_prob is that density, matching the stepper's _gn_inputs.
         q = p.outer_log_prob(y).reshape(-1).exp()
         g = y**2 * p.get_f(y).reshape(-1)  # live y^2*f, NUMBER units (the IS integrand for rho)
         # step is in the particle's own tilted units; untilt to number units (to_number_units, a no-op
