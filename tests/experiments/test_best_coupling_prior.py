@@ -11,8 +11,7 @@ import torch
 
 from beans.conditioning import ConditionPrior, LogAxis
 from beans.particle import LearnedParticle
-from experiments.best.bath import Cannibal2to3, Elastic2to2
-from experiments.best.collisions import BestCollisionTerm
+from experiments.best.bath import BestCollisionTerm, Cannibal2to3, Elastic2to2
 
 
 @pytest.fixture(autouse=True)
@@ -125,6 +124,7 @@ def test_coupling_page_collapses_an_exactly_rescaled_family(
         {
             "exp_type": exp_type,
             "exp_name": exp_type,
+            "run_dir": f"runs/{exp_type}/rho_s0",  # coupling.npz's meta names the run it came from
             "seed": 0,
             "model": {"mass": 1.0, "coupling": 1.0, "log_coupling_width": 1.0},
             "evolution": {"t_max": 2.0e4},

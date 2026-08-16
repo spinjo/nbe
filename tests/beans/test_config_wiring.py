@@ -1,7 +1,6 @@
 from pathlib import Path
 
 import pytest
-import torch
 from hydra import compose, initialize_config_dir
 from hydra.core.global_hydra import GlobalHydra
 from hydra.errors import ConfigCompositionException
@@ -10,11 +9,6 @@ from hydra.utils import instantiate
 from beans.mlp import MLP
 
 CONFIG_DIR = str(Path(__file__).resolve().parents[2] / "config")
-
-
-@pytest.fixture(autouse=True)
-def _fp64():
-    torch.set_default_dtype(torch.float64)
 
 
 def _compose(name, overrides=None):

@@ -2,6 +2,15 @@
 # Produces every npz paper/equilibrium.py reads. Run from the repo root:
 #   bash paper/equilibrium_runs.sh
 # Runs are SEQUENTIAL: page 2's x-axis is training wall-clock, so a shared GPU would corrupt it.
+#
+# READ THE RATIO COLUMN AS AN ORDER OF MAGNITUDE, NOT A NUMBER. Three runs of this script on the same
+# tree on 2026-08-15 -- two under load, one idle -- gave boson/fermion natgrad-vs-Adam ratios of
+# 3791x/4854x, 5328x/10992x and 1895x/4926x. The runs themselves are deterministic: med/max |r-1| and
+# the per-step MAEs come out byte-identical every time. What moves is how many steps of each
+# optimizer fit in the window, and the window is defined in SECONDS (the time 100 natural-gradient
+# steps take), so anything that changes the natgrad/Adam speed ratio -- load, clocks, thermals --
+# moves the comparison by ~3x. The figure's claim is 3-4 orders of magnitude and every run supports
+# it; do not quote a single ratio to two digits. A contended run is still a valid ACCURACY check.
 set -e
 
 EXP=paper_equilibrium

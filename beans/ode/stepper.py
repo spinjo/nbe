@@ -9,11 +9,14 @@ Each iteration ends in one of four flags -- `noop` (converged on the first itera
 turn an accepted iterate into a rejected step. `_exit_decision` owns the ladder.
 
 `_residual_metrics` reduces one per-sample residual r = fit - g_target three ways in one pass, each
-maxed over species so the slowest horse sets the pace:
+maxed over species -- and, on a conditional march, over the condition's control points too -- so the
+slowest horse sets the pace:
 
   redchi2  r in MC-NOISE units, median-based, ~1 at the noise floor. Gates `mc-floor`.
   sval     Fisher-weighted mean square, the optimizer's own objective. UNNORMALIZED, so only its
-           relative motion means anything. Gates `plateau` and the `diverged` reject.
+           relative motion means anything. Pooled, not per stratum: it is unnormalized, so the
+           control point with the largest residual already dominates it. Gates `plateau` and the
+           `diverged` reject.
   fres     r in local-error-tolerance units (_conv_scale) -- the same band the embedded truncation
            error `err` divides by, so sqrt(fres) and `err` are the same WRMS quantity: the solve's
            contribution to the step error against the scheme's. Gates `tol-conv` (relative to `err`)
@@ -22,6 +25,7 @@ maxed over species so the slowest horse sets the pace:
 import math
 import time
 from dataclasses import dataclass, field
+from statistics import NormalDist
 
 import torch
 import torch.func
@@ -33,7 +37,13 @@ from beans.distributed import (
     is_master,
 )
 
-from ..conditioning import ConditionPrior
+from ..conditioning import (
+    ConditionPrior,
+    condition_groups,
+    group_median,
+    group_sum,
+    stratum_columns,
+)
 from ..estimators import ess, jackknife_ratio, max_share, pareto_k, ratio_flux
 from ..natgrad.pins import Pins
 from ..stratified import sample_stratified
@@ -54,6 +64,11 @@ def _mean(values):
     return float(sum(values) / len(values))
 
 
+# sd of a median of k chi^2_1 draws, relative to that median: 1/(2*f(m)*m*sqrt(k)) at m = the
+# chi^2_1 median and f its density there. Sets how far a per-stratum redchi2 scatters at the MC floor.
+_CHI2_MEDIAN_RSD = 2.333
+
+
 @dataclass
 class PicardConfig:
     """The inner loop's budget, its exit criteria and the semi-implicit switch (config `picard`)."""
@@ -61,10 +76,17 @@ class PicardConfig:
     max_iters: int = 30
     min_iters: int = 0  # applied GN steps before any accept may fire
     fixed_iters: int | None = None  # exact budget, accepted unconditionally
-    chi2_acc: float = 1.2  # mc-floor: accept once the robust reduced chi^2 is at the MC noise floor
-    eta_plateau: float = 0.05  # plateau: min relative solve-loss drop that counts as progress
+    # both null -> disarmed, leaving the residual bar below as the only accept (and max-iters as the
+    # only backstop): the two criteria that condition on a noise realization are also the two that
+    # cannot be stated in the outer tolerance's units
+    # mc-floor: accept once the robust reduced chi^2 is at the MC noise floor
+    chi2_acc: float | None = 1.2
+    eta_plateau: float | None = 0.05  # plateau: min relative solve-loss drop counting as progress
     plateau_patience: int = 3  # ... over this window, which also floors the iteration count
-    inner_tol: float | None = None  # tol-conv: accept at sqrt(fres) <= inner_tol*err
+    # tol-conv: accept at sqrt(fres) <= inner_tol*err. On a CONDITIONAL march both sides are maxima
+    # over the control points and are argmaxed independently, so the ratio is understated and this
+    # accepts more readily there than the per-point reading it is named for.
+    inner_tol: float | None = None
     # res-conv: the same accept against an ABSOLUTE bar in the error band. err is floored by the
     # committed fits' own residual, so where the two coincide inner_tol has no fixed point.
     res_acc: float | None = None
@@ -72,14 +94,21 @@ class PicardConfig:
     # NOT deletable: _windowed_plateau is one-sided, so a growing solve loss reads as a plateau
     div_factor: float = 5.0  # solve-loss growth vs its start that counts as diverging
     div_fres: float = 1.0  # ... and only once the residual leaves the local-error band
+    # true -> a max_iters exit COMMITS its terminal iterate; false -> it rejects, and the step rolls
+    # back to retry at a smaller dt, which cannot buy a residual that is iterate- not dt-limited.
+    # The adaptive form of "iterate to the cap"; fixed_iters spends its budget on every step alike.
+    cap_commits: bool = False
     # false -> plain Picard; the semi-implicit form is contractive at any h*kappa (see schemes.py)
     use_patankar: bool = True
 
     def __post_init__(self):
-        if self.min_iters >= self.max_iters:
+        if self.max_iters < 1:
+            raise ValueError(f"picard.max_iters={self.max_iters} never assembles an iterate")
+        if self.min_iters >= self.max_iters and not self.cap_commits:
             raise ValueError(
                 f"picard.min_iters={self.min_iters} collides with max_iters={self.max_iters}: "
-                f"every step would exit cap/max-iters and the march cannot advance"
+                f"every step would exit cap/max-iters and the march cannot advance "
+                f"(set picard.cap_commits to make that exit commit)"
             )
         if self.fixed_iters is not None and self.fixed_iters > self.max_iters:
             raise ValueError(
@@ -128,6 +157,10 @@ class _Progress:
 class ODEStepper:
     _MEM_POLL_EVERY = 10  # committed steps between GPU-memory samples (mem_get_info syncs)
     _CHI2_1_MEDIAN = 0.454936  # normalizes the robust reduced chi^2 to ~1 at the MC noise floor
+    # below this a stratum's median scatters too far for _chi_max_bias's asymptotic normal form, and
+    # the batch pools instead -- the conditional march deals 222 rows per control point at the
+    # shipped batchsize, so this only ever binds on a support the batch could not resolve anyway
+    _MIN_STRATUM_ROWS = 64
 
     def __init__(
         self,
@@ -243,8 +276,39 @@ class ODEStepper:
             return (en.noisefree_atol + en.noisefree_rtol * g_ref.abs()).clamp(min=self.eps)
         return en.atol + en.rtol * g_ref.abs() + en.c_mc * err_std
 
+    def _strata(self, condition):
+        """(inverse indices, n_groups, rows per stratum on the host and on the device) for this
+        step's control points, or None when the batch resolves a single one.
+
+        Fixed for the whole step, so the grouping and its row counts are built once and reused by
+        every iterate's residual. `stratum_columns` spends the batch on the axes it can afford,
+        keeping a continuous axis continuous rather than splitting it into strata of one."""
+        columns = stratum_columns(condition, self._MIN_STRATUM_ROWS)
+        if not columns:  # not even the coarsest axis fits; the joint key is finer still
+            return None
+        groups = condition_groups(condition, min_rows=self._MIN_STRATUM_ROWS, columns=columns)
+        if groups is None:
+            return None
+        inv, n_groups = groups
+        rows = group_sum(torch.ones_like(inv, dtype=condition.dtype), inv, n_groups)
+        return inv, n_groups, rows.tolist(), rows
+
+    @staticmethod
+    def _chi_max_bias(counts):
+        """The factor a MAX over strata reads above 1, for per-stratum medians of k residuals sitting
+        exactly at the MC noise floor -- so `chi2_acc` keeps meaning "at the noise floor" however many
+        control points the batch is dealt across.
+
+        A median of k chi^2_1 draws is asymptotically normal about _CHI2_1_MEDIAN with relative sd
+        _CHI2_MEDIAN_RSD/sqrt(k); Blom's plotting position gives the expected maximum of n_groups of
+        them. Exactly 1.0 at one stratum, which keeps the unstratified path bit-identical."""
+        a = NormalDist().inv_cdf((len(counts) - 0.375) / (len(counts) + 0.25))
+        return [1.0 + a * _CHI2_MEDIAN_RSD / math.sqrt(k) for k in counts]
+
     @torch.no_grad()
-    def _residual_metrics(self, g_targets, g_minuses, err_stds, weights, gs, errs=None):
+    def _residual_metrics(
+        self, g_targets, g_minuses, err_stds, weights, gs, errs=None, strata=None
+    ):
         """(redchi2, sval, fres, err) from ONE pass over r = g - g_target, plus the embedded local
         error when `errs` is supplied.
 
@@ -252,6 +316,12 @@ class ODEStepper:
         rung). Species that do not gate the step are dropped from it, so it can be 0.0 with none
         left. Combined by MAX, never pooled: pooling dilutes a small heterogeneous block by
         1/sqrt(N_total) and hides an under-resolved step.
+
+        `strata` carries that rule across a conditional march's control points, which the three
+        normalized metrics would otherwise pool over: a mean across the strata lets the converged
+        control points accept the step on behalf of the one still moving. `sval` is exempt -- it is
+        UNNORMALIZED, so its pooled sum is already dominated by whichever control point carries the
+        largest residual, and it is the only metric the exit reads as a DIFFERENCE across iterates.
 
         Two device fetches rather than the four the separate reductions would cost."""
         n = len(self.particles)
@@ -261,35 +331,77 @@ class ODEStepper:
             v <= self.eps
             for v in torch.stack([s.reshape(-1).abs().max() for s in err_stds]).tolist()
         ]
-        chi, sv, fr, counts, scales = [], [], [], [], []
+        counts = strata[2] if strata else [max(gs[0].numel(), 1)]
+        chi, sv, fr, scales = [], [], [], []
         for j in range(n):
             r = gs[j].reshape(-1) - g_targets[j].reshape(-1)
             std = err_stds[j].reshape(-1)
             scales.append(self._conv_scale(g_minuses[j].reshape(-1), std))
-            counts.append(max(r.numel(), 1))
-            sv.append((r * r * weights[j].reshape(-1)).sum())
-            fr.append(((r / scales[j]) ** 2).sum())
+            sv.append(self._per_stratum(r * r * weights[j].reshape(-1), strata, "sum"))
+            fr.append(self._per_stratum((r / scales[j]) ** 2, strata, "sum"))
             if noisefree[j]:
                 sc = self._conv_scale(g_targets[j].reshape(-1), std, noisefree=True)
-                chi.append(((r / sc) ** 2).mean())
+                chi.append(self._per_stratum((r / sc) ** 2, strata, "mean"))
             else:  # err_std floored relative to its own max
                 floor = self.weight_rel_floor * std.max().clamp(min=self.eps)
                 z = r / std.clamp(min=floor)
-                chi.append((z * z).median())
+                chi.append(self._per_stratum(z * z, strata, "median"))
         err_terms = None
         if errs is not None and all(e is not None for e in errs):
             err_terms = [
-                ((errs[j].reshape(-1) / scales[j]) ** 2).mean()
+                self._per_stratum((errs[j].reshape(-1) / scales[j]) ** 2, strata, "mean")
                 for j in range(n)
                 if self.particles[j].limits_step()
             ]
-        got = torch.stack(chi + sv + fr + (err_terms or [])).tolist()  # one fetch for everything
+        # (species, n_groups) per block; one fetch for everything
+        got = torch.stack(chi + sv + fr + (err_terms or [])).tolist()
         # host arithmetic from here: a device divide differs in the last ulp and this drives the exit
-        chi_by = [got[j] if noisefree[j] else got[j] / self._CHI2_1_MEDIAN for j in range(n)]
-        fres_by = [got[2 * n + j] / counts[j] for j in range(n)]
-        sval = max(got[n + j] / counts[j] for j in range(n))
-        err = None if err_terms is None else max((math.sqrt(v) for v in got[3 * n :]), default=0.0)
-        return max(chi_by), sval, max(fres_by), err
+        bias = self._chi_max_bias(counts)
+        chi_by = [
+            self._worst(
+                [
+                    v if noisefree[j] else v / (self._CHI2_1_MEDIAN * b)
+                    for v, b in zip(got[j], bias, strict=True)
+                ]
+            )
+            for j in range(n)
+        ]
+        fres_by = [
+            self._worst([v / k for v, k in zip(got[2 * n + j], counts, strict=True)])
+            for j in range(n)
+        ]
+        total = sum(counts)
+        sval = max(sum(got[n + j]) / total for j in range(n))
+        err = (
+            None
+            if err_terms is None
+            else max((math.sqrt(self._worst(t)) for t in got[3 * n :]), default=0.0)
+        )
+        return self._worst(chi_by), sval, self._worst(fres_by), err
+
+    @staticmethod
+    def _worst(values):
+        """Max across the strata, NaN-propagating -- Python's max keeps whichever of a NaN pair comes
+        first, so a blown-up control point would survive or vanish by list order."""
+        return math.nan if any(v != v for v in values) else max(values)
+
+    @staticmethod
+    def _per_stratum(v, strata, how):
+        """(n_groups,) reduction of the per-row `v`, or (1,) when the batch has a single stratum.
+
+        "sum" stays unnormalized for the caller to divide on the host; "mean" and "median" come out
+        normalized, which is what keeps the single-stratum path the same device op it always was."""
+        assert how in ("sum", "mean", "median"), how
+        if strata is None:
+            return (
+                v.sum() if how == "sum" else v.median() if how == "median" else v.mean()
+            ).reshape(1)
+        inv, n_groups, _, rows = strata
+        assert v.numel() == inv.numel(), f"{v.numel()} rows against {inv.numel()} control points"
+        if how == "median":
+            return group_median(v, inv, n_groups)
+        totals = group_sum(v, inv, n_groups)
+        return totals if how == "sum" else totals / rows
 
     @staticmethod
     def _windowed_plateau(sval_hist, patience, eta_plateau):
@@ -318,14 +430,20 @@ class ODEStepper:
             # solving further buys accuracy this step size cannot use. The it >= 1 floor stops a march
             # freezing at iterate 0; NOT a noop exit, since a converged solve says nothing about truncation.
             return "healthy", "tol-conv" if rel else "res-conv"
-        if redchi2 <= c.chi2_acc and can_accept:  # the residual reached the MC noise floor
+        if c.chi2_acc is not None and redchi2 <= c.chi2_acc and can_accept:  # at the MC noise floor
             return ("noop" if it == 0 else "healthy"), "mc-floor"
         if it >= 1 and fres > c.div_fres and sval > c.div_factor * progress.sval0:
             # MUST precede the plateau branch, which would read a growing sval as "stopped improving"
             return "stall", "diverged"
-        plateaued = self._windowed_plateau(progress.sval_hist, c.plateau_patience, c.eta_plateau)
+        plateaued = c.eta_plateau is not None and self._windowed_plateau(
+            progress.sval_hist, c.plateau_patience, c.eta_plateau
+        )
         if plateaued and can_accept:
             return "healthy", "plateau"  # the expressivity floor
+        if c.cap_commits and it >= c.max_iters:
+            # LAST, so a criterion that fired on this same iterate names itself in the histogram; and
+            # here rather than at the loop head, so the metrics describe the theta that commits
+            return "cap", "max-iters"
         return None, None
 
     def _pin_batch(self, condition, ys, g_targets, weights, qs, gs):
@@ -619,6 +737,7 @@ class ODEStepper:
         )
         # one outer batch for everything: the collision requires B=Ns and the rest reads the same rows
         condition = self._condition(self.batchsize)
+        strata = self._strata(condition)  # fixed for the step: every iterate's residual reuses it
         dlogx = logx_new - logx_minus
 
         broadcast_module_(self.particles)  # sync warm-start params before freezing
@@ -633,9 +752,12 @@ class ODEStepper:
         itr = None  # terminal iterate's per-species state; stays None if no pass ever ran
         wall_coll = wall_train = 0.0  # collision assembly vs madnis training, this attempt only
         self.pins.begin_step()  # zero this step's per-species gn/pin IS-moment sums
+        # a capped iterate is an ordinary one that ran out of budget, not a failed solve
+        committing = ("healthy", "noop", "cap") if self.picard.cap_commits else ("healthy", "noop")
         it = 0
         while True:
-            if it >= self.picard.max_iters:
+            if it >= self.picard.max_iters and not self.picard.cap_commits:
+                # the metrics here are one applied GN step stale; harmless only because this rolls back
                 flag, reason = "cap", "max-iters"
                 break
             used = it + 1
@@ -651,7 +773,7 @@ class ODEStepper:
 
             # itr.gs is fit_quantity at this theta and this draw; nothing wrote theta since
             redchi2, sval, fres, err_now = self._residual_metrics(
-                itr.g_targets, itr.g_minuses, itr.err_stds, itr.weights, itr.gs, itr.errs
+                itr.g_targets, itr.g_minuses, itr.err_stds, itr.weights, itr.gs, itr.errs, strata
             )
             flag, reason = self._exit_decision(it, redchi2, fres, sval, err_now, progress)
             flag, reason = self._sync_flag(flag, reason)  # multi-GPU: every rank agrees
@@ -659,7 +781,7 @@ class ODEStepper:
             # the natural-gradient solve runs on the master rank only; workers receive the theta
             apply_now = flag is None
             # a noop advances logx, so its moment drift resolves here; stall/cap must not move theta
-            did_pin = apply_now or flag == "noop" or (self.pins.on_exit and flag == "healthy")
+            did_pin = apply_now or flag == "noop" or (self.pins.on_exit and flag in committing)
             # neither applying nor pinning would pay a full GN factorization for one telemetry point
             info = {}
             if did_pin:
@@ -688,7 +810,7 @@ class ODEStepper:
         )
         err, cfl, inj_tuple = None, None, None
         err_trusted = True
-        accepted = flag in ("healthy", "noop")
+        accepted = flag in committing
         if itr is not None:
             if theta_moved:
                 # the terminal iteration wrote theta past the state it prepared at
@@ -745,6 +867,9 @@ class ODEStepper:
             "flag": flag,
             "reason": reason,
             "converged": accepted,
+            # the terminal iterate is committable even where the accuracy gate then rejects the step
+            # (floor-commit); only a stall, a cap the budget does not commit, or a cfl runaway is not
+            "usable": flag in committing,
             "iters": used,
             "fres": fres,
             "err": err,

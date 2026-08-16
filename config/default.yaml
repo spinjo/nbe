@@ -23,5 +23,3 @@ train: true
 evaluate: true
 
 plot: true
-plotting:
- loss: true

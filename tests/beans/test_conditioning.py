@@ -11,11 +11,6 @@ from beans.conditioning import (
 )
 
 
-@pytest.fixture(autouse=True)
-def _fp64():
-    torch.set_default_dtype(torch.float64)
-
-
 def test_prior_without_axes_is_inert():
     """The unconditional path must cost nothing and change nothing: no condition channel, an empty
     (n, 0) draw, a single-row grid, and -- decisively for run reproducibility -- no RNG use."""

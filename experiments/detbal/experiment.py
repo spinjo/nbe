@@ -8,6 +8,7 @@ from beans.pretrain import equilibrium_pretrain_closure, validation_grid
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.bath import SingleParticleBath
 from experiments.detbal.plots import plotter
+from experiments.eval_utils import setpoint_vals
 
 
 class DetailedBalanceExperiment(BaseExperiment):
@@ -15,8 +16,9 @@ class DetailedBalanceExperiment(BaseExperiment):
 
     def init_physics_post(self):
         self.bath = SingleParticleBath(particle=self.particles[0])
-
-        self.val_tracker = {}
+        self.val_z = validation_grid().to(self.device)
+        self.val_grids = [self.val_z * p.temperature for p in self.particles]
+        self.setpoints = {}  # iteration -> setpoint_vals, the source of every distribution page
 
     def make_closure(self):
         return equilibrium_pretrain_closure(
@@ -24,32 +26,24 @@ class DetailedBalanceExperiment(BaseExperiment):
         )
 
     def _collision_residual(self, nsamples):
+        """Inner-MC mean of the normalized collision operator, and its standard error."""
         integrand = self.bath.get_collision_operator(nsamples=nsamples)
-        # inner-MC mean Delta and its standard error
-        N = integrand.shape[-1]
-        Delta = integrand.mean(dim=-1, keepdim=True)
-        var = integrand.var(dim=-1, keepdim=True, correction=1)
-        tiny = torch.finfo(integrand.dtype).tiny ** 0.2
-        eps = torch.finfo(integrand.dtype).eps
-        std = (var.clamp(min=tiny) / N).sqrt().clamp(min=eps)
-        return Delta.squeeze(0).cpu().mean().item(), std.squeeze(0).cpu().mean().item()
+        mean = integrand.mean(dim=-1)
+        stderr = (integrand.var(dim=-1) / integrand.shape[-1]).sqrt()
+        return mean.mean().item(), stderr.mean().item()
 
     @torch.no_grad()
-    def validate(self, step):
+    def validate(self):
         self.particles.eval()
-        condition_cp = self.condition0
 
         residuals = []
-        for p in self.particles:
-            p.prepare(condition_cp)
-            y = validation_grid().to(self.device) * p.temperature  # (G,)
+        for p, y in zip(self.particles, self.val_grids, strict=True):
+            p.prepare(self.condition0)
             residuals.append(p.live_g(y) - p.equilibrium_g(y))
 
-        val_loss = self._record_validation(step, *self._residual_metrics(*residuals))
+        val_loss = self._record_validation(*self._residual_metrics(*residuals))
 
         particle = self.particles[0]
-        particle.prepare(condition_cp)
-
         for name in ["eta", "energy", "pressure", "number"]:
             learned = getattr(particle, f"get_{name}_density")()
             partner = getattr(particle.equilibrium_partner, f"get_{name}_density")()
@@ -65,42 +59,24 @@ class DetailedBalanceExperiment(BaseExperiment):
         self.val_metrics["collision_dev"].append(dev)
         self.val_metrics["collision_std"].append(std)
 
-        if self.cfg.evaluation.track_prob:
-            z = validation_grid()
-            y = z.to(self.device) * particle.temperature  # flat (G,)
-            prob_learned = particle.get_log_prob(y.unsqueeze(0)).exp().squeeze(0)
-            f_learned = particle.get_f(y.unsqueeze(0)).squeeze(0)
-            prob_true = particle.equilibrium_density(y, exact_eta=True)
-            f_true = particle._equilibrium_f(y)
-
-            self.val_tracker[step] = {
-                "z": z.detach().cpu(),
-                "prob_learned": prob_learned.detach().cpu(),
-                "prob_true": prob_true.detach().cpu(),
-                "f_learned": f_learned.detach().cpu(),
-                "f_true": f_true.detach().cpu(),
-                "y2f_learned": (y**2 * f_learned).detach().cpu(),  # the fitted quantity
-                "y2f_true": (y**2 * f_true).detach().cpu(),
-            }
-            gen = particle.generator.generator
-            log_weights, conc, rate = gen._unpack_params(particle._state.gen_params)
-            self.val_tracker[step]["weights"] = log_weights.exp().squeeze().detach().cpu()
-            self.val_tracker[step]["conc"] = conc.squeeze().detach().cpu()
-            self.val_tracker[step]["rate"] = rate.squeeze().detach().cpu()
-
+        self.setpoints[len(self.train_loss)] = setpoint_vals(particle, self.val_z)
         return val_loss
 
     def train(self):
         super().train()
-        # the closing checkpoint belongs to training (it records the restored best state), and taking
-        # it here rather than in evaluate() puts it in the tracker before plot_training() renders
-        if self.is_master:
-            self.validate(step="final")
+        if not self.is_master:
+            return
+        # a closing checkpoint on the restored best state, before plot_training() renders
+        self.validate()
+        fit = self.setpoints[max(self.setpoints)]["phi_fit"]
+        LOGGER.info(
+            f"Phi fit: T={fit['temperature']:.4e}, mu={fit['chem_potential']:.4e}, "
+            f"wrmse={fit['wrmse']:.4e}"
+        )
 
     @torch.no_grad()
     def evaluate(self):
-        condition = self.condition0
-        self.bath.prepare(condition)
+        self.bath.prepare(self.condition0)
 
         dev, std = self._collision_residual(self.cfg.evaluation.nsamples)
         LOGGER.info(f"Collision integral = {dev:.2e} +/- {std:.2e}")
@@ -113,29 +89,23 @@ class DetailedBalanceExperiment(BaseExperiment):
             with open(cache_path, "w") as f:
                 json.dump(self.particles[0].export_state(), f, indent=2)
 
-    def _plot_dict(self):
-        plot_dict = dict()
-        if self.cfg.train:
-            plot_dict["train_loss"] = self.train_loss
-            plot_dict["val_loss"] = self.val_loss
-            plot_dict["train_lr"] = self.train_lr
-            # grad_norm_train is empty for natgrad -> skip the plot
-            plot_dict["grad_norm"] = (
-                torch.stack(self.grad_norm_train).cpu() if self.grad_norm_train else None
-            )
-            plot_dict["val_tracker"] = self.val_tracker
-            plot_dict["train_metrics"] = self.train_metrics
-            plot_dict["val_metrics"] = self.val_metrics
-        return plot_dict
-
     def plot_training(self):
-        # everything detbal draws comes from the validation tracker, so this one render covers the
-        # whole run; it happens BEFORE evaluate(), whose 1e5-sample collision draw can OOM. plot()
-        # would then only redo every PDF and every MP4 encode for one extra ("final") tracker entry.
-        self._render_plots(self._plot_dict())
+        # before evaluate(), whose 1e5-sample collision draw can OOM; plot() has nothing left to add
+        self._render_plots(
+            dict(
+                train_loss=self.train_loss,
+                val_loss=self.val_loss,
+                train_lr=self.train_lr,
+                # grad_norm_train is empty for natgrad -> skip the plot
+                grad_norm=torch.stack(self.grad_norm_train).cpu() if self.grad_norm_train else None,
+                setpoints=self.setpoints,
+                train_metrics=self.train_metrics,
+                val_metrics=self.val_metrics,
+            )
+        )
 
     def plot(self):
-        pass  # plot_training covers it; every page detbal draws is gated on cfg.train anyway
+        pass  # plot_training covers it
 
     def _extra_metric_keys(self):
         return (

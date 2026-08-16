@@ -9,6 +9,8 @@ import torch
 from beans.mlp import MLP
 from beans.particle import DegenerateProposalError, EquilibriumParticle, LearnedParticle
 
+from .conftest import GEN_KWARGS
+
 
 def _equi_moments(mass, T, mu, nlag, quadrature="adaptive"):
     p = EquilibriumParticle(
@@ -20,7 +22,6 @@ def _equi_moments(mass, T, mu, nlag, quadrature="adaptive"):
     return p, p._get_equi_moments(temperature=Tt, chemical_potential=mut, mass=mst)
 
 
-GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
 TINY_MLP = partial(MLP, hidden_channels=8, hidden_layers=2, activation="tanh")
 
 
@@ -35,7 +36,7 @@ def _mlp_particle(n_dist=6, mass=0.5, is_boson=True, condition_dim=1, seed=0, **
         is_boson=is_boson,
         temperature=1.0,
         dofs=1,
-        generator_kwargs=dict(n_dist=n_dist, **GEN_KWARGS),
+        generator_kwargs=dict(GEN_KWARGS, n_dist=n_dist),
         **kwargs,
     )
 
@@ -109,7 +110,6 @@ def test_degenerate_fermion_escalates():
     """Above (mu-m)/T = 6 the 16-node moment quadrature auto-escalates to 128 nodes; the escalated
     moments match an explicit 128-node reference. (laggauss: the escalation guard exists for the
     Laguerre branch, where the Fermi surface sits off the exp(-zeta) node support.)"""
-    torch.set_default_dtype(torch.float64)
     mass, T, deg = 1.0, 1.0, 10.0
     mu = mass + deg * T
     _, m16 = _equi_moments(mass, T, mu, 16, "laggauss")  # 16 -> auto-escalates internally
@@ -121,7 +121,6 @@ def test_degenerate_fermion_escalates():
 def test_below_threshold_no_escalation():
     """Below the threshold the configured node count is used (moments differ from the escalated
     reference, confirming 16 nodes were actually used)."""
-    torch.set_default_dtype(torch.float64)
     mass, T, deg = 1.0, 1.0, 2.0  # deg < 6
     mu = mass + deg * T
     _, m16 = _equi_moments(mass, T, mu, 16, "laggauss")
@@ -134,7 +133,6 @@ def test_below_threshold_no_escalation():
 def test_degenerate_learned_fermion_sample_runs_dry():
     """LearnedParticle.sample raises DegenerateProposalError when the mean Pauli acceptance (norm)
     collapses -- driven by a large forced eta so f -> 1."""
-    torch.set_default_dtype(torch.float64)
     p = _mlp_particle(is_boson=False, condition_dim=0, mass=0.2, seed=7)
     p.prepare(torch.zeros(1, 0))
     gp = p.net.generator_params  # force a huge eta scale -> f_bare >> 1 -> tiny acceptance norm

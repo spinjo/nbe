@@ -33,7 +33,7 @@ _gamma_log_pdf = GammaMixture._gamma_log_prob
 
 
 def _safeguarded_newton(z, cdf_fn, pdf_fn, u, iters, tol=1e-13):
-    """Bracketing Newton for a monotone CDF: solves cdf_fn(z)=u, pdf_fn=cdf_fn'. Globally convergent.
+    """Globally convergent bracketing Newton for a monotone CDF: cdf_fn(z)=u, with pdf_fn=cdf_fn'.
 
     Maintains a bracket [lo, hi] from the residual sign; takes a Newton step only when it stays
     inside the bracket, else bisects. While hi is still infinite the upward step is capped at 4x so
@@ -287,14 +287,6 @@ def _sample_weighted(law, u, *, N_tab, iters=40, tol=DEFAULT_TOL):
 _WEIGHTED_N_TAB = 64
 
 
-def stratified_uniforms(B, device=None):
-    """The (B,) jittered one-point-per-stratum grid sample_stratified inverts: perm assigns strata to
-    slots (IS the shuffle), xi jitters within the assigned stratum."""
-    perm = torch.randperm(B, device=device).double()
-    xi = torch.rand(B, device=device, dtype=torch.float64)
-    return (perm + xi) / B
-
-
 @torch.no_grad()
 def sample_stratified(particle, nsamples, *, tol=DEFAULT_TOL):
     """Stratified analogue of particle.sample_outer(nsamples), in the particle's own tilted measure
@@ -308,7 +300,9 @@ def sample_stratified(particle, nsamples, *, tol=DEFAULT_TOL):
     B = Ns * nsamples
     dev = law.log_weights.device
 
-    u = stratified_uniforms(B, dev)
+    # perm assigns strata to slots (IS the shuffle), xi jitters within the assigned stratum
+    perm = torch.randperm(B, device=dev).double()
+    u = (perm + torch.rand(B, device=dev, dtype=torch.float64)) / B
 
     if law.weight_fn is None:
         # .expand(Ns, -1) is a no-op once the law carries Ns rows; it broadcasts a pooled (R=1)

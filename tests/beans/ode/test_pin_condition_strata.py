@@ -6,7 +6,6 @@ falls back to the single global row."""
 
 import math
 
-import pytest
 import torch
 
 from beans.conditioning import ConditionPrior, LogAxis, condition_groups
@@ -14,13 +13,8 @@ from beans.mlp import MLP
 from beans.natgrad import GramEighSolver
 from beans.particle import LearnedParticle
 
-from .conftest import MockBath
-from .test_stepper import GEN_KWARGS, _eta_particle, _run_pin_solve, _stepper
-
-
-@pytest.fixture(autouse=True)
-def _fp64():
-    torch.set_default_dtype(torch.float64)
+from ..conftest import GEN_KWARGS
+from .conftest import ConstBath, eta_particle, make_stepper, run_pin_solve
 
 
 def _rho_particle(Ns=96, seed=0, n_dist=5, support=4):
@@ -39,7 +33,7 @@ def _rho_particle(Ns=96, seed=0, n_dist=5, support=4):
         is_boson=True,
         temperature=1.0,
         dofs=1,
-        generator_kwargs=dict(n_dist=n_dist, **GEN_KWARGS),
+        generator_kwargs=dict(GEN_KWARGS, n_dist=n_dist),
     )
     prior = ConditionPrior(mass=LogAxis(1.0, support=support))
     condition = prior.sample(Ns)
@@ -57,13 +51,13 @@ def test_a_continuous_prior_falls_back_to_the_single_global_row():
     unconditional path. This is what keeps every non-stratified run unchanged."""
     Ns = 64
     y = torch.linspace(0.05, 6.0, Ns)
-    p, rs = _eta_particle(Ns=Ns)
+    p, rs = eta_particle(Ns=Ns)
     q, _ = _inputs(p, rs, y)
     g = p.fit_quantity(rs, y).reshape(-1).detach()
     t = 1.05 * g
     w = 1.0 / (q * g).clamp(min=p.eps)
 
-    s = _stepper(p, MockBath(const=0.0), pins=dict(number=True, energy=True))
+    s = make_stepper(p, ConstBath(const=0.0), pins=dict(number=True, energy=True))
     assert condition_groups(rs) is None  # a single control point is not a stratification
     tg = s.pins.targets(p, y, q, t)
     rows = s.pins.rows(p, y, q, w, tg)
@@ -71,7 +65,7 @@ def test_a_continuous_prior_falls_back_to_the_single_global_row():
 
     p2, rho_c = _rho_particle(Ns=Ns, support=0)  # genuinely continuous: Ns distinct points
     assert condition_groups(rho_c) is None
-    s2 = _stepper(p2, MockBath(const=0.0), pins=dict(number=True, energy=True))
+    s2 = make_stepper(p2, ConstBath(const=0.0), pins=dict(number=True, energy=True))
     q2, _ = _inputs(p2, rho_c, y)
     g2 = p2.fit_quantity(rho_c, y).reshape(-1).detach()
     w2 = 1.0 / (q2 * g2).clamp(min=p2.eps)
@@ -88,7 +82,7 @@ def test_rows_are_disjoint_per_stratum_copies_of_the_base_rows():
     q, _ = _inputs(p, condition, y)
     g = p.fit_quantity(condition, y).reshape(-1).detach()
     w = 1.0 / (q * g).clamp(min=p.eps)
-    s = _stepper(p, MockBath(const=0.0), pins=dict(number=True, energy=True))
+    s = make_stepper(p, ConstBath(const=0.0), pins=dict(number=True, energy=True))
 
     inv, n_groups = condition_groups(condition)
     assert n_groups == S
@@ -115,7 +109,7 @@ def test_a_prior_average_pin_leaves_the_rho_dependent_error_untouched():
     g = p.fit_quantity(condition, y).reshape(-1).detach()
     t = g * (1.0 + 0.05 * condition.reshape(-1))  # odd in condition -> cancels in the plain IS sum
 
-    s = _stepper(p, MockBath(const=0.0), pins=dict(number=True, energy=False))
+    s = make_stepper(p, ConstBath(const=0.0), pins=dict(number=True, energy=False))
     r_glob = s.pins.state(p, condition, y, q, s.pins.targets(p, y, q, t))[0]
     strata = condition_groups(condition)
     r_strat = s.pins.state(
@@ -143,9 +137,9 @@ def test_pin_solve_zeroes_every_per_stratum_residual():
     r = condition.reshape(-1)
     t = g * (1.0 + 0.02 * r + 0.01 * r**2) * (1.0 + 0.01 * r * torch.tanh(E - E.mean()))
 
-    s = _stepper(
+    s = make_stepper(
         p,
-        MockBath(const=0.0),
+        ConstBath(const=0.0),
         solver=GramEighSolver(rcond=1e-12, diag_shift=1e-8),  # Np >> Ns: the MLP-head regime
         pins=dict(number=True, energy=True),
     )
@@ -158,7 +152,7 @@ def test_pin_solve_zeroes_every_per_stratum_residual():
         .max()
     )
 
-    channels = _run_pin_solve(s, condition, [y], [t])
+    channels = run_pin_solve(s, condition, [y], [t])
 
     tg = s.pins.targets(p, y, q, t, strata=strata)
     resid = s.pins.state(p, condition, y, q, tg, strata=strata)[0]
@@ -178,7 +172,7 @@ def test_residuals_are_normalized_per_stratum_not_globally():
     q, _ = _inputs(p, condition, y)
     g = p.fit_quantity(condition, y).reshape(-1).detach()
 
-    s = _stepper(p, MockBath(const=0.0), pins=dict(number=True, energy=False))
+    s = make_stepper(p, ConstBath(const=0.0), pins=dict(number=True, energy=False))
     strata = condition_groups(condition)
     t = 1.05 * g  # a uniform 5% ask: every stratum must report the SAME 5%, not 5%/S
     tg = s.pins.targets(p, y, q, t, strata=strata)
@@ -194,7 +188,7 @@ def test_pins_off_with_strata_is_not_a_crash(Ns=32, S=4):
     q, _ = _inputs(p, condition, y)
     t = p.fit_quantity(condition, y).reshape(-1).detach()
 
-    s = _stepper(p, MockBath(const=0.0), pins=dict(number=False, energy=False))
+    s = make_stepper(p, ConstBath(const=0.0), pins=dict(number=False, energy=False))
     strata = condition_groups(condition)
     tg = s.pins.targets(p, y, q, t, strata=strata)
     r, n, e, worst = s.pins.state(p, condition, y, q, tg, strata=strata)

@@ -4,60 +4,19 @@ import math
 
 import torch
 
-from beans.bath import Bath, CollisionTerm, _largest_remainder
-from beans.particle import EquilibriumParticle, LearnedParticle, tilt_weight
+from beans.bath import Bath, _largest_remainder
+from beans.particle import EquilibriumParticle, tilt_weight
 
-GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
-
-
-class _ConstAmpCollision(CollisionTerm):
-    """Constant positive amplitude; keeps the real get_Lambda (so equilibrium -> 0)."""
-
-    amp = 1.0
-
-    def get_amplitude(self, p):
-        s = p[..., 0, 0]  # (Ns, N) shape carrier
-        return self.amp * torch.ones_like(s), torch.zeros_like(s)
-
-
-class _PosLambdaCollision(_ConstAmpCollision):
-    """Force Lambda = +1 so integrand = det >= 0."""
-
-    def get_Lambda(self, p, with_kappa=False):
-        o = torch.ones(p.shape[:-2], dtype=p.dtype, device=p.device)  # (Ns, N)
-        kappa = torch.zeros_like(o) if with_kappa else None
-        return o, o, torch.zeros_like(o), kappa
-
-
-class _MockBath(Bath):
-    """Single self-process (0,0)<->(0,0) bath with a mock collision term."""
-
-    def __init__(self, particles, collision_cls=_ConstAmpCollision):
-        super().__init__(particles, mP=1e10, mass0=1.0)
-        proc = collision_cls(idxs_in=(0, 0), idxs_out=(0, 0), particles=particles)
-        self.process_list = [proc]
-        self.process_list_by_particle = {0: [proc]}
-
-
-def _learned_particle(mass=0.0, is_boson=True, n_dist=8):
-    return LearnedParticle(
-        condition_dim=0,
-        mass=mass,
-        is_boson=is_boson,
-        temperature=1.0,
-        dofs=1,
-        generator_kwargs=dict(n_dist=n_dist, **GEN_KWARGS),
-    )
+from .conftest import MockBath, PosLambdaCollision, direct_particle
 
 
 def test_shapes_and_finite():
     """step_term/std/c_over_h are (Ns,), finite, std > 0."""
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     ns, nsamples = 8, 64
 
-    p = _learned_particle()
-    bath = _MockBath([p])
+    p = direct_particle()
+    bath = MockBath([p])
     p.prepare(torch.zeros(ns, p.condition_dim))  # B = Ns
     y1, _ = p.sample(1)  # (Ns, 1)
 
@@ -71,12 +30,11 @@ def test_shapes_and_finite():
 
 def test_sign_and_y2_factor():
     """Lambda=+1, amp>0 => c_over_h>=0; step_term == y_s^2 * c/H."""
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     ns, nsamples = 8, 64
 
-    p = _learned_particle()
-    bath = _MockBath([p], collision_cls=_PosLambdaCollision)
+    p = direct_particle()
+    bath = MockBath([p], cls=PosLambdaCollision)
     p.prepare(torch.zeros(ns, p.condition_dim))
     y1, _ = p.sample(1)
 
@@ -97,7 +55,6 @@ def _reducer(tiny=1e-300, eps=1e-30):
 def test_reduce_mc_stable_for_large_mean():
     """_reduce_mc's two-pass variance stays exact for a large-mean estimator; the naive one-pass form
     s2 - s1^2/n cancels catastrophically here. The accumulate>1 path reduces the full list this way."""
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     delta = 1e6 + 1e-2 * torch.randn(5, 400)  # huge mean, tiny spread -> stresses cancellation
     n = delta.shape[-1]
@@ -117,7 +74,6 @@ def test_reduce_mc_pooled_scales_std_as_inv_sqrt_n():
     """Standard error ~ sigma/sqrt(N): pooling K chunks of a light-tailed estimator cuts the reported
     std by ~sqrt(K). (Synthetic Gaussian, so the sample variance is well-behaved, unlike the phase-
     space determinant whose heavy tail makes the physics std a poor basis for this assertion.)"""
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     reducer = _reducer()
     Ns, n, K = 4, 128, 25
@@ -132,12 +88,11 @@ def test_reduce_mc_pooled_scales_std_as_inv_sqrt_n():
 def test_accumulate_shapes_and_consistency():
     """accumulate=K on the physics bath: valid shapes/finite, and the accumulated mean agrees with the
     single-chunk mean within a few combined sigma (independent draws of the same estimator)."""
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     ns, nsamples, K = 8, 128, 4
 
-    p = _learned_particle()
-    bath = _MockBath([p], collision_cls=_PosLambdaCollision)
+    p = direct_particle()
+    bath = MockBath([p], cls=PosLambdaCollision)
     p.prepare(torch.zeros(ns, p.condition_dim))
     y1, _ = p.sample(1)
 
@@ -154,9 +109,8 @@ def test_accumulate_shapes_and_consistency():
 
 def test_accumulate_one_matches_direct_reduction():
     """accumulate=1 must be byte-identical to the un-accumulated path (same RNG stream)."""
-    torch.set_default_dtype(torch.float64)
-    p = _learned_particle()
-    bath = _MockBath([p], collision_cls=_PosLambdaCollision)
+    p = direct_particle()
+    bath = MockBath([p], cls=PosLambdaCollision)
     p.prepare(torch.zeros(6, p.condition_dim))
     torch.manual_seed(3)
     y1, _ = p.sample(1)
@@ -172,11 +126,10 @@ def test_accumulate_one_matches_direct_reduction():
 def test_step_term_is_grad_free():
     """The production step term must run under no_grad: with learnable particle params, none of the
     outputs may carry an autograd graph (a retained graph multiplies the march's peak memory)."""
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
 
-    p = _learned_particle()
-    bath = _MockBath([p], collision_cls=_PosLambdaCollision)
+    p = direct_particle()
+    bath = MockBath([p], cls=PosLambdaCollision)
     p.prepare(torch.zeros(4, p.condition_dim))
     y1, _ = p.sample(1)
 
@@ -189,12 +142,11 @@ def test_step_term_is_grad_free():
 
 def test_x0_noop_at_equilibrium():
     """Exact equilibrium fermion => detailed balance => Lambda=0 => step_term~0."""
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     ns, nsamples = 8, 256
 
     p = EquilibriumParticle(mass=1.0, is_boson=False, temperature=1.0, dofs=1)
-    bath = _MockBath([p])
+    bath = MockBath([p])
     p.prepare(torch.zeros(ns, 0))  # B = Ns
     y1, _ = p.sample(1)  # (Ns, 1)
 
@@ -208,12 +160,11 @@ def test_x0_noop_at_equilibrium():
 
 def test_breakdown_shapes_and_split():
     """gain/loss/net (+ stds, hubble) are (Ns,), finite; net == gain - loss exactly; Lambda_mns=0 -> loss=0."""
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     ns, nsamples = 8, 64
 
-    p = _learned_particle()
-    bath = _MockBath([p], collision_cls=_PosLambdaCollision)
+    p = direct_particle()
+    bath = MockBath([p], cls=PosLambdaCollision)
     p.prepare(torch.zeros(ns, p.condition_dim))  # B = Ns
     y1, _ = p.sample(1)
 
@@ -229,12 +180,11 @@ def test_breakdown_shapes_and_split():
 
 def test_breakdown_detailed_balance():
     """Exact equilibrium fermion => gain == loss within MC, net negligible against either."""
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     ns, nsamples = 8, 256
 
     p = EquilibriumParticle(mass=1.0, is_boson=False, temperature=1.0, dofs=1)
-    bath = _MockBath([p])
+    bath = MockBath([p])
     p.prepare(torch.zeros(ns, 0))  # B = Ns
     y1, _ = p.sample(1)
 
@@ -245,30 +195,18 @@ def test_breakdown_detailed_balance():
     assert bd.net.abs().max() < 1e-3 * bd.gain.max()  # net = gain - loss is the small residual
 
 
-class _Amp3Collision(_PosLambdaCollision):
+class _Amp3Collision(PosLambdaCollision):
     amp = 3.0
-
-
-class _MockBath2(Bath):
-    """Two self-processes with distinct amplitudes (1 and 3) for the per-process breakdown split."""
-
-    def __init__(self, particles):
-        super().__init__(particles, mP=1e10, mass0=1.0)
-        p1 = _PosLambdaCollision(idxs_in=(0, 0), idxs_out=(0, 0), particles=particles)
-        p2 = _Amp3Collision(idxs_in=(0, 0), idxs_out=(0, 0), particles=particles)
-        self.process_list = [p1, p2]
-        self.process_list_by_particle = {0: [p1, p2]}
 
 
 def test_breakdown_by_process_split_and_total_identity():
     """by_process=True: per-process net/gain/loss means sum to the total (linearity of the mean),
     the amp=3 process contributes ~3x the amp=1 one, and the total is byte-identical to the
     by_process=False call under the same seed (same RNG stream, same reduction)."""
-    torch.set_default_dtype(torch.float64)
     ns, nsamples = 6, 64
 
-    p = _learned_particle()
-    bath = _MockBath2([p])
+    p = direct_particle()
+    bath = MockBath([p], cls=[PosLambdaCollision, _Amp3Collision])
     p.prepare(torch.zeros(ns, p.condition_dim))
     torch.manual_seed(3)
     y1, _ = p.sample(1)
@@ -291,11 +229,10 @@ def test_breakdown_by_process_split_and_total_identity():
 
 def test_breakdown_by_process_accumulate():
     """The accumulate>1 path carries the per-process split too and keeps shapes/finiteness."""
-    torch.set_default_dtype(torch.float64)
     ns, nsamples, K = 6, 32, 4
 
-    p = _learned_particle()
-    bath = _MockBath2([p])
+    p = direct_particle()
+    bath = MockBath([p], cls=[PosLambdaCollision, _Amp3Collision])
     p.prepare(torch.zeros(ns, p.condition_dim))
     torch.manual_seed(5)
     y1, _ = p.sample(1)
@@ -312,8 +249,8 @@ def test_breakdown_by_process_accumulate():
 # --- per-process inner-MC budget allocation ---------------------------------------------------
 
 
-class _NoisyCollision(_PosLambdaCollision):
-    """Same mean as _PosLambdaCollision, far wider per-sample spread: the process the allocator
+class _NoisyCollision(PosLambdaCollision):
+    """Same mean as PosLambdaCollision, far wider per-sample spread: the process the allocator
     should be buying samples for."""
 
     spread = 30.0
@@ -324,18 +261,13 @@ class _NoisyCollision(_PosLambdaCollision):
 
 
 def _two_proc_bath(particles, dynamic=True, noisy=False):
-    bath = Bath(particles, mP=1e10, mass0=1.0, allocate_dynamic=dynamic)
-    p1 = _PosLambdaCollision(idxs_in=(0, 0), idxs_out=(0, 0), particles=particles)
-    cls = _NoisyCollision if noisy else _Amp3Collision
-    p2 = cls(idxs_in=(0, 0), idxs_out=(0, 0), particles=particles)
-    bath.process_list = [p1, p2]
-    bath.process_list_by_particle = {0: [p1, p2]}
-    return bath
+    second = _NoisyCollision if noisy else _Amp3Collision
+    return MockBath(particles, cls=[PosLambdaCollision, second], allocate_dynamic=dynamic)
 
 
 def _prepared(ns=6, seed=0):
     torch.manual_seed(seed)  # before the particle: its init draws too, so this pins the whole setup
-    p = _learned_particle()
+    p = direct_particle()
     p.prepare(torch.zeros(ns, p.condition_dim))
     y1, _ = p.sample(1)
     return p, y1
@@ -360,10 +292,9 @@ def test_largest_remainder_spends_the_budget_exactly():
 def test_allocation_counts_sum_and_single_process():
     """The counts always spend the whole budget; one process takes all of it (so a single-process
     bath is untouched by the whole mechanism)."""
-    torch.set_default_dtype(torch.float64)
     p, _ = _prepared()
 
-    one = _MockBath([p])
+    one = MockBath([p])
     assert one._allocation_counts(0, 250) == [250]
 
     two = _two_proc_bath([p])
@@ -375,7 +306,6 @@ def test_allocation_counts_sum_and_single_process():
 
 def test_allocation_follows_sigma():
     """N_i ~ sigma_i, NOT ~ variance."""
-    torch.set_default_dtype(torch.float64)
     p, _ = _prepared()
     bath = _two_proc_bath([p])
     bath._alloc_var[0] = [1.0, 100.0]  # sigma ratio 1:10
@@ -392,7 +322,6 @@ def test_allocation_follows_sigma():
 
 def test_allocation_never_starves_a_process():
     """Below 2 samples a process has no defined variance, so the split could never buy it back."""
-    torch.set_default_dtype(torch.float64)
     p, _ = _prepared()
     bath = _two_proc_bath([p])
     bath._alloc_var[0] = [1e-12, 1.0]
@@ -404,7 +333,6 @@ def test_allocation_never_starves_a_process():
 def test_allocation_frozen_until_commit():
     """Every Picard iterate and every retry of a step must draw the SAME counts: only a committed
     step folds new sigma in."""
-    torch.set_default_dtype(torch.float64)
     p, y1 = _prepared()
     bath = _two_proc_bath([p], noisy=True)
 
@@ -424,7 +352,6 @@ def test_allocation_frozen_until_commit():
 
 def test_diagnostic_draw_stays_out_of_the_allocator():
     """A shadow redraw / breakdown is off the solve path and must not steer the split."""
-    torch.set_default_dtype(torch.float64)
     p, y1 = _prepared()
     bath = _two_proc_bath([p], noisy=True)
 
@@ -436,7 +363,6 @@ def test_diagnostic_draw_stays_out_of_the_allocator():
 def test_commit_replaces_the_variance_instead_of_averaging_it():
     """The split reads the LAST committed step outright -- no running average. A second commit with
     a reversed sigma ratio reverses the split; a smoothed one would sit near the even [500, 500]."""
-    torch.set_default_dtype(torch.float64)
     p, _ = _prepared()
     bath = _two_proc_bath([p])
 
@@ -452,7 +378,6 @@ def test_commit_replaces_the_variance_instead_of_averaging_it():
 def test_a_priced_out_process_still_reports_a_finite_std():
     """What the min-2 clamp actually buys, end to end: at one sample torch's correction=1 variance
     is NaN, which would propagate into the step term's std and the next step's own measurement."""
-    torch.set_default_dtype(torch.float64)
     p, y1 = _prepared()
     bath = _two_proc_bath([p], noisy=True)
     bath._alloc_var[0] = [1e-30, 1.0]  # the first process is priced out entirely
@@ -475,7 +400,6 @@ def test_allocation_minimizes_the_total_variance():
     Checked against the even split AND against a brute-force scan of every integer split. Not
     against a measured std: that is a sample sem of a heavy-tailed determinant, so at the starved
     process's small n_i a single tail hit swamps it and the meter reads the tail, not the split."""
-    torch.set_default_dtype(torch.float64)
     p, _ = _prepared()
     bath = _two_proc_bath([p])
     total = 400
@@ -493,7 +417,6 @@ def test_uniform_split_replays_the_old_summed_grid_draw():
     once; now each process is reduced on its own and the variances add. Same draw (same RNG order,
     same counts), the same MEAN to round-off, and a std that agrees to MC accuracy -- so a rescaled
     config at allocate_dynamic=false reproduces the old run, not merely something like it."""
-    torch.set_default_dtype(torch.float64)
     per_proc = 200
     p, y1 = _prepared(seed=4)
     bath = _two_proc_bath([p], dynamic=False)
@@ -526,7 +449,6 @@ def test_uniform_split_replays_the_old_summed_grid_draw():
 def test_a_budget_too_small_to_split_is_rounded_up():
     """`nsamples` is the TOTAL now, so a budget that used to be per-process can be too small to
     cover the split. Round up to the 2 samples a variance needs rather than handing madspace a 0."""
-    torch.set_default_dtype(torch.float64)
     p, _ = _prepared()
     bath = _two_proc_bath([p])
 
@@ -543,7 +465,6 @@ def test_a_budget_too_small_to_split_is_rounded_up():
 def test_a_blown_up_step_does_not_poison_the_allocation():
     """A non-finite variance must not reach the split: it would crash the NEXT step's
     integerization, a long way from the step that actually broke."""
-    torch.set_default_dtype(torch.float64)
     p, y1 = _prepared()
     bath = _two_proc_bath([p], noisy=True)
     torch.manual_seed(1)

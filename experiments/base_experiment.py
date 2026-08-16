@@ -465,7 +465,7 @@ class BaseExperiment:
 
             if step == 0 or (step + 1) % self.cfg.training.validate_interval == 0:
                 t0 = time.time()
-                val_loss = self.validate(step)
+                val_loss = self.validate()
                 if isinstance(self.scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
                     self.scheduler.step(val_loss)
                 val_time += time.time() - t0
@@ -579,7 +579,7 @@ class BaseExperiment:
         return loss
 
     @torch.no_grad()
-    def validate(self, step):
+    def validate(self):
         raise NotImplementedError()
 
     @staticmethod
@@ -591,13 +591,12 @@ class BaseExperiment:
             sum(float(r.abs().sum()) for r in residuals) / max(n, 1),
         )
 
-    def _record_validation(self, step, val_loss, val_mae):
+    def _record_validation(self, val_loss, val_mae):
         """Commit one validation point and return the loss (early stopping / the scheduler read it).
         The MAE is stored separately because a sum of squares cannot recover it."""
         self.val_loss.append(val_loss)
         self.val_mae.append(val_mae)
-        # 1-based training-iteration count, i.e. the abscissa the training curves are drawn at.
-        # Not `step`: detbal's closing validate passes a label, not a number.
+        # 1-based training-iteration count, i.e. the abscissa the training curves are drawn at
         self.val_metrics["step"].append(len(self.train_loss))
         return val_loss
 

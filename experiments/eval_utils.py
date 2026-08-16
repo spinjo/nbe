@@ -92,27 +92,18 @@ def collision_breakdown_features(feats, breakdown, *, per_process=None, labels=N
         record_feature(feats, f"coll_over_h[{label}]", bd.net.abs().mean().item(), _abs_std(bd))
 
 
-def phi_fit(f_learned, energy, temperature, sign, *, form):
+def phi_fit(f_learned, energy, temperature, sign):
     """Fit Phi(E) = (E - mu)/T to a line, weighted by f*dE; returns fit arrays + recovered (T, mu, wrmse).
 
     f = 1/(exp((E - mu)/T) - sign), so Phi = log((1 + sign*f)/f) = (E - mu)/T: slope = 1/T and
-    intercept = -mu/T, hence mu = -intercept*T. Same sign convention as particle.chem_pot.
-
-    The two forms differ ONLY in the fit range (Phi itself is the same expression either way):
-    `log` keeps the whole grid, `linear` drops the E/T >= 10 tail where f underflows. The names are
-    the downstream plot's axis scale, not two numerical routes."""
+    intercept = -mu/T, hence mu = -intercept*T. Same sign convention as particle.chem_pot."""
     Phi = torch.log((1 + sign * f_learned) / f_learned)
-    if form == "log":
-        mask = torch.ones_like(energy, dtype=torch.bool)
-    else:
-        mask = (energy / temperature) < 10  # E/T, not z: E != y for a massive species
-    E, Phi_m = energy[mask], Phi[mask]
-    w = f_learned[mask] * trapezoidal_weights(E)
-    slope, intercept, wrmse = least_squares_linear_fit(E, Phi_m, w)
-    Phi_fit = slope * E + intercept
+    w = f_learned * trapezoidal_weights(energy)
+    slope, intercept, wrmse = least_squares_linear_fit(energy, Phi, w)
+    Phi_fit = slope * energy + intercept
     return {
-        "energy_rel": (E / temperature).detach().cpu(),
-        "Phi_learned": Phi_m.detach().cpu(),
+        "energy_rel": (energy / temperature).detach().cpu(),
+        "Phi_learned": Phi.detach().cpu(),
         "Phi_fit": Phi_fit.detach().cpu(),
         "temperature": (1 / slope).item(),
         "chem_potential": (-intercept / slope).item(),  # mu = -intercept*T, T = 1/slope
@@ -157,13 +148,12 @@ def setpoint_vals(particle, z, *, exact_eta=True):
         "mass": particle.get_mass().mean().item(),
         "m_over_T": particle.get_mass().mean().item() / T,
         "is_boson": bool(particle.is_boson),
-        "linear_fit": phi_fit(f_learned, energy, T, sign, form="linear"),
-        "log_fit": phi_fit(f_learned, energy, T, sign, form="log"),
+        "phi_fit": phi_fit(f_learned, energy, T, sign),
     }
 
 
 def xdependence_point(particle, y_grid, n_start=None, e_start=None):
-    """Scalar moments + (T, mu) from a log Phi fit at the particle's current x (B=1); caller adds |C/H|.
+    """Scalar moments + (T, mu) from a Phi fit at the particle's current x (B=1); caller adds |C/H|.
 
     n_start/e_start = the boundary abundance/energy density at x0. Whether n(x)/n(x0) and e(x)/e(x0)
     are conservation meters is the CALLER's physics, not this function's: for an elastic 2<->2
@@ -179,7 +169,6 @@ def xdependence_point(particle, y_grid, n_start=None, e_start=None):
         particle.get_energy(y_grid),
         T,
         particle.sign,
-        form="log",
     )
     return {
         "n": n,

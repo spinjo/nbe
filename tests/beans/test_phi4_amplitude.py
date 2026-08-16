@@ -5,25 +5,13 @@ import math
 import pytest
 import torch
 
-from beans.particle import LearnedParticle
 from experiments.phi4.amplitude import get_amp_NLO, master_cut1_signed
 
-GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
-
-
-def _boson(mass, n_dist=8):
-    return LearnedParticle(
-        condition_dim=0,
-        mass=mass,
-        is_boson=True,
-        temperature=1.0,
-        dofs=1,
-        generator_kwargs=dict(n_dist=n_dist, **GEN_KWARGS),
-    )
+from .conftest import direct_particle
 
 
 def _prepared(masses, Ns):
-    particles = [_boson(m) for m in masses]
+    particles = [direct_particle(m) for m in masses]
     for pt in particles:
         pt.prepare(torch.zeros(Ns, 0))
     return particles
@@ -51,7 +39,6 @@ PROCESSES = [
 
 @pytest.mark.parametrize("process_type,n,idxa,idxb", PROCESSES)
 def test_get_amp_NLO_shape_and_finite(process_type, n, idxa, idxb, Ns=3, N=5):
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     particles = _prepared([1.0] * n, Ns)
     couplings = _couplings(n)
@@ -69,9 +56,8 @@ def test_get_amp_NLO_shape_and_finite(process_type, n, idxa, idxb, Ns=3, N=5):
 def test_loop_integral_scales_with_the_occupation():
     """The matter cut is INT dk f(k)..., so it must track the particle's own eta; the normalized
     E_q[.] the loop integral returns carries none of that scale on its own."""
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
-    particle = _boson(1.0)
+    particle = direct_particle(1.0)
     particle.prepare(torch.zeros(1, 0))
     Pabs, P0 = torch.tensor([[2.0]]), torch.tensor([[3.0]])
     torch.manual_seed(1)  # same loop draws both sides: only the eta prefactor may differ
@@ -89,7 +75,6 @@ def test_loop_integral_scales_with_the_occupation():
 
 def test_massless_boson_B0_branch_finite(Ns=3, N=5):
     """Massless boson drives ma -> ~0, exercising the B0 massless branch; finite."""
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     particles = _prepared([0.0], Ns)
     couplings = _couplings(1)

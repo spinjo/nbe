@@ -19,14 +19,11 @@ def _align_lagged(eta, batchsize):
 
 
 def _lagged_self_energy_eta(particle, condition):
-    """Source eta for the NLO thermal self-energy Pi = coupling * eta. Detached (no fit gradient).
+    """Source eta for the NLO thermal self-energy Pi = coupling * eta, detached.
 
-    Pretrain (particle.use_equilibrium_self_energy): source the self-consistent equilibrium-partner
-    eta, decoupled from the network state. March: lag the learned eta by one prepare (the in-medium
-    occupation, which can exceed n_eq off equilibrium); the lag vanishes at convergence. Falls back
-    to the partner before the first prepare, and whenever the lagged rows cannot be aligned with the
-    incoming condition (see _align_lagged).
-    """
+    Pretrain sources the self-consistent equilibrium partner; the march lags the learned in-medium
+    eta by one prepare (the lag vanishes at convergence), falling back to the partner before the
+    first prepare and whenever the lagged rows cannot be aligned."""
     partner = particle.equilibrium_partner
     state = particle._state
     if not particle.use_equilibrium_self_energy and state is not None:
@@ -53,23 +50,22 @@ class SingleParticle(Bath):
         if include_NLO:
             p0 = self.particles[0]
             p0.set_self_energy_func(lambda: coupling * _lagged_self_energy_eta(p0, p0.condition))
-            # the equilibrium partner solves its OWN self-consistent thermal mass, so n_eq/eta_equi
-            # references are at m_eff* and the pretrain self-energy source is exact
+            # the partner solves its OWN self-consistent thermal mass, so its n_eq/eta_equi
+            # references sit at m_eff* and the pretrain self-energy source is exact
             partner = p0.equilibrium_partner
             partner.set_self_energy_func(lambda: coupling * partner.get_eta_density())
 
-        self.process_list = []
-        self.process_list_by_particle = {0: []}
-        process = Phi4CollisionTerm(
-            idxs_in=(0, 0),
-            idxs_out=(0, 0),
-            particles=self.particles,
-            couplings={(0, 0): coupling},
-            include_NLO=include_NLO,
-            cfg_NLO=cfg_NLO,
-        )
-        self.process_list.append(process)
-        self.process_list_by_particle[0].append(process)
+        self.process_list = [
+            Phi4CollisionTerm(
+                idxs_in=(0, 0),
+                idxs_out=(0, 0),
+                particles=self.particles,
+                couplings={(0, 0): coupling},
+                include_NLO=include_NLO,
+                cfg_NLO=cfg_NLO,
+            )
+        ]
+        self.process_list_by_particle = {0: list(self.process_list)}
 
 
 class NParticles(Bath):
@@ -107,10 +103,8 @@ class NParticles(Bath):
                     )
 
                 self.particles[ip].set_self_energy_func(self_energy)
-                # Reference partner solves each species' self-consistent thermal mass using only the
-                # self term (coupling_ii * own eta), an O(coupling) approximation avoiding a coupled
-                # multi-species solve. The learned particles above still carry the full cross-species
-                # sum for the march.
+                # the partner keeps only the self term (an O(coupling) approximation that avoids a
+                # coupled multi-species solve); the marched particles carry the full sum above
                 partner = self.particles[ip].equilibrium_partner
                 c_ii = self.couplings[(ip, ip)]
                 partner.set_self_energy_func(
@@ -150,40 +144,30 @@ class Phi4CollisionTerm(CollisionTerm):
         i1, i2 = self.idxs_in
         i3, i4 = self.idxs_out
         if i1 == i2 == i3 == i4:
-            self.amp_kwargs = {"process_type": "self", "idxa": i1, "idxb": i2}
+            self.process_type, self.idxa, self.idxb = "self", i1, i2
         elif i1 == i2 and i3 == i4:
-            self.amp_kwargs = {"process_type": "annihilation", "idxa": i1, "idxb": i3}
+            self.process_type, self.idxa, self.idxb = "annihilation", i1, i3
         elif i1 == i3 and i2 == i4 or i1 == i4 and i2 == i3:
-            self.amp_kwargs = {"process_type": "scattering", "idxa": i1, "idxb": i2}
+            self.process_type, self.idxa, self.idxb = "scattering", i1, i2
         else:
             raise ValueError(
                 f"Invalid process with idxs_in={self.idxs_in}, idxs_out={self.idxs_out}"
             )
+        # 1/S! for identical FINAL-state particles, applied to the full amplitude; the /2's inside
+        # get_amp_NLO are the separate loop symmetry factor for identical internal lines
+        self.symmetry_factor = 2 if i3 == i4 else 1
 
     def get_amplitude(self, p):
-        i1, i2 = self.idxs_in
-        i3, i4 = self.idxs_out
-
-        idxa, idxb = self.amp_kwargs["idxa"], self.amp_kwargs["idxb"]
-        process_type = self.amp_kwargs["process_type"]
-        symmetry_factor = 2 if i3 == i4 else 1
-
-        coupling = self.couplings[(idxa, idxb)]
-        amp_LO = coupling**2
-        amp_NLO = 0.0
+        amp = self.couplings[(self.idxa, self.idxb)] ** 2
         if self.include_NLO:
-            mu2 = self.particles[i1].temperature ** 2
-            amp_NLO = get_amp_NLO(
+            amp = amp + get_amp_NLO(
                 p,
-                process_type,
+                self.process_type,
                 self.couplings,
                 self.particles,
-                idxa,
-                idxb,
-                mu2,
+                self.idxa,
+                self.idxb,
+                self.particles[self.idxs_in[0]].temperature ** 2,
                 cfg_NLO=self.cfg_NLO,
             )
-        # 1/S! for identical FINAL-state particles applies to the full amplitude; the /2's inside
-        # get_amp_NLO are the separate loop symmetry factor for identical internal lines.
-        # The second slot is get_amplitude's unused log-prob channel (0.0 in every implementation).
-        return (amp_LO + amp_NLO) / symmetry_factor, 0.0
+        return amp / self.symmetry_factor, 0.0  # slot 2 = the unused log-prob channel

@@ -76,15 +76,6 @@ def flat_funcs(particle):
     return theta, flatten, unflatten
 
 
-@pytest.fixture(autouse=True)
-def _fp64():
-    """fp64 throughout: the Gauss-Newton solve's conditioning depends on it."""
-    prev = torch.get_default_dtype()
-    torch.set_default_dtype(torch.float64)
-    yield
-    torch.set_default_dtype(prev)
-
-
 @pytest.fixture
 def dense_op():
     return DenseOp

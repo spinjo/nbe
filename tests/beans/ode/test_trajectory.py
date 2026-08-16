@@ -1,28 +1,18 @@
 """ParameterTrajectory: snapshot / restore-nearest / state_dict round-trip."""
 
 import math
+from functools import partial
 
 import torch
 
 from beans.ode import ParameterTrajectory
-from beans.particle import LearnedParticle
 
-GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
+from ..conftest import direct_particle
 
-
-def _particle():
-    return LearnedParticle(
-        condition_dim=0,
-        mass=0.0,
-        is_boson=True,
-        temperature=1.0,
-        dofs=1,
-        generator_kwargs=dict(n_dist=5, **GEN_KWARGS),
-    )
+_particle = partial(direct_particle, n_dist=5)
 
 
 def test_trajectory_roundtrip_and_nearest():
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     p = _particle()
     traj = ParameterTrajectory(p)

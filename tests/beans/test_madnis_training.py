@@ -1,8 +1,7 @@
 """Online MadNIS flow training: FlowTrainer (variance/kl) and the bath.py/stepper.py stash+hook
 wiring.
 
-Kept light (no march / no heavy e2e): tiny flows, small batches, reuses the mock bath/particle helpers
-from test_madnis_sampling.py.
+Kept light (no march / no heavy e2e): tiny flows, small batches.
 """
 
 import pytest
@@ -11,11 +10,8 @@ from omegaconf import OmegaConf
 
 from beans import phasespace
 from beans.madnis import FlowTrainer, TrainStash
-from tests.beans.test_madnis_sampling import (
-    MADNIS_CFG,
-    _learned_particle,
-    _MadnisMockBath,
-)
+
+from .conftest import MADNIS_CFG, direct_particle, madnis_bath
 
 TRAIN_CFG = dict(
     enabled=True,
@@ -26,14 +22,13 @@ TRAIN_CFG = dict(
 
 
 def _flow_proc(loss="variance", device="cpu", **train_overrides):
-    torch.set_default_dtype(torch.float64)
     if device != "cpu":  # conftest restores; the manual driver sets it per run
         torch.set_default_device(device)
-    p = _learned_particle(mass=1.0, is_boson=True)
+    p = direct_particle(mass=1.0, is_boson=True)
     p.prepare(torch.zeros(1, 0))  # sets p.mass; shape[0]=1 broadcasts against any score() batch
     train_cfg = OmegaConf.merge(TRAIN_CFG, dict(train_overrides))
     cfg = OmegaConf.merge(MADNIS_CFG, {"loss": loss, "training": train_cfg})
-    bath = _MadnisMockBath([p], (0, 0), (0, 0, 0), madnis=cfg)
+    bath = madnis_bath([p], (0, 0), (0, 0, 0), madnis=cfg)
     bath.madnis.build(torch.device(device))
     return bath.process_list[0]
 
@@ -85,9 +80,8 @@ def test_train_stash_gd_resamples_the_minibatch_by_its_loss_weight():
 def test_for_training_false_leaves_no_stash():
     """Diagnostic callers (shadow redraw) pass for_training=False through get_collision_step_term;
     the trainer stash must stay unarmed there and armed on the default (solve-path) call."""
-    torch.set_default_dtype(torch.float64)
-    p = _learned_particle(mass=1.0, is_boson=True)
-    bath = _MadnisMockBath(
+    p = direct_particle(mass=1.0, is_boson=True)
+    bath = madnis_bath(
         [p], (0, 0), (0, 0, 0), madnis=OmegaConf.merge(MADNIS_CFG, {"training": TRAIN_CFG})
     )
     p.prepare(torch.zeros(6, 0))
@@ -101,9 +95,8 @@ def test_for_training_false_leaves_no_stash():
 
 
 def test_no_stash_when_training_is_disabled():
-    torch.set_default_dtype(torch.float64)
-    p = _learned_particle(mass=1.0, is_boson=True)
-    bath = _MadnisMockBath([p], (0, 0), (0, 0, 0), madnis=MADNIS_CFG)  # training.enabled=false
+    p = direct_particle(mass=1.0, is_boson=True)
+    bath = madnis_bath([p], (0, 0), (0, 0, 0), madnis=MADNIS_CFG)  # training.enabled=false
     p.prepare(torch.zeros(6, 0))
     bath.madnis.build(torch.device("cpu"))
     proc = bath.process_list[0]
@@ -116,17 +109,16 @@ def test_no_stash_when_training_is_disabled():
 def test_training_enabled_does_not_change_this_calls_integrand():
     """Enabling the trainer only records a stash for the NEXT external step -- it must not perturb the
     current collision_contribution call's result (same seed => byte-identical integrand)."""
-    torch.set_default_dtype(torch.float64)
-    p = _learned_particle(
+    p = direct_particle(
         mass=1.0, is_boson=True
     )  # ONE particle shared by both baths -> identical sampling
     p.prepare(torch.zeros(6, 0))
     torch.manual_seed(7)
     y1, _ = p.sample(1)
 
-    bath_off = _MadnisMockBath([p], (0, 0), (0, 0, 0), madnis=MADNIS_CFG)
+    bath_off = madnis_bath([p], (0, 0), (0, 0, 0), madnis=MADNIS_CFG)
     bath_off.madnis.build(torch.device("cpu"))
-    bath_on = _MadnisMockBath(
+    bath_on = madnis_bath(
         [p], (0, 0), (0, 0, 0), madnis=OmegaConf.merge(MADNIS_CFG, {"training": TRAIN_CFG})
     )
     bath_on.madnis.build(torch.device("cpu"))
@@ -194,12 +186,11 @@ def test_det_fwd_inv_roundtrip_survives_a_training_update():
 
 def _rho_march_proc(n_rows=4):
     """A term whose particles sit at a multi-row condition -- what a condition-conditional march prepares."""
-    torch.set_default_dtype(torch.float64)
     condition = torch.linspace(-1.0, 1.0, n_rows).unsqueeze(-1)
-    p = _learned_particle(mass=1.0, is_boson=True)
+    p = direct_particle(mass=1.0, is_boson=True)
     p.prepare(condition)
     cfg = OmegaConf.merge(MADNIS_CFG, {"loss": "kl", "training": TRAIN_CFG})
-    bath = _MadnisMockBath([p], (0, 0), (0, 0), madnis=cfg)
+    bath = madnis_bath([p], (0, 0), (0, 0), madnis=cfg)
     bath.madnis.build(torch.device("cpu"))
     return bath.process_list[0], condition
 
@@ -262,7 +253,7 @@ def test_gd_step_leaves_the_distribution_function_gradients_alone():
 
 
 def _flow_bath(particle):
-    return _MadnisMockBath(
+    return madnis_bath(
         [particle], (0, 0), (0, 0, 0), madnis=OmegaConf.merge(MADNIS_CFG, {"training": TRAIN_CFG})
     )
 
@@ -270,8 +261,7 @@ def _flow_bath(particle):
 def test_madnis_state_roundtrip_reproduces_scores():
     """Save -> fresh bath -> load: the reloaded flow scores fixed v identically. Guards the warm-start
     path, where flows are built lazily and the state is applied at construction."""
-    torch.set_default_dtype(torch.float64)
-    p = _learned_particle(mass=1.0, is_boson=True)
+    p = direct_particle(mass=1.0, is_boson=True)
     p.prepare(torch.zeros(1, 0))
     src = _flow_bath(p)
     src.madnis.build(torch.device("cpu"))
@@ -291,8 +281,7 @@ def test_madnis_state_roundtrip_reproduces_scores():
 
 
 def test_madnis_state_load_rejects_mismatched_keys():
-    torch.set_default_dtype(torch.float64)
-    p = _learned_particle(mass=1.0, is_boson=True)
+    p = direct_particle(mass=1.0, is_boson=True)
     p.prepare(torch.zeros(1, 0))
     bath = _flow_bath(p)
     bath.madnis.load_state({bath.process_keys()[0]: {"nonsense": torch.zeros(1)}})
@@ -301,8 +290,7 @@ def test_madnis_state_load_rejects_mismatched_keys():
 
 
 def test_madnis_trainers_builds_flows_and_lists_them():
-    torch.set_default_dtype(torch.float64)
-    p = _learned_particle(mass=1.0, is_boson=True)
+    p = direct_particle(mass=1.0, is_boson=True)
     p.prepare(torch.zeros(1, 0))
     bath = _flow_bath(p)
     assert bath.process_list[0].madnis is None

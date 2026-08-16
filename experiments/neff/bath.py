@@ -1,8 +1,7 @@
 """Collision operator for the Neff system: a learned neutrino + trained EM-sector equilibrium particles
 (electron + photon sharing one temperature DOF), coupled by weak processes. T_EM marches as one more
 species (EMParticle): get_collision_step_term(ip=em_ip) returns the eq. 243 source (rho_e - 3 P_e) - Q,
-driving log(T_EM/T0) via the standard natgrad solve. The photon is a real bath particle, so
-EMParticle.get_energy_density carries the electron (plus any QED/BSM addition), never the photon."""
+driving log(T_EM/T0) via the standard natgrad solve."""
 
 import contextlib
 import math
@@ -48,29 +47,22 @@ class NeffBathBase(Bath):
         super().__init__(*args, **kwargs)
         self.me = me
         self.couplings = {"me": me, "GF": GF, "sin2w": sin2w}
-        self.em_coupling = bool(
-            em_coupling
-        )  # include the nu->EM energy flux Q in the T_EM source (Run C)
-        # em_marched: the experiment wires the EM species in as ip=em_ip, so get_collision_step_term
-        # returns the energy-balance source there. _nu_flux caches each neutrino's drho_nu/dlogx (+SE)
-        # per Picard iterate for the EM source's Q: the COMMITTED flux once the stepper hands it back,
-        # the live one until then. _nu_flux_raw keeps the live value.
+        self.em_coupling = bool(em_coupling)  # nu->EM energy flux Q in the T_EM source (Run C)
+        # the experiment wires the EM species in as ip=em_ip, so get_collision_step_term returns the
+        # energy-balance source there
         self.em_marched = bool(em_marched)
         self.em_ip = 0  # the electron / EM species' bath index
         self.em_last = None  # last _em_step_term's source channels; see em_source_channels()
+        # each neutrino's drho_nu/dlogx (+SE) for the EM source's Q, per Picard iterate: the COMMITTED
+        # flux once the stepper hands it back, the live one until then (_nu_flux_raw stays live)
         self._nu_flux = {}
         self._nu_flux_raw = {}
-        self.flux_min_rows = (
-            4  # rows per condition stratum below which the per-point ratio is warned about
-        )
+        self.flux_min_rows = 4  # rows per stratum below which the per-point ratio is warned about
         self._flux_rows_warned = False
         self.electron = self.particles[0]  # electron is always bath particle 0
         # the photon is the unique boson carrying real energy (electron/neutrinos are fermions; a
         # signed flavour component is is_boson but opts out of the energy budget). None without one.
-        self.photon = next(
-            (p for p in self.particles if p.is_boson and p.in_energy_budget),
-            None,
-        )
+        self.photon = next((p for p in self.particles if p.is_boson and p.in_energy_budget), None)
         self.process_list = []
         self.process_list_by_particle = {i: [] for i in range(len(self.particles))}
         self._nu_ips = []
@@ -86,10 +78,9 @@ class NeffBathBase(Bath):
     # d(rho_EM)/dlogx = (rho_e - 3 P_e) - Q, rho_EM = rho_e + rho_gamma, rho_e - 3 P_e = 2 m_e(x)^2 eta_e
     # (exact); Q = sum_j drho_nu_j/dlogx (0 for Runs A/B, active for Run C).
     def em_moments(self, T, m):
-        # (rho_e, P_e, rho_gamma) as floats at scalar comoving T, electron mass m; used by the closure
-        # telemetry / analytic reference only (the marched source reads live moments below).
-        # IDEAL PART ONLY: this calls _get_equi_moments directly, so it excludes any finite-T QED EoS
-        # correction the marched electron carries (model.background.qed_order > 0).
+        # (rho_e, P_e, rho_gamma) as floats at scalar comoving T, electron mass m, for the closure
+        # telemetry only. IDEAL PART ONLY: _get_equi_moments excludes the finite-T QED EoS correction
+        # the marched electron carries at qed_order > 0.
         gp = next(self.electron.net.parameters())
         Tt = torch.tensor([[T]], device=gp.device, dtype=gp.dtype)
         mt = torch.tensor([[m]], device=gp.device, dtype=gp.dtype)
@@ -104,11 +95,10 @@ class NeffBathBase(Bath):
 
     @staticmethod
     def _ratio_flux(h, num_per, den_per, groups=None):
-        # `groups` (inverse indices, n_groups) generalizes beans.estimators.ratio_flux's single
-        # ratio to one INDEPENDENT scalar ratio per control point: unbiased per point (the scalar
-        # estimator validated on unconditional runs), no basis, no truncation. A global polynomial
-        # projection in condition was measured biased -- the flux's Legendre spectrum decays too slowly
-        # across the annihilation front for any usable order. None -> the shared scalar estimator.
+        # `groups` (inverse indices, n_groups) generalizes beans.estimators.ratio_flux's single ratio
+        # to one INDEPENDENT ratio per control point: unbiased per point, no basis, no truncation. A
+        # global polynomial projection in condition was measured biased -- the flux's Legendre
+        # spectrum decays too slowly across the annihilation front for any usable order.
         if groups is None:
             return ratio_flux(h, num_per, den_per)
         inv, n_groups = groups
@@ -121,12 +111,11 @@ class NeffBathBase(Bath):
         vs = group_sum(v, inv, n_groups)
         Fg = torch.where(vs.abs() > _TINY, us / vs, us.new_zeros(()))
         F = Fg[inv].detach()  # a cached flux must never pin the previous iterate's autograd graph
-        # This SE is a WITHIN-stratum spread, so it carries no information about a stratum of one:
-        # (u - F v) vanishes identically there (the ratio interpolates its single point), and the
-        # flux reads perfectly precise exactly where it is least trustworthy. It feeds the step
-        # term's std, so it must stay finite -- _flux_groups warns on thin strata instead. Bessel:
-        # n/(n-1) per row, inert at n=1 and a 5% correction by n=10.
+        # This SE is a WITHIN-stratum spread, so it reads perfectly precise on a stratum of one --
+        # where it is least trustworthy -- because (u - F v) vanishes identically there. It feeds the
+        # step term's std and must stay finite, so _flux_groups warns on thin strata instead.
         rows = torch.bincount(inv, minlength=n_groups).to(v.dtype)[inv]
+        # Bessel n/(n-1) per row: inert at n=1, a 5% correction by n=10
         resid = ((u - F * v).pow(2) * rows / (rows - 1.0).clamp(min=1.0)).sum()
         return F, float(resid.sqrt() / den.abs())
 
@@ -137,11 +126,10 @@ class NeffBathBase(Bath):
 
         The flux is a ratio of two y-integrals at fixed condition, so a stratum needs several rows to
         average the y direction over. `stratum_columns` spends the batch on the axes it can afford
-        and drops the rest, which keeps a continuous axis continuous IN TRAINING while the flux
-        carries a prior average over it. When not even the coarsest axis fits, the full key is used
-        anyway -- one row per stratum, a ratio of integrands rather than of integrals -- and
-        `flux_min_rows` warns once (the pin rows, being linear, keep their one-row strata and so use
-        `condition_groups` unguarded)."""
+        and drops the rest, keeping a continuous axis continuous IN TRAINING while the flux carries a
+        prior average over it. When not even the coarsest axis fits, the full key is used anyway --
+        one row per stratum, a ratio of integrands rather than of integrals -- and `flux_min_rows`
+        warns once."""
         condition = p.condition
         columns = stratum_columns(condition, self.flux_min_rows)
         groups = condition_groups(condition, min_rows=1, columns=columns or None)
@@ -160,9 +148,9 @@ class NeffBathBase(Bath):
         return inv, n_groups
 
     def _nu_flux_of(self, ip, y, step):
-        # neutrino energy flow drho_nu/dlogx (+ SE) from the SAME outer samples / step term the neutrino
-        # fit consumes, so the energy the EM sink removes equals what the neutrino absorbs (per step,
-        # same MC realization): flux_E = sum(E step/q)/sum(E g/q); drho_nu/dlogx = flux_E * rho_nu.
+        # neutrino energy flow drho_nu/dlogx (+ SE) from the SAME outer samples / step term the fit
+        # consumes, so the energy the EM sink removes equals what the neutrino absorbs (per step, same
+        # MC realization): flux_E = sum(E step/q)/sum(E g/q); drho_nu/dlogx = flux_E * rho_nu.
         p = self.particles[ip]
         y = y.reshape(-1)
         E = p.get_energy(y).reshape(-1)
@@ -170,9 +158,7 @@ class NeffBathBase(Bath):
         # spurious factor of E; outer_log_prob is that density, matching the stepper's _gn_inputs.
         q = p.outer_log_prob(y).reshape(-1).exp()
         g = y**2 * p.get_f(y).reshape(-1)  # live y^2*f, NUMBER units (the IS integrand for rho)
-        # step is in the particle's own tilted units; untilt to number units (to_number_units, a no-op
-        # at p=1) before pairing it with the number-units g above.
-        step = p.to_number_units(y, step.reshape(-1))
+        step = p.to_number_units(y, step.reshape(-1))  # untilt to match g's units (no-op at p=1)
         groups = self._flux_groups(p)
         flux_E, se_frac = self._ratio_flux(E, step / q, g / q, groups)
         if groups is None:
@@ -224,11 +210,11 @@ class NeffBathBase(Bath):
                 Q = Q + q_j
                 var += se_j * se_j
                 Q_raw += self._nu_flux_raw.get(key, (0.0, 0.0))[0]
-        ones = y1.reshape(-1).new_ones(y1.reshape(-1).shape[0])
+        ones = torch.ones_like(y1.reshape(-1))
         step_t = (src if src.shape[0] > 1 else src[0]) * ones - Q * ones
         std_t = math.sqrt(var) * ones
-        # source channels for the closure telemetry, which is a scalar per step: a per-control-point
-        # channel enters it as its prior average (_mean)
+        # the closure telemetry is a scalar per step, so a per-control-point channel enters it as its
+        # prior average (_mean)
         self.em_last = {
             "src_new": float(src.mean()),
             "coupling_source": _mean(Q),
@@ -257,21 +243,10 @@ class NeffNoMixing(NeffBathBase):
         **kwargs,
     ):
         super().__init__(me, GF, sin2w, *args, **kwargs)
-        assert processes in [
-            "none",
-            "self",
-            "sc",
-            "elastic",
-            "all",
-            "weak",
-            "no_fcann",
-            "no_cross",
-        ], f"processes={processes} not supported"
-
-        if processes == "none":  # EM-only (Run A): no collisions at all
-            self.process_list = []
-            self.process_list_by_particle = {i: [] for i in range(len(self.particles))}
-        else:
+        assert processes in ("none", "self", "elastic", "all"), (
+            f"processes={processes} not supported"
+        )
+        if processes != "none":  # "none" is EM-only (Run A): the base's empty lists stand
             # Two flavour species (PDF Table 1/B.8-B.11): nu_e (idx 1, CC+NC), nu_x=mu+tau (idx 2, NC
             # only); bath layout [e=0, nu_e=1, nu_x=2, photon=3]. Cross-flavour nu_e<->nu_x scattering
             # (B.10/B.11) transfers energy between species; a collision term only evolves its first
@@ -283,12 +258,11 @@ class NeffNoMixing(NeffBathBase):
             ge2 = gV**2 + gA**2  # g_{e,2}
             C_e = ge2 + 2.0 * (1.0 + ge1)  # C_alpha with delta_{alpha,e}=1  (nu_e)
             C_x = ge2  # C_alpha with delta=0  (nu_mu, nu_tau)
-            # Convention: get_amplitude returns the full COLLISION-TERM weight for the observed leg --
-            # the physical |M|^2 summed over every partner/final mode the merged species bundles
-            # (e = {e^-, e^+}; nu_e = {nu_e, nubar_e}; nu_x = {nu_mu, nu_tau + bars}). The framework
-            # applies no symmetry factors of its own (ordered final legs), so the identical-pair 1/2
-            # rides INSIDE the amplitude here and multiplicity stays 1 -- NeffMixing carries the same
-            # 1/2 the other way, in MixingNuSelf's multiplicity, since its kernels are unsummed.
+            # Convention: get_amplitude returns |M|^2 summed over every partner/final mode the merged
+            # species bundles (e = {e^-, e^+}; nu_e = {nu_e, nubar_e}; nu_x = {nu_mu, nu_tau + bars}).
+            # The framework applies no symmetry factors (ordered final legs), so the identical-pair
+            # 1/2 rides INSIDE the amplitude and multiplicity stays 1 -- NeffMixing carries that 1/2
+            # the other way, in MixingNuSelf's multiplicity, since its kernels are unsummed.
             nue_scat = NeutrinoElectronScattering(
                 idxs_in=(1, 0), idxs_out=(1, 0), C_alpha=C_e, delta=1.0, **kw
             )
@@ -298,14 +272,13 @@ class NeffNoMixing(NeffBathBase):
             )
             nux_ann = NeutrinoElectronAnnihilation(idxs_in=(2, 2), idxs_out=(0, 0), delta=0.0, **kw)
             # nu-nu sector (density-matrix eqs. 206-208 / 225-226, diagonal limit): every channel is
-            # 8 G_F^2 (a_s s^2 + a_u u^2). Per-mode weights in these units:
-            #   nu nu -> nu nu          same flavour 2 (= 1/2 |M|^2, identical final pair), distinct 1
-            #   nu nubar -> nu nubar    same flavour 4 (incl. s/t interference), distinct 1
-            #   nu nubar -> nu' nubar'  (flavour-changing annihilation) 1 per final flavour
-            # Mode sums over each species' bundle:
+            # 8 G_F^2 (a_s s^2 + a_u u^2), with per-mode weights nu nu -> nu nu = 2 same flavour
+            # (= 1/2 |M|^2, identical final pair) / 1 distinct, nu nubar -> nu nubar = 4 same (incl.
+            # s/t interference) / 1 distinct, and 1 per final flavour for the flavour-changing
+            # annihilation. Summed over each species' bundle:
             #   self (nf flavours):  a_s = 2+(nf-1), a_u = 4+(nf-1)+(nf-1)  ->  (2,4) nu_e, (3,6) nu_x
             #   cross scattering:    (w, w),  w = partner flavours seen (nu_e: {mu,tau}=2; nu_x: {e}=1)
-            #   fc-annihilation:     (0, w),  w = final flavours (mirrored (1,1)->(2,2) / (2,2)->(1,1))
+            #   fc-annihilation:     (0, w),  w = final flavours (nu_e -> {mu,tau}: 2; nu_x -> {e}: 1)
             nue_self = NeutrinoSelfInteraction(idxs_in=(1, 1), idxs_out=(1, 1), n_flavours=1, **kw)
             nux_self = NeutrinoSelfInteraction(idxs_in=(2, 2), idxs_out=(2, 2), n_flavours=2, **kw)
             nue_cross = NeutrinoCrossScattering(
@@ -320,23 +293,15 @@ class NeffNoMixing(NeffBathBase):
             nux_fcann = NeutrinoFlavourAnnihilation(
                 idxs_in=(2, 2), idxs_out=(1, 1), flavour_weight=1.0, **kw
             )
-            # "weak" = e-channels only (no nu-nu): model-identical to the deterministic
-            # FortEPiaNO-reference integrations (scratchpad_runs/neff_fd_relax*.py).
-            # "sc" = nu-e scattering ONLY (no nu-nu, no annihilation): model-identical to the
-            # sc-only reference integration. "elastic" = sc + full nu-nu sector.
-            # "no_fcann"/"no_cross" = all minus one cross-flavour nu-nu channel (leak ladder).
-            procs_e, procs_x = [], []
-            if processes not in ("weak", "sc"):
-                procs_e += [nue_self] + ([nue_cross] if processes != "no_cross" else [])
-                procs_e += [nue_fcann] if processes != "no_fcann" else []
-                procs_x += [nux_self] + ([nux_cross] if processes != "no_cross" else [])
-                procs_x += [nux_fcann] if processes != "no_fcann" else []
+            # "self" = the nu-nu sector alone, "elastic" adds nu-e scattering, "all" adds annihilation
+            procs_e = [nue_self, nue_cross, nue_fcann]
+            procs_x = [nux_self, nux_cross, nux_fcann]
             if processes != "self":
-                procs_e += [nue_scat]
-                procs_x += [nux_scat]
-            if processes in ["all", "weak", "no_fcann", "no_cross"]:
-                procs_e += [nue_ann]
-                procs_x += [nux_ann]
+                procs_e.append(nue_scat)
+                procs_x.append(nux_scat)
+            if processes == "all":
+                procs_e.append(nue_ann)
+                procs_x.append(nux_ann)
             self.process_list = procs_e + procs_x
             self.process_list_by_particle = {0: [], 1: procs_e, 2: procs_x, 3: []}
 
@@ -435,35 +400,28 @@ class NuNuInteraction(NeffCollisionTerm):
 
 
 class NeutrinoSelfInteraction(NuNuInteraction):
-    # all channels internal to one merged nf-flavour species: same/distinct-flavour nu nu (incl. the
-    # identical-final-pair 1/2), same/distinct-flavour nu nubar (incl. s/t interference), and the
-    # within-species flavour-changing annihilation. Energy-conserving within the species; sets the
-    # re-thermalization rate (spectral distortion / Pauli-blocking).
+    # every channel internal to one merged nf-flavour species. Energy-conserving within the species;
+    # sets the re-thermalization rate (spectral distortion / Pauli-blocking).
     def __init__(self, *, n_flavours, **kwargs):
         super().__init__(**kwargs)
-        self.n_flavours = int(n_flavours)
         self.a_s = float(n_flavours + 1)
         self.a_u = 2.0 * float(n_flavours + 1)
 
 
 class NeutrinoCrossScattering(NuNuInteraction):
-    # elastic nu_alpha nu_beta / nu_alpha nubar_beta scattering across the species split, alpha != beta:
-    # (a_s, a_u) = (w, w). flavour_weight w = number of partner flavours the observed leg sees (2 for
-    # nu_e's {mu,tau}; 1 for nu_x's {e}); the mirrored (1,2)/(2,1) pair balances e<->x energy transfer.
+    # elastic nu_alpha nu_beta / nu_alpha nubar_beta scattering across the species split; the mirrored
+    # (1,2)/(2,1) pair balances the e<->x energy transfer.
     def __init__(self, *, flavour_weight, **kwargs):
         super().__init__(**kwargs)
-        self.flavour_weight = flavour_weight
         self.a_s = self.a_u = float(flavour_weight)
 
 
 class NeutrinoFlavourAnnihilation(NuNuInteraction):
-    # flavour-changing nu_alpha nubar_alpha -> nu_beta nubar_beta across the species split, beta !=
-    # alpha: (a_s, a_u) = (0, w). flavour_weight w = number of final flavours (nu_e -> {mu,tau}: 2;
-    # nu_x -> {e}: 1); the mirrored (1,1)->(2,2)/(2,2)->(1,1) pair moves number+energy between the
-    # nu species (sector totals conserved).
+    # flavour-changing nu_alpha nubar_alpha -> nu_beta nubar_beta across the species split; the
+    # mirrored (1,1)->(2,2)/(2,2)->(1,1) pair moves number+energy between the nu species (sector
+    # totals conserved).
     def __init__(self, *, flavour_weight, **kwargs):
         super().__init__(**kwargs)
-        self.flavour_weight = flavour_weight
         self.a_u = float(flavour_weight)
 
 

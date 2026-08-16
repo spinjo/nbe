@@ -6,41 +6,15 @@ identity -- the one silent-break point of the design."""
 
 import torch
 
-from beans.bath import Bath, CollisionTerm
 from beans.ode.schemes import BDF2, CrankNicolson, ImplicitEuler, SchemeInputs
-from beans.particle import LearnedParticle
 
-GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
-
-
-class _ConstAmpCollision(CollisionTerm):
-    """Constant positive amplitude; keeps the real get_Lambda (kappa = L -+ G exactly)."""
-
-    def get_amplitude(self, p):
-        s = p[..., 0, 0]
-        return torch.ones_like(s), torch.zeros_like(s)
+from .conftest import MockBath, direct_particle
 
 
-class _AsymBath(Bath):
+def _asym_bath(particles):
     """A + B -> B + B, observing leg A (particle 0). A appears ONLY as the observed leg, so a shift of
     A's distribution changes only f1 -- isolating the own-leg affine structure kappa describes."""
-
-    def __init__(self, particles):
-        super().__init__(particles, mP=1e10, mass0=1.0)
-        proc = _ConstAmpCollision(idxs_in=(0, 1), idxs_out=(1, 1), particles=particles)
-        self.process_list = [proc]
-        self.process_list_by_particle = {0: [proc]}
-
-
-def _boson(n_dist=8):
-    return LearnedParticle(
-        condition_dim=0,
-        mass=0.0,
-        is_boson=True,
-        temperature=1.0,
-        dofs=1,
-        generator_kwargs=dict(n_dist=n_dist, **GEN_KWARGS),
-    )
+    return MockBath(particles, idxs_in=(0, 1), idxs_out=(1, 1))
 
 
 def test_kappa_affine_identity_boson():
@@ -48,14 +22,13 @@ def test_kappa_affine_identity_boson():
 
     Guards kappa's normalization/weighting: kappa is stamped UNWEIGHTED while g_live is the y^2-weighted
     fit quantity, and the identity closes only if that bookkeeping is consistent."""
-    torch.set_default_dtype(torch.float64)
     ns, nsamples, seed = 6, 400, 12345
 
     pA, pB = (
-        _boson(),
-        _boson(),
+        direct_particle(),
+        direct_particle(),
     )  # distinct objects: perturbing A leaves B (the sampled legs) untouched
-    bath = _AsymBath([pA, pB])
+    bath = _asym_bath([pA, pB])
     condition = torch.zeros(ns, pA.condition_dim)
     for p in (pA, pB):
         p.prepare(condition)
@@ -88,11 +61,10 @@ def test_kappa_affine_identity_boson():
 
 def test_kappa_populated_and_nonnegative():
     """kappa is a (Ns,) tensor, finite, clamped >= 0."""
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     ns, nsamples = 5, 256
-    pA, pB = _boson(), _boson()
-    bath = _AsymBath([pA, pB])
+    pA, pB = direct_particle(), direct_particle()
+    bath = _asym_bath([pA, pB])
     condition = torch.zeros(ns, pA.condition_dim)
     for p in (pA, pB):
         p.prepare(condition)
@@ -106,10 +78,9 @@ def test_kappa_populated_and_nonnegative():
 def test_kappa_accumulate_is_finite_and_same_shape():
     """The chunked reduction returns a usable kappa at any `accumulate`. Not a value claim: the two
     draws are independent inner-MC samples and differ by ~9% at this budget."""
-    torch.set_default_dtype(torch.float64)
     ns, nsamples = 4, 128
-    pA, pB = _boson(), _boson()
-    bath = _AsymBath([pA, pB])
+    pA, pB = direct_particle(), direct_particle()
+    bath = _asym_bath([pA, pB])
     condition = torch.zeros(ns, pA.condition_dim)
     for p in (pA, pB):
         p.prepare(condition)
@@ -132,7 +103,6 @@ class _MockStep:
 
 def test_scheme_kappa_none_is_plain():
     """kappa=None (or g_live=None) => exact plain-Picard target for every implicit scheme."""
-    torch.set_default_dtype(torch.float64)
     N, h = 4, 0.1
     g_minus = torch.linspace(1.0, 2.0, N)
     live = _MockStep(torch.full((N,), 0.3), torch.full((N,), 0.05))
@@ -152,7 +122,6 @@ def test_scheme_kappa_none_is_plain():
 def test_scheme_patankar_same_fixed_point():
     """Evaluated at the converged g_live (= the plain target), the Patankar target EQUALS it: the
     rearrangement is an identity, so the fixed point is unchanged."""
-    torch.set_default_dtype(torch.float64)
     N, h = 5, 0.2
     g_minus = torch.linspace(0.5, 1.5, N)
     s = torch.full((N,), 0.4)
@@ -169,7 +138,6 @@ def test_scheme_patankar_drift_and_noise_are_damped_alike():
     """At g_live == g_minus the committed drift g_target - g_minus = h*s/(1+h*kappa) is damped by the
     Patankar factor, and err_std carries exactly the same denominator so the stepper's chi2/fres/PI
     gates measure the residual against the target's OWN noise."""
-    torch.set_default_dtype(torch.float64)
     N, h = 3, 0.2
     g_minus = torch.linspace(0.5, 1.5, N)
     s = torch.full((N,), 0.4)

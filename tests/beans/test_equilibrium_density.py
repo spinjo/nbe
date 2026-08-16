@@ -1,29 +1,12 @@
 import math
+from functools import partial
 
 import pytest
 import torch
 
-from beans.particle import LearnedParticle
+from .conftest import direct_particle
 
-GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
-
-
-@pytest.fixture(autouse=True)
-def _fp64():
-    torch.set_default_dtype(torch.float64)
-
-
-def _particle(n_dist=5, mass=0.0, is_boson=True, temperature=1.0, **kwargs):
-    """A detbal-like massless boson with the direct-params (condition_dim=0) head."""
-    return LearnedParticle(
-        condition_dim=0,
-        mass=mass,
-        is_boson=is_boson,
-        temperature=temperature,
-        dofs=1,
-        generator_kwargs=dict(n_dist=n_dist, **GEN_KWARGS),
-        **kwargs,
-    )
+_particle = partial(direct_particle, n_dist=5)
 
 
 def test_matches_detbal_inline_formula():

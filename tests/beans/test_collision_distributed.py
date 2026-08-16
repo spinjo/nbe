@@ -28,7 +28,6 @@ def _bath():
 
 def test_reduce_mc_world_size_one_matches_reference():
     """At world_size==1 the combine is the original two-pass mean / var(correction=1)."""
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     bath = _bath()
     delta = torch.randn(7, 64)
@@ -72,7 +71,6 @@ def test_reduce_mc_pooled_shards_match_full(monkeypatch):
     folds in shard B, so n_total = N and the pooled variance must match var over all N samples. This
     is what the one-pass (S2 - S1^2/n) form the reducer used to run cannot do -- see
     test_reduce_mc_stats_survives_a_large_mean below."""
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     bath = _bath()
     delta = torch.randn(7, 128)
@@ -95,7 +93,6 @@ def test_reduce_mc_stats_survives_a_large_mean(monkeypatch):
     """The multi-rank variance must not cancel catastrophically on a large-mean/small-spread
     estimator -- the collision estimator's normal regime deep in the march, where the retired
     one-pass form returned a negative variance and reported the step term as noise-free."""
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     bath = _bath()
     delta = 1e8 + 1e-3 * torch.randn(3, 256)

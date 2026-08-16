@@ -10,11 +10,6 @@ from beans.generator import GammaMixture, RelativeKineticEnergyGenerator
 GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1)
 
 
-@pytest.fixture(autouse=True)
-def _fp64():
-    torch.set_default_dtype(torch.float64)
-
-
 def _gamma(n_dist):
     return GammaMixture(n_dist=n_dist, **GEN_KWARGS)
 

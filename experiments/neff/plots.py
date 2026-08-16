@@ -29,10 +29,10 @@ PROC_LABELS_BY_CLASS = {
 def conservation_flags(cfg):
     """(n_conserved, e_conserved) for the SECTOR-SUMMED neutrino moments: the nu-nu sector
     (self, cross, fc-annihilation) conserves both totals (fc-annihilation only redistributes
-    between species); nu-e scattering ("sc", "elastic") is elastic, so it moves energy to the EM
-    sector (physics, not error) but conserves number; nu nubar <-> e+ e- annihilation moves number."""
+    between species); nu-e scattering ("elastic") is elastic, so it moves energy to the EM sector
+    (physics, not error) but conserves number; nu nubar <-> e+ e- annihilation moves number."""
     processes = str(cfg.model.processes)
-    return processes in ("none", "self", "elastic", "sc"), processes in ("none", "self")
+    return processes in ("none", "self", "elastic"), processes in ("none", "self")
 
 
 def plotter(cfg, plot_path, plot_dict):

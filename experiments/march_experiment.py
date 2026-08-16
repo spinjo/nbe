@@ -61,8 +61,7 @@ class MarchingExperiment(BaseExperiment):
 
     def _init_march(self):
         """The stepping scaffold every marching experiment shares; call from init_physics_post once
-        the bath exists. The optimizer only exists once training starts, so the stepper is built in
-        _march()."""
+        the bath exists. The stepper needs the optimizer, so it is built in _march()."""
         self.trajectory = ParameterTrajectory(
             torch.nn.ModuleList(self._trajectory_modules()),
             particles=self._trajectory_particles(),
@@ -78,8 +77,7 @@ class MarchingExperiment(BaseExperiment):
         self._init_condition_grids()
         self.march_logx = []  # committed-step clock (held slots excluded)
         self.march_wall_s = 0.0
-        # x0 anchors of the n/n0 and e/e0 meters, measured by _measure_start after the gate
-        self.n_start = self.e_start = None
+        self.n_start = self.e_start = None  # x0 meter anchors, set by _measure_start after the gate
         self.n_start_species, self.e_start_species = [], []
         # built here, not in _march(): the pretrain curves need somewhere to land when the march is
         # empty. _build_stepper replaces it with the marching collector.
@@ -96,14 +94,11 @@ class MarchingExperiment(BaseExperiment):
         return {}, None
 
     def _init_condition_grids(self):
-        """Eval / gate control-point grids. Without a condition axis both collapse to condition0,
-        so every unconditional path keeps its single-point behaviour."""
+        """Eval / gate control-point grids (odd counts, so they contain the reference point); both
+        collapse to condition0 without a condition axis."""
         counts, gate_points = self._condition_counts()
         even = [k for k in self.condition_prior.axes if int(counts[k]) % 2 == 0]
-        assert not even, (
-            f"eval control-point counts must be odd so the grids contain the reference point; "
-            f"even on axis {even}"
-        )
+        assert not even, f"eval control-point counts must be odd; even on axis {even}"
         grid_kw = {"device": self.device, "dtype": self.dtype}
         self.eval_conditions = self.condition_prior.eval_grid(counts, **grid_kw)
         self.gate_conditions = self.condition_prior.gate_grid(counts, gate_points, **grid_kw)
@@ -129,11 +124,6 @@ class MarchingExperiment(BaseExperiment):
     def _state_modules(self):
         return torch.nn.ModuleList(self._trajectory_modules())
 
-    def _measured_extra(self):
-        """Species outside self.particles that count toward the summed n / e meters (neff's coupled
-        sector); the per-species anchors stay on self.particles, which is what indexes them."""
-        return []
-
     # --- pretrain -----------------------------------------------------------------------------
 
     def make_closure(self):
@@ -142,7 +132,7 @@ class MarchingExperiment(BaseExperiment):
         )
 
     @torch.no_grad()
-    def validate(self, step):
+    def validate(self):
         # WORST control point, not the mean: the x0 boundary condition has to hold at every one, and
         # gate_val_tol applies the same reduction. Identical to the single-point path when off.
         self.particles.eval()
@@ -161,7 +151,7 @@ class MarchingExperiment(BaseExperiment):
                 worst = metrics
         for particle in self.particles:
             particle.prepare(self.condition0)
-        return self._record_validation(step, *worst)
+        return self._record_validation(*worst)
 
     def train(self):
         self._pretrain_prepare()
@@ -188,7 +178,7 @@ class MarchingExperiment(BaseExperiment):
 
     def _measure_start(self):
         """The conserved x0 references: per configured species, and summed over the same set the
-        march reduces (_measured_extra adds species carrying energy but no anchor of their own)."""
+        march reduces."""
         self.n_start_species, self.e_start_species = [], []
         for particle in self.particles:
             particle.set_logx(self.logx0)
@@ -197,11 +187,6 @@ class MarchingExperiment(BaseExperiment):
             self.e_start_species.append(particle.get_energy_density().mean().item())
         self.n_start = sum(self.n_start_species)
         self.e_start = sum(self.e_start_species)
-        for extra in self._measured_extra():
-            extra.set_logx(self.logx0)
-            extra.prepare(self.condition0)
-            self.n_start += extra.get_number_density().mean().item()
-            self.e_start += extra.get_energy_density().mean().item()
 
     def _check_pretrain_gate(self):
         """The march preserves the x0 boundary condition, so refuse to march a pretrain that missed
@@ -232,20 +217,21 @@ class MarchingExperiment(BaseExperiment):
     # --- march --------------------------------------------------------------------------------
 
     def _march(self):
-        if self._march_skipped():
+        if self.logx_max <= self.logx0:  # boundary-condition-only run
+            LOGGER.info(
+                f"Skipping march ({self.CLOCK}_max={self.logx_max:.3g} "
+                f"<= {self.CLOCK}0={self.logx0:.3g})"
+            )
+            # best's collision-only configs still march zero steps yet need the MadNIS flow, and the
+            # flow pretrain needs a stepper to sample through; nothing else on this path does. The
+            # build is CONDITIONAL because build_stepper refuses a non-natgrad optimizer outright,
+            # and paper/equilibrium_runs.sh's Adam legs are exactly this path.
+            mad = self.cfg.collision.madnis
+            if mad.enabled and mad.pretrain.enabled:
+                self._build_stepper()
             return
         self._build_stepper()
         self._drive_march()
-
-    def _march_skipped(self):
-        """True (and says so) for a boundary-condition-only run: logx_max == logx0."""
-        if self.logx_max > self.logx0:
-            return False
-        LOGGER.info(
-            f"Skipping march ({self.CLOCK}_max={self.logx_max:.3g} "
-            f"<= {self.CLOCK}0={self.logx0:.3g})"
-        )
-        return True
 
     def _build_stepper(self):
         self.telemetry = self._make_telemetry()
@@ -338,11 +324,6 @@ class MarchingExperiment(BaseExperiment):
             ]
         state["n"], state["e"] = sum(state["n_species"]), sum(state["e_species"])
         state["n_eq"] = sum(state.get("n_eq_species", ()))
-        for extra in self._measured_extra():
-            state["n"] += extra.get_number_density().mean().item()
-            state["e"] += extra.get_energy_density().mean().item()
-            if self.RELIC_METER:
-                state["n_eq"] += extra.equilibrium_partner.get_number_density().mean().item()
         return state
 
     def _record_step(self, logx, dlogx, held):

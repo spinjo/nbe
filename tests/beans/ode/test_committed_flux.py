@@ -9,7 +9,7 @@ import torch
 from beans.natgrad import NaturalGradientOptimizer
 from beans.ode import ImplicitEuler, ODEStepper, PicardConfig
 
-from .conftest import ConstParticle, LinearBath, MockBath
+from .conftest import ConstBath, ConstParticle, LinearBath
 
 
 class _RecordingBath:
@@ -34,7 +34,7 @@ class _PatankarLinearBath(LinearBath):
         return st._replace(kappa=-self.lam * torch.ones_like(y))
 
 
-def _stepper(particles, bath, **over):
+def make_stepper(particles, bath, **over):
     opt = NaturalGradientOptimizer(particles, step_control="line_search")
     kw = dict(condition0=torch.zeros(1, 0), batchsize=8, nsamples=4)
     kw.update(over)
@@ -52,12 +52,11 @@ def test_committed_term_is_patankar_damped_at_warm_start():
     """First iterate: g_live == g_minus, so implicit Euler gives g_target - g_minus = h*s/(1+h*kappa)
     and the committed flux is exactly s/(1+h*kappa) -- the factor the un-damped live term overstates
     a coupled sector's transfer by."""
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     g0, s, kappa, dlogx = 0.7, 2.0, 5.0e3, 0.1  # h*kappa = 500
     toy = ConstParticle(g0)
-    bath = _RecordingBath(MockBath(const=s, std=1e-6, kappa=kappa))
-    stepper = _stepper([toy], bath)
+    bath = _RecordingBath(ConstBath(const=s, std=1e-6, kappa=kappa))
+    stepper = make_stepper([toy], bath)
     _prep([toy])
     stepper.run_step(0.0, dlogx)
     assert bath.pushed  # the hook fired
@@ -68,11 +67,10 @@ def test_committed_term_is_patankar_damped_at_warm_start():
 def test_committed_term_equals_live_term_at_the_fixed_point():
     """At the Picard fixed point g_target == g_live, so s_eff == s: F1 changes the PATH, never the
     solution. Checked on the linear bath, whose fixed point the solve reaches to machine precision."""
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     toy = ConstParticle(1.0)
     bath = _RecordingBath(_PatankarLinearBath(toy, lam=-0.5))
-    stepper = _stepper([toy], bath)
+    stepper = make_stepper([toy], bath)
     _prep([toy])
     stepper.run_step(0.0, 0.2)
     last_s_eff = float(bath.pushed[-1][1].max())
@@ -82,15 +80,14 @@ def test_committed_term_equals_live_term_at_the_fixed_point():
 def test_no_committed_push_without_patankar():
     """kappa unset (or use_patankar off) -> the scheme is explicit in the own-leg term, the live term
     IS the committed one and the hook must stay silent rather than push a duplicate."""
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     toy = ConstParticle(0.7)
-    bath = _RecordingBath(MockBath(const=2.0, std=1e-6, kappa=None))
+    bath = _RecordingBath(ConstBath(const=2.0, std=1e-6, kappa=None))
     _prep([toy])
-    _stepper([toy], bath).run_step(0.0, 0.1)
+    make_stepper([toy], bath).run_step(0.0, 0.1)
     assert bath.pushed == []
     toy2 = ConstParticle(0.7)
-    bath2 = _RecordingBath(MockBath(const=2.0, std=1e-6, kappa=5.0e3))
+    bath2 = _RecordingBath(ConstBath(const=2.0, std=1e-6, kappa=5.0e3))
     _prep([toy2])
-    _stepper([toy2], bath2, picard=dict(use_patankar=False)).run_step(0.0, 0.1)
+    make_stepper([toy2], bath2, picard=dict(use_patankar=False)).run_step(0.0, 0.1)
     assert bath2.pushed == []

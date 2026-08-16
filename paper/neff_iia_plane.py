@@ -23,7 +23,7 @@ amortization systematic, and it is the number this figure has to be honest about
 
 Reads every neff_evolution-format npz in --npz-dir (see experiments/neff/export.py) and writes
 neff_iia_plane.pdf. Produce them with `sbatch scan33.sh`.
-Run: venv/bin/python paper/neff_iia_plane.py --npz-dir runs/scan33/npz
+Run: venv/bin/python paper/neff_iia_plane.py --npz-dir runs/scan33/npz --prior 9,0
 """
 
 import argparse
@@ -94,7 +94,7 @@ def load(npz_dir, prior=None):
     marches can report the same (m_phi, r) points off DIFFERENT priors -- averaging those is
     averaging two estimators, not two seeds -- so a directory holding more than one prior is a hard
     error until this says which."""
-    fixed, plane = {}, {}
+    fixed, plane = [], []
     seen = set()
     for f in sorted(glob.glob(os.path.join(npz_dir, "*.npz"))):
         if os.path.getsize(f) == 0:
@@ -114,10 +114,32 @@ def load(npz_dir, prior=None):
             rs, into = d["r_by_point"], plane
         else:
             rs, into = np.full_like(masses, m["bsm_r"]), fixed
-        for a, b, c in zip(masses, rs, neff, strict=True):
-            into.setdefault((round(float(a), 6), round(float(b), 6)), []).append(float(c))
+        into.append((os.path.basename(f), list(zip(masses, rs, neff, strict=True))))
     assert len(seen) <= 1, f"{sorted(seen)} are different priors, not seeds -- pass --prior"
-    return fixed, plane
+    return on_one_grid(fixed), on_one_grid(plane)
+
+
+def on_one_grid(runs):
+    """(points, dropped) -- pool only the marches that scanned the SAME eval grid.
+
+    An amortized march reports on whatever grid it was asked for, so a coarse arm and a fine one off
+    the same prior are two different pictures of the plane, not two seeds of one. Averaging them
+    would stamp the coarse arm's error onto the handful of points the two share and leave the rest of
+    the fine surface untouched -- a speckle that reads as structure. The finest grid wins and the
+    coarser arms are dropped, by name, out loud."""
+    if not runs:
+        return {}, []
+    size = {
+        name: len({m for m, _, _ in rows}) * len({r for _, r, _ in rows}) for name, rows in runs
+    }
+    best = max(size.values())
+    points = {}
+    for name, rows in runs:
+        if size[name] < best:
+            continue
+        for a, b, c in rows:
+            points.setdefault((round(float(a), 6), round(float(b), 6)), []).append(float(c))
+    return points, [f"{n} ({size[n]} pts)" for n, _ in runs if size[n] < best]
 
 
 def as_surface(points):
@@ -179,8 +201,10 @@ def draw(surface, overlay, surface_label, overlay_label, file):
 
     fig, ax = plt.subplots(figsize=PAGE)
     norm = TwoSlopeNorm(vmin=float(gz.min()), vcenter=NEFF_OBS, vmax=float(gz.max()))
+    # one cell per evaluated point, drawn flat: the fineness of the mesh IS the claim, so nothing here
+    # may interpolate it smooth. `interpolate` above already refuses to spline once the grid is dense.
     mesh = ax.pcolormesh(
-        gm, gr, gz.T, cmap=_diverging(), norm=norm, shading="gouraud", rasterized=True, zorder=0
+        gm, gr, gz.T, cmap=_diverging(), norm=norm, shading="nearest", rasterized=True, zorder=0
     )
 
     # the 1 sigma strip: the region the measurement actually allows
@@ -299,8 +323,13 @@ def main():
     )
     args = p.parse_args()
 
-    fixed, plane = load(args.npz_dir, args.prior)
-    assert fixed or plane, f"no full-window BSM npz in {args.npz_dir}"
+    (fixed, fixed_cut), (plane, plane_cut) = load(args.npz_dir, args.prior)
+    for name in fixed_cut + plane_cut:
+        print(
+            f"dropped {name}: a coarser grid than the finest march of its group, not a seed of it"
+        )
+    if not (fixed or plane):
+        raise SystemExit(f"no full-window BSM npz in {args.npz_dir}: see paper/neff_iia/README.md")
     surface, overlay, surface_label = pick_surface(fixed, plane)
     overlay_label = r"fixed $r$" if surface is plane else r"amortized over $(m_\phi, r)$"
     ms, rs, z, spread = draw(surface, overlay, surface_label, overlay_label, args.out)

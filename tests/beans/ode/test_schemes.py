@@ -218,7 +218,6 @@ def test_err_std_is_the_damped_noise_scale(scheme):
     """`err` rides on the Patankar-damped g_target, so err_std must be the plain collision noise
     divided by exactly that 1/(1+coef*kappa) -- otherwise the accuracy gate's noise term overstates
     err's noise by orders of magnitude wherever the damping is strong."""
-    torch.set_default_dtype(torch.float64)
     Ns, h = 6, 0.05
     g = torch.linspace(1.0, 2.0, Ns)
     kappa = torch.full((Ns,), 1e4)  # deep in the stiff regime, where the two scales diverge most

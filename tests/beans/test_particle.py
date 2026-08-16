@@ -16,7 +16,6 @@ from beans.particle import LearnedParticle
 )
 def test_shapes(mass, is_boson, dofs, temperature, batchsize=16, nsamples=100):
     """Call basic functions and check that shapes match"""
-    torch.set_default_dtype(torch.float64)
 
     def net(in_channels, out_channels):
         return MLP(

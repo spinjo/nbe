@@ -5,6 +5,7 @@ stratum tiling, on small boson particles.
 """
 
 import warnings
+from functools import partial
 from unittest.mock import patch
 
 import pytest
@@ -25,15 +26,7 @@ from beans.stratified import (
     sample_stratified,
 )
 
-GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
-
-
-@pytest.fixture(autouse=True)
-def _fp64():
-    prev = torch.get_default_dtype()
-    torch.set_default_dtype(torch.float64)
-    yield
-    torch.set_default_dtype(prev)
+from .conftest import GEN_KWARGS, direct_particle
 
 
 def _mlp_net(in_channels, out_channels):
@@ -46,21 +39,24 @@ def _mlp_net(in_channels, out_channels):
     )
 
 
-def _particle(mass=0.0, n_dist=12, temperature=1.3, seed=0, g_measure="eta", **kwargs):
+def _particle(
+    mass=0.0, is_boson=True, n_dist=12, temperature=1.3, seed=0, Ns=1, g_measure="eta", **kwargs
+):
     torch.manual_seed(seed)
-    p = LearnedParticle(
-        condition_dim=0,
+    p = direct_particle(
         mass=mass,
-        is_boson=True,
+        is_boson=is_boson,
         temperature=temperature,
-        dofs=1,
+        n_dist=n_dist,
         g_measure=g_measure,
-        generator_kwargs=dict(n_dist=n_dist, **GEN_KWARGS),
         **kwargs,
     )
     p.set_logx(0.0)
-    p.prepare(torch.zeros(1, 0))
+    p.prepare(torch.zeros(Ns, 0))
     return p
+
+
+_fermion_particle = partial(_particle, mass=0.3, is_boson=False, n_dist=10)
 
 
 def _z_of(p, y):
@@ -68,22 +64,6 @@ def _z_of(p, y):
     m = float(p.mass.reshape(-1)[0])
     E = (y**2 + m**2).sqrt()
     return (y**2 / (E + m)) / p.temperature
-
-
-def _fermion_particle(mass=0.3, n_dist=10, temperature=1.3, seed=0, Ns=1, g_measure="eta"):
-    torch.manual_seed(seed)
-    p = LearnedParticle(
-        condition_dim=0,
-        mass=mass,
-        is_boson=False,
-        temperature=temperature,
-        dofs=1,
-        g_measure=g_measure,
-        generator_kwargs=dict(n_dist=n_dist, **GEN_KWARGS),
-    )
-    p.set_logx(0.0)
-    p.prepare(torch.zeros(Ns, 0))
-    return p
 
 
 def _equi_particle(mass, is_boson, chem_pot, Ns=1, n_dist=8, temperature=1.3, g_measure="eta"):
@@ -111,42 +91,26 @@ def _z_of_equi(p, y):
     return (y**2 / (E + m)) / T
 
 
-def _hetero_particle(spread, Ns=6, mass=0.0, n_dist=12, seed=0, g_measure="eta"):
-    """MLP-headed particle with genuinely distinct gen_params rows (one per condition row)."""
+def _hetero_particle(spread, Ns=6, mass=0.0, is_boson=True, n_dist=12, seed=0, g_measure="eta"):
+    """MLP-headed particle (condition_dim>0): spread=0 -> I regime (rows coincide but the particle
+    never pools, since pooling is gated on condition_dim==0); spread>0 -> H regime (rows differ)."""
     torch.manual_seed(seed)
     p = LearnedParticle(
         condition_dim=2,
         mass=mass,
-        is_boson=True,
+        is_boson=is_boson,
         temperature=1.3,
         dofs=1,
         g_measure=g_measure,
         net=_mlp_net,
-        generator_kwargs=dict(n_dist=n_dist, **GEN_KWARGS),
+        generator_kwargs=dict(GEN_KWARGS, n_dist=n_dist),
     )
     p.set_logx(0.0)
     p.prepare(spread * torch.randn(Ns, 2))
     return p
 
 
-def _fermion_hetero_particle(spread, Ns=6, mass=0.3, n_dist=10, seed=0, g_measure="eta"):
-    """MLP-headed FERMION particle (condition_dim>0): spread=0 -> I regime (rows coincide but the
-    particle never pools, since pooling is gated on condition_dim==0); spread>0 -> H regime (rows
-    genuinely differ)."""
-    torch.manual_seed(seed)
-    p = LearnedParticle(
-        condition_dim=2,
-        mass=mass,
-        is_boson=False,
-        temperature=1.3,
-        dofs=1,
-        g_measure=g_measure,
-        net=_mlp_net,
-        generator_kwargs=dict(n_dist=n_dist, **GEN_KWARGS),
-    )
-    p.set_logx(0.0)
-    p.prepare(spread * torch.randn(Ns, 2))
-    return p
+_fermion_hetero_particle = partial(_hetero_particle, mass=0.3, is_boson=False, n_dist=10)
 
 
 def _unpooled_sample(p, nsamples, seed=55):

@@ -22,14 +22,6 @@ GEN = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
 MEASURES = ("eta", "number", "energy")
 
 
-@pytest.fixture(autouse=True)
-def _fp64():
-    prev = torch.get_default_dtype()
-    torch.set_default_dtype(torch.float64)
-    yield
-    torch.set_default_dtype(prev)
-
-
 def _learned(mass, is_boson, g_measure="number", temperature=1.3, n_dist=8, seed=0, **kw):
     torch.manual_seed(seed)
     p = LearnedParticle(

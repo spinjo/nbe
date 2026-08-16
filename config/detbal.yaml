@@ -13,8 +13,4 @@ particles:
   - ${particle0}
 
 evaluation:
- track_prob: true
  nsamples: 100000
-
-plotting:
- gifs: false

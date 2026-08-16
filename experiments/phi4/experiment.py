@@ -15,15 +15,14 @@ class Phi4SingleExperiment(MarchingExperiment):
     def init_physics_post(self):
         self.bath = self._make_bath(self.particles)
         self._init_march()
-        self.boundary = None  # post-pretrain export (mixture.npz), filled by post_pretrain()
+        self.boundary = None  # mixture.npz export, filled by post_pretrain()
 
     def post_pretrain(self):
         self._export_boundary()
         super().post_pretrain()
 
     def _export_boundary(self):
-        # the fit, before the march touches it; a species with no gamma mixture (EquilibriumParticle)
-        # has nothing to export and the plotter gates on `boundary`
+        # the fit, before the march touches it; EquilibriumParticle has no mixture to export
         particle = self.particles[0]
         if not hasattr(particle, "export_mixture"):
             return
@@ -34,9 +33,7 @@ class Phi4SingleExperiment(MarchingExperiment):
                 "run_name": self.cfg.run_name,
                 "logx": self.logx0,
                 "seed": self.cfg.seed,
-                # paper/equilibrium.pdf is built from this npz, and paper/README.md's rule is that
-                # every beans-produced npz names the tree it came from
-                "beans_git_sha": git_sha(),
+                "beans_git_sha": git_sha(),  # paper/README.md: every npz names its source tree
             },
         )
 

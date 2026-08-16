@@ -6,11 +6,12 @@ table, a bad run shows up there and not in the picture.
 
 | figure | data |
 |---|---|
-| `equilibrium.pdf` | `bash paper/equilibrium_runs.sh` — local, ~5 min |
-| `best_collision.pdf` + `best_collision.txt` | `bash paper/collision_runs.sh` — local, ~35 min (BEST's own solver + beans plain and MadNIS-sampled, 2→2 and 2→3) |
-| `best_evolution.pdf` | copy `runs/<scan>/<run>/plots_0/coupling.npz` to `best_evolution.npz` |
-| `neff_evolution.pdf` | a `neff_runC` march with `evaluation.march_npz_dir=paper` — local, ~5 min (see below) |
-| `neff_iia_mass.pdf` | `sbatch scan23.sh`, then copy `runs/scan23/npz/` to `paper/neff_iia/` — cluster, ~63 GPU-h |
+| `equilibrium.pdf` | `bash paper/equilibrium_runs.sh` — local, ~6 min |
+| `best_collision.pdf` + `best_collision.txt` | `bash paper/collision_runs.sh` — local, ~25 min (BEST's own solver + beans plain and MadNIS-sampled, 2→2 and 2→3) |
+| `best_evolution.pdf` | copy `runs/<scan>/<run>/plots_0/coupling.npz` to `best_evolution.npz` — cluster (~4 h), `reproduce.sh` WAVE F |
+| `neff_evolution.pdf` | a `neff_runC` march with `evaluation.march_npz_dir=paper` — local, ~12 min (see below) |
+| `neff_iia_mass.pdf` | `sbatch scan23.sh` wave B — cluster, ~63 GPU-h; see `neff_iia/README.md` |
+| `neff_iia_plane.pdf` | one amortized (m_phi, r) march over the scan grid — cluster; see `neff_iia/README.md` |
 | `neff_table.tex` | none: hand-maintained, every cell's run named in its header comment |
 
 Both run scripts regenerate their npz in place and delete the run directory afterwards. They can do
@@ -19,14 +20,19 @@ that because neither figure marches: `equilibrium_runs.sh` sets `logx_max == log
 t = 0.
 
 `best_collision.pdf` plots NBE at one budget in two sampling modes — plain, and the same budget drawn
-through the trained MadNIS flow — so the pair is a precision ladder at fixed N. The MadNIS curves are
-a separate run by construction: `best_2to2_collision`/`best_2to3_collision` set `t_max: 0`, and
-`madnis_pretrain` lives inside `_march` past its `t_max <= t0` return, so those configs can only ever
-sample through an identity flow. `collision_runs.sh` therefore produces them with
-`scripts/madnis_sigma_driver.py`, which runs the same production path with the march stubbed out and
-then calls the same `_eval_collision` + npz writer on the pretrained flow. `best_collision.py`
-hard-errors if the two runs disagree on the physics or on `pretrain_rel_l2` — the accuracy columns
-divide by the plain run's learned-f curve.
+through the trained MadNIS flow — so the pair is a precision ladder at fixed N. Both come from the
+same config, run twice: `madnis_pretrain` sits *before* `_march`'s `t_max <= t0` return, so a
+`t_max: 0` config trains its flow at the boundary state and `_eval_collision` then samples the
+benchmark through it. The second leg only adds `collision.madnis.{enabled,pretrain.enabled}=true` and
+its own `collision_npz_prefix`. `best_collision.py` hard-errors if the two legs disagree on the
+physics or on `pretrain_rel_l2` (rtol 1e-9) — the accuracy columns divide by the plain leg's
+learned-f curve, so a mismatched pair would be measuring two different systems against each other.
+
+The npz name carries the budget, so changing `evaluation.nsamples_collision` does *not* overwrite the
+old files; `collision_runs.sh` deletes `paper/beans_collision_*.npz` before it copies. Those budgets
+are TOTAL phase-space points, split evenly across a bath's processes — 2→3 draws 5e5 per process at
+`n1000000` — so the quoted N means the same thing on both processes and `sqrt(N)*sigma_bar` compares
+them directly.
 
 `best_collision.txt` is the console tables behind `best_collision.pdf`, plus a 2→3 block that has no
 figure. Both quote the same precision meter, `sigma_bar` = ∫y²σ_C dy / ∫y²|C| dy: each series' own
@@ -36,10 +42,21 @@ remaining columns — `err/quoted` and the two pull columns — are what check t
 honest error bar, and the NBE-vs-BEST pull line carries that check onto 2→3 without a reference.
 
 `best_evolution.py` has no run script. It needs a coupling-conditional 2↔3 march to `t = 2e4` at
-production budget — hours on a cluster — and the budget is the point: the figure claims the curves
-reach the exact asymptote to ~1e-4, which laptop budget misses by ~1e-2. `--npz <path>` reads a run's
-`coupling.npz` in place, without copying. The shipped one is `runs/scan19/b23rho_w025_s0`; see
-`COUPLING_CONDITIONAL_PLAN.md`.
+production budget — 4 h on an a30, 6.24 GB peak — and the budget is the point: laptop budget misses
+the asymptote by ~1e-2 where this reaches it to ~1e-3. `--npz <path>` reads a run's `coupling.npz` in
+place, without copying. The recipe (`log_coupling_width=0.25` with `dlogx`/`dlogx_min` scaled by
+10^-w off `best_2to2`'s 25/5, i.e. 14.1/2.8) is `reproduce.sh`'s WAVE F, which is where the shipped
+`runs/reproduce/F_b23rho` came from.
+
+Read its printed table by the **collapse** column first. That is the figure's own claim — the
+conditional curves on the rescaled clock against the λ = 1 march — and it needs no reference of any
+kind, so it is the one number that cannot be gamed by picking a lucky arm. The shipped run holds it
+to 6.8e-4. The `vs exact` column is the weaker check: it ran +1.1e-6 … +1.1e-3 on the predecessor
+(`runs/scan19/b23rho_w025_s0`, July, MadNIS off) against −7.6e-4 … +1.4e-3 here, but that predecessor
+was the flattering pick of a five-arm scan whose collapse spanned 5.1e-4 … 2.5e-3, and this is one
+unselected draw. Both sit inside that ensemble; an arm selected on its endpoint is not evidence about
+endpoints. If you re-run WAVE F, expect the endpoint column to move by ~1e-3 and the collapse column
+not to.
 
 `neff_evolution.py` has no run script either, but for the opposite reason: one command is enough.
 Neutrino decoupling is a full march from x = 0.01 to x ~ 148, and the figure is a shape, not a
@@ -48,32 +65,67 @@ precision claim, so it does not need production budget —
 ```
 venv/bin/python run.py --config-name=neff_runC exp_type=neff seed=0 run_name=paper_ph \
     save_source=false evaluate=false plot=false training.iterations=400 \
-    training.batchsize=300 collision.nsamples=128 evolution.error_norm.rtol=1e-3 \
+    training.batchsize=300 collision.nsamples=128 \
     evaluation.march_npz_dir=paper evaluation.march_npz_name=neff_evolution
 ```
 
-is 60 committed steps in ~4.5 min on one laptop GPU (1 GB; production's 2000x2000 is what OOMs there,
-not the march). It lands on the production `runs/scan20/nC_base_s0` endpoint anyway: N_eff 3.031967 vs
-3.031972, T_EM/T0 1.3992058 vs 1.3992076, per-species 1.00914/1.00358 vs 1.00891/1.00370 — the ~1e-4
-per-species spread is the reduced-budget MC, and it is invisible at the panel's scale. Drop `rtol` to
-1e-4 and raise the batch for the table's numbers, not for this figure.
+is 156 committed steps in ~12 min on one laptop GPU (0.6 GB; production's 2000x2000 is what OOMs
+there, not the march). Only the MC budget is cut — `rtol` stays at the config's own 1e-4, which is
+what makes the endpoint quotable: N_eff 3.034347 against the 3.0341(2) target, per-species
+1.00961/1.00393 against the literature's 0.94%/0.43%.
+
+That the cut is safe is measured, not assumed. `reproduce.sh` WAVE P ran the same march at production
+budget (`batchsize` 1000, `collision.nsamples` 5000 — 39x the inner MC here) on three seeds:
+N_eff 3.034372 / 3.034422 / 3.034395, a spread of 5e-5 about 3.034396. The laptop command lands 4.9e-5
+below that ensemble, well inside the 2e-4 the target itself carries. Buying 39x the MC moves N_eff by
+less than the seed spread, so the figure is generated by the command above and stays reproducible on
+a laptop; the cluster ensemble is the cross-check, not the artefact.
+
+**Do not cut `rtol` to 1e-3 to make it a 5-min run.** That is what the shipped npz used to do, and
+runC's whole rtol dependence is EM-sector time truncation: at 1e-3 the march takes 57 steps instead
+of 156, T_EM comes out ~1.5e-4 too low and `dN_eff = -12 dT_EM/T_EM` inflates the answer to 3.0357,
+1.6e-3 off target. The two tolerances agree on the physics and disagree on the truncation.
+
+The npz shipped before 2026-08-15 came from `e883461` (2026-07-28), two days before the EMParticle
+partner-bug fix — `EMParticle.sample()` was a moment-level dummy that `bath.sample_phase_space` used
+for the free incoming electron leg of neutrino-electron scattering, so that channel delivered ~18% of
+its flux. It read N_eff 3.031967. Bisected on the same command, the fix alone is worth **+2.66e-3**
+and moves runC from 2.4e-3 below the target to 2.5e-4 above it; the per-species heating moves
+0.914%/0.358% → 0.961%/0.393%, i.e. toward the literature, not away.
+
 `evaluation.march_npz_dir` is off in every neff config; set it (with
 `evaluation.march_npz_name` when several arms share a directory) and the march writes its curves there,
 see `experiments/neff/export.py`. The figure's own reference line is derived in-script from the initial
 condition, so only the marched curves come from the run. `neff_table.tex` sits next to it and compares
 N_eff limit by limit against the literature.
 
-`neff_iia_mass.py` is one point per run, so it needs all of `scan23.sh`'s wave B: 8 masses × two A′
-mass ratios × 2 seeds plus anchors, each a full Run C. `--npz-dir` reads them wherever they landed.
-Its dashed reference is the instantaneous-decoupling limit, derived in-script from the entropy degrees
-of freedom (the same closed form `scripts/neff_iia_reference.py` prints, and the target the
-`neff_iia_emonly` validation runs are measured against); the marched points must sit ~0.9% above it,
-which is the post-decoupling neutrino heating that limit drops.
+The two `neff_iia_*.py` figures are one marched point (or one marched plane) per run and their data
+is tens of cluster GPU-hours, so it is not carried here — `neff_iia/README.md` says what each needs,
+where the current scan npz live, and why `--prior` is mandatory once a directory holds more than one.
+Their dashed reference is the instantaneous-decoupling limit, derived in-script from the entropy
+degrees of freedom (also the target the `neff_iia_emonly` validation runs are measured against); the
+marched points must sit ~0.9% above it, which is the post-decoupling neutrino heating that limit
+drops.
 
 beans-produced npz carry `beans_git_sha` in their json `meta`, so a figure is only reproducible from
-the tree at that sha. `best_baseline.npz` is the exception: it is the official BEST solver's output
-(`best_baseline.py`, needs <https://github.com/best-hep/best> at `../best` or `BEST_DIR=`) and is the
-reference the collision figure is measured against.
+the tree at that sha. Two trees are in play as of 2026-08-16: the laptop figures (`equi_*`,
+`beans_collision_*`, `neff_evolution`) were regenerated on `500cea7`, and `best_evolution.npz` is
+`runs/reproduce/F_b23rho` on `aa1be63`, which is the tree the cluster array ran. That split is
+cosmetic rather than a caveat — the whole `march_experiment.py` unification landed between `bc90ee0`
+and `500cea7`, and re-running the neff command across it reproduced all 157 steps **bit-identically**,
+arrays and endpoint alike. `best_baseline.npz` is the exception to the sha rule: it is the official
+BEST solver's output (`best_baseline.py`, needs <https://github.com/best-hep/best> at `../best` or
+`BEST_DIR=`) and is the reference the collision figure is measured against.
+
+`coupling.npz` did not stamp a sha until 2026-08-16, so `best_evolution.npz`'s was recovered from the
+sibling arms of its own sbatch array — all ten share a byte-identical `source.zip` and the neff arms
+stamp `aa1be63-dirty` themselves. `experiments/best/plots.py::_plot_coupling` now writes it directly,
+so the next WAVE F needs no such reconstruction.
+
+The `equi_*.telemetry.npz` still carry no sha, and deliberately: they come from `beans/telemetry.py`,
+which is generic solver code, and `git_sha` is an `experiments/` helper. Each is written by the same
+run and in the same moment as its `equi_*.mixture.npz` sibling, which does carry one — read the tree
+off that.
 
 `bbox_inches="tight"` is banned here — it sizes each page to its own labels. Scripts declare
 `PAGE`/`MARGINS` and a `_save` helper instead; `best_evolution.py` repeats `best_collision.py`'s

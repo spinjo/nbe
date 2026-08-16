@@ -38,8 +38,10 @@ evolution:
 # Accept criteria: inner_tol | chi2_acc | eta_plateau | fixed_iters -- see beans/ode/stepper.py.
 picard:
  max_iters: 30
- chi2_acc: 1.2            # accept at the MC noise floor when robust (median) reduced chi^2 <= this
- eta_plateau: 0.05        # min relative solve-loss improvement that counts as progress
+ chi2_acc: 1.2            # accept at the MC noise floor when robust (median) reduced chi^2 <= this;
+                          # null -> disarmed
+ eta_plateau: 0.05        # min relative solve-loss improvement that counts as progress; null ->
+                          # disarmed, leaving res_acc/inner_tol as the only accept
  plateau_patience: 3      # iters without progress -> accept at the expressivity-floor plateau; also
                           # a floor on the iteration count, since the windowed test needs samples
  conv_patience: 1         # consecutive iterates inner_tol must hold for; separate from
@@ -56,6 +58,10 @@ picard:
  fixed_iters: null        # run EXACTLY this many iterates and accept unconditionally: no exit
                           # decision conditions on a noise realization (err/cfl guards still apply)
  min_iters: 0             # applied GN steps before any accept may fire, so 1 kills it=0 noops
+ cap_commits: false       # commit the terminal iterate on a max_iters exit instead of rolling back.
+                          # A cap is otherwise a REJECTION, and shrinking dt cannot fix a residual
+                          # that is iterate-limited; true is what makes "iterate to the cap"
+                          # reachable adaptively rather than only through fixed_iters
  pin_on_exit: false       # also pin the accepted terminal iterate, so the committed flux and the
                           # species moments come from the same iterate
  use_patankar: true       # false -> plain Picard instead of the semi-implicit (Patankar) solve

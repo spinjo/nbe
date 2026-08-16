@@ -31,7 +31,6 @@ class _Live:
 
 @pytest.fixture(autouse=True)
 def dtype64():
-    torch.set_default_dtype(torch.float64)
     yield
 
 

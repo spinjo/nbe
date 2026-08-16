@@ -298,7 +298,10 @@ def _budgets(best, mc):
     equivalence: BEST integrates with a Gaussian energy delta, NBE with exact 4-momentum
     conservation in one dimension less, and both samplers are adaptive."""
     per_point = float(best["meta"]["vegas_integrals_per_point"]) * float(best["meta"]["neval"])
-    return [(c, float(c["meta"]["nsamples"])) for c in mc] + [(best, per_point)]
+    # nsamples_drawn, not nsamples: a budget that is not a multiple of collision.nsamples is rounded
+    # UP to a whole chunk (_eval_collision), so the requested number the npz is NAMED for can undercount
+    # the draw by a chunk -- and sqrt(N)*sigma_bar would inherit the error
+    return [(c, float(c["meta"]["nsamples_drawn"])) for c in mc] + [(best, per_point)]
 
 
 def _legend(ax, analytic_handle, analytic_label, loc="lower left"):

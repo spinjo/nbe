@@ -1,6 +1,5 @@
 """phi4_n freeze-out experiment: N coupled species marched jointly (multi-particle twin of Phi4SingleExperiment)."""
 
-import math
 import random
 
 from omegaconf import OmegaConf
@@ -18,10 +17,10 @@ class Phi4NExperiment(MarchingExperiment):
     SPECIES_METERS = True
 
     def init_physics_pre(self):
-        # clone cfg.particle0 num_particles times, each with a seeded-Gaussian temperature.
-        # Own stream label: NParticles seeds its coupling draws from the same model.seed, and a bare
-        # Random(seed) there would hand species i the SAME standardized deviate as coupling pair i --
-        # confounding "hot species" with "strongly-coupled species", the axis phi4_n_thermalize measures.
+        # clone cfg.particle0 num_particles times, each with a seeded-Gaussian temperature. The
+        # stream is labelled because NParticles draws its couplings from the same model.seed: a bare
+        # Random(seed) would hand species i the same deviate as coupling pair i, confounding "hot
+        # species" with "strongly-coupled species".
         m = self.cfg.model
         rng = random.Random(f"phi4_n temperature {m.seed}")
         template = self.cfg.particle0
@@ -35,17 +34,3 @@ class Phi4NExperiment(MarchingExperiment):
     def init_physics_post(self):
         self.bath = self._make_bath(self.particles)
         self._init_march()
-
-    def _plot_extra(self):
-        m = self.cfg.model
-        return dict(
-            # thermalization-rate check: per-species boundary T0, plus a conjectured decay rate
-            # (overlaid against the empirical fit for comparison, not assumed correct).
-            # Gamma/H at x=1: Gamma/H grows LINEARLY in x (get_hubble's mP_eff = mP*x/mass0), so
-            # int (Gamma/H) dlogx = rate*(x - x0) -- the linear-in-x exponent plots.py fits.
-            t0_species=[p.temperature for p in self.particles],
-            thermalize_rate_theory=math.sqrt(len(self.particles))
-            * m.coupling_mean**2
-            * m.mP
-            / (m.mass0 * m.temperature_mean),
-        )

@@ -14,8 +14,7 @@ WHAT IS STILL LIVE (so most of the full approach costs nothing to resurrect):
   * `beans/particle.py` -- `weight_quantity`, `limits_step`, `number_floor`, `energy_floor`,
     `in_energy_budget`, all default-inert, with their `getattr` fallbacks still in the stepper
   * `experiments/neff/mixing.py` -- the whole flavour algebra and all four process kernels
-  * `experiments/neff/experiment.py` -- the `init_sector` / `post_pretrain` hooks and the
-    `self.sector_particles` / `self.sector_ips` plumbing
+  * `experiments/neff/experiment.py` -- the `post_pretrain` hook
   * `scripts/mixing_dictionary_driver.py` -- the T2g frozen-dictionary adequacy driver
 
 WHAT MUST BE REINSTATED (removed in the V6 cleanup; the authoritative copies are in git, on the
@@ -35,6 +34,12 @@ uncommitted tree at 024ceae, and the design is NEFF_MIXING_PLAN.md §4.5 / §5 /
      - the Picard loop: assemble the sector first and `continue` past those j in the per-species loop
      - the ESS meter: `self._sector_flux.get(j, s.step_term)` instead of `s.step_term`
   3. `experiments/neff/bath.py`: swap `NeffMixing`'s per-species entry for the sector one below.
+  4. `experiments/neff/experiment.py`: the `init_sector` hook and the `self.sector_particles` /
+     `self.sector_ips` plumbing -- marched-and-trajectory lists, the `in_energy_budget` guards on
+     the N_eff sums, and `stamp_g_measure` over the sector members.
+  5. `experiments/march_experiment.py`: the `_measured_extra()` hook (species outside
+     `self.particles` that count toward the summed n/e meters), summed into `_measure_start`'s
+     n_start/e_start and `_march_moments`' n/e/n_eq.
 
 The classes here are the v5 code verbatim, rebased on the current `mixing.py` names; they import
 cleanly but only RUN once (1)-(3) are back.

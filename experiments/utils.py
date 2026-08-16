@@ -1,7 +1,9 @@
 import collections
+import functools
 import math
 import subprocess
 import time
+from dataclasses import fields
 from pathlib import Path
 
 import torch
@@ -27,15 +29,17 @@ StepSlot = collections.namedtuple("StepSlot", ["held", "floor"])
 
 _TINY = torch.finfo(torch.float64).tiny  # denominator floor for the module's scalar ratios
 
-# Winsorize a per-attempt selection-bias moment delta before summing: a diverged rejected Picard
-# iterate can be O(1e80). NOTE it SATURATES rather than discards, so one such attempt still
-# contributes +-_SEL_CLIP to the meter.
+# Winsorizes a per-attempt selection-bias moment delta: a diverged rejected Picard iterate can be
+# O(1e80). It SATURATES rather than discards, so one such attempt still contributes +-this.
 _SEL_CLIP = 1e3
 
 
+@functools.cache
 def git_sha():
     """Short beans commit with a "-dirty" suffix when the tree has uncommitted changes, "unknown"
-    outside a git tree. Provenance for the paper npz meta; source.zip is the authoritative record."""
+    outside a git tree. Provenance for the paper npz meta; source.zip is the authoritative record.
+
+    Cached: names the tree the process started on, not the tree at npz-write time."""
     repo = Path(__file__).resolve().parent.parent  # this repo, not the launcher's cwd
     try:
         sha = subprocess.check_output(
@@ -175,20 +179,10 @@ def build_stepper(
         batchsize=cfg.training.batchsize,
         nsamples=c.nsamples,
         accumulate_nsamples=c.accumulate_nsamples,
-        picard=PicardConfig(
-            max_iters=cfg.picard.max_iters,
-            min_iters=cfg.picard.min_iters,
-            fixed_iters=cfg.picard.fixed_iters,
-            chi2_acc=cfg.picard.chi2_acc,
-            eta_plateau=cfg.picard.eta_plateau,
-            plateau_patience=cfg.picard.plateau_patience,
-            inner_tol=cfg.picard.inner_tol,
-            res_acc=cfg.picard.res_acc,
-            conv_patience=cfg.picard.conv_patience,
-            div_factor=cfg.picard.div_factor,
-            div_fres=cfg.picard.div_fres,
-            use_patankar=cfg.picard.use_patankar,
-        ),
+        # by field name, so a knob added to PicardConfig is wired the moment config/march.yaml
+        # declares it, and raises here if it does not. Listing them by hand silently drops the ones
+        # nobody remembered to add. `picard.pin_on_exit` is not a field -- it belongs to Pins.
+        picard=PicardConfig(**{f.name: cfg.picard[f.name] for f in fields(PicardConfig)}),
         error_norm=ErrorNorm(
             atol=en.atol,
             rtol=en.rtol,
@@ -411,25 +405,44 @@ def enforce_pretrain_gate(exp, evaluate, retrain=None, *, fail_hint):
             LOGGER.warning(f"{msg} -- marching anyway (pretrain.gate_strict=false)")
 
 
-def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, condition0, telemetry=None):
-    """Shared x-march loop (phi4 / phi4_n / best / neff): the step loop, reject-and-retry with
-    rollback, the multistep solution-history carries (BDF2, CrankNicolson), and rejected-attempt
-    selection-bias accounting. Yields (logx_new, dlogx, result, StepSlot) per COMMITTED-OR-HELD step;
-    the caller does its own bookkeeping/logging. A held step does not advance logx -- it is retried
-    in place with a fresh draw, stopping gracefully after `max_holds` consecutive holds, and a
-    stall-flagged attempt gets at most 1 resample.
+def _selection_bias(rejected, replacement):
+    """Signed (number, energy) moment shift injected by reject-and-resample: every discarded
+    attempt's telemetry_inj against the one that replaced it. `replacement` is None on a held slot,
+    whose replacement is a null move."""
+    repl_n, repl_E = (replacement[0], replacement[2]) if replacement is not None else (0.0, 0.0)
+    clip = lambda v: max(-_SEL_CLIP, min(_SEL_CLIP, v))  # noqa: E731
+    return (
+        sum((clip(inj[0] - repl_n) for inj in rejected), 0.0),
+        sum((clip(inj[2] - repl_E) for inj in rejected), 0.0),
+    )
 
-    Two retry actions, never both for the same attempt: shrink (pi-only, mutates dlogx permanently
-    via controller.on_reject) and resample (same dlogx, fresh draw, no on_reject call; used by fixed
-    control or by pi at dlogx_floor). Both draw from the shared `max_retries` pool.
 
-    Records this slot's F/E-axis telemetry into the open slot the stepper began: retry counts, held
-    flag, wall-clock, and the selection-bias moment shift summed over RESAMPLED attempts. The A/C
-    outcome + end_step are the caller's job.
+def _stop_incomplete(what, *, detail="", hint=""):
+    """Mark a march that ended early; the caller returns so the partial trajectory is saved."""
+    LOGGER.warning(
+        f"MARCH INCOMPLETE: {what}{detail}; stopping and saving the partial trajectory.{hint}"
+    )
+    LOGGER.info(f"[event] march incomplete ({what}) hit=1")
+
+
+def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, condition0, telemetry):
+    """Shared x-march loop (phi4 / phi4_n / best / neff), yielding (logx_new, dlogx, result,
+    StepSlot) per committed-or-held slot; the caller does its own bookkeeping and logging. A held
+    slot does not advance logx -- it is retried in place, stopping gracefully after `max_holds`
+    consecutive holds.
+
+    Two retry actions, never both for the same attempt: shrink (pi only, mutates dlogx permanently
+    via controller.on_reject) and resample (same dlogx, fresh draw; used by fixed control or by pi
+    at dlogx_floor). Both draw from the shared `max_retries` pool, except a stall-flagged attempt,
+    which gets at most 1 resample.
+
+    Records the slot's F/E-axis telemetry into the open slot the stepper began; the A/C outcome and
+    end_step are the caller's job.
     """
     retry_pi = ev.step_control == "pi"
     max_retries = int(ev.max_retries)
     max_holds = int(ev.max_holds)
+    shrink_factor = float(ev.shrink)
 
     # 2-deep solution-history carry (g_{n-1}, g_{n-2}) + matching step sizes; None entries mean the
     # scheme self-starts one rung lower (implicit Euler -> BDF2 -> CrankNicolson).
@@ -437,14 +450,13 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, condition
     dlogx_prev, dlogx_prev2 = None, None
     logx, last = logx0, None
     holds = 0  # consecutive held slots at the same logx
-    no_err_logged = False  # one-shot: the self-start rungs return err=None
     # relative epsilon: an absolute one is below the float64 spacing at best's t_max ~ 2e4
     end_eps = 1e-9 * max(abs(logx_max), abs(logx0), 1.0)
     while logx < logx_max - end_eps:
         slot_t0 = time.monotonic()
         dlogx = min(controller.next_dlogx(last), logx_max - logx)  # clip to the remaining interval
         shrink_used = resample_used = 0
-        rejected_tel = []  # telemetry_inj (inj_n, inj_n_se, inj_E, inj_E_se) of every discarded attempt
+        rejected = []  # telemetry_inj of every discarded attempt
         while True:
             logx_new = min(logx + dlogx, logx_max)
             try:
@@ -455,23 +467,13 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, condition
                     dlogx_prevs=[dlogx_prev, dlogx_prev2],
                 )
             except DegenerateProposalError as e:
-                # The proposal collapsed at this state -- resampling cannot recover it (the sampler
-                # already exhausted its own rounds). Same contract as the stuck-march exit: stop
-                # gracefully so the caller saves the partial trajectory committed up to logx.
-                # Roll back first: run_step may already have written theta, and it opened a
-                # telemetry slot that no one will end. Discard that scratch rather than commit it --
-                # end_step's clock is the CALLER's (every stepping caller passes exp(logx)), so
-                # committing a raw logx here would put a negative point on a log clock axis.
+                # Resampling cannot recover a collapsed proposal. Roll back and open a replacement
+                # telemetry slot: run_step may already have written theta and left its own slot
+                # unended, and end_step's clock is the CALLER's exp(logx), so committing that
+                # scratch would put a spurious point on a log clock axis.
                 trajectory.restore_nearest(logx, condition0)
-                if telemetry is not None:
-                    telemetry.begin_step()
-                LOGGER.warning(
-                    f"MARCH INCOMPLETE: degenerate proposal at logx={logx:.4f} ({e}); stopping and "
-                    f"saving the partial trajectory."
-                )
-                LOGGER.info(
-                    f"[event] march incomplete (degenerate proposal at logx={logx:.4f}) hit=1"
-                )
+                telemetry.begin_step()
+                _stop_incomplete(f"degenerate proposal at logx={logx:.4f}", detail=f" ({e})")
                 return
             if last["converged"]:
                 break
@@ -479,16 +481,13 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, condition
             at_floor = retry_pi and dlogx <= controller.dlogx_floor * (1 + 1e-9)
             action = "resample" if (not retry_pi or at_floor) else "shrink"
             if reason == "err" and at_floor:
-                # the accuracy gate rejected at the step floor: shrinking is impossible and the only
-                # other action, a resample, redraws MC noise -- while a floor-locked err is
-                # curvature-dominated and does not move with the draw. The slot floor-commits
-                # either way, so retrying only pays for the Picard solves again.
+                # a floor-locked err is curvature-dominated: shrinking is impossible and a resample
+                # only redraws MC noise, so floor-commit rather than pay for the Picard solves again
                 break
             used, budget = shrink_used + resample_used, max_retries
             if action == "resample" and last["flag"] == "stall":
-                # a stall is Picard non-contraction, not a bad draw; resampling never rescues it, so
-                # cap the RESAMPLES (not the shared retry count -- a slot that already shrank once
-                # would otherwise get none at all)
+                # a stall is Picard non-contraction, not a bad draw; cap the RESAMPLES rather than
+                # the shared retry count, so a slot that already shrank once still gets one
                 used, budget = resample_used, 1
             if used >= budget:
                 break
@@ -496,38 +495,34 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, condition
             # dlogx, so folding it in would price a step-size change as selection bias
             inj = last.get("telemetry_inj")
             if inj is not None and action == "resample":
-                rejected_tel.append(inj)  # (inj_n, inj_n_se, inj_E, inj_E_se)
+                rejected.append(inj)
             trajectory.restore_nearest(logx, condition0)  # roll back to logx_minus, retry
             if action == "shrink":
                 # shrink what is IN USE, not just the controller's own dlogx: on the final partial
                 # step the latter is already larger than the remaining interval, so clipping its
                 # return alone would re-run the identical step and burn a retry
-                shrink = float(ev.shrink)
-                dlogx = min(controller.on_reject(shrink=shrink), dlogx * shrink, logx_max - logx)
-                shrink_used += 1
-                LOGGER.info(
-                    f"  RETRY {shrink_used + resample_used}/{max_retries} shrink "
-                    f"[{last['flag']}/{reason}] "
-                    f"dt->{dlogx:.3g}"
+                dlogx = min(
+                    controller.on_reject(shrink=shrink_factor),
+                    dlogx * shrink_factor,
+                    logx_max - logx,
                 )
+                shrink_used += 1
             else:
                 resample_used += 1
-                LOGGER.info(
-                    f"  RETRY {shrink_used + resample_used}/{max_retries} resample "
-                    f"[{last['flag']}/{reason}]"
-                )
-        # An exhausted retry budget still commits a usable Picard iterate (healthy/noop within the cfl
-        # guard), even if it missed the err tol (floor-commit); an unusable one (stall/cap, or cfl
-        # beyond guard) rolls back and holds, to be retried in place up to max_holds times.
-        # The stepper owns the cfl policy and stamps reason="cfl", so read that rather than
-        # re-thresholding ev.cfl_guard here.
-        rolled_back = last["flag"] in ("stall", "cap") or last.get("reason") == "cfl"
+            LOGGER.info(
+                f"  RETRY {shrink_used + resample_used}/{max_retries} {action} "
+                f"[{last['flag']}/{reason}]" + (f" dt->{dlogx:.3g}" if action == "shrink" else "")
+            )
+        # An exhausted retry budget still commits a usable Picard iterate (healthy/noop within the
+        # cfl guard) even if it missed the err tol (floor-commit); an unusable one rolls back and
+        # holds, to be retried in place. The stepper owns the cfl policy and stamps reason="cfl".
+        rolled_back = not last["usable"] or last.get("reason") == "cfl"
         if rolled_back:
-            # terminal attempt never got applied either -- one more rejected attempt, replacement =
-            # null move. Only counted when the slot actually resampled (see above).
+            # the terminal attempt never got applied either -- one more rejected attempt, counted
+            # only when the slot actually resampled (see above)
             inj = last.get("telemetry_inj")
-            if inj is not None and rejected_tel:
-                rejected_tel.append(inj)
+            if inj is not None and rejected:
+                rejected.append(inj)
             trajectory.restore_nearest(logx, condition0)
         else:
             trajectory.snapshot(logx_new)
@@ -542,52 +537,26 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, condition
                 old_solution = last["solution_carry"]
         last["rolled_back"] = rolled_back  # let the caller log commit-at-floor vs held distinctly
 
-        # Selection-bias (axis E): the per-step signed moment shift injected by reject-and-resample,
-        # summed over the slot's resampled attempts. Replacement = the committed attempt's own
-        # applied increment (commit case) or a null move (held case).
-        sel_n = sel_E = 0.0
-        if rejected_tel:
-            if rolled_back:
-                repl_n = repl_E = 0.0
-            else:
-                final = last.get("telemetry_inj")
-                repl_n, repl_E = (final[0], final[2]) if final is not None else (0.0, 0.0)
-            for inj_n, _inj_n_se, inj_E, _inj_E_se in rejected_tel:
-                sel_n += max(-_SEL_CLIP, min(_SEL_CLIP, inj_n - repl_n))
-                sel_E += max(-_SEL_CLIP, min(_SEL_CLIP, inj_E - repl_E))
-
-        # held: the slot rolled back and did not advance. floor: committed despite missing the
-        # accuracy tolerance.
-        slot = StepSlot(
-            held=rolled_back,
-            floor=int((not last["converged"]) and (not rolled_back)),
-        )
-        if retry_pi and not rolled_back and last.get("err") is None and not no_err_logged:
-            no_err_logged = True
-            LOGGER.info(
-                "[event] committed with no embedded error estimate (multistep self-start rung); "
-                "the accuracy gate is inactive until the solution history fills"
-            )
-        if telemetry is not None:  # record the slot's F/E-axis telemetry into the open slot
-            telemetry.rec("n_retry_shrink", shrink_used)
-            telemetry.rec("n_retry_resample", resample_used)
-            telemetry.rec("held", rolled_back)
-            telemetry.rec("select_bias_n", sel_n)
-            telemetry.rec("select_bias_E", sel_E)
-            telemetry.rec("wall_dt", time.monotonic() - slot_t0)
+        sel_n, sel_E = _selection_bias(rejected, None if rolled_back else last.get("telemetry_inj"))
+        slot = StepSlot(held=rolled_back, floor=int(not last["converged"] and not rolled_back))
+        telemetry.rec("n_retry_shrink", shrink_used)
+        telemetry.rec("n_retry_resample", resample_used)
+        telemetry.rec("held", rolled_back)
+        telemetry.rec("select_bias_n", sel_n)
+        telemetry.rec("select_bias_E", sel_E)
+        telemetry.rec("wall_dt", time.monotonic() - slot_t0)
         yield logx_new, logx_new - logx, last, slot
         if rolled_back:
             holds += 1
             if holds > max_holds:
-                # Graceful stop: return so the caller saves/plots the partial trajectory; WARNING +
-                # [event] mark it INCOMPLETE.
-                LOGGER.warning(
-                    f"MARCH INCOMPLETE: stuck at logx={logx:.4f} ({holds} consecutive held slots, "
-                    f"last flag={last['flag']}/{last.get('reason')}, dlogx={logx_new - logx:.3g}); "
-                    f"stopping and saving the partial trajectory. Raise evolution.max_holds to keep "
-                    f"retrying in place."
+                _stop_incomplete(
+                    f"stuck at logx={logx:.4f}",
+                    detail=(
+                        f" ({holds} consecutive held slots, last flag={last['flag']}/"
+                        f"{last.get('reason')}, dlogx={logx_new - logx:.3g})"
+                    ),
+                    hint=" Raise evolution.max_holds to keep retrying in place.",
                 )
-                LOGGER.info(f"[event] march incomplete (stuck at logx={logx:.4f}) hit=1")
                 return
         else:
             holds = 0

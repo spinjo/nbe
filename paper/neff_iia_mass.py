@@ -165,7 +165,7 @@ def load(npz_dir, prior=None):
     spread. A directory holding more than one is a hard error until this says which."""
     paths = sorted(glob.glob(os.path.join(npz_dir, "*.npz")))
     if not paths:
-        raise SystemExit(f"no npz files in {npz_dir}: run scan23.sh first")
+        raise SystemExit(f"no npz files in {npz_dir}: see paper/neff_iia/README.md")
     band, amortized, fd = defaultdict(list), defaultdict(list), defaultdict(list)
     sm, extra, skipped, priors = [], [], [], set()
     for path in paths:

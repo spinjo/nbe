@@ -10,14 +10,6 @@ from beans.natgrad import NaturalGradientOptimizer
 from beans.particle import EquilibriumParticle
 
 
-@pytest.fixture(autouse=True)
-def _fp64():
-    prev = torch.get_default_dtype()
-    torch.set_default_dtype(torch.float64)
-    yield
-    torch.set_default_dtype(prev)
-
-
 def _learnable(is_boson, mass=0.0, dofs=1):
     return EquilibriumParticle(
         mass=mass,

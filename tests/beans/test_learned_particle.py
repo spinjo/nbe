@@ -7,7 +7,7 @@ import torch
 from beans.mlp import MLP
 from beans.particle import LearnedParticle, _DirectParams
 
-GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
+from .conftest import GEN_KWARGS, direct_particle
 
 
 def _mlp_net(in_channels, out_channels):
@@ -21,26 +21,12 @@ def _mlp_net(in_channels, out_channels):
     )
 
 
-def _particle(n_dist=8, **kwargs):
-    """A detbal-like massless boson; default is the direct-params (condition_dim=0, force_mlp=False) head."""
-    return LearnedParticle(
-        condition_dim=0,
-        mass=0.0,
-        is_boson=True,
-        temperature=1.0,
-        dofs=1,
-        generator_kwargs=dict(n_dist=n_dist, **GEN_KWARGS),
-        **kwargs,
-    )
-
-
 def test_zero_condition_dim_builds_direct_parameter():
     """condition_dim=0 -> _DirectParams wrapping one (3*n_dist,) nn.Parameter: the Gamma-mixture logits/rate/
     conc. corr = log_norm(params) - log(n_dist) is DERIVED from the logits (zeroed at init -> eta_bare
     = eta_equi), not a separate parameter."""
-    torch.set_default_dtype(torch.float64)
     n_dist = 8
-    particle = _particle(n_dist=n_dist)
+    particle = direct_particle(n_dist=n_dist)
 
     assert isinstance(particle.net, _DirectParams)
     p = particle.net.generator_params
@@ -56,8 +42,7 @@ def test_prepare_direct_params():
     """prepare runs through _DirectParams; with corr=0 the boson eta_density == partner's (norm == 1).
     The prepared state's gen_params IS the full generator_params buffer (corr is derived, not a
     separate channel to strip)."""
-    torch.set_default_dtype(torch.float64)
-    particle = _particle()
+    particle = direct_particle()
     condition = torch.zeros(1, 0)
 
     particle.prepare(condition)
@@ -75,8 +60,7 @@ def test_prepare_direct_params():
 
 def test_prepare_reads_live_param():
     """prepare reflects the current net.generator_params, so an in-place mutation is seen on the next prepare"""
-    torch.set_default_dtype(torch.float64)
-    particle = _particle()
+    particle = direct_particle()
     condition = torch.zeros(1, 0)
 
     particle.prepare(condition)
@@ -105,8 +89,7 @@ def test_prepare_reads_live_param():
 
 def test_boson_sample_and_log_prob_smoke():
     """The direct-params massless-boson path is end-to-end intact: positive samples, finite log_prob."""
-    torch.set_default_dtype(torch.float64)
-    particle = _particle()
+    particle = direct_particle()
     condition = torch.zeros(1, 0)
     nsamples = 256
 
@@ -121,9 +104,8 @@ def test_boson_sample_and_log_prob_smoke():
 def test_force_mlp_builds_net_at_zero_condition_dim():
     """force_mlp at condition_dim=0: bias-only MLP head (in_channels=0), no direct param, live params from
     net weights. The eta-correction channel is on the net output, so eta is trained (not == partner)."""
-    torch.set_default_dtype(torch.float64)
     n_dist = 8
-    particle = _particle(n_dist=n_dist, force_mlp=True, net=_mlp_net)
+    particle = direct_particle(n_dist=n_dist, force_mlp=True, net=_mlp_net)
 
     assert particle.force_mlp is True
     assert isinstance(particle.net, MLP)
@@ -149,7 +131,6 @@ def test_force_mlp_builds_net_at_zero_condition_dim():
 
 def test_positive_condition_dim_still_builds_net():
     """condition_dim>0 keeps the net path working; net consumes raw condition directly (no embed_x)."""
-    torch.set_default_dtype(torch.float64)
     n_dist = 8
     particle = LearnedParticle(
         net=_mlp_net,
@@ -177,17 +158,9 @@ def test_eta_log_shift_scales_fit_quantity_exactly():
     """A uniform logit shift of the direct params scales fit_quantity by exactly exp(delta), for both
     boson and fermion -- it is softmax-invariant on the mixture shape, so it factors out of f_bare
     exactly and lands entirely in corr."""
-    torch.set_default_dtype(torch.float64)
     for is_boson in (True, False):
         torch.manual_seed(2)
-        p = LearnedParticle(
-            condition_dim=0,
-            mass=1.0,
-            is_boson=is_boson,
-            temperature=1.0,
-            dofs=1,
-            generator_kwargs=dict(n_dist=8, **GEN_KWARGS),
-        )
+        p = direct_particle(mass=1.0, is_boson=is_boson)
         condition = torch.zeros(4, 0)
         p.set_logx(0.0)
         p.prepare(condition)
@@ -206,8 +179,7 @@ def test_eta_log_shift_scales_fit_quantity_exactly():
 
 def test_reinit_generator_params_same_seed_is_deterministic():
     """Same sub_seed -> the exact same redraw (a retry loop must be reproducible given a seed)."""
-    torch.set_default_dtype(torch.float64)
-    p = _particle()
+    p = direct_particle()
     before = p.net.generator_params.detach().clone()
 
     p.reinit_generator_params(sub_seed=42)
@@ -223,8 +195,7 @@ def test_reinit_generator_params_same_seed_is_deterministic():
 
 def test_reinit_generator_params_different_seeds_differ():
     """Different sub_seeds -> genuinely different basins, not the same redraw twice."""
-    torch.set_default_dtype(torch.float64)
-    p = _particle()
+    p = direct_particle()
 
     p.reinit_generator_params(sub_seed=1)
     first = p.net.generator_params.detach().clone()
@@ -236,8 +207,7 @@ def test_reinit_generator_params_different_seeds_differ():
 def test_reinit_generator_params_zeroes_corr_and_keeps_parameter_identity():
     """Mirrors __init__'s own contract: corr == 0 right after a reinit, and the Parameter OBJECT (not
     just its value) is preserved in-place, since a live optimizer holds a reference to it."""
-    torch.set_default_dtype(torch.float64)
-    p = _particle()
+    p = direct_particle()
     gp_before = p.net.generator_params
 
     p.reinit_generator_params(sub_seed=7)
@@ -251,8 +221,7 @@ def test_reinit_generator_params_redraws_an_mlp_head_in_place():
     """An MLP head has no generator_params buffer, so the redraw goes through the net's own layer
     reinit -- the pretrain gate's bad-basin rescue (pretrain.reinit_on_retry) must work there too.
     In place, so the optimizer's captured Parameter identity survives."""
-    torch.set_default_dtype(torch.float64)
-    particle = _particle(force_mlp=True, net=_mlp_net)
+    particle = direct_particle(force_mlp=True, net=_mlp_net)
     live = particle.net.output_layer.weight  # the (H, 0) first-layer weight has nothing to redraw
     before = live.detach().clone()
     particle.reinit_generator_params(sub_seed=1)
@@ -263,28 +232,14 @@ def test_reinit_generator_params_redraws_an_mlp_head_in_place():
     assert torch.equal(after, live)
 
 
-def _stat_particle(is_boson, mass, n_dist=8):
-    """_particle with the statistics/mass it hardcodes made explicit."""
-    return LearnedParticle(
-        condition_dim=0,
-        mass=mass,
-        mass0=1.0,
-        is_boson=is_boson,
-        temperature=1.0,
-        dofs=1,
-        generator_kwargs=dict(n_dist=n_dist, **GEN_KWARGS),
-    )
-
-
 def test_get_f_components_sums_to_get_f_for_both_statistics():
     """The per-component split is exact: f_bare is linear in the mixture, and the fermion Pauli factor
     1/(1+f_bare) is a shared scalar per y, so the components sum to get_f in both cases."""
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     y = torch.logspace(-2, 2, 64)
     for is_boson in (True, False):
         for mass in (0.0, 1.0):
-            p = _stat_particle(is_boson, mass)
+            p = direct_particle(mass=mass, is_boson=is_boson)
             p.set_logx(0.0)
             p.prepare(torch.zeros(1, p.condition_dim))
             comps = p.get_f_components(y.unsqueeze(0))
@@ -295,10 +250,9 @@ def test_get_f_components_sums_to_get_f_for_both_statistics():
 def test_export_mixture_arrays_are_self_consistent():
     """mixture.npz contract: g_components rows sum to g_learned, the components are weight-sorted, and
     meta round-trips as JSON."""
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     y = torch.logspace(-2, 2, 32)
-    p = _stat_particle(is_boson=False, mass=1.0)
+    p = direct_particle(is_boson=False, mass=1.0)
     p.set_logx(0.0)
     p.prepare(torch.zeros(1, p.condition_dim))
 

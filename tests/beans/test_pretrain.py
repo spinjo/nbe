@@ -1,8 +1,8 @@
-import pytest
+from functools import partial
+
 import torch
 
 from beans.conditioning import ConditionPrior
-from beans.particle import LearnedParticle
 from beans.pretrain import (
     Z_DECADES,
     equilibrium_pretrain_closure,
@@ -11,21 +11,9 @@ from beans.pretrain import (
     validation_grid,
 )
 
+from .conftest import direct_particle
 
-@pytest.fixture(autouse=True)
-def _fp64():
-    torch.set_default_dtype(torch.float64)
-
-
-def _particle(temperature=1.0, mass=0.0):
-    return LearnedParticle(
-        condition_dim=0,
-        mass=mass,
-        is_boson=True,
-        temperature=temperature,
-        dofs=1,
-        generator_kwargs=dict(n_dist=8, conc_mean=2, conc_std=5, rate_mean=1, rate_std=1),
-    )
+_particle = partial(direct_particle, num_quad=16)
 
 
 def test_validation_grid_spans_the_fit_window():

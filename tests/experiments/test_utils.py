@@ -30,10 +30,14 @@ def _ev(**kw):
     return _Cfg(base)
 
 
-def _rec(converged, flag, reason=None, inj=None, pin_skipped=False, solution_carry=None):
+def _rec(
+    converged, flag, reason=None, inj=None, pin_skipped=False, solution_carry=None, usable=None
+):
     return {
         "converged": converged,
         "flag": flag,
+        # what the stepper stamps at picard.cap_commits=false; pass usable=True for a committed cap
+        "usable": flag not in ("stall", "cap") if usable is None else usable,
         "reason": reason,
         "solution_carry": solution_carry,
         "telemetry_inj": inj,  # (inj_n, inj_n_se, inj_E, inj_E_se) species-0, or None
@@ -60,8 +64,10 @@ class FakeStepper:
         self.calls = 0
         self.call_kwargs = []  # records each run_step call's (old_solutions, dlogx_prevs)
         self.bath = FakeBath()
+        self.telemetry = Telemetry(1)
 
     def run_step(self, logx, logx_new, **kw):
+        self.telemetry.begin_step()  # as ODEStepper: every attempt re-opens the slot
         self.call_kwargs.append(kw)
         r = self.results[self.calls]
         self.calls += 1
@@ -101,10 +107,8 @@ class FakeTrajectory:
         self.snapshots.append(logx)
 
 
-def _run_one_slot(stepper, controller, ev, telemetry=None):
+def _run_one_slot(stepper, controller, ev):
     trajectory = FakeTrajectory()
-    if telemetry is not None:
-        telemetry.begin_step()  # the real stepper opens the slot; the fake stepper does not
     march = run_march(
         stepper,
         controller,
@@ -113,7 +117,7 @@ def _run_one_slot(stepper, controller, ev, telemetry=None):
         logx0=0.0,
         logx_max=1.0,
         condition0=None,
-        telemetry=telemetry,
+        telemetry=stepper.telemetry,
     )
     return next(march), trajectory
 
@@ -160,7 +164,7 @@ def test_held_slot_does_not_advance_and_retries_in_place():
         logx0=0.0,
         logx_max=1.0,
         condition0=None,
-        telemetry=None,
+        telemetry=stepper.telemetry,
     )
     yields = list(march)
     assert len(yields) == 2  # one held yield + one committed yield, both for the same slot
@@ -188,7 +192,7 @@ def test_consecutive_holds_exhaust_max_holds_and_stop_gracefully():
         logx0=0.0,
         logx_max=1.0,
         condition0=None,
-        telemetry=None,
+        telemetry=stepper.telemetry,
     )
     held = 0
     for _logx_new, _dlogx, last, _slot in march:  # exhausts cleanly, no raise
@@ -220,7 +224,7 @@ def test_degenerate_proposal_stops_gracefully():
         logx0=0.0,
         logx_max=1.0,
         condition0=None,
-        telemetry=None,
+        telemetry=stepper.telemetry,
     )
     yields = list(march)  # must not raise
     assert len(yields) == 1  # only the committed slot; the degenerate slot ends the generator
@@ -287,8 +291,8 @@ def test_select_bias_commit_case():
         ]
     )
     controller = FakeFixedController(dlogx=1.0)
-    tel = Telemetry(1)
-    _run_one_slot(stepper, controller, _ev(), telemetry=tel)
+    _run_one_slot(stepper, controller, _ev())
+    tel = stepper.telemetry
     assert tel.current("select_bias_n") == pytest.approx(0.5)  # 1.0 - 0.5
     assert tel.current("select_bias_E") == pytest.approx(1.0)  # 2.0 - 1.0
 
@@ -297,8 +301,8 @@ def test_select_bias_hold_case():
     rejected = (1.0, 0.1, 2.0, 0.2)
     stepper = FakeStepper([_rec(False, "cap", reason="max-iters", inj=rejected) for _ in range(2)])
     controller = FakeFixedController(dlogx=1.0)
-    tel = Telemetry(1)
-    _run_one_slot(stepper, controller, _ev(max_retries=1), telemetry=tel)
+    _run_one_slot(stepper, controller, _ev(max_retries=1))
+    tel = stepper.telemetry
     # mid-loop retried attempt + terminal held attempt both contribute (replacement = null move)
     assert tel.current("select_bias_n") == pytest.approx(2.0)  # 1.0 + 1.0
     assert tel.current("select_bias_E") == pytest.approx(4.0)  # 2.0 + 2.0
@@ -307,25 +311,18 @@ def test_select_bias_hold_case():
 def test_select_bias_zero_without_inj():
     stepper = FakeStepper([_rec(False, "cap", reason="max-iters"), _rec(True, "healthy")])
     controller = FakeFixedController(dlogx=1.0)
-    tel = Telemetry(1)
-    _run_one_slot(stepper, controller, _ev(), telemetry=tel)
+    _run_one_slot(stepper, controller, _ev())
+    tel = stepper.telemetry
     assert tel.current("select_bias_n") == 0.0 and tel.current("select_bias_E") == 0.0
 
 
-def test_telemetry_none_default_never_crashes():
-    stepper = FakeStepper([_rec(False, "stall", reason="diverged"), _rec(True, "healthy")])
-    controller = FakeFixedController(dlogx=1.0)
-    (logx_new, dlogx, last, slot), _traj = _run_one_slot(stepper, controller, _ev())
-    assert last["converged"] is True
-
-
 def test_retry_and_held_telemetry_recorded():
-    tel = Telemetry(1)
     stepper = FakeStepper(
         [_rec(False, "cap", reason="max-iters"), _rec(False, "cap", reason="max-iters")]
     )
     controller = FakeFixedController(dlogx=1.0)
-    _run_one_slot(stepper, controller, _ev(max_retries=1), telemetry=tel)
+    _run_one_slot(stepper, controller, _ev(max_retries=1))
+    tel = stepper.telemetry
     assert tel.current("n_retry_resample") == 1
     assert tel.current("held") is True
     assert tel.current("wall_dt") >= 0.0
@@ -365,7 +362,7 @@ def test_solution_history_carry_pairs_correctly_through_commit_hold_commit():
         logx0=0.0,
         logx_max=1.2,
         condition0=None,
-        telemetry=None,
+        telemetry=stepper.telemetry,
     )
     list(march)  # drain: 4 commits + 1 held yield
 
@@ -611,7 +608,7 @@ def _madnis_cfg(**pretrain):
     import torch
     from omegaconf import OmegaConf
 
-    from tests.beans.test_madnis_sampling import MADNIS_CFG
+    from tests.beans.conftest import MADNIS_CFG
     from tests.beans.test_madnis_training import TRAIN_CFG
 
     torch.set_default_dtype(torch.float64)
@@ -633,10 +630,10 @@ def _madnis_cfg(**pretrain):
 def _pretrain_fixture(cfg):
     import torch
 
-    from tests.beans.test_madnis_sampling import _learned_particle, _MadnisMockBath
+    from tests.beans.conftest import direct_particle, madnis_bath
 
-    particle = _learned_particle(mass=1.0, is_boson=True)
-    bath = _MadnisMockBath([particle], (0, 0), (0, 0, 0), madnis=cfg.collision.madnis)
+    particle = direct_particle(mass=1.0, is_boson=True)
+    bath = madnis_bath([particle], (0, 0), (0, 0, 0), madnis=cfg.collision.madnis)
     return _StepperStub([particle], bath), bath, torch.zeros(1, 0)
 
 

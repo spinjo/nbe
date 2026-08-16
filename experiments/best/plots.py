@@ -6,6 +6,7 @@ to mu=0 (chemical equilibrium), matching the paper."""
 
 import json
 import math
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -15,6 +16,7 @@ from beans.bessel import bessel_z2k2, bessel_zk1
 from beans.logger import LOGGER
 from experiments.distribution_plots import plot_three_panel
 from experiments.plots import plot_common
+from experiments.utils import git_sha
 from experiments.xdependence_plots import plot_xdependence
 
 _N_DIST = 100  # Bose k-series terms (matches beans.particle.EquilibriumParticle default)
@@ -486,8 +488,12 @@ def _plot_coupling(cfg, plot_path, plot_dict):
                 _page(file, curves, ylabel, rescaled=True, name=name)
     # the curves themselves, so the figure can be rebuilt without re-running the march
     meta = dict(
+        # paper/best_evolution.npz is the one paper artefact that comes from a cluster march and
+        # cannot be re-made cheaply, so it is the one that most needs to name its tree
+        beans_git_sha=git_sha(),
         exp_type=str(cfg.exp_type),
         exp_name=str(cfg.exp_name),
+        run_name=Path(cfg.run_dir).name,
         seed=int(cfg.seed),
         mass=float(cfg.model.mass),
         coupling=float(cfg.model.coupling),

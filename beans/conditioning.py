@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 
 
@@ -157,6 +159,22 @@ def group_sum(v, inv, n_groups):
     assert v.ndim == 1, f"group_sum takes a per-row vector; got shape {tuple(v.shape)}"
     idx = torch.arange(n_groups, device=v.device).unsqueeze(-1)
     return torch.where(inv == idx, v.unsqueeze(0), v.new_zeros(())).sum(dim=-1)
+
+
+def group_median(v, inv, n_groups):
+    """(n_groups,) per-stratum medians of the per-row `v`, on `group_sum`'s masked-and-ordered basis.
+
+    Non-members are filled with +inf so they sort past every member; the lower middle is then taken
+    at each stratum's own count, matching torch.median's convention on an even count. torch.sort
+    puts NaN past even that fill, which would hide it behind a finite lower middle, so a stratum
+    holding one propagates it the way an ungrouped torch.median would."""
+    assert v.ndim == 1, f"group_median takes a per-row vector; got shape {tuple(v.shape)}"
+    member = inv == torch.arange(n_groups, device=v.device).unsqueeze(-1)
+    counts = member.sum(-1)
+    assert (counts > 0).all(), "group_median needs every stratum populated"
+    ordered = torch.where(member, v.unsqueeze(0), v.new_full((), math.inf)).sort(dim=-1).values
+    mid = ordered.gather(-1, ((counts - 1) // 2).unsqueeze(-1)).squeeze(-1)
+    return torch.where((member & v.isnan().unsqueeze(0)).any(-1), v.new_full((), math.nan), mid)
 
 
 def stratum_columns(condition, min_rows):

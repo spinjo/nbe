@@ -622,9 +622,8 @@ def test_committed_step_term_overrides_sink_flux():
 
 
 def test_processes_mode_ladder():
-    # process-set composition per mode: "weak" = e-channels only (model-identical to the
-    # deterministic reference integrations), "no_fcann"/"no_cross" drop one cross-flavour
-    # nu-nu channel each; legacy modes keep their exact historical sets.
+    # process-set composition per mode: "self" is the nu-nu sector alone, "elastic" adds nu-e
+    # scattering, "all" adds annihilation.
     parts = torch.nn.ModuleList(
         [
             EquilibriumParticle(
@@ -657,20 +656,6 @@ def test_processes_mode_ladder():
         "all": {
             NeutrinoSelfInteraction,
             NeutrinoCrossScattering,
-            NeutrinoFlavourAnnihilation,
-            NeutrinoElectronScattering,
-            NeutrinoElectronAnnihilation,
-        },
-        "weak": {NeutrinoElectronScattering, NeutrinoElectronAnnihilation},
-        "sc": {NeutrinoElectronScattering},
-        "no_fcann": {
-            NeutrinoSelfInteraction,
-            NeutrinoCrossScattering,
-            NeutrinoElectronScattering,
-            NeutrinoElectronAnnihilation,
-        },
-        "no_cross": {
-            NeutrinoSelfInteraction,
             NeutrinoFlavourAnnihilation,
             NeutrinoElectronScattering,
             NeutrinoElectronAnnihilation,

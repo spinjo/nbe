@@ -14,10 +14,47 @@ import numpy as np
 
 from beans.logger import LOGGER
 
-# the semi-analytical curve three times: on the shared grid (what the ratio panels divide by), on a
-# denser one drawn as a smooth line, and on the LEARNED f -- the last separates beans' fit error
-# from its MC error; see `paper/best_collision.py`. 2->3 has none of them (no reference exists).
 DEFAULT_PREFIX = "beans_collision"
+
+_ANALYTIC_NOTE = (
+    "semi-analytical benchmark (experiments/best/analytic.py); deterministic quadrature, so C_std "
+    "is absent by design. Evaluated on the exact f0, so the MC curves' deviation from it includes "
+    "the pretrain fit error (pretrain_rel_l2) on top of the MC error."
+)
+_MC_NOTE = (
+    "`nsamples` is the REQUESTED budget; `nsamples_drawn` is what the chunking rounded it up to "
+    "(nsamples_per_chunk*accumulate). C_std is the 1-sigma standard error of the mean of the inner "
+    "MC; it carries no estimate of the outer learned-f error (see pretrain_rel_l2)."
+)
+
+
+def curve_meta(quadrature, chunking):
+    """Per-curve meta for `collision_npz_records`, keyed as `collision_data` is.
+
+    The semi-analytical curve appears three times: on the shared grid (what the ratio panels divide
+    by), on a denser one drawn as a smooth line, and on the LEARNED f -- the last separates beans'
+    fit error from its MC error. 2->3 has none of them, and the entries are then inert.
+    `quadrature` holds the analytic curves' resolution fields; `chunking` maps each MC budget to
+    its {nsamples_drawn, nsamples_per_chunk, accumulate}."""
+    analytic = dict(
+        quadrature,
+        f_source="closed-form f0 (experiments/best/initial.py), NOT the learned fit",
+        note=_ANALYTIC_NOTE,
+    )
+    meta = {
+        "analytic": analytic,
+        "analytic_dense": dict(analytic, off_grid="line only; never divided into"),
+        "analytic_fit": dict(
+            analytic,
+            f_source="the LEARNED fit (particle.get_f), NOT the closed-form f0",
+            note="Same quadrature as `analytic`, on beans' pretrained f. The difference between "
+            "the two IS the pretrain fit error expressed in C. The MC path clamps every leg at "
+            "f_eval_floor, so this is not the MC's own integrand.",
+        ),
+    }
+    for nsamples, chunk_meta in chunking.items():
+        meta[nsamples] = dict(chunk_meta, note=_MC_NOTE)
+    return meta
 
 
 def is_analytic(key):

@@ -10,8 +10,6 @@ def test_shapes(
     n_dist, conc_mean, conc_std, rate_mean, rate_std, num_quad, batchsize=16, nsamples=100
 ):
     """Shapes of the basic generator functions."""
-    torch.set_default_dtype(torch.float64)
-
     generator = GammaMixture(
         n_dist=n_dist,
         conc_mean=conc_mean,
@@ -55,7 +53,6 @@ def test_moments_agreement(
     nsamples=100,
 ):
     """Analytic power_moment matches the laggauss general_moment."""
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)  # num_quad=16 is borderline vs the 1e-3 tolerance
 
     generator = GammaMixture(
@@ -80,7 +77,6 @@ def test_moments_agreement(
 def test_rate_floor_bounds_broad_components():
     """rate_floor>0 clamps the rate (mean=conc/rate), forbidding the far-tail components that blow up
     moments; default rate_floor=0 leaves the rate free down to the overflow guard."""
-    torch.set_default_dtype(torch.float64)
     n_dist, rate_mean = 4, 2.0
     params = torch.zeros(1, 3 * n_dist)
     params[..., 1::3] = -50.0  # rate channel: exp(-50*rate_std) -> ~0 without a floor
@@ -96,7 +92,6 @@ def test_rate_floor_bounds_broad_components():
 
 def test_sample_matches_analytic_mean_at_high_nsamples():
     """End-to-end: the sampler is an unbiased/consistent estimator of the analytic first moment."""
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(3)
     generator = GammaMixture(n_dist=6, conc_mean=2, conc_std=1, rate_mean=1, rate_std=1)
     params = torch.randn(4, generator.num_params)

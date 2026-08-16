@@ -1,13 +1,17 @@
-"""Madspace-free doubles for the ODE-stepper tests."""
+"""Madspace-free doubles and stepper builders for the ODE-stepper tests."""
 
 import contextlib
 from collections import namedtuple
 from types import SimpleNamespace
 
-import pytest
 import torch
 import torch.func
 from torch import nn
+
+from beans.natgrad import NaiveEighSolver, NaturalGradientOptimizer
+from beans.ode import ImplicitEuler, ODEStepper, PicardConfig
+
+from ..conftest import direct_particle
 
 Step = namedtuple("Step", ["step_term", "std", "c_over_h", "kappa"], defaults=[None])
 
@@ -118,7 +122,7 @@ class BathDouble:
         yield
 
 
-class MockBath(BathDouble):
+class ConstBath(BathDouble):
     """Constant collision step term. `const` is a scalar or a per-ip list/dict."""
 
     def __init__(self, const, std: float = 1.0, kappa: float = None):
@@ -182,9 +186,58 @@ class RelapseBath(BathDouble):
         return Step(step_term=c * o, std=self._std * o, c_over_h=c * o)
 
 
-@pytest.fixture(autouse=True)
-def _fp64():
-    prev = torch.get_default_dtype()
-    torch.set_default_dtype(torch.float64)
-    yield
-    torch.set_default_dtype(prev)
+def make_stepper(particles, bath, scheme=None, solver=None, **over):
+    opt = NaturalGradientOptimizer(
+        particles if isinstance(particles, (list, tuple)) else [particles],
+        # the shipped conditioning (config/training/natgrad.yaml): the Tikhonov damping is
+        # load-bearing for the moment solve's nonlinear robustness, so tests must not run without it
+        solver=solver or NaiveEighSolver(rcond=1e-12, diag_shift=1e-8),
+        step_control="line_search",
+    )
+    kw = dict(condition0=torch.zeros(1, 0), batchsize=8, nsamples=4)
+    kw.update(over)
+    kw["picard"] = PicardConfig(**{"max_iters": 50, **kw.pop("picard", {})})
+    return ODEStepper(particles, bath, opt, scheme or ImplicitEuler(), **kw)
+
+
+def eta_particle(seed=0, Ns=64, is_boson=True, mass=2.0):
+    """A prepared massive LearnedParticle with the eta/scale channel live (supports_pins=True). It keeps
+    the default g_measure="number", so the outer draw density (_gn_inputs) is outer_log_prob
+    at power=1 -- the density the pin tests reference directly as `q`."""
+    torch.manual_seed(seed)
+    p = direct_particle(mass=mass, is_boson=is_boson, n_dist=5)
+    condition_s = torch.zeros(Ns, 0)
+    p.prepare(condition_s)
+    return p, condition_s
+
+
+def sharpen_rate(p, b):
+    """Shift every mixture component's rate channel by b -- a reachable distortion of the fit, used
+    to build a target the pin solve can actually hit. b > 0 sharpens (a colder spectrum)."""
+    gen = p.generator.generator
+    with torch.no_grad():
+        gp = p.net.generator_params
+        raw = gp.reshape(*gp.shape[:-1], gen.n_dist, gen.CHANNELS).clone()
+        raw[..., 1] += b
+        gp.copy_(raw.reshape(gp.shape))
+
+
+def run_pin_solve(s, condition_s, ys, targets):
+    """The production sequence minus the shape step: build the batch (which carries each species'
+    PinChannel), let the optimizer factorize and bind it, then run the pin solve."""
+    ws, qs, gs = [], [], []
+    for j, p in enumerate(s.particles):
+        w_j, g_j, q_j = s._gn_inputs(p, condition_s, ys[j])
+        ws.append(w_j)
+        qs.append(q_j)
+        gs.append(g_j.reshape(-1))
+    batch = s._pin_batch(condition_s, ys, targets, ws, qs, gs)
+    s.optimizer.step_batch(batch, apply=False)
+    s.pins.solve(condition_s, ys, qs)
+    return [item[4] for item in batch]
+
+
+def moments(p, condition_s, y, q, E):
+    g = p.fit_quantity(condition_s, y).reshape(-1).detach()
+    n = float((g / q).sum())
+    return n, float((E * g / q).sum()) / n, g

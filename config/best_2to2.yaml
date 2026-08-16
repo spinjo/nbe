@@ -64,7 +64,10 @@ pretrain:
  gate_val_tol: 3e-5       # the fit is bimodal, clean and blown basins separated by
                           # decades, so any cut in the gap classifies identically;
                           # gate_tol alone misses the blown one
- gate_retries: 5          # a bad seed needs more redraws than the shared default of 2
+ gate_retries: 10         # a bad seed needs more redraws than the shared default of 2, and 2->3
+                          # needs more than 2->2: at 5, regress_003 spent 4 of them on A_b23_s0 and
+                          # all 5 on A_b23_s1 (first draw val_loss 1e17, i.e. a blown basin), leaving
+                          # no margin before gate_strict marches on an unconverged fit
  reinit_on_retry: true    # each retry redraws the particle's weights + a fresh sub-seed
 
 particles:
