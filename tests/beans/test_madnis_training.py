@@ -11,7 +11,8 @@ from omegaconf import OmegaConf
 from beans import phasespace
 from beans.madnis import FlowTrainer, TrainStash
 
-from .conftest import MADNIS_CFG, direct_particle, madnis_bath
+from ..conftest import direct_particle
+from .conftest import MADNIS_CFG, madnis_bath
 
 TRAIN_CFG = dict(
     enabled=True,

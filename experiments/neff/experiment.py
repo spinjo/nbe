@@ -32,12 +32,13 @@ from experiments.neff.analytic import (
     neff_from_heating,
 )
 from experiments.neff.export import march_npz_arrays, write_march_npz
-from experiments.neff.plots import PROC_LABELS_BY_CLASS, plotter
-from experiments.utils import apply_species_spec, run_meta
+from experiments.neff.plots import PROC_LABELS_BY_CLASS, eval_plotter, train_plotter
+from experiments.provenance import apply_species_spec, run_meta
 
 
 class NeffNoMixingExperiment(MarchingExperiment):
-    _plotter = staticmethod(plotter)
+    _train_plotter = staticmethod(train_plotter)
+    _eval_plotter = staticmethod(eval_plotter)
     SPECIES_LABELS = ("nu_e", "nu_x")  # self.particles order; names the paper npz's rho_nu columns
 
     def init_physics_pre(self):
@@ -456,7 +457,7 @@ class NeffNoMixingExperiment(MarchingExperiment):
             neff_final=self.march_neff[-1] if self.march_neff else None,
             T_EM_ratio_final=self.march_T_EM_ratio[-1],
             # a stuck or degenerate march still writes the trajectory it committed; say so in the
-            # record, so a consumer need not infer it from the endpoint (paper/neff_iia_mass.py)
+            # record, so a consumer need not infer it from the endpoint (paper/neff_bsm.py)
             march_incomplete=bool(self.march_logx[-1] < float(ev.logx_max) - 1e-9),
         )
         meta.update(self._npz_meta_extra())
@@ -679,7 +680,6 @@ class NeffNoMixingExperiment(MarchingExperiment):
         return dict(
             y2f_snapshots=self._y2f_snapshots(),
             endpoint_spectra=self._endpoint_spectra(),
-            march_logx=self.march_logx,
             march_T_EM_ratio=self.march_T_EM_ratio,
             march_T_ref=self.march_T_ref,
             march_neff=self.march_neff,
@@ -794,15 +794,18 @@ class NeffIIAExperiment(NeffNoMixingExperiment):
             )
             for mod in (self.cfg.particles.modules[0], self.cfg.particles.modules[1]):
                 mod.condition_dim = self.condition_prior.dim
-            # A CONTINUOUS prior pins every control point with the prior AVERAGE and the error is
-            # quadratic in the prior width, so a narrow-prior smoke test will not show it either; the
-            # flux needs strata for the stronger reason that it is a ratio of y-integrals at fixed
-            # condition. Only a warning: an unstratified conditional arm is a legitimate probe.
-            if not self.condition_prior.stratified:
+            # A CONTINUOUS axis carries no control points, so the pins and the nu->EM flux can only
+            # constrain its PRIOR AVERAGE and the residual error is quadratic in the prior width --
+            # which a narrow-prior smoke test will not show either. Both now keep whatever DISCRETE
+            # axes the batch can afford (`stratum_columns`) rather than dropping the whole key, so
+            # this is a statement about the continuous axes ALONE. Only a warning: a march with a
+            # continuous axis is the shipped 2-D configuration, not a mistake.
+            continuous = [k for k, a in self.condition_prior.axes.items() if not a.support]
+            if continuous:
                 LOGGER.warning(
-                    "conditional march on a CONTINUOUS condition prior: the pin rows and the nu->EM "
-                    "flux both collapse to the prior average. Set model.bsm.mass_support (and "
-                    "r_support under the 2-D config) to put the rows on control points."
+                    f"conditional march with continuous condition axes {continuous}: the pin rows "
+                    "and the nu->EM flux resolve the discrete axes but carry a PRIOR AVERAGE over "
+                    "these, so the march's dependence on them is unconstrained to first order."
                 )
         # retarget the EM node the same way the parent retargets it to EMParticle
         e = self.cfg.electron_particle

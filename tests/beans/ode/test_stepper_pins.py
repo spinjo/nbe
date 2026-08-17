@@ -7,7 +7,7 @@ import torch
 from beans.mlp import MLP
 from beans.natgrad import GramEighSolver
 
-from ..conftest import direct_particle
+from ...conftest import direct_particle
 from .conftest import (
     ConstBath,
     ConstParticle,
@@ -138,7 +138,7 @@ def test_pin_both_pins_number_and_energy():
 
     The pair lands on two PLAIN IS sums, n = sum(t/q) and e = sum(E t/q), each unbiased: r_n =
     (n_t - n)/n_t and r_E = n/n_t - e/e_t. The intensive <E> is a basis label, not the estimand,
-    which is why a jackknife debias of ebar_t would have nothing to correct here."""
+    so no self-normalized ratio (with its O(1/B) bias) enters."""
     Ns = 64
     y = torch.linspace(0.05, 6.0, Ns)
     p0, condition_s = eta_particle(Ns=Ns)
@@ -250,9 +250,9 @@ def test_solve_motion_recorded_when_pin_off():
 
     s.run_step(0.0, 0.05)
     tel = s.tel
-    assert tel.current_species("pin_n") == [0.0] and tel.current_species("pin_E") == [0.0]
-    assert abs(tel.current_species("solve_mot_n")[0]) > 1e-6  # the shape solve did move n
-    assert abs(tel.current_species("solve_mot_E")[0]) > 1e-6
+    assert tel._sspec.get("pin_n") == [0.0] and tel._sspec.get("pin_E") == [0.0]
+    assert abs(tel._sspec.get("solve_mot_n")[0]) > 1e-6  # the shape solve did move n
+    assert abs(tel._sspec.get("solve_mot_E")[0]) > 1e-6
     assert s.pins.diag[0].pin_n == 0.0 and s.pins.diag[0].pin_E == 0.0
     assert s.pins.diag[0].skipped == 0.0
 
@@ -311,7 +311,7 @@ def test_noop_exit_runs_the_pin_channel():
 
     res = s.run_step(0.0, 0.05)
     assert res["flag"] == "noop" and res["converged"] and res["iters"] == 1
-    assert abs(s.tel.current_species("drift_n")[0]) > 1e-6  # transported, not dropped
+    assert abs(s.tel._sspec.get("drift_n")[0]) > 1e-6  # transported, not dropped
     assert abs(s.pins.diag[0].pin_n) > 1e-6 and s.pins.diag[0].skipped == 0.0
 
 

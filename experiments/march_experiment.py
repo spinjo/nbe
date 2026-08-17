@@ -16,21 +16,12 @@ from experiments.base_experiment import BaseExperiment
 from experiments.eval_utils import (
     collision_breakdown_features,
     record_feature,
-    setpoint_logxs,
     setpoint_vals,
     xdependence_point,
 )
-from experiments.utils import (
-    build_stepper,
-    committed_clock,
-    enforce_pretrain_gate,
-    log_step,
-    madnis_pretrain,
-    make_controller,
-    make_scheme,
-    report_floor_commits,
-    run_march,
-)
+from experiments.march import committed_clock, log_step, report_floor_commits, run_march
+from experiments.pretrain import enforce_pretrain_gate, madnis_pretrain
+from experiments.stepper_factory import build_stepper, make_controller, make_scheme
 
 
 class MarchingExperiment(BaseExperiment):
@@ -74,14 +65,26 @@ class MarchingExperiment(BaseExperiment):
             for particle in self.particles
         ]
         self.logx0, self.logx_max = self._clock_range()
-        self._init_condition_grids()
+        # eval / gate control-point grids (odd counts, so they contain the reference point); both
+        # collapse to condition0 without a condition axis
+        counts, gate_points = self._condition_counts()
+        even = [k for k in self.condition_prior.axes if int(counts[k]) % 2 == 0]
+        assert not even, f"eval control-point counts must be odd; even on axis {even}"
+        grid_kw = {"device": self.device, "dtype": self.dtype}
+        self.eval_conditions = self.condition_prior.eval_grid(counts, **grid_kw)
+        self.gate_conditions = self.condition_prior.gate_grid(counts, gate_points, **grid_kw)
         self.march_logx = []  # committed-step clock (held slots excluded)
         self.march_wall_s = 0.0
-        self.n_start = self.e_start = None  # x0 meter anchors, set by _measure_start after the gate
+        self.n_start = self.e_start = None  # x0 meter anchors, set by post_pretrain after the gate
         self.n_start_species, self.e_start_species = [], []
         # built here, not in _march(): the pretrain curves need somewhere to land when the march is
-        # empty. _build_stepper replaces it with the marching collector.
-        self.telemetry = self._make_telemetry()
+        # empty
+        self.telemetry = Telemetry(
+            len(self._marched()),
+            clock_label=self.CLOCK_LABEL,
+            log_clock=self.LOG_CLOCK,
+            batchsize=self.cfg.training.batchsize,
+        )
         self.eval_x, self.xdependence = [], []
 
     def _clock_range(self):
@@ -92,16 +95,6 @@ class MarchingExperiment(BaseExperiment):
         """(eval control points per axis, gate points on a continuous axis). Unconditional by
         default; a conditional experiment names its axes' counts."""
         return {}, None
-
-    def _init_condition_grids(self):
-        """Eval / gate control-point grids (odd counts, so they contain the reference point); both
-        collapse to condition0 without a condition axis."""
-        counts, gate_points = self._condition_counts()
-        even = [k for k in self.condition_prior.axes if int(counts[k]) % 2 == 0]
-        assert not even, f"eval control-point counts must be odd; even on axis {even}"
-        grid_kw = {"device": self.device, "dtype": self.dtype}
-        self.eval_conditions = self.condition_prior.eval_grid(counts, **grid_kw)
-        self.gate_conditions = self.condition_prior.gate_grid(counts, gate_points, **grid_kw)
 
     def _marched(self):
         """The species the stepper marches; also the pretrain and telemetry set."""
@@ -169,16 +162,13 @@ class MarchingExperiment(BaseExperiment):
                 particle.use_equilibrium_self_energy = True
 
     def post_pretrain(self):
-        """Between the gate and the first snapshot: the march's own regime, then the x0 references
-        its meters divide by."""
+        """Between the gate and the first snapshot: the march's own regime, then the conserved x0
+        references its meters divide by -- per configured species, and summed over the same set the
+        march reduces."""
         if self.PRETRAIN_SELF_ENERGY:
             for particle in self._marched():
                 particle.use_equilibrium_self_energy = False  # in-medium lagged occupation
-        self._measure_start()  # AFTER the flip: else n/n0 starts off 1.0
-
-    def _measure_start(self):
-        """The conserved x0 references: per configured species, and summed over the same set the
-        march reduces."""
+        # measured AFTER the flip: else n/n0 starts off 1.0
         self.n_start_species, self.e_start_species = [], []
         for particle in self.particles:
             particle.set_logx(self.logx0)
@@ -234,7 +224,6 @@ class MarchingExperiment(BaseExperiment):
         self._drive_march()
 
     def _build_stepper(self):
-        self.telemetry = self._make_telemetry()
         self.stepper = build_stepper(
             self.cfg,
             self._marched(),
@@ -248,14 +237,6 @@ class MarchingExperiment(BaseExperiment):
         )
         madnis_pretrain(
             self.stepper, self.bath, self.cfg, logx0=self.logx0, condition0=self.condition0
-        )
-
-    def _make_telemetry(self):
-        return Telemetry(
-            len(self._marched()),
-            clock_label=self.CLOCK_LABEL,
-            log_clock=self.LOG_CLOCK,
-            batchsize=self.cfg.training.batchsize,
         )
 
     def _drive_march(self):
@@ -282,9 +263,8 @@ class MarchingExperiment(BaseExperiment):
         for logx_new, dlogx, last, slot in march:
             extra = self._record_step(logx_new, dlogx, slot.held)
             self.telemetry.rec("dt", dlogx)
-            log_step(
-                LOGGER, self.telemetry, self._clock_str(logx_new), last, extra=extra or "", tol=tol
-            )
+            clock = f"{self.CLOCK}={logx_new:{self.CLOCK_FMT}}"
+            log_step(LOGGER, self.telemetry, clock, last, extra=extra or "", tol=tol)
             self.telemetry.end_step(self._clock_value(committed_clock(logx_new, dlogx, slot.held)))
             if slot.held:
                 held += 1
@@ -294,16 +274,9 @@ class MarchingExperiment(BaseExperiment):
         self.march_wall_s = time.time() - t0
         self._report_march(committed, held, floor_commits)
 
-    def _clock_str(self, value):
-        return f"{self.CLOCK}={value:{self.CLOCK_FMT}}"
-
     def _clock_value(self, logx):
         """The clock as reported: x = exp(logx), or logx itself on a linear clock."""
         return math.exp(logx) if self.LOG_CLOCK else logx
-
-    def _clock_report(self, logx, fmt=".3e"):
-        """`name=value` of the reported clock, for an evaluation-walk log line."""
-        return f"{'x' if self.LOG_CLOCK else self.CLOCK}={self._clock_value(logx):{fmt}}"
 
     def _record_start(self):
         """Hook: the x0 curve point, recorded before the first step. Default: nothing."""
@@ -373,12 +346,9 @@ class MarchingExperiment(BaseExperiment):
 
     # --- evaluation ---------------------------------------------------------------------------
 
-    def _has_trajectory(self):
-        return self.trajectory is not None and bool(self.trajectory.logxs)
-
     @torch.no_grad()
     def evaluate(self):
-        if not self._has_trajectory():
+        if not self.trajectory.logxs:
             LOGGER.info("No trajectory recorded (training disabled?); nothing to evaluate")
             return
         self._evaluate()
@@ -389,6 +359,8 @@ class MarchingExperiment(BaseExperiment):
         Ns, nsamples = self.cfg.training.batchsize, self.cfg.evaluation.nsamples
         feats = [{} for _ in self.particles]
         self.eval_x = []
+        # an eval-only rerun recorded no x0 anchors, so the meters that divide by them are skipped
+        anchored = len(self.n_start_species) == len(self.particles)
         LOGGER.info("Evaluation walk (clock; per-species n/n_eq, |C/H|):")
         for logx in self._eval_logxs():
             self.trajectory.restore_nearest(logx, self.condition0)
@@ -396,8 +368,8 @@ class MarchingExperiment(BaseExperiment):
                 xdependence_point(
                     particle,
                     self.val_grids[ip],
-                    n_start=self._start_ref(self.n_start_species, ip),
-                    e_start=self._start_ref(self.e_start_species, ip),
+                    n_start=self.n_start_species[ip] if anchored else None,
+                    e_start=self.e_start_species[ip] if anchored else None,
                 )
                 for ip, particle in enumerate(self.particles)
             ]
@@ -420,27 +392,24 @@ class MarchingExperiment(BaseExperiment):
                     f"p{ip}: n/n_eq={points[ip]['n_over_n_eq']:.3f} "
                     f"|C/H|={bd.net.abs().mean().item():.2e}"
                 )
-            LOGGER.info(f"  {self._clock_report(logx)}  " + "  ".join(parts))
+            clock = f"{'x' if self.LOG_CLOCK else self.CLOCK}={self._clock_value(logx):.3e}"
+            LOGGER.info(f"  {clock}  " + "  ".join(parts))
         self.xdependence = feats
 
-    @staticmethod
-    def _start_ref(refs, ip):
-        """The x0 anchor of species `ip`, or None when no march recorded one (eval-only rerun)."""
-        return refs[ip] if ip < len(refs) else None
-
     def _eval_logxs(self):
-        """The clocks the evaluation walk visits: evaluation.x_points, else every committed step."""
-        points = self.cfg.evaluation.x_points
-        return sorted(math.log(float(x)) for x in points) if points else list(self.trajectory.logxs)
+        """The clocks the evaluation walk visits: every committed step."""
+        return list(self.trajectory.logxs)
 
     @torch.no_grad()
     def _eval_setpoints(self):
         """Learned-vs-equilibrium distribution (+ Phi fits) at each setpoint, keyed by clock."""
-        if not self._has_trajectory():
+        if not self.trajectory.logxs:
             return {}
         z = validation_grid(self.cfg.evaluation.grid_size).to(self.device)
         out = {}
-        for logx in setpoint_logxs(self.cfg, self.trajectory):
+        logxs = self.trajectory.logxs
+        idx = torch.linspace(0, len(logxs) - 1, min(5, len(logxs))).round().long().tolist()
+        for logx in (logxs[i] for i in dict.fromkeys(idx)):
             self.trajectory.restore_nearest(logx, self.condition0)
             out[self._clock_value(logx)] = (
                 {ip: setpoint_vals(p, z) for ip, p in enumerate(self.particles)}
@@ -464,7 +433,7 @@ class MarchingExperiment(BaseExperiment):
             multi=self.SETPOINTS_MULTI,
         )
         plot_dict.update(self._training_plot_extra())
-        self._render_plots(plot_dict, "Creating training plots")
+        self._render_plots(self._train_plotter, plot_dict, "Creating training plots")
 
     def _training_plot_extra(self):
         return {}
@@ -474,7 +443,7 @@ class MarchingExperiment(BaseExperiment):
             eval_x=self.eval_x, xdependence=self.xdependence, multi=self.SETPOINTS_MULTI
         )
         plot_dict.update(self._plot_extra())
-        self._render_plots(plot_dict)
+        self._render_plots(self._eval_plotter, plot_dict)
 
     def _plot_extra(self):
         return {}

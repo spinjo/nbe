@@ -30,12 +30,6 @@ ZETA = math.pi**2 / 30.0
 ME = 0.51099895
 
 
-@pytest.fixture(autouse=True)
-def dtype64():
-    torch.set_default_dtype(torch.float64)
-    yield
-
-
 def _physical(T, y):
     """(H_eff/H, D_ab) at photon temperature T [MeV] and y = p/T, both per dlnx.
 

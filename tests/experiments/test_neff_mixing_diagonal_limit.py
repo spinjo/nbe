@@ -35,12 +35,6 @@ C_ALPHA = {1: GE2 + 2.0 * (1.0 + GE1), 2: GE2}  # nu_e is CC-enhanced, nu_mu is 
 DELTA = {1: 1.0, 2: 0.0}
 
 
-@pytest.fixture(autouse=True)
-def dtype64():
-    torch.set_default_dtype(torch.float64)
-    yield
-
-
 @pytest.fixture
 def bath_and_y():
     # degenerate diagonals = the flavour-blind limit; the closure's off-diagonals are then exactly

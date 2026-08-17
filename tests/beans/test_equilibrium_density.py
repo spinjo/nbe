@@ -4,7 +4,7 @@ from functools import partial
 import pytest
 import torch
 
-from .conftest import direct_particle
+from ..conftest import direct_particle
 
 _particle = partial(direct_particle, n_dist=5)
 

@@ -1,12 +1,13 @@
 """phi4 freeze-out experiment: pretrain equilibrium y^2*f at x0, then march in logx via ODEStepper."""
 
 from experiments.march_experiment import MarchingExperiment
-from experiments.phi4.plots import plotter
-from experiments.utils import apply_species_spec, git_sha
+from experiments.phi4.plots import eval_plotter, train_plotter
+from experiments.provenance import apply_species_spec, git_sha
 
 
 class Phi4SingleExperiment(MarchingExperiment):
-    _plotter = staticmethod(plotter)
+    _train_plotter = staticmethod(train_plotter)
+    _eval_plotter = staticmethod(eval_plotter)
     PRETRAIN_SELF_ENERGY = True
 
     def init_physics_pre(self):

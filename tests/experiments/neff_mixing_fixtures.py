@@ -2,8 +2,8 @@
 
 `build` is the V6 five-particle one, [e, nu_e, nu_mu, nu_tau, photon] at dofs 2/2/2; `build2` is the
 V8 two-state [e, nu_e, nu_x, photon] at dofs 2/4, where nu_x carries the mu and tau flavour slots.
-Used by the bath-wiring tests and by the diagonal-limit A/B against the no-mixing operator. Kept out
-of a conftest so the constants (NS, NDIAG, ME) can be imported by name.
+Used by the bath-wiring tests and by the diagonal-limit A/B against the no-mixing operator. Mixing-
+specific, so it stays out of the shared conftest.
 """
 
 import torch
@@ -11,9 +11,9 @@ import torch
 from beans.particle import EquilibriumParticle, LearnedParticle
 from experiments.neff import mixing as mx
 from experiments.neff.bath import NeffMixing
-from experiments.neff.particle import EMParticle
+from tests.experiments.conftest import ME, em_particle
 
-ME, T, NDIST, NS = 0.5110, 1.0, 6, 4
+T, NDIST, NS = 1.0, 6, 4
 NDIAG = len(mx.DIAG_COMPONENTS)
 GF, SIN2W = 1.1664e-11, 0.231
 
@@ -34,17 +34,7 @@ def build(
     """
     dofs = [2] * NDIAG if dofs is None else list(dofs)
     torch.manual_seed(seed)
-    electron = EMParticle(
-        mass=ME,
-        is_boson=False,
-        temperature=T,
-        dofs=4,
-        mass0=ME,
-        n_dist=12,
-        num_quad=16,
-        quadrature="hermgauss",
-        photon_dofs=2,
-    )
+    electron = em_particle(temperature=T, n_dist=12, num_quad=16, quadrature="hermgauss")
     photon = EquilibriumParticle(
         mass=0.0,
         is_boson=True,

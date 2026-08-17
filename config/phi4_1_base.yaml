@@ -48,6 +48,3 @@ particles:
 evaluation:
  grid_size: 1000          # deterministic y-grid for pretrain validation + setpoint plots
  nsamples: 500            # collision budget for the per-x |C/H| diagnostic in evaluate()
- x_points: null           # evaluate() walk x's; null -> the committed trajectory x's
- setpoints: null          # per-setpoint distribution-plot x's; null -> ~5 spanning the march
- setpoints_from_training: false  # use ALL committed x's instead (data-heavy)

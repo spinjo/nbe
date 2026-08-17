@@ -96,16 +96,6 @@ class Telemetry:
     def get_aux(self, name):
         return self.aux.get(name, [])
 
-    # the open, not-yet-committed slot
-    def current(self, name):
-        return self._sstep.get(name)
-
-    def current_species(self, name):
-        return self._sspec.get(name)
-
-    def current_picard(self, name):
-        return self._spic.get(name, [])
-
     # --- logging ------------------------------------------------------------------------------
 
     def step_line(self, clock_str, extra=""):

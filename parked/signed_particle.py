@@ -8,9 +8,12 @@ which is an approximation the literature bounds at |dNeff| <~ 1e-4, not an exact
 To bring the full approach back, this module is the representation half; the machinery half is
 listed in `experiments/neff/mixing_march.py`'s docstring (stepper sector path + bath hooks).
 
-The framework hooks this class needs are all still in `beans/particle.py` / `beans/ode/stepper.py`
-and are default-inert without it: `weight_quantity`, `limits_step`, `number_floor`, `energy_floor`,
-`in_energy_budget`.
+The five framework hooks this class overrides -- `weight_quantity`, `limits_step`, `number_floor`,
+`energy_floor`, `in_energy_budget` -- have been REMOVED from `beans/particle.py`; the stepper and
+`beans/bath.py` now inline their defaults. So have `GammaMixture._power_moment` /
+`_general_moment`, the explicit-component-table entry points this module feeds SIGNED weights,
+now folded back into `power_moment` / `general_moment`. All of it must be reinstated with this
+module; `beans/ode/stepper.py`'s `_fisher_weight` also has to regain its particle/y arguments.
 """
 
 import math

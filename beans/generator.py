@@ -135,30 +135,22 @@ class GammaMixture(Module):
     def sample(self, params: torch.Tensor, nsamples: int):
         return self._sample(*self._unpack_params(params), nsamples)
 
-    # the _-prefixed moments take EXPLICIT component tables, so parked/signed_particle can pass
-    # SIGNED weights (the moment is linear in them, and _unpack_params can never produce those)
-    @staticmethod
-    def _power_moment(power: float, weights: torch.Tensor, conc: torch.Tensor, rate: torch.Tensor):
+    def power_moment(self, params: torch.Tensor, power: float):
         # https://en.wikipedia.org/wiki/Gamma_distribution#Properties
-        moment = weights * rate**-power * (torch.lgamma(conc + power) - torch.lgamma(conc)).exp()
+        log_weights, conc, rate = self._unpack_params(params)
+        moment = (
+            log_weights.exp()
+            * rate**-power
+            * (torch.lgamma(conc + power) - torch.lgamma(conc)).exp()
+        )
         return moment.sum(dim=-1)
 
-    def power_moment(self, params: torch.Tensor, power: float):
-        log_weights, conc, rate = self._unpack_params(params)
-        return self._power_moment(power, log_weights.exp(), conc, rate)
-
-    def _general_moment(
-        self,
-        g_func: callable,
-        weights: torch.Tensor,
-        conc: torch.Tensor,
-        rate: torch.Tensor,
-        use_hermgauss=False,
-    ):
+    def general_moment(self, params: torch.Tensor, g_func: callable, use_hermgauss=False):
         """E[g] over the mixture by Gauss quadrature; use_hermgauss is a bool or a per-batch-row
         bool Tensor selecting the rule."""
-        shape = (*weights.shape, 1)  # broadcasts against (num_quad,) nodes
-        weights = weights.reshape(shape)
+        log_weights, conc, rate = self._unpack_params(params)
+        shape = (*log_weights.shape, 1)  # broadcasts against (num_quad,) nodes
+        weights = log_weights.exp().reshape(shape)
         conc = conc.reshape(shape)
         rate = rate.reshape(shape)
 
@@ -185,10 +177,6 @@ class GammaMixture(Module):
             )
             return torch.where(use_hermgauss.to(torch.bool), _quad(True), _quad(False))
         return _quad(bool(use_hermgauss))
-
-    def general_moment(self, params: torch.Tensor, g_func: callable, use_hermgauss=False):
-        log_weights, conc, rate = self._unpack_params(params)
-        return self._general_moment(g_func, log_weights.exp(), conc, rate, use_hermgauss)
 
 
 def z_to_unit(z: torch.Tensor, b: torch.Tensor):

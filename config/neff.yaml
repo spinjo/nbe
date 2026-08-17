@@ -103,9 +103,6 @@ evaluation:
                           # the grid is the num_masses x num_r product, r INCLUDING the bounds
  gate_points: null        # per-axis control points the PRETRAIN GATE walks (it loops in Python, so
                           # it cannot follow a 1000-point scan grid); null -> the eval grid
- x_points: null           # evaluate() walk x's; null -> the committed trajectory x's
  march_npz_dir: null      # dir (relative to base_dir) for the paper npz export of the march curves
                           # (x, T_EM/T0, N_eff, per-species rho_nu); null = skip
  march_npz_name: neff_evolution  # npz basename stem, no extension
- setpoints: null          # distribution/density-plot x's; null -> ~5 spanning the march
- setpoints_from_training: false  # use ALL committed x's instead (data-heavy)

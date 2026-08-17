@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import itertools
+import logging
 import math
+import os
+import sys
 from dataclasses import dataclass
 
 import torch
@@ -17,6 +21,49 @@ from beans.logger import LOGGER
 
 # unique per-flow prefix (two Flows sharing a prefix in one Context is a ValueError)
 _flow_counter = itertools.count()
+
+# --------------------------------------------------------------------------- teardown guard
+# madspace frees its process-global Context's CUDA tensors from a C++ STATIC DESTRUCTOR, i.e. after
+# the driver has already torn down, so every process that built a CUDA flow dies at interpreter
+# shutdown with `GPU error: driver shutting down` -> SIGABRT, exit 134, and a multi-GB core dump --
+# long after every output is on disk.  14 arms of regress.sh do this, ~2.5G each, and the dumps
+# filled gpu06's disk during regress_006 and killed 8 arms mid-march.  Leaving through os._exit skips
+# the static destructors (and the C-level atexit chain) entirely, so the abort never happens.
+#
+# Registered at IMPORT, armed only once a CUDA flow exists: atexit is LIFO, so the earliest
+# registration runs LAST and every handler registered after this module still fires normally.
+# Handlers registered EARLIER (logging's, at `import logging`) would be skipped, so the flushes they
+# would have done are done here explicitly.
+_guard_armed = False
+_exit_status = None  # None = nobody reported one, so the guard stays out of the way
+
+
+def set_exit_status(status):
+    """Hand the guard the status the interpreter was about to exit with, and let it fire.
+
+    Both halves matter.  `SystemExit` never reaches `sys.excepthook` and hydra raises it
+    (`sys.exit(1)`) for a failed job, so without this a crashed run would exit 0 and regress.sh would
+    grade it OK.  And the guard stays inert until someone calls this, so an entry point that does not
+    report -- pytest, a standalone paper script -- keeps today's loud exit 134 instead of a silent 0
+    that would swallow its own failures."""
+    global _exit_status
+    if status is None:
+        _exit_status = 0
+    elif isinstance(status, int):
+        _exit_status = status
+    else:  # a str/object code: the interpreter prints it, then exits 1
+        _exit_status = 1
+
+
+@atexit.register
+def _teardown_guard():
+    if not _guard_armed or _exit_status is None:
+        return
+    logging.shutdown()
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(Exception):  # a closed or broken stream must not block the exit
+            stream.flush()
+    os._exit(_exit_status)
 
 
 def _param_key(name):
@@ -281,6 +328,9 @@ class MadnisSampler:
             invert_spline=False,  # analytic RQS inverse: sampling is forward, score() inverse
         )
         flow.initialize_globals(ctx)
+        if torch.device(device).type == "cuda":
+            global _guard_armed  # initialize_globals is what makes the teardown abort inevitable
+            _guard_armed = True
         self.flow_fwd = FunctionModule(flow.forward_function(), context=ctx)
         self.flow_inv = FunctionModule(flow.inverse_function(), context=ctx)
         # seeded HERE, not in the reinit below, so a warm-started flow gets the same stream

@@ -6,10 +6,7 @@ hook stays silent without Patankar."""
 import pytest
 import torch
 
-from beans.natgrad import NaturalGradientOptimizer
-from beans.ode import ImplicitEuler, ODEStepper, PicardConfig
-
-from .conftest import ConstBath, ConstParticle, LinearBath
+from .conftest import ConstBath, ConstParticle, LinearBath, make_stepper
 
 
 class _RecordingBath:
@@ -32,14 +29,6 @@ class _PatankarLinearBath(LinearBath):
     def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1, for_training=True):
         st = super().get_collision_step_term(y, nsamples, ip=ip, accumulate=accumulate)
         return st._replace(kappa=-self.lam * torch.ones_like(y))
-
-
-def make_stepper(particles, bath, **over):
-    opt = NaturalGradientOptimizer(particles, step_control="line_search")
-    kw = dict(condition0=torch.zeros(1, 0), batchsize=8, nsamples=4)
-    kw.update(over)
-    kw["picard"] = PicardConfig(**{"max_iters": 50, **kw.pop("picard", {})})
-    return ODEStepper(particles, bath, opt, ImplicitEuler(), **kw)
 
 
 def _prep(particles, Ns=8):

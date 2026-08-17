@@ -86,10 +86,7 @@ class Bath:
         condition = self.particles[0].condition
         x = math.exp(self.particles[0].logx) * condition.new_ones(condition.shape[0]).view(-1, 1, 1)
         grav = 1 / (self.mP * x / self.mass0).clamp(min=self.tiny) ** 2
-        # a signed off-diagonal carries no energy: rho is the TRACE (in_energy_budget)
-        rho_total = sum(
-            p.get_energy_density().view(-1, 1, 1) for p in self.particles if p.in_energy_budget
-        )
+        rho_total = sum(p.get_energy_density().view(-1, 1, 1) for p in self.particles)
         return (8 * math.pi / 3 * grav * rho_total).clamp(min=self.tiny).sqrt()
 
     def _split_nsamples(self, nsamples):
@@ -134,7 +131,7 @@ class Bath:
     def commit_allocation(self):
         """Adopt the last committed step's per-process variances as the ones the split reads.
 
-        Called once per committed step (experiments/utils.py). A non-finite measurement is skipped
+        Called once per committed step (experiments/march.py). A non-finite measurement is skipped
         rather than left to crash the NEXT step's integerization."""
         for ip, pending in self._alloc_pending.items():
             var = pending.tolist()
@@ -144,10 +141,6 @@ class Bath:
 
     def _keys_by_process(self):
         return dict(zip(self.process_list, self.process_keys(), strict=True))
-
-    def _reduce_mc(self, delta):
-        """Per-outer-sample inner-MC mean and standard error of `delta` (Ns, n_local), all ranks."""
-        return self._reduce_mc_stats(*self._chunk_stats(delta))
 
     def _reduce_kappa(self, kappa_local):
         # equal local counts, so sum/world_size is the pooled mean; kappa carries no variance

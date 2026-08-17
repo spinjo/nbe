@@ -30,7 +30,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
-from matplotlib.ticker import LogLocator, MaxNLocator  # noqa: E402
+from matplotlib.ticker import LogLocator  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BASELINE_NAME = "best_baseline.npz"
@@ -71,20 +71,26 @@ TOP_YLIM = (1e-5, 1e1)
 # clear of the negative lobe, which the opaque patch would otherwise cover.
 LINEAR_YLIM = (-1.29, 1.15)
 LINEAR_YTICKS = (-2.0, 0.0, 2.0)  # only where the curve lives; the block below is the legend's
-BUDGET_NOTE_POS = (0.98, 0.96)  # axes coords; the corner both pages leave empty
+BUDGET_NOTE_POS = (0.98, 0.05)  # axes coords; the bottom-right corner both pages leave empty
+PROCESS_NOTE_POS = (0.03, 0.95)  # axes coords; the top-left corner, above the rising left flank
 # The ratio panels are cut to where the bulk of the points live, since the sign-change spikes would
 # otherwise compress everything else into a band a few pixels tall. Re-tune with --limits.
 RATIO_YLIM = (0.8, 1.2)
+RATIO_YTICKS = (0.9, 1.0, 1.1)  # explicit, so the guide rules below cannot drift off the labels
 DEV_YLIM = (3e-5, 5e0)  # the flow's deviations run a decade under the plain sampler's
 DEV_YTICKS = (1e-3, 1e-1)  # every decade labelled is unreadable in a panel this short
+# The labelled ticks of the two short panels, drawn as rules: a panel a few lines tall has no room
+# for a reader to walk a deviation back to its axis. Behind the data, like the sign-change rules.
+GUIDE_STYLE = dict(color="k", lw=0.5, ls="--", zorder=0)
 XLABEL = r"$y$"
 # R is defined on the panel that plots it, so the ratio panels below can just say R. The 10^3 keeps
-# the linear tick labels to one digit; the argument of C is dropped, since spelt out the label comes
-# out taller than the panel it belongs to.
+# the linear tick labels to one digit. The label says bare C; the process it stands for is named
+# once, in the top panel's top-left corner (PROCESS_NOTE), where a subscripted label would come out
+# taller than the panel it belongs to.
 R_SCALE = 1e3
-PROCESS = r"C_{\phi\phi \to \phi\phi}"
-LINEAR_YLABEL = rf"$R = 10^3 \, y^2 \, {PROCESS}[f]$"
-LOG_YLABEL = rf"$|R| = 10^3 \, y^2 \, |{PROCESS}[f]|$"
+PROCESS_NOTE = r"$\phi\phi \to \phi\phi$"
+LINEAR_YLABEL = r"$R = 10^3 \, y^2 \, C[f]$"
+LOG_YLABEL = r"$|R| = 10^3 \, y^2 \, |C[f]|$"
 YLABEL_X = -0.17  # shared x-offset of all three y-labels, in axes coordinates
 # Blue/orange stays separable under both deuteranopia and greyscale and neither competes with the
 # red reference; NBE's two sampling modes are one hue at two lightnesses so they read as a ladder --
@@ -304,7 +310,7 @@ def _budgets(best, mc):
     return [(c, float(c["meta"]["nsamples_drawn"])) for c in mc] + [(best, per_point)]
 
 
-def _legend(ax, analytic_handle, analytic_label, loc="lower left"):
+def _legend(ax, analytic_handle, analytic_label, loc="lower left", bbox_to_anchor=None):
     """Legend order = the true rate, then BEST, then NBE's ladder -- neither the plotting order nor
     matplotlib's default. The patch is white and translucent, so on page 1 the curve stays readable
     under the labels instead of the panel being stretched to make room beside it."""
@@ -314,6 +320,7 @@ def _legend(ax, analytic_handle, analytic_label, loc="lower left"):
         [analytic_handle] + [handles[i] for i in order],
         [analytic_label] + [labels[i] for i in order],
         loc=loc,
+        bbox_to_anchor=bbox_to_anchor,
         facecolor="white",
         edgecolor="none",
         framealpha=LEGEND_ALPHA,
@@ -387,28 +394,40 @@ def plot_collision(best, analytic, mc, file, log):
         ax.set_ylim(*(np.array(LINEAR_YLIM) * np.abs(dense_R).max()))
         ax.set_ylabel(LINEAR_YLABEL)
         ax.set_yticks(LINEAR_YTICKS)  # a locator would label the legend's empty block too
-    _legend(ax, line, analytic["label"], loc="lower left")
-    if best["budget_note"]:  # the budget the entries no longer carry, in the one empty corner
+    if log:
+        _legend(ax, line, analytic["label"], loc="lower left")
+    else:
+        # centred in the block below R = 0 that LINEAR_YLIM buys, rather than pinned to its bottom
+        zero = -LINEAR_YLIM[0] / (LINEAR_YLIM[1] - LINEAR_YLIM[0])
+        _legend(ax, line, analytic["label"], loc="center left", bbox_to_anchor=(0.0, 0.5 * zero))
+    ax.text(*PROCESS_NOTE_POS, PROCESS_NOTE, transform=ax.transAxes, ha="left", va="top")
+    if best["budget_note"]:  # the budget the entries no longer carry, in the empty bottom-right
         ax.text(
             *BUDGET_NOTE_POS,
             best["budget_note"],
             transform=ax.transAxes,
             ha="right",
-            va="top",
+            va="bottom",
         )
 
     # in ratio space the reference IS the true rate, so it keeps the red line rather than a rule
     ax_ratio.axhline(1.0, color=TRUE_STYLE["color"], lw=TRUE_STYLE["lw"], zorder=5)
     ax_ratio.set_ylim(*RATIO_YLIM)
     ax_ratio.set_ylabel(r"$R / R_\mathrm{true}$")
-    # prune both ends: at hspace=0 an edge tick label collides with the neighbouring panel's
-    ax_ratio.yaxis.set_major_locator(MaxNLocator(nbins=4, prune="both"))
+    # ticks are set rather than located: at hspace=0 an edge tick label collides with the
+    # neighbouring panel's, and these three sit clear of both edges
+    ax_ratio.set_yticks(RATIO_YTICKS)
+    for level in RATIO_YTICKS:
+        if level != 1.0:  # 1.0 is the red reference above, not a guide
+            ax_ratio.axhline(level, **GUIDE_STYLE)
 
     ax_logratio.set_yscale("log")
     ax_logratio.set_ylim(*DEV_YLIM)
     ax_logratio.set_xlabel(XLABEL)
     ax_logratio.set_ylabel(r"$|\Delta R| / R_\mathrm{true}$")
     ax_logratio.set_yticks(DEV_YTICKS)
+    for level in DEV_YTICKS:
+        ax_logratio.axhline(level, **GUIDE_STYLE)
 
     _save(fig, file)
 

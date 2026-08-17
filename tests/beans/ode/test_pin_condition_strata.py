@@ -13,7 +13,7 @@ from beans.mlp import MLP
 from beans.natgrad import GramEighSolver
 from beans.particle import LearnedParticle
 
-from ..conftest import GEN_KWARGS
+from ...conftest import GEN_KWARGS
 from .conftest import ConstBath, eta_particle, make_stepper, run_pin_solve
 
 

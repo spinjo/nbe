@@ -24,6 +24,7 @@ from beans.natgrad import (
     NaturalGradientOptimizer,
     TruncatedSVDSolver,
 )
+from experiments.provenance import git_sha
 
 # True to debug autograd issues (slow)
 torch.autograd.set_detect_anomaly(False)
@@ -65,8 +66,6 @@ class BaseExperiment:
 
     def __call__(self):
         try:
-            from experiments.utils import git_sha  # local: experiments.utils imports this module
-
             run_name = self._init()
             git_hash = git_sha()
             LOGGER.info(
@@ -378,23 +377,13 @@ class BaseExperiment:
                 group["lr"] = group.get("initial_lr", self.cfg.training.lr)
         if name is None:
             self.scheduler = None  # constant lr
-        elif name == "ReduceLROnPlateau":
-            self.scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-                self.optimizer,
-                mode="min",
-                factor=self.cfg.training.plateau_factor,
-                patience=self.cfg.training.plateau_patience,
-            )
         elif name == "CosineAnnealingLR":
             self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-                self.optimizer,
-                T_max=int(self.cfg.training.iterations * self.cfg.training.scheduler_scale),
-                eta_min=self.cfg.training.cosanneal_eta_min,
+                self.optimizer, T_max=self.cfg.training.iterations
             )
         else:
             raise ValueError(
-                f"training.scheduler {name!r} not implemented; "
-                f"expected null, 'ReduceLROnPlateau', or 'CosineAnnealingLR'"
+                f"training.scheduler {name!r} not implemented; expected null or 'CosineAnnealingLR'"
             )
         LOGGER.debug(f"Using learning rate scheduler {name}")
 
@@ -445,6 +434,11 @@ class BaseExperiment:
         self.training_start_time_corrected = time.time()  # reset at first iteration
         train_time, val_time = 0.0, 0.0
 
+        if self.cfg.training.iterations > 0:
+            # iteration 0: the untrained network, so the training curves start at the anchor every
+            # optimizer shares (val_step 0; deliberately outside the early-stopping bookkeeping)
+            self.validate()
+
         for step in (
             pbar := tqdm(
                 range(self.cfg.training.iterations),
@@ -466,8 +460,6 @@ class BaseExperiment:
             if step == 0 or (step + 1) % self.cfg.training.validate_interval == 0:
                 t0 = time.time()
                 val_loss = self.validate()
-                if isinstance(self.scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
-                    self.scheduler.step(val_loss)
                 val_time += time.time() - t0
                 improved = val_loss < smallest_val_loss * (1.0 - es_min_delta)
                 if val_loss < smallest_val_loss:  # always track the true best, and keep its state
@@ -553,14 +545,12 @@ class BaseExperiment:
             sum(losses).backward()
             params = self.optimizer.param_groups[0]["params"]
             grad_norm = torch.nn.utils.clip_grad_norm_(params, float("inf"))  # measure only
-            if self.cfg.training.clip_grad_norm is not None:
-                torch.nn.utils.clip_grad_norm_(params, self.cfg.training.clip_grad_norm)
             self.optimizer.step()
             self._host_step_state()
             # one stacked fetch for the whole diagnostics dict
             vals = torch.stack([*losses, grad_norm]).detach().tolist()
             info = {"loss": vals[:-1], "grad_norm": vals[-1]}
-        if isinstance(self.scheduler, torch.optim.lr_scheduler.CosineAnnealingLR):
+        if self.scheduler is not None:
             self.scheduler.step()
         return self._record(info, step)
 
@@ -592,7 +582,7 @@ class BaseExperiment:
         )
 
     def _record_validation(self, val_loss, val_mae):
-        """Commit one validation point and return the loss (early stopping / the scheduler read it).
+        """Commit one validation point and return the loss (early stopping reads it).
         The MAE is stored separately because a sum of squares cannot recover it."""
         self.val_loss.append(val_loss)
         self.val_mae.append(val_mae)
@@ -623,9 +613,6 @@ class BaseExperiment:
                 raise ValueError(f"Cannot load state from {state_path}") from err
             LOGGER.info(f"Loading state from {state_path}")
         return self._warm_state_cache
-
-    def _march_refs(self):
-        return {key: getattr(self, key, None) for key in self._MARCH_REF_ATTRS}
 
     def _load_warm_state(self):
         """Restore particles, march reference scalars and MadNIS flows; the trajectory only when
@@ -680,7 +667,7 @@ class BaseExperiment:
                 "madnis_flows": madnis_flows,
                 # converged state per committed step: a reload replays the march
                 "trajectory": (trajectory.state_dict() if save_trajectory else None),
-                "march_refs": self._march_refs(),
+                "march_refs": {k: getattr(self, k, None) for k in self._MARCH_REF_ATTRS},
             },
             state_path,
         )
@@ -695,16 +682,16 @@ class BaseExperiment:
     def evaluate(self):
         raise NotImplementedError()
 
-    def _render_plots(self, plot_dict, msg="Creating plots"):
-        """Shared plot scaffold: resolve the run's plot dir, log, and hand off to the experiment's
-        `_plotter` (each subclass sets `_plotter = staticmethod(<module>.plotter)`)."""
+    def _render_plots(self, plotter, plot_dict, msg="Creating plots"):
+        """Shared plot scaffold: resolve the run's plot dir, log, and hand off to the given plotter
+        (each subclass wires `_train_plotter` / `_eval_plotter` = staticmethod(<module>.*_plotter))."""
         # abscissa of every val curve: without it a curve recorded every validate_interval steps is
         # drawn at 1..L, i.e. compressed into the left edge of the shared axis
         plot_dict.setdefault("val_step", list(self.val_metrics.get("step", [])))
         plot_path = os.path.join(self.cfg.run_dir, f"plots_{self.cfg.run_idx}")
         os.makedirs(plot_path, exist_ok=True)
         LOGGER.info(f"{msg} in {plot_path}")
-        self._plotter(self.cfg, plot_path, plot_dict)
+        plotter(self.cfg, plot_path, plot_dict)
 
     def plot_training(self):
         raise NotImplementedError()
@@ -730,17 +717,16 @@ class BaseExperiment:
         "cap_active",
     )
 
-    def _extra_metric_keys(self):
-        """Experiment-specific metric curves beyond the optimizer diagnostics (detbal's val keys)."""
-        return ()
+    # experiment-specific metric curves beyond the optimizer diagnostics (detbal's val keys)
+    _EXTRA_METRIC_KEYS = ()
 
     def _init_metrics(self):
         """Empty per-metric curve dict: the natgrad optimizer's diagnostics in report order, plus
-        whatever `_extra_metric_keys` adds. gd mode records no solver diagnostics."""
+        whatever `_EXTRA_METRIC_KEYS` adds. gd mode records no solver diagnostics."""
         if self.cfg.training.mode == "natgrad":
             available = {"step_scale", *NaturalGradientOptimizer.DIAGNOSTIC_KEYS}
             keys = [k for k in self._METRIC_ORDER if k in available]
             keys += sorted(available - set(self._METRIC_ORDER))
         else:
             keys = []
-        return {k: [] for k in [*keys, *self._extra_metric_keys()]}
+        return {k: [] for k in [*keys, *self._EXTRA_METRIC_KEYS]}

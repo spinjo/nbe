@@ -22,16 +22,25 @@ from experiments.neff.bath import (
     NeutrinoFlavourAnnihilation,
     NeutrinoSelfInteraction,
 )
-from experiments.neff.particle import EMParticle
+from tests.experiments.conftest import DOFS_E, ME, em_particle
 
-ME = 0.5110
-MASS0 = 0.5110
-DOFS_E = 4
+MASS0 = ME  # the comoving reference mass; the fixed background sets it to the electron's
 
 
-@pytest.fixture(autouse=True)
-def _fp64():
-    torch.set_default_dtype(torch.float64)
+def _equi(mass, dofs, is_boson=False, **kwargs):
+    return EquilibriumParticle(
+        mass=mass, is_boson=is_boson, temperature=1.0, dofs=dofs, mass0=MASS0, n_dist=100, **kwargs
+    )
+
+
+def _nu_pair(prepare=False):
+    """The two massless neutrino species the nu-sector operators are built on, at a = 1."""
+    parts = torch.nn.ModuleList([_equi(0.0, 2), _equi(0.0, 4)])
+    for p in parts:
+        p.set_logx(math.log(MASS0))
+        if prepare:
+            p.prepare(torch.zeros(1, 0))
+    return parts
 
 
 # --- V1: exact entropy reference + moment cross-checks ------------------------------------------
@@ -82,9 +91,7 @@ def test_electron_moments_reference():
 
 def test_photon_energy_massless():
     # massless boson dofs=2: energy density = pi^2/15 T^4 (the analytic form used in the EM solve)
-    ph = EquilibriumParticle(
-        mass=0.0, is_boson=True, temperature=1.0, dofs=2, mass0=MASS0, n_dist=100
-    )
+    ph = _equi(0.0, 2, is_boson=True)
     condition0 = torch.zeros(1, 0)
     for logx, T in [(-1.0, 1.0), (2.0, 1.0)]:
         ph.set_logx(logx)
@@ -97,12 +104,8 @@ def test_amplitude_comoving_invariance():
     # |M|^2 is a physical (dimensionless) scalar, so the comoving amplitude (comoving momenta y=a*p_phys,
     # comoving couplings GF_com=GF/a^2, me_com=a*me) must be INDEPENDENT of the scale factor a for a fixed
     # physical configuration.
-    el = EquilibriumParticle(
-        mass=ME, is_boson=False, temperature=1.0, dofs=DOFS_E, mass0=MASS0, n_dist=100
-    )
-    nu = EquilibriumParticle(
-        mass=0.0, is_boson=False, temperature=1.0, dofs=6, mass0=MASS0, n_dist=100
-    )
+    el = _equi(ME, DOFS_E)
+    nu = _equi(0.0, 6)
     parts = torch.nn.ModuleList([el, nu])
     terms = [
         NeutrinoElectronScattering(
@@ -138,12 +141,8 @@ def test_annihilation_cc_split_by_flavour():
     # annihilates strictly harder than nu_x (delta=0) over on-shell phase space.
     parts = torch.nn.ModuleList(
         [
-            EquilibriumParticle(
-                mass=ME, is_boson=False, temperature=1.0, dofs=DOFS_E, mass0=MASS0, n_dist=100
-            ),
-            EquilibriumParticle(
-                mass=0.0, is_boson=False, temperature=1.0, dofs=6, mass0=MASS0, n_dist=100
-            ),
+            _equi(ME, DOFS_E),
+            _equi(0.0, 6),
         ]
     )
     parts[0].set_logx(math.log(MASS0))  # scale factor a = 1
@@ -186,17 +185,7 @@ def _boosted_massless_2to2(E, thetas, beta_x):
 
 def test_cross_scattering_amplitude_and_flavour_weight():
     # cross-flavour nu_e nu_x -> nu_e nu_x (B.10+B.11): |M|^2 >= 0 and strictly linear in flavour_weight.
-    parts = torch.nn.ModuleList(
-        [
-            EquilibriumParticle(
-                mass=0.0, is_boson=False, temperature=1.0, dofs=2, mass0=MASS0, n_dist=100
-            ),
-            EquilibriumParticle(
-                mass=0.0, is_boson=False, temperature=1.0, dofs=4, mass0=MASS0, n_dist=100
-            ),
-        ]
-    )
-    parts[0].set_logx(math.log(MASS0))  # a = 1
+    parts = _nu_pair()
     kw = dict(idxs_in=(0, 1), idxs_out=(0, 1), particles=parts, me=ME, GF=1e-3)
     cross1 = NeutrinoCrossScattering(flavour_weight=1.0, **kw)
     cross2 = NeutrinoCrossScattering(flavour_weight=2.0, **kw)
@@ -212,12 +201,8 @@ def test_escat_amplitude_sums_electron_and_positron_targets():
     # A(e^-) + A(e^+) with the L<->R swap on positrons -- NOT 2 A(e^-) (equal only for gL = gR).
     parts = torch.nn.ModuleList(
         [
-            EquilibriumParticle(
-                mass=ME, is_boson=False, temperature=1.0, dofs=DOFS_E, mass0=MASS0, n_dist=100
-            ),
-            EquilibriumParticle(
-                mass=0.0, is_boson=False, temperature=1.0, dofs=2, mass0=MASS0, n_dist=100
-            ),
+            _equi(ME, DOFS_E),
+            _equi(0.0, 2),
         ]
     )
     parts[0].set_logx(math.log(MASS0))  # a = 1: comoving couplings = physical
@@ -260,17 +245,7 @@ def test_escat_amplitude_sums_electron_and_positron_targets():
 def test_nunu_weight_table():
     # every nu-nu sector channel is 8 G_F^2 (a_s s^2 + a_u u^2); check the mode-summed weight table
     # (units 8 G_F^2, per observed leg) and that the u^2 term uses the (p1 p4)(p2 p3) pairing.
-    parts = torch.nn.ModuleList(
-        [
-            EquilibriumParticle(
-                mass=0.0, is_boson=False, temperature=1.0, dofs=2, mass0=MASS0, n_dist=100
-            ),
-            EquilibriumParticle(
-                mass=0.0, is_boson=False, temperature=1.0, dofs=4, mass0=MASS0, n_dist=100
-            ),
-        ]
-    )
-    parts[0].set_logx(math.log(MASS0))  # a = 1
+    parts = _nu_pair()
     kw = dict(particles=parts, me=ME, GF=1e-3)
     gf2 = (1e-3) ** 2
     terms = [
@@ -314,19 +289,7 @@ def test_nunu_weight_table():
 def test_fcann_detailed_balance_pointwise():
     # flavour-changing annihilation across the species split: at a COMMON temperature massless FD is
     # the same f for both species, so Lambda vanishes pointwise on energy-conserving kinematics.
-    parts = torch.nn.ModuleList(
-        [
-            EquilibriumParticle(
-                mass=0.0, is_boson=False, temperature=1.0, dofs=2, mass0=MASS0, n_dist=100
-            ),
-            EquilibriumParticle(
-                mass=0.0, is_boson=False, temperature=1.0, dofs=4, mass0=MASS0, n_dist=100
-            ),
-        ]
-    )
-    for pp in parts:
-        pp.set_logx(math.log(MASS0))
-        pp.prepare(torch.zeros(1, 0))
+    parts = _nu_pair(prepare=True)
     fcann = NeutrinoFlavourAnnihilation(
         idxs_in=(0, 0), idxs_out=(1, 1), particles=parts, me=ME, GF=1e-3, flavour_weight=2.0
     )
@@ -340,19 +303,7 @@ def test_cross_scattering_detailed_balance_pointwise():
     # At a COMMON temperature and an energy-conserving config, Fermi-Dirac gives f1 f2 (1-f3)(1-f4) =
     # f3 f4 (1-f1)(1-f2) exactly (E1+E2 = E3+E4), so the per-point net Lambda must vanish -- the
     # detailed-balance guard on the mirrored cross term's gain/loss bookkeeping (no MC).
-    parts = torch.nn.ModuleList(
-        [
-            EquilibriumParticle(
-                mass=0.0, is_boson=False, temperature=1.0, dofs=2, mass0=MASS0, n_dist=100
-            ),
-            EquilibriumParticle(
-                mass=0.0, is_boson=False, temperature=1.0, dofs=4, mass0=MASS0, n_dist=100
-            ),
-        ]
-    )
-    for pp in parts:
-        pp.set_logx(math.log(MASS0))
-        pp.prepare(torch.zeros(1, 0))
+    parts = _nu_pair(prepare=True)
     cross = NeutrinoCrossScattering(
         idxs_in=(0, 1), idxs_out=(0, 1), particles=parts, me=ME, GF=1e-3, flavour_weight=2.0
     )
@@ -367,35 +318,10 @@ GF = 1.1664e-11
 MP = 1.221e22
 
 
-def _make_em_particle(num_quad=64, qed_order=0):
-    em = EMParticle(
-        mass=ME,
-        is_boson=False,
-        temperature=1.0,
-        dofs=DOFS_E,
-        mass0=MASS0,
-        num_quad=num_quad,
-        n_dist=100,
-        photon_dofs=2,
-        qed_order=qed_order,
-    )
-    return em
-
-
 def _build_em_bath(num_quad=64, em_coupling=False):
     # EM species (electron) + photon bath particle (Hubble), no collisions (source-only machinery).
-    em = _make_em_particle(num_quad)
-    ph = EquilibriumParticle(
-        mass=0.0,
-        is_boson=True,
-        temperature=1.0,
-        dofs=2,
-        mass0=MASS0,
-        learn_temperature=True,
-        net=em.net,
-        num_quad=num_quad,
-        n_dist=100,
-    )
+    em = em_particle(num_quad=num_quad)
+    ph = _equi(0.0, 2, is_boson=True, learn_temperature=True, net=em.net, num_quad=num_quad)
     bath = NeffNoMixing(
         me=ME,
         GF=GF,
@@ -420,7 +346,7 @@ def test_em_quadrature_buffers_are_non_persistent_and_unshared():
     # run constants, so they stay out of state_dict(); persistent buffers are restored with an IN-PLACE
     # buf.copy_(), which on a shared quadrature-cache tensor would rewrite the rule for every later
     # caller in the process (ParameterTrajectory.restore_nearest runs on every march rollback).
-    em = _make_em_particle(num_quad=16)
+    em = em_particle(num_quad=16)
     assert not {"_em_nodes", "_em_weights"} & set(em.state_dict())
     em._em_nodes.zero_()  # what load_state_dict would do to a persistent buffer
     nodes, weights = get_nodes_weights(16, use_hermgauss=em._use_hermgauss)
@@ -432,7 +358,7 @@ def test_emparticle_fit_quantity_matches_reference():
     # the natgrad FIT quantity is rho_EM = rho_e(T) + rho_gamma(T); at T0=1 it must equal the library
     # electron moment (independent _get_equi_moments path) plus the analytic photon pi^2/15 T^4.
     nl = 128
-    em = _make_em_particle(nl)
+    em = em_particle(num_quad=nl)
     logx = -0.3
     _prepare([em], logx)
     m = math.exp(logx) / MASS0 * ME  # comoving electron mass at this logx
@@ -457,7 +383,7 @@ def _em_fit_value(em):
 def test_qed_order_zero_leaves_the_em_sector_untouched():
     # the default must be bit-for-bit the pre-QED code: every archived neff benchmark is no-QED.
     logx = -0.3
-    base, off = _make_em_particle(64), _make_em_particle(64, qed_order=0)
+    base, off = em_particle(num_quad=64), em_particle(num_quad=64, qed_order=0)
     _prepare([base, off], logx)
     assert _em_fit_value(off) == _em_fit_value(base)
     assert float(off.get_energy_density()) == float(base.get_energy_density())
@@ -469,7 +395,7 @@ def test_qed_fit_quantity_and_moments_agree(qed_order):
     # the fit quantity (_rho_em, vmap path) and the moment accessors (prepare -> _get_equi_moments)
     # are independent code paths; the correction must land in BOTH, exactly once each. At T0=1,
     # rho_EM = rho_e(+QED) + pi^2/15.
-    em = _make_em_particle(64, qed_order=qed_order)
+    em = em_particle(num_quad=64, qed_order=qed_order)
     _prepare([em], -0.3)
     ref = float(em.get_energy_density()) + math.pi**2 / 15.0
     assert _em_fit_value(em) == pytest.approx(ref, rel=1e-6)
@@ -479,7 +405,7 @@ def test_qed_fit_quantity_and_moments_agree(qed_order):
 def test_qed_preserves_moment_shapes(qed_order):
     # the stored moments are per-condition (B,); an (B,1) correction would silently broadcast them to
     # (B,B) and blow up get_hubble's rho_total (caught the hard way on a Run C march).
-    em = _make_em_particle(32, qed_order=qed_order)
+    em = em_particle(num_quad=32, qed_order=qed_order)
     for batch in (1, 8):
         em.set_logx(-0.3)
         em.prepare(torch.zeros(batch, 0))
@@ -495,8 +421,8 @@ def test_entropy_reference_tracks_the_qed_eos(qed_order, dneff):
     # Independent of the march: entropy bisection vs the natgrad energy solve, agreeing on dN_eff.
     el = make_electron(ME, MASS0, DOFS_E, num_quad=64)
     kw = dict(logx0=-8.0, me=ME, mass0=MASS0, dofs_e=DOFS_E, dofs_g=2, num_quad=64, electron=el)
-    assert _make_em_particle(64).qed_eos_reference() is None  # off -> pure ideal-gas root-find
-    qed = _make_em_particle(64, qed_order=qed_order).qed_eos_reference()
+    assert em_particle(num_quad=64).qed_eos_reference() is None  # off -> pure ideal-gas root-find
+    qed = em_particle(num_quad=64, qed_order=qed_order).qed_eos_reference()
     T_qed = em_temperature_entropy(4.0, **kw, qed=qed)
     got = -12.0 * (T_qed - T_EM_ASYMPTOTE) / T_EM_ASYMPTOTE
     assert got == pytest.approx(dneff, rel=1e-3)
@@ -507,7 +433,7 @@ def test_qed_lowers_the_em_energy_and_pressure(qed_order):
     # the O(e^2) correction is negative (it is what shifts N_eff up by ~0.01) and is a per-mille
     # effect on the EM sector at x ~ 1.
     logx = -0.3
-    off, on = _make_em_particle(64), _make_em_particle(64, qed_order=qed_order)
+    off, on = em_particle(num_quad=64), em_particle(num_quad=64, qed_order=qed_order)
     _prepare([off, on], logx)
     d_rho = float(on.get_energy_density()) - float(off.get_energy_density())
     d_P = float(on.get_pressure_density()) - float(off.get_pressure_density())
@@ -517,7 +443,7 @@ def test_qed_lowers_the_em_energy_and_pressure(qed_order):
 
 def test_emparticle_fit_quantity_monotone_and_differentiable():
     # a well-posed 1x1 GN needs drho_EM/d(logT param) > 0: rho_EM rises with the plasma temperature.
-    em = _make_em_particle(64)
+    em = em_particle(num_quad=64)
     _prepare([em], -0.3)
     theta = em.net.generator_params
     theta.requires_grad_(True)
@@ -572,9 +498,7 @@ def test_nu_flux_of_conservation_consistent():
     # the EM sink removes exactly the energy the neutrino fit absorbs: _nu_flux_of computes
     # drho_nu/dlogx = flux_E * rho_nu with flux_E = sum(E step/q)/sum(E g/q) from the SAME (E, step, q, g)
     # the neutrino fit consumes. Cross-check the cached value against a direct hand computation.
-    nu = EquilibriumParticle(
-        mass=0.0, is_boson=False, temperature=1.0, dofs=2, mass0=MASS0, n_dist=100, num_quad=64
-    )
+    nu = _equi(0.0, 2, num_quad=64)
     _prepare([nu], -0.5)
     em, ph, bath = _build_em_bath(em_coupling=True)
     bath.particles = torch.nn.ModuleList([em, nu, ph])  # give the bath a neutrino at ip=1 to read
@@ -598,9 +522,7 @@ def test_nu_flux_of_conservation_consistent():
 def test_committed_step_term_overrides_sink_flux():
     # the stepper hands back the scheme's committed term s_eff: Q follows it, while the live-iterate
     # value stays behind in _nu_flux_raw as the Q_raw - Q Picard-gap meter.
-    nu = EquilibriumParticle(
-        mass=0.0, is_boson=False, temperature=1.0, dofs=2, mass0=MASS0, n_dist=100, num_quad=64
-    )
+    nu = _equi(0.0, 2, num_quad=64)
     em, ph, bath = _build_em_bath(em_coupling=True)
     bath.particles = torch.nn.ModuleList([em, nu, ph])
     bath._nu_ips = [1]
@@ -626,18 +548,10 @@ def test_processes_mode_ladder():
     # scattering, "all" adds annihilation.
     parts = torch.nn.ModuleList(
         [
-            EquilibriumParticle(
-                mass=ME, is_boson=False, temperature=1.0, dofs=4, mass0=MASS0, n_dist=100
-            ),
-            EquilibriumParticle(
-                mass=0.0, is_boson=False, temperature=1.0, dofs=2, mass0=MASS0, n_dist=100
-            ),
-            EquilibriumParticle(
-                mass=0.0, is_boson=False, temperature=1.0, dofs=4, mass0=MASS0, n_dist=100
-            ),
-            EquilibriumParticle(
-                mass=0.0, is_boson=True, temperature=1.0, dofs=2, mass0=MASS0, n_dist=100
-            ),
+            _equi(ME, DOFS_E),
+            _equi(0.0, 2),
+            _equi(0.0, 4),
+            _equi(0.0, 2, is_boson=True),
         ]
     )
     expected = {
@@ -673,7 +587,7 @@ def test_em_particle_partner_draw_is_physical():
     # collision-partner surface must expose the real electron FD draw with its matching density
     # (bath.sample_phase_space integrates the free incoming electron leg through it).
     torch.manual_seed(0)
-    em = _make_em_particle()
+    em = em_particle()
     em.set_logx(0.0)
     em.prepare(torch.zeros(8, 0))
     y_dummy, lp_dummy = em.sample(16)
@@ -689,9 +603,7 @@ def test_em_particle_partner_draw_is_physical():
 def test_equilibrium_partner_draw_matches_sample():
     # default contract: for a physical particle the partner surface IS sample()/get_log_prob.
     torch.manual_seed(0)
-    p = EquilibriumParticle(
-        mass=ME, is_boson=False, temperature=1.0, dofs=4, mass0=MASS0, num_quad=64, n_dist=100
-    )
+    p = _equi(ME, DOFS_E, num_quad=64)
     p.set_logx(0.0)
     p.prepare(torch.zeros(4, 0))
     torch.manual_seed(123)

@@ -7,15 +7,10 @@ approximations the literature bounds but does not eliminate -- adiabatic elimina
 (Bennett et al. 2012.02726, |dNeff| <~ 1e-4). Only the v5 sector makes NEITHER, so it stays the
 reference the closure is eventually measured against.
 
-WHAT IS STILL LIVE (so most of the full approach costs nothing to resurrect):
-  * `beans/signed_particle.py` -- SignedLearnedParticle + the signed dictionary/moment machinery
-  * `beans/ode/schemes.py` -- the matrix-kappa branch in `_relax_apply` / `_relax_solve`, the
-    `l_stable` flags and CrankNicolson's matrix refusal (tests/beans/ode/test_matrix_patankar.py)
-  * `beans/particle.py` -- `weight_quantity`, `limits_step`, `number_floor`, `energy_floor`,
-    `in_energy_budget`, all default-inert, with their `getattr` fallbacks still in the stepper
+WHAT IS STILL LIVE (so part of the full approach costs nothing to resurrect):
+  * `parked/signed_particle.py` -- SignedLearnedParticle + the signed dictionary/moment machinery
   * `experiments/neff/mixing.py` -- the whole flavour algebra and all four process kernels
   * `experiments/neff/experiment.py` -- the `post_pretrain` hook
-  * `scripts/mixing_dictionary_driver.py` -- the T2g frozen-dictionary adequacy driver
 
 WHAT MUST BE REINSTATED (removed in the V6 cleanup; the authoritative copies are in git, on the
 uncommitted tree at 024ceae, and the design is NEFF_MIXING_PLAN.md §4.5 / §5 / §0.1-A1,A5,A8):
@@ -38,8 +33,13 @@ uncommitted tree at 024ceae, and the design is NEFF_MIXING_PLAN.md §4.5 / §5 /
      `self.sector_ips` plumbing -- marched-and-trajectory lists, the `in_energy_budget` guards on
      the N_eff sums, and `stamp_g_measure` over the sector members.
   5. `experiments/march_experiment.py`: the `_measured_extra()` hook (species outside
-     `self.particles` that count toward the summed n/e meters), summed into `_measure_start`'s
+     `self.particles` that count toward the summed n/e meters), summed into `post_pretrain`'s
      n_start/e_start and `_march_moments`' n/e/n_eq.
+  6. `beans/ode/schemes.py`: the matrix-kappa branch, now inlined to its scalar form in `_assemble`
+     -- re-split it into `_relax_apply` / `_relax_solve` / `_relax_noise`, restore the `l_stable`
+     flags and CrankNicolson's matrix refusal (tests/beans/ode/test_matrix_patankar.py).
+  7. `beans/particle.py`: the five hooks `parked/signed_particle.py` overrides, and their explicit
+     component-table moment entry points in `beans/generator.py`; see that module's docstring.
 
 The classes here are the v5 code verbatim, rebased on the current `mixing.py` names; they import
 cleanly but only RUN once (1)-(3) are back.
@@ -229,7 +229,7 @@ class NeffMixingSectorMixin:
 
         if accumulate == 1:
             net_ch, kappa_ch = chunk()
-            c_over_h, std = self._reduce_mc(net_ch)
+            c_over_h, std = self._reduce_mc_stats(*self._chunk_stats(net_ch))
             kappa_over_h = kappa_ch.mean(dim=-1)
         else:
             stats, kappas = None, []

@@ -11,7 +11,7 @@ from beans.pretrain import (
     validation_grid,
 )
 
-from .conftest import direct_particle
+from ..conftest import direct_particle
 
 _particle = partial(direct_particle, num_quad=16)
 

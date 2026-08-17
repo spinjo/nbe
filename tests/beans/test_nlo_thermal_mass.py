@@ -4,7 +4,7 @@ import torch
 
 from experiments.phi4.bath import _lagged_self_energy_eta
 
-from .conftest import direct_particle
+from ..conftest import direct_particle
 
 
 def test_lagged_eta_fallback_then_learned():

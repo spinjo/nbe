@@ -405,8 +405,8 @@ def test_equilibrium_massless_boson_kweights_unchanged(mu):
 
 
 def test_energy_tilt_envelope_at_power1_matches_the_closed_form():
-    # prepare() keeps a hand-written norm_env at p=1; _energy_tilt_terms(power=1) is the same number,
-    # so the shared helper can serve both powers.
+    # the p=1 envelope normalizer collapses to m + (T/k)*(2 - sigma/2); prepare() builds it through
+    # the shared _energy_tilt_terms instead, which must reproduce that closed form exactly.
     p = _equi(0.5, True, chem_pot=0.0, g_measure="number")
     full_mass = p.mass.unsqueeze(-1)
     temperature = p.get_temperature().unsqueeze(-1)

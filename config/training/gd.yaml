@@ -14,7 +14,6 @@ weight_decay: 0
 validate_interval: 1000
 es_patience: 100000000
 es_min_delta: 0.0
-clip_grad_norm: null
 
 # x-march outer-draw / preconditioner knobs; semantics in training/natgrad.yaml
 pin_number: true
@@ -22,12 +21,11 @@ pin_energy: true
 pin_iters: 6
 pin_tol: 1e-8
 pin_cfl: 1.0
+pin_affordable_strata: true  # false = the pre-fix behaviour (key the pin strata on the FULL
+                             # condition row); see beans/natgrad/pins.py. A scan37 A/B lever --
+                             # DELETE once that scan lands
 pin_rcond: 1e-6
 stratified: false
 g_measure: number
 
 scheduler: CosineAnnealingLR
-scheduler_scale: 1.0
-cosanneal_eta_min: 0
-plateau_factor: 0.5
-plateau_patience: 5

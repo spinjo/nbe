@@ -42,12 +42,6 @@ def _dlogx_min():
 DLOGX_MIN = _dlogx_min()
 
 
-@pytest.fixture(autouse=True)
-def dtype64():
-    torch.set_default_dtype(torch.float64)
-    yield
-
-
 def _vacuum_h(y, a=1.0, matter=0.0, rho_nu=None):
     """H_eff at scale factor `a` (already Hubble-free: only RATIOS are used here)."""
     c = mx.Couplings(GF=1.1664e-11)

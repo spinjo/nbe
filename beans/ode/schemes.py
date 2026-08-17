@@ -8,9 +8,7 @@ missing history self-starts one rung lower.
 
 Semi-implicit (Patankar): given `kappa` (relaxation rate -d(s)/d(g) >= 0) and `g_live`, the target
 becomes [history + coef*(s_live + kappa*g_live)] / (1 + coef*kappa), the same fixed point as the
-plain scheme. A COUPLED SECTOR passes kappa as a (Ns, m, m) relaxation MATRIX over its m stacked
-species (g is then (Ns, m)) and the division becomes one batched linear solve; only the L-stable
-schemes carry that branch.
+plain scheme.
 
 `err_std` is the target's own MC fluctuation, i.e. after the Patankar denominator. Every gate that
 compares a residual against g_target -- the accuracy norm, the chi2 accept, the fres signal -- uses it.
@@ -50,31 +48,6 @@ class SchemeTarget:
     err_std: torch.Tensor
 
 
-def _relax_apply(kappa, g):
-    # kappa*g for a scalar rate (Ns,), K @ g for a coupled sector's relaxation MATRIX (Ns, m, m)
-    if kappa.ndim < 3:
-        return kappa * g
-    return (kappa @ g.unsqueeze(-1)).squeeze(-1)
-
-
-def _relax_solve(kappa, rhs, coef):
-    # (1 + coef*kappa)^-1 rhs; K's field of values has Re >= 0, so 1 + coef*K is uniformly invertible
-    if kappa.ndim < 3:
-        return rhs / (1.0 + coef * kappa)
-    eye = torch.eye(kappa.shape[-1], dtype=kappa.dtype, device=kappa.device)
-    return torch.linalg.solve(eye + coef * kappa, rhs.unsqueeze(-1)).squeeze(-1)
-
-
-def _relax_noise(kappa, std, coef):
-    # A std is a norm, not a signed vector: with A = (1 + coef*K)^-1 the target's variance is
-    # (A**2) @ std**2, where _relax_solve would hand back NEGATIVE entries for a rotating K.
-    if kappa.ndim < 3:
-        return std / (1.0 + coef * kappa)
-    eye = torch.eye(kappa.shape[-1], dtype=kappa.dtype, device=kappa.device)
-    a = torch.linalg.inv(eye + coef * kappa)
-    return ((a**2) @ (std**2).unsqueeze(-1)).squeeze(-1).sqrt()
-
-
 def _assemble(inp, history, coef, predictor=None):
     """g_target = history + coef*s_live, rearranged if the Patankar inputs are armed. Only the live
     collision term is noisy, so the target's plain noise scale is coef*live.std."""
@@ -82,9 +55,9 @@ def _assemble(inp, history, coef, predictor=None):
     if inp.kappa is None or inp.g_live is None:
         g_target, err_std = history + coef * inp.live.step_term, std
     else:
-        rhs = history + coef * (inp.live.step_term + _relax_apply(inp.kappa, inp.g_live))
-        g_target = _relax_solve(inp.kappa, rhs, coef)
-        err_std = _relax_noise(inp.kappa, std, coef)
+        denom = 1.0 + coef * inp.kappa
+        g_target = (history + coef * (inp.live.step_term + inp.kappa * inp.g_live)) / denom
+        err_std = std / denom
     return SchemeTarget(g_target, None if predictor is None else g_target - predictor, err_std)
 
 
@@ -117,9 +90,6 @@ def _crank_nicolson_terms(inp):
 
 
 class IntegratorScheme:
-    # L-stable: |R(z)| -> 0 as Re(z) -> -inf, AND |R(i w)| < 1 on the imaginary axis. A coupled
-    # sector whose relaxation matrix ROTATES needs this -- see CrankNicolson's docstring.
-    l_stable = True
     n_prev_solutions = 0  # committed snapshots (g_{n-1}, g_{n-2}, ...) the scheme consumes
     # whether build() returns a non-None err (enables pi) ONCE the history rungs are filled: the
     # self-start rungs return None, and run_step skips the accuracy gate for those opening steps
@@ -145,14 +115,8 @@ class CrankNicolson(IntegratorScheme):
     differentiation formula applied at the OLD node, so no old-time collision evaluation is needed.
     Order 2, A(79deg)-stable with damping -> 0 at stiff infinity. Zero-stable only for step ratios
     <= 1.5, which PI's rho_grow must respect. Self-starts one rung per missing snapshot: implicit
-    Euler, then BDF2.
+    Euler, then BDF2."""
 
-    NOT L-stable: the trapezoidal amplification is |R(i w)| = 1, so a purely rotational mode is
-    neither resolved nor damped -- it rings at the aliased frequency and every MC kick into it
-    accumulates as a random walk. Fine for the scalar (real, decaying) kappa, disqualifying for a
-    coupled sector's rotating K."""
-
-    l_stable = False
     n_prev_solutions = 2
     has_embedded_error = True
 
@@ -161,11 +125,6 @@ class CrankNicolson(IntegratorScheme):
             return _assemble(inp, inp.g_minus, inp.dlogx)
         if inp.g_prev2 is None or inp.dlogx_prev2 is None:
             return _assemble(inp, *_bdf2_terms(inp))
-        assert inp.kappa is None or inp.kappa.ndim < 3, (
-            "CrankNicolson has no matrix-relaxation branch: |R(i w)| = 1 leaves a rotating "
-            "sector's committed states ringing undamped, so a coupled sector pins the scheme "
-            "to the L-stable BDF2"
-        )
         return _assemble(inp, *_crank_nicolson_terms(inp))
 
 

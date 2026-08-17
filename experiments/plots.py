@@ -2,7 +2,15 @@
 
 import numpy as np
 
-from experiments.utils import stepping_refs
+from experiments.march import stepping_refs
+
+
+def save_page(fig, file):
+    """Write `fig` as one page of the open PdfPages `file` and close it."""
+    import matplotlib.pyplot as plt
+
+    fig.savefig(file, format="pdf", bbox_inches="tight")
+    plt.close(fig)
 
 
 def plot_pretraining(plot_path, plot_dict, metric_label="Pretrain loss"):
@@ -20,7 +28,7 @@ def plot_pretraining(plot_path, plot_dict, metric_label="Pretrain loss"):
             rightlabel="Learning rate",
             logy=True,
         )
-        for key, vals in plot_dict.get("train_metrics", {}).items():
+        for key, vals in plot_dict["train_metrics"].items():
             if len(vals):
                 plot_training_metric(file=file, metrics=[vals], metric_label=key, labels=[key])
 
@@ -38,11 +46,10 @@ def plot_stepping(cfg, plot_path, plot_dict, extra_pages=None):
 
 
 def plot_common(cfg, plot_path, plot_dict, *, metric_label="Pretrain loss", extra_pages=None):
-    """The two files every marching experiment renders the same way, guarded on their data."""
-    if cfg.train and plot_dict.get("train_loss"):
+    """The two training files every marching experiment renders the same way."""
+    if plot_dict["train_loss"]:
         plot_pretraining(plot_path, plot_dict, metric_label)
-    if plot_dict.get("telemetry") is not None:
-        plot_stepping(cfg, plot_path, plot_dict, extra_pages=extra_pages)
+    plot_stepping(cfg, plot_path, plot_dict, extra_pages=extra_pages)
 
 
 def plot_training_metric(
@@ -93,5 +100,4 @@ def plot_training_metric(
     ax.set_xlabel("Number of iterations")
     if ax.get_legend_handles_labels()[1]:  # a label-less call would warn "No artists with labels"
         ax.legend(frameon=False, loc="upper right")
-    fig.savefig(file, format="pdf", bbox_inches="tight")
-    plt.close(fig)
+    save_page(fig, file)

@@ -18,8 +18,8 @@ from beans.ode import (
     ImplicitEuler,
     PIController,
 )
-from experiments import utils
-from experiments.utils import make_controller, make_scheme
+from experiments import stepper_factory
+from experiments.stepper_factory import make_controller, make_scheme
 
 CONFIG_DIR = str(Path(__file__).resolve().parents[3] / "config")
 
@@ -87,8 +87,10 @@ def test_build_stepper_wires_every_pin_knob():
         captured.update(kwargs)
 
     optimizer = NaturalGradientOptimizer.__new__(NaturalGradientOptimizer)  # isinstance gate only
-    with mock.patch.object(utils, "ODEStepper", _stub):
-        utils.build_stepper(cfg, [], None, optimizer, None, condition0=None, telemetry=None)
+    with mock.patch.object(stepper_factory, "ODEStepper", _stub):
+        stepper_factory.build_stepper(
+            cfg, [], None, optimizer, None, condition0=None, telemetry=None
+        )
 
     pins = captured["pins"]
     # on_exit is the one pin knob under picard: it is Picard-EXIT policy, not a solve knob

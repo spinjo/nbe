@@ -346,17 +346,6 @@ def _flux_pages(pg):
             f"fitted {phys}-flux estimate (rate); + / − branches on a log axis",
             pg.scalar(f"rate_{c}", ylabel=f"rate_{c}", signed=True),
         )
-        # NOT the flux estimator's bias, and not the same ratio in the two channels: see the writer
-        # (ODEStepper._record_step_telemetry). Both are relative (divided by |a_full|).
-        jack_of = {
-            "n": r"the step's number ratio $\sum t/\sum g^-$",
-            "E": "the target-weighted mean energy per particle",
-        }[c]
-        pg.page(
-            "Flux",
-            f"relative jackknife O(1/B) ratio bias of {jack_of}",
-            pg.scalar(f"jack_{c}", ylabel=f"jack_{c}", signed=True),
-        )
 
 
 def _time_pages(pg, refs):

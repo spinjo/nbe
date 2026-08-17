@@ -10,25 +10,6 @@ import torch
 from experiments.mathutils import least_squares_linear_fit, trapezoidal_weights
 
 
-def setpoint_logxs(cfg, trajectory):
-    # logx's for the per-setpoint plots: all committed, an explicit list (in x), or a default handful
-    logxs = trajectory.logxs
-    if not logxs:
-        return []
-    ev = cfg.evaluation
-    if ev.setpoints_from_training:
-        sel = list(logxs)
-    elif ev.setpoints:
-        sel = sorted(math.log(float(s)) for s in ev.setpoints)
-    else:
-        idx = torch.linspace(0, len(logxs) - 1, min(5, len(logxs))).round().long().tolist()
-        sel = [logxs[i] for i in dict.fromkeys(idx)]
-    if len(sel) > 12:  # cap pages over a long adaptive march
-        idx = torch.linspace(0, len(sel) - 1, 12).round().long().tolist()
-        sel = [sel[i] for i in dict.fromkeys(idx)]
-    return sel
-
-
 def record_feature(feats, name, value, std=None):
     # append one x-point; std=None -> a deterministic line, a std -> errorbars
     f = feats.setdefault(name, {"mean": []})
@@ -111,13 +92,25 @@ def phi_fit(f_learned, energy, temperature, sign):
     }
 
 
+def learned_vals(particle, y):
+    """Learned f, y^2 f and sampling density on a momentum grid at the particle's current x (B=1).
+
+    Returns (f, vals): the plot arrays are on the host, f stays on the device for the callers that
+    go on to fit Phi(E) to it."""
+    yb = y.unsqueeze(0)
+    f_learned = particle.get_f(yb).squeeze(0)
+    return f_learned, {
+        "f_learned": f_learned.detach().cpu(),
+        "y2f_learned": (y**2 * f_learned).detach().cpu(),
+        "prob_learned": particle.get_log_prob(yb).exp().squeeze(0).detach().cpu(),
+    }
+
+
 def setpoint_vals(particle, z, *, exact_eta=True):
     """Learned-vs-equilibrium distribution + Phi fits at the particle's current x; expects B=1, z = y/T."""
     T = particle.temperature
     y = z * T
-    yb = y.unsqueeze(0)
-    f_learned = particle.get_f(yb).squeeze(0)
-    prob_learned = particle.get_log_prob(yb).exp().squeeze(0)
+    f_learned, vals = learned_vals(particle, y)
     f_true = particle._equilibrium_f(y)
     prob_true = particle.equilibrium_density(y, exact_eta=exact_eta)
     energy = particle.get_energy(y)
@@ -131,14 +124,11 @@ def setpoint_vals(particle, z, *, exact_eta=True):
     else:
         weights = conc = rate = z.new_zeros(0)
         n_dist = 0
-    sign = particle.sign
     return {
+        **vals,
         "z": z.detach().cpu(),
-        "f_learned": f_learned.detach().cpu(),
         "f_true": f_true.detach().cpu(),
-        "prob_learned": prob_learned.detach().cpu(),
         "prob_true": prob_true.detach().cpu(),
-        "y2f_learned": (y**2 * f_learned).detach().cpu(),
         "y2f_true": (y**2 * f_true).detach().cpu(),
         "weights": weights.detach().cpu(),
         "conc": conc.detach().cpu(),
@@ -148,7 +138,7 @@ def setpoint_vals(particle, z, *, exact_eta=True):
         "mass": particle.get_mass().mean().item(),
         "m_over_T": particle.get_mass().mean().item() / T,
         "is_boson": bool(particle.is_boson),
-        "phi_fit": phi_fit(f_learned, energy, T, sign),
+        "phi_fit": phi_fit(f_learned, energy, T, particle.sign),
     }
 
 

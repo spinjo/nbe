@@ -4,8 +4,8 @@ import torch
 from omegaconf import OmegaConf
 
 from beans.ode import ParameterTrajectory
-from beans.particle import LearnedParticle
 from experiments.base_experiment import BaseExperiment
+from tests.conftest import direct_particle
 
 
 class _Experiment(BaseExperiment):
@@ -26,24 +26,11 @@ def _cfg(run_dir, **kw):
     return OmegaConf.create(base)
 
 
-def _particle():
-    return LearnedParticle(
-        condition_dim=0,
-        mass=0.0,
-        is_boson=True,
-        temperature=1.0,
-        dofs=1,
-        generator_kwargs=dict(
-            n_dist=5, conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32
-        ),
-    )
-
-
 def _built(cfg, warm_start):
     """A BaseExperiment carrying just what _save_state / _load_warm_state touch."""
     exp = _Experiment(cfg)
     exp.warm_start = warm_start
-    exp.particles = torch.nn.ModuleList([_particle()])
+    exp.particles = torch.nn.ModuleList([direct_particle(n_dist=5)])
     exp.optimizer = torch.optim.SGD(exp.particles.parameters(), lr=0.1)
     exp.scheduler = None
     exp.trajectory = ParameterTrajectory(exp.particles, particles=list(exp.particles))
@@ -63,7 +50,6 @@ def _trained(cfg, logxs=(0.0, 1.0, 2.0)):
 
 
 def test_trajectory_and_refs_survive_a_warm_start(tmp_path):
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     (tmp_path / "states").mkdir()
     cfg = _cfg(tmp_path)
@@ -99,7 +85,6 @@ def test_trajectory_and_refs_survive_a_warm_start(tmp_path):
 
 
 def test_save_trajectory_false_omits_the_snapshots(tmp_path):
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     (tmp_path / "states").mkdir()
     cfg = _cfg(tmp_path, save_trajectory=False)
@@ -112,7 +97,6 @@ def test_save_trajectory_false_omits_the_snapshots(tmp_path):
 
 def test_pre_trajectory_checkpoints_still_load(tmp_path):
     """Older state files carry neither the trajectory nor the refs."""
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     (tmp_path / "states").mkdir()
     cfg = _cfg(tmp_path)
@@ -135,7 +119,6 @@ def test_pre_trajectory_checkpoints_still_load(tmp_path):
 
 
 def test_refs_default_to_none_when_the_march_never_set_them(tmp_path):
-    torch.set_default_dtype(torch.float64)
     torch.manual_seed(0)
     (tmp_path / "states").mkdir()
     cfg = _cfg(tmp_path)

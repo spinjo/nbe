@@ -1,15 +1,12 @@
 """Fermion-focused coverage for LearnedParticle / EquilibriumParticle (particle.py) and the
 stepper pins. Boson corners are kept alongside so shared-code regressions surface here too."""
 
-from functools import partial
-
 import pytest
 import torch
 
-from beans.mlp import MLP
 from beans.particle import DegenerateProposalError, EquilibriumParticle, LearnedParticle
 
-from .conftest import GEN_KWARGS
+from ..conftest import GEN_KWARGS, TINY_MLP
 
 
 def _equi_moments(mass, T, mu, nlag, quadrature="adaptive"):
@@ -20,9 +17,6 @@ def _equi_moments(mass, T, mu, nlag, quadrature="adaptive"):
     mut = torch.tensor([[mu]], dtype=torch.float64)
     mst = torch.tensor([[mass]], dtype=torch.float64)
     return p, p._get_equi_moments(temperature=Tt, chemical_potential=mut, mass=mst)
-
-
-TINY_MLP = partial(MLP, hidden_channels=8, hidden_layers=2, activation="tanh")
 
 
 def _mlp_particle(n_dist=6, mass=0.5, is_boson=True, condition_dim=1, seed=0, **kwargs):

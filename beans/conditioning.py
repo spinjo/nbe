@@ -83,11 +83,6 @@ class ConditionPrior:
     def dim(self) -> int:
         return len(self.axes)
 
-    @property
-    def stratified(self) -> bool:
-        """Every axis discrete, so drawn rows land on control points several rows can share."""
-        return bool(self.axes) and all(a.support for a in self.axes.values())
-
     def zeros(self, n: int = 1, *, device=None, dtype=None):
         """(n, dim) reference control point: the centre of every axis."""
         return torch.zeros(n, self.dim, device=device, dtype=dtype)

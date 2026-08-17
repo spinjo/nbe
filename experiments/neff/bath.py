@@ -60,9 +60,8 @@ class NeffBathBase(Bath):
         self.flux_min_rows = 4  # rows per stratum below which the per-point ratio is warned about
         self._flux_rows_warned = False
         self.electron = self.particles[0]  # electron is always bath particle 0
-        # the photon is the unique boson carrying real energy (electron/neutrinos are fermions; a
-        # signed flavour component is is_boson but opts out of the energy budget). None without one.
-        self.photon = next((p for p in self.particles if p.is_boson and p.in_energy_budget), None)
+        # the photon is the unique boson (electron/neutrinos are fermions); None without one
+        self.photon = next((p for p in self.particles if p.is_boson), None)
         self.process_list = []
         self.process_list_by_particle = {i: [] for i in range(len(self.particles))}
         self._nu_ips = []

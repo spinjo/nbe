@@ -8,7 +8,8 @@ import torch
 
 from beans.ode.schemes import BDF2, CrankNicolson, ImplicitEuler, SchemeInputs
 
-from .conftest import MockBath, direct_particle
+from ..conftest import direct_particle
+from .conftest import MockBath
 
 
 def _asym_bath(particles):

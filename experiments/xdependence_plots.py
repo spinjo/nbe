@@ -1,4 +1,4 @@
-"""Shared xdependence.pdf page builder: one feature-vs-clock page per feature, mean line per
+"""Shared xdependence.pdf builder: one feature-vs-clock page per feature, mean line per
 species with a deferred +/- std fill band (alpha=0.2, excluded from the autoscale), tab10 colors
 when multi-species / C0 when single, optional hline references.
 
@@ -7,6 +7,8 @@ Per-process features ("coll_over_h[2<->3]") inherit their base feature's label a
 after it."""
 
 import numpy as np
+
+from experiments.plots import save_page
 
 # phi4's feature set in relevance order: physics result, conservation meters, abundances, collision
 # rates, fit parameters, moments. Experiments extend/override via plot_xdependence's kwargs.
@@ -84,7 +86,7 @@ def _feature_label(name, labels):
 
 
 def plot_xdependence(
-    file,
+    plot_path,
     x,
     series,
     *,
@@ -92,63 +94,62 @@ def plot_xdependence(
     log_clock=True,
     feature_order=None,
     labels=None,
-    logy_features=None,
     hlines=None,
     overlays=None,
 ):
-    """Render one page per feature into the already-open PdfPages `file` (caller owns it).
+    """Write xdependence.pdf under `plot_path`, one page per feature.
 
     x: the shared clock values. series: list of per-species feature dicts (single species ->
     [feats]). overlays: {feature: [(y_values, style_dict, label)]} extra same-x reference lines
     (drawn after the data, excluded from the autoscale like the std bands)."""
     import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_pdf import PdfPages
 
     if not x or not any(series):
         return
     labels = {**FEATURE_LABELS, **(labels or {})}
-    logy_features = LOGY_FEATURES if logy_features is None else logy_features
     hlines = {**HLINE_FEATURES, **(hlines or {})}
     order = _expand_order(feature_order or list(FEATURE_LABELS), series)
     multi = sum(1 for feats in series if feats) > 1
     cmap = plt.get_cmap("tab10")
     xa = np.asarray(x)
-    for name in order:
-        if not any(name in feats for feats in series):
-            continue
-        fig, ax = plt.subplots()
-        if log_clock:
-            ax.set_xscale("log")
-        logy = _base_name(name) in logy_features
-        if logy:
-            ax.set_yscale("log")
-        bands = []  # deferred so the mean lines alone drive the autoscale
-        for ip, feats in enumerate(series):
-            feat = feats.get(name)
-            if not feat:
+    with PdfPages(f"{plot_path}/xdependence.pdf") as file:
+        for name in order:
+            if not any(name in feats for feats in series):
                 continue
-            color = cmap(ip) if multi else cmap(0)
-            label = rf"$p_{ip}$" if multi else None
-            mean = _checked(feat["mean"], xa, name, "mean")
-            ax.plot(xa, mean, "-", color=color, label=label)
-            std = feat.get("std")
-            if std is not None:  # appended on its own branch, so it can be short independently
-                std = _checked(std, xa, name, "std")
-                lower = mean - std
-                if logy:  # mean-std can dip <= 0 near equilibrium
-                    lower = np.maximum(lower, np.finfo(float).tiny)
-                bands.append((lower, mean + std, color))
-        ylim = ax.get_ylim()  # lock to the mean lines, not the wide MC band / reference overlays
-        for lower, upper, color in bands:
-            ax.fill_between(xa, lower, upper, color=color, alpha=0.2, lw=0)
-        for y_vals, style, olabel in (overlays or {}).get(name, []):
-            ax.plot(xa, _checked(y_vals, xa, name, "overlay"), label=olabel, **style)
-        ax.set_ylim(ylim)
-        hline = hlines.get(_base_name(name))
-        if hline is not None:
-            ax.axhline(float(hline), color="k", ls="--", lw=0.5)
-        ax.set_xlabel(clock_label)
-        ax.set_ylabel(_feature_label(name, labels))
-        if multi or (overlays or {}).get(name):
-            ax.legend(frameon=False, fontsize=7)
-        fig.savefig(file, format="pdf", bbox_inches="tight")
-        plt.close(fig)
+            fig, ax = plt.subplots()
+            if log_clock:
+                ax.set_xscale("log")
+            logy = _base_name(name) in LOGY_FEATURES
+            if logy:
+                ax.set_yscale("log")
+            bands = []  # deferred so the mean lines alone drive the autoscale
+            for ip, feats in enumerate(series):
+                feat = feats.get(name)
+                if not feat:
+                    continue
+                color = cmap(ip) if multi else cmap(0)
+                label = rf"$p_{ip}$" if multi else None
+                mean = _checked(feat["mean"], xa, name, "mean")
+                ax.plot(xa, mean, "-", color=color, label=label)
+                std = feat.get("std")
+                if std is not None:  # appended on its own branch, so it can be short independently
+                    std = _checked(std, xa, name, "std")
+                    lower = mean - std
+                    if logy:  # mean-std can dip <= 0 near equilibrium
+                        lower = np.maximum(lower, np.finfo(float).tiny)
+                    bands.append((lower, mean + std, color))
+            ylim = ax.get_ylim()  # lock to the mean lines, not the MC band / reference overlays
+            for lower, upper, color in bands:
+                ax.fill_between(xa, lower, upper, color=color, alpha=0.2, lw=0)
+            for y_vals, style, olabel in (overlays or {}).get(name, []):
+                ax.plot(xa, _checked(y_vals, xa, name, "overlay"), label=olabel, **style)
+            ax.set_ylim(ylim)
+            hline = hlines.get(_base_name(name))
+            if hline is not None:
+                ax.axhline(float(hline), color="k", ls="--", lw=0.5)
+            ax.set_xlabel(clock_label)
+            ax.set_ylabel(_feature_label(name, labels))
+            if multi or (overlays or {}).get(name):
+                ax.legend(frameon=False, fontsize=7)
+            save_page(fig, file)

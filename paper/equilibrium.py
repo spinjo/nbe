@@ -32,16 +32,18 @@ SEED = 0  # shared by every case: the fit lands in a seed-dependent basin, so th
 GRID_RTOL = 1e-12  # the four runs share one validation_grid; a mismatch means mismatched configs
 XLIM = (0.0, 12.0)  # every case is below 1e-3 of its peak past y ~ 11
 TOP_YLIM = (0.0, 0.72)
-DEV_YLIM = (1e-8, 1e-2)
-DEV_YREF = (1e-3, 1e-5, 1e-7)  # gridlines, the experiments/distribution_plots.py YREF idiom
+DEV_YLIM = (1e-9, 1e-3)
+DEV_YREF = (1e-4, 1e-6, 1e-8)  # gridlines, the experiments/distribution_plots.py YREF idiom
 MAE_YLIM = (1e-8, 1e0)  # the massless fermion floors near 4e-8
-# page 2 runs on training wall-clock, since an Adam step is cheaper than a natural-gradient one; the
-# window is what natural gradient spends on ITER_REF steps, well past its noise floor at ~40
+# page 2 runs on iterations; the wall-clock asymmetry (an Adam step is cheaper than a
+# natural-gradient one, see `summarize`) is quoted in the caption rather than folded into the axis.
+# The window is well past natural gradient's noise floor at ~40 steps.
 ITER_REF = 100
 ADAM_STYLE = dict(ls="--")
 LOSS_CASES = ("boson_m0", "fermion_m0")
 XLABEL = r"$y$"
-YLABEL_X = -0.15  # shared x-offset of both y-labels, in axes coordinates
+YLABEL_X = -0.18  # shared x-offset of both y-labels, in axes coordinates
+LEGEND_PAD = 0.6  # borderaxespad of both pages' legends, so they sit equally far into the corner
 LW = 1.3
 TRUE_STYLE = dict(color="k", lw=0.9, ls="--", zorder=4)
 
@@ -76,13 +78,12 @@ matplotlib.rcParams.update(
 
 
 def _history(tel):
-    """One run's validation MAE against the cumulative training seconds that bought it."""
+    """One run's validation MAE per iteration, with the cumulative training seconds it cost."""
     step = tel["aux/pretrain_val_step"].astype(int)
-    # the step axis is a 1-based iteration COUNT (base_experiment._record_validation), train_time a
-    # 0-based per-iteration array, so the last validation indexes one past the end without the shift
-    t = tel["aux/pretrain_train_time"][step - 1]
-    # zero on iteration 0, which carries the one-off CUDA warmup rather than either optimizer's cost
-    return dict(step=step, mae=tel["aux/pretrain_val_mae"], time=t - t[0])
+    # the step axis counts completed updates (base_experiment._record_validation): step 0 is the
+    # untrained network at no training cost, step s the state train_time[s-1] seconds bought
+    t = np.concatenate([[0.0], tel["aux/pretrain_train_time"]])[step]
+    return dict(step=step, mae=tel["aux/pretrain_val_mae"], time=t)
 
 
 def load_case(npz_dir, name, label, color):
@@ -128,35 +129,41 @@ def check_consistency(cases):
             raise SystemExit(f"{c['name']}: seed={c['meta']['seed']}, expected {SEED}")
 
 
-def _at_time(history, t_max):
-    """Best MAE reached within `t_max` training seconds, and how many steps that took."""
-    keep = np.nonzero(history["time"] <= t_max)[0]
-    best = keep[int(np.argmin(history["mae"][keep]))]
-    return dict(mae=float(history["mae"][best]), step=int(history["step"][keep[-1]]))
+def _at_step(history, s_max):
+    """Best MAE reached within the first `s_max` iterations."""
+    keep = np.nonzero(history["step"] <= s_max)[0]
+    return float(history["mae"][keep].min())
+
+
+def _step_time(history):
+    """Mean seconds per iteration, past the first (which carries the one-off CUDA warmup)."""
+    i = int(np.searchsorted(history["step"], 1))
+    return (history["time"][-1] - history["time"][i]) / (history["step"][-1] - history["step"][i])
 
 
 def summarize(cases):
-    """Console table behind the figure; the bulk window is where both panels are informative."""
-    t_max = time_window(cases)
-    print(f"page 2 window: {t_max:.2f} s of training = {ITER_REF} natural-gradient steps")
+    """Console table behind the figure; the per-step times are what page 2's iteration axis hides,
+    so the caption has to quote them."""
+    print(f"page 2 window: the first {ITER_REF} iterations of either optimizer")
     print(
         f"{'case':<12} {'seed':>5} {'med|r-1|':>10} {'max|r-1|':>10} "
-        f"{'MAE ng':>10} {'ng steps':>9} {'MAE adam':>10} {'ratio':>8} {'adam steps':>11}"
+        f"{'MAE ng':>10} {'MAE adam':>10} {'ratio':>8} {'ms/it ng':>9} {'ms/it adam':>11}"
     )
     for c in cases:
         dev = np.abs(c["g"] / c["g_true"] - 1.0)
         bulk = (c["y"] > 0.3) & (c["y"] < 10.0)
-        ng = _at_time(c["natgrad"], t_max)
-        ad = _at_time(c["adam"], t_max) if c["adam"] else None
+        ng = _at_step(c["natgrad"], ITER_REF)
+        ad = _at_step(c["adam"], ITER_REF) if c["adam"] else None
         adam = (
-            f"{ad['mae']:>10.2e} {ad['mae'] / ng['mae']:>7.0f}x {ad['step']:>11}"
+            f"{ad:>10.2e} {ad / ng:>7.0f}x "
+            f"{1e3 * _step_time(c['natgrad']):>9.1f} {1e3 * _step_time(c['adam']):>11.1f}"
             if ad
-            else f"{'':>10} {'':>8} {'':>11}"
+            else f"{'':>10} {'':>8} {'':>9} {'':>11}"
         )
         print(
             f"{c['name']:<12} {c['meta']['seed']:>5} "
             f"{np.median(dev[bulk]):>10.2e} {dev[bulk].max():>10.2e} "
-            f"{ng['mae']:>10.2e} {ng['step']:>9} {adam}"
+            f"{ng:>10.2e} {adam}"
         )
 
 
@@ -204,7 +211,7 @@ def plot_distribution(cases, file, *, show_truth=False):
     ax.set_xlim(*XLIM)
     ax.set_ylim(*TOP_YLIM)
     ax.set_ylabel(r"$g = y^2 f(y)$")
-    # prune the 0.0: at hspace=0 it lands on the ratio panel's 1e-3 label
+    # prune the 0.0: at hspace=0 it lands on the ratio panel's top tick label
     ax.yaxis.set_major_locator(MaxNLocator(nbins=4, prune="lower"))
     # every case has decayed by the right half, the only gap wide enough for these labels
     ax.legend(
@@ -214,13 +221,13 @@ def plot_distribution(cases, file, *, show_truth=False):
         handletextpad=0.4,
         labelspacing=0.25,
         borderpad=0.2,
-        borderaxespad=0.6,
+        borderaxespad=LEGEND_PAD,
     )
 
     ax_dev.set_yscale("log")
     ax_dev.set_ylim(*DEV_YLIM)
     ax_dev.set_xlabel(XLABEL)
-    ax_dev.set_ylabel(r"$|g / g_\mathrm{equi} - 1|$")
+    ax_dev.set_ylabel(r"$|g / g_\mathrm{true} - 1|$")
     ax_dev.set_yticks(DEV_YREF)  # the decade gridlines double as the only ticks that fit
     ax_dev.xaxis.set_major_locator(MaxNLocator(nbins=6, integer=True))
     for yv in DEV_YREF:
@@ -234,30 +241,24 @@ def plot_distribution(cases, file, *, show_truth=False):
 # --- page 2: the pretrain loss history ----------------------------------------------------------
 
 
-def time_window(cases):
-    """Training seconds natural gradient needs for ITER_REF steps, over the slowest case."""
-    t = max(float(c["natgrad"]["time"][ITER_REF]) for c in cases)
-    return float(np.ceil(t * 2.0) / 2.0)  # up to the next half second, so the axis ends on a tick
-
-
 def plot_loss(cases, file):
-    """Fit error vs training seconds: natural gradient (solid) against a tuned Adam (dashed)."""
-    t_max = time_window(cases)
+    """Fit error vs iterations: natural gradient (solid) against a tuned Adam (dashed). The axis
+    hides that the two steps cost differently -- see `summarize` for the per-step wall-clock."""
     fig, ax = plt.subplots(figsize=FIGSIZE)
     for case in [c for c in cases if c["name"] in LOSS_CASES]:
         for key, style in (("adam", ADAM_STYLE), ("natgrad", {})):
             h = case[key]
-            keep = h["time"] <= t_max
-            ax.plot(h["time"][keep], h["mae"][keep], color=case["color"], lw=LW, **style)
+            keep = h["step"] <= ITER_REF
+            ax.plot(h["step"][keep], h["mae"][keep], color=case["color"], lw=LW, **style)
     for label, style in (("Adam", ADAM_STYLE), ("natural gradient", {})):
         ax.plot(
             [], [], color="0.35", lw=LW, label=label, **style
         )  # page 1 already keys the colours
     ax.set_yscale("log")
-    ax.set_xlim(0.0, t_max)
+    ax.set_xlim(0, ITER_REF)
     ax.set_ylim(*MAE_YLIM)
-    ax.set_xlabel("training time [s]")
-    ax.set_ylabel(r"$\left\langle \left| g - g_\mathrm{equi} \right| \right\rangle_y$")
+    ax.set_xlabel("iteration")
+    ax.set_ylabel(r"$\left\langle \left| g - g_\mathrm{true} \right| \right\rangle_{y \sim p(y)}$")
     ax.yaxis.set_label_coords(YLABEL_X, 0.5)
     ax.yaxis.set_major_locator(LogLocator(base=10.0, numticks=8))
     ax.legend(
@@ -267,7 +268,7 @@ def plot_loss(cases, file):
         handletextpad=0.4,
         labelspacing=0.25,
         borderpad=0.2,
-        borderaxespad=0.3,
+        borderaxespad=LEGEND_PAD,
     )
     _save(fig, file)
 

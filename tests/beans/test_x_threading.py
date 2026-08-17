@@ -7,7 +7,7 @@ import torch
 
 from beans.bath import Bath
 
-from .conftest import direct_particle
+from ..conftest import direct_particle
 
 _particle = partial(direct_particle, n_dist=5)
 

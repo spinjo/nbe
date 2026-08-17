@@ -12,12 +12,6 @@ import torch
 from experiments.neff import mixing as mx
 
 
-@pytest.fixture(autouse=True)
-def dtype64():
-    torch.set_default_dtype(torch.float64)
-    yield
-
-
 def _state(seed=0, batch=7, gap=1e3):
     """A random symmetric H_eff/H with a controlled diagonal spread, plus random diagonals.
 

@@ -10,8 +10,7 @@ table, a bad run shows up there and not in the picture.
 | `best_collision.pdf` + `best_collision.txt` | `bash paper/collision_runs.sh` — local, ~25 min (BEST's own solver + beans plain and MadNIS-sampled, 2→2 and 2→3) |
 | `best_evolution.pdf` | copy `runs/<scan>/<run>/plots_0/coupling.npz` to `best_evolution.npz` — cluster (~4 h), `reproduce.sh` WAVE F |
 | `neff_evolution.pdf` | a `neff_runC` march with `evaluation.march_npz_dir=paper` — local, ~12 min (see below) |
-| `neff_iia_mass.pdf` | `sbatch scan23.sh` wave B — cluster, ~63 GPU-h; see `neff_iia/README.md` |
-| `neff_iia_plane.pdf` | one amortized (m_phi, r) march over the scan grid — cluster; see `neff_iia/README.md` |
+| `neff_bsm.pdf` | one amortized (m_phi, r) march over the scan grid — cluster; see `neff_iia/README.md` |
 | `neff_table.tex` | none: hand-maintained, every cell's run named in its header comment |
 
 Both run scripts regenerate their npz in place and delete the run directory afterwards. They can do
@@ -99,13 +98,18 @@ see `experiments/neff/export.py`. The figure's own reference line is derived in-
 condition, so only the marched curves come from the run. `neff_table.tex` sits next to it and compares
 N_eff limit by limit against the literature.
 
-The two `neff_iia_*.py` figures are one marched point (or one marched plane) per run and their data
-is tens of cluster GPU-hours, so it is not carried here — `neff_iia/README.md` says what each needs,
-where the current scan npz live, and why `--prior` is mandatory once a directory holds more than one.
-Their dashed reference is the instantaneous-decoupling limit, derived in-script from the entropy
-degrees of freedom (also the target the `neff_iia_emonly` validation runs are measured against); the
-marched points must sit ~0.9% above it, which is the post-decoupling neutrino heating that limit
-drops.
+`neff_bsm.pdf` is one marched plane per run and its data is tens of cluster GPU-hours, so it is
+not carried here — `neff_iia/README.md` says what it needs, where the current scan npz live, and why
+`--prior` is mandatory once a directory holds more than one. The instantaneous-decoupling limit
+(entropy degrees of freedom, no solver output) is not on the figure; it lives in
+`scripts/neff_iia_reference.py`, which is also the target the `neff_iia_emonly` validation runs are
+measured against — a marched point must sit ~0.9% above it, the post-decoupling neutrino heating that
+limit drops.
+
+The 1-D cut at fixed r had its own figure until 2026-08-16 (`neff_iia_mass.py`, in `668fa26`). It
+carried the per-point truth band, the FD-ansatz comparison and that dashed reference; the plane
+script reads none of those — it skips `neutrino_fd` and per-point runs by design — so recover it from
+git rather than re-deriving it if that comparison is wanted again.
 
 beans-produced npz carry `beans_git_sha` in their json `meta`, so a figure is only reproducible from
 the tree at that sha. Two trees are in play as of 2026-08-16: the laptop figures (`equi_*`,
@@ -128,5 +132,13 @@ run and in the same moment as its `equi_*.mixture.npz` sibling, which does carry
 off that.
 
 `bbox_inches="tight"` is banned here — it sizes each page to its own labels. Scripts declare
-`PAGE`/`MARGINS` and a `_save` helper instead; `best_evolution.py` repeats `best_collision.py`'s
-constants so the two pages are identical rectangles side by side.
+`PAGE`/`MARGINS` and a `_save` helper instead. Two pairs are set side by side and each shares its
+partner's constants verbatim, so the pages are identical rectangles: `best_evolution.py` takes
+`best_collision.py`'s, and `neff_bsm.py` takes `neff_evolution.py`'s.
+
+**`PAGE`'s width is what sets the type size on the printed page**, not `FONTSIZE` alone: two figures
+included at the same `\includegraphics` width are scaled by page-width, so a figure declared an inch
+wider renders every label proportionally smaller beside its neighbour. Match the width first. Only
+`MARGINS["right"]` may differ within a pair, and only for a colorbar — `neff_bsm.py` needs
+0.925 against `neff_evolution.py`'s 0.98; `left`/`top`/`bottom` must agree or the axes boxes will not
+line up.

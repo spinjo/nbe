@@ -94,23 +94,3 @@ def ratio_flux(h, num_per, den_per):
     if abs(d) < _TINY:
         return 0.0, 0.0
     return f, se
-
-
-def jackknife_ratio(num_per, den_per):
-    """(a_full, bias) of the self-normalized ratio a = sum(num)/sum(den).
-
-    a is computed on the full batch and on each half; the half-vs-full gap is the delta-method
-    estimate of the O(1/B) ratio bias.
-    """
-    full = num_per.sum() / den_per.sum().clamp(min=_TINY)
-    h = num_per.numel() // 2  # a shape read, not a value read
-    if h < 1:
-        return float(full), 0.0
-    a_full, a1, a2 = torch.stack(  # one stacked fetch for all three ratios
-        [
-            full,
-            num_per[:h].sum() / den_per[:h].sum().clamp(min=_TINY),
-            num_per[h : 2 * h].sum() / den_per[h : 2 * h].sum().clamp(min=_TINY),
-        ]
-    ).tolist()
-    return a_full, 0.5 * (a1 + a2) - a_full

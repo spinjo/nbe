@@ -16,12 +16,12 @@ from beans.bath import CollisionTerm
 from beans.madnis import FlowCondition, FlowLayout
 from beans.particle import EquilibriumParticle
 
+from ..conftest import direct_particle
 from .conftest import (
     MADNIS_CFG,
     ConstAmpCollision,
     MockBath,
     PosLambdaCollision,
-    direct_particle,
     madnis_bath,
 )
 

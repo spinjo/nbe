@@ -1,33 +1,13 @@
 """EMParticle's outer surface is the identity: dummy sample/get_log_prob -> dummy sample_outer/
 outer_log_prob, so no g_measure can draw real electron momenta with a bogus E/<E> density."""
 
-import pytest
 import torch
 
-from experiments.neff.particle import EMParticle
-
-ME, MASS0, DOFS_E = 0.511, 1.0, 4.0
-
-
-@pytest.fixture(autouse=True)
-def _fp64():
-    prev = torch.get_default_dtype()
-    torch.set_default_dtype(torch.float64)
-    yield
-    torch.set_default_dtype(prev)
+from tests.experiments.conftest import em_particle
 
 
 def test_emparticle_outer_sampler_is_identity():
-    em = EMParticle(
-        mass=ME,
-        is_boson=False,
-        temperature=1.0,
-        dofs=DOFS_E,
-        mass0=MASS0,
-        num_quad=64,
-        n_dist=100,
-        photon_dofs=2,
-    )
+    em = em_particle(mass0=1.0)
     em.set_logx(-2.0)
     em.prepare(torch.zeros(1, 0))
     ys, lqs = em.sample(6)

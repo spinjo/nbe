@@ -7,7 +7,8 @@ import torch
 from beans.bath import Bath, _largest_remainder
 from beans.particle import EquilibriumParticle, tilt_weight
 
-from .conftest import MockBath, PosLambdaCollision, direct_particle
+from ..conftest import direct_particle
+from .conftest import MockBath, PosLambdaCollision
 
 
 def test_shapes_and_finite():
@@ -46,20 +47,20 @@ def test_sign_and_y2_factor():
 
 
 def _reducer(tiny=1e-300, eps=1e-30):
-    """A Bath that can only reduce: _reduce_mc reads nothing but tiny/eps, so skip __init__."""
+    """A Bath that can only reduce: the reducer reads nothing but tiny/eps, so skip __init__."""
     bath = Bath.__new__(Bath)
     bath.tiny, bath.eps = tiny, eps
     return bath
 
 
 def test_reduce_mc_stable_for_large_mean():
-    """_reduce_mc's two-pass variance stays exact for a large-mean estimator; the naive one-pass form
-    s2 - s1^2/n cancels catastrophically here. The accumulate>1 path reduces the full list this way."""
+    """_reduce_mc_stats' two-pass variance stays exact for a large-mean estimator; the naive
+    one-pass s2 - s1^2/n cancels catastrophically here. The accumulate>1 path reduces this way."""
     torch.manual_seed(0)
     delta = 1e6 + 1e-2 * torch.randn(5, 400)  # huge mean, tiny spread -> stresses cancellation
     n = delta.shape[-1]
 
-    _, std_two = _reducer()._reduce_mc(delta)
+    _, std_two = _reducer()._reduce_mc_stats(*Bath._chunk_stats(delta))
     ref = (delta.var(-1, correction=1) / n).sqrt()  # exact two-pass reference
     torch.testing.assert_close(std_two, ref, rtol=1e-12, atol=0)
 
@@ -78,9 +79,9 @@ def test_reduce_mc_pooled_scales_std_as_inv_sqrt_n():
     reducer = _reducer()
     Ns, n, K = 4, 128, 25
     small = torch.randn(Ns, n) + 2.0
-    _, std1 = reducer._reduce_mc(small)
+    _, std1 = reducer._reduce_mc_stats(*Bath._chunk_stats(small))
     big = torch.randn(Ns, n * K) + 2.0  # K x more samples
-    _, stdK = reducer._reduce_mc(big)
+    _, stdK = reducer._reduce_mc_stats(*Bath._chunk_stats(big))
     ratio = (stdK / std1).mean().item()
     assert 0.7 / math.sqrt(K) < ratio < 1.4 / math.sqrt(K)
 
@@ -435,7 +436,7 @@ def test_uniform_split_replays_the_old_summed_grid_draw():
                 per_proc, y1=y1c, breakdown=False, with_kappa=True, for_training=True
             )
             grid = grid + proc.results["integrand"]
-        old_mean, old_std = bath._reduce_mc(grid / (2 * E1) / H)
+        old_mean, old_std = bath._reduce_mc_stats(*bath._chunk_stats(grid / (2 * E1) / H))
 
         torch.testing.assert_close(new.c_over_h, old_mean, rtol=1e-12, atol=0.0)
         weight = tilt_weight(y1.reshape(-1) ** 2, E1.reshape(-1), p.g_power)

@@ -6,12 +6,13 @@ from omegaconf import OmegaConf
 
 from beans.logger import LOGGER
 from experiments.march_experiment import MarchingExperiment
-from experiments.phi4.plots import plotter
-from experiments.utils import apply_species_spec
+from experiments.phi4.plots import eval_plotter, train_plotter
+from experiments.provenance import apply_species_spec
 
 
 class Phi4NExperiment(MarchingExperiment):
-    _plotter = staticmethod(plotter)
+    _train_plotter = staticmethod(train_plotter)
+    _eval_plotter = staticmethod(eval_plotter)
     PRETRAIN_SELF_ENERGY = True
     SETPOINTS_MULTI = True
     SPECIES_METERS = True
@@ -34,3 +35,6 @@ class Phi4NExperiment(MarchingExperiment):
     def init_physics_post(self):
         self.bath = self._make_bath(self.particles)
         self._init_march()
+
+    def _training_plot_extra(self):
+        return dict(boundary=None)  # no per-species mixture export in the N-species march

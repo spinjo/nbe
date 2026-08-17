@@ -58,6 +58,3 @@ collision:
 evaluation:
  grid_size: 1000
  nsamples: 1500           # likewise TOTAL over the three carriers (500 each)
- x_points: null
- setpoints: null
- setpoints_from_training: false

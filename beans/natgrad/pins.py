@@ -8,8 +8,9 @@ from dataclasses import dataclass, fields
 
 import torch
 
-from ..conditioning import condition_groups, group_sum
+from ..conditioning import condition_groups, group_sum, stratum_columns
 from ..distributed import broadcast_list
+from ..logger import LOGGER
 from .solvers import filtered_inverse, robust_eigh
 
 
@@ -128,12 +129,13 @@ class PinChannel:
 class Pins:
     """The march's pin channel: knobs, rows/targets/channels, the Newton solve, the diagnostics.
 
-    `fisher_fn(p, q, g, y) -> w` is the SAME Fisher-Rao weight the shape GN fits under, injected so
+    `fisher_fn(q, g) -> w` is the SAME Fisher-Rao weight the shape GN fits under, injected so
     the two cannot drift apart. `number`/`energy` pick the constrained moments.
     """
 
     _BACKTRACKS = 12  # halvings of one pin move before it is refused whole
     _MIN_DROP = 0.5  # an accepted alpha must cut max|r| by at least this factor
+    _STRATA_MIN_ROWS = 2  # rows per stratum the pin key is willing to pay for a condition column
 
     def __init__(
         self,
@@ -150,6 +152,7 @@ class Pins:
         cfl=1.0,
         rcond=1e-6,
         on_exit=False,
+        affordable_strata=True,
     ):
         self.particles = particles
         self.optimizer = optimizer
@@ -163,9 +166,16 @@ class Pins:
         self.cfl = cfl  # Fisher-Rao cap on one pin move (see PinChannel.step)
         self.rcond = rcond  # eigenfilter on the k x k pin Gram, NOT on F
         self.on_exit = on_exit  # also solve on the accepted TERMINAL iterate (state/flux agree)
+        # key the strata on the columns the batch can afford, as the stepper and the nu->EM flux
+        # already do. False keys on the FULL condition row, which a CONTINUOUS axis makes unique per
+        # row -- so condition_groups' min_rows guard returns None and the pins collapse to ONE global
+        # pair of rows, losing the DISCRETE axes' strata as collateral. Inert wherever every axis is
+        # discrete, since the affordable columns are then all of them.
+        self.affordable_strata = affordable_strata
         self.diag = [PinDiag() for _ in particles]  # this Picard iteration
         self.total = [PinDiag() for _ in particles]  # summed over the step's iterations
         self._channels, self._targets, self._strata = [], [], None
+        self._logged_strata = False
 
     # --- per-step bookkeeping -----------------------------------------------------------------
 
@@ -304,8 +314,23 @@ class Pins:
         matching `solve`. The optimizer binds each one and returns a shape step exactly free of the
         pinned moments, leaving (n, <E>) to `solve`. Targets are built whenever the species has a
         channel at all -- they also key the pins-off solve_mot checkpoint."""
-        # the rows are linear, so one row per stratum stays unbiased -- unlike the flux, a ratio
-        self._strata = condition_groups(condition_s)
+        # the rows are linear, so one row per stratum stays unbiased -- unlike the flux, a ratio.
+        # Which columns those strata key on is `affordable_strata`; the choice is flat in the row
+        # budget anywhere from 1 to ~200, since it only ever decides whether a CONTINUOUS axis (one
+        # unique value per row) joins the key, and it never can.
+        rows = self._STRATA_MIN_ROWS
+        cols = stratum_columns(condition_s, rows) if self.affordable_strata else ()
+        # `cols == ()` means nothing was affordable, and `columns=None` then keys on the FULL row --
+        # which is also what affordable_strata=False asks for, so the two share one label below
+        self._strata = condition_groups(condition_s, min_rows=rows, columns=cols or None)
+        if condition_s is not None and not self._logged_strata:  # once, and only when conditional:
+            self._logged_strata = True  # the pin GEOMETRY, which no other line reports
+            groups = 1 if self._strata is None else self._strata[1]
+            moments = int(self.number) + int(self.energy)
+            LOGGER.info(
+                f"pins: {groups} strata x {moments} moments = up to {groups * moments} rows per "
+                f"species, keyed on condition columns {cols or 'ALL'}"
+            )
         self._channels, self._targets = [], []
         for j, p in enumerate(self.particles):
             y, q, w = ys[j].reshape(-1), qs_list[j], weights_list[j]
@@ -338,7 +363,7 @@ class Pins:
         """Re-bind on a fresh Jacobian and Fisher weight at the live theta (q is fixed within the
         iteration, so only g and J move)."""
         g = p.fit_quantity(condition_s, y).reshape(-1).detach()
-        w = self._fisher(p, q, g, y)
+        w = self._fisher(q, g)
         ch = self._channel(p, y, q, w, g, tg, self._strata)
         return ch.bind(self.optimizer.relinearize(j, condition_s, y, w))
 

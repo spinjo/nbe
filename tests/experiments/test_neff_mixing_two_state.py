@@ -38,12 +38,6 @@ C_ALPHA = {NU_E: GE2 + 2.0 * (1.0 + GE1), NU_X: GE2}  # nu_e is CC-enhanced, nu_
 DELTA = {NU_E: 1.0, NU_X: 0.0}
 
 
-@pytest.fixture(autouse=True)
-def dtype64():
-    torch.set_default_dtype(torch.float64)
-    yield
-
-
 # --- layout ---------------------------------------------------------------------------------------
 
 

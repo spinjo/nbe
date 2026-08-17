@@ -1,5 +1,6 @@
 """Shared per-setpoint page builders: the three-panel learned-vs-reference comparison behind
-distribution.pdf / density.pdf, plus the gamma-mixture and Phi-fit pages.
+distribution.pdf / density.pdf, plus the gamma-mixture and Phi-fit pages. `plot_setpoints` renders
+a whole experiment's file set from a list of page specs.
 
 Three-panel layout: top = learned (red) vs reference (black dashed) with a per-page clock tag,
 bottom two = log-scale absolute/relative deviation with fixed decade gridlines and a fixed
@@ -10,7 +11,15 @@ eval_utils.setpoint_vals; the clock is x for the marching experiments, the itera
 
 import numpy as np
 
+from experiments.plots import save_page
+
 YREF = [1e0, 1e-2, 1e-4, 1e-6]  # gridlines on the log deviation panels
+
+
+def decade_guides(ax):
+    ax.set_yticks(YREF)
+    for yv in YREF:
+        ax.axhline(yv, color="k", ls="--", lw=0.5)
 
 
 def iter_setpoints(setpoints, multi=False):
@@ -54,7 +63,6 @@ def plot_three_panel(
     xlabel=r"$z = y/T_0$",
     clock_name="x",
     fix_ylim=False,
-    log_x=True,
     true_label="true",
 ):
     """One page per setpoint into the already-open PdfPages `file` (caller owns it). `labels` =
@@ -97,17 +105,13 @@ def plot_three_panel(
             ax.set_yscale("log")
             ax.plot(z, vy, "r-")
             ax.set_ylabel(lab)
-            ax.set_yticks(YREF)
-            for yv in YREF:
-                ax.axhline(yv, color="k", ls="--", lw=0.5)
+            decade_guides(ax)
             # fixed window so pages are comparable across runs -- but it CLIPS both ways, so a
             # curve pinned to the top edge means "off the scale", not "at 10"
             ax.set_ylim(1e-7, 1e1)
-        if log_x:
-            ax3.set_xscale("log")
+        ax3.set_xscale("log")
         ax3.set_xlabel(xlabel)
-        fig.savefig(file, format="pdf")
-        plt.close(fig)
+        save_page(fig, file)
 
 
 def plot_mixture(file, setpoints, *, multi=False, clock_name="x"):
@@ -140,8 +144,7 @@ def plot_mixture(file, setpoints, *, multi=False, clock_name="x"):
             ha="right",
             va="top",
         )
-        fig.savefig(file, format="pdf")
-        plt.close(fig)
+        save_page(fig, file)
 
 
 def has_mixture(setpoints, multi=False):
@@ -201,11 +204,44 @@ def plot_phi_fit(file, setpoints, *, multi=False, clock_name="x"):
             ax.set_yscale("log")
             ax.plot(E, vy, "r-")
             ax.set_ylabel(lab)
-            ax.set_yticks(YREF)
-            for yv in YREF:
-                ax.axhline(yv, color="k", ls="--", lw=0.5)
+            decade_guides(ax)
             ax.set_ylim(1e-7, 1e1)
         ax3.set_xscale("log")
         ax3.set_xlabel(r"$E/T_0$")
-        fig.savefig(file, format="pdf")
-        plt.close(fig)
+        save_page(fig, file)
+
+
+def plot_setpoints(
+    plot_path,
+    setpoints,
+    pages,
+    *,
+    multi=False,
+    clock_name="x",
+    phi_fit=False,
+    mixture=False,
+    **kwargs,
+):
+    """One PDF per (name, learned_key, true_key, labels, fix_ylim) page spec, plus the optional
+    phi_fit.pdf / mixture.pdf pages; `kwargs` is forwarded to plot_three_panel."""
+    from matplotlib.backends.backend_pdf import PdfPages
+
+    for name, learned_key, true_key, labels, fix_ylim in pages:
+        with PdfPages(f"{plot_path}/{name}.pdf") as file:
+            plot_three_panel(
+                file,
+                setpoints,
+                learned_key=learned_key,
+                true_key=true_key,
+                labels=labels,
+                multi=multi,
+                clock_name=clock_name,
+                fix_ylim=fix_ylim,
+                **kwargs,
+            )
+    if phi_fit:
+        with PdfPages(f"{plot_path}/phi_fit.pdf") as file:
+            plot_phi_fit(file, setpoints, multi=multi, clock_name=clock_name)
+    if mixture and has_mixture(setpoints, multi=multi):
+        with PdfPages(f"{plot_path}/mixture.pdf") as file:
+            plot_mixture(file, setpoints, multi=multi, clock_name=clock_name)

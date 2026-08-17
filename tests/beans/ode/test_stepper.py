@@ -9,7 +9,7 @@ import torch
 from beans.ode import BDF2, CrankNicolson, FixedStep, ImplicitEuler, ParameterTrajectory
 from beans.particle import G_MEASURE_POWERS
 
-from ..conftest import direct_particle
+from ...conftest import direct_particle
 from .conftest import ConstBath, ConstParticle, LinearBath, make_stepper
 
 
@@ -33,13 +33,13 @@ def test_stepper_integrates_constant_ode():
         assert res["converged"] and res["flag"] == "healthy"
 
         # one record per Picard iteration; val == min redchi2 (monotone descent)
-        redchi2 = stepper.tel.current_picard("redchi2")
-        fres = stepper.tel.current_picard("fres")
+        redchi2 = stepper.tel._spic.get("redchi2", [])
+        fres = stepper.tel._spic.get("fres", [])
         assert len(redchi2) == res["iters"] and len(fres) == res["iters"]
         assert all(math.isfinite(v) for v in redchi2)
         assert all(math.isfinite(v) for v in fres)
         # line_search exposes no metric_norm_sq -> the trust-region conditioning curve stays None
-        assert all(v is None for v in stepper.tel.current_picard("tr_norm"))
+        assert all(v is None for v in stepper.tel._spic.get("tr_norm", []))
         assert min(redchi2) == pytest.approx(redchi2[-1], abs=1e-9)
 
         traj.snapshot(logx_new)
@@ -62,10 +62,10 @@ def test_sigma_rel_and_wall_meters_recorded():
     toy.prepare(torch.zeros(1, 0).expand(8, -1))
     res = stepper.run_step(0.0, 0.1)
     assert res["converged"]
-    sig = stepper.tel.current_species("sigma_rel")
+    sig = stepper.tel._sspec.get("sigma_rel")
     assert len(sig) == 1 and sig[0] == pytest.approx(0.5, rel=1e-9)
-    assert stepper.tel.current("wall_coll") >= 0.0
-    assert stepper.tel.current("wall_train") is None
+    assert stepper.tel._sstep.get("wall_coll") >= 0.0
+    assert stepper.tel._sstep.get("wall_train") is None
 
 
 def test_stepper_number_measure_routes_and_integrates():
@@ -95,10 +95,6 @@ def test_stepper_g_measure_dispatch():
     Every particle declares g_measure, so all three values must route."""
 
     class _RoutingSpy:  # not a real particle; only the outer draw/density surface is exercised
-        @staticmethod
-        def weight_quantity(g, y):
-            return g
-
         def fit_quantity(self, condition, y):
             return torch.ones_like(y)
 
@@ -336,10 +332,6 @@ def test_crank_nicolson_self_start_chain_reaches_full_history():
 
 class _WeightP:  # minimal particle double exposing q = exp(log_prob) and g = fit_quantity
     g_measure, g_power = "eta", 0  # p=0: the outer surface IS get_log_prob (the only one here)
-
-    @staticmethod
-    def weight_quantity(g, y):  # AbstractParticle's passthrough default
-        return g
 
     def __init__(self, q, g):
         self._logq, self._g = q.log(), g

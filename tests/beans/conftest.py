@@ -1,4 +1,5 @@
-"""Shared doubles for the beans tests: the direct-params particle and a mock-process bath.
+"""Shared doubles for the beans tests: a mock-process bath (the particle builder lives in
+`tests/conftest.py`).
 
 fp64 is the default throughout -- the Gauss-Newton solve's conditioning depends on it, and
 `tests/conftest.py` restores the caller's dtype afterwards.
@@ -11,9 +12,7 @@ import torch
 from omegaconf import OmegaConf
 
 from beans.bath import Bath, CollisionTerm
-from beans.particle import LearnedParticle
 
-GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
 # full config (as the bath receives from cfg.collision.madnis); training off -> no FlowTrainer
 MADNIS_CFG = OmegaConf.create(
     dict(
@@ -35,19 +34,6 @@ MADNIS_CFG = OmegaConf.create(
 @pytest.fixture(autouse=True)
 def _fp64():
     torch.set_default_dtype(torch.float64)
-
-
-def direct_particle(mass=0.0, is_boson=True, temperature=1.0, n_dist=8, num_quad=32, **kwargs):
-    """A LearnedParticle on the direct-params (condition_dim=0) head."""
-    return LearnedParticle(
-        condition_dim=0,
-        mass=mass,
-        is_boson=is_boson,
-        temperature=temperature,
-        dofs=1,
-        generator_kwargs=dict(GEN_KWARGS, n_dist=n_dist, num_quad=num_quad),
-        **kwargs,
-    )
 
 
 class ConstAmpCollision(CollisionTerm):

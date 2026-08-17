@@ -16,13 +16,6 @@ from tests.experiments.neff_mixing_fixtures import build as _build
 from tests.experiments.neff_mixing_fixtures import degenerate as _degenerate
 from tests.experiments.neff_mixing_fixtures import heat as _heat
 
-
-@pytest.fixture(autouse=True)
-def dtype64():
-    torch.set_default_dtype(torch.float64)
-    yield
-
-
 # --- layout ---------------------------------------------------------------------------------------
 
 

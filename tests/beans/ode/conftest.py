@@ -11,7 +11,7 @@ from torch import nn
 from beans.natgrad import NaiveEighSolver, NaturalGradientOptimizer
 from beans.ode import ImplicitEuler, ODEStepper, PicardConfig
 
-from ..conftest import direct_particle
+from ...conftest import direct_particle
 
 Step = namedtuple("Step", ["step_term", "std", "c_over_h", "kappa"], defaults=[None])
 
@@ -27,23 +27,6 @@ class ConstParticle(nn.Module):
     g_measure = "eta"
     g_power = 0
     supports_pins = False
-    in_energy_budget = True
-
-    @staticmethod
-    def weight_quantity(g, y):
-        return g
-
-    @staticmethod
-    def limits_step():
-        return True
-
-    @staticmethod
-    def number_floor():
-        return 0.0
-
-    @staticmethod
-    def energy_floor():
-        return 0.0
 
     def __init__(self, g0: float):
         super().__init__()

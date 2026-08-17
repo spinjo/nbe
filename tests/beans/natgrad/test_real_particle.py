@@ -1,27 +1,14 @@
-from functools import partial
-
 import pytest
 import torch
 
-from beans.mlp import MLP
-from beans.particle import LearnedParticle, ParticleState
+from beans.particle import ParticleState
 
-GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
-TINY_MLP = partial(MLP, hidden_channels=8, hidden_layers=2, activation="tanh")
+from ...conftest import TINY_MLP, direct_particle
 
 
-def _particle(n_dist=5, mass=0.0, is_boson=True, seed=0, **kwargs):
-    """A detbal-like particle with the direct-params (condition_dim=0) net."""
+def _particle(n_dist=5, seed=0, **kwargs):
     torch.manual_seed(seed)
-    return LearnedParticle(
-        condition_dim=0,
-        mass=mass,
-        is_boson=is_boson,
-        temperature=1.0,
-        dofs=1,
-        generator_kwargs=dict(n_dist=n_dist, **GEN_KWARGS),
-        **kwargs,
-    )
+    return direct_particle(n_dist=n_dist, **kwargs)
 
 
 def _prepared(particle, Ns):

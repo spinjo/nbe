@@ -20,15 +20,10 @@ from experiments.neff.analytic import (
 )
 from experiments.neff.bath import NeffBathBase
 from experiments.neff.particle import BSMEMParticle, EMParticle
+from tests.experiments.conftest import DOFS_E, ME, em_kwargs
 
-ME = 0.51099895
 # the paper's chi^2 minimum: phi at 10 MeV, A' at r = 2.01
 PHI_AP = [{"dofs": 2, "mass": 10.0, "is_boson": True}, {"dofs": 3, "mass": 20.1, "is_boson": True}]
-
-
-@pytest.fixture(autouse=True)
-def _fp64():
-    torch.set_default_dtype(torch.float64)
 
 
 def _flux_groups(condition, min_rows=0):
@@ -42,22 +37,11 @@ _MLP_HEAD = partial(MLP, hidden_channels=8, hidden_layers=2, activation="tanh")
 
 
 def _em_kwargs(qed_order=0, num_quad=64):
-    return dict(
-        mass=ME,
-        is_boson=False,
-        temperature=1.0,
-        dofs=4,
-        mass0=ME,
-        num_quad=num_quad,
-        n_dist=100,
-        photon_dofs=2,
-        quadrature="hermgauss",
-        qed_order=qed_order,
-    )
+    return em_kwargs(quadrature="hermgauss", qed_order=qed_order, num_quad=num_quad)
 
 
 def _ref_electron():
-    return make_electron(ME, ME, 4, num_quad=64)
+    return make_electron(ME, ME, DOFS_E, num_quad=64)
 
 
 # --- the closed-form Bose (rho, P) helper -------------------------------------------------------

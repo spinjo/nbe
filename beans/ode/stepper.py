@@ -1,26 +1,20 @@
 """Implicit x-step solved by a Picard loop of natural-gradient iterations.
 
-The collision is re-evaluated at the live iterate on every pass; the scheme (implicit Euler /
-Crank-Nicolson / BDF2) assembles the target from the live and the frozen old-node terms. N species
-are coupled jointly through a shared Hubble rate and each other's f.
+The collision is re-evaluated at the live iterate on every pass; the scheme assembles the target
+from the live and the frozen old-node terms, and N species couple through a shared Hubble rate and
+each other's f. `_exit_decision` grades every iterate (noop / healthy / stall / cap) and the
+post-loop `err` and `cfl` gates can still turn an accepted iterate into a rejected step.
 
-Each iteration ends in one of four flags -- `noop` (converged on the first iterate), `healthy`,
-`stall` (non-contractive), `cap` (hit max_iters) -- and the post-loop `err` and `cfl` gates can still
-turn an accepted iterate into a rejected step. `_exit_decision` owns the ladder.
+`_residual_metrics` reduces the per-sample residual r = fit - g_target three ways in one pass, each
+maxed over species and, on a conditional march, over the condition's control points:
 
-`_residual_metrics` reduces one per-sample residual r = fit - g_target three ways in one pass, each
-maxed over species -- and, on a conditional march, over the condition's control points too -- so the
-slowest horse sets the pace:
-
-  redchi2  r in MC-NOISE units, median-based, ~1 at the noise floor. Gates `mc-floor`.
-  sval     Fisher-weighted mean square, the optimizer's own objective. UNNORMALIZED, so only its
-           relative motion means anything. Pooled, not per stratum: it is unnormalized, so the
-           control point with the largest residual already dominates it. Gates `plateau` and the
-           `diverged` reject.
-  fres     r in local-error-tolerance units (_conv_scale) -- the same band the embedded truncation
-           error `err` divides by, so sqrt(fres) and `err` are the same WRMS quantity: the solve's
-           contribution to the step error against the scheme's. Gates `tol-conv` (relative to `err`)
-           and `res-conv` (absolute), the kappa*tol rule of SUNDIALS / DASSL / RADAU."""
+  redchi2  r in MC-noise units, median-based, ~1 at the noise floor. Gates `mc-floor`.
+  sval     Fisher-weighted mean square, the optimizer's own objective; unnormalized, so only its
+           relative motion means anything. Gates `plateau` and the `diverged` reject.
+  fres     r in local-error-tolerance units, the same band the embedded error `err` divides by, so
+           sqrt(fres) and `err` are the same WRMS quantity: the solve's contribution to the step
+           error against the scheme's. Gates `tol-conv` (relative to `err`, the kappa*tol rule of
+           SUNDIALS / DASSL) and `res-conv` (absolute)."""
 
 import math
 import time
@@ -44,7 +38,7 @@ from ..conditioning import (
     group_sum,
     stratum_columns,
 )
-from ..estimators import ess, jackknife_ratio, max_share, pareto_k, ratio_flux
+from ..estimators import ess, max_share, pareto_k, ratio_flux
 from ..natgrad.pins import Pins
 from ..stratified import sample_stratified
 from ..telemetry import REASONS, Telemetry
@@ -71,34 +65,26 @@ _CHI2_MEDIAN_RSD = 2.333
 
 @dataclass
 class PicardConfig:
-    """The inner loop's budget, its exit criteria and the semi-implicit switch (config `picard`)."""
+    """The inner loop's budget, its exit criteria and the semi-implicit switch. Each knob is
+    documented at config `picard` (config/march.yaml); only the hazards live here."""
 
     max_iters: int = 30
-    min_iters: int = 0  # applied GN steps before any accept may fire
-    fixed_iters: int | None = None  # exact budget, accepted unconditionally
-    # both null -> disarmed, leaving the residual bar below as the only accept (and max-iters as the
-    # only backstop): the two criteria that condition on a noise realization are also the two that
-    # cannot be stated in the outer tolerance's units
-    # mc-floor: accept once the robust reduced chi^2 is at the MC noise floor
+    min_iters: int = 0
+    fixed_iters: int | None = None
+    # chi2_acc/eta_plateau condition on a noise realization, so neither can be stated in the outer
+    # tolerance's units the way inner_tol/res_acc are
     chi2_acc: float | None = 1.2
-    eta_plateau: float | None = 0.05  # plateau: min relative solve-loss drop counting as progress
-    plateau_patience: int = 3  # ... over this window, which also floors the iteration count
-    # tol-conv: accept at sqrt(fres) <= inner_tol*err. On a CONDITIONAL march both sides are maxima
-    # over the control points and are argmaxed independently, so the ratio is understated and this
-    # accepts more readily there than the per-point reading it is named for.
+    eta_plateau: float | None = 0.05
+    plateau_patience: int = 3
+    # on a CONDITIONAL march sqrt(fres) and err are maxima argmaxed independently over the control
+    # points, so the ratio is understated and this accepts more readily than the per-point reading
     inner_tol: float | None = None
-    # res-conv: the same accept against an ABSOLUTE bar in the error band. err is floored by the
-    # committed fits' own residual, so where the two coincide inner_tol has no fixed point.
     res_acc: float | None = None
-    conv_patience: int = 1  # ... for this many consecutive iterates
+    conv_patience: int = 1
     # NOT deletable: _windowed_plateau is one-sided, so a growing solve loss reads as a plateau
-    div_factor: float = 5.0  # solve-loss growth vs its start that counts as diverging
-    div_fres: float = 1.0  # ... and only once the residual leaves the local-error band
-    # true -> a max_iters exit COMMITS its terminal iterate; false -> it rejects, and the step rolls
-    # back to retry at a smaller dt, which cannot buy a residual that is iterate- not dt-limited.
-    # The adaptive form of "iterate to the cap"; fixed_iters spends its budget on every step alike.
+    div_factor: float = 5.0
+    div_fres: float = 1.0
     cap_commits: bool = False
-    # false -> plain Picard; the semi-implicit form is contractive at any h*kappa (see schemes.py)
     use_patankar: bool = True
 
     def __post_init__(self):
@@ -256,17 +242,17 @@ class ODEStepper:
         return particle.sample_outer(n_per_row)[0]
 
     @torch.no_grad()
-    def _fisher_weight(self, particle, q, g, y):
+    def _fisher_weight(self, q, g):
         # with w = 1/(q*g) the scale-direction stationarity sum_i w_i g_i r_i = 0 reads
-        # sum_i r_i/q_i = 0, the unbiased IS-moment match. weight_quantity keeps a SIGNED species positive.
-        return 1.0 / (q * particle.weight_quantity(g, y)).clamp(min=self.eps)
+        # sum_i r_i/q_i = 0, the unbiased IS-moment match
+        return 1.0 / (q * g).clamp(min=self.eps)
 
     @torch.no_grad()
     def _gn_inputs(self, particle, condition, y):
         # one forward pass, so the pre-GN IS-moment checkpoint costs no extra fit_quantity call
         q = particle.outer_log_prob(y).reshape(-1).exp().detach()
         g = particle.fit_quantity(condition, y).reshape(-1).detach()
-        return self._fisher_weight(particle, q, g, y), g, q
+        return self._fisher_weight(q, g), g, q
 
     def _conv_scale(self, g_ref, err_std, noisefree=False):
         # err_std is the DAMPED noise: the plain std overstates it by 1+c*h*kappa and the chi2 gate
@@ -351,7 +337,6 @@ class ODEStepper:
             err_terms = [
                 self._per_stratum((errs[j].reshape(-1) / scales[j]) ** 2, strata, "mean")
                 for j in range(n)
-                if self.particles[j].limits_step()
             ]
         # (species, n_groups) per block; one fetch for everything
         got = torch.stack(chi + sv + fr + (err_terms or [])).tolist()
@@ -441,8 +426,8 @@ class ODEStepper:
         if plateaued and can_accept:
             return "healthy", "plateau"  # the expressivity floor
         if c.cap_commits and it >= c.max_iters:
-            # LAST, so a criterion that fired on this same iterate names itself in the histogram; and
-            # here rather than at the loop head, so the metrics describe the theta that commits
+            # LAST, so a criterion that fired on this same iterate names itself in the histogram;
+            # the non-committing cap is run_step's loop-exhaustion exit
             return "cap", "max-iters"
         return None, None
 
@@ -452,8 +437,8 @@ class ODEStepper:
         closure w_fn(g) = 1/(q*g), re-evaluated at each line-search candidate instead of the
         `weights` frozen at the pre-step state (q is theta-independent within the iteration)."""
 
-        def w_fn(p, q, y):
-            return lambda g_: self._fisher_weight(p, q, g_, y)
+        def w_fn(q):
+            return lambda g_: self._fisher_weight(q, g_)
 
         channels = self.pins.build(condition, ys, g_targets, weights, qs, gs)
         return [
@@ -463,9 +448,9 @@ class ODEStepper:
                 g_targets[j].detach(),
                 weights[j],
                 channels[j],
-                w_fn(p, qs[j], ys[j].reshape(-1)),
+                w_fn(qs[j]),
             )
-            for j, p in enumerate(self.particles)
+            for j in range(len(self.particles))
         ]
 
     @torch.no_grad()
@@ -482,8 +467,6 @@ class ODEStepper:
         # also sees shape motion. Max over species.
         worst = 0.0
         for j, p in enumerate(self.particles):
-            if not p.limits_step():
-                continue
             g_new = p.fit_quantity(condition, ys[j]).reshape(-1)
             dg = g_new - g_minuses[j].reshape(-1)
             w = weights[j].reshape(-1)
@@ -690,11 +673,6 @@ class ODEStepper:
             tel.rec(f"rate_{c}", F)
             tel.rec(f"rate_{c}_se", se)
             inj[c] = ratio_flux(h, (tn[0] - gmn[0]) / q, gmn[0] / q)  # applied increment
-        # jackknife ratio-bias, RELATIVE so jack_n/jack_E are dimensionless
-        a_n, jack = jackknife_ratio(tn[0] / q, gmn[0] / q)
-        tel.rec("jack_n", jack / max(abs(a_n), self.eps))
-        a_E, jackE = jackknife_ratio(E * tn[0] / q, tn[0] / q)
-        tel.rec("jack_E", jackE / max(abs(a_E), self.eps))
         # num/den concatenated before the ratio: the only channel that sees cross-species transfer
         if len(self.particles) > 1:
             s_over_q = torch.cat([s / qj for s, qj in zip(sn, qs, strict=True)])
@@ -744,23 +722,13 @@ class ODEStepper:
         params_minus, consts_minus, n_old, e_old = self._freeze_previous(logx_minus, condition)
         for p in (*self.particles, *self._extra_particles):
             p.set_logx(logx_new)
-        flag, reason, used = None, None, 0
-        redchi2, sval, fres = math.inf, math.inf, math.inf
-        err_now = None  # terminal iterate's embedded local error
         progress = _Progress()
-        theta_moved = False  # last iteration wrote theta -> the post-loop reads need a re-prepare
-        itr = None  # terminal iterate's per-species state; stays None if no pass ever ran
         wall_coll = wall_train = 0.0  # collision assembly vs madnis training, this attempt only
         self.pins.begin_step()  # zero this step's per-species gn/pin IS-moment sums
         # a capped iterate is an ordinary one that ran out of budget, not a failed solve
         committing = ("healthy", "noop", "cap") if self.picard.cap_commits else ("healthy", "noop")
-        it = 0
-        while True:
-            if it >= self.picard.max_iters and not self.picard.cap_commits:
-                # the metrics here are one applied GN step stale; harmless only because this rolls back
-                flag, reason = "cap", "max-iters"
-                break
-            used = it + 1
+        # cap_commits buys one extra pass, so _exit_decision's cap describes the theta that commits
+        for it in range(self.picard.max_iters + (1 if self.picard.cap_commits else 0)):
             itr, dt_coll = self._assemble(condition, dlogx, (params_minus, consts_minus), history)
             wall_coll += dt_coll
             # the pin's same-batch pre-GN moment checkpoint, off the forward pass just taken
@@ -800,7 +768,11 @@ class ODEStepper:
             self._record_iteration_diagnostics(info, redchi2, fres, sval, madnis_diag)
             if flag is not None:  # accepted (noop/healthy) or rejected (stall): theta left in place
                 break
-            it += 1
+        else:
+            # out of budget without committing; the metrics are one applied GN step stale, harmless
+            # only because this rolls back
+            flag, reason = "cap", "max-iters"
+        used = it + 1
 
         # multistep carry: this step's frozen g_n is next step's g_{n-1}
         solution_carry = (
@@ -808,27 +780,20 @@ class ODEStepper:
             if self.scheme.n_prev_solutions
             else None
         )
-        err, cfl, inj_tuple = None, None, None
+        err = None
         err_trusted = True
         accepted = flag in committing
-        if itr is not None:
-            if theta_moved:
-                # the terminal iteration wrote theta past the state it prepared at
-                for p in (*self.particles, *self._extra_particles):
-                    p.prepare(condition)
-            # a generic "big jump" bound that still allows large steps where the solution is frozen.
-            # Cheap (no collision MC), so computed on every usable exit even when the guard is off.
-            cfl = self._cfl_step(condition, itr.ys, itr.g_minuses, itr.weights)
-            n_new, e_new = self._mean_densities()
-            # this step's per-species relative moment deltas (exact quadrature, no MC)
-            dn = [
-                (a - b) / max(abs(b), p.number_floor(), self.eps)
-                for a, b, p in zip(n_new, n_old, self.particles, strict=True)
-            ]
-            dE = [
-                (a - b) / max(abs(b), p.energy_floor(), self.eps)
-                for a, b, p in zip(e_new, e_old, self.particles, strict=True)
-            ]
+        if theta_moved:
+            # the terminal iteration wrote theta past the state it prepared at
+            for p in (*self.particles, *self._extra_particles):
+                p.prepare(condition)
+        # a generic "big jump" bound that still allows large steps where the solution is frozen.
+        # Cheap (no collision MC), so computed on every usable exit even when the guard is off.
+        cfl = self._cfl_step(condition, itr.ys, itr.g_minuses, itr.weights)
+        n_new, e_new = self._mean_densities()
+        # this step's per-species relative moment deltas (exact quadrature, no MC)
+        dn = [(a - b) / max(abs(b), self.eps) for a, b in zip(n_new, n_old, strict=True)]
+        dE = [(a - b) / max(abs(b), self.eps) for a, b in zip(e_new, e_old, strict=True)]
         if accepted:
             # from the terminal iterate, so the accuracy gate and inner_tol read the same number
             err = err_now
@@ -848,8 +813,7 @@ class ODEStepper:
                 accepted = False
 
         tel = self.tel
-        if itr is not None:
-            inj_tuple = self._record_step_telemetry(itr, dn, dE, n_old, e_old, dlogx)
+        inj_tuple = self._record_step_telemetry(itr, dn, dE, n_old, e_old, dlogx)
         tel.rec("wall_coll", wall_coll)
         if self.bath.madnis.enabled:
             tel.rec("wall_train", wall_train)

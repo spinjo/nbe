@@ -8,12 +8,10 @@ import math
 
 import numpy as np
 
-from experiments.distribution_plots import plot_three_panel
+from experiments.distribution_plots import decade_guides, plot_setpoints
 from experiments.neff.analytic import T_EM_ASYMPTOTE
-from experiments.plots import plot_common
+from experiments.plots import plot_common, save_page
 from experiments.xdependence_plots import plot_xdependence
-
-_YREF = [1e0, 1e-2, 1e-4, 1e-6]  # grid lines on the log relative-deviation panel
 
 # process display labels by CollisionTerm class name; eval_utils.process_labels joins them onto the
 # breakdown's process_keys()
@@ -35,31 +33,26 @@ def conservation_flags(cfg):
     return processes in ("none", "self", "elastic"), processes in ("none", "self")
 
 
-def plotter(cfg, plot_path, plot_dict):
+def train_plotter(cfg, plot_path, plot_dict):
     plot_common(cfg, plot_path, plot_dict, extra_pages=_pages_closure)
-    if plot_dict.get("endpoint_spectra"):
+    if plot_dict["endpoint_spectra"]:
         np.savez(f"{plot_path}/endpoint_spectra.npz", **plot_dict["endpoint_spectra"])
     _plot_results(cfg, plot_path, plot_dict)
-    if plot_dict.get("eval_x"):
-        _plot_xdependence(cfg, plot_path, plot_dict)
-    if plot_dict.get("setpoints"):
+    if plot_dict["setpoints"]:
         _plot_setpoints(plot_path, plot_dict)
+
+
+def eval_plotter(cfg, plot_path, plot_dict):
+    if plot_dict["eval_x"]:
+        _plot_xdependence(cfg, plot_path, plot_dict)
 
 
 # --- results: the money pages, quantitative legends, ordered by relevance --------------------------
 
 
 def _plot_results(cfg, plot_path, plot_dict):
-    # only open the file if at least one page has data (an eval-only rerun may have none)
     from matplotlib.backends.backend_pdf import PdfPages
 
-    if not (
-        plot_dict.get("march_neff")
-        or plot_dict.get("march_logx")
-        or (plot_dict.get("y2f_snapshots") or {}).get("snaps")
-        or plot_dict.get("telemetry") is not None
-    ):
-        return
     with PdfPages(f"{plot_path}/results.pdf") as file:
         _page_neff(file, plot_dict)
         _page_background(file, plot_dict)
@@ -73,11 +66,11 @@ def _page_neff(file, plot_dict):
     # march_logx is the committed-step axis (held slots are skipped), so it pairs with march_neff/T_EM.
     import matplotlib.pyplot as plt
 
-    neff = plot_dict.get("march_neff")
+    neff = plot_dict["march_neff"]
     if not neff:
         return
     x = [math.exp(lx) for lx in plot_dict["march_logx"]]
-    expected, exp_label = plot_dict.get("neff_expected") or (None, None)
+    expected, exp_label = plot_dict["neff_expected"]
     fig, ax = plt.subplots(figsize=(5, 3))
     ax.set_xscale("log")
     ax.plot(x, neff, "-o", ms=3, color="C0", label=rf"$N_\mathrm{{eff}}$ (final = {neff[-1]:.4f})")
@@ -87,8 +80,7 @@ def _page_neff(file, plot_dict):
     ax.set_xlabel(r"$x$")
     ax.set_ylabel(r"$N_\mathrm{eff}$")
     ax.legend(frameon=False, fontsize=8)
-    fig.savefig(file, format="pdf", bbox_inches="tight")
-    plt.close(fig)
+    save_page(fig, file)
 
 
 def _page_background(file, plot_dict):
@@ -97,11 +89,11 @@ def _page_background(file, plot_dict):
     # coupling ON (Run C) the reference is invalid, so plot the main panel alone.
     import matplotlib.pyplot as plt
 
-    if not plot_dict.get("march_logx"):
+    if not plot_dict["march_logx"]:
         return
     x = [math.exp(lx) for lx in plot_dict["march_logx"]]
     ratio = plot_dict["march_T_EM_ratio"]
-    T_ref = plot_dict.get("march_T_ref") or []
+    T_ref = plot_dict["march_T_ref"]
     T0 = plot_dict["T0"]
     has_ref = len(T_ref) == len(ratio) and len(T_ref) > 0
     if has_ref:
@@ -127,7 +119,7 @@ def _page_background(file, plot_dict):
         ax1.plot(x, [t / T0 for t in T_ref], "k--", lw=1, label="entropy reference")
     # extra equilibrium dofs (the BSM runs) move the asymptote off (11/4)^(1/3), so take the
     # experiment's own entropy-derived value when it ships one
-    asym = plot_dict.get("T_EM_asymptote") or T_EM_ASYMPTOTE
+    asym = plot_dict["T_EM_asymptote"]
     asym_label = (
         rf"$(11/4)^{{1/3}}$ = {asym:.5f} (asymptote)"
         if abs(asym - T_EM_ASYMPTOTE) < 1e-6
@@ -142,16 +134,13 @@ def _page_background(file, plot_dict):
         reldev = np.abs((np.asarray(ratio) - ref_ratio) / ref_ratio)
         ax2.set_yscale("log")
         ax2.plot(x, reldev, "-", color="C0")
-        ax2.set_yticks(_YREF)
-        for yv in _YREF:
-            ax2.axhline(yv, color="k", ls="--", lw=0.5)
+        decade_guides(ax2)
         ax2.set_ylim(1e-7, 1e-1)
         ax2.set_ylabel(r"$|T_\mathrm{EM}/T_\mathrm{ref} - 1|$")
         ax2.set_xlabel(r"$x$")
     else:
         ax1.set_xlabel(r"$x$")
-    fig.savefig(file, format="pdf", bbox_inches="tight")
-    plt.close(fig)
+    save_page(fig, file)
 
 
 # the fitted quantity g_p = y^2*E^(p-1)*f, per training.g_measure (eta / number / energy)
@@ -163,8 +152,8 @@ def _page_spectral_evolution(file, plot_dict):
     # spectral-distortion picture (the quantitative one is distribution.pdf's ratio panel)
     import matplotlib.pyplot as plt
 
-    snaps = plot_dict.get("y2f_snapshots") or {}
-    if not snaps.get("snaps"):
+    snaps = plot_dict["y2f_snapshots"]
+    if not snaps:
         return
     y = np.asarray(snaps["y"])
     cmap = plt.get_cmap("viridis")
@@ -175,10 +164,9 @@ def _page_spectral_evolution(file, plot_dict):
         ax.plot(y, np.asarray(g), color=cmap(i / max(len(items) - 1, 1)), label=f"x = {x:.2e}")
     ax.plot(y, np.asarray(snaps["equilibrium"]), "k--", label="equilibrium (x0)")
     ax.set_xlabel(r"$y$")
-    ax.set_ylabel(_G_LABELS[int(snaps.get("g_power", 1))])
+    ax.set_ylabel(_G_LABELS[int(snaps["g_power"])])
     ax.legend(frameon=False, fontsize=7)
-    fig.savefig(file, format="pdf", bbox_inches="tight")
-    plt.close(fig)
+    save_page(fig, file)
 
 
 def _page_conservation(file, cfg, plot_dict):
@@ -186,16 +174,15 @@ def _page_conservation(file, cfg, plot_dict):
     # restored the old state, plotting them would draw sawteeth at spurious x)
     import matplotlib.pyplot as plt
 
-    tel = plot_dict.get("telemetry")
+    tel = plot_dict["telemetry"]
     steps = []
-    if tel is not None:
-        held = tel.get("held")
-        for i, x in enumerate(tel.clock):
-            if held and i < len(held) and held[i]:
-                continue
-            n, e = tel.get("n_over_n0"), tel.get("e_over_e0")
-            if i < len(n) and n[i] is not None:
-                steps.append({"x": x, "n_over_n0": n[i], "e_over_e0": e[i]})
+    held = tel.get("held")
+    for i, x in enumerate(tel.clock):
+        if held and i < len(held) and held[i]:
+            continue
+        n, e = tel.get("n_over_n0"), tel.get("e_over_e0")
+        if i < len(n) and n[i] is not None:
+            steps.append({"x": x, "n_over_n0": n[i], "e_over_e0": e[i]})
     if not steps:
         return
     n_conserved, e_conserved = conservation_flags(cfg)
@@ -217,8 +204,7 @@ def _page_conservation(file, cfg, plot_dict):
     ax.set_xlabel(r"$x$ (freeze-out clock)")
     ax.set_ylabel("neutrino moment / initial value")
     ax.legend(frameon=False, fontsize=7)
-    fig.savefig(file, format="pdf", bbox_inches="tight")
-    plt.close(fig)
+    save_page(fig, file)
 
 
 # --- xdependence: feature-vs-x pages off the evaluation walk (plain, no money legends) -------------
@@ -266,37 +252,30 @@ def _neff_labels(cfg):
 
 
 def _plot_xdependence(cfg, plot_path, plot_dict):
-    from matplotlib.backends.backend_pdf import PdfPages
-
     x = plot_dict["eval_x"]
-    xd = plot_dict.get("xdependence")
-    if not x or not xd:
-        return
-    feats = xd[0]  # the walk records nu_e alone; the other species have no feature curves
+    feats = plot_dict["xdependence"][0]  # the walk records nu_e alone; the others have no curves
     # the neutrino fitted T vs the EM temperature on one page (the decoupling picture), and the
     # entropy-reference overlay on the T_EM ratio page (Runs A/B; empty when coupling is on)
     overlays = {}
     T_EM = (feats.get("T_EM") or {}).get("mean")
     if T_EM and "temperature" in feats:
         overlays["temperature"] = [(T_EM, dict(color="C1", ls="-", lw=1), r"$T_\mathrm{EM}$")]
-    ref = plot_dict.get("eval_T_ref_ratio")
+    ref = plot_dict["eval_T_ref_ratio"]
     if ref and len(ref) == len(x):
         overlays["T_EM_ratio"] = [(ref, dict(color="k", ls="--", lw=1), "entropy reference")]
     # T_EM only overlays the T_nu page
     xd_pages = [{k: v for k, v in feats.items() if k != "T_EM"}]
     labels, hlines = _neff_labels(cfg)
-    with PdfPages(f"{plot_path}/xdependence.pdf") as file:
-        plot_xdependence(
-            file,
-            x,
-            xd_pages,
-            clock_label=r"$x$ (freeze-out clock)",
-            log_clock=True,
-            feature_order=_NEFF_ORDER,
-            labels=labels,
-            hlines=hlines,
-            overlays=overlays,
-        )
+    plot_xdependence(
+        plot_path,
+        x,
+        xd_pages,
+        clock_label=r"$x$ (freeze-out clock)",
+        feature_order=_NEFF_ORDER,
+        labels=labels,
+        hlines=hlines,
+        overlays=overlays,
+    )
 
 
 def _pages_closure(file, plot_dict):
@@ -306,7 +285,7 @@ def _pages_closure(file, plot_dict):
     # x-axis only (held slots excluded from the accumulation).
     import matplotlib.pyplot as plt
 
-    if not plot_dict.get("em_closure"):
+    if not plot_dict["em_closure"]:
         return
     x = [math.exp(lx) for lx in plot_dict["em_closure_logx"]]
     # one standalone plot per page (matches Telemetry.plot's one-quantity-per-page layout)
@@ -324,7 +303,7 @@ def _pages_closure(file, plot_dict):
             "neutrino energy leak: fit's Δρ_ν vs the collision-flux fed to the EM solve",
         ),
         (
-            plot_dict.get("q_picard"),
+            plot_dict["q_picard"],
             "C2",
             r"$Q_\mathrm{raw} - Q$",
             "Picard non-convergence energy: live-iterate flux minus the flux the scheme committed",
@@ -342,8 +321,7 @@ def _pages_closure(file, plot_dict):
         fig.suptitle("EM closure", fontsize=12, fontweight="bold")
         ax.set_title(subtitle, fontsize=9)
         fig.tight_layout()
-        file.savefig(fig)
-        plt.close(fig)
+        save_page(fig, file)
 
 
 # --- distribution/density: three-panel pages vs equilibrium at T_0 ---------------------------------
@@ -361,25 +339,12 @@ _P_LABELS = (
 
 
 def _plot_setpoints(plot_path, plot_dict):
-    from matplotlib.backends.backend_pdf import PdfPages
-
-    sp = plot_dict["setpoints"]
-    with PdfPages(f"{plot_path}/distribution.pdf") as file:
-        plot_three_panel(
-            file,
-            sp,
-            learned_key="f_learned",
-            true_key="f_true",
-            labels=_F_LABELS,
-            true_label=r"equilibrium ($T_0$)",
-        )
-    with PdfPages(f"{plot_path}/density.pdf") as file:
-        plot_three_panel(
-            file,
-            sp,
-            learned_key="prob_learned",
-            true_key="prob_true",
-            labels=_P_LABELS,
-            true_label=r"equilibrium ($T_0$)",
-            fix_ylim=True,
-        )
+    plot_setpoints(
+        plot_path,
+        plot_dict["setpoints"],
+        [
+            ("distribution", "f_learned", "f_true", _F_LABELS, False),
+            ("density", "prob_learned", "prob_true", _P_LABELS, True),
+        ],
+        true_label=r"equilibrium ($T_0$)",
+    )

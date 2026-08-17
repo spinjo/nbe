@@ -12,27 +12,19 @@ import torch
 from beans.conditioning import ConditionPrior, LogAxis
 from beans.particle import LearnedParticle
 from experiments.best.bath import BestCollisionTerm, Cannibal2to3, Elastic2to2
-
-
-@pytest.fixture(autouse=True)
-def _fp64():
-    torch.set_default_dtype(torch.float64)
+from tests.conftest import GEN_KWARGS, TINY_MLP
 
 
 def _particle(condition_dim):
-    from functools import partial
-
-    from beans.mlp import MLP
-
     return LearnedParticle(
-        net=partial(MLP, hidden_channels=8, hidden_layers=2, activation="tanh"),
+        net=TINY_MLP,
         condition_dim=condition_dim,
         mass=1.0,
         mass0=1.0,
         is_boson=True,
         temperature=1.0,
         dofs=1,
-        generator_kwargs=dict(n_dist=4, conc_mean=2, conc_std=5, rate_mean=1, rate_std=1),
+        generator_kwargs=dict(GEN_KWARGS, n_dist=4),
     )
 
 

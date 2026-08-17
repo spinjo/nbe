@@ -1,29 +1,25 @@
-"""Bath._reduce_mc: the data-parallel inner-MC combine (no-op at world_size==1, pooled across shards)."""
+"""Bath._reduce_mc_stats: the data-parallel inner-MC combine (no-op at world_size==1, pooled
+across shards)."""
 
 import torch
 
 from beans.bath import Bath
-from beans.particle import LearnedParticle
 
-GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
+from ..conftest import direct_particle
 
 
 class _BareBath(Bath):
-    # only needs tiny/eps from a particle; _reduce_mc touches no process list
+    # only needs tiny/eps from a particle; the reducer touches no process list
     def __init__(self, particles):
         super().__init__(particles, mP=1e10, mass0=1.0)
 
 
+def _reduce_mc(bath, delta):
+    return bath._reduce_mc_stats(*bath._chunk_stats(delta))
+
+
 def _bath():
-    p = LearnedParticle(
-        condition_dim=0,
-        mass=0.0,
-        is_boson=True,
-        temperature=1.0,
-        dofs=1,
-        generator_kwargs=dict(n_dist=8, **GEN_KWARGS),
-    )
-    return _BareBath([p])
+    return _BareBath([direct_particle()])
 
 
 def test_reduce_mc_world_size_one_matches_reference():
@@ -32,7 +28,7 @@ def test_reduce_mc_world_size_one_matches_reference():
     bath = _bath()
     delta = torch.randn(7, 64)
 
-    mean, std = bath._reduce_mc(delta)
+    mean, std = _reduce_mc(bath, delta)
 
     N = delta.shape[-1]
     ref_mean = delta.mean(dim=-1)
@@ -67,7 +63,7 @@ def _fake_two_pass_allreduce(monkeypatch, other, n_other):
 def test_reduce_mc_pooled_shards_match_full(monkeypatch):
     """Two shards combined by the parallel-variance reducer equal the full single-pass result.
 
-    Simulates world_size==2 in one process: shard A goes through _reduce_mc while all_reduce_sum_
+    Simulates world_size==2 in one process: shard A goes through the reducer while all_reduce_sum_
     folds in shard B, so n_total = N and the pooled variance must match var over all N samples. This
     is what the one-pass (S2 - S1^2/n) form the reducer used to run cannot do -- see
     test_reduce_mc_stats_survives_a_large_mean below."""
@@ -77,13 +73,13 @@ def test_reduce_mc_pooled_shards_match_full(monkeypatch):
     a, b = delta[:, :64], delta[:, 64:]
 
     # reference: full-batch mean / std (the world_size==1 path on the concatenated samples)
-    ref_mean, ref_std = bath._reduce_mc(delta)
+    ref_mean, ref_std = _reduce_mc(bath, delta)
 
     state = _fake_two_pass_allreduce(monkeypatch, b, b.shape[-1])
     state["n_total"] = delta.shape[-1]
     monkeypatch.setattr("beans.bath.get_world_size", lambda: 2)
 
-    mean, std = bath._reduce_mc(a)  # shard A + (faked) all-reduce of shard B
+    mean, std = _reduce_mc(bath, a)  # shard A + (faked) all-reduce of shard B
 
     torch.testing.assert_close(mean, ref_mean, rtol=1e-12, atol=1e-12)
     torch.testing.assert_close(std, ref_std, rtol=1e-12, atol=1e-12)
@@ -98,13 +94,13 @@ def test_reduce_mc_stats_survives_a_large_mean(monkeypatch):
     delta = 1e8 + 1e-3 * torch.randn(3, 256)
     a, b = delta[:, :128], delta[:, 128:]
 
-    ref_mean, ref_std = bath._reduce_mc(delta)
+    ref_mean, ref_std = _reduce_mc(bath, delta)
 
     state = _fake_two_pass_allreduce(monkeypatch, b, b.shape[-1])
     state["n_total"] = delta.shape[-1]
     monkeypatch.setattr("beans.bath.get_world_size", lambda: 2)
 
-    mean, std = bath._reduce_mc(a)
+    mean, std = _reduce_mc(bath, a)
 
     torch.testing.assert_close(mean, ref_mean, rtol=1e-12, atol=0)
     torch.testing.assert_close(std, ref_std, rtol=1e-5, atol=0)

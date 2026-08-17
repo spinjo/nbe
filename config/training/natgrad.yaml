@@ -26,6 +26,9 @@ pin_cfl: 1.0                 # cap on one pin move's relative Fisher-Rao length;
 pin_rcond: 1e-6              # eigenfilter on the k x k pin GRAM, NOT
                              # natgrad.solver.rcond: it cuts on relative energy spread,
                              # dropping the energy row before the number one
+pin_affordable_strata: true  # false = the pre-fix behaviour (key the pin strata on the FULL
+                             # condition row); see beans/natgrad/pins.py. A scan37 A/B lever --
+                             # DELETE once that scan lands
 stratified: false            # draw the outer batch by exact stratified inverse-CDF instead of iid
                              # -- same density, lower estimator variance; composes with any tilt.
                              # Under g_measure=number only the ENERGY moment is reachable (q ~ g)
@@ -33,13 +36,8 @@ g_measure: number            # the TILT: fitted/sampled measure g_p = g_0*E^p, g
                              # eta(p=0) | number(p=1) | energy(p=2); canonical in beans/particle.py
 
 weight_decay: 0
-clip_grad_norm: null
 
-scheduler: null              # null | ReduceLROnPlateau | CosineAnnealingLR
-scheduler_scale: 1.0         # cosine: T_max = iterations * scale
-cosanneal_eta_min: 0         # cosine: floor lr
-plateau_factor: 0.5          # plateau: lr *= factor on a stalled val_loss
-plateau_patience: 5          # plateau: validations without val_loss improvement
+scheduler: null              # null | CosineAnnealingLR
 
 natgrad:
  chunk_size: null            # caps the assemble() vmap tape; raise if Ns is large

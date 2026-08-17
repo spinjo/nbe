@@ -7,7 +7,7 @@ import torch
 
 from experiments.phi4.amplitude import get_amp_NLO, master_cut1_signed
 
-from .conftest import direct_particle
+from ..conftest import direct_particle
 
 
 def _prepared(masses, Ns):

@@ -14,26 +14,25 @@ from beans.distributed import broadcast_
 from beans.logger import LOGGER
 from experiments.base_experiment import BaseExperiment
 from experiments.best.analytic import analytic_collision_2to2
-from experiments.best.export import curve_meta, write_collision_npz
+from experiments.best.export import write_collision_npz
 from experiments.best.initial import f0, sigmoid_pretrain_closure, warm_start_eta
-from experiments.best.plots import PROC_LABELS, plotter, setpoint_vals, snapshot_times
+from experiments.best.plots import PROC_LABELS, eval_plotter, snapshot_times, train_plotter
 from experiments.eval_utils import (
     collision_breakdown_features,
+    learned_vals,
     phi_fit,
     process_labels,
     record_feature,
+    xdependence_point,
 )
 from experiments.march_experiment import MarchingExperiment
-from experiments.utils import (
-    apply_species_spec,
-    enforce_pretrain_gate,
-    reinit_pretrain_particles,
-    run_meta,
-)
+from experiments.pretrain import enforce_pretrain_gate, reinit_pretrain_particles
+from experiments.provenance import apply_species_spec, run_meta
 
 
 class BestThermalizationExperiment(MarchingExperiment):
-    _plotter = staticmethod(plotter)
+    _train_plotter = staticmethod(train_plotter)
+    _eval_plotter = staticmethod(eval_plotter)
     _MARCH_REF_ATTRS = (*MarchingExperiment._MARCH_REF_ATTRS, "n_start_lam", "e_start_lam")
     CLOCK = "t"
     CLOCK_FMT = ".3e"
@@ -235,16 +234,16 @@ class BestThermalizationExperiment(MarchingExperiment):
 
     _MARCH_GRID_SIZE = 128  # per-step BE fit: 2 parameters, run on every committed step
 
+    def _log_grid(self, p_min, p_max, n_grid):
+        return (10 ** torch.linspace(math.log10(p_min), math.log10(p_max), n_grid)).to(self.device)
+
     def _snapshot_grid(self, n_grid=None):
         # log-spaced [1e-2, 30]: beyond that the p^2 f weight is negligible, and the log spacing
         # resolves the low-p Bose pile-up
         n_grid = self.cfg.evaluation.grid_size if n_grid is None else n_grid
-        return (10 ** torch.linspace(-2, math.log10(30.0), n_grid)).to(self.device)
+        return self._log_grid(1e-2, 30.0, n_grid)
 
     def _eval_logxs(self):
-        t_points = self.cfg.evaluation.t_points
-        if t_points:
-            return sorted(float(t) for t in t_points)
         # a full best march commits O(10^3) steps; walking each one is evaluation overkill
         ts_all = list(self.trajectory.logxs)
         idx = torch.linspace(0, len(ts_all) - 1, min(48, len(ts_all))).round().long().tolist()
@@ -266,26 +265,11 @@ class BestThermalizationExperiment(MarchingExperiment):
             if eval_t and t <= eval_t[-1]:  # neighboring targets snapped to the same state
                 continue
             eval_t.append(t)
-            n = particle.get_number_density().mean().item()
-            e = particle.get_energy_density().mean().item()
-            # T=1 is best/'s momentum unit (there is no gas temperature until it thermalizes);
-            # the fitted (T, mu) converge to the BE endpoint values as the box thermalizes
-            fit = phi_fit(
-                particle.get_f(y_grid.unsqueeze(0)).squeeze(0),
-                particle.get_energy(y_grid),
-                1.0,
-                particle.sign,
-            )
-            point = {
-                "temperature": fit["temperature"],
-                "chem_potential": fit["chem_potential"],
-                "n_over_n_start": n / self.n_start,
-                "e_over_e_start": e / self.e_start,
-                "n": n,
-                "energy_density": e,
-                "pressure_density": particle.get_pressure_density().mean().item(),
-                "eta_density": particle.get_eta_density().mean().item(),
-            }
+            # (T, mu) come off the Phi slope alone, so they are the gas' own even though
+            # particle.temperature is only best/'s momentum unit: the BE endpoint as t -> inf
+            point = xdependence_point(particle, y_grid, self.n_start, self.e_start)
+            for key in ("n_eq", "n_over_n_eq", "m_over_T"):
+                del point[key]  # no equilibrium reference in the box, and m/T is fixed at H=0
             # re-prepare at B=Ns for the collision (phi4 pattern); y sampled from the particle
             particle.prepare(self.condition0.expand(Ns, -1))
             y_s = broadcast_(particle.sample(1)[0].reshape(-1).detach())  # shared across ranks
@@ -299,8 +283,8 @@ class BestThermalizationExperiment(MarchingExperiment):
                 labels=process_labels(self.bath, by_repr=PROC_LABELS),
             )
             LOGGER.info(
-                f"  t={t:.3e}  T_fit={fit['temperature']:.4f}  "
-                f"mu_fit={fit['chem_potential']:+.4f}  "
+                f"  t={t:.3e}  T_fit={point['temperature']:.4f}  "
+                f"mu_fit={point['chem_potential']:+.4f}  "
                 f"N/N0={point['n_over_n_start']:.4f}  "
                 f"E/E0={point['e_over_e_start']:.4f}  |C|={bd.net.abs().mean().item():.2e}"
             )
@@ -334,20 +318,15 @@ class BestThermalizationExperiment(MarchingExperiment):
         evaluation.nsamples_collision, plus -- for 2->2 only -- the semi-analytical benchmark.
 
         Each MC total is drawn in chunks capped at collision.nsamples to bound memory, so a budget
-        that is not a multiple of the chunk size is ROUNDED UP; the curve is labelled and exported
-        by the count actually drawn."""
+        that is not a multiple of the chunk size is ROUNDED UP; the REQUESTED budget stays the key
+        and the label, and `nsamples_drawn` in the npz meta is what was actually drawn."""
         nsamples_list = self.cfg.evaluation.nsamples_collision
         if not nsamples_list:
             return {}, {}
         particle = self.particles[0]
         self.trajectory.restore_nearest(self.logx0, self.condition0)  # the t=0 boundary condition
         n_grid = self._COLLISION_N_GRID
-        y = (
-            10
-            ** torch.linspace(
-                math.log10(self._COLLISION_P_MIN), math.log10(self._COLLISION_P_MAX), n_grid
-            )
-        ).to(self.device)
+        y = self._log_grid(self._COLLISION_P_MIN, self._COLLISION_P_MAX, n_grid)
         # at condition0, which is what the semi-analytical overlay and the npz meta are stamped with
         particle.prepare(self.condition0.expand(n_grid, -1))  # B = n_grid
         chunk_nsamples = int(self.cfg.collision.nsamples)
@@ -403,14 +382,9 @@ class BestThermalizationExperiment(MarchingExperiment):
             return {"y": grid.detach().cpu(), "net": net.detach().cpu()}
 
         out["analytic"] = analytic_on(y)  # on-grid: the reference the ratio panels divide by
-        y_dense = (
-            10
-            ** torch.linspace(
-                math.log10(self._COLLISION_P_MIN),
-                math.log10(self._COLLISION_P_MAX),
-                self._ANALYTIC_N_PLOT,
-            )
-        ).to(self.device)
+        y_dense = self._log_grid(
+            self._COLLISION_P_MIN, self._COLLISION_P_MAX, self._ANALYTIC_N_PLOT
+        )
         out["analytic_dense"] = analytic_on(y_dense)
         # the same quadrature on the LEARNED f, so its offset from `analytic` is the pretrain fit
         # error expressed in C. f_fn=None re-`prepare`s the particle, so this follows the MC loop.
@@ -451,18 +425,17 @@ class BestThermalizationExperiment(MarchingExperiment):
             pretrain_val_failed=bool(self.pretrain_val_failed),
         )
 
-        quadrature = dict(
-            analytic_p_min=self._ANALYTIC_P_MIN,
-            analytic_p_max=self._ANALYTIC_P_MAX,
-            n_F=self._ANALYTIC_N_F,
-            n_sub=self._ANALYTIC_N_SUB,
-        )
-        out_dir = os.path.join(self.cfg.base_dir, npz_dir)
         paths = write_collision_npz(
-            out_dir,
+            os.path.join(self.cfg.base_dir, npz_dir),
             self.collision_data,
             meta_common,
-            curve_meta(quadrature, chunking),
+            quadrature=dict(
+                analytic_p_min=self._ANALYTIC_P_MIN,
+                analytic_p_max=self._ANALYTIC_P_MAX,
+                n_F=self._ANALYTIC_N_F,
+                n_sub=self._ANALYTIC_N_SUB,
+            ),
+            chunking=chunking,
             prefix=self.cfg.evaluation.collision_npz_prefix,
         )
         for path in paths:
@@ -472,14 +445,15 @@ class BestThermalizationExperiment(MarchingExperiment):
     def _eval_setpoints(self):
         # restore_nearest snaps each target to the closest committed step; the plotter re-derives
         # the same list
-        if not self._has_trajectory():
+        if not self.trajectory.logxs:
             return {}
         particle = self.particles[0]
-        z = self._snapshot_grid()
+        y = self._snapshot_grid()
         out = {}
         for target in snapshot_times(self.logx_max):
             t = self.trajectory.restore_nearest(target, self.condition0)  # the snapped time
-            out[t] = setpoint_vals(particle, z)
+            _, vals = learned_vals(particle, y)
+            out[t] = {"y": y.detach().cpu(), **vals}
         self.trajectory.restore_nearest(self.logx0, self.condition0)  # leave it at the boundary
         return out
 

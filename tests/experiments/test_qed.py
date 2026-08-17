@@ -30,11 +30,6 @@ REFERENCE = {
 }
 
 
-@pytest.fixture(autouse=True)
-def _fp64():
-    torch.set_default_dtype(torch.float64)
-
-
 def _nodes(use_hermgauss=True, num_1d=NUM_1D, num_2d=NUM_2D):
     zeta, zeta_w = get_nodes_weights(num_1d, use_hermgauss=use_hermgauss)
     return (zeta, zeta_w) + make_qed_nodes(num_2d)

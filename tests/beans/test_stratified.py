@@ -26,7 +26,7 @@ from beans.stratified import (
     sample_stratified,
 )
 
-from .conftest import GEN_KWARGS, direct_particle
+from ..conftest import GEN_KWARGS, direct_particle
 
 
 def _mlp_net(in_channels, out_channels):

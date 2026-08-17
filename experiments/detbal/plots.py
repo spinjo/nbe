@@ -1,14 +1,7 @@
 """Detailed-balance plots. The clock is the training iteration, not x; setpoints come from
 eval_utils.setpoint_vals, so the page builders are the shared ones."""
 
-from experiments.distribution_plots import (
-    F_LABELS,
-    P_LABELS,
-    has_mixture,
-    plot_mixture,
-    plot_phi_fit,
-    plot_three_panel,
-)
+from experiments.distribution_plots import F_LABELS, P_LABELS, plot_setpoints
 from experiments.plots import plot_training_metric
 
 _CLOCK = "iteration"
@@ -30,9 +23,21 @@ _LOGY_METRICS = {
 }
 
 
-def plotter(cfg, plot_path, plot_dict):
+def train_plotter(cfg, plot_path, plot_dict):
     _plot_training(plot_path, plot_dict)
-    _plot_setpoints(plot_path, plot_dict)
+    plot_setpoints(
+        plot_path,
+        plot_dict["setpoints"],
+        # p(y) and y^2 f are O(1); f(y) spans decades
+        [
+            ("distribution", "f_learned", "f_true", F_LABELS, False),
+            ("density", "prob_learned", "prob_true", P_LABELS, True),
+            ("y2f", "y2f_learned", "y2f_true", _Y2F_LABELS, True),
+        ],
+        clock_name=_CLOCK,
+        phi_fit=True,
+        mixture=True,
+    )
 
 
 def _plot_training(plot_path, plot_dict):
@@ -80,30 +85,3 @@ def _plot_training(plot_path, plot_dict):
                 xs=xs,
                 logy=key in _LOGY_METRICS,
             )
-
-
-def _plot_setpoints(plot_path, plot_dict):
-    from matplotlib.backends.backend_pdf import PdfPages
-
-    sp = plot_dict["setpoints"]
-    pages = [
-        ("distribution", "f_learned", "f_true", F_LABELS, False),
-        ("density", "prob_learned", "prob_true", P_LABELS, True),
-        ("y2f", "y2f_learned", "y2f_true", _Y2F_LABELS, True),
-    ]
-    for name, learned_key, true_key, labels, fix_ylim in pages:
-        with PdfPages(f"{plot_path}/{name}.pdf") as file:
-            plot_three_panel(
-                file,
-                sp,
-                learned_key=learned_key,
-                true_key=true_key,
-                labels=labels,
-                clock_name=_CLOCK,
-                fix_ylim=fix_ylim,  # p(y) and y^2 f are O(1); f(y) spans decades
-            )
-    with PdfPages(f"{plot_path}/phi_fit.pdf") as file:
-        plot_phi_fit(file, sp, clock_name=_CLOCK)
-    if has_mixture(sp):
-        with PdfPages(f"{plot_path}/mixture.pdf") as file:
-            plot_mixture(file, sp, clock_name=_CLOCK)

@@ -81,7 +81,6 @@ def test_discrete_support_deals_balanced_rows_on_the_eval_grid():
     vals, counts = torch.unique(c, return_counts=True)
     assert torch.allclose(vals, prior.eval_grid(5).reshape(-1))
     assert counts.max() - counts.min() <= 1  # balanced deal, remainder spread by the shuffle
-    assert prior.stratified
     # a discrete axis is gated where it is drawn, a continuous one at its bounds
     assert torch.equal(prior.gate_grid(5), prior.eval_grid(5))
     assert ConditionPrior(mass=LogAxis(0.5)).sample(7).shape == (7, 1)
@@ -159,9 +158,9 @@ def test_condition_groups_recovers_the_strata_of_a_discrete_prior():
     # keyed on the FULL row by default, so a discrete x continuous product is NOT stratified
     prod = ConditionPrior(mass=LogAxis(0.5, support=4), r=LinearAxis(2.01, 2.7))
     assert condition_groups(prod.sample(40)) is None
-    assert not prod.stratified  # one continuous column makes every drawn row unique
+    # ...but two DISCRETE axes are, on their product
     both = ConditionPrior(mass=LogAxis(0.5, support=4), r=LinearAxis(2.01, 2.7, support=3))
-    assert both.stratified
+    assert condition_groups(both.sample(48))[1] == 12
 
 
 def test_condition_groups_declines_a_continuous_prior_and_an_empty_condition():

@@ -23,14 +23,20 @@ def _curve(n, scale):
     }
 
 
-def test_collision_npz_records_roundtrip(tmp_path):
+def test_collision_npz_roundtrip(tmp_path):
     """One file per curve; MC files carry C_std, the analytic file does not (deterministic
-    quadrature); per-curve meta identifies the kind and the budget."""
+    quadrature); per-curve meta identifies the kind and the budget, and the analytic quadrature
+    fields never leak into an MC record."""
     data = {1000: _curve(5, 1.0), 10000: _curve(5, 2.0), "analytic": _curve(5, 3.0)}
     meta_common = {"n_grid": 5, "run_name": "test_0000"}
-    meta_by_key = {"analytic": {"n_F": 200}, 1000: {"accumulate": 1}}
 
-    paths = write_collision_npz(str(tmp_path), data, meta_common, meta_by_key)
+    paths = write_collision_npz(
+        str(tmp_path),
+        data,
+        meta_common,
+        quadrature={"n_F": 200},
+        chunking={1000: {"accumulate": 1}},
+    )
     assert {p.rsplit("/", 1)[-1] for p in paths} == {
         "beans_collision_n1000.npz",
         "beans_collision_n10000.npz",
@@ -43,6 +49,10 @@ def test_collision_npz_records_roundtrip(tmp_path):
     mc_meta = json.loads(str(mc["meta"]))
     assert mc_meta["kind"] == "beans_mc" and mc_meta["nsamples"] == 10000
     assert mc_meta["run_name"] == "test_0000" and "accumulate" not in mc_meta
+    assert "n_F" not in mc_meta  # the analytic quadrature fields stay on the analytic records
+    assert (
+        json.loads(str(np.load(tmp_path / "beans_collision_n1000.npz")["meta"]))["accumulate"] == 1
+    )
 
     ana = np.load(tmp_path / "beans_collision_analytic.npz")
     assert set(ana.files) == {"p", "C", "meta"}  # no C_std by design

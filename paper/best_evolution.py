@@ -51,6 +51,9 @@ ENDPOINT_TOL = 1e-6
 CMAP = "Blues"
 CMAP_RANGE = (0.42, 0.95)  # below 0.42 the tint is too pale for a 1.3 pt line on white
 REFERENCE_STYLE = dict(color="k", lw=0.8, ls="--", zorder=0)
+# best_collision.py's guide rules: the labelled ticks of the short panels, drawn. Lighter than
+# REFERENCE_STYLE on purpose -- an exact level and a tick are not the same statement.
+GUIDE_STYLE = dict(color="k", lw=0.5, ls="--", zorder=0)
 N_YLIM = (0.893, 1.007)  # the curves run from 1 to the asymptote; anything wider is dead space
 N_YREF = (0.90, 0.95, 1.00)
 # the lower two panels are both fluctuations about 1 at the 1e-3 level, and share a scale so that
@@ -241,9 +244,15 @@ def plot_evolution(data, file):
         axis.set_ylim(*UNIT_YLIM)
         axis.set_yticks(UNIT_YREF)
         axis.set_ylabel(ylabel)
+        # the +-1e-3 ticks as rules too: a panel this short leaves no room to walk a wiggle back to
+        # its axis, and these two are the scale the whole panel is about
+        for level in UNIT_YREF:
+            if level != 1.0:  # 1.0 is the exact level drawn above, not a guide
+                axis.axhline(level, **GUIDE_STYLE)
     # the abscissa is the only thing that differs, and it reads on the same ticks, so it is a note
-    # rather than an axis of its own -- which is what lets all three panels share one clock
-    ax_c.text(0.985, 0.08, RESCALED_NOTE, transform=ax_c.transAxes, ha="right", va="bottom")
+    # rather than an axis of its own -- which is what lets all three panels share one clock. Bottom
+    # LEFT: every curve starts pinned at 1, so that corner is the one the data never enters.
+    ax_c.text(0.02, 0.08, RESCALED_NOTE, transform=ax_c.transAxes, ha="left", va="bottom")
 
     ax_c.set_xlim(0.0, t_max)
     ax_c.set_xlabel(r"$t$")

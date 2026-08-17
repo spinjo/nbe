@@ -7,12 +7,24 @@ from beans.logger import LOGGER
 from beans.pretrain import equilibrium_pretrain_closure, validation_grid
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.bath import SingleParticleBath
-from experiments.detbal.plots import plotter
+from experiments.detbal.plots import train_plotter
 from experiments.eval_utils import setpoint_vals
 
 
 class DetailedBalanceExperiment(BaseExperiment):
-    _plotter = staticmethod(plotter)
+    _train_plotter = staticmethod(train_plotter)
+    _EXTRA_METRIC_KEYS = (
+        "absdev_eta_density",
+        "absdev_energy_density",
+        "absdev_pressure_density",
+        "absdev_number_density",
+        "eta_density",
+        "energy_density",
+        "pressure_density",
+        "number_density",
+        "collision_dev",
+        "collision_std",
+    )
 
     def init_physics_post(self):
         self.bath = SingleParticleBath(particle=self.particles[0])
@@ -92,6 +104,7 @@ class DetailedBalanceExperiment(BaseExperiment):
     def plot_training(self):
         # before evaluate(), whose 1e5-sample collision draw can OOM; plot() has nothing left to add
         self._render_plots(
+            self._train_plotter,
             dict(
                 train_loss=self.train_loss,
                 val_loss=self.val_loss,
@@ -101,22 +114,8 @@ class DetailedBalanceExperiment(BaseExperiment):
                 setpoints=self.setpoints,
                 train_metrics=self.train_metrics,
                 val_metrics=self.val_metrics,
-            )
+            ),
         )
 
     def plot(self):
         pass  # plot_training covers it
-
-    def _extra_metric_keys(self):
-        return (
-            "absdev_eta_density",
-            "absdev_energy_density",
-            "absdev_pressure_density",
-            "absdev_number_density",
-            "eta_density",
-            "energy_density",
-            "pressure_density",
-            "number_density",
-            "collision_dev",
-            "collision_std",
-        )

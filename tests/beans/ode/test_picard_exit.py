@@ -22,7 +22,7 @@ def test_plateau_accepts_at_expressivity_floor():
     res = stepper.run_step(0.0, 0.1)
     assert res["flag"] == "healthy" and res["converged"]
     assert (
-        stepper.tel.current_picard("redchi2")[-1] > stepper.picard.chi2_acc
+        stepper.tel._spic.get("redchi2", [])[-1] > stepper.picard.chi2_acc
     )  # plateaued above the MC noise floor (expressivity-limited)
     assert res["iters"] >= 2  # descended, then plateaued for `patience` iters
 
