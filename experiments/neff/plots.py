@@ -280,9 +280,9 @@ def _plot_xdependence(cfg, plot_path, plot_dict):
 
 def _pages_closure(file, plot_dict):
     # debug closure telemetry (em_closure): (a) EM-solve integration drift rho_EM - [rho_EM,0 + W - Q]
-    # (~0 to scheme order), (b) Q_fitted - Q neutrino energy leak (fit's delta rho_nu vs the
-    # collision-flux fed to the EM solve), (c) Q_raw - Q Picard non-convergence energy. Committed-step
-    # x-axis only (held slots excluded from the accumulation).
+    # (~0 to scheme order), (b) Q_fitted - Q, the trapezoid meter's own discretization of the
+    # transfer the scheme moved. Both are PRIOR AVERAGES of per-row books (the stepper's
+    # drift_E_spread carries the row structure). Committed-step x-axis only (held slots excluded).
     import matplotlib.pyplot as plt
 
     if not plot_dict["em_closure"]:
@@ -300,13 +300,8 @@ def _pages_closure(file, plot_dict):
             plot_dict["q_leak"],
             "C1",
             r"$Q_\mathrm{fitted} - Q$",
-            "neutrino energy leak: fit's Δρ_ν vs the collision-flux fed to the EM solve",
-        ),
-        (
-            plot_dict["q_picard"],
-            "C2",
-            r"$Q_\mathrm{raw} - Q$",
-            "Picard non-convergence energy: live-iterate flux minus the flux the scheme committed",
+            "neutrino energy leak: the trapezoid meter's own discretization of the transfer the "
+            "scheme moved",
         ),
     ):
         if not y:

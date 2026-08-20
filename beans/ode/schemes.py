@@ -61,35 +61,70 @@ def _assemble(inp, history, coef, predictor=None):
     return SchemeTarget(g_target, None if predictor is None else g_target - predictor, err_std)
 
 
+def _euler_terms(inp):
+    return inp.g_minus, inp.dlogx, None
+
+
+def _euler_weights(inp):
+    return (1.0, 0.0, 0.0), inp.dlogx
+
+
+def _bdf2_coefficients(inp):
+    # w = h_{n+1}/h_n; a=(1+w)^2/(1+2w), b=-w^2/(1+2w), c=(1+w)/(1+2w), and a+b == 1 exactly
+    w = inp.dlogx / inp.dlogx_prev
+    return (1.0 + w) ** 2 / (1.0 + 2.0 * w), -(w**2) / (1.0 + 2.0 * w), (1.0 + w) / (1.0 + 2.0 * w)
+
+
 def _bdf2_terms(inp):
     """(history, coef, predictor) of the variable-step BDF2 target, w = h_{n+1}/h_n:
-    g_{n+1} = a*g_n + b*g_{n-1} + c*h*s_{n+1}, a=(1+w)^2/(1+2w), b=-w^2/(1+2w), c=(1+w)/(1+2w).
+    g_{n+1} = a*g_n + b*g_{n-1} + c*h*s_{n+1}.
     The predictor is the noise-free linear extrapolation of the two snapshots."""
-    w = inp.dlogx / inp.dlogx_prev
-    a = (1.0 + w) ** 2 / (1.0 + 2.0 * w)
-    b = -(w**2) / (1.0 + 2.0 * w)
-    c = (1.0 + w) / (1.0 + 2.0 * w)
+    a, b, c = _bdf2_coefficients(inp)
     history = a * inp.g_minus + b * inp.g_prev
-    predictor = inp.g_minus + w * (inp.g_minus - inp.g_prev)
+    predictor = inp.g_minus + (inp.dlogx / inp.dlogx_prev) * (inp.g_minus - inp.g_prev)
     return history, c * inp.dlogx, predictor
 
 
-def _crank_nicolson_terms(inp):
-    """(history, coef, predictor) of the solution-history Crank-Nicolson target, r1 = h_{n+1}/h_n,
-    r2 = h_n/h_{n-1}: h*stilde_n = cA*g_n + cB*g_{n-1} + cC*g_{n-2}, with cA = r1*(2*r2+1)/(r2+1),
-    cB = -r1*(r2+1), cC = r1*r2^2/(r2+1). The coefficients are dimensionless (cA+cB+cC == 0 exactly,
-    so the history weight sums to 1) and the predictor is BDF2's."""
+def _bdf2_weights(inp):
+    a, b, c = _bdf2_coefficients(inp)
+    return (a, b, 0.0), c * inp.dlogx
+
+
+def _crank_nicolson_coefficients(inp):
+    # r1 = h_{n+1}/h_n, r2 = h_n/h_{n-1}; h*stilde_n = cA*g_n + cB*g_{n-1} + cC*g_{n-2}. The
+    # coefficients are dimensionless and cA+cB+cC == 0 exactly, so the history weight sums to 1.
     r1 = inp.dlogx / inp.dlogx_prev
     r2 = inp.dlogx_prev / inp.dlogx_prev2
-    cA = r1 * (2.0 * r2 + 1.0) / (r2 + 1.0)
-    cB = -r1 * (r2 + 1.0)
-    cC = r1 * r2**2 / (r2 + 1.0)
+    return r1 * (2.0 * r2 + 1.0) / (r2 + 1.0), -r1 * (r2 + 1.0), r1 * r2**2 / (r2 + 1.0)
+
+
+def _crank_nicolson_terms(inp):
+    """(history, coef, predictor) of the solution-history Crank-Nicolson target; the predictor is
+    BDF2's."""
+    cA, cB, cC = _crank_nicolson_coefficients(inp)
     history = inp.g_minus + 0.5 * (cA * inp.g_minus + cB * inp.g_prev + cC * inp.g_prev2)
-    predictor = inp.g_minus + r1 * (inp.g_minus - inp.g_prev)
+    predictor = inp.g_minus + (inp.dlogx / inp.dlogx_prev) * (inp.g_minus - inp.g_prev)
     return history, 0.5 * inp.dlogx, predictor
 
 
+def _crank_nicolson_weights(inp):
+    cA, cB, cC = _crank_nicolson_coefficients(inp)
+    return (1.0 + 0.5 * cA, 0.5 * cB, 0.5 * cC), 0.5 * inp.dlogx
+
+
+def _rung(inp, n_prev):
+    """(terms, weights) of the highest rung this step's history supports, self-starting downward."""
+    if n_prev < 1 or inp.g_prev is None or inp.dlogx_prev is None:
+        return _euler_terms, _euler_weights
+    if n_prev < 2 or inp.g_prev2 is None or inp.dlogx_prev2 is None:
+        return _bdf2_terms, _bdf2_weights
+    return _crank_nicolson_terms, _crank_nicolson_weights
+
+
 class IntegratorScheme:
+    """The rung ladder is shared; a scheme is its `n_prev_solutions` and its error advertisement.
+    The base itself is the implicit-Euler rung."""
+
     n_prev_solutions = 0  # committed snapshots (g_{n-1}, g_{n-2}, ...) the scheme consumes
     # whether build() returns a non-None err (enables pi) ONCE the history rungs are filled: the
     # self-start rungs return None, and run_step skips the accuracy gate for those opening steps
@@ -99,14 +134,22 @@ class IntegratorScheme:
     error_order = 1
 
     def build(self, inp: SchemeInputs) -> SchemeTarget:
-        raise NotImplementedError
+        terms, _ = _rung(inp, self.n_prev_solutions)
+        return _assemble(inp, *terms(inp))
+
+    def history_weights(self, inp: SchemeInputs):
+        """(w_minus, w_prev, w_prev2, coef) of the same rung build() takes:
+        g_target = w_minus*g_minus + w_prev*g_prev + w_prev2*g_prev2 + coef*s, before any Patankar
+        rearrangement. Every moment is linear in g, so a bath coupled through this species reads the
+        committed flux off the fit change -- [moment(fit) - moment(history)]/coef -- with no MC
+        ratio and no discretization of the condition."""
+        _, weights = _rung(inp, self.n_prev_solutions)
+        (w_minus, w_prev, w_prev2), coef = weights(inp)
+        return w_minus, w_prev, w_prev2, coef
 
 
 class ImplicitEuler(IntegratorScheme):
     """g_{n+1} = g_n + h*s_{n+1}; first-order, L-stable. The live term is the only collision."""
-
-    def build(self, inp):
-        return _assemble(inp, inp.g_minus, inp.dlogx)
 
 
 class CrankNicolson(IntegratorScheme):
@@ -120,13 +163,6 @@ class CrankNicolson(IntegratorScheme):
     n_prev_solutions = 2
     has_embedded_error = True
 
-    def build(self, inp):
-        if inp.g_prev is None or inp.dlogx_prev is None:
-            return _assemble(inp, inp.g_minus, inp.dlogx)
-        if inp.g_prev2 is None or inp.dlogx_prev2 is None:
-            return _assemble(inp, *_bdf2_terms(inp))
-        return _assemble(inp, *_crank_nicolson_terms(inp))
-
 
 class BDF2(IntegratorScheme):
     """2nd-order backward differentiation formula; A- and L-stable. History is the two previous
@@ -135,8 +171,3 @@ class BDF2(IntegratorScheme):
 
     n_prev_solutions = 1
     has_embedded_error = True
-
-    def build(self, inp):
-        if inp.g_prev is None or inp.dlogx_prev is None:
-            return _assemble(inp, inp.g_minus, inp.dlogx)
-        return _assemble(inp, *_bdf2_terms(inp))

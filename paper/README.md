@@ -6,12 +6,23 @@ table, a bad run shows up there and not in the picture.
 
 | figure | data |
 |---|---|
-| `equilibrium.pdf` | `bash paper/equilibrium_runs.sh` — local, ~6 min |
+| `equilibrium.pdf` | `bash paper/equilibrium_runs.sh` — local, ~11 min |
 | `best_collision.pdf` + `best_collision.txt` | `bash paper/collision_runs.sh` — local, ~25 min (BEST's own solver + beans plain and MadNIS-sampled, 2→2 and 2→3) |
 | `best_evolution.pdf` | copy `runs/<scan>/<run>/plots_0/coupling.npz` to `best_evolution.npz` — cluster (~4 h), `reproduce.sh` WAVE F |
-| `neff_evolution.pdf` | a `neff_runC` march with `evaluation.march_npz_dir=paper` — local, ~12 min (see below) |
+| `neff_evolution.pdf` | p1: a `neff_runC` march with `evaluation.march_npz_dir=paper` — local, ~8 min. p2: `neff_spectra.npz`, cluster, ~11.6 GPU-h (see below) |
 | `neff_bsm.pdf` | one amortized (m_phi, r) march over the scan grid — cluster; see `neff_iia/README.md` |
 | `neff_table.tex` | none: hand-maintained, every cell's run named in its header comment |
+
+`equilibrium.pdf`'s two pages come from two different run sets, and `equilibrium_runs.sh` produces
+both. Page 1 is the *converged* fit: one 1500-iteration seed-0 run per case, kept as
+`equi_<case>.mixture.npz`. Page 2 is the *convergence*, and the fit lands in a seed-dependent basin
+(so a single seed would be a lottery ticket, not a result): ten independent seeds per case per
+optimizer, each cut to just past the plotted 100-iteration window, kept as
+`equi_seeds/<case>.s<seed>.[adam_]telemetry.npz`. The figure draws the geometric mean over seeds with
+a ±1σ band, both taken in log space — on a log axis spanning six decades an arithmetic mean is just
+the worst seed, and its band would reach below zero. A seed that *totally failed* (non-finite, or no
+improvement on the untrained network — `FAIL_GAIN`) is dropped from its band and named in the console
+table; as of 2026-08-20 none of the 40 runs is dropped.
 
 Both run scripts regenerate their npz in place and delete the run directory afterwards. They can do
 that because neither figure marches: `equilibrium_runs.sh` sets `logx_max == logx_min` and
@@ -57,6 +68,33 @@ unselected draw. Both sit inside that ensemble; an arm selected on its endpoint 
 endpoints. If you re-run WAVE F, expect the endpoint column to move by ~1e-3 and the collapse column
 not to.
 
+`neff_evolution.pdf` page 2 is page 1's bottom panel resolved in momentum: that panel integrates the
+heating, page 2 shows where in `y` it sits and what the literature's momentum-averaged ansatz makes
+of it. It needs a PAIR of Run C marches at identical physics differing only in `model.neutrino_fd` —
+`neff_sm_final.sh`'s arms C (spectral) and B (ansatz), ten seeds each, because a one-seed gap of
+0.1% could be the ansatz or the draw. `scripts/neff_spectra_drop.py` collects the two ensembles'
+`plots_0/endpoint_spectra.npz` into `neff_spectra.npz` and hard-errors if the arms disagree on
+anything but `neutrino_fd`.
+
+Both arms report `f` on the same comoving grid without any rescaling on our part: `setpoint_vals`
+evaluates at `y = z * particle.temperature`, and `temperature` is the *fixed* boundary `T0 = 1` for
+`LearnedParticle` and `EquilibriumParticle` alike (the learned `T` lives in
+`_temperature_per_condition`). Both the drop script and `check_spectra` re-assert that by requiring
+`f_equilibrium` to be literally `1/(exp(y)+1)`.
+
+Read the printed page-2 table by its two marked rows. `N_eff` agrees between the arms to 3e-5 — the
+ansatz is safe for the observable — while the spectra part company by up to 1.1 percentage points in
+the `nu_e` tail, which is the ratio panel. That contrast is page 2's claim, and it is the one a
+momentum-averaged code cannot make about itself. The `lit` row is a sanity anchor, not a
+like-for-like reference: Akita's `delta f/f` at `y = 5` is a no-QED number and these arms run
+`qed_order=3`.
+
+The two pages are different runs and do not share a QED order (page 1 is one laptop-budget
+`qed_order=0` march, page 2 a ten-seed cluster pair at `qed_order=3` and shipped precision). Each
+page's claim survives that — page 1 is a shape, page 2 a ratio between two arms that are
+like-for-like with *each other* — but do not read an `N_eff` across them. `check_spectra` does
+enforce that the two npz share the march window, the process set, and the species.
+
 `neff_evolution.py` has no run script either, but for the opposite reason: one command is enough.
 Neutrino decoupling is a full march from x = 0.01 to x ~ 148, and the figure is a shape, not a
 precision claim, so it does not need production budget —
@@ -68,17 +106,23 @@ venv/bin/python run.py --config-name=neff_runC exp_type=neff seed=0 run_name=pap
     evaluation.march_npz_dir=paper evaluation.march_npz_name=neff_evolution
 ```
 
-is 156 committed steps in ~12 min on one laptop GPU (0.6 GB; production's 2000x2000 is what OOMs
+is 158 committed steps in ~8 min on one laptop GPU (0.6 GB; production's 2000x2000 is what OOMs
 there, not the march). Only the MC budget is cut — `rtol` stays at the config's own 1e-4, which is
-what makes the endpoint quotable: N_eff 3.034347 against the 3.0341(2) target, per-species
-1.00961/1.00393 against the literature's 0.94%/0.43%.
+what makes the endpoint quotable: N_eff 3.034306 against the 3.0341(2) target, per-species
+1.00957/1.00397 against the literature's 0.94%/0.43%.
 
-That the cut is safe is measured, not assumed. `reproduce.sh` WAVE P ran the same march at production
-budget (`batchsize` 1000, `collision.nsamples` 5000 — 39x the inner MC here) on three seeds:
-N_eff 3.034372 / 3.034422 / 3.034395, a spread of 5e-5 about 3.034396. The laptop command lands 4.9e-5
-below that ensemble, well inside the 2e-4 the target itself carries. Buying 39x the MC moves N_eff by
-less than the seed spread, so the figure is generated by the command above and stays reproducible on
-a laptop; the cluster ensemble is the cross-check, not the artefact.
+That the cut is safe is measured, not assumed. The same march at production budget (`batchsize` 1000,
+`collision.nsamples` 5000 — 39x the inner MC here) on three seeds reads N_eff 3.034506 / 3.034493 /
+3.034478, a spread of 3e-5 about 3.034492 (scan38's `Y_nC`; `reproduce.sh` WAVE P is the same recipe
+and read 3.034396 before quad-flux). The laptop command lands 1.9e-4 below that ensemble, inside the
+2e-4 the target itself carries.
+
+**Read one laptop march to ~3e-4, no better.** At `nsamples=128` that is the run-to-run floor:
+scan38's `E_r10_s0` is this exact recipe at this exact seed on an A30 and reads 3.034606, 3.0e-4 from
+the laptop's 3.034306, because GPU scalar arithmetic is not bit-exact across devices. The 1.9e-4 gap
+to the production ensemble is therefore scatter, not a measured cost of the reduced budget — buying
+39x the MC does not demonstrably move N_eff at all. The figure stays a laptop command; the cluster
+ensemble is the cross-check, not the artefact.
 
 **Do not cut `rtol` to 1e-3 to make it a 5-min run.** That is what the shipped npz used to do, and
 runC's whole rtol dependence is EM-sector time truncation: at 1e-3 the march takes 57 steps instead
@@ -126,19 +170,51 @@ sibling arms of its own sbatch array — all ten share a byte-identical `source.
 stamp `aa1be63-dirty` themselves. `experiments/best/plots.py::_plot_coupling` now writes it directly,
 so the next WAVE F needs no such reconstruction.
 
-The `equi_*.telemetry.npz` still carry no sha, and deliberately: they come from `beans/telemetry.py`,
-which is generic solver code, and `git_sha` is an `experiments/` helper. Each is written by the same
-run and in the same moment as its `equi_*.mixture.npz` sibling, which does carry one — read the tree
-off that.
+The `equi_seeds/*.telemetry.npz` still carry no sha, and deliberately: they come from
+`beans/telemetry.py`, which is generic solver code, and `git_sha` is an `experiments/` helper. They
+are written by the same script and in the same pass as the `equi_*.mixture.npz` files, which do carry
+one — read the tree off those.
 
 `bbox_inches="tight"` is banned here — it sizes each page to its own labels. Scripts declare
-`PAGE`/`MARGINS` and a `_save` helper instead. Two pairs are set side by side and each shares its
-partner's constants verbatim, so the pages are identical rectangles: `best_evolution.py` takes
-`best_collision.py`'s, and `neff_bsm.py` takes `neff_evolution.py`'s.
+`PAGE`/`MARGINS` and a `_save` helper instead. `best_evolution.py` takes `best_collision.py`'s
+constants verbatim, so that pair is one rectangle set twice.
 
-**`PAGE`'s width is what sets the type size on the printed page**, not `FONTSIZE` alone: two figures
-included at the same `\includegraphics` width are scaled by page-width, so a figure declared an inch
-wider renders every label proportionally smaller beside its neighbour. Match the width first. Only
-`MARGINS["right"]` may differ within a pair, and only for a colorbar — `neff_bsm.py` needs
-0.925 against `neff_evolution.py`'s 0.98; `left`/`top`/`bottom` must agree or the axes boxes will not
-line up.
+**Whichever dimension a group is included at, that dimension sets the type size** — not `FONTSIZE`
+alone. Figures included at a common `\includegraphics` *width* are scaled by page-width, so declaring
+one an inch wider renders its labels proportionally smaller than its neighbour's; figures included at
+a common *height* are scaled by page-height instead, and then the widths are free. Decide which
+before touching `PAGE`.
+
+`neff_evolution.pdf` (both pages) and `neff_bsm.pdf` page 1 are the **one-row group**. They are
+included at `width=0.24, 0.24, 0.49\textwidth` — widths *proportional to their own* (2.49 / 2.49 /
+5.05 in), which is what makes the scale factor common and so the rendered type identical. They share
+`FONTSIZE`, `AXES_H` and `PAD_V`; equal `AXES_H + PAD_V` is what puts the three axes boxes on one top
+and one bottom line. Change one file's `AXES_H` and you must change the other's.
+
+`AXES_H` is the axes height alone, and `PAD_V` (the type gutters) deliberately does NOT scale with
+it: at fixed `FONTSIZE` the x-label and tick labels need the same inches whatever the axes does. So
+taking `AXES_H` to 80% takes the page to 84%, not 80% — quote the axes number, not the page number,
+when someone asks for a height change.
+
+**Shrinking `AXES_H` breaks legends before it breaks anything else.** A key is sized in points, so it
+claims a larger share of a shorter panel — `LEGEND_KW` is one shared, hard-trimmed style precisely so
+that share is a single number, and `RHO_YLIM`/`G_YLIM` in `neff_evolution.py` are set by where the
+key's lower edge lands, not by the curves. Re-check them after any `AXES_H` change, and re-check them
+against the curve under the key's *x*-range, not the curve's global maximum. Their widths are deliberately different: `neff_evolution.py` compresses its x axis to
+`AXES_W = 1.48` in because both its panels are one curve against one reference, while `neff_bsm.py`
+keeps `BLOCK_W = 4.07` in because that page is a 2-D plane and narrowing it would drop cells rather
+than white space.
+
+Within that group the horizontal margins are **measured, in inches, not fractions**
+(`GUTTER`, `YLABEL_IN`): each side gets the artist that lands in it plus ~0.02 in, so the gap between
+two adjacent figures is their labels and nothing else. A fractional margin rescales the gutter with
+the page, which is how narrowing a figure silently clips its y-label instead of its axes. Ink outside
+the page is dropped without an error, so re-measure after any change:
+
+```python
+fig.get_tightbbox(fig.canvas.get_renderer())   # inches, artists only; all four slacks must be > 0
+```
+
+The gutters differ between the two files on purpose — `"1.000"` is a wider y tick than `"2.0"`, and
+`neff_bsm.py`'s right side has to hold a colorbar's tick labels and axis label, which sit *outside*
+`BLOCK_W`. Copying one file's `GUTTER` into the other reintroduces the white space this removed.

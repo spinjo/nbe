@@ -9,7 +9,6 @@ import math
 import torch
 
 from beans.bath import Bath, CollisionStepTerm, CollisionTerm
-from beans.conditioning import condition_groups, group_sum, stratum_columns
 from beans.estimators import ratio_flux
 from beans.kinematics import minkowski_inner
 from beans.logger import LOGGER
@@ -53,12 +52,9 @@ class NeffBathBase(Bath):
         self.em_marched = bool(em_marched)
         self.em_ip = 0  # the electron / EM species' bath index
         self.em_last = None  # last _em_step_term's source channels; see em_source_channels()
-        # each neutrino's drho_nu/dlogx (+SE) for the EM source's Q, per Picard iterate: the COMMITTED
-        # flux once the stepper hands it back, the live one until then (_nu_flux_raw stays live)
+        # each neutrino's per-control-point drho_nu/dlogx for the EM source's Q, handed over by the
+        # stepper once per Picard iterate (set_coupling_source)
         self._nu_flux = {}
-        self._nu_flux_raw = {}
-        self.flux_min_rows = 4  # rows per stratum below which the per-point ratio is warned about
-        self._flux_rows_warned = False
         self.electron = self.particles[0]  # electron is always bath particle 0
         # the photon is the unique boson (electron/neutrinos are fermions); None without one
         self.photon = next((p for p in self.particles if p.is_boson), None)
@@ -68,9 +64,8 @@ class NeffBathBase(Bath):
 
     @property
     def flux_keys(self):
-        # keys of _nu_flux the EM sink sums: one per neutrino species. Under mixing the oscillation
-        # source is excluded from each species' flux before it lands here -- it moves zero NET
-        # neutrino energy analytically, so summing the collision parts is exact.
+        # keys of _nu_flux the EM sink sums: one per neutrino species. coupling_source_ips() is this
+        # gated on em_coupling -- the ONLY gate; with coupling off nothing is ever pushed.
         return self._nu_ips
 
     # --- EM sector source = eq. 243 energy balance ---------------------------------------------------
@@ -92,142 +87,62 @@ class NeffBathBase(Bath):
         dofs_g = float(self.photon.dofs) if self.photon is not None else 0.0
         return float(rho_e), float(P_e), dofs_g * math.pi**2 / 30 * T**4
 
-    @staticmethod
-    def _ratio_flux(h, num_per, den_per, groups=None):
-        # `groups` (inverse indices, n_groups) generalizes beans.estimators.ratio_flux's single ratio
-        # to one INDEPENDENT ratio per control point: unbiased per point, no basis, no truncation. A
-        # global polynomial projection in condition was measured biased -- the flux's Legendre
-        # spectrum decays too slowly across the annihilation front for any usable order.
-        if groups is None:
-            return ratio_flux(h, num_per, den_per)
-        inv, n_groups = groups
-        u = h * num_per
-        v = h * den_per
-        den = v.sum()
-        if den.abs() < _TINY:
-            return 0.0, 0.0
-        us = group_sum(u, inv, n_groups)
-        vs = group_sum(v, inv, n_groups)
-        Fg = torch.where(vs.abs() > _TINY, us / vs, us.new_zeros(()))
-        F = Fg[inv].detach()  # a cached flux must never pin the previous iterate's autograd graph
-        # This SE is a WITHIN-stratum spread, so it reads perfectly precise on a stratum of one --
-        # where it is least trustworthy -- because (u - F v) vanishes identically there. It feeds the
-        # step term's std and must stay finite, so _flux_groups warns on thin strata instead.
-        rows = torch.bincount(inv, minlength=n_groups).to(v.dtype)[inv]
-        # Bessel n/(n-1) per row: inert at n=1, a 5% correction by n=10
-        resid = ((u - F * v).pow(2) * rows / (rows - 1.0).clamp(min=1.0)).sum()
-        return F, float(resid.sqrt() / den.abs())
-
-    def _flux_groups(self, p):
-        """(inverse indices, n_groups) of the outer batch's condition strata -- rows sharing a
-        control point EXACTLY on every column the batch can afford to resolve -- or None when the
-        flux is the plain scalar ratio (unconditional march).
-
-        The flux is a ratio of two y-integrals at fixed condition, so a stratum needs several rows to
-        average the y direction over. `stratum_columns` spends the batch on the axes it can afford
-        and drops the rest, keeping a continuous axis continuous IN TRAINING while the flux carries a
-        prior average over it. When not even the coarsest axis fits, the full key is used anyway --
-        one row per stratum, a ratio of integrands rather than of integrals -- and `flux_min_rows`
-        warns once."""
-        condition = p.condition
-        columns = stratum_columns(condition, self.flux_min_rows)
-        groups = condition_groups(condition, min_rows=1, columns=columns or None)
-        if groups is None:
-            return None
-        inv, n_groups = groups
-        rows = condition.shape[0] / n_groups
-        if rows < self.flux_min_rows and not self._flux_rows_warned:
-            self._flux_rows_warned = True
-            LOGGER.warning(
-                f"nu->EM flux: {n_groups} control points in a batch of {condition.shape[0]} "
-                f"({rows:.1f} rows each). The per-point ratio averages the y integral over that "
-                f"many samples; below {self.flux_min_rows} it is a ratio of integrands, not of "
-                "integrals. Set model.bsm.mass_support to stratify, or raise training.batchsize."
-            )
-        return inv, n_groups
-
-    def _nu_flux_of(self, ip, y, step):
-        # neutrino energy flow drho_nu/dlogx (+ SE) from the SAME outer samples / step term the fit
-        # consumes, so the energy the EM sink removes equals what the neutrino absorbs (per step, same
-        # MC realization): flux_E = sum(E step/q)/sum(E g/q); drho_nu/dlogx = flux_E * rho_nu.
-        p = self.particles[ip]
-        y = y.reshape(-1)
-        E = p.get_energy(y).reshape(-1)
-        # q must match the TILTED outer measure the y were drawn from, else the ratio picks up a
-        # spurious factor of E; outer_log_prob is that density, matching the stepper's _gn_inputs.
-        q = p.outer_log_prob(y).reshape(-1).exp()
-        g = y**2 * p.get_f(y).reshape(-1)  # live y^2*f, NUMBER units (the IS integrand for rho)
-        step = p.to_number_units(y, step.reshape(-1))  # untilt to match g's units (no-op at p=1)
-        groups = self._flux_groups(p)
-        flux_E, se_frac = self._ratio_flux(E, step / q, g / q, groups)
-        if groups is None:
-            rho_nu = float(p.get_energy_density().mean())
-            return flux_E * rho_nu, se_frac * abs(rho_nu)
-        # conditional: both factors are per control point (each row has its own m_phi -> its own
-        # T_EM, hence its own flux and its own rho_nu)
-        rho_nu = p.get_energy_density().detach().reshape(-1)
-        return flux_E * rho_nu, se_frac * float(rho_nu.abs().mean())
+    def coupling_source_ips(self):
+        return tuple(self.flux_keys) if self.em_coupling else ()
 
     @torch.no_grad()
-    def set_committed_step_term(self, ip, y, step_term):
-        # s_eff replaces the live term in Q: the sink removes exactly what the fit absorbs.
-        if self.em_coupling and ip in self._nu_ips:
-            self._nu_flux[ip] = self._nu_flux_of(ip, y, step_term)
+    def set_coupling_source(self, sources):
+        # drho_nu_j/dlogx per control point, by the stepper's exact quadrature of the committed fit
+        # change. No MC ratio, so no condition strata: every row carries its OWN m_phi and r, and the
+        # sink below resolves both exactly rather than through a prior average.
+        self._nu_flux = {ip: q.detach().reshape(-1) for ip, q in sources.items()}
 
     @contextlib.contextmanager
     def diagnostic_eval(self):
-        # flux cache and EM source channels are per-Picard-iterate solve state; a telemetry redraw
-        # must leave them alone
-        saved = (dict(self._nu_flux), dict(self._nu_flux_raw), self.em_last)
+        # the EM source channels are per-Picard-iterate solve state; a telemetry redraw must leave
+        # them alone
+        saved = self.em_last
         try:
             yield
         finally:
-            self._nu_flux, self._nu_flux_raw, self.em_last = saved
+            self.em_last = saved
 
     @torch.no_grad()
     def get_collision_step_term(self, y1, nsamples, ip=0, accumulate=1, for_training=True):
         if self.em_marched and ip == self.em_ip:  # EM species: return the energy-balance source
             return self._em_step_term(y1)
-        term = super().get_collision_step_term(
+        return super().get_collision_step_term(
             y1, nsamples, ip=ip, accumulate=accumulate, for_training=for_training
         )
-        if self.em_coupling and ip in self._nu_ips:  # cache this species' flux for the EM sink
-            self._nu_flux[ip] = self._nu_flux_raw[ip] = self._nu_flux_of(ip, y1, term.step_term)
-        return term
 
     def _em_step_term(self, y1):
-        # source = (rho_e - 3 P_e) - Q, one value per outer slot; std from the MC part (Q) only -- the
-        # analytic (rho_e - 3 P_e) contributes zero variance. PER ROW, not row-averaged: under a
-        # conditional march every control point carries its own m_phi and hence its own T_EM, and a
-        # mean-then-broadcast source is a Jensen error quadratic in the prior width.
+        # source = (rho_e - 3 P_e) - Q, one value per outer slot, both parts NOISE-FREE: the electron
+        # moments are exact quadrature and Q is the quadrature of the neutrinos' committed fit change.
+        # PER ROW, not row-averaged: under a conditional march every control point carries its own
+        # m_phi and hence its own T_EM, and a mean-then-broadcast source is a Jensen error quadratic
+        # in the prior width.
         e = self.electron
         src = (e.get_energy_density() - 3.0 * e.get_pressure_density()).detach().reshape(-1)
-        Q, Q_raw, var = 0.0, 0.0, 0.0
-        if self.em_coupling:
-            for key in self.flux_keys:
-                q_j, se_j = self._nu_flux.get(key, (0.0, 0.0))
-                Q = Q + q_j
-                var += se_j * se_j
-                Q_raw += self._nu_flux_raw.get(key, (0.0, 0.0))[0]
+        Q = 0.0
+        for q in self._nu_flux.values():  # empty unless the stepper pushed, i.e. unless em_coupling
+            Q = Q + q
         ones = torch.ones_like(y1.reshape(-1))
         step_t = (src if src.shape[0] > 1 else src[0]) * ones - Q * ones
-        std_t = math.sqrt(var) * ones
         # the closure telemetry is a scalar per step, so a per-control-point channel enters it as its
-        # prior average (_mean)
+        # prior average (_mean). Those books are LINEAR, so they read the prior average of the
+        # per-row closures and a leak antisymmetric across the control points cancels inside them;
+        # the stepper's `drift_E_spread` is what says how much row structure there was to hide.
         self.em_last = {
             "src_new": float(src.mean()),
             "coupling_source": _mean(Q),
-            "coupling_source_raw": _mean(Q_raw),
-            "coupling_source_by_ip": {
-                k: _mean(self._nu_flux.get(k, (0.0, 0.0))[0]) for k in self.flux_keys
-            },
+            "coupling_source_by_ip": {k: _mean(self._nu_flux.get(k, 0.0)) for k in self.flux_keys},
         }
-        return CollisionStepTerm(step_term=step_t, std=std_t, c_over_h=step_t)
+        return CollisionStepTerm(step_term=step_t, std=torch.zeros_like(ones), c_over_h=step_t)
 
     def em_source_channels(self):
-        """The last _em_step_term's source channels (src_new / coupling_source[_raw] / _by_ip), or
-        None before the EM species has been stepped. The closure telemetry reads it on COMMITTED
-        steps only -- on a held slot it is the rejected attempt's state."""
+        """The last _em_step_term's source channels (src_new / coupling_source / _by_ip), or None
+        before the EM species has been stepped. The closure telemetry reads it on COMMITTED steps
+        only -- on a held slot it is the rejected attempt's state."""
         return self.em_last
 
 
@@ -464,6 +379,11 @@ class NeffMixing(NeffBathBase):
     ):
         super().__init__(me, GF, sin2w, *args, **kwargs)
         assert processes in ("self", "elastic", "all"), f"processes={processes} not supported"
+        assert not self.em_coupling, (
+            "mixing + nu->EM coupling is unsupported: the sink integrates each species' committed "
+            "fit change, which under mixing also carries the flavour exchange -- zero-sum across "
+            "the sector, but only to the fit residual, and that has never been measured"
+        )
         # the flavour slot map, from the dofs: neutrinos are the particles between the electron and
         # the photon, and each carries dofs/2 flavours (nu + nubar per flavour)
         nu_ips = list(range(1, len(self.particles) - 1))
@@ -646,32 +566,23 @@ class NeffMixing(NeffBathBase):
                 y1, nsamples, ip=ip, accumulate=accumulate, for_training=for_training
             )
         term = self._mixing_step_term(y1, nsamples, ip, accumulate, for_training=for_training)
-        if self.em_coupling:  # COLLISION flux only; the flavour exchange moves no net nu energy
-            coll = term.step_term - self._osc_step[ip]
-            self._nu_flux[ip] = self._nu_flux_raw[ip] = self._nu_flux_of(ip, y1, coll)
+        # LIVE-iterate energy moments of the two halves of the step term; their dof-weighted sum is
+        # the `osc_trace_E` meter, which is worth reading on runs that couple no sectors at all
+        self._osc_flux[ip] = self._live_flux(ip, y1, self._osc_step[ip])
+        self._coll_flux[ip] = self._live_flux(ip, y1, term.step_term - self._osc_step[ip])
         return term
 
-    @torch.no_grad()
-    def set_committed_step_term(self, ip, y, step_term):
-        if ip not in self.closure.species_ips:
-            super().set_committed_step_term(ip, y, step_term)
-            return
-        # s_eff = live - kappa*dg. With the exchange explicit (kappa = D_coll) the committed
-        # COLLISION flux is just s_eff - S_live: nothing of the exchange sits in the limiter, so
-        # what the species commits and what the sink is debited differ by the exchange alone --
-        # which is zero-sum pointwise. `osc_implicit` > 0 puts frac*kappa*dg back in the rate, and
-        # that term has to be undone here; it is also exactly the residual leak.
-        coll = step_term - self._osc_step[ip]
-        if self.osc_implicit:
-            frac = self._osc_frac[ip]
-            coll = coll + frac * (self._live_step[ip] - step_term)
-        # both fluxes cached unconditionally: their dof-weighted sum is the `osc_trace_E` meter, and
-        # it is worth reading on runs that do not couple the sectors at all
-        coll_flux = self._nu_flux_of(ip, y, coll)
-        self._osc_flux[ip] = self._nu_flux_of(ip, y, self._osc_step[ip])[0]
-        self._coll_flux[ip] = coll_flux[0]
-        if self.em_coupling:
-            self._nu_flux[ip] = coll_flux
+    def _live_flux(self, ip, y, step):
+        # drho/dlogx of a live step term: flux_E = sum(E step/q)/sum(E g/q), times rho. q must match
+        # the TILTED outer measure the y were drawn from, else the ratio picks up a spurious E.
+        p = self.particles[ip]
+        y = y.reshape(-1)
+        E = p.get_energy(y).reshape(-1)
+        q = p.outer_log_prob(y).reshape(-1).exp()
+        g = y**2 * p.get_f(y).reshape(-1)  # live y^2*f, NUMBER units (the IS integrand for rho)
+        step = p.to_number_units(y, step.reshape(-1))  # untilt to match g's units (no-op at p=1)
+        flux_E, _ = ratio_flux(E, step / q, g / q)
+        return flux_E * float(p.get_energy_density().mean())
 
     @torch.no_grad()
     def mixing_diagnostics(self, y, nsamples=0):

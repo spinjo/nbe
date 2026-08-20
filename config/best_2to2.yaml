@@ -17,10 +17,8 @@ model:
  log_coupling_width: 0.0  # half-width in decades of coupling^2 of the log-uniform coupling
                           # prior, so w=1 -> lambda in [0.316, 3.16]. >0 conditions the network
                           # on the coupling (condition_dim=1, MLP head: use
-                          # training=natgrad_gram); 0 = direct params
- coupling_support: 0      # >0 -> the prior is DISCRETE on that many interior control
-                          # points, so the per-point meters and pin rows sit exactly AT
-                          # sampled points; 0 = continuous
+                          # training=natgrad_gram) and every batch row draws its own; 0 = direct
+                          # params
  mass: 1.0
  mass0: 1.0
  temperature: 1.0         # a momentum unit here, not the gas temperature

@@ -210,3 +210,36 @@ def test_solve_loss_spike_at_a_warm_start_still_accepts():
     res = stepper.run_step(0.0, 0.1)
     assert res["converged"] and res["flag"] in ("healthy", "noop")
     assert res["fres"] < 1.0
+
+
+def test_cap_commits_relaxes_the_min_iters_collision_guard():
+    """min_iters == max_iters is a deadlock while a cap rolls back, and exactly "iterate to the cap"
+    once it commits."""
+    try:
+        PicardConfig(min_iters=8, max_iters=8)
+    except ValueError as e:
+        assert "cap_commits" in str(e)
+    else:
+        raise AssertionError("expected the collision guard to fire")
+    PicardConfig(min_iters=8, max_iters=8, cap_commits=True)
+
+
+def test_a_capped_step_is_usable_only_when_cap_commits():
+    """A cap exit leaves an ordinary iterate; `usable` is what tells run_march whether to keep it."""
+    torch.manual_seed(0)
+    toy = ConstParticle(1.0)
+    # max_iters=1 with the accepts disarmed: every step exits cap/max-iters
+    kw = dict(chi2_acc=None, eta_plateau=None, max_iters=1)
+    held = make_stepper(toy, LinearBath(toy, lam=0.5), picard=kw)
+    toy.set_logx(0.0)
+    toy.prepare(torch.zeros(1, 0).expand(8, -1))
+    res = held.run_step(0.0, 0.1)
+    assert res["flag"] == "cap" and not res["usable"] and not res["converged"]
+
+    torch.manual_seed(0)
+    toy = ConstParticle(1.0)
+    committed = make_stepper(toy, LinearBath(toy, lam=0.5), picard=dict(kw, cap_commits=True))
+    toy.set_logx(0.0)
+    toy.prepare(torch.zeros(1, 0).expand(8, -1))
+    res = committed.run_step(0.0, 0.1)
+    assert res["flag"] == "cap" and res["usable"]

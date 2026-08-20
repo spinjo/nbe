@@ -410,6 +410,18 @@ def _invariant_drift_pages(pg):
         "per-step per-species fractional energy drift (solid: >0, dashed: <0)",
         pg.species("drift_E", ylabel="drift_E (dE)", signed=True),
     )
+    pg.page(
+        "Invariant drift",
+        "worst control point's fractional energy drift over the coupled species -- the per-row "
+        "companion to drift_E, which is a prior average and hides a drift that cancels across rows",
+        pg.scalar("drift_E_max", ylabel="drift_E_max", scale="log"),
+    )
+    pg.page(
+        "Invariant drift",
+        "row spread of the committed energy transfer, max|Δρ-⟨Δρ⟩|/|⟨Δρ⟩| over the coupled species "
+        "-- what any meter that averages over the control points first cannot see",
+        pg.scalar("drift_E_spread", ylabel="drift_E_spread", scale="log"),
+    )
     for c, phys in (("n", "number"), ("E", "energy")):
         pg.page(
             "Invariant drift",

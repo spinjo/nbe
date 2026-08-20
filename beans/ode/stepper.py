@@ -6,7 +6,7 @@ each other's f. `_exit_decision` grades every iterate (noop / healthy / stall / 
 post-loop `err` and `cfl` gates can still turn an accepted iterate into a rejected step.
 
 `_residual_metrics` reduces the per-sample residual r = fit - g_target three ways in one pass, each
-maxed over species and, on a conditional march, over the condition's control points:
+maxed over species:
 
   redchi2  r in MC-noise units, median-based, ~1 at the noise floor. Gates `mc-floor`.
   sval     Fisher-weighted mean square, the optimizer's own objective; unnormalized, so only its
@@ -19,7 +19,6 @@ maxed over species and, on a conditional march, over the condition's control poi
 import math
 import time
 from dataclasses import dataclass, field
-from statistics import NormalDist
 
 import torch
 import torch.func
@@ -31,13 +30,7 @@ from beans.distributed import (
     is_master,
 )
 
-from ..conditioning import (
-    ConditionPrior,
-    condition_groups,
-    group_median,
-    group_sum,
-    stratum_columns,
-)
+from ..conditioning import ConditionPrior
 from ..estimators import ess, max_share, pareto_k, ratio_flux
 from ..natgrad.pins import Pins
 from ..stratified import sample_stratified
@@ -56,11 +49,6 @@ def _fold(values, reduce):
 
 def _mean(values):
     return float(sum(values) / len(values))
-
-
-# sd of a median of k chi^2_1 draws, relative to that median: 1/(2*f(m)*m*sqrt(k)) at m = the
-# chi^2_1 median and f its density there. Sets how far a per-stratum redchi2 scatters at the MC floor.
-_CHI2_MEDIAN_RSD = 2.333
 
 
 @dataclass
@@ -143,10 +131,6 @@ class _Progress:
 class ODEStepper:
     _MEM_POLL_EVERY = 10  # committed steps between GPU-memory samples (mem_get_info syncs)
     _CHI2_1_MEDIAN = 0.454936  # normalizes the robust reduced chi^2 to ~1 at the MC noise floor
-    # below this a stratum's median scatters too far for _chi_max_bias's asymptotic normal form, and
-    # the batch pools instead -- the conditional march deals 222 rows per control point at the
-    # shipped batchsize, so this only ever binds on a support the batch could not resolve anyway
-    _MIN_STRATUM_ROWS = 64
 
     def __init__(
         self,
@@ -216,6 +200,9 @@ class ODEStepper:
         # un-marched partners: prepared each step for the collision + Hubble, but carry no params
         marched = {id(p) for p in self.particles}
         self._extra_particles = [p for p in (bath.particles or ()) if id(p) not in marched]
+        # species another one is coupled to through their energy flux; the bath names them
+        coupled = set(bath.coupling_source_ips())
+        self._coupled = [j for j, ip in enumerate(self.ips) if ip in coupled]
 
     def _condition(self, n):
         if not self.condition_prior.dim:
@@ -262,52 +249,15 @@ class ODEStepper:
             return (en.noisefree_atol + en.noisefree_rtol * g_ref.abs()).clamp(min=self.eps)
         return en.atol + en.rtol * g_ref.abs() + en.c_mc * err_std
 
-    def _strata(self, condition):
-        """(inverse indices, n_groups, rows per stratum on the host and on the device) for this
-        step's control points, or None when the batch resolves a single one.
-
-        Fixed for the whole step, so the grouping and its row counts are built once and reused by
-        every iterate's residual. `stratum_columns` spends the batch on the axes it can afford,
-        keeping a continuous axis continuous rather than splitting it into strata of one."""
-        columns = stratum_columns(condition, self._MIN_STRATUM_ROWS)
-        if not columns:  # not even the coarsest axis fits; the joint key is finer still
-            return None
-        groups = condition_groups(condition, min_rows=self._MIN_STRATUM_ROWS, columns=columns)
-        if groups is None:
-            return None
-        inv, n_groups = groups
-        rows = group_sum(torch.ones_like(inv, dtype=condition.dtype), inv, n_groups)
-        return inv, n_groups, rows.tolist(), rows
-
-    @staticmethod
-    def _chi_max_bias(counts):
-        """The factor a MAX over strata reads above 1, for per-stratum medians of k residuals sitting
-        exactly at the MC noise floor -- so `chi2_acc` keeps meaning "at the noise floor" however many
-        control points the batch is dealt across.
-
-        A median of k chi^2_1 draws is asymptotically normal about _CHI2_1_MEDIAN with relative sd
-        _CHI2_MEDIAN_RSD/sqrt(k); Blom's plotting position gives the expected maximum of n_groups of
-        them. Exactly 1.0 at one stratum, which keeps the unstratified path bit-identical."""
-        a = NormalDist().inv_cdf((len(counts) - 0.375) / (len(counts) + 0.25))
-        return [1.0 + a * _CHI2_MEDIAN_RSD / math.sqrt(k) for k in counts]
-
     @torch.no_grad()
-    def _residual_metrics(
-        self, g_targets, g_minuses, err_stds, weights, gs, errs=None, strata=None
-    ):
+    def _residual_metrics(self, g_targets, g_minuses, err_stds, weights, gs, errs=None):
         """(redchi2, sval, fres, err) from ONE pass over r = g - g_target, plus the embedded local
         error when `errs` is supplied.
 
         `err` is None when no embedded estimate exists (a 1st-order scheme, or a multistep self-start
         rung). Species that do not gate the step are dropped from it, so it can be 0.0 with none
-        left. Combined by MAX, never pooled: pooling dilutes a small heterogeneous block by
-        1/sqrt(N_total) and hides an under-resolved step.
-
-        `strata` carries that rule across a conditional march's control points, which the three
-        normalized metrics would otherwise pool over: a mean across the strata lets the converged
-        control points accept the step on behalf of the one still moving. `sval` is exempt -- it is
-        UNNORMALIZED, so its pooled sum is already dominated by whichever control point carries the
-        largest residual, and it is the only metric the exit reads as a DIFFERENCE across iterates.
+        left. Combined across species by MAX, never pooled: pooling dilutes a small heterogeneous
+        block by 1/sqrt(N_total) and hides an under-resolved step.
 
         Two device fetches rather than the four the separate reductions would cost."""
         n = len(self.particles)
@@ -317,76 +267,38 @@ class ODEStepper:
             v <= self.eps
             for v in torch.stack([s.reshape(-1).abs().max() for s in err_stds]).tolist()
         ]
-        counts = strata[2] if strata else [max(gs[0].numel(), 1)]
+        rows = max(gs[0].numel(), 1)
         chi, sv, fr, scales = [], [], [], []
         for j in range(n):
             r = gs[j].reshape(-1) - g_targets[j].reshape(-1)
             std = err_stds[j].reshape(-1)
             scales.append(self._conv_scale(g_minuses[j].reshape(-1), std))
-            sv.append(self._per_stratum(r * r * weights[j].reshape(-1), strata, "sum"))
-            fr.append(self._per_stratum((r / scales[j]) ** 2, strata, "sum"))
+            sv.append((r * r * weights[j].reshape(-1)).sum())
+            fr.append(((r / scales[j]) ** 2).sum())
             if noisefree[j]:
                 sc = self._conv_scale(g_targets[j].reshape(-1), std, noisefree=True)
-                chi.append(self._per_stratum((r / sc) ** 2, strata, "mean"))
+                chi.append(((r / sc) ** 2).mean())
             else:  # err_std floored relative to its own max
                 floor = self.weight_rel_floor * std.max().clamp(min=self.eps)
                 z = r / std.clamp(min=floor)
-                chi.append(self._per_stratum(z * z, strata, "median"))
+                chi.append((z * z).median())
         err_terms = None
         if errs is not None and all(e is not None for e in errs):
-            err_terms = [
-                self._per_stratum((errs[j].reshape(-1) / scales[j]) ** 2, strata, "mean")
-                for j in range(n)
-            ]
-        # (species, n_groups) per block; one fetch for everything
+            err_terms = [((errs[j].reshape(-1) / scales[j]) ** 2).mean() for j in range(n)]
+        # one fetch for everything; host arithmetic from here, since a device divide differs in the
+        # last ulp and this drives the exit
         got = torch.stack(chi + sv + fr + (err_terms or [])).tolist()
-        # host arithmetic from here: a device divide differs in the last ulp and this drives the exit
-        bias = self._chi_max_bias(counts)
-        chi_by = [
-            self._worst(
-                [
-                    v if noisefree[j] else v / (self._CHI2_1_MEDIAN * b)
-                    for v, b in zip(got[j], bias, strict=True)
-                ]
-            )
-            for j in range(n)
-        ]
-        fres_by = [
-            self._worst([v / k for v, k in zip(got[2 * n + j], counts, strict=True)])
-            for j in range(n)
-        ]
-        total = sum(counts)
-        sval = max(sum(got[n + j]) / total for j in range(n))
-        err = (
-            None
-            if err_terms is None
-            else max((math.sqrt(self._worst(t)) for t in got[3 * n :]), default=0.0)
-        )
+        chi_by = [v if noisefree[j] else v / self._CHI2_1_MEDIAN for j, v in enumerate(got[:n])]
+        fres_by = [v / rows for v in got[2 * n : 3 * n]]
+        sval = max(v / rows for v in got[n : 2 * n])
+        err = None if err_terms is None else self._worst([math.sqrt(v) for v in got[3 * n :]])
         return self._worst(chi_by), sval, self._worst(fres_by), err
 
     @staticmethod
     def _worst(values):
-        """Max across the strata, NaN-propagating -- Python's max keeps whichever of a NaN pair comes
-        first, so a blown-up control point would survive or vanish by list order."""
+        """Max, NaN-propagating -- Python's max keeps whichever of a NaN pair comes first, so a
+        blown-up species would survive or vanish by list order."""
         return math.nan if any(v != v for v in values) else max(values)
-
-    @staticmethod
-    def _per_stratum(v, strata, how):
-        """(n_groups,) reduction of the per-row `v`, or (1,) when the batch has a single stratum.
-
-        "sum" stays unnormalized for the caller to divide on the host; "mean" and "median" come out
-        normalized, which is what keeps the single-stratum path the same device op it always was."""
-        assert how in ("sum", "mean", "median"), how
-        if strata is None:
-            return (
-                v.sum() if how == "sum" else v.median() if how == "median" else v.mean()
-            ).reshape(1)
-        inv, n_groups, _, rows = strata
-        assert v.numel() == inv.numel(), f"{v.numel()} rows against {inv.numel()} control points"
-        if how == "median":
-            return group_median(v, inv, n_groups)
-        totals = group_sum(v, inv, n_groups)
-        return totals if how == "sum" else totals / rows
 
     @staticmethod
     def _windowed_plateau(sval_hist, patience, eta_plateau):
@@ -536,7 +448,119 @@ class ODEStepper:
         consts_minus = [tuple(c.reshape(-1)[0].detach() for c in cs) for cs in consts_all]
         return params_minus, consts_minus, n_old, e_old
 
-    def _assemble(self, condition, dlogx, frozen, history):
+    @torch.no_grad()
+    def _row_drift(self, snapshots):
+        """(worst, spread) of the coupled species' energy-moment change over this step's control
+        points; (None, None) when nothing is coupled. One fetch, after the terminal prepare.
+
+        `worst` is max|drho|/rho over the rows -- the per-row companion to the prior-averaged
+        drift_E. `spread` is max|drho - <drho>| / |<drho>|: how much of the committed transfer a
+        prior average discards, hence how much room a leak antisymmetric in the condition has to
+        cancel inside any meter that averages first. It is Q's own relative spread, since
+        Q = drho/coef and coef does not vary across rows. Both are 0 unconditionally."""
+        if not snapshots:
+            return None, None
+        worst, spread = [], []
+        for j, (rho_minus, _, _) in snapshots.items():
+            drho = self.particles[j].get_energy_density().reshape(-1) - rho_minus
+            mean = drho.mean()
+            worst.append((drho.abs() / rho_minus.abs().clamp(min=self.eps)).max())
+            spread.append((drho - mean).abs().max() / mean.abs().clamp(min=self.eps))
+        return max(torch.stack(worst).tolist()), max(torch.stack(spread).tolist())
+
+    @torch.no_grad()
+    def _replay_moment(self, particle, condition, params, consts):
+        """Per-row energy moment of a frozen theta snapshot, by the species' own exact quadrature,
+        read under THIS node's measure.
+
+        The scheme combines its snapshots linearly in g at the new node, so the coupled moment has to
+        be the same linear functional on every one of them; a snapshot whose frozen constants have
+        since moved is a different function of y and cannot be replayed this way. Massless species --
+        the only ones a flux couples through here -- are constant in logx, so the assert is silent."""
+        live = {n: t.detach().clone() for n, t in particle.named_parameters()}
+        for name, t in particle.named_parameters():
+            t.copy_(params[name])
+        particle.prepare(condition)
+        now = particle.natgrad_constants(condition)
+        assert all(bool((c == c0).all()) for c, c0 in zip(now, consts, strict=True)), (
+            "a coupled species' natgrad_constants moved with logx, so its committed flux cannot be "
+            "read off the fit change; only a logx-independent species may carry the coupling"
+        )
+        rho = particle.get_energy_density().reshape(-1).clone()
+        for name, t in particle.named_parameters():
+            t.copy_(live[name])
+        particle.prepare(condition)
+        return rho
+
+    @torch.no_grad()
+    def _snapshot_moments(self, condition, frozen, history):
+        """{species index: [rho(g_minus), rho(g_prev), rho(g_prev2)]} for the species another one is
+        coupled to, at this node's measure; a missing history rung is None.
+
+        Hoisted for the whole attempt -- the snapshots do not depend on dlogx, only the scheme
+        weights that combine them do -- and exact at every control point, which is what lets the
+        condition stay continuous."""
+        params_minus, consts_minus = frozen
+        old, _, old2, _ = history
+        n_prev = self.scheme.n_prev_solutions
+        out = {}
+        for j in self._coupled:
+            p = self.particles[j]
+            snaps = [(params_minus[j], consts_minus[j])]
+            snaps.append(
+                (old[j].params, old[j].consts) if (n_prev >= 1 and old is not None) else None
+            )
+            snaps.append(
+                (old2[j].params, old2[j].consts) if (n_prev >= 2 and old2 is not None) else None
+            )
+            out[j] = [None if s is None else self._replay_moment(p, condition, *s) for s in snaps]
+        return out
+
+    @torch.no_grad()
+    def _push_coupling_source(self, dlogx, history, snapshots, it):
+        """Hand the bath each coupled species' committed energy flux at the live iterate,
+        Q = [rho(fit) - rho(history)]/coef, per control point.
+
+        The identity is the scheme's own (g_target = history + coef*s), so this IS the flux the step
+        commits -- with no MC ratio, hence exact wherever the condition happens to fall. The Picard
+        loop checks its exit BEFORE applying the GN step, so the iterate that commits is the one
+        whose Q built the coupled target; mid-solve both directions of the coupling lag one iterate,
+        which is what Picard is for."""
+        if not self._coupled:
+            return
+        old, dlogx_prev, old2, dlogx_prev2 = history
+        n_prev = self.scheme.n_prev_solutions
+        # only the rungs' presence and the step sizes select the weights; the snapshot lists stand in
+        # for the g's, which live at the outer y and are not needed here
+        w_minus, w_prev, w_prev2, coef = self.scheme.history_weights(
+            SchemeInputs(
+                None,
+                None,
+                dlogx,
+                g_prev=old if (n_prev >= 1 and old is not None) else None,
+                dlogx_prev=dlogx_prev,
+                g_prev2=old2 if (n_prev >= 2 and old2 is not None) else None,
+                dlogx_prev2=dlogx_prev2,
+            )
+        )
+        sources = {}
+        for j, (rho_minus, rho_prev, rho_prev2) in snapshots.items():
+            rho_hist = w_minus * rho_minus
+            if rho_prev is not None:
+                rho_hist = rho_hist + w_prev * rho_prev
+            if rho_prev2 is not None:
+                rho_hist = rho_hist + w_prev2 * rho_prev2
+            if it == 0:
+                # theta is still the warm start, where rho(fit) == rho(g_minus) and the general form
+                # returns MINUS the old slope. Seed the scheme's own predictor, +stilde_old (zero on
+                # a self-start rung, where the history IS g_minus).
+                q = (rho_hist - rho_minus) / coef
+            else:
+                q = (self.particles[j].get_energy_density().reshape(-1) - rho_hist) / coef
+            sources[self.ips[j]] = q
+        self.bath.set_coupling_source(sources)
+
+    def _assemble(self, condition, dlogx, frozen, history, snapshots, it):
         """One Picard iterate: draw the outer batch, evaluate the collision at the live state, build
         each species' scheme target and its GN fit weights. Returns (_Iterate, collision seconds)."""
         params_minus, consts_minus = frozen
@@ -546,6 +570,7 @@ class ODEStepper:
             p.prepare(condition)
         ys, g_targets, errs, err_stds, g_minuses, live_steps = [], [], [], [], [], []
         n_prev, wall = self.scheme.n_prev_solutions, 0.0
+        self._push_coupling_source(dlogx, history, snapshots, it)
         for j, p in enumerate(self.particles):
             y = self._draw_outer(p, 1).reshape(-1).detach()  # (Ns,) outer momenta
             broadcast_(y)  # multi-GPU: all ranks integrate the SAME outer points
@@ -586,13 +611,6 @@ class ODEStepper:
                     g_live=g_live,
                 )
             )
-            # the flux the scheme COMMITS: a bath coupled through this species must integrate it, not
-            # the live term. Pushed before the next species assembles (a coupled sink is marched last).
-            if kappa is not None:
-                s_eff = live.step_term.reshape(-1) - kappa.reshape(-1) * (
-                    target.g_target.reshape(-1) - g_live.reshape(-1)
-                )
-                self.bath.set_committed_step_term(self.ips[j], y, s_eff)
             ys.append(y)
             g_targets.append(target.g_target)
             errs.append(target.err)
@@ -613,9 +631,8 @@ class ODEStepper:
 
     @torch.no_grad()
     def _record_step_telemetry(self, itr, dn, dE, n_old, e_old, dlogx):
-        """Per-species step telemetry (axes B/D/E/F) into the open slot. Returns the species-0
-        injected-moment tuple (inj_n, inj_n_se, inj_E, inj_E_se) for run_march's selection-bias
-        accounting -- not itself a stored curve. Costs no collision evaluations."""
+        """Per-species step telemetry (axes B/D/E/F) into the open slot. Costs no collision
+        evaluations."""
         tel = self.tel
         self.pins.record(tel, n_old, e_old)  # E-axis: solve/pin motion, lengths, joint totals
         tel.rec_species("drift_n", dn)
@@ -635,13 +652,14 @@ class ODEStepper:
                 for w, g, t in zip(itr.weights, itr.gs, itr.g_targets, strict=True)
             ],
         )
+        # a noise-free species (an analytic source, e.g. neff's EM sink) has no z-score and no
+        # relative sigma; both would read as the clamp rather than as a measurement
+        noisy = [bool(s.std.abs().max() > self.eps) for s in itr.live]
         # median z-score of C/H vs 0: ~0.67 under detailed balance, >> 1 under real drift
-        tel.rec_species(
-            "snr",
-            torch.stack(
-                [(s.step_term.abs() / s.std.clamp(min=self.eps)).median() for s in itr.live]
-            ).tolist(),
-        )
+        snr = torch.stack(
+            [(s.step_term.abs() / s.std.clamp(min=self.eps)).median() for s in itr.live]
+        ).tolist()
+        tel.rec_species("snr", [v if ok else None for v, ok in zip(snr, noisy, strict=True)])
         # the in-march analogue of the paper sigma_bar: comparable at equal collision.nsamples
         tel.rec_species(
             "sigma_rel",
@@ -650,7 +668,9 @@ class ODEStepper:
                     (s.std.reshape(-1) / q).sum()
                     / (s.step_term.reshape(-1).abs() / q).sum().clamp(min=self.eps)
                 )
-                for s, q in zip(itr.live, qs, strict=True)
+                if ok
+                else None
+                for s, q, ok in zip(itr.live, qs, noisy, strict=True)
             ],
         )
         tel.rec_species(  # F-axis stiffness
@@ -659,20 +679,17 @@ class ODEStepper:
         )
 
         # MC-flux telemetry (B/E), untilted to NUMBER units: at g_power != 1 g_p is not the flux
-        Es, sn, gmn, tn = [], [], [], []
+        Es, sn, gmn = [], [], []
         for j, p in enumerate(self.particles):
             y = itr.ys[j].reshape(-1)
             Es.append(p.get_energy(y).reshape(-1))
             sn.append(p.to_number_units(y, itr.live[j].step_term.reshape(-1)))
             gmn.append(p.to_number_units(y, itr.g_minuses[j].reshape(-1)))
-            tn.append(p.to_number_units(y, itr.g_targets[j].reshape(-1)))
         q, E = qs[0], Es[0]
-        inj = {}
         for c, h in (("n", torch.ones_like(E)), ("E", E)):
             F, se = ratio_flux(h, sn[0] / q, gmn[0] / q)  # live-iterate collision flux (rate)
             tel.rec(f"rate_{c}", F)
             tel.rec(f"rate_{c}_se", se)
-            inj[c] = ratio_flux(h, (tn[0] - gmn[0]) / q, gmn[0] / q)  # applied increment
         # num/den concatenated before the ratio: the only channel that sees cross-species transfer
         if len(self.particles) > 1:
             s_over_q = torch.cat([s / qj for s, qj in zip(sn, qs, strict=True)])
@@ -682,7 +699,6 @@ class ODEStepper:
                 F, se = ratio_flux(h, s_over_q, g_over_q)
                 tel.rec(f"joint_rate_{c}", F)
                 tel.rec(f"joint_rate_{c}_se", se)
-        return (inj["n"][0], inj["n"][1], inj["E"][0], inj["E"][1])
 
     @torch.no_grad()
     def _record_gpu_memory(self):
@@ -715,13 +731,14 @@ class ODEStepper:
         )
         # one outer batch for everything: the collision requires B=Ns and the rest reads the same rows
         condition = self._condition(self.batchsize)
-        strata = self._strata(condition)  # fixed for the step: every iterate's residual reuses it
         dlogx = logx_new - logx_minus
 
         broadcast_module_(self.particles)  # sync warm-start params before freezing
         params_minus, consts_minus, n_old, e_old = self._freeze_previous(logx_minus, condition)
         for p in (*self.particles, *self._extra_particles):
             p.set_logx(logx_new)
+        # at the new node's measure, so the coupled flux is a difference of like moments
+        snapshots = self._snapshot_moments(condition, (params_minus, consts_minus), history)
         progress = _Progress()
         wall_coll = wall_train = 0.0  # collision assembly vs madnis training, this attempt only
         self.pins.begin_step()  # zero this step's per-species gn/pin IS-moment sums
@@ -729,7 +746,9 @@ class ODEStepper:
         committing = ("healthy", "noop", "cap") if self.picard.cap_commits else ("healthy", "noop")
         # cap_commits buys one extra pass, so _exit_decision's cap describes the theta that commits
         for it in range(self.picard.max_iters + (1 if self.picard.cap_commits else 0)):
-            itr, dt_coll = self._assemble(condition, dlogx, (params_minus, consts_minus), history)
+            itr, dt_coll = self._assemble(
+                condition, dlogx, (params_minus, consts_minus), history, snapshots, it
+            )
             wall_coll += dt_coll
             # the pin's same-batch pre-GN moment checkpoint, off the forward pass just taken
             pre_gn = self.pins.baseline(itr.ys, itr.qs, itr.gs)
@@ -741,7 +760,7 @@ class ODEStepper:
 
             # itr.gs is fit_quantity at this theta and this draw; nothing wrote theta since
             redchi2, sval, fres, err_now = self._residual_metrics(
-                itr.g_targets, itr.g_minuses, itr.err_stds, itr.weights, itr.gs, itr.errs, strata
+                itr.g_targets, itr.g_minuses, itr.err_stds, itr.weights, itr.gs, itr.errs
             )
             flag, reason = self._exit_decision(it, redchi2, fres, sval, err_now, progress)
             flag, reason = self._sync_flag(flag, reason)  # multi-GPU: every rank agrees
@@ -794,6 +813,11 @@ class ODEStepper:
         # this step's per-species relative moment deltas (exact quadrature, no MC)
         dn = [(a - b) / max(abs(b), self.eps) for a, b in zip(n_new, n_old, strict=True)]
         dE = [(a - b) / max(abs(b), self.eps) for a, b in zip(e_new, e_old, strict=True)]
+        # dE is a PRIOR AVERAGE over the control points; the coupled species carry per-row moments,
+        # so their worst control point is readable for free and a drift that cancels in the mean is not
+        drift_max, drift_spread = self._row_drift(snapshots)
+        self.tel.rec("drift_E_max", drift_max)
+        self.tel.rec("drift_E_spread", drift_spread)
         if accepted:
             # from the terminal iterate, so the accuracy gate and inner_tol read the same number
             err = err_now
@@ -813,7 +837,7 @@ class ODEStepper:
                 accepted = False
 
         tel = self.tel
-        inj_tuple = self._record_step_telemetry(itr, dn, dE, n_old, e_old, dlogx)
+        self._record_step_telemetry(itr, dn, dE, n_old, e_old, dlogx)
         tel.rec("wall_coll", wall_coll)
         if self.bath.madnis.enabled:
             tel.rec("wall_train", wall_train)
@@ -841,5 +865,8 @@ class ODEStepper:
             "cfl": cfl,
             "solution_carry": solution_carry,
             "pin_skipped": bool(self.pins.diag[0].skipped) if self.particles else False,
-            "telemetry_inj": inj_tuple,  # species-0 (inj_n, se, inj_E, se) for selection-bias
+            # species-0 (dn, dE) for selection-bias: the moment increment this attempt actually fit,
+            # by exact quadrature. The ledger differences attempts drawn INDEPENDENTLY, so an MC
+            # ratio's error would not cancel there the way it does inside one draw.
+            "telemetry_inj": (dn[0], dE[0]) if self.particles else None,
         }

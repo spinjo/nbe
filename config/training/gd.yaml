@@ -21,9 +21,6 @@ pin_energy: true
 pin_iters: 6
 pin_tol: 1e-8
 pin_cfl: 1.0
-pin_affordable_strata: true  # false = the pre-fix behaviour (key the pin strata on the FULL
-                             # condition row); see beans/natgrad/pins.py. A scan37 A/B lever --
-                             # DELETE once that scan lands
 pin_rcond: 1e-6
 stratified: false
 g_measure: number

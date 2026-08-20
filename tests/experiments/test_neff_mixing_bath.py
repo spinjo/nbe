@@ -226,66 +226,8 @@ def test_no_oscillation_source_when_the_flavours_are_degenerate():
 # --- the EM sink -----------------------------------------------------------------------------------
 
 
-def test_em_sink_sees_the_collision_flux_only():
-    # the oscillation moves zero NET neutrino energy analytically, so each species' flux drops its
-    # own source before the ratio estimator (§v6.1 step 3) -- otherwise the sum would not cancel
-    bath, _, diag, y = _build(em_coupling=True)
-    _degenerate(diag)
-    _heat(diag[1], 0.05)
-    term = bath.get_collision_step_term(y, nsamples=32, ip=1)
-    assert float(bath._osc_step[1].abs().max()) > 0.0
-    coll = term.step_term - bath._osc_step[1]
-    assert bath._nu_flux[1] == pytest.approx(bath._nu_flux_of(1, y, coll), rel=1e-12)
-    assert bath._nu_flux[1] != pytest.approx(bath._nu_flux_of(1, y, term.step_term), rel=1e-6)
-
-
-@pytest.mark.parametrize("osc_implicit", [0.0, 1.0])
-def test_committed_push_updates_the_em_sink_and_still_drops_the_source(osc_implicit):
-    bath, _, diag, y = _build(em_coupling=True, osc_implicit=osc_implicit)
-    _degenerate(diag)
-    _heat(diag[1], 0.05)
-    term = bath.get_collision_step_term(y, nsamples=32, ip=1)
-    osc = bath._osc_step[1]
-    coll = term.step_term - osc
-    s_eff = 0.5 * coll + osc  # a limited step: dg != 0
-    bath.set_committed_step_term(1, y, s_eff)
-    want = s_eff - osc
-    if osc_implicit:  # the oscillation's share of the limiter has to come back
-        want = want + bath._osc_frac[1] * (term.step_term - s_eff)
-    assert bath._nu_flux[1] == pytest.approx(bath._nu_flux_of(1, y, want), rel=1e-12)
-
-
-def test_the_committed_flux_pairs_with_the_LATEST_iterate():
-    # the stepper hands back s_eff = live_step - kappa*(g_target - g_live) with S outside the
-    # Patankar rate, so s_eff - S is exactly the committed collision flux -- provided the cached S is
-    # the one that produced THAT s_eff. A Picard sequence (and an interleaved diagnostic redraw)
-    # must therefore leave the last live iterate's cache in place.
-    bath, _, diag, y = _build(em_coupling=True)
-    _degenerate(diag)
-    _heat(diag[1], 0.05)
-    bath.get_collision_step_term(y, nsamples=16, ip=1)
-    osc1 = bath._osc_step[1].clone()
-    with bath.diagnostic_eval():  # a diagnostic draw must not become the committed pairing
-        bath.get_collision_step_term(y, nsamples=8, ip=1)
-    assert torch.equal(bath._osc_step[1], osc1)
-    term2 = bath.get_collision_step_term(y, nsamples=48, ip=1)
-    osc2 = bath._osc_step[1].clone()
-    assert not torch.equal(osc1, osc2)  # a fresh draw means a fresh D, hence a fresh S
-    dg = 1e-3 * torch.arange(1.0, NS + 1.0)
-    s_eff = term2.step_term - term2.kappa * dg  # the stepper's committed flux
-    y_D, D = bath._mixing_D[1]
-    kap_coll = D[:, 0]  # the COLLISION damping alone; term2.kappa also carries the source's slope
-    bath.set_committed_step_term(1, y, s_eff)
-    # what the sink must end up with: the collision flux at the committed state, i.e. the live
-    # collision term limited by the COLLISION rate only -- the oscillation's share of the limiter
-    # belongs to a channel that moves zero net neutrino energy.
-    want = term2.step_term - osc2 - kap_coll * dg
-    assert bath._nu_flux[1] == pytest.approx(bath._nu_flux_of(1, y, want), rel=1e-10)
-    assert bath._nu_flux[1] != pytest.approx(bath._nu_flux_of(1, y, s_eff - osc1), rel=1e-12)
-
-
 def test_diagnostic_eval_restores_the_source_cache():
-    bath, _, diag, y = _build(em_coupling=True)
+    bath, _, diag, y = _build()
     _degenerate(diag)
     _heat(diag[1], 0.05)
     bath.get_collision_step_term(y, nsamples=32, ip=1)

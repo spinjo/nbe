@@ -14,8 +14,11 @@ model:
   coupling: true           # subtract flux_E*rho_nu (current iterate) in the T_EM solve
 
 evolution:
- logx_min: -4.605          # x0 = 1e-2 (2012.02726 / FortEPiaNO x_in=0.01): starting before the
-                           # |C/H|=1 decoupling crossing captures the full e+- entropy transfer
+ logx_min: -4.605          # x0 = 1e-2 (FortEPiaNO's default x_in): starting before the |C/H|=1
+                           # decoupling crossing captures the full e+- entropy transfer. NOT
+                           # Bennett's start -- 2012.02726 uses x_in=1e-3 (T ~ 511 MeV); an earlier
+                           # start is untested here and is one of the open leads on the +3.5e-4
+                           # offset against their Table 4, see neff-table-row-diagnosis
  logx_max: 5.0             # x ~ 148; T_EM/T0 asymptotic by logx ~ 4.4
  dlogx_max: 1.5            # ceiling; shrinks toward dlogx_min in the stiff start + annihilation
  error_norm:

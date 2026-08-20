@@ -118,11 +118,13 @@ class NeffNoMixingExperiment(MarchingExperiment):
         self.march_neff = []
         self.march_e_species = []  # per-step [e_nu_e, e_nu_x] energy densities (flavour-split heating)
         # closure telemetry (read-only diagnostics, not the physics path), with W = int(rho_e-3P_e)
-        # dlogx, Q = int(flux_E*rho_nu)dlogx and Q_fitted = delta rho_nu (trained): em_closure =
-        # rho_EM_trained - (rho_EM,0 + W - Q); q_leak = Q_fitted - Q; q_picard = Q_raw - Q, the energy
-        # the live-iterate flux would have moved but the scheme never committed.
+        # dlogx, Q = int(coupling_source)dlogx and Q_fitted = delta rho_nu (trained): em_closure =
+        # rho_EM_trained - (rho_EM,0 + W - Q); q_leak = Q_fitted - Q, which the quadrature flux
+        # reduces to the TRAPEZOID's own O(h^2) discretization (the two integrate the same thing).
         self._em_closure_on = bool(self.cfg.em_closure.enabled)
-        self.em_closure, self.q_leak, self.q_picard = [], [], []
+        # NB both are PRIOR AVERAGES, and the condition batch is redrawn every step, so no per-row
+        # book can be accumulated at all; the stepper's `drift_E_spread` carries the row structure.
+        self.em_closure, self.q_leak = [], []
         self.em_closure_logx = []  # x-axis for the closure series (committed steps only)
         self.q_leak_by_ip = {}  # per-neutrino q_leak accrual; filled by _march when the closure is on
         self._ref_electron = make_electron(
@@ -153,7 +155,7 @@ class NeffNoMixingExperiment(MarchingExperiment):
     def _condition_counts(self):
         # evaluation.gate_points decouples the two grids -- the money plot reads the eval grid at any
         # resolution, the gate walks its points in a PYTHON loop and must stay small; null keeps them
-        # the same. Continuous axes only: a discrete one is gated on its support.
+        # the same.
         ev = self.cfg.evaluation
         return {"mass": int(ev.num_masses), "r": int(ev.num_r)}, ev.gate_points
 
@@ -166,8 +168,8 @@ class NeffNoMixingExperiment(MarchingExperiment):
     def _marched_ips(self):
         if self.em_only:
             return [self.bath.em_ip]
-        # the EM sink reads every neutrino's committed flux of the CURRENT Picard iterate, so it
-        # must be the last species the stepper assembles (see NeffNoMixing._em_step_term)
+        # the stepper hands the EM sink every neutrino's flux BEFORE it assembles any species, so
+        # this order is conventional now, not an invariant
         return [*self.neutrino_ips, self.bath.em_ip]
 
     def _trajectory_modules(self):
@@ -299,11 +301,9 @@ class NeffNoMixingExperiment(MarchingExperiment):
             rho_EM0=rho_e0 + rho_g0,
             W=0.0,
             Q=0.0,
-            Q_raw=0.0,
             Qfit=0.0,
             prev_src=rho_e0 - 3 * P_e0,
             prev_qsrc=0.0,
-            prev_qsrc_raw=0.0,
             prev_rho_nu=self.e_start,
             q_i={ip: 0.0 for ip in nu_ips},
             qfit_i={ip: 0.0 for ip in nu_ips},
@@ -317,28 +317,21 @@ class NeffNoMixingExperiment(MarchingExperiment):
         c = self._closure
         em = self.bath.em_source_channels()
         src_new = em["src_new"]
-        qsrc, qsrc_raw = em["coupling_source"], em["coupling_source_raw"]
+        qsrc = em["coupling_source"]
         rho_EM_tr = float(self.electron.get_energy_density().mean()) + rho_gamma
         c["W"] += 0.5 * (c["prev_src"] + src_new) * dlogx
         c["Q"] += 0.5 * (c["prev_qsrc"] + qsrc) * dlogx
-        c["Q_raw"] += 0.5 * (c["prev_qsrc_raw"] + qsrc_raw) * dlogx
         c["Qfit"] += e - c["prev_rho_nu"]
         self.em_closure_logx.append(logx)
         self.em_closure.append(rho_EM_tr - (c["rho_EM0"] + c["W"] - c["Q"]))
         self.q_leak.append(c["Qfit"] - c["Q"])
-        self.q_picard.append(c["Q_raw"] - c["Q"])
         for ip, q in em.get("coupling_source_by_ip", {}).items():
             e_ip = float(self.bath.particles[ip].get_energy_density().mean())
             c["q_i"][ip] += 0.5 * (c["prev_q_i"][ip] + q) * dlogx
             c["qfit_i"][ip] += e_ip - c["prev_e_i"][ip]
             self.q_leak_by_ip[ip].append(c["qfit_i"][ip] - c["q_i"][ip])
             c["prev_q_i"][ip], c["prev_e_i"][ip] = q, e_ip
-        c["prev_src"], c["prev_qsrc"], c["prev_qsrc_raw"], c["prev_rho_nu"] = (
-            src_new,
-            qsrc,
-            qsrc_raw,
-            e,
-        )
+        c["prev_src"], c["prev_qsrc"], c["prev_rho_nu"] = src_new, qsrc, e
 
     def _report_march(self, committed, held, floor_commits):
         """The march's closing summary: step counts, then the N_eff / T_EM endpoint against its
@@ -406,8 +399,8 @@ class NeffNoMixingExperiment(MarchingExperiment):
             per_sp = ", ".join(f"ip{ip}={v[-1]:+.3e}" for ip, v in self.q_leak_by_ip.items() if v)
             LOGGER.info(
                 f"Closure telemetry: |EM-solve drift|_max={max(abs(c) for c in self.em_closure):.3e}; "
-                f"Q_fitted-Q (final)={self.q_leak[-1]:.3e} (neutrino energy leak; ~0 in Run B); "
-                f"Q_raw-Q (final)={self.q_picard[-1]:.3e} (Picard non-convergence energy); "
+                f"Q_fitted-Q (final)={self.q_leak[-1]:.3e} (trapezoid-vs-scheme discretization "
+                f"of the same transfer, so O(h^2); ~0 in Run B); "
                 f"per-species leak: {per_sp}; "
                 # drift ~ -q_leak => the nu and EM STATES agree and the "leak" is the Q flux integral
                 # overcounting; drift ~ 0 with q_leak < 0 => genuine energy destruction between states
@@ -669,7 +662,6 @@ class NeffNoMixingExperiment(MarchingExperiment):
         if self.em_closure_logx:
             out["closure_logx"] = np.array(self.em_closure_logx)
             out["q_leak_curve"] = np.array(self.q_leak)
-            out["q_picard_curve"] = np.array(self.q_picard)
             out["em_closure_curve"] = np.array(self.em_closure)
             for ip, v in self.q_leak_by_ip.items():
                 out[f"q_leak_ip{ip}"] = np.array(v)
@@ -688,7 +680,6 @@ class NeffNoMixingExperiment(MarchingExperiment):
             em_closure=self.em_closure,
             em_closure_logx=self.em_closure_logx,
             q_leak=self.q_leak,
-            q_picard=self.q_picard,
             T0=self.electron.temperature,
             T_EM_asymptote=self.T_EM_asymptote,
         )
@@ -774,12 +765,12 @@ class NeffIIAExperiment(NeffNoMixingExperiment):
                 {"dofs": int(b.ap_dofs), "mass": r_c * m_phi, "is_boson": True, "r_scaled": True},
             ]
         # m_phi(c) = m_phi * 10**(width*c) spans [m_phi/10^w, m_phi*10^w]; width=0 drops the axis and
-        # gives the unconditional per-point march. The mass axis is DISCRETE on the eval grid, so each
-        # control point is a stratum and the nu->EM flux is an unbiased per-point ratio; r_bounds adds
-        # a CONTINUOUS r axis, over which the flux averages within each mass stratum (_flux_groups).
+        # gives the unconditional per-point march. Both axes are CONTINUOUS -- every batch row its own
+        # (m_phi, r) -- which the nu->EM flux resolves exactly, being a quadrature of the committed
+        # fit change rather than an MC ratio at a repeated control point.
         mass_width = float(b.log_mass_width)
-        mass = LogAxis(mass_width, support=int(b.mass_support or 0)) if mass_width > 0.0 else None
-        r = None if r_bounds is None else LinearAxis(*r_bounds, support=int(b.r_support or 0))
+        mass = LogAxis(mass_width) if mass_width > 0.0 else None
+        r = None if r_bounds is None else LinearAxis(*r_bounds)
         if r is not None:
             assert mass is not None, (
                 "model.bsm.r_bounds conditions on r, which rides on the mass-conditional machinery: "
@@ -794,19 +785,6 @@ class NeffIIAExperiment(NeffNoMixingExperiment):
             )
             for mod in (self.cfg.particles.modules[0], self.cfg.particles.modules[1]):
                 mod.condition_dim = self.condition_prior.dim
-            # A CONTINUOUS axis carries no control points, so the pins and the nu->EM flux can only
-            # constrain its PRIOR AVERAGE and the residual error is quadratic in the prior width --
-            # which a narrow-prior smoke test will not show either. Both now keep whatever DISCRETE
-            # axes the batch can afford (`stratum_columns`) rather than dropping the whole key, so
-            # this is a statement about the continuous axes ALONE. Only a warning: a march with a
-            # continuous axis is the shipped 2-D configuration, not a mistake.
-            continuous = [k for k, a in self.condition_prior.axes.items() if not a.support]
-            if continuous:
-                LOGGER.warning(
-                    f"conditional march with continuous condition axes {continuous}: the pin rows "
-                    "and the nu->EM flux resolve the discrete axes but carry a PRIOR AVERAGE over "
-                    "these, so the march's dependence on them is unconstrained to first order."
-                )
         # retarget the EM node the same way the parent retargets it to EMParticle
         e = self.cfg.electron_particle
         with open_dict(e):
@@ -942,9 +920,5 @@ class NeffIIAExperiment(NeffNoMixingExperiment):
             bsm_dofs=[int(b.phi_dofs), int(b.ap_dofs)],
             bsm_n_dist=int(b.n_dist),
             bsm_log_mass_width=float(b.log_mass_width),
-            # the condition PRIOR, not the eval grid: two marches can report the same (m_phi, r)
-            # points off different priors, and averaging those together is averaging two estimators
-            bsm_mass_support=int(b.mass_support or 0),
-            bsm_r_support=int(b.r_support or 0),
             T_EM_asymptote=float(self.T_EM_asymptote),
         )

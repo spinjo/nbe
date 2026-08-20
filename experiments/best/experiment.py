@@ -44,12 +44,10 @@ class BestThermalizationExperiment(MarchingExperiment):
         m = self.cfg.model
         p0 = apply_species_spec(self.cfg.particles.modules[0], m)
         # width is in decades of coupling^2; >0 turns on the condition input and the MLP head, 0
-        # drops the axis and keeps the direct params. coupling_support > 0 makes the axis discrete
-        # on the eval grid, so the pin rows split per control point instead of pinning the average.
+        # drops the axis and keeps the direct params. The axis is CONTINUOUS: every batch row its own
+        # coupling, so the head learns the whole dependence rather than a handful of control points.
         width = float(m.log_coupling_width)
-        self.condition_prior = ConditionPrior(
-            coupling=LogAxis(width, support=int(m.coupling_support or 0)) if width > 0.0 else None
-        )
+        self.condition_prior = ConditionPrior(coupling=LogAxis(width) if width > 0.0 else None)
         p0.condition_dim = self.condition_prior.dim
 
     def init_physics_post(self):

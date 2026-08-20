@@ -335,11 +335,11 @@ def _build_em_bath(num_quad=64, em_coupling=False):
     return em, ph, bath
 
 
-def _prepare(parts, logx):
-    condition0 = torch.zeros(1, 0)
+def _prepare(parts, logx, condition=None):
+    condition = torch.zeros(1, 0) if condition is None else condition
     for p in parts:
         p.set_logx(logx)
-        p.prepare(condition0)
+        p.prepare(condition)
 
 
 def test_em_quadrature_buffers_are_non_persistent_and_unshared():
@@ -477,70 +477,50 @@ def test_em_step_term_source_coupling_off():
     assert float(term.std.abs().max()) == 0.0  # no MC noise
 
 
-def test_em_step_term_coupling_subtracts_neutrino_flux():
-    # coupling ON: the source becomes (rho_e - 3 P_e) - Q with Q = sum_j drho_nu_j/dlogx from the cached
-    # neutrino fluxes, and std = quadrature sum of their MC standard errors (Q is the only noisy part).
+def test_em_step_term_coupling_subtracts_the_quadrature_flux():
+    # coupling ON: the source becomes (rho_e - 3 P_e) - Q with Q = sum_j drho_nu_j/dlogx as the
+    # stepper handed it over, PER CONTROL POINT. Both parts are exact quadrature, so std == 0 and
+    # the EM species is judged on the noise-free band.
     em, ph, bath = _build_em_bath(em_coupling=True)
     _prepare([em, ph], -0.5)
     src = float(em.get_energy_density().mean()) - 3.0 * float(em.get_pressure_density().mean())
-    # inject two neutrino fluxes (value, SE) as the neutrino species would cache within a Picard iterate
     bath._nu_ips = [1, 2]
-    bath._nu_flux = {1: (0.030, 0.004), 2: (0.020, 0.003)}
-    Q = 0.030 + 0.020
-    se = math.sqrt(0.004**2 + 0.003**2)
     Ns = 4
+    bath.set_coupling_source({1: torch.full((Ns,), 0.030), 2: torch.full((Ns,), 0.020)})
     term = bath.get_collision_step_term(em.sample(Ns)[0], nsamples=Ns, ip=bath.em_ip)
-    assert float(term.step_term.reshape(-1)[0]) == pytest.approx(src - Q, rel=1e-10)
-    assert float(term.std.reshape(-1)[0]) == pytest.approx(se, rel=1e-10)  # MC SE from Q only
+    assert float(term.step_term.reshape(-1)[0]) == pytest.approx(src - 0.05, rel=1e-10)
+    assert float(term.std.abs().max()) == 0.0
+    ch = bath.em_source_channels()
+    assert ch["coupling_source"] == pytest.approx(0.05, rel=1e-12)
+    assert ch["coupling_source_by_ip"] == {1: pytest.approx(0.030), 2: pytest.approx(0.020)}
 
 
-def test_nu_flux_of_conservation_consistent():
-    # the EM sink removes exactly the energy the neutrino fit absorbs: _nu_flux_of computes
-    # drho_nu/dlogx = flux_E * rho_nu with flux_E = sum(E step/q)/sum(E g/q) from the SAME (E, step, q, g)
-    # the neutrino fit consumes. Cross-check the cached value against a direct hand computation.
-    nu = _equi(0.0, 2, num_quad=64)
-    _prepare([nu], -0.5)
+def test_the_em_sink_resolves_every_control_point_of_the_flux():
+    # the sink is PER ROW: a flux that varies across the batch's control points must not be
+    # collapsed to its prior average, which is the Jensen error the quadrature flux exists to remove
     em, ph, bath = _build_em_bath(em_coupling=True)
-    bath.particles = torch.nn.ModuleList([em, nu, ph])  # give the bath a neutrino at ip=1 to read
-    torch.manual_seed(0)
-    Ns = 32
-    y = torch.linspace(0.2, 6.0, Ns)
-    step = 0.01 * torch.randn(Ns)  # a synthetic per-sample collision step term
-    Q_cached, se_cached = bath._nu_flux_of(1, y, step)
-    # direct reference on the same samples. _nu_flux_of resolves the measure from nu.g_measure
-    # ("number", power=1): q is the density the fit draws under (y^2 f, via outer_log_prob), NOT
-    # get_log_prob (y^2 f/E). step is already number-units (power=1 -> no convert).
-    E = nu.get_energy(y).reshape(-1)
-    q = nu.outer_log_prob(y).reshape(-1).exp()
-    g = y**2 * nu.get_f(y).reshape(-1)
-    flux_E = float((E * step / q).sum() / (E * g / q).sum())
-    rho_nu = float(nu.get_energy_density().mean())
-    assert Q_cached == pytest.approx(flux_E * rho_nu, rel=1e-9)
-    assert se_cached > 0.0  # finite MC standard error
-
-
-def test_committed_step_term_overrides_sink_flux():
-    # the stepper hands back the scheme's committed term s_eff: Q follows it, while the live-iterate
-    # value stays behind in _nu_flux_raw as the Q_raw - Q Picard-gap meter.
-    nu = _equi(0.0, 2, num_quad=64)
-    em, ph, bath = _build_em_bath(em_coupling=True)
-    bath.particles = torch.nn.ModuleList([em, nu, ph])
+    Ns = 8  # the march runs B == Ns: one outer y per control point row
+    _prepare([em, ph], -0.5, condition=torch.zeros(Ns, 0))
+    src = (em.get_energy_density() - 3.0 * em.get_pressure_density()).reshape(-1)
     bath._nu_ips = [1]
-    _prepare([em, nu, ph], -0.5)
-    torch.manual_seed(0)
-    Ns, hk = 32, 500.0
-    y = torch.linspace(0.2, 6.0, Ns)
-    step = 0.01 * torch.randn(Ns).abs()  # one-signed: the damped flux must not merely cancel
-    bath._nu_flux[1] = bath._nu_flux_raw[1] = bath._nu_flux_of(1, y, step)
-    Q_raw = bath._nu_flux_raw[1][0]
-    bath.set_committed_step_term(1, y, step / (1.0 + hk))
+    q = 0.01 + 0.02 * torch.arange(Ns, dtype=src.dtype)
+    bath.set_coupling_source({1: q})
+    term = bath.get_collision_step_term(em.sample(1)[0].reshape(-1), nsamples=Ns, ip=bath.em_ip)
+    assert torch.allclose(term.step_term.reshape(-1), src - q, rtol=1e-10)
+    assert bath.em_source_channels()["coupling_source"] == pytest.approx(float(q.mean()), rel=1e-12)
+
+
+def test_a_species_with_no_coupling_source_contributes_nothing():
+    # em_coupling off, or a species the stepper never pushed: the sink sums nothing and the source
+    # is the bare (rho_e - 3 P_e)
+    em, ph, bath = _build_em_bath(em_coupling=True)
+    _prepare([em, ph], -0.5)
+    bath._nu_ips = [1]
     src = float(em.get_energy_density().mean()) - 3.0 * float(em.get_pressure_density().mean())
-    term = bath.get_collision_step_term(em.sample(Ns)[0], nsamples=Ns, ip=bath.em_ip)
-    Q = bath._nu_flux[1][0]
-    assert Q == pytest.approx(Q_raw / (1.0 + hk), rel=1e-9)  # ratio flux is linear in the step term
-    assert float(term.step_term.reshape(-1)[0]) == pytest.approx(src - Q, rel=1e-10)
-    assert bath._nu_flux_raw[1][0] == Q_raw  # raw value survives for the meter
-    assert bath.em_source_channels()["coupling_source_raw"] == pytest.approx(Q_raw, rel=1e-12)
+    term = bath.get_collision_step_term(em.sample(4)[0], nsamples=4, ip=bath.em_ip)
+    assert float(term.step_term.reshape(-1)[0]) == pytest.approx(src, rel=1e-10)
+    assert bath.coupling_source_ips() == (1,)
+    assert _build_em_bath(em_coupling=False)[2].coupling_source_ips() == ()
 
 
 def test_processes_mode_ladder():

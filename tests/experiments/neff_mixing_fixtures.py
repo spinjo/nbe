@@ -21,7 +21,7 @@ GF, SIN2W = 1.1664e-11, 0.231
 def build(
     osc_scale=1.0,
     processes="all",
-    em_coupling=True,
+    em_coupling=False,
     seed=0,
     logx=-2.0,
     dofs=None,

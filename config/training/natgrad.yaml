@@ -26,9 +26,6 @@ pin_cfl: 1.0                 # cap on one pin move's relative Fisher-Rao length;
 pin_rcond: 1e-6              # eigenfilter on the k x k pin GRAM, NOT
                              # natgrad.solver.rcond: it cuts on relative energy spread,
                              # dropping the energy row before the number one
-pin_affordable_strata: true  # false = the pre-fix behaviour (key the pin strata on the FULL
-                             # condition row); see beans/natgrad/pins.py. A scan37 A/B lever --
-                             # DELETE once that scan lands
 stratified: false            # draw the outer batch by exact stratified inverse-CDF instead of iid
                              # -- same density, lower estimator variance; composes with any tilt.
                              # Under g_measure=number only the ENERGY moment is reachable (q ~ g)

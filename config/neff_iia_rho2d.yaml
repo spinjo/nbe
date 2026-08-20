@@ -1,11 +1,8 @@
 # Scenario iia amortized over BOTH BSM parameters: one march serves the (m_phi, r) plane. condition
 # gains a second channel r setting the A' mass r*m_phi. Eval/gate grids are the num_masses x num_r
-# product with the r grid including the bounds, so the fixed-r anchor arms are eval points. ONLY the
-# mass axis is stratified. The nu->EM flux keys on the axes the batch can afford and prior-averages
-# the rest, so with r continuous the mass strata keep their full rows and the flux carries an r
-# average, second order in the (weak) r direction. Stratifying r too costs three ways: fewer rows
-# per stratum, an understated r slope, and a network that invents the r values between its three
-# strata. The plane needs r continuous in TRAINING.
+# product with the r grid including the bounds, so the fixed-r anchor arms are eval points. BOTH
+# axes are continuous in training, and the nu->EM flux resolves both exactly: it is a quadrature of
+# each species' committed fit change per control point, not an MC ratio needing repeated values.
 #   venv/bin/python run.py --config-name=neff_iia_rho2d
 defaults:
  - neff_iia_rho

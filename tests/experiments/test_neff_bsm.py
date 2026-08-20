@@ -4,7 +4,6 @@ experiment is constructed (standing no-heavy-e2e preference)."""
 
 import math
 from functools import partial
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -18,19 +17,11 @@ from experiments.neff.analytic import (
     em_temperature_entropy,
     make_electron,
 )
-from experiments.neff.bath import NeffBathBase
 from experiments.neff.particle import BSMEMParticle, EMParticle
 from tests.experiments.conftest import DOFS_E, ME, em_kwargs
 
 # the paper's chi^2 minimum: phi at 10 MeV, A' at r = 2.01
 PHI_AP = [{"dofs": 2, "mass": 10.0, "is_boson": True}, {"dofs": 3, "mass": 20.1, "is_boson": True}]
-
-
-def _flux_groups(condition, min_rows=0):
-    """_flux_groups off an instance-free stub, with the warn path satisfied but silent. min_rows=0
-    keeps every column in the stratum key (the shipped default is `flux_min_rows`)."""
-    stub = SimpleNamespace(condition=condition, flux_min_rows=min_rows, _flux_rows_warned=True)
-    return NeffBathBase._flux_groups(stub, stub)
 
 
 _MLP_HEAD = partial(MLP, hidden_channels=8, hidden_layers=2, activation="tanh")
@@ -347,40 +338,6 @@ def test_prior_and_head_must_agree_on_the_channel_count():
         )
 
 
-def test_per_point_flux_is_the_scalar_ratio_of_each_stratum():
-    """The nu->EM flux under a discrete condition prior: one INDEPENDENT scalar ratio per control point,
-    each exactly the validated ratio_flux of that stratum's rows."""
-    torch.manual_seed(0)
-    n, S = 400, 4
-    support = torch.linspace(-0.8, 0.8, S)
-    condition = support[torch.arange(n) % S].unsqueeze(-1)
-    h, den = torch.rand(n) + 0.5, torch.rand(n) + 0.5
-    true_flux = 0.7 - 0.4 * condition[:, 0]
-    num = true_flux * den
-    groups = _flux_groups(condition)
-    got, se = NeffBathBase._ratio_flux(h, num, den, groups)
-    assert torch.allclose(got, true_flux, rtol=1e-12)  # exactly representable per stratum
-    assert se == pytest.approx(0.0, abs=1e-12)
-    for s in support:  # each stratum IS the scalar estimator of its own rows
-        m = condition[:, 0] == s
-        ref, _ = NeffBathBase._ratio_flux(h[m], num[m], den[m])
-        assert float(got[m][0]) == pytest.approx(float(ref), rel=1e-14)
-    # unconditional (single control point) -> the plain scalar path
-    assert _flux_groups(torch.zeros(n, 1)) is None
-    assert _flux_groups(torch.zeros(n, 0)) is None
-
-
-def test_a_continuous_prior_leaves_one_row_per_stratum():
-    """A continuous draw is allowed -- it is the fully-independent-condition march -- but it degenerates
-    the per-point ratio to one row, so the bath warns once instead of pretending it is a stratum."""
-    n = 64
-    inv, n_groups = _flux_groups(torch.rand(n, 2))
-    assert n_groups == n and torch.equal(inv.sort().values, torch.arange(n))
-    stub = SimpleNamespace(condition=torch.rand(n, 1), flux_min_rows=4, _flux_rows_warned=False)
-    NeffBathBase._flux_groups(stub, stub)
-    assert stub._flux_rows_warned is True  # and only once: the flag latches
-
-
 # --- the r axis (2-D conditioning) ---------------------------------------------------------------
 
 # baked at the centre of R_BOUNDS: the A' carries r(condition)/r_mid on top (bsm_r_factor)
@@ -477,25 +434,6 @@ def test_the_r_axis_needs_a_second_channel_and_an_r_scaled_species():
             net=_MLP_HEAD,
             condition_prior=_R_PRIOR,
         )
-
-
-def test_flux_groups_spend_the_batch_on_the_axes_it_can_afford():
-    """A stratum is rows sharing the control point on every column the batch can AFFORD. A continuous
-    r beside a discrete mass is dropped from the key, so the mass strata survive at full width and
-    the flux carries a prior average over r; keeping it would shatter them to one row each. Both
-    columns discrete gives the product grid."""
-    torch.manual_seed(0)
-    n, S = 400, 4
-    support = torch.linspace(-0.8, 0.8, S)
-    mass = support[torch.arange(n) % S]
-    inv, n_groups = _flux_groups(torch.stack([mass, 2 * torch.rand(n) - 1], dim=-1), min_rows=4)
-    assert n_groups == S  # r dropped: the mass strata keep all n/S rows
-    assert torch.bincount(inv).tolist() == [n // S] * S
-    # both columns discrete -> the product grid's strata, each with its own exact ratio
-    r = torch.tensor([-1.0, 1.0])[torch.arange(n) // S % 2]
-    inv, n_groups = _flux_groups(torch.stack([mass, r], dim=-1), min_rows=4)
-    assert n_groups == 2 * S
-    assert torch.bincount(inv).tolist() == [n // (2 * S)] * (2 * S)
 
 
 # --- wiring -------------------------------------------------------------------------------------

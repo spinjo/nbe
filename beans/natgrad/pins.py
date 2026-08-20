@@ -8,9 +8,7 @@ from dataclasses import dataclass, fields
 
 import torch
 
-from ..conditioning import condition_groups, group_sum, stratum_columns
 from ..distributed import broadcast_list
-from ..logger import LOGGER
 from .solvers import filtered_inverse, robust_eigh
 
 
@@ -33,25 +31,13 @@ class PinDiag:
 
 @dataclass
 class PinTargets:
-    """Per-stratum target IS moments in NUMBER units, each (S,), plus the energy row's centering
-    constant `ebar`. With both pins on the pinned pair is exactly the two raw IS sums (n, e)."""
+    """Target IS moments in NUMBER units plus the energy row's centering constant `ebar`. With both
+    pins on the pinned pair is exactly the two raw IS sums (n, e)."""
 
     n: torch.Tensor
     e: torch.Tensor
     ebar: torch.Tensor
     has_energy: bool  # leverage gate: a zero total energy has no row
-
-
-def _by_stratum(v, strata):
-    """(S,) per-stratum sums of a per-sample quantity; strata None -> the (1,) global sum."""
-    if strata is None:
-        return v.sum().reshape(1)
-    return group_sum(v, *strata)
-
-
-def _spread(v, strata):
-    """Per-row view of a (S,) per-stratum quantity; a 0-dim tensor without strata."""
-    return v[0] if strata is None else v[strata[0]]
 
 
 def _usable(v, eps):
@@ -135,7 +121,6 @@ class Pins:
 
     _BACKTRACKS = 12  # halvings of one pin move before it is refused whole
     _MIN_DROP = 0.5  # an accepted alpha must cut max|r| by at least this factor
-    _STRATA_MIN_ROWS = 2  # rows per stratum the pin key is willing to pay for a condition column
 
     def __init__(
         self,
@@ -152,7 +137,6 @@ class Pins:
         cfl=1.0,
         rcond=1e-6,
         on_exit=False,
-        affordable_strata=True,
     ):
         self.particles = particles
         self.optimizer = optimizer
@@ -166,16 +150,9 @@ class Pins:
         self.cfl = cfl  # Fisher-Rao cap on one pin move (see PinChannel.step)
         self.rcond = rcond  # eigenfilter on the k x k pin Gram, NOT on F
         self.on_exit = on_exit  # also solve on the accepted TERMINAL iterate (state/flux agree)
-        # key the strata on the columns the batch can afford, as the stepper and the nu->EM flux
-        # already do. False keys on the FULL condition row, which a CONTINUOUS axis makes unique per
-        # row -- so condition_groups' min_rows guard returns None and the pins collapse to ONE global
-        # pair of rows, losing the DISCRETE axes' strata as collateral. Inert wherever every axis is
-        # discrete, since the affordable columns are then all of them.
-        self.affordable_strata = affordable_strata
         self.diag = [PinDiag() for _ in particles]  # this Picard iteration
         self.total = [PinDiag() for _ in particles]  # summed over the step's iterations
-        self._channels, self._targets, self._strata = [], [], None
-        self._logged_strata = False
+        self._channels, self._targets = [], []
 
     # --- per-step bookkeeping -----------------------------------------------------------------
 
@@ -219,21 +196,20 @@ class Pins:
     # --- rows, targets, residual --------------------------------------------------------------
 
     @torch.no_grad()
-    def targets(self, p, y, q, t, strata=None):
+    def targets(self, p, y, q, t):
         """The species' PinTargets from the step's target g, or None without leverage."""
         tn = p.to_number_units(y, t.reshape(-1))
         inv_q = 1.0 / q
-        n_t = _by_stratum(inv_q * tn, strata)
-        e_t = _by_stratum(inv_q * p.get_energy(y).reshape(-1) * tn, strata)
-        # one fetch for the leverage scalars: the two totals and the weakest stratum
-        n_tot, e_tot, n_min = torch.stack([n_t.sum(), e_t.sum(), n_t.abs().min()]).tolist()
-        if n_tot <= self.eps or n_min <= self.eps:
-            return None  # an empty stratum has no moment to pin and would divide by ~0
+        n_t = (inv_q * tn).sum()
+        e_t = (inv_q * p.get_energy(y).reshape(-1) * tn).sum()
+        n_tot, e_tot = torch.stack([n_t, e_t]).tolist()  # one fetch for the leverage scalars
+        if n_tot <= self.eps:
+            return None  # no moment to pin, and the rows below would divide by ~0
         return PinTargets(n_t, e_t, e_t / n_t, abs(e_tot) > self.eps)
 
-    def _columns(self, p, y, q, tg, strata):
-        """The base rows as functionals of a NUMBER-units quantity, normalized by the stratum's own
-        target so a residual means the same relative thing at any S:
+    def _columns(self, p, y, q, tg):
+        """The base rows as functionals of a NUMBER-units quantity, normalized by the target itself
+        so a residual always means the same relative thing:
           number  d_n = 1/(q n_t)                -> pins n = sum(g/q)
           energy  d_E = (E - <E>_t)/(q e_t)      -> pins the INTENSIVE <E> = e/n
         Centering the energy row makes a degenerate spectrum VANISH rather than turn collinear with
@@ -241,69 +217,59 @@ class Pins:
         inv_q = 1.0 / q
         cols = []
         if self.number:
-            cols.append(inv_q / _spread(tg.n, strata))
+            cols.append(inv_q / tg.n)
         if self.energy and tg.has_energy:
             E = p.get_energy(y).reshape(-1)
-            cols.append(inv_q * (E - _spread(tg.ebar, strata)) / _spread(tg.e, strata))
+            cols.append(inv_q * (E - tg.ebar) / tg.e)
         return cols
 
     @torch.no_grad()
-    def functionals(self, p, y, q, h, tg, strata=None):
-        """(k,) row functionals of a NUMBER-units h, in `rows`' column order (base row outer,
-        stratum inner); None with nothing pinned."""
-        cols = self._columns(p, y, q, tg, strata)
+    def functionals(self, p, y, q, h, tg):
+        """(k,) row functionals of a NUMBER-units h, in `rows`' column order; None with nothing
+        pinned."""
+        cols = self._columns(p, y, q, tg)
         if not cols:
             return None
-        return torch.cat([_by_stratum(c * h, strata) for c in cols])
+        return torch.stack([(c * h).sum() for c in cols])
 
     @torch.no_grad()
-    def rows(self, p, y, q, w, tg, strata=None):
+    def rows(self, p, y, q, w, tg):
         """Whitened pin rows c_k = d_k/sqrt(w), (Ns, k) or None. They act on the NATIVE fitted g, so
         the tilt folds in as `to_number_units`' E^(1-p) and the pinned functionals stay the physical
-        n and <E> at any g_power. `strata` splits each base row into S disjoint indicator columns,
-        one per condition control point."""
-        cols = self._columns(p, y, q, tg, strata)
+        n and <E> at any g_power."""
+        cols = self._columns(p, y, q, tg)
         if not cols:
             return None
         scale = w.sqrt()
         if p.g_power != 1:  # p=1 (default) is E^0: skip the pow outright, exactly not just closely
             scale = scale * p.get_energy(y).reshape(-1).clamp(min=self.eps) ** (p.g_power - 1)
-        cols = [c / scale for c in cols]
-        if strata is None:
-            return torch.stack(cols, dim=1)
-        inv, n_groups = strata
-        out = cols[0].new_zeros(cols[0].shape[0], len(cols) * n_groups)
-        idx = torch.arange(cols[0].shape[0], device=out.device)
-        for b, c in enumerate(cols):  # over the <=2 base rows, never over the strata
-            out[idx, b * n_groups + inv] = c
-        return out
+        return torch.stack([c / scale for c in cols], dim=1)
 
     @torch.no_grad()
-    def state(self, p, condition_s, y, q, tg, strata=None):
+    def state(self, p, condition_s, y, q, tg):
         """(relative residual (k,), n, e, max|residual|) at the live iterate, in the rows' scaling.
         max|residual| rides the same fetch: the Newton loop needs it every iterate and backtrack."""
         g = p.to_number_units(y, p.fit_quantity(condition_s, y).reshape(-1).detach())
         inv_q = 1.0 / q
         n_dev = (inv_q * g).sum()
         e_dev = (inv_q * p.get_energy(y).reshape(-1) * g).sum()
-        live = self.functionals(p, y, q, g, tg, strata)
+        live = self.functionals(p, y, q, g, tg)
         if live is None:  # both pins off: no rows, so there is no residual to form
             n, e = torch.stack([n_dev, e_dev]).tolist()
             return torch.zeros(0, dtype=g.dtype, device=g.device), n, e, 0.0
-        # each row is normalized by its stratum's n_t and centered on its ebar_t, so the target's own
-        # functionals are exactly 1 on the number block and 0 on the energy block -- substituting
-        # them saves a forward pass and is not an approximation
-        n_groups = 1 if strata is None else strata[1]
+        # each row is normalized by n_t and centered on ebar_t, so the target's own functionals are
+        # exactly 1 on the number row and 0 on the energy row -- substituting them saves a forward
+        # pass and is not an approximation
         target_f = live.new_zeros(live.shape[0])
-        if self.number:  # blocks are ordered [number, energy]; either may be absent
-            target_f[:n_groups] = 1.0
+        if self.number:  # rows are ordered [number, energy]; either may be absent
+            target_f[0] = 1.0
         residual = target_f - live
         n, e, worst = torch.stack([n_dev, e_dev, residual.abs().max()]).tolist()
         return residual, n, e, worst
 
-    def _channel(self, p, y, q, w, g, tg, strata):
+    def _channel(self, p, y, q, w, g, tg):
         """The species' bindable PinChannel, or None with nothing to pin."""
-        rows = None if tg is None else self.rows(p, y, q, w, tg, strata=strata)
+        rows = None if tg is None else self.rows(p, y, q, w, tg)
         return None if rows is None else PinChannel(rows, (w * g * g).sum(), rcond=self.rcond)
 
     # --- the march's entry points -------------------------------------------------------------
@@ -314,33 +280,12 @@ class Pins:
         matching `solve`. The optimizer binds each one and returns a shape step exactly free of the
         pinned moments, leaving (n, <E>) to `solve`. Targets are built whenever the species has a
         channel at all -- they also key the pins-off solve_mot checkpoint."""
-        # the rows are linear, so one row per stratum stays unbiased -- unlike the flux, a ratio.
-        # Which columns those strata key on is `affordable_strata`; the choice is flat in the row
-        # budget anywhere from 1 to ~200, since it only ever decides whether a CONTINUOUS axis (one
-        # unique value per row) joins the key, and it never can.
-        rows = self._STRATA_MIN_ROWS
-        cols = stratum_columns(condition_s, rows) if self.affordable_strata else ()
-        # `cols == ()` means nothing was affordable, and `columns=None` then keys on the FULL row --
-        # which is also what affordable_strata=False asks for, so the two share one label below
-        self._strata = condition_groups(condition_s, min_rows=rows, columns=cols or None)
-        if condition_s is not None and not self._logged_strata:  # once, and only when conditional:
-            self._logged_strata = True  # the pin GEOMETRY, which no other line reports
-            groups = 1 if self._strata is None else self._strata[1]
-            moments = int(self.number) + int(self.energy)
-            LOGGER.info(
-                f"pins: {groups} strata x {moments} moments = up to {groups * moments} rows per "
-                f"species, keyed on condition columns {cols or 'ALL'}"
-            )
         self._channels, self._targets = [], []
         for j, p in enumerate(self.particles):
             y, q, w = ys[j].reshape(-1), qs_list[j], weights_list[j]
-            tg = (
-                self.targets(p, y, q, g_targets[j], strata=self._strata)
-                if p.supports_pins
-                else None
-            )
+            tg = self.targets(p, y, q, g_targets[j]) if p.supports_pins else None
             self._targets.append(tg)
-            self._channels.append(self._channel(p, y, q, w, gs_list[j], tg, self._strata))
+            self._channels.append(self._channel(p, y, q, w, gs_list[j], tg))
         return self._channels
 
     @torch.no_grad()
@@ -364,7 +309,7 @@ class Pins:
         iteration, so only g and J move)."""
         g = p.fit_quantity(condition_s, y).reshape(-1).detach()
         w = self._fisher(q, g)
-        ch = self._channel(p, y, q, w, g, tg, self._strata)
+        ch = self._channel(p, y, q, w, g, tg)
         return ch.bind(self.optimizer.relinearize(j, condition_s, y, w))
 
     @torch.no_grad()
@@ -385,7 +330,7 @@ class Pins:
                 continue
             y, q = ys[j].reshape(-1), qs_list[j]
             # (n, e) track the live moments from here; (gn_n, gn_E) hold the post-GN ones
-            r, n, e, worst = self.state(p, condition_s, y, q, tg, strata=self._strata)
+            r, n, e, worst = self.state(p, condition_s, y, q, tg)
             gn_n, gn_E = n, e
             pre_n, pre_E = pre_gn[j] if (pre_gn and pre_gn[j]) else (None, None)
             pre_n, pre_E = _usable(pre_n, self.eps), _usable(pre_E, self.eps)
@@ -415,9 +360,7 @@ class Pins:
                 for _ in range(self._BACKTRACKS):
                     self.optimizer.restore(j, snap)
                     self.optimizer.add_flat(j, dtheta, alpha=scale)
-                    r_try, n_try, e_try, new = self.state(
-                        p, condition_s, y, q, tg, strata=self._strata
-                    )
+                    r_try, n_try, e_try, new = self.state(p, condition_s, y, q, tg)
                     if math.isfinite(new) and new <= self._MIN_DROP * worst:
                         break
                     scale *= 0.5

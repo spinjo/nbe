@@ -153,15 +153,11 @@ def test_neff_iia_config_wires_the_bsm_species_to_the_em_node():
 
 def test_neff_iia_rho_config_carries_the_conditional_companions():
     """log_mass_width is the on/off knob for the amortized march; the settings that make a
-    condition-conditional fit work (the Ns-space solver, an odd control grid that doubles as the discrete
-    condition support -- which is also what splits the pin rows per control point) have to come with it or
-    the run is silently prior-averaged."""
+    condition-conditional fit work (the Ns-space solver, an odd reporting grid, a small blind first
+    step) have to come with it."""
     cfg = _compose("neff_iia_rho")
     assert cfg.model.bsm.log_mass_width > 0.0
     assert cfg.evaluation.num_masses > 1 and cfg.evaluation.num_masses % 2 == 1
-    # the discrete mass support is what resolves the pin rows per control point; a continuous prior
-    # would pin the prior AVERAGE (and warns at startup)
-    assert cfg.model.bsm.mass_support == cfg.evaluation.num_masses
     assert cfg.training.natgrad.solver.name == "gram"  # MLP heads: Np >> Ns
     # the mass prior spans [1, 30] MeV around its geometric centre
     m, w = float(cfg.model.bsm.m_phi), float(cfg.model.bsm.log_mass_width)
@@ -176,30 +172,19 @@ def test_neff_iia_rho_config_carries_the_conditional_companions():
 
 
 def test_neff_iia_rho2d_config_carries_the_r_axis_companions():
-    """r_bounds is the on/off knob for the joint (m_phi, r) march. The MASS axis is stratified, the r
-    axis is not: the flux keys on the axes the batch can afford and prior-averages the rest, so a
-    continuous r keeps the mass strata at full width -- and the plane is evaluated at r values no
-    3-point support could have trained (scan31: +-0.09 in N_eff invented between them)."""
+    """r_bounds is the on/off knob for the joint (m_phi, r) march. Both axes are continuous, and the
+    nu->EM flux resolves both exactly (a quadrature of the committed fit change, not an MC ratio at
+    a repeated control point), so the plane is trained everywhere it is evaluated."""
     cfg = _compose("neff_iia_rho2d")
     b = cfg.model.bsm
     assert b.r_bounds is not None and b.log_mass_width > 0.0
     lo, hi = (float(v) for v in b.r_bounds)
     assert 2.0 <= lo < hi <= 2.7  # the paper's viable band (their eq. 5)
     assert cfg.evaluation.num_r >= 3  # both anchors plus the centre are eval points
-    assert b.r_support is None
-    assert b.mass_support == cfg.evaluation.num_masses  # reported points must be sampled points
     # everything else rides on neff_iia_rho unchanged
     rho1d = _compose("neff_iia_rho")
     assert cfg.evaluation.num_masses == rho1d.evaluation.num_masses
     assert cfg.training.natgrad.solver.name == "gram"
-
-
-def test_the_flux_supports_default_to_a_continuous_draw():
-    """null on either axis is a continuous prior -- allowed, but it collapses the flux strata, so the
-    shipped conditional configs must set both explicitly rather than inherit the default."""
-    base = _compose("neff_iia")
-    assert base.model.bsm.mass_support is None and base.model.bsm.r_support is None
-    assert _compose("neff_iia_rho").model.bsm.mass_support == 9
 
 
 def test_coupling_prior_off_by_default_and_wired_in_the_rho_configs():
@@ -209,7 +194,6 @@ def test_coupling_prior_off_by_default_and_wired_in_the_rho_configs():
     base = _compose("best_2to2", overrides=["exp_type=best_2to2"])
     assert base.model.log_coupling_width == 0.0
     assert base.evaluation.num_couplings == 1
-    assert base.model.coupling_support == 0  # continuous == the unconditional single-point pin
 
     condition = _compose("best_2to2_rho", overrides=["exp_type=best_2to2"])
     assert condition.model.log_coupling_width > 0.0
@@ -217,9 +201,6 @@ def test_coupling_prior_off_by_default_and_wired_in_the_rho_configs():
     assert (
         condition.evaluation.num_couplings % 2 == 1
     )  # odd -> both grids contain the reference condition=0
-    # discrete support == the eval grid: the pin rows split per control point instead of pinning
-    # the prior average, and every reported coupling is a sampled one
-    assert condition.model.coupling_support == condition.evaluation.num_couplings
     # the pretrain basin gate must stay ARMED on a multi-hour conditional run
     assert condition.pretrain.gate_val_tol is not None
     # Np >> Ns on an MLP head: the default `naive` solver would form an (Np, Np) matrix

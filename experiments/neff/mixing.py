@@ -741,11 +741,13 @@ class AdiabaticClosure:
             y_min=e.tiny,
         )
         H = 0.5 * (H + H.transpose(-1, -2))
-        # the Hubble rate is BATCH-CONSTANT: every conditioning row is an identical copy, so
-        # each particle's energy density -- and hence H -- repeats across the prepared batch. Taking
-        # the scalar keeps `y` free to carry any leg shape ((Ns, N) inside the kernels, (N,) on a
-        # telemetry grid) instead of having to line up with the prepared batch. `diagnostics` checks
-        # the invariant once per step; doing it here would sync the device per leg per process.
+        # row 0's Hubble rate stands for the batch. That is EXACT only where every conditioning row
+        # is an identical copy, so each particle's energy density -- and hence H -- repeats across
+        # the prepared batch; under a conditional march it is a one-row read of a varying quantity.
+        # `diagnostics` asserts the invariant once per step (doing it here would sync the device per
+        # leg per process), which is what confines mixing to unconditional runs. It buys `y` the
+        # freedom to carry any leg shape ((Ns, N) inside the kernels, (N,) on a telemetry grid)
+        # instead of having to line up with the prepared batch.
         return H / self.hubble().reshape(-1)[0]
 
     def matrices(self, y: torch.Tensor):

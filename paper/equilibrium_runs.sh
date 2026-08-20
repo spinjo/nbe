@@ -4,45 +4,63 @@
 # Runs are SEQUENTIAL: the console table's ms/it columns are wall-clock, so a shared GPU would
 # corrupt them.
 #
+# Two independent sets:
+#   page 1  paper/equi_<case>.mixture.npz -- the converged fit, one long seed-0 run per case
+#   page 2  paper/equi_seeds/<case>.s<seed>.[adam_]telemetry.npz -- SEEDS seeds x both optimizers,
+#           cut to just past the plotted window (see SEED_ITERS)
+#
 # Page 2 compares the optimizers at a FIXED ITERATION COUNT, and the per-step MAEs come out
-# byte-identical run to run, so med/max |r-1|, the plotted curves and the MAE ratio all reproduce
-# exactly. Only the ms/it columns -- the quoted price of a natural-gradient step over an Adam one --
-# move with load, clocks and thermals; read those as an order of magnitude, not a number. (Until
-# 2026-08-17 the window was defined in SECONDS instead, which made the ratio itself load-dependent
-# by ~3x across runs; that is gone.) A contended run is still a valid ACCURACY check.
+# byte-identical run to run, so the plotted band reproduces exactly. Only the ms/it columns -- the
+# quoted price of a natural-gradient step over an Adam one -- move with load, clocks and thermals;
+# read those as an order of magnitude, not a number. (Until 2026-08-17 the window was defined in
+# SECONDS instead, which made the ratio itself load-dependent by ~3x across runs; that is gone.)
+# A contended run is still a valid ACCURACY check.
 set -e
 
 EXP=paper_equilibrium
 rm -rf "runs/$EXP"  # a leftover dir from a crashed attempt aborts run.py
-COMMON="--config-name=phi4_1 exp_type=phi4_1 seed=0 evaluate=false exp_name=$EXP
-        training.iterations=1500 training.validate_interval=1
+COMMON="--config-name=phi4_1 exp_type=phi4_1 evaluate=false exp_name=$EXP
+        training.validate_interval=1
         training.es_min_delta=0.0 training.es_patience=100000
         pretrain.gate_strict=false pretrain.gate_retries=0"
 # batchsize matched to natural gradient; lr tuned inside the plotted window on both the MAE reached
 # and that the curve is still descending at its edge (0.06 goes lower, then bounces back up)
 ADAM="training=gd training.optimizer=Adam training.lr=0.02 training.scheduler=null
       training.batchsize=300"
+SEEDS="0 1 2 3 4 5 6 7 8 9"
+SEED_ITERS=110  # page 2 stops at ITER_REF=100; with scheduler=null and early stopping off, the
+                # trajectory does not depend on the budget, so the seed runs need no more than that
+RUN_TIMEOUT=600  # hard backstop per run; a healthy one is ~10s (SEED_ITERS) / ~60s (1500)
 
-# name is_boson mass logx0 [overrides...]; logx_max == logx_min marches zero steps -> pretrain only
+# name seed is_boson mass logx0 iterations [overrides...]
+# logx_max == logx_min marches zero steps -> pretrain only
 run() {
-  local name=$1 is_boson=$2 mass=$3 logx=$4
-  shift 4
-  venv/bin/python run.py $COMMON run_name="$name" \
+  local name=$1 seed=$2 is_boson=$3 mass=$4 logx=$5 iters=$6
+  shift 6
+  timeout $RUN_TIMEOUT venv/bin/python run.py $COMMON run_name="$name" seed=$seed \
+    training.iterations=$iters \
     model.is_boson=$is_boson model.mass=$mass \
     evolution.logx_min=$logx evolution.logx_max=$logx "$@"
 }
 
+# --- page 1: the converged fit, four cases at seed 0 ---
 for spec in "boson_m0 true 0.0 -2.0" "boson_m1 true 1.0 0.0" \
             "fermion_m0 false 0.0 -2.0" "fermion_m1 false 1.0 0.0"; do
   set -- $spec
-  run "$1" "$2" "$3" "$4"
+  run "$1" 0 "$2" "$3" "$4" 1500
   cp "runs/$EXP/$1/plots_0/mixture.npz" "paper/equi_$1.mixture.npz"
-  cp "runs/$EXP/$1/plots_0/telemetry.npz" "paper/equi_$1.telemetry.npz"
-  # only the massless pair gets an Adam counterpart: LOSS_CASES, the two curves page 2 draws
-  if [[ "$1" == *_m0 ]]; then
-    run "adam_$1" "$2" "$3" "$4" $ADAM
-    cp "runs/$EXP/adam_$1/plots_0/telemetry.npz" "paper/equi_$1.adam_telemetry.npz"
-  fi
+done
+
+# --- page 2: the seed ensemble, massless pair only (LOSS_CASES) ---
+mkdir -p paper/equi_seeds
+for spec in "boson_m0 true 0.0 -2.0" "fermion_m0 false 0.0 -2.0"; do
+  set -- $spec
+  for s in $SEEDS; do
+    run "$1_s$s" "$s" "$2" "$3" "$4" $SEED_ITERS
+    cp "runs/$EXP/$1_s$s/plots_0/telemetry.npz" "paper/equi_seeds/$1.s$s.telemetry.npz"
+    run "adam_$1_s$s" "$s" "$2" "$3" "$4" $SEED_ITERS $ADAM
+    cp "runs/$EXP/adam_$1_s$s/plots_0/telemetry.npz" "paper/equi_seeds/$1.s$s.adam_telemetry.npz"
+  done
 done
 rm -rf "runs/$EXP"
 

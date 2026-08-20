@@ -21,11 +21,11 @@ def _selection_bias(rejected, replacement):
     """Signed (number, energy) moment shift injected by reject-and-resample: every discarded
     attempt's telemetry_inj against the one that replaced it. `replacement` is None on a held slot,
     whose replacement is a null move."""
-    repl_n, repl_E = (replacement[0], replacement[2]) if replacement is not None else (0.0, 0.0)
+    repl_n, repl_E = replacement if replacement is not None else (0.0, 0.0)
     clip = lambda v: max(-_SEL_CLIP, min(_SEL_CLIP, v))  # noqa: E731
     return (
         sum((clip(inj[0] - repl_n) for inj in rejected), 0.0),
-        sum((clip(inj[2] - repl_E) for inj in rejected), 0.0),
+        sum((clip(inj[1] - repl_E) for inj in rejected), 0.0),
     )
 
 

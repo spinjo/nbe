@@ -192,10 +192,15 @@ class Bath:
             keys.append(k)
         return keys
 
+    def coupling_source_ips(self):
+        """Particle indices whose energy flux another species is coupled to. The stepper hands their
+        per-condition flux to `set_coupling_source` each Picard iterate; empty means no coupling."""
+        return ()
+
     @torch.no_grad()
-    def set_committed_step_term(self, ip, y, step_term):
-        """The scheme's committed end-of-step term s_eff for particle `ip`, at the outer y the live
-        term was drawn at. Baths coupling species through a flux integrate this."""
+    def set_coupling_source(self, sources):
+        """{ip: (Ns,) dmoment/dlogx} at the current iterate, by exact quadrature of the fit change
+        (see IntegratorScheme.history_weights). Baths coupling species through a flux integrate it."""
 
     @contextlib.contextmanager
     def diagnostic_eval(self):

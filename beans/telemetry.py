@@ -130,6 +130,12 @@ class Telemetry:
             parts.append(f"dn={dn:+.1e}")
         if dE is not None:
             parts.append(f"dE={dE:+.1e}")
+        # coupled species only; dE is a prior average over the control points, these two are not
+        dE_max, dE_spread = num("drift_E_max"), num("drift_E_spread")
+        if dE_max is not None:
+            parts.append(f"dEmax={dE_max:.1e}")
+        if dE_spread is not None:
+            parts.append(f"dEspr={dE_spread:.1e}")
         ess_vals = [e for e in (sp.get("ess") or []) if e is not None]
         if ess_vals:
             worst = min(ess_vals)

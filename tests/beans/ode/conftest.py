@@ -94,7 +94,10 @@ class BathDouble:
     particles = ()
     madnis = SimpleNamespace(enabled=False, training_step=lambda: {})
 
-    def set_committed_step_term(self, ip, y, step_term):
+    def coupling_source_ips(self):
+        return ()
+
+    def set_coupling_source(self, sources):
         pass
 
     def commit_allocation(self):

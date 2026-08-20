@@ -134,7 +134,6 @@ def build_stepper(
             cfl=cfg.training.pin_cfl,
             rcond=cfg.training.pin_rcond,
             on_exit=cfg.picard.pin_on_exit,
-            affordable_strata=cfg.training.pin_affordable_strata,
         ),
         condition_prior=condition_prior,
         stratified=cfg.training.stratified,

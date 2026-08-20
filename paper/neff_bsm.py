@@ -23,7 +23,7 @@ on the bar, which is what replaces the legend the figure used to carry -- the pa
 text of its own, and the caption names the levels.
 
 The colour scale is FIXED at 1.5 ... 3.044 rather than read off the surface. The ceiling is beans'
-own spectral Standard Model N_eff at qed_order=3 (scan36's Z_sm anchor, 3.043700), which is where
+own spectral Standard Model N_eff at qed_order=3 (scan39's WAVE Z, 3.043789), which is where
 this scenario has to end up once m_phi is large enough that phi and A' decouple before the neutrinos
 do -- so the top of the bar is a physical statement, not a rendering artefact of this particular run.
 Note it is NOT the 3.0 the round rule marks, and not the momentum-averaged ~3.018 the literature's
@@ -44,6 +44,15 @@ amortized over m_phi only -- is the independent check, and its crossings of the 
 REPORTED rather than plotted. Their gap to the surface's own crossing is the amortization systematic,
 and it is the number this figure has to be honest about, so the summary prints it point by point.
 
+A second page (`draw_std`) shares the drawn surface's grid and clip and colours it by the seed
+spread instead of the mean: white -> red, log-scaled and ranged off the DATA rather than a fixed
+CB_RANGE, since std(N_eff) has no SM ceiling to normalize against. It needs one march PER SEED at
+every eval point -- there is no cheaper way to see it, since a single march's own Picard/MC noise at
+one point says nothing about run-to-run scatter -- so it costs as many full plane marches as there
+are seeds (~2.4 GPU-h each on the shipped drop, see paper/neff_iia/README.md's wall_s). Shipped with
+the 10 seeds in paper/neff_iia/ (P_plane_s0..s9, from scan_neff_bsm.sh), std(N_eff) in
+[1.44e-4, 1.11e-3] over the grid.
+
 Reads every neff_evolution-format npz in --npz-dir (see experiments/neff/export.py) and writes
 neff_bsm.pdf. Produce them with `sbatch scan33.sh`.
 Run: venv/bin/python paper/neff_bsm.py --npz-dir runs/scan33/npz --prior 9,0
@@ -56,7 +65,8 @@ import os
 
 import matplotlib
 import numpy as np
-from matplotlib.colors import LinearSegmentedColormap, Normalize
+from matplotlib.backends.backend_pdf import PdfPages
+from matplotlib.colors import LinearSegmentedColormap, LogNorm, Normalize
 from matplotlib.ticker import FixedFormatter, FixedLocator
 
 matplotlib.use("Agg")
@@ -65,7 +75,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 # ACT+SPT+Planck 2025, the measurement this whole scenario is aimed at
 NEFF_OBS, NEFF_OBS_ERR = 2.81, 0.12
 # beans' own spectral Standard Model answer at qed_order=3, quoted to the digits the scale shows:
-# scan36's Z_sm anchor reads 3.043700 (5e-5). The BSM surface must approach this from BELOW as m_phi
+# scan39's WAVE Z reads 3.043789 (6e-6). The BSM surface must approach this from BELOW as m_phi
 # grows and the species decouple early -- it is the ceiling of the whole scenario, which is why the
 # colour scale ends there rather than at whatever the data happens to reach.
 NEFF_SM = 3.044
@@ -75,9 +85,9 @@ NEFF_SM = 3.044
 # at most 0.0018, and every one of them is the high-mass r artefact `clip_mass` documents.
 CB_RANGE = (1.5, NEFF_SM)
 MARK_MAX = 200  # eval points past which marking each one is a grey wash, not information
-# Where the amortized surface stops being defensible, measured against the per-point Run C arms
-# (scan23 wave B, scan36 WAVE T) and against scripts/neff_iia_reference.py -- see `clip_mass`.
-MASS_LIMIT = (2.0, 20.0)
+# Where the amortized surface is anchored by per-point Run C chords (scan38 WAVE T, scan39 WAVE
+# T2/N). The floor is the prior's own lowest anchor, not a failure boundary -- see `clip_mass`.
+MASS_LIMIT = (1.08874973, 20.0)
 # The r axis starts on the round 2.0 rather than on the grid's first row (2.01): the ladder is read
 # against r = 2, so the axis names it, at the price of a hair of empty axis below the first cells.
 R_AXIS_MIN = 2.0
@@ -117,20 +127,64 @@ CB_TICK = 0.5
 # scale; the guard stays for the day the measurement moves onto one).
 CB_MIN_GAP = 0.12
 
+# Page 2: the seed-spread check, dashed at each decade like the round levels on page 1 -- dropped off
+# the drawn levels (not just unlabelled) where the surface's own std never reaches them, same as
+# `round_levels` does for page 1. Unlike CB_RANGE this page's colour bar is NOT fixed: std(N_eff) has
+# no physical ceiling to fix it against, so vmin/vmax are read off whatever the seeds actually show.
+STD_LEVELS = (1e-4, 2e-4, 5e-4, 1e-3, 1e-2)
+
+
+def _std_label(lv):
+    """1e-4 -> "$10^{-4}$"; 2e-4 -> "$2\\times10^{-4}$". `round` on the exponent, not `int`, since
+    e.g. log10(2e-4) = -3.69897 needs floor-like rounding down to -4 to leave mantissa 2, not 0.2."""
+    exponent = int(np.floor(np.log10(lv) + 1e-9))
+    mantissa = round(lv / 10**exponent)
+    if mantissa == 1:
+        return f"$10^{{{exponent}}}$"
+    return f"${mantissa}\\times10^{{{exponent}}}$"
+
+
 XLABEL = r"$m_\phi$ [MeV]"
 YLABEL = r"$r = m_{A'}/m_\phi$"
-YLABEL_X = -0.17  # neff_evolution.py's, so the two figures' y-labels sit on the same line
 
-# This figure is set beside neff_evolution.pdf, so it takes that page VERBATIM. The width is what
-# makes the type match: two figures included at the same \includegraphics width are scaled by
-# page-width, so the old 5.9 rendered every label at 5.5/5.9 = 93% of its neighbour's. Same width,
-# same aspect, same margins => the two axes boxes line up top and bottom and the type is identical.
+# This figure is set in ONE ROW with neff_evolution.pdf's two pages, so it takes that file's
+# contract verbatim: same FONTSIZE, same figure HEIGHT, same top/bottom gutter in INCHES, same
+# y-label offset in inches. Only the horizontal size differs, and deliberately -- this page is a 2-D
+# plane plus a colorbar, and squeezing it to the neighbours' 1.48 in axes would cost cells, not white
+# space. So the block keeps its width and only the surrounding blank is trimmed: the old right=0.925
+# left 0.41 in of nothing past the colorbar label, which is exactly the gap that shows up between
+# figures in a row. bbox_inches="tight" is banned here, see paper/README.md.
 FONTSIZE = 15
-PAGE = (5.5, 4.55)
-# left/top/bottom are neff_evolution.py's. Only `right` differs, and only because that figure has no
-# colorbar: 0.98 there, here enough for the bar, its tick labels and its axis label.
-# bbox_inches="tight" is banned here, see paper/README.md.
-MARGINS = dict(left=0.185, right=0.925, top=0.96, bottom=0.15)
+BLOCK_W = 4.07  # axes + colorbar, as before (5.5 * (0.925 - 0.185))
+# Measured, like neff_evolution.py's, and its own rather than that file's: the gutters are set by
+# the labels that land in them, and this page's are different labels. Left = "2.0"-wide y ticks
+# (0.38 in) + the rotated y-label (0.23 in tall), so it is 0.23 in tighter than the neighbours'.
+# Right is the wide one and NOT optional: BLOCK_W ends at the colorbar's own axes, and its tick
+# labels and $N_\mathrm{eff}$ label hang 0.32 in past that.
+GUTTER = (0.65, 0.33)  # (left, right) in inches
+AXES_H = 2.94  # neff_evolution.py's, verbatim -- this is the shared-height half of the contract
+PAD_V = (0.19, 0.68)  # (top, bottom) in inches -- type gutters, independent of AXES_H
+YLABEL_IN = 0.42  # y-label BASELINE, inches left of the axes (it extends 0.23 in further left)
+
+
+def _page(gutter):
+    """(PAGE, MARGINS) for a horizontal gutter pair, in inches. PAD_V and the axes height are fixed,
+    so every page this builds is the same rectangle vertically -- only the side gutters move."""
+    page = (gutter[0] + BLOCK_W + gutter[1], PAD_V[0] + AXES_H + PAD_V[1])
+    return page, dict(
+        left=gutter[0] / page[0],
+        right=1.0 - gutter[1] / page[0],
+        top=1.0 - PAD_V[0] / page[1],
+        bottom=PAD_V[1] / page[1],
+    )
+
+
+PAGE, MARGINS = _page(GUTTER)
+# Page 2 is a diagnostic surface, NOT part of the one-row group, and its colorbar carries
+# 6\times10^{-4}-style labels rather than page 1's "2.81" -- 0.36 in wider. It gets its own right
+# gutter instead of padding page 1 out to fit labels page 1 does not have.
+PAGE_STD, MARGINS_STD = _page((GUTTER[0], 0.69))
+
 matplotlib.rcParams.update(
     {
         "font.family": "serif",
@@ -179,7 +233,9 @@ def _traffic(vmin, vmax):
         (vmax, HOT),
     ]
     stops = [(v - vmin) / (vmax - vmin) for v, _ in nodes]
-    assert all(b > a for a, b in zip(stops, stops[1:], strict=False)), f"nodes out of order: {stops}"
+    assert all(b > a for a, b in zip(stops, stops[1:], strict=False)), (
+        f"nodes out of order: {stops}"
+    )
     colors = [c for _, c in nodes]
     return LinearSegmentedColormap.from_list("neff", list(zip(stops, colors, strict=True)))
 
@@ -195,7 +251,8 @@ def load(npz_dir, prior=None):
     `prior` = "<mass_support>,<r_support>" keeps only marches drawn from that condition prior. Two
     marches can report the same (m_phi, r) points off DIFFERENT priors -- averaging those is
     averaging two estimators, not two seeds -- so a directory holding more than one prior is a hard
-    error until this says which."""
+    error until this says which. The discrete supports are gone from the code, so every current run
+    tags `0,0` (continuous on both axes) and only archived npz carry anything else."""
     fixed, plane = [], []
     seen = set()
     for f in sorted(glob.glob(os.path.join(npz_dir, "*.npz"))):
@@ -254,29 +311,51 @@ def as_surface(points):
     return np.array(ms), np.array(rs), z, spread
 
 
-def clip_mass(points, limit=MASS_LIMIT):
-    """Drop the eval points outside `limit`, where the amortized surface is known to be wrong.
+def std_surface(points):
+    """(m_phi, r) -> the seed spread (sample std, ddof=1) on the same rectangular eval grid
+    `as_surface` builds the mean on -- same `points` in, so page 2 shares page 1's grid and its
+    `clip_mass` by construction. Undefined with fewer than 2 seeds per point; the assert catches a
+    directory that mixes seed counts across the grid rather than silently drawing a partial page."""
+    ms = sorted({m for m, r in points})
+    rs = sorted({r for m, r in points})
+    assert len(points) == len(ms) * len(rs), f"grid is not rectangular: {len(points)} points"
+    counts = {len(v) for v in points.values()}
+    assert len(counts) == 1 and next(iter(counts)) >= 2, f"seed count not uniform >=2: {counts}"
+    std = np.array([[np.std(points[(m, r)], ddof=1) for r in rs] for m in ms])
+    return np.array(ms), np.array(rs), std
 
-    Both ends fail against the per-point Run C arms, and they fail in opposite directions, so this
-    is not a bias that could be corrected away:
+
+def clip_mass(points, limit=MASS_LIMIT):
+    """Drop the eval points outside `limit`: the surface is drawn only where an anchor validates it.
+
+    The two ends are NOT symmetric, and only one of them is a failure. Graded against the per-point
+    Run C chords at both r ends of the prior (scan38 WAVE T + scan39 WAVE T2/N, pooled -- both scans
+    share a tree and a Picard policy, which is what lets them pool):
 
       * ABOVE ~20 MeV the r-dependence must DIE -- at large m_phi both phi and A' decouple long
-        before the neutrinos, so r cannot reach N_eff. Per-point says +0.0001 between r = 2.01 and
-        2.7 at 30 MeV and the analytic reference says +0.0000 from 13 MeV up; this surface still
-        carries +0.048, which is what lifted its r = 2.7 corner to 3.073 -- above beans' own SM
-        value (3.0437 at qed_order=3, scan36 Z_sm). Its r = 2.01 column also turns over, which a
-        real curve cannot do.
-      * BELOW ~1.5 MeV it droops UNDER the instantaneous-decoupling reference (1.331 against 1.355
-        at 1 MeV), and a spectral march must sit ABOVE that idealization -- the gap is the
-        post-decoupling neutrino heating the idealization drops. Per-point does: 1.378. The floor is
-        set at 2 MeV rather than at the failure itself, where the plane reads 1.5805 against the
-        per-point 1.5814 -- agreement to 1e-3, i.e. clear of the droop rather than on its edge.
+        before the neutrinos, so r cannot reach N_eff. The chord at 27.55 MeV says +0.0002 between
+        r = 2.01 and 2.7; this surface says +0.003 .. +0.007 and sits +0.005 ABOVE the chord's
+        r-mean in all three seeds, same sign -- twice the 0.0026 seed spread, and the largest single
+        error anywhere in the grade. Past ~28 MeV that carries its r = 2.7 corner over beans' own SM
+        value (3.0438 at qed_order=3, scan39 WAVE Z), which a real curve cannot do. At 21.35 MeV the
+        error is -0.003 .. -0.004, comparable to the seed spread, so 20 is inside measured ground
+        with room to spare.
+      * BELOW, there is no longer a failure to clip. The pre-quad-flux surface drooped UNDER the
+        instantaneous-decoupling reference, which a spectral march cannot do; this one sits +0.024
+        .. +0.032 above it with no droop, and at the prior floor 1.08875 MeV it matches the chord to
+        0.002 and its r-mean to 0.002 -- as good as mid-range. So the floor is the lowest ANCHORED
+        mass rather than a failure boundary: the 201-point read-out reaches 1.017 MeV, but nothing
+        measures the surface below 1.08875, and the figure does not draw what it cannot grade.
 
-    Between the limits it is good: the 2.81 crossing lands at 10.92 MeV against the per-point 10.71.
-    The measurement band and both its 1 sigma edges sit well inside, which is what the figure is for.
+    Between the limits the 2.81 crossing lands at 10.65 MeV (r = 2.01) .. 10.13 (r = 2.7), against
+    r-fixed marches at 10.62 / 10.30 / 10.13 -- a <=0.03 MeV amortization gap, itself quoted to the
+    +-0.013 MeV those 39-mass checks can resolve. The measurement band and both its 1 sigma edges sit
+    well inside, which is what the figure is for.
     """
     lo, hi = limit
-    kept = {k: v for k, v in points.items() if (lo is None or k[0] >= lo) and (hi is None or k[0] <= hi)}
+    kept = {
+        k: v for k, v in points.items() if (lo is None or k[0] >= lo) and (hi is None or k[0] <= hi)
+    }
     assert kept, f"the mass limit {limit} keeps no eval point"
     return kept, len(points) - len(kept)
 
@@ -361,11 +440,40 @@ def rules(ax, ms, rs, z):
     for levels, lw, dash, zorder in style:
         if levels:
             ax.contour(
-                ms, rs, z.T, levels=levels, colors="k", linewidths=lw, linestyles=dash, zorder=zorder
+                ms,
+                rs,
+                z.T,
+                levels=levels,
+                colors="k",
+                linewidths=lw,
+                linestyles=dash,
+                zorder=zorder,
             )
 
 
-def draw(surface, file):
+def place_ylabel(fig, ax):
+    """Put the y-label YLABEL_IN inches left of the axes. Must run AFTER subplots_adjust: the
+    colorbar takes an unspecified slice of the block, so the axes width is not known before then,
+    and a fixed axes fraction would land this figure's label off the neighbours' line."""
+    width_in = ax.get_position().width * fig.get_size_inches()[0]
+    ax.get_yaxis().set_label_coords(-YLABEL_IN / width_in, 0.5)
+
+
+def axes_style(ax, ms, rs):
+    """The axis dressing page 1 and page 2 share verbatim, so both read off the same x and y --
+    log mass, r from R_AXIS_MIN, same ticks and label position."""
+    ax.set_xscale("log")
+    ax.set_xlim(ms[0], ms[-1])
+    ax.set_ylim(R_AXIS_MIN, rs[-1])
+    ax.set_yticks(np.arange(R_AXIS_MIN, rs[-1] + 1e-9, 0.1))
+    ax.set_xlabel(XLABEL)
+    ax.set_ylabel(YLABEL)
+    ax.xaxis.set_major_formatter(matplotlib.ticker.ScalarFormatter())
+    ax.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+    ax.set_xticks([2, 3, 5, 10, 20])
+
+
+def draw(surface, pdf):
     ms, rs, z, spread = as_surface(surface)
 
     fig, ax = plt.subplots(figsize=PAGE)
@@ -418,20 +526,51 @@ def draw(surface, file):
         for level in levels:
             cb.ax.axhline(level, color="k", lw=lw, ls=dash)
 
-    ax.set_xscale("log")
-    ax.set_xlim(ms[0], ms[-1])
-    ax.set_ylim(R_AXIS_MIN, rs[-1])
-    ax.set_yticks(np.arange(R_AXIS_MIN, rs[-1] + 1e-9, 0.1))
-    ax.set_xlabel(XLABEL)
-    ax.set_ylabel(YLABEL)
-    ax.get_yaxis().set_label_coords(YLABEL_X, 0.5)
-    ax.xaxis.set_major_formatter(matplotlib.ticker.ScalarFormatter())
-    ax.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
-    ax.set_xticks([2, 3, 5, 10, 20])
+    axes_style(ax, ms, rs)
     fig.subplots_adjust(**MARGINS)
-    fig.savefig(file, format="pdf")
+    place_ylabel(fig, ax)
+    pdf.savefig(fig)
     plt.close(fig)
     return ms, rs, z, spread
+
+
+def draw_std(surface, pdf):
+    """Page 2: the same plane, coloured by the seed spread instead of the mean. White -> red,
+    log-scaled and ranged off the DATA (unlike page 1's fixed CB_RANGE -- std has no SM ceiling to
+    fix it against), so the darkest red on the page is always the worst point some run actually
+    reported. `Reds` is used unmodified: it already starts near-white at 0, which is the one
+    property `_traffic` had to be hand-built for and this page gets for free."""
+    ms, rs, std = std_surface(surface)
+
+    fig, ax = plt.subplots(figsize=PAGE_STD)
+    vmin, vmax = std.min(), std.max()
+    norm = LogNorm(vmin=vmin, vmax=vmax)
+    mesh = ax.pcolormesh(
+        ms, rs, std.T, cmap="Reds", norm=norm, shading="nearest", rasterized=True, zorder=0
+    )
+    # same dashed style as page 1's round levels; dropped off the data the same way -- see STD_LEVELS
+    levels = [lv for lv in STD_LEVELS if vmin < lv < vmax]
+    if levels:
+        ax.contour(
+            ms, rs, std.T, levels=levels, colors="k", linewidths=0.8, linestyles="--", zorder=2
+        )
+
+    cb = fig.colorbar(mesh, ax=ax, pad=0.02)
+    cb.set_label(r"$\sigma_\mathrm{N_\mathrm{eff}}$")
+    if levels:
+        # STD_LEVELS mixes exact decades (1e-4, 1e-3, 1e-2) with 2x/5x steps (2e-4, 5e-4); the
+        # mantissa is always a round 1/2/5 by construction, so this never needs to show a decimal
+        cb.ax.yaxis.set_major_locator(FixedLocator(levels))
+        cb.ax.yaxis.set_major_formatter(FixedFormatter([_std_label(lv) for lv in levels]))
+        for lv in levels:
+            cb.ax.axhline(lv, color="k", lw=0.8, ls="--")
+
+    axes_style(ax, ms, rs)
+    fig.subplots_adjust(**MARGINS_STD)
+    place_ylabel(fig, ax)
+    pdf.savefig(fig)
+    plt.close(fig)
+    return ms, rs, std, levels
 
 
 def main():
@@ -464,8 +603,28 @@ def main():
     surface, dropped = clip_mass(surface, args.mass_limit)
     if dropped:
         lo, hi = args.mass_limit
-        print(f"clipped to m_phi in [{lo}, {hi}] MeV: {dropped} eval points dropped (see clip_mass)")
-    ms, rs, z, spread = draw(surface, args.out)
+        print(
+            f"clipped to m_phi in [{lo}, {hi}] MeV: {dropped} eval points dropped (see clip_mass)"
+        )
+    with PdfPages(args.out) as pdf:
+        ms, rs, z, spread = draw(surface, pdf)
+        # page 2 needs a seed per surface point, uniformly -- a single-seed drop (or one where
+        # `on_one_grid` kept a mix, which it should never do) skips it rather than crashing on the
+        # std_surface assert.
+        n_seeds = {len(v) for v in surface.values()}
+        if len(n_seeds) == 1 and next(iter(n_seeds)) >= 2:
+            _, _, std, std_levels = draw_std(surface, pdf)
+            print(
+                f"page 2: {next(iter(n_seeds))} seeds, std(N_eff) in "
+                f"[{std.min():.2e}, {std.max():.2e}]"
+            )
+            off = [lv for lv in STD_LEVELS if lv not in std_levels]
+            if off:
+                print(f"  off the std surface, no contour: {[f'{v:g}' for v in off]}")
+        else:
+            print(
+                f"page 2 skipped: seed count over the grid is {sorted(n_seeds)}, need a uniform >=2"
+            )
 
     print(f"{len(fixed)} fixed-r eval points, {len(plane)} amortized-plane points")
     print(f"surface = {surface_name} (drawn); {overlay_name} = the check below, not drawn")

@@ -11,7 +11,6 @@ exp_name: best_2to2_rho
 
 model:
  log_coupling_width: 1.0   # lambda in [0.316, 3.16], i.e. lambda^2 in [0.1, 10]
- coupling_support: 5       # == evaluation.num_couplings, so each control point gets its own pin row
 
 evaluation:
  num_couplings: 5

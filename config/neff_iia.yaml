@@ -15,19 +15,12 @@ model:
   enabled: true        # false -> bit-identical to neff_runC (the SM anchor arm of the mass scan)
   m_phi: 10.0          # MeV, the paper's chi^2 minimum
   r: 2.01              # m_A' = r*m_phi; the viable band is 2 < r <= 2.7 (their eq. 5, Bullet+NA64)
-  r_bounds: null       # [lo, hi] conditions the march on r too (condition column 1, CONTINUOUS
-                       # uniform; needs log_mass_width > 0), and `r` above is then ignored in
-                       # favour of the mid ratio. null = r fixed. See config/neff_iia_rho2d.yaml
+  r_bounds: null       # [lo, hi] conditions the march on r too (condition column 1, uniform; needs
+                       # log_mass_width > 0), and `r` above is then ignored in favour of the mid
+                       # ratio. null = r fixed. See config/neff_iia_rho2d.yaml
   phi_dofs: 2          # complex scalar
   ap_dofs: 3           # massive vector
   n_dist: 100          # Bessel k-series truncation
-  r_support: null      # discrete support of the r prior; null = continuous. The flux keys only on
-                       # the axes the batch can afford (bath._flux_groups) and prior-averages the
-                       # rest, so null keeps r at full mass-stratum width -- what the plane needs
-  mass_support: null   # discrete support of the mass prior: null/0 = a CONTINUOUS draw (every
-                       # batch row its own m_phi), an int = that many strata on the eval grid.
-                       # Strata exist only for the nu->EM flux, a ratio of two y-integrals at
-                       # FIXED condition
   log_mass_width: 0.0  # >0 amortizes ONE march over m_phi in [m_phi/10^w, m_phi*10^w] with r held
                        # fixed, giving the EM head a condition channel and the neutrino heads an
                        # MLP one. 0 = the per-point march. Head sizes live in neff_iia_rho.yaml

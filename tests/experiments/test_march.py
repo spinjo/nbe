@@ -34,7 +34,7 @@ def _rec(
         "usable": flag not in ("stall", "cap") if usable is None else usable,
         "reason": reason,
         "solution_carry": solution_carry,
-        "telemetry_inj": inj,  # (inj_n, inj_n_se, inj_E, inj_E_se) species-0, or None
+        "telemetry_inj": inj,  # (dn, dE) species-0 moment increments, or None
         "pin_skipped": pin_skipped,
         "iters": 1,
         "fres": 1.0,
@@ -290,8 +290,8 @@ def test_accuracy_gate_at_the_floor_commits_without_retrying():
 
 def test_select_bias_commit_case():
     # select_bias = sum over rejected attempts of (rejected_inj - committed_inj)
-    rejected = (1.0, 0.1, 2.0, 0.2)
-    final = (0.5, 0.05, 1.0, 0.1)
+    rejected = (1.0, 2.0)
+    final = (0.5, 1.0)
     stepper = FakeStepper(
         [
             _rec(False, "stall", reason="diverged", inj=rejected),
@@ -306,7 +306,7 @@ def test_select_bias_commit_case():
 
 
 def test_select_bias_hold_case():
-    rejected = (1.0, 0.1, 2.0, 0.2)
+    rejected = (1.0, 2.0)
     stepper = FakeStepper([_rec(False, "cap", reason="max-iters", inj=rejected) for _ in range(2)])
     controller = FakeFixedController(dlogx=1.0)
     _run_one_slot(stepper, controller, _ev(max_retries=1))

@@ -193,86 +193,6 @@ def test_degenerate_flavours_give_no_source():
     assert bool(torch.isfinite(step).all())
 
 
-# --- T-V8c2: the BOOKS -----------------------------------------------------------------------------
-
-
-def _books(bath, y, eps, nsamples=32):  # TOTAL over the 4 mixing carriers, i.e. 8 each
-    """Run one imposed-lag step through both books.
-
-    Returns the sector's COMMITTED flux, the flux the EM sink is DEBITED, the exchange's own energy
-    moment, the flux the sink SHOULD get (the live collision term limited by the collision rate
-    alone), and a lag-independent normalising scale.
-    """
-    committed = debited = exchange = want = scale = 0.0
-    for ip in bath.closure.species_ips:
-        dg = eps * (1.0 + torch.arange(NS, dtype=y.dtype))  # a COMMON-mode lag
-        term = bath.get_collision_step_term(y, nsamples=nsamples, ip=ip)
-        osc = bath._osc_step[ip]
-        _, D9 = bath._mixing_D[ip]
-        d_coll = torch.stack([D9[:, a] for a in bath.closure.index_of(ip)], dim=-1).mean(-1)
-        s_eff = term.step_term - term.kappa * dg  # what stepper._push_committed_flux hands back
-        bath.set_committed_step_term(ip, y, s_eff)
-        committed += bath._nu_flux_of(ip, y, s_eff)[0]
-        debited += bath._coll_flux[ip]
-        exchange += bath._osc_flux[ip]
-        want += bath._nu_flux_of(ip, y, term.step_term - osc - d_coll * dg)[0]
-        scale += abs(bath._nu_flux_of(ip, y, term.step_term - osc)[0])
-    return committed, debited, exchange, want, scale
-
-
-@pytest.mark.parametrize("osc_implicit", [0.0, 1.0])
-@pytest.mark.parametrize("eps", [0.0, 1e-2])
-def test_the_sink_is_debited_the_committed_collision_flux(eps, osc_implicit):
-    """Half of T-V8c2: whatever the Patankar rate is, the sink must be debited the live collision
-    term limited by the COLLISION rate alone. `osc_implicit` undoes its own share of the limiter to
-    keep this true, so this half holds for both spellings -- it is the PHYSICS half."""
-    bath, _, sp, y = _build2(em_coupling=True, osc_implicit=osc_implicit)
-    _degenerate(sp)
-    _heat(sp[1], 0.05)
-    _, debited, _, want, scale = _books(bath, y, eps)
-    assert abs(debited - want) <= 1e-10 * scale
-
-
-@pytest.mark.parametrize("eps", [0.0, 1e-2])
-def test_the_books_close_up_to_the_exchange_alone(eps):
-    """The other half of T-V8c2, and the direct regression for the -2.4e-3 leak (§0.13 a). What the
-    nu sector COMMITS minus what the sink is DEBITED must be the exchange's own energy moment and
-    NOTHING else -- at any imposed lag. Together with the test above this forces `kappa = D_coll`:
-    the sink cannot simultaneously be debited the physical collision flux AND balance the books
-    unless the exchange is entirely outside the per-species Patankar rate.
-
-    What survives is the grid channel: the exchange is zero-sum pointwise but each species estimates
-    its share on its own outer draw, so `exchange` itself is not zero. That is MC noise, not a drain."""
-    bath, _, sp, y = _build2(em_coupling=True)
-    _degenerate(sp)
-    _heat(sp[1], 0.05)
-    committed, debited, exchange, _, scale = _books(bath, y, eps)
-    assert abs((committed - debited) - exchange) <= 1e-10 * scale
-
-
-def test_osc_implicit_reinstates_the_lag_channel_and_scales_with_it():
-    """The fallback lever, measured: folding the exchange back into the Patankar rate opens the lag
-    channel again -- linearly in the lag AND in `osc_implicit`, exactly as §0.13 (d) measured for the
-    V6 spelling. That is the energy price of the Picard robustness it buys, and why 0 is the default."""
-    leak = {}
-    for imp in (0.0, 0.5, 1.0):
-        bath, _, sp, y = _build2(em_coupling=True, seed=5, osc_implicit=imp)
-        _degenerate(sp)
-        _heat(sp[1], 0.05)
-        for eps in (0.0, 1e-2):
-            torch.manual_seed(3)  # the SAME draws in every arm: only the lag and the lever differ
-            committed, debited, exchange, _, scale = _books(bath, y, eps)
-            leak[imp, eps] = ((committed - debited) - exchange) / scale
-    for imp in (0.0, 0.5, 1.0):
-        assert abs(leak[imp, 0.0]) <= 1e-12  # no lag, no leak, whatever the lever
-    assert abs(leak[0.0, 1e-2]) <= 1e-12  # C-explicit: no lag channel at all
-    assert abs(leak[1.0, 1e-2]) > 1e-6  # V6 spelling: the leak is back
-    assert leak[0.5, 1e-2] == pytest.approx(0.5 * leak[1.0, 1e-2], rel=1e-6)
-
-
-# --- T-V8d / T-V8e': the meters --------------------------------------------------------------------
-
-
 def test_the_psd_guard_stops_being_load_bearing():
     """T-V8d. The mu-tau pair is the one that sits at |h/Delta| ~ 5.7 forever and drove `psd_clamped`
     to 1-5% of steps; with f_mu = f_tau its coherence is identically zero, so nothing is clamped and
@@ -318,32 +238,45 @@ def test_the_picard_radius_meter_bounds_the_explicit_sources_contraction():
     assert null.mixing_diagnostics(y0)["osc_picard_rho"] == 0.0
 
 
+def _draw_all(bath, y, nsamples=32):
+    """One live step term per mixing carrier, which is what fills the flux caches."""
+    for ip in bath.closure.species_ips:
+        bath.get_collision_step_term(y, nsamples=nsamples, ip=ip)
+
+
 def test_the_trace_meter_reads_the_surviving_grid_channel():
     """`osc_trace_E`: the exchange is zero-sum pointwise, but each species estimates its share on its
     own outer draw with its own MC damping, so the dof-weighted sum of the energy moments is not.
     That residual is what a shared nu-sector draw would remove."""
-    bath, _, sp, y = _build2(em_coupling=True)
+    bath, _, sp, y = _build2()
     _degenerate(sp)
-    assert "osc_trace_E" not in bath.mixing_diagnostics(y)  # nothing committed yet
+    assert "osc_trace_E" not in bath.mixing_diagnostics(y)  # nothing drawn yet
     _heat(sp[1], 0.05)
-    scale = _books(bath, y, 0.0)[-1]
+    _draw_all(bath, y)
+    scale = sum(abs(v) for v in bath._coll_flux.values())
     trace = bath.mixing_diagnostics(y)["osc_trace_E"]
     # MC residual, not a drain: small RELATIVE to the flux it is a residual of
     assert trace != 0.0 and abs(trace) < 1e-2 * scale
     # degenerate flavours: no exchange at all, so the channel is exactly zero
-    n, _, sp0, y0 = _build2(em_coupling=True)
+    n, _, sp0, y0 = _build2()
     _degenerate(sp0)
-    _books(n, y0, 0.0)
+    _draw_all(n, y0)
     assert abs(n.mixing_diagnostics(y0)["osc_trace_E"]) < 1e-15
 
 
+def test_em_coupling_is_refused_under_mixing():
+    """The sink integrates each species' committed fit change, which under mixing also carries the
+    flavour exchange; the sector sum cancels only to fit residual and that is unmeasured."""
+    with pytest.raises(AssertionError, match="unsupported"):
+        _build2(em_coupling=True)
+
+
 def test_diagnostic_eval_restores_the_new_caches():
-    bath, _, sp, y = _build2(em_coupling=True)
+    bath, _, sp, y = _build2()
     _degenerate(sp)
     _heat(sp[1], 0.05)
-    _books(bath, y, 0.0)
+    _draw_all(bath, y)
     saved = (dict(bath._osc_flux), dict(bath._coll_flux))
     with bath.diagnostic_eval():
-        bath.get_collision_step_term(y, nsamples=32, ip=NU_E)
-        bath.set_committed_step_term(NU_E, y, bath._osc_step[NU_E] * 0.0 + 1.0)
+        bath.get_collision_step_term(y, nsamples=8, ip=NU_E)
     assert bath._osc_flux == saved[0] and bath._coll_flux == saved[1]

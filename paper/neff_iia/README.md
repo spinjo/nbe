@@ -24,7 +24,7 @@ What the figure needs:
 
 | figure | data |
 |---|---|
-| `neff_bsm.pdf` | one amortized (m_phi, r) march over the scan grid, e.g. `scan33.sh`'s `C_plane`. `runs/scan33/npz` is current; `runs/scan31/npz` is the previous generation and no longer has a full-window arm the script will take |
+| `neff_bsm.pdf` | one amortized (m_phi, r) march over the scan grid, e.g. `scan38.sh`'s `P_plane_s0/s1/s2` or `scan_neff_bsm.sh`'s 10-seed extension, `P_plane_s0..s9`. `runs/scan38/npz` and `runs/scan_neff_bsm/npz` are current (prior tag `0,0`); `runs/scan33/npz` (`9,0`) is the previous generation and a DIFFERENT estimator — the ν→EM flux was a stratified MC ratio there, which is what `QUAD_FLUX_PLAN.md` replaced. The script refuses to pool them, correctly |
 
 ## The eval grid is a read-out knob, not a march cost
 
@@ -32,6 +32,26 @@ The figure draws one flat cell per evaluated point, so `evaluation.num_masses` /
 resolution — and they are decoupled from the flux strata (`model.bsm.mass_support`, what the march
 was conditioned on) and from the pretrain gate (`evaluation.gate_points`). A denser picture is the
 same march read at more points, not a new march.
+
+**Building the drop: use `scripts/neff_bsm_paper_drop.py`, not the regrid by hand.** It reads each
+arm's own frozen config for the overrides, `--verify`s every arm before writing anything, regrids all
+the plane seeds to ONE grid and copies the r-fixed arms through at theirs, then refuses to leave a
+drop that would mislead the figure:
+
+```
+venv/bin/python scripts/neff_bsm_paper_drop.py runs/scan38 \
+    --planes P_plane_s0 P_plane_s1 P_plane_s2 --fixed P_1d_r2p70 \
+    --num-masses 201 --num-r 101
+cp runs/scan39/npz/P_1d_r2p01.npz runs/scan39/npz/P_1d_r2p35.npz paper/neff_iia/  # the other two r ends
+venv/bin/python paper/neff_bsm.py --prior 0,0     # this directory is the default --npz-dir
+```
+
+The trap it closes is real and was hit on scan38: `on_one_grid` keeps only the **finest** grid in a
+group and drops the rest by name, so a directory holding three baseline seeds at 39 × 25 plus one
+`num_r=49` ablation arm draws the **ablation alone** — and the figure's seed-spread meter then prints
+`0.0000`, which reads as agreement and is actually an empty measurement. Curated, the same three
+seeds print `0.0026`. **If the seed-spread line says 0.0000 and you passed more than one arm, the
+drop is wrong.**
 
 The shipped `neff_bsm.pdf` uses that. `C_plane` marched on a 39 × 25 grid; the surface it draws
 is `C_plane_fine.npz`, a **201 × 101** re-read of the same saved state, made with
@@ -52,16 +72,30 @@ across every eval-grid array, which is what licenses the finer one; `--drift` li
 that moved in between. One consequence to expect: a finer grid reaches closer to the prior bounds, so
 the mass axis widened from 1.09–27.6 to 1.02–29.5 MeV. Same prior, more of it read.
 
-## The drawn mass range is clipped to where the amortization is validated
+## The drawn mass range is clipped to where an anchor validates it
 
-`clip_mass` holds the figure to **m_φ ∈ [2, 20] MeV**, graded against the per-point Run C arms
-(scan23 wave B; scan36 WAVE T adds 2.77 / 15.19 / 21.35 MeV on the current tree) and against
-`scripts/neff_iia_reference.py`. Outside it the amortized surface fails in opposite directions —
-above ~20 MeV it keeps an r-dependence that must die (per-point says +0.0001 between r = 2.01 and 2.7
-at 30 MeV, this surface says +0.048, which pushed its r = 2.7 corner to 3.073, above beans' own SM
-value 3.0437); below ~1.5 MeV it droops *under* the instantaneous-decoupling reference (the floor is set at 2 MeV, clear of it), which a
-spectral march can never do. Inside the limits the r = 2.01 column matches per-point to ≤0.022 and
-the 2.81 crossing lands at 10.92 MeV against 10.71. Pass `--mass-limit LO HI` to override.
+`clip_mass` holds the figure to **m_phi in [1.08875, 20] MeV**. The two ends are set by different
+arguments, and only the top one is a failure:
+
+* the **floor is the prior's own lowest anchor**, not a failure boundary. The old floor of 2 MeV
+  existed because the pre-quad-flux surface drooped *under* the instantaneous-decoupling reference,
+  which a spectral march cannot do; this one sits +0.024..+0.032 above it with no droop, and at
+  1.08875 MeV it matches the per-point chord to 0.002. The 201-point read-out reaches 1.017 MeV, but
+  nothing measures the surface below 1.08875 — so the figure stops where the grading stops.
+* the **ceiling stays at 20 MeV**, and scan39 WAVE N is why. The chord at 27.55454 MeV says the
+  r-slope is dead (+0.0002 between r = 2.01 and 2.7, as a heavy A' that decouples long before the
+  neutrinos demands); the surface says +0.003..+0.007 and its r-mean sits **+0.005 above the chord
+  in all three seeds, same sign** — twice the 0.0026 seed spread, the largest error in the grade,
+  and past ~28 MeV enough to carry the r = 2.7 corner over beans' own SM value 3.043789. At
+  21.35 MeV the error is −0.003..−0.004, comparable to the seed spread, so 20 has room to spare.
+
+Pass `--mass-limit LO HI` to override. The graders are `scripts/neff_iia_rslope.py` (pointed at a
+directory holding scan38's and scan39's per-point chords — they share a tree AND a Picard policy,
+which is the condition for pooling) and `paper/neff_bsm.py`'s own amortization-gap line, which now
+reads −0.03 / −0.02 / −0.00 MeV at r = 2.01 / 2.355 / 2.7. That line is itself good to **±0.013 MeV**:
+the r-fixed checks sit on 39 masses (0.96 MeV cells near the crossing) against the surface's 201.
+Regridding all three off their states would sharpen it, and they must be regridded TOGETHER — a
+finer grid on one alone makes `on_one_grid` drop the other two.
 
 Note this figure plots **raw N_eff**. scan23 drew its money plot as `3.0434 + dN_eff` against the SM
 arm at the same seed, which cancels the EM-truncation, finite-x0 and pretrain-basin systematics the
@@ -76,3 +110,18 @@ scan whose collect line still names it has to be recovered from git, not re-poin
 
 This directory is deliberately outside `reproduce.sh`, which covers the paper's settled results; the
 BSM direction is still moving and its data comes from whichever scan is current.
+
+## Page 2: the seed-spread check
+
+`neff_bsm.pdf` carries a second page, `draw_std` in `neff_bsm.py` -- the same grid, coloured by
+`std(N_eff)` across seeds (white -> red, log scale, ranged off the data) instead of the mean. It is
+read straight off the `meta["wall_s"]` each shipped `P_plane_s*_fine.npz` carries from its own
+pre-regrid march: 8572-9024 s across the 10 seeds (mean 8720 s), i.e. **~2.4 GPU-h per seed** on
+`cuda:0`, ~280 committed steps at the 975-point pre-regrid grid (the 201x101 regrid onto that saved
+state is a separate, much cheaper read-out -- see above). `scan_neff_bsm.sh` is the recipe (scan38's
+WAVE P, seed varied 0-9); ten full marches for ten seeds is what page 2 now costs -- there is no way
+to shrink the seed spread it draws without another march, since MC/Picard noise WITHIN one march says
+nothing about scatter BETWEEN marches. With 10 seeds, std(N_eff) over the grid runs
+1.44e-4 .. 1.11e-3, so of `STD_LEVELS`' five dashed levels (1e-4, 2e-4, 5e-4, 1e-3, 1e-2) only 2e-4,
+5e-4 and 1e-3 are ever crossed; 1e-4 and 1e-2 stay off the surface -- the grid's own range sits
+entirely above 1e-4 and entirely below 1e-2, so neither level is ever reached.
