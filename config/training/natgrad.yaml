@@ -1,0 +1,51 @@
+mode: natgrad                # gd | natgrad
+
+lr: 1.0                      # full Gauss-Newton step at 1.0
+iterations: 1500
+batchsize: 1000              # Ns: MC y-support points sampled each step
+nsamples: 1000               # per-validate() collision-diagnostic budget
+
+validate_interval: 100
+es_patience: 10
+es_min_delta: 0.0            # min relative val improvement to reset ES patience
+
+# x-march outer-draw / preconditioner knobs (read by build_stepper). The pins constrain
+# the collision-unconstrained moments by a rank-k solve on autodiff moment gradients
+# (beans/natgrad/pins.py), so the mechanism is parametrization-agnostic and the rows
+# follow the prior's own support.
+pin_number: true             # pin the IS number moment n = sum(g/q) to the target's
+pin_energy: true             # pin the INTENSIVE mean energy <E> = e/n to the target's;
+                             # with both on the pinned pair is the two raw target sums,
+                             # so there is no ratio to debias
+pin_iters: 6                 # chord-Newton residual refreshes per solve (the first reuses the shape
+                             # GN's factorization; later ones relinearize)
+pin_tol: 1e-8                # relative pin residual for early exit, decades below the target's
+                             # own O(1/B) sampling uncertainty
+pin_cfl: 1.0                 # cap on one pin move's relative Fisher-Rao length; never binds on a
+                             # healthy step, but keeps an unreachable ask's refusal all-or-nothing
+pin_rcond: 1e-6              # eigenfilter on the k x k pin GRAM, NOT
+                             # natgrad.solver.rcond: it cuts on relative energy spread,
+                             # dropping the energy row before the number one
+stratified: false            # draw the outer batch by exact stratified inverse-CDF instead of iid
+                             # -- same density, lower estimator variance; composes with any tilt.
+                             # Under g_measure=number only the ENERGY moment is reachable (q ~ g)
+g_measure: number            # the TILT: fitted/sampled measure g_p = g_0*E^p, g_0 = y^2*f/E --
+                             # eta(p=0) | number(p=1) | energy(p=2); canonical in beans/particle.py
+
+weight_decay: 0
+
+scheduler: null              # null | CosineAnnealingLR
+
+natgrad:
+ chunk_size: null            # caps the assemble() vmap tape; raise if Ns is large
+ step_control: line_search   # none | line_search | norm_constraint
+ norm_constraint_C: 1e-3     # norm_constraint only: trust-region budget on ||J.dtheta||^2
+ solver:                     # for an MLP head (Np >> Ns) use training=natgrad_gram: naive's (Np,
+                             # Np) matrix does not fit and assembled's thin SVD is far slower
+  name: naive                # gram | naive | assembled | truncated | gradient
+  rcond: 1e-12               # drop eigenvalues below rcond*max
+  diag_shift: 1e-8           # relative Tikhonov damping, just enough to tame the near-null tail;
+                             # raise to ~1e-6 for a rank-deficient MLP head
+  k: null                    # truncated only: rank cap
+  power_iterations: 2        # truncated only: randomized-SVD power iterations
+  rtol: 1e-4                 # truncated only: a cut in SINGULAR-value space that REPLACES rcond

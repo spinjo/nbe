@@ -1,684 +1,520 @@
-"""Abstract base class for thermal bath."""
-
+import contextlib
+import functools
 import math
-from concurrent.futures import ThreadPoolExecutor
+import operator
+from dataclasses import dataclass
 
 import torch
-from madspace import TPropagatorMapping
 
+from beans import phasespace
+from beans.distributed import all_reduce_sum_, get_world_size
 from beans.kinematics import (
     get_mass,
     sample_spherical_angles,
     spherical_to_cartesian,
     trafo_to_z_axis,
 )
-from experiments.logger import LOGGER
+from beans.madnis import MadnisFlows, MadnisSampler
+from beans.particle import tilt_weight
+
+
+def _product(factors):
+    return functools.reduce(operator.mul, factors)
+
+
+def _largest_remainder(shares, total):
+    # deterministic: a randomized split would consume the RNG stream inside the solve path
+    exact = [s * total for s in shares]
+    counts = [int(e) for e in exact]
+    order = sorted(range(len(exact)), key=lambda i: exact[i] - counts[i], reverse=True)
+    for i in order[: total - sum(counts)]:
+        counts[i] += 1
+    return counts
+
+
+@dataclass(frozen=True)
+class CollisionStepTerm:
+    """Per-outer-sample Euler step term g_p*(C/H) in the particle's tilted measure, all (Ns,)."""
+
+    step_term: torch.Tensor  # tilt_weight * (C/H)(y_s)
+    std: torch.Tensor
+    c_over_h: torch.Tensor  # C/H = df/dlogx
+    kappa: torch.Tensor | None = None  # -d(C/H)/df at the observed leg, >=0, a rate on f
+
+
+@dataclass(frozen=True)
+class CollisionBreakdown:
+    """Per-outer-sample gain/loss/net collision rates normalized by H, all (Ns,). Diagnostic."""
+
+    gain: torch.Tensor  # Gamma_+ / H
+    loss: torch.Tensor  # Gamma_- / H
+    net: torch.Tensor  # C / H = gain - loss
+    gain_std: torch.Tensor
+    loss_std: torch.Tensor
+    net_std: torch.Tensor
+    hubble: torch.Tensor
 
 
 class Bath:
-    def __init__(
-        self,
-        particles,
-        mP,
-        mass0,
-        normalize=True,
-        reinforce_outer=True,
-        use_gpu=True,
-        num_streams=1,
-        recompute_all_df_dlogx=False,
-    ):
-        """
-        TODO in derived classes:
-        - set self.process_list and self.process_list_by_particle, including CollisionTerm instances
-        - call set_thermal_mass_func for each particle
-        """
+    def __init__(self, particles, mP, mass0, madnis=None, allocate_dynamic=True):
         self.particles = particles
         self.mP = mP
         self.mass0 = mass0
-        self.normalize = normalize
-        self.reinforce_outer = reinforce_outer
-        self.recompute_all_df_dlogx = recompute_all_df_dlogx
+        self.process_list = []  # derived classes fill these
+        self.process_list_by_particle = {}
 
+        self.allocate_dynamic = allocate_dynamic
+        self._alloc_var = {}  # ip -> last committed per-sample variance, one per process
+        self._alloc_pending = {}  # ip -> (P,) device tensor, the latest solve-path measurement
+
+        self.madnis = MadnisFlows(self, madnis)  # inert unless collision.madnis.enabled
         self.tiny = self.particles[0].tiny
         self.eps = self.particles[0].eps
 
-        self.pool = (
-            CPUThreadPool(num_streams)
-            if not use_gpu or not torch.cuda.is_available()
-            else CUDAStreamThreadPool(num_streams)
-            if num_streams > 1
-            else CUDAStreamPool(num_streams)
-        )
-        LOGGER.info(f"Initialized {self.pool}")
-
-        self.results = {}
-
-    def get_collision_operator(self, x, *args, **kwargs):
-        raise NotImplementedError
-
-    def clear_cache(self, cache=None):
-        for particle in self.particles:
-            particle.clear_cache(cache=cache)
-        self.clear_results(cache=cache)
-
-    def clear_results(self, cache=None):
+    def reset(self):
         for proc in self.process_list:
-            proc.clear_results(cache=cache)
+            proc.reset()
 
-        if cache is None:
-            self.results = {}
-        else:
-            self.results[cache] = {}
-
-    def fill_cache(self, x, cache="default"):
+    def prepare(self, condition):
         for particle in self.particles:
-            particle.fill_cache(x, cache=cache)
+            particle.prepare(condition)
+            # populate the cheap moments every process below reads
+            particle.get_number_density()
+            particle.get_energy_density()
 
-            # force populate to avoid races
-            particle.get_number_density(cache=cache)
-            particle.get_energy_density(cache=cache)
-            particle.get_Fdeg(cache=cache)
+    def get_hubble(self):
+        condition = self.particles[0].condition
+        x = math.exp(self.particles[0].logx) * condition.new_ones(condition.shape[0]).view(-1, 1, 1)
+        grav = 1 / (self.mP * x / self.mass0).clamp(min=self.tiny) ** 2
+        rho_total = sum(p.get_energy_density().view(-1, 1, 1) for p in self.particles)
+        return (8 * math.pi / 3 * grav * rho_total).clamp(min=self.tiny).sqrt()
 
-    def get_violation(self, *args, mode="boltzmann", **kwargs):
-        if mode == "boltzmann":
-            # Boltzmann equation
-            return self.get_boltzmann_violation(*args, **kwargs)
-        elif mode == "detbal":
-            # Detailed balance, sampling y1 jointly with the other momenta
-            nsamples_y1 = kwargs.pop("nsamples_y1", 1)
-            assert nsamples_y1 == 1, "mode='detbal' does not support nsamples_y1 > 1"
-            return self.get_detailed_balance_violation(*args, **kwargs)
-        elif mode == "detbal2":
-            # Detailed balance, fixing y1 like for the Boltzmann equation
-            return self.get_boltzmann_violation(*args, df_dlogx_zero=True, **kwargs)
+    def _split_nsamples(self, nsamples):
+        return -(-nsamples // get_world_size())  # each rank draws its ceil'd share
+
+    def _allocation_counts(self, ip, nsamples, uniform=False):
+        """Split species `ip`'s TOTAL inner-MC budget across its processes, at N_i ~ sigma_i.
+
+        Reads only the LAST COMMITTED step's sigma, so every Picard iterate and every retry of a
+        step draws the same counts and N_i never depends on the draw it is deciding for."""
+        procs = self.process_list_by_particle[ip]
+        if len(procs) <= 1:
+            return [nsamples] * len(procs)
+        var = self._alloc_var.get(ip)
+        if uniform or not self.allocate_dynamic or var is None:
+            shares = [1.0 / len(procs)] * len(procs)
         else:
-            raise ValueError(f"Unknown violation kind: {mode}")
+            sigma = [math.sqrt(max(v, 0.0)) for v in var]
+            total = sum(sigma)
+            shares = [s / total for s in sigma] if total > 0 else [1.0 / len(procs)] * len(procs)
+        # a variance (correction=1) needs 2 samples: overspend rather than hand madspace a 0
+        return [max(2, n) for n in _largest_remainder(shares, nsamples)]
 
-    def get_boltzmann_violation(
+    @torch.no_grad()
+    def _observe_allocation(self, ip, per_process, counts, accumulate, y1, weight):
+        """Stash this draw's per-process per-SAMPLE variance for the next commit to adopt.
+
+        Weighted like `sigma_rel` (beans/ode/stepper.py); multiplying by the GLOBAL count undoes the
+        1/N in the standard error, leaving what one more sample of that process buys."""
+        if not self.allocate_dynamic or len(counts) <= 1:
+            return
+        q = self.particles[ip].outer_log_prob(y1.reshape(-1)).reshape(-1).exp()
+        w = weight / q.clamp(min=self.tiny)
+        self._alloc_pending[ip] = torch.stack(
+            [
+                (w * reduced[0][1]).square().sum() * (n_i * accumulate)
+                for reduced, n_i in zip(per_process, counts, strict=True)
+            ]
+        )
+
+    @torch.no_grad()
+    def commit_allocation(self):
+        """Adopt the last committed step's per-process variances as the ones the split reads.
+
+        Called once per committed step (experiments/march.py). A non-finite measurement is skipped
+        rather than left to crash the NEXT step's integerization."""
+        for ip, pending in self._alloc_pending.items():
+            var = pending.tolist()
+            if all(math.isfinite(v) for v in var):
+                self._alloc_var[ip] = var
+        self._alloc_pending = {}
+
+    def _keys_by_process(self):
+        return dict(zip(self.process_list, self.process_keys(), strict=True))
+
+    def _reduce_kappa(self, kappa_local):
+        # equal local counts, so sum/world_size is the pooled mean; kappa carries no variance
+        if get_world_size() == 1:
+            return kappa_local
+        return all_reduce_sum_(kappa_local.clone()) / get_world_size()
+
+    @staticmethod
+    def _chunk_stats(raw):
+        n = raw.shape[-1]
+        return raw.mean(dim=-1), raw.var(dim=-1, correction=0) * n, n
+
+    @staticmethod
+    def _combine_stats(a, b):
+        # Chan et al.: merge two (mean, M2, count) summaries without materializing the pooled data
+        mean_a, m2_a, n_a = a
+        mean_b, m2_b, n_b = b
+        n = n_a + n_b
+        delta = mean_b - mean_a
+        return mean_a + delta * n_b / n, m2_a + m2_b + delta**2 * n_a * n_b / n, n
+
+    def _reduce_mc_stats(self, mean, m2, n_local):
+        """Per-outer-sample mean and standard error from a combined (mean, M2, count) summary, so a
+        caller folds arbitrarily many chunks at O(1) memory. Multi-rank folds ranks the same way."""
+        world = get_world_size()
+        n_total = n_local * world
+        if world == 1:
+            var = m2 / (n_local - 1)
+        else:
+            mean_local = mean
+            mean = all_reduce_sum_(mean_local * n_local) / n_total
+            m2_global = all_reduce_sum_(m2 + n_local * (mean_local - mean).square())
+            var = m2_global / (n_total - 1)
+        std = (var.clamp(min=self.tiny) / n_total).sqrt().clamp(min=self.eps)
+        return mean, std
+
+    def process_keys(self):
+        """One identity key per entry of `process_list`: the madnis state dict, the diagnostics and
+        `get_collision_breakdown(by_process=True)` all name processes by these.
+
+        `repr(proc)` is only idxs_in<->idxs_out and collides across classes on the same indices, so
+        keys are class-qualified; a still-duplicate key falls back to its position."""
+        keys, seen = [], set()
+        for i, p in enumerate(self.process_list):
+            k = f"{type(p).__name__}:{p!r}"
+            if k in seen:
+                k = f"{k}#{i}"
+            seen.add(k)
+            keys.append(k)
+        return keys
+
+    def coupling_source_ips(self):
+        """Particle indices whose energy flux another species is coupled to. The stepper hands their
+        per-condition flux to `set_coupling_source` each Picard iterate; empty means no coupling."""
+        return ()
+
+    @torch.no_grad()
+    def set_coupling_source(self, sources):
+        """{ip: (Ns,) dmoment/dlogx} at the current iterate, by exact quadrature of the fit change
+        (see IntegratorScheme.history_weights). Baths coupling species through a flux integrate it."""
+
+    @contextlib.contextmanager
+    def diagnostic_eval(self):
+        """Marks collision evaluations made off the solve path: per-iterate state a derived bath
+        caches inside get_collision_step_term must not survive the block."""
+        yield
+
+    @torch.no_grad()  # detached data; also keeps madspace off the autograd tape
+    def _draw_species(
         self,
+        ip,
+        y1,
         nsamples,
-        cache="default",
-        df_dlogx_zero=False,
-        nsamples_y1=1,
-        idxs=None,
+        accumulate,
+        keys,
+        scale,
+        for_training=True,
+        with_kappa=False,
+        kappa_scale=None,
+        uniform=False,
     ):
-        if self.results.get(cache):
-            # return cached results if available
-            return (
-                self.results[cache]["violation"],
-                self.results[cache]["logprob_inner"],
-                self.results[cache]["logprob_outer"],
-                self.results[cache]["diagnostics"],
-                self.results[cache]["diffs"],
-            )
+        """Inner-MC draw for every process of species `ip`, each at its own allocated budget.
 
-        idxs = list(range(len(self.particles))) if idxs is None else idxs
-        hubble, x = self.get_hubble_x(cache=cache)
-        ns = [p.get_number_density(cache=cache) for p in self.particles]
-        norm_LHS = hubble * torch.stack(ns, dim=1).unsqueeze(-1).unsqueeze(-1)
+        `nsamples` is the TOTAL for this outer point; `_allocation_counts` splits it. The counts
+        differ, so each process is reduced separately and the independent estimators are combined as
+        mean = sum_i mean_i, var = sum_i var_i. `scale`/`kappa_scale` divide a raw integrand grid by
+        the step term's own 2*E1*H, as callables so each caller keeps its own operation order.
 
-        logprobs_outer, df_dlogxs, fs, importance_weights, energies = [], [], [], [], []
-        for ip, particle in enumerate(self.particles):
-            if ip not in idxs:
-                zeros = torch.zeros(x.shape[0], nsamples_y1, device=x.device, dtype=x.dtype)
-                ones = torch.ones_like(zeros)
-                logprobs_outer.append(zeros)
-                df_dlogxs.append(zeros)
-                fs.append(ones)
-                importance_weights.append(ones)
-                energies.append(zeros)
-                continue
-
-            y1, _ = particle.sample(nsamples=nsamples_y1, cache=cache)
-            energy = particle.get_energy(y1, cache=cache)
-            logprob_outer = particle.get_log_prob(y1, cache=cache)
-            df_dlogx = self.get_df_dlogx(ip, y1, cache=cache)
-            f = particle.get_f(y1, cache=cache)
-            importance_weight = self.get_importance_weight(ip, y1, cache=cache)
-            logprobs_outer.append(logprob_outer)
-            df_dlogxs.append(df_dlogx)
-            fs.append(f)
-            importance_weights.append(importance_weight)
-            energies.append(energy)
-
-            for proc in self.process_list_by_particle[ip]:
-                proc.set_kwargs(y1=y1, nsamples=nsamples, cache=cache)
-        logprobs_outer = torch.stack(logprobs_outer, dim=1).unsqueeze(-1)
-        df_dlogxs = torch.stack(df_dlogxs, dim=1).unsqueeze(-1)
-        fs = torch.stack(fs, dim=1).unsqueeze(-1)
-        importance_weights = torch.stack(importance_weights, dim=1).unsqueeze(-1)
-        energies = torch.stack(energies, dim=1).unsqueeze(-1)
-        if not self.reinforce_outer:
-            logprobs_outer = None
-
-        if df_dlogx_zero:
-            df_dlogxs = torch.zeros_like(df_dlogxs)
-
-        self.pool.execute(self.process_list)
-
-        results = {}
-        for key in self.process_list[0].results[cache].keys():
-            if key == "normalization":
-                per_particle = []
-                for ip in range(len(self.particles)):
-                    inv_sum = 0.0
-                    for proc in self.process_list_by_particle[ip]:
-                        norm_per_proc = proc.results[cache][key]
-                        inv_sum += 1 / norm_per_proc.clamp(min=self.eps)
-                    per_particle.append(1 / inv_sum)
-                norm_RHS = torch.stack(per_particle, dim=1).unsqueeze(-1).unsqueeze(-1)
-            else:
-                terms = [[] for _ in self.particles]
-                for ip in range(len(self.particles)):
-                    for proc in self.process_list_by_particle[ip]:
-                        terms[ip].append(proc.results[cache][key])
-                    terms[ip] = torch.stack(terms[ip], dim=-1)
-                results[key] = torch.stack(
-                    [terms[ip].sum(dim=-1) for ip in range(len(self.particles))], dim=1
+        Returns (totals, per_process, kappa, counts): totals[k] and per_process[i][k] are
+        (mean, standard error) over `keys`; kappa is the summed per-process mean."""
+        procs = self.process_list_by_particle[ip]
+        counts = self._allocation_counts(ip, nsamples, uniform=uniform)
+        kappa_scale = scale if kappa_scale is None else kappa_scale
+        stats = [None] * len(procs)  # per process: one (mean, M2, count) per key
+        kappa_chunks = []
+        for _ in range(accumulate):
+            kappa_chunk = 0.0
+            for i, (proc, n_i) in enumerate(zip(procs, counts, strict=True)):
+                proc.collision_contribution(
+                    self._split_nsamples(n_i),
+                    y1=y1,
+                    breakdown=len(keys) > 1,
+                    with_kappa=with_kappa,
+                    for_training=for_training,
                 )
+                chunk = [self._chunk_stats(scale(proc.results[k])) for k in keys]
+                stats[i] = (
+                    chunk
+                    if stats[i] is None
+                    else [self._combine_stats(a, b) for a, b in zip(stats[i], chunk, strict=True)]
+                )
+                if with_kappa:
+                    scaled = kappa_scale(proc.results["integrand_kappa"])
+                    kappa_chunk = kappa_chunk + scaled.mean(dim=-1)
+            kappa_chunks.append(kappa_chunk)
+        per_process = [[self._reduce_mc_stats(*s) for s in per_key] for per_key in stats]
 
-        violation = hubble * df_dlogxs - results["integrand"] / (2 * energies)
-        violation = violation * importance_weights
-        normalization = norm_LHS * norm_RHS / (norm_LHS + norm_RHS).clamp(min=self.eps)
-        if self.normalize:
-            # control eta scaling
-            violation = violation / normalization
+        totals = []
+        for k in range(len(keys)):
+            means = [reduced[k][0] for reduced in per_process]
+            sems = [reduced[k][1] for reduced in per_process]
+            if len(procs) == 1:  # bit-exact: hand back its own reduction, untouched
+                totals.append((means[0], sems[0]))
+            else:  # independent draws: the means add and so do the variances
+                totals.append((sum(means), torch.stack(sems).square().sum(dim=0).sqrt()))
+        kappa = None
+        if with_kappa:
+            pooled = kappa_chunks[0] if accumulate == 1 else torch.stack(kappa_chunks).mean(dim=0)
+            kappa = self._reduce_kappa(pooled)
+        return totals, per_process, kappa, counts
 
-        diagnostics_dict = {}
-        number_densities = torch.stack(
-            [p.get_number_density(cache=cache) / p.dofs for p in self.particles], dim=1
+    @torch.no_grad()  # detached data; also keeps madspace off the autograd tape
+    def get_collision_step_term(self, y1, nsamples, ip=0, accumulate=1, for_training=True):
+        """Per-outer-sample step term y^2*(C/H) and its MC std, for particle `ip`.
+
+        y1 (Ns,)/(Ns,1) is the fixed outer momentum and `nsamples` the TOTAL inner-MC budget for it;
+        particles must be prepared at batch B=Ns. `accumulate` (>=1) draws that many independent
+        chunks and pools them. Multi-GPU splits each process's share across ranks; y1 must match.
+
+        `for_training=False` keeps a diagnostic draw out of both the flow-trainer stash and the
+        allocator, which must only ever see the solve path."""
+        y1 = y1.reshape(-1, 1)  # (Ns, 1)
+        self.madnis.build(y1.device)
+        E1 = self.particles[ip].get_energy(y1)
+        H = self.get_hubble().reshape(-1, 1)
+        self.madnis.set_train_denom(self.process_list_by_particle[ip], 2 * E1 * H)
+
+        totals, per_proc, kappa_over_h, counts = self._draw_species(
+            ip,
+            y1,
+            nsamples,
+            accumulate,
+            ("integrand",),
+            lambda raw: raw / (2 * E1) / H,
+            for_training=for_training,
+            with_kappa=True,
         )
-        number_densities = number_densities.unsqueeze(-1).unsqueeze(-1).clamp(min=self.eps)
-        diagnostics_dict["df_dlogx"] = (
-            torch.mean(importance_weights * fs * df_dlogxs, dim=-1, keepdim=True) / number_densities
+        c_over_h, std = totals[0]
+
+        # the particle's tilt weight, on the E this draw already carries (g_weight would rebuild it)
+        weight = tilt_weight(
+            y1.squeeze(-1) ** 2, E1.reshape(-1).clamp(min=self.tiny), self.particles[ip].g_power
         )
-        diagnostics_dict["H"] = hubble
-        diagnostics_dict["C"] = (
-            torch.mean(
-                importance_weights * results["integrand"] / (2 * energies), dim=-1, keepdim=True
+        if for_training:
+            self._observe_allocation(ip, per_proc, counts, accumulate, y1, weight)
+        # kappa carries no g_p weight: it cancels in d(step_term)/d(g). Clamped >=0 so a growth
+        # direction falls back to explicit-in-f.
+        return CollisionStepTerm(
+            step_term=weight * c_over_h,
+            std=weight * std,
+            c_over_h=c_over_h,
+            kappa=kappa_over_h.clamp(min=0.0),
+        )
+
+    @torch.no_grad()  # detached data; also keeps madspace off the autograd tape
+    def get_collision_breakdown(self, y1, nsamples, ip=0, accumulate=1, by_process=False):
+        """Per-outer-sample gain/loss/net collision rates normalized by H, with MC std (diagnostic).
+
+        Same machinery and B=Ns requirement as get_collision_step_term, and `nsamples` is likewise
+        the TOTAL budget -- but split EVENLY, so every process comes back at comparable precision.
+        gain/loss/net are drawn jointly, so net = gain - loss exactly. `by_process` additionally
+        returns {process_keys() name: CollisionBreakdown}; the total is the sum over processes."""
+        y1 = y1.reshape(-1, 1)  # (Ns, 1)
+        self.madnis.build(y1.device)
+        E1 = self.particles[ip].get_energy(y1)
+        H = self.get_hubble().reshape(-1, 1)
+        denom = 2 * E1 * H
+
+        totals, per_proc, _, _ = self._draw_species(
+            ip,
+            y1,
+            nsamples,
+            accumulate,
+            ("integrand", "integrand_pls", "integrand_mns"),  # net, gain, loss
+            lambda raw: raw / denom,
+            for_training=False,
+            uniform=True,
+        )
+
+        def to_breakdown(reduced):
+            (net, net_std), (gain, gain_std), (loss, loss_std) = reduced
+            return CollisionBreakdown(
+                gain=gain,
+                loss=loss,
+                net=net,
+                gain_std=gain_std,
+                loss_std=loss_std,
+                net_std=net_std,
+                hubble=H.squeeze(-1),
             )
-            / number_densities
-        )
-        diagnostics_dict["Gamma_pls"] = (
-            torch.mean(
-                importance_weights * results["integrand_pls"] / (2 * energies), dim=-1, keepdim=True
-            )
-            / number_densities
-        )
-        diagnostics_dict["Gamma_mns"] = (
-            torch.mean(
-                importance_weights * results["integrand_mns"] / (2 * energies), dim=-1, keepdim=True
-            )
-            / number_densities
-        )
-        diagnostics_dict["normalization"] = normalization
-        diagnostics_dict["Delta"] = torch.mean(violation, dim=-1, keepdim=True)
-        # average over y1: diagnostics are scalar expectation values per (x, particle)
-        diagnostics_dict = {k: v.mean(dim=-2) for k, v in diagnostics_dict.items()}
 
-        diff_dict = {}
-        diff_dict["hubble"] = hubble
-        diff_dict["x"] = x
-        diff_dict["importance_weights"] = importance_weights
-        diff_dict["energies"] = energies
-        diff_dict["integrand"] = results["integrand"]
-
-        self.results[cache] = {
-            "violation": violation,
-            "logprob_inner": results["logprob"],
-            "logprob_outer": logprobs_outer,
-            "diagnostics": diagnostics_dict,
-            "diffs": diff_dict,
-        }
-        return violation, results["logprob"], logprobs_outer, diagnostics_dict, diff_dict
-
-    def get_detailed_balance_violation(self, nsamples, cache="default", idxs=None):
-        # effectively hard-code df/dx=0
-
-        if self.results.get(cache):
-            # return cached results if available
-            return (
-                self.results[cache]["violation"],
-                self.results[cache]["logprob_inner"],
-                self.results[cache]["logprob_outer"],
-                self.results[cache]["diagnostics"],
-                self.results[cache]["diffs"],
-            )
-
-        idxs = list(range(len(self.particles))) if idxs is None else idxs
-        hubble, x = self.get_hubble_x(cache=cache)
-
-        for ip, _ in enumerate(self.particles):
-            if ip not in idxs:
-                continue
-            for proc in self.process_list_by_particle[ip]:
-                proc.set_kwargs(nsamples=nsamples, cache=cache)
-
-        self.pool.execute(self.process_list)
-
-        results = {}
-        for key in self.process_list[0].results[cache].keys():
-            if key == "normalization":
-                per_particle = []
-                for ip in range(len(self.particles)):
-                    inv_sum = 0.0
-                    for proc in self.process_list_by_particle[ip]:
-                        norm_per_proc = proc.results[cache][key]
-                        inv_sum += 1 / norm_per_proc.clamp(min=self.eps)
-                    per_particle.append(1 / inv_sum)
-                normalization = torch.stack(per_particle, dim=1).unsqueeze(-1).unsqueeze(-1)
-            else:
-                terms = [[] for _ in self.particles]
-                for ip in range(len(self.particles)):
-                    for proc in self.process_list_by_particle[ip]:
-                        terms[ip].append(proc.results[cache][key])
-                    terms[ip] = torch.stack(terms[ip], dim=-1)
-                results[key] = torch.stack(
-                    [terms[ip].sum(dim=-1) for ip in range(len(self.particles))], dim=1
-                ).unsqueeze(-2)
-
-        violation = -results["integrand"]
-        if self.normalize:
-            violation = violation / normalization
-
-        logprob_outer = torch.zeros_like(normalization)
-
-        diagnostics_dict = {}
-        number_densities = torch.stack(
-            [p.get_number_density(cache=cache) / p.dofs for p in self.particles], dim=1
-        )
-        number_densities = number_densities.unsqueeze(-1).unsqueeze(-1).clamp(min=self.eps)
-        diagnostics_dict["df_dlogx"] = torch.zeros_like(normalization)
-        diagnostics_dict["H"] = hubble
-        diagnostics_dict["C"] = (
-            torch.mean(results["integrand"], dim=-1, keepdim=True) / number_densities
-        )
-        diagnostics_dict["Gamma_pls"] = (
-            torch.mean(results["integrand_pls"], dim=-1, keepdim=True) / number_densities
-        )
-        diagnostics_dict["Gamma_mns"] = (
-            torch.mean(results["integrand_mns"], dim=-1, keepdim=True) / number_densities
-        )
-        diagnostics_dict["normalization"] = normalization
-        diagnostics_dict["Delta"] = torch.mean(violation, dim=-1, keepdim=True)
-        # average over y1: diagnostics are scalar expectation values per (x, particle)
-        diagnostics_dict = {k: v.mean(dim=-2) for k, v in diagnostics_dict.items()}
-
-        diff_dict = {}
-
-        self.results[cache] = {
-            "violation": violation,
-            "logprob_inner": results["logprob"],
-            "logprob_outer": logprob_outer,
-            "diagnostics": diagnostics_dict,
-            "diffs": diff_dict,
-        }
-        return violation, results["logprob"], logprob_outer, diagnostics_dict, diff_dict
-
-    def get_fluid_violation(self, nsamples, cache="default", mode="boltzmann", idxs=None):
-        idxs = list(range(len(self.particles))) if idxs is None else idxs
-
-        # LHS: standard 'fluid' equation (moments of distribution function
-        LHS_terms = []
-        for ip, particle in enumerate(self.particles):
-            if ip not in idxs:
-                continue
-
-            drho_dlogx = self.get_drho_dlogx(ip, cache=cache)
-            rho = particle.get_energy_density(cache=cache)
-            pressure = particle.get_pressure_density(cache=cache)
-            LHS_term = drho_dlogx - (rho - 3 * pressure)
-            LHS_terms.append(LHS_term)
-        LHS_terms = torch.stack(LHS_terms, dim=1)
-        LHS_violation = LHS_terms.sum(dim=1)
-
-        # RHS: energy density transfer
-        if mode == "boltzmann":
-            _, _, _, _, ddict = self.get_boltzmann_violation(nsamples, cache=cache)
-        elif mode in ["detbal", "detbal2"]:
-            if mode == "detbal":
-                self.clear_results(cache=cache)  # avoid caching conflict
-            _, _, _, _, ddict = self.get_boltzmann_violation(
-                nsamples, cache=cache, df_dlogx_zero=True
-            )
-        energy_transfer = ddict["importance_weights"] * ddict["integrand"] / ddict["hubble"] / 2
-        RHS_violation = energy_transfer.sum(dim=1)
-        RHS_violation = RHS_violation.mean(dim=(-2, -1))  # MC estimate over y1 and N
-        return LHS_violation, RHS_violation
-
-    def get_importance_weight(self, ip, y1, cache="default"):
-        # d3y1 differential
-        diff_y1 = y1**2 / (2 * math.pi**2)
-        logprob_y1 = self.particles[ip].get_log_prob(y1, cache=cache)
-        importance_weight = diff_y1 / logprob_y1.exp().clamp(min=self.tiny)
-        return importance_weight
-
-    def get_df_dlogx(self, ip, y1, cache="default"):
-        particle = self.particles[ip]
-        perturb_cache = f"df/dlogx_{ip}"
-        logx0 = particle.cache[cache]["x"].log().detach()
-
-        def fwd(logx):
-            if self.recompute_all_df_dlogx:
-                # careful approach: recompute all particles (eg for thermal mass feedback)
-                self.fill_cache(logx.exp(), cache=perturb_cache)
-            else:
-                # fast track: only one particle
-                particle.fill_cache(logx.exp(), cache=perturb_cache)
-            return particle.get_f(y1, cache=perturb_cache)
-
-        _, df_dlogx = torch.func.jvp(fwd, (logx0,), (torch.ones_like(logx0),))
-        if self.recompute_all_df_dlogx:
-            self.clear_cache(cache=perturb_cache)
-        else:
-            particle.clear_cache(cache=perturb_cache)
-        return df_dlogx
-
-    def get_drho_dlogx(self, ip, cache="default"):
-        particle = self.particles[ip]
-        perturb_cache = f"drho/dlogx_{ip}"
-        logx0 = particle.cache[cache]["x"].log().detach()
-
-        def fwd(logx):
-            self.fill_cache(logx.exp(), cache=perturb_cache)
-            return particle.get_energy_density(cache=perturb_cache).squeeze(dim=-1)
-
-        _, drho_dlogx = torch.func.jvp(fwd, (logx0,), (torch.ones_like(logx0),))
-        self.clear_cache(cache=perturb_cache)
-        return drho_dlogx
-
-    def get_hubble_x(self, cache="default"):
-        # Note: mP is non-comoving and we compute the comoving hubble constant, so the factors of x are correct
-        x = self.particles[0].cache[cache]["x"].view(-1, 1, 1, 1)
-        mP = (self.mP * x / self.mass0).clamp(min=self.tiny)
-        grav = 1 / mP**2
-        rho_total = 0.0
-        for particle in self.particles:
-            rho_total += particle.get_energy_density(cache).view(-1, 1, 1, 1)
-        hubble = (8 * math.pi / 3 * grav * rho_total).clamp(min=self.tiny).sqrt()
-        return hubble, x
-
-    def get_boundary_condition_naive(self, nsamples, cache="boundary"):
-        penalties = []
-        for particle in self.particles:
-            y, _ = particle.sample(nsamples=nsamples, cache=cache)
-            Phi = particle.get_Phi(y, cache=cache)
-            energy = particle.get_energy(y, cache=cache)
-            temperature = particle.get_temperature(cache=cache)
-            chem_pot = particle.get_chemical_potential(cache=cache)
-            Phi_expected = (energy - chem_pot) / temperature
-            violation = Phi / Phi_expected - 1
-            penalty = violation.mean(dim=-1)
-            penalties.append(penalty)
-        return penalties
-
-    def get_boundary_condition_minimal(self, cache="boundary"):
-        eta_penalties, number_penalties, pressure_penalties = [], [], []
-        for particle in self.particles:
-            eta_ratio = particle.get_eta_density(cache=cache) / particle.eta_density_boundary(
-                cache=cache
-            )
-            number_ratio = particle.get_number_density(
-                cache=cache
-            ) / particle.number_density_boundary(cache=cache)
-            pressure_ratio = particle.get_pressure_density(
-                cache=cache
-            ) / particle.pressure_density_boundary(cache=cache)
-            eta_penalty = eta_ratio - 1
-            number_penalty = number_ratio - 1
-            pressure_penalty = pressure_ratio - 1
-            eta_penalties.append(eta_penalty)
-            number_penalties.append(number_penalty)
-            pressure_penalties.append(pressure_penalty)
-        return eta_penalties + number_penalties + pressure_penalties
+        total = to_breakdown(totals)
+        if not by_process:
+            return total
+        keys = self._keys_by_process()
+        procs = self.process_list_by_particle[ip]
+        return total, {keys[p]: to_breakdown(r) for p, r in zip(procs, per_proc, strict=True)}
 
 
-class Task:
-    def execute(self, stream: torch.cuda.Stream | None = None, **kwargs):
-        if stream is None:
-            return self._execute(**kwargs)
-        else:
-            with torch.cuda.stream(stream):
-                self._execute(**kwargs)
-
-
-class CollisionTerm(Task):
-    def __init__(self, idxs_in, idxs_out, particles):
-        super().__init__()
+class CollisionTerm:
+    def __init__(self, idxs_in, idxs_out, particles, multiplicity=1.0, f_eval_floor=None):
         self.particles = particles
 
-        assert len(idxs_in) == 2 and len(idxs_out) == 2
+        assert len(idxs_in) >= 2 and len(idxs_out) >= 2
         self.idxs_in = idxs_in
         self.idxs_out = idxs_out
+        self.multiplicity = multiplicity  # identical-particle decomposition, e.g. 2C2+3C3
 
         self.tiny = self.particles[0].tiny
         self.eps = self.particles[0].eps
+        # momentum floor for get_Lambda's get_f, so it reads f flat instead of the g=y^2*f spike at
+        # |p|->0; subclasses raise it where a soft final leg can reach |p|=0
+        self.f_eval_floor = self.eps if f_eval_floor is None else f_eval_floor
 
-        self.mapping = TPropagatorMapping(integration_order=[0], invariant_power=0.7)
+        self.mapping = phasespace.t_propagator_mapping(len(idxs_out))
+        self.madnis = None  # built lazily by MadnisFlows.build; None is the plain path
+        self.results = None
 
-        self.results = {}
-
-    def clear_results(self, cache: str = "default"):
-        if cache is None:
-            self.results = {}
-        else:
-            self.results[cache] = {}
+    def reset(self):
+        self.results = None
 
     def __repr__(self):
         string_in = "".join([str(idx) for idx in self.idxs_in])
         string_out = "".join([str(idx) for idx in self.idxs_out])
         return f"{string_in}<->{string_out}"
 
-    def set_kwargs(self, **kwargs):
-        self.kwargs = kwargs
+    def _init_madnis(self, device, cfg, state=None, seed_index=0):
+        """Build this term's MadNIS sampler once; a term without a scalar training weight overrides
+        this to refuse."""
+        if self.madnis is None:
+            self.madnis = MadnisSampler(self, cfg, device, state=state, seed_index=seed_index)
 
-    def _execute(self):
-        y1 = self.kwargs.get("y1", None)
-        nsamples = self.kwargs["nsamples"]
-        cache = self.kwargs.get("cache", "default")
-        return self.collision_contribution(nsamples, y1=y1, cache=cache)
+    def collision_contribution(
+        self, nsamples, y1, breakdown=True, for_training=True, with_kappa=False
+    ):
+        # `nsamples` is THIS process's rank-local count, already through Bath._allocation_counts
+        # and _split_nsamples
+        p, det = self.sample_phase_space(nsamples, y1=y1, for_training=for_training)
+        Lambda, Lambda_pls, Lambda_mns, kappa_Lambda = self.get_Lambda(p, with_kappa=with_kappa)
+        amplitude, _ = self.get_amplitude(p)
 
-    def collision_contribution(self, nsamples, y1=None, cache: str = "default"):
-        p, det = self.sample_phase_space(nsamples, y1=y1, cache=cache)
-        y2 = p[..., 1, 1:].square().sum(dim=-1).clamp(min=self.tiny).sqrt()
-        logprob_ys = self.particles[self.idxs_in[1]].get_log_prob(y2, cache=cache)
-        if y1 is None:
-            y1 = p[..., 0, 1:].square().sum(dim=-1).clamp(min=self.tiny).sqrt()
-            logprob_ys += self.particles[self.idxs_in[0]].get_log_prob(y1, cache=cache)
+        prefactor = self.multiplicity * amplitude * det
+        self.results = {"integrand": prefactor * Lambda}
+        if breakdown:
+            self.results["integrand_pls"] = prefactor * Lambda_pls
+            self.results["integrand_mns"] = prefactor * Lambda_mns
+        if with_kappa:
+            self.results["integrand_kappa"] = prefactor * kappa_Lambda
 
-        Lambda, Lambda_pls, Lambda_mns = self.get_Lambda(p, cache=cache)
-        amplitude, logprob_amp = self.get_amplitude(p, cache=cache)
-        integrand = amplitude * Lambda * det
-        integrand_pls = amplitude * Lambda_pls * det
-        integrand_mns = amplitude * Lambda_mns * det
+        if for_training and self.madnis is not None:
+            self.madnis.finish_stash(self.results["integrand"])
 
-        pt1, pt2, pt3, pt4 = [self.particles[i] for i in self.idxs_in + self.idxs_out]
-        norm_pls = (
-            pt1.get_number_density(cache)
-            * pt2.get_number_density(cache)
-            * pt3.get_Fdeg(cache)
-            * pt4.get_Fdeg(cache)
-        )
-        norm_mns = (
-            pt3.get_number_density(cache)
-            * pt4.get_number_density(cache)
-            * pt1.get_Fdeg(cache)
-            * pt2.get_Fdeg(cache)
-        )
-        normalization = norm_pls * norm_mns / (norm_pls + norm_mns).clamp(min=self.eps)
+    def sample_phase_space(self, nsamples, y1, for_training=True):
+        # y1 is the outer momentum (B, 1) broadcast over inner N; p_lab is (B, N, n_in+n_out, 4).
+        # i1 is the observed leg; the other incoming legs are free samples, only the outgoing
+        # side is a phase-space-constrained (n_out-body, madspace) mapping.
+        i1, *i_rest = self.idxs_in
+        n_out = len(self.idxs_out)
 
-        self.results[cache] = {}
-        self.results[cache]["integrand"] = integrand
-        self.results[cache]["integrand_pls"] = integrand_pls
-        self.results[cache]["integrand_mns"] = integrand_mns
-        self.results[cache]["normalization"] = normalization
-        self.results[cache]["logprob"] = logprob_ys + logprob_amp
+        # the observed leg needs no angles: it is pinned to +z below (legal, the integrand is
+        # rotation-invariant), which makes each free leg's polar angle its RELATIVE angle to it
+        ys_rest, log_prob_rest = [], []
+        for idx in i_rest:
+            y_k, log_prob_k = self.particles[idx].sample_partner(nsamples=nsamples)
+            ys_rest.append(y_k)
+            log_prob_rest.append(log_prob_k)
+        angles_rest = [sample_spherical_angles(y_k.shape, y_k.device, y_k.dtype) for y_k in ys_rest]
+        base_shape = ys_rest[0].shape  # (Ns, N); len(idxs_in)>=2 guarantees >=1 free leg
+        randoms = torch.rand((*base_shape, 3 * n_out - 4), device=y1.device, dtype=y1.dtype)
 
-    def sample_phase_space(self, nsamples, y1=None, cache="default"):
-        # y1 supplied: p_lab shape (B, n_y1, N, 4, 4); y1 sampled: p_lab shape (B, N, 4, 4)
-        i1, i2 = self.idxs_in
-        i3, i4 = self.idxs_out
+        # optional MadNIS flow: the drawn free legs and final randoms are replaced by their flowed
+        # counterparts, and its Jacobians extend the determinant below (see beans/madnis.py)
+        flow = None
+        if self.madnis is not None:
+            flow = self.madnis.transform(
+                y1, ys_rest, angles_rest, log_prob_rest, randoms, for_training
+            )
+            ys_rest, angles_rest, randoms = flow.ys, flow.angles, flow.randoms
 
-        if y1 is None:
-            y1, log_prob_y1 = self.particles[i1].sample(nsamples=nsamples, cache=cache)
-            sampled_y1 = True
-            n_y2 = nsamples
-        else:
-            sampled_y1 = False
-            n_y2 = y1.shape[-1] * nsamples
+        # initial state, lab frame. phis[0] is the residual gauge rotation about the observed leg's
+        # +z axis and the others are relative to it; the shear onto lab azimuths preserves the
+        # measure on the torus, so each stays uniform at 1/(2 pi).
+        E1 = self.particles[i1].get_energy(y1)
+        zero = torch.zeros_like(y1)
+        p1 = torch.stack([E1, zero, zero, y1], dim=-1)
+        phis = [angles[0] for angles in angles_rest]
+        phis_lab = [phis[0], *(phis[0] + phi for phi in phis[1:])]
+        p_rest, E_rest = [], []
+        for idx, y_k, phi_k, (_, theta_k, _) in zip(
+            i_rest, ys_rest, phis_lab, angles_rest, strict=True
+        ):
+            E_k = self.particles[idx].get_energy(y_k)
+            p_rest.append(torch.stack([E_k, *spherical_to_cartesian(y_k, phi_k, theta_k)], dim=-1))
+            E_rest.append(E_k)
+        p_rest_sum = sum(p_rest[1:], p_rest[0])
 
-        y2, log_prob_y2 = self.particles[i2].sample(nsamples=n_y2, cache=cache)
-        if not sampled_y1:
-            y2 = y2.view(*y1.shape, nsamples)
-            log_prob_y2 = log_prob_y2.view(*y1.shape, nsamples)
-            y1 = y1.unsqueeze(-1)  # broadcast across inner N
-
-        # generate initial state (in lab frame)
-        phi1, theta1, prob_angles1 = sample_spherical_angles(y1.shape, y1.device, y1.dtype)
-        phi2, theta2, prob_angles2 = sample_spherical_angles(y2.shape, y2.device, y2.dtype)
-        E1 = self.particles[i1].get_energy(y1, cache=cache)
-        E2 = self.particles[i2].get_energy(y2, cache=cache)
-        p1 = torch.stack([E1, *spherical_to_cartesian(y1, phi1, theta1)], dim=-1)
-        p2 = torch.stack([E2, *spherical_to_cartesian(y2, phi2, theta2)], dim=-1)
-
-        # generate final state (in madspace 'z-aligned' frame)
-        e_cm = get_mass(p1 + p2)
+        # final state, madspace z-aligned frame
+        e_cm = get_mass(p1 + p_rest_sum)
         masses = [
-            self.particles[i].get_mass(cache).view(-1, *([1] * (e_cm.ndim - 1))).expand(*e_cm.shape)
-            for i in [i3, i4]
+            self.particles[i].mass.view(-1, *([1] * (e_cm.ndim - 1))).expand(*e_cm.shape)
+            for i in self.idxs_out
         ]
-        r1, r2 = torch.rand((*e_cm.shape, 2), device=y1.device).unbind(dim=-1)
-        inputs = [r1, r2, e_cm, *masses]
-        inputs = [x.reshape(-1).detach() for x in inputs]
-        p, det_out = self._madspace_map(inputs, y1.device)
-        p = p.view(*e_cm.shape, 4, 4)
+        inputs = [x.reshape(-1).detach() for x in (*randoms.unbind(dim=-1), e_cm, *masses)]
+        p, det_out = phasespace.map_forward(self.mapping, inputs, y1.device)
+        p = p.view(*e_cm.shape, n_out + 2, 4)
         det_out = det_out.view(*e_cm.shape)
-        det_out *= (2 * math.pi) ** -2  # madspace convention
+        det_out *= (2 * math.pi) ** (4 - 3 * n_out)  # madspace convention
 
-        # boost from madspace 'z-aligned' frame back to lab frame
-        p1_bcast = p1.expand_as(p2) if not sampled_y1 else p1
-        _, trafo_inv = trafo_to_z_axis(p1_bcast, p2)
+        # boost back to lab frame
+        p1_bcast = p1.expand_as(p_rest_sum)
+        _, trafo_inv = trafo_to_z_axis(p1_bcast, p_rest_sum)
         p_final = p[..., 2:, :] @ trafo_inv.transpose(-1, -2)
-        p_initial = torch.stack([p1_bcast, p2], dim=-2)
-        p_lab = torch.cat([p_initial, p_final], dim=-2)
-        valid = (det_out >= self.tiny).unsqueeze(-1).unsqueeze(-1)
-        p_lab = torch.where(valid, p_lab, 0.0)
+        p_lab = torch.cat([torch.stack([p1_bcast, *p_rest], dim=-2), p_final], dim=-2)
+        p_lab.masked_fill_(~(det_out >= self.tiny).unsqueeze(-1).unsqueeze(-1), 0.0)
 
-        # collect determinant
-        diff_in2 = y2**2 / ((2 * math.pi) ** 3 * 2 * E2)
-        prob_in2 = log_prob_y2.exp() * prob_angles2
-        factor_in2 = diff_in2 / prob_in2.clamp(min=self.tiny)
-        if sampled_y1:
-            diff_in1 = y1**2 / ((2 * math.pi) ** 3 * 2 * E1)
-            prob_in1 = log_prob_y1.exp() * prob_angles1
-            factor_in1 = diff_in1 / prob_in1.clamp(min=self.tiny)
-            factor_in = factor_in1 * factor_in2
-        else:
-            factor_in = factor_in2
-        det = det_out * factor_in
-        return p_lab, det
+        # one determinant factor per freely-sampled incoming leg; the fixed outer leg i1 is not
+        # integrated. The flow's own Jacobians extend it when madnis is on.
+        flow_factors = [None] * len(ys_rest) if flow is None else flow.factors
+        factors = []
+        for y_k, E_k, log_prob_k, angles_k, flow_k in zip(
+            ys_rest, E_rest, log_prob_rest, angles_rest, flow_factors, strict=True
+        ):
+            prob_k = log_prob_k.exp() * angles_k[2]
+            factor_k = y_k**2 / ((2 * math.pi) ** 3 * 2 * E_k) / prob_k.clamp(min=self.tiny)
+            factors.append(factor_k if flow_k is None else factor_k * flow_k)
+        det = det_out * _product(factors)
+        return p_lab, det if flow is None else det * flow.det
 
-    def get_Lambda(self, p, cache="default"):
-        i1, i2 = self.idxs_in
-        i3, i4 = self.idxs_out
+    def get_Lambda(self, p, with_kappa=False):
         idxs = self.idxs_in + self.idxs_out
+        n_in = len(self.idxs_in)
 
-        ys = p[..., 1:].square().sum(dim=-1).clamp(min=self.tiny).sqrt()
-        ys = ys.clamp(min=self.eps).unbind(dim=-1)
-        fs = [self.particles[idxs[i]].get_f(y, cache=cache) for i, y in enumerate(ys)]
-        f1, f2, f3, f4 = fs
+        ys = p[..., 1:].square().sum(dim=-1).clamp(min=self.tiny).sqrt()  # tiny: sqrt guard
+        ys = ys.clamp(min=self.f_eval_floor).unbind(dim=-1)
+        fs = [self.particles[idx].get_f(y) for idx, y in zip(idxs, ys, strict=True)]
+        blocked = [1 + self.particles[idx].sign * f for idx, f in zip(idxs, fs, strict=True)]
+        f_in, f_out = fs[:n_in], fs[n_in:]
+        blocked_in, blocked_out = blocked[:n_in], blocked[n_in:]
 
-        Lambda_pls = (
-            f1 * f2 * (1 + self.particles[i3].sign * f3) * (1 + self.particles[i4].sign * f4)
-        )
-        Lambda_mns = (
-            f3 * f4 * (1 + self.particles[i1].sign * f1) * (1 + self.particles[i2].sign * f2)
-        )
+        # df1/dt = gain - loss for the observed incoming leg 1:
+        #   gain = f_out * (1 +- f_in)  = f3 f4 (1+f1)(1+f2)
+        #   loss = f_in  * (1 +- f_out) = f1 f2 (1+f3)(1+f4)
+        Lambda_pls = _product(f_out + blocked_in)
+        Lambda_mns = _product(f_in + blocked_out)
 
-        Lambda = Lambda_pls - Lambda_mns
-        return Lambda, Lambda_pls, Lambda_mns
+        kappa_Lambda = None
+        if with_kappa:
+            # net is affine in f1, so kappa = -d(net)/df1 = loss/f1 - sign1*gain/(1+sign1*f1),
+            # folded WITHOUT leg-1's own factor (no division -> tail-safe)
+            sign1 = self.particles[idxs[0]].sign
+            loss_ex1 = _product(f_in[1:] + blocked_out)
+            gain_ex1 = _product(f_out + blocked_in[1:])
+            kappa_Lambda = loss_ex1 - sign1 * gain_ex1
+        return Lambda_pls - Lambda_mns, Lambda_pls, Lambda_mns, kappa_Lambda
 
-    def get_amplitude(self, p, cache="default"):
+    def get_amplitude(self, p):
         raise NotImplementedError
-
-    def _madspace_map(self, inputs, device):
-        on_cuda = device.type == "cuda"
-
-        if on_cuda:
-            current = torch.cuda.current_stream(device)
-            current.synchronize()
-        p_list, det_madspace = self.mapping.map_forward(inputs)
-
-        p = torch.stack(p_list, dim=-2)
-        det = det_madspace.clone()
-
-        # e_cm<1e-80 and e_cm>1e39 yield nonzero values, but don't contribute physically, so set them to zero
-        det = torch.where(torch.isfinite(det), det, torch.zeros_like(det))
-
-        if on_cuda:
-            current.synchronize()
-        return p, det
-
-
-class CPUThreadPool:
-    # Breaks reproducibility for num_workers>1 because of deterministic thread launching
-    def __init__(self, num_workers: int):
-        self.num_workers = num_workers
-        self.threads_per_worker = max(1, torch.get_num_threads() // num_workers)
-        self.executor = ThreadPoolExecutor(max_workers=num_workers, initializer=self._init_worker)
-
-    def __repr__(self):
-        return f"CPUThreadPool(num_workers={self.executor._max_workers}, threads_per_worker={self.threads_per_worker})"
-
-    def _init_worker(self):
-        torch.set_num_threads(self.threads_per_worker)
-
-    def execute(self, processes: list):
-        futures = [self.executor.submit(proc.execute) for proc in processes]
-        for f in futures:
-            f.result()
-
-
-class CUDAStreamPool:
-    def __init__(self, num_streams: int, device: torch.device = None):
-        self.device = device or torch.device("cuda")
-        self.streams = [torch.cuda.Stream(device=self.device) for _ in range(num_streams)]
-
-    def __repr__(self):
-        return f"CUDAStreamPool(num_streams={len(self.streams)}, device={self.device})"
-
-    def execute(self, processes: list):
-        caller = torch.cuda.current_stream(self.device)
-        used = []
-        for i, proc in enumerate(processes):
-            stream = self.streams[i % len(self.streams)]
-            if stream not in used:
-                stream.wait_stream(caller)
-                used.append(stream)
-            proc.execute(stream=stream)
-        for stream in used:
-            caller.wait_stream(stream)
-
-
-class CUDAStreamThreadPool:
-    # Breaks reproducibility for num_workers>1 because of deterministic thread launching
-    def __init__(self, num_workers: int, device: torch.device = None):
-        self.device = device or torch.device("cuda")
-        self.streams = [torch.cuda.Stream(device=self.device) for _ in range(num_workers)]
-        self.executor = ThreadPoolExecutor(max_workers=num_workers)
-
-    def __repr__(self):
-        return f"CUDAStreamThreadPool(num_streams={len(self.streams)}, device={self.device})"
-
-    def execute(self, processes: list):
-        caller = torch.cuda.current_stream(self.device)
-        for stream in self.streams:
-            stream.wait_stream(caller)
-        futures = [
-            self.executor.submit(proc.execute, stream=self.streams[i % len(self.streams)])
-            for i, proc in enumerate(processes)
-        ]
-        for f in futures:
-            f.result()
-        for stream in self.streams:
-            caller.wait_stream(stream)

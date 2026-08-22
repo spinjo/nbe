@@ -1,5 +1,3 @@
-"""Tools for the momentum distribution."""
-
 import math
 
 import torch
@@ -7,11 +5,21 @@ import torch.distributions as D
 import torch.nn.functional as F
 from torch.nn import Module
 
-from .laggauss import get_nodes_weights
+from .quadrature import QUADRATURES, get_nodes_weights, resolve_use_hermgauss
+
+
+def standard_gamma(conc: torch.Tensor):
+    # Gamma(conc, rate=1); the private torch entry point avoids building a D.Gamma per draw
+    return torch._standard_gamma(conc)
 
 
 class GammaMixture(Module):
-    """Momentum generation with a mixture of Gamma distributions."""
+    """Stateless mixture-of-Gammas density; every entry point takes `params` explicitly and is
+    torch.func-safe (vmappable) except `_sample`, whose Categorical draw is not."""
+
+    # flat parameter layout: (n_dist, CHANNELS), channel 0 = logit, 1 = rate, 2 = concentration
+    CHANNELS = 3
+    MAX_RAW = 20.0  # ceiling on a raw channel about to be exp()'d
 
     def __init__(
         self,
@@ -20,216 +28,266 @@ class GammaMixture(Module):
         conc_std: float = 5,
         rate_mean: float = 1,
         rate_std: float = 1,
-        num_laggauss: int = 64,
+        num_quad: int = 16,
+        quadrature: str = "adaptive",
+        mT_crit: float = 0.1,
+        rate_floor: float = 0.0,
+        conc_floor: float = 0.0,
+        rate_ceil: float = 0.0,
+        conc_ceil: float = 0.0,
     ):
         super().__init__()
-        self.eps = torch.finfo(torch.get_default_dtype()).eps
-        self.tiny = torch.finfo(torch.get_default_dtype()).tiny ** 0.2  # stay away from overflow
-        self.y_min = self.eps
+        finfo = torch.finfo(torch.get_default_dtype())
+        self.tiny = finfo.tiny**0.2  # log-density / node floor, softened away from underflow
+        self._log_tiny = math.log(self.tiny)
+        # from the OVERFLOW limit; -log(self.tiny) sits six orders below it in fp32 and would clip
+        # legitimate Gamma kernels
+        self._exp_max = math.log(finfo.max) - 10.0
+        self.z_min = finfo.eps
 
-        self.num_params = 3 * n_dist
+        self.num_params = self.CHANNELS * n_dist
         self.n_dist = n_dist
 
-        assert conc_mean >= 1
-        assert conc_std > 0
-        assert rate_mean > 0
-        assert rate_std > 0
+        # conc_mean == 1 would make concentration constant, i.e. a null Jacobian block
+        assert conc_mean > 1, f"conc_mean must exceed 1, got {conc_mean}"
+        assert conc_std > 0 and rate_mean > 0 and rate_std > 0
+        assert rate_floor >= 0 and conc_floor >= 0 and rate_ceil >= 0 and conc_ceil >= 0
         self.conc_mean = conc_mean
         self.conc_std = conc_std
         self.rate_mean = rate_mean
         self.rate_std = rate_std
 
-        self.num_laggauss = num_laggauss
+        # TRAP: rate_floor/rate_ceil are RELATIVE to rate_mean (multiplicative), conc_floor/
+        # conc_ceil are an OFFSET FROM 1 (additive). Same-looking keys, different meanings.
+        # conc<1.5 diverges as y->0 non-relativistically (raw f ~ y^(2*conc-3)), massless below 3.
+        self._rate_min = max(finfo.tiny, rate_floor * rate_mean)
+        self._conc_min = 1.0 + conc_floor
+        self._rate_max = rate_ceil * rate_mean if rate_ceil > 0 else math.inf
+        self._conc_max = 1.0 + conc_ceil if conc_ceil > 0 else math.inf
 
-        self.cache = {}
+        self.num_quad = num_quad
+        # general_moment rule (power_moment is closed-form): "laggauss" is exact for the Gamma
+        # kernel, "hermgauss" resolves a sqrt(zeta) factor spectrally, "adaptive" picks by mass/T
+        assert quadrature in QUADRATURES, f"quadrature={quadrature!r} not in {QUADRATURES}"
+        self.quadrature = quadrature
+        self.mT_crit = mT_crit
 
-    def clear_cache(self, cache: str | None = None):
-        if cache is None:
-            self.cache = {}
-        else:
-            self.cache.pop(cache, None)
+    def _channels(self, params: torch.Tensor):
+        # reshape, not view, for vmap-safety
+        return params.reshape(*params.shape[:-1], self.n_dist, self.CHANNELS)
 
-    def fill_cache(
-        self,
-        params: torch.Tensor,
-        cache: str = "default",
-        max: float = 20,
-    ):
-        params = params.view(*params.shape[:-1], self.n_dist, 3)
+    def _raw_logits(self, params: torch.Tensor):
+        # the one source of the clamped logits, so the weights and log_norm agree on where it bites
+        return self._channels(params)[..., 0].clamp(max=self.MAX_RAW)
 
-        # initialize to Gamma(conc_mean+/-conc_std, rate_mean+/-rate_std)
-        raw_logits = params[..., 0].clamp(max=max)
-        log_weights = F.log_softmax(raw_logits, dim=-1)
-        weights = log_weights.exp()
-        arg = F.softplus(self.conc_std * params[..., 2].clamp(max=max))
+    def _unpack_params(self, params: torch.Tensor):
+        log_weights = F.log_softmax(self._raw_logits(params), dim=-1)
+        channels = self._channels(params)
+        # conc clamps PRE-scale, so conc_ceil stays binding rather than inert behind the raw clamp
+        arg = F.softplus(self.conc_std * channels[..., 2].clamp(max=self.MAX_RAW))
         concentration = 1 + arg * (self.conc_mean - 1) / math.log(2)
-        rate = params[..., 1].mul(self.rate_std).clamp(max=max).exp() * self.rate_mean
-        rate = rate.clamp(min=self.tiny)
+        concentration = concentration.clamp(min=self._conc_min, max=self._conc_max)
+        rate = channels[..., 1].mul(self.rate_std).clamp(max=self.MAX_RAW).exp() * self.rate_mean
+        rate = rate.clamp(min=self._rate_min, max=self._rate_max)
+        return log_weights, concentration, rate
 
-        # No D.MixtureSameFamily because that causes issues with torch.compile
-        gamma = D.Gamma(concentration, rate, validate_args=False)
-        mix = D.Categorical(logits=raw_logits, validate_args=False)
+    def log_norm(self, params: torch.Tensor):
+        return torch.logsumexp(self._raw_logits(params), dim=-1)
 
-        self.cache[cache] = {
-            "device": params.device,
-            "dtype": params.dtype,
-            "weights": weights,
-            "log_weights": log_weights,
-            "conc": concentration,
-            "rate": rate,
-            "gamma": gamma,
-            "mix": mix,
-        }
+    def shift_log_norm(self, params: torch.Tensor, delta):
+        # softmax-invariant on the normalized weights, but moves log_norm by exactly delta -- a
+        # scale knob for a caller whose scale parameter IS log_norm (particle.corr). A logit
+        # saturating _raw_logits' clamp breaks that exactness; detecting it costs a host sync.
+        p = self._channels(params).clone()
+        p[..., 0] = p[..., 0] + delta
+        return p.reshape(params.shape)
 
-    def log_prob(self, y: torch.Tensor, cache: str = "default"):
-        gamma, log_weights = self.cache[cache]["gamma"], self.cache[cache]["log_weights"]
+    @staticmethod
+    def _gamma_log_prob(z: torch.Tensor, conc: torch.Tensor, rate: torch.Tensor):
+        # written out to stay torch.func-pure (no D.*)
+        return conc * rate.log() - torch.lgamma(conc) + (conc - 1) * z.log() - rate * z
 
-        y = y.movedim(0, -1).clamp(min=self.y_min)
-        lp_comp = gamma.log_prob(y.unsqueeze(-1))
-        lp = torch.logsumexp(log_weights + lp_comp, dim=-1)
-        lp = lp.movedim(-1, 0).clamp(min=math.log(self.tiny))
-        return lp
+    def _log_prob_comp(self, params: torch.Tensor, z: torch.Tensor):
+        # (..., n_dist); params get singletons for z's trailing axes beyond the param batch
+        log_weights, conc, rate = self._unpack_params(params)
+        n_extras = max(0, z.ndim - (log_weights.ndim - 1))
+        target = (*log_weights.shape[:-1], *([1] * n_extras), log_weights.shape[-1])
+        log_weights, conc, rate = (t.reshape(target) for t in (log_weights, conc, rate))
+        return log_weights + self._gamma_log_prob(z.clamp(min=self.z_min).unsqueeze(-1), conc, rate)
 
-    def sample(self, nsamples: int, cache: str = "default"):
-        categorical, conc, rate = (
-            self.cache[cache]["mix"],
-            self.cache[cache]["conc"],
-            self.cache[cache]["rate"],
+    def log_prob(self, params: torch.Tensor, z: torch.Tensor):
+        return torch.logsumexp(self._log_prob_comp(params, z), dim=-1).clamp(min=self._log_tiny)
+
+    def log_prob_components(self, params: torch.Tensor, z: torch.Tensor):
+        """Additive terms of log_prob: (..., n_dist), logsumexp over the last axis == log_prob."""
+        comp = self._log_prob_comp(params, z)
+        # lift the whole set so log_prob's floor is reproduced additively, not by clipping a term
+        total = torch.logsumexp(comp, dim=-1, keepdim=True)
+        return comp + (total.clamp(min=self._log_tiny) - total)
+
+    def _sample(self, log_weights, conc, rate, nsamples: int):
+        mix = D.Categorical(logits=log_weights, validate_args=False)
+        # movedim, not transpose(0, 1): the draw axis goes last for ANY batch rank
+        idx = mix.sample((nsamples,)).movedim(0, -1)
+        z = standard_gamma(conc.gather(-1, idx)) / rate.gather(-1, idx)
+        return z.clamp(min=self.z_min)
+
+    def sample(self, params: torch.Tensor, nsamples: int):
+        return self._sample(*self._unpack_params(params), nsamples)
+
+    def power_moment(self, params: torch.Tensor, power: float):
+        # https://en.wikipedia.org/wiki/Gamma_distribution#Properties
+        log_weights, conc, rate = self._unpack_params(params)
+        moment = (
+            log_weights.exp()
+            * rate**-power
+            * (torch.lgamma(conc + power) - torch.lgamma(conc)).exp()
         )
-        device, dtype = self.cache[cache]["device"], self.cache[cache]["dtype"]
+        return moment.sum(dim=-1)
 
-        idx = categorical.sample((nsamples,)).transpose(0, 1)
-        conc = conc.gather(-1, idx)
-        rate = rate.gather(-1, idx)
-        y = torch._standard_gamma(conc) / rate
+    def general_moment(self, params: torch.Tensor, g_func: callable, use_hermgauss=False):
+        """E[g] over the mixture by Gauss quadrature; use_hermgauss is a bool or a per-batch-row
+        bool Tensor selecting the rule."""
+        log_weights, conc, rate = self._unpack_params(params)
+        shape = (*log_weights.shape, 1)  # broadcasts against (num_quad,) nodes
+        weights = log_weights.exp().reshape(shape)
+        conc = conc.reshape(shape)
+        rate = rate.reshape(shape)
 
-        y = y.clamp(min=self.y_min).to(dtype=dtype, device=device)
-        return y
+        def _quad(uh: bool):
+            lg_nodes, lg_weights = get_nodes_weights(
+                self.num_quad, dtype=rate.dtype, device=rate.device, use_hermgauss=uh
+            )
+            arg = lg_nodes / rate
+            # flattened so a caller's (B, 1) mass_T still broadcasts against the node grid
+            g_val = g_func(arg.flatten(start_dim=-2))
+            g_val = g_val.reshape(*g_val.shape[:-1], *arg.shape[-2:])
+            # both rules integrate INT e^{-zeta} f dzeta ~ sum w f, so the zeta^(conc-1) kernel is
+            # identical; hermite nodes only sit where a sqrt(zeta) factor resolves spectrally
+            log_kernel = (conc - 1) * lg_nodes.clamp(min=self.tiny).log() - torch.lgamma(conc)
+            term = weights * log_kernel.clamp(max=self._exp_max).exp() * g_val
+            return (lg_weights * term).sum([-1, -2])
 
-    def power_moment(self, power: float, cache: str = "default"):
-        kwargs = [self.cache[cache][k] for k in ["weights", "conc", "rate"]]
-        return self._power_moment(power, *kwargs)
+        # a bool tensor is a per-batch-element rule (mixed particle masses): compute both and
+        # select; torch.where keeps it vmap/grad-safe, at the cost of g_func over the whole grid
+        if torch.is_tensor(use_hermgauss):
+            assert use_hermgauss.ndim <= 1, (
+                f"the adaptive-rule mask must be per batch row, got shape "
+                f"{tuple(use_hermgauss.shape)}: anything wider silently adds an axis to the moment"
+            )
+            return torch.where(use_hermgauss.to(torch.bool), _quad(True), _quad(False))
+        return _quad(bool(use_hermgauss))
 
-    def _power_moment(
-        self,
-        power: float,
-        weights: torch.Tensor,
-        conc: torch.Tensor,
-        rate: torch.Tensor,
-    ):
-        # Evaluate <y^r> with a positive real number r
-        # See https://en.wikipedia.org/wiki/Gamma_distribution#Properties
-        moment = weights * rate**-power * (torch.lgamma(conc + power) - torch.lgamma(conc)).exp()
-        moment = moment.sum(dim=-1)
-        return moment
 
-    def general_moment(self, g_func: callable, cache="default", **kwargs):
-        args = [self.cache[cache][k] for k in ["weights", "conc", "rate"]]
-        return self._general_moment(g_func, *args, **kwargs)
+def z_to_unit(z: torch.Tensor, b: torch.Tensor):
+    # z=(E-m)/T>=0 -> unit cube, the MadNIS flow's base transform; b is the per-control-point scale
+    # prepare() fits. u is clamped open for the RQ-spline, the log-det deliberately is NOT.
+    eps = torch.finfo(z.dtype).eps
+    bz = b * z
+    return (-torch.expm1(-bz)).clamp(min=eps, max=1 - eps), b.log() - bz
 
-    def _general_moment(
-        self,
-        g_func: callable,
-        weights: torch.Tensor,
-        conc: torch.Tensor,
-        rate: torch.Tensor,
-        arg_shape: torch.Size | None = None,
-        num_laggauss: int | None = None,
-    ):
-        # Evaluate <g(y)> using Gauss-Laguerre quadrature
-        num_laggauss = self.num_laggauss if num_laggauss is None else num_laggauss
-        lg_nodes, lg_weights = get_nodes_weights(num_laggauss, dtype=rate.dtype, device=rate.device)
 
-        arg_shape = () if arg_shape is None else arg_shape
-        weights = weights.reshape(weights.shape[0], *[1] * len(arg_shape), weights.shape[-1], 1)
-        conc = conc.reshape(conc.shape[0], *[1] * len(arg_shape), conc.shape[-1], 1)
-        rate = rate.reshape(rate.shape[0], *[1] * len(arg_shape), rate.shape[-1], 1)
-        lg_nodes = lg_nodes.reshape(1, *[1] * len(arg_shape), 1, lg_nodes.shape[-1])
-        lg_weights = lg_weights.reshape(1, *[1] * len(arg_shape), 1, lg_weights.shape[-1])
-        arg = lg_nodes / rate
-
-        g_val = g_func(arg.flatten(start_dim=-2))
-        g_val = g_val.reshape(*g_val.shape[:-1], *arg.shape[-2:])
-
-        log_kernel = (conc - 1) * lg_nodes.clamp(min=self.tiny).log() - torch.lgamma(
-            conc.clamp(min=self.tiny)
-        )
-        term = weights * log_kernel.clamp(max=-math.log(self.tiny)).exp() * g_val
-        moment = (lg_weights * term).sum([-1, -2])
-        return moment
+def z_from_unit(u: torch.Tensor, b: torch.Tensor):
+    eps = torch.finfo(u.dtype).eps
+    bz = -torch.log1p(-u.clamp(min=eps, max=1 - eps))
+    return bz / b, bz - b.log()
 
 
 class RelativeKineticEnergyGenerator(Module):
-    """Wrapper around any generator class that transforms comoving momentum to relative kinetic energy.
-    Concretely, perform variable transformation from y to kin_T = (y_T**2 + mass_T**2)**0.5 - mass_T, mass_T=m/T, y_T=y/T.
-    Note: Could handle this with D.TransformedDistribution, but then the moments would not work."""
+    """Stateless y <-> relative-kinetic-energy transform wrapping a GammaMixture; mass_T = m/T is
+    passed explicitly by the caller."""
 
-    def __init__(self, generator, temperature, get_mass):
+    def __init__(self, generator: GammaMixture, temperature: float):
         super().__init__()
         self.generator = generator
         self.temperature = temperature
-        self.get_mass = get_mass
 
-        self.local_cache = {}
+    def _y_from_kin_T(self, kin_T: torch.Tensor, mass_T: torch.Tensor):
+        return (kin_T * (kin_T + 2 * mass_T)).sqrt() * self.temperature
 
-    @property
-    def cache(self):
-        return self.generator.cache
+    @staticmethod
+    def _align_mass_T(mass_T: torch.Tensor, ref: torch.Tensor):
+        # scalar passes through; batched (B, 1) -> (B, 1, ..., 1) to broadcast with ref
+        if mass_T.ndim == 0:
+            return mass_T
+        return mass_T.reshape(mass_T.shape[0], *([1] * (ref.ndim - 1)))
 
-    def fill_cache(self, *args, cache: str = "default", **kwargs):
-        self.generator.fill_cache(*args, cache=cache, **kwargs)
-
-    def get_mass_T(self, cache: str = "default"):
-        if not self.local_cache.get(cache):
-            mass = self.get_mass(cache=cache)
-            mass_T = mass.unsqueeze(-1) / self.temperature
-            self.local_cache[cache] = {"mass_T": mass_T}
-
-        return self.local_cache[cache]["mass_T"]
-
-    def clear_cache(self, cache: str | None = None):
-        if cache is None:
-            self.local_cache = {}
-        else:
-            self.local_cache.pop(cache, None)
-
-        self.generator.clear_cache(cache=cache)
-
-    def log_prob(self, y: torch.Tensor, cache: str = "default", **kwargs):
-        mass_T = self.get_mass_T(cache=cache)
-        mass_T = mass_T.reshape(mass_T.shape[0], *([1] * (y.ndim - 1)))
-
-        y = y.clamp(min=self.generator.y_min)
-        y_T = y / self.temperature
+    def _kin_from_y(self, y: torch.Tensor, mass_T: torch.Tensor):
+        # kin_T plus the log-jacobian of the y-space density (incl. the y_T = y/T rescale)
+        y_T = y.clamp(min=self.generator.z_min) / self.temperature
+        mass_T = self._align_mass_T(mass_T, y)
         energy_T = (y_T**2 + mass_T**2).sqrt()
         kin_T = y_T**2 / (energy_T + mass_T)
-        log_prob_kin_T = self.generator.log_prob(kin_T, cache=cache, **kwargs)
-        log_prob_y_T = log_prob_kin_T + y_T.log() - energy_T.log()
-        log_prob_y = log_prob_y_T - math.log(self.temperature)
-        return log_prob_y
+        return kin_T, y_T.log() - energy_T.log() - math.log(self.temperature)
 
-    def sample(self, nsamples: int, cache: str = "default", **kwargs):
-        mass_T = self.get_mass_T(cache=cache)
+    def log_prob(self, params: torch.Tensor, y: torch.Tensor, mass_T: torch.Tensor):
+        kin_T, log_jac = self._kin_from_y(y, mass_T)
+        return self.generator.log_prob(params, kin_T) + log_jac
 
-        kin_T = self.generator.sample(nsamples, cache=cache, **kwargs)
-        y_T = (kin_T * (kin_T + 2 * mass_T)).sqrt()
-        y = y_T * self.temperature
-        return y
+    def log_prob_components(self, params: torch.Tensor, y: torch.Tensor, mass_T: torch.Tensor):
+        kin_T, log_jac = self._kin_from_y(y, mass_T)
+        return self.generator.log_prob_components(params, kin_T) + log_jac.unsqueeze(-1)
 
-    def square_moment(self, cache: str = "default", **kwargs):
-        mass_T = self.get_mass_T(cache=cache)
+    def general_moment(
+        self, params: torch.Tensor, g_func_y: callable, mass_T: torch.Tensor, use_hermgauss=None
+    ):
+        # use_hermgauss=None resolves the "adaptive" policy here, since only the kinematic wrapper
+        # knows the mass. The resolve syncs, so the particle hoists it to once per prepare().
+        # TRAP: the mask must be per BATCH ROW -- production passes mass_T as (B, 1), and a (B, 1)
+        # mask broadcasts general_moment's torch.where one axis too far left.
+        if use_hermgauss is None:
+            mT_rows = mass_T.reshape(-1) if torch.is_tensor(mass_T) and mass_T.ndim > 1 else mass_T
+            use_hermgauss = resolve_use_hermgauss(
+                self.generator.quadrature, mass_T=mT_rows, mT_crit=self.generator.mT_crit
+            )
 
-        term1 = self.generator.power_moment(2, cache=cache, **kwargs)
-        term2 = 2 * mass_T.squeeze(dim=-1) * self.generator.power_moment(1, cache=cache, **kwargs)
-        moment = self.temperature**2 * (term1 + term2)
-        return moment
-
-    def general_moment(self, g_func_y: callable, cache: str = "default", **kwargs):
-        mass_T = self.get_mass_T(cache=cache)
+        if mass_T.ndim:  # align against the flattened (component, node) grid
+            mass_T = mass_T.reshape(-1, 1)
 
         def g_func_kin_T(kin_T):
-            m = mass_T.reshape(mass_T.shape[0], *([1] * (kin_T.ndim - 1)))
-            y = (kin_T * (kin_T + 2 * m)).sqrt() * self.temperature
-            return g_func_y(y)
+            return g_func_y(self._y_from_kin_T(kin_T, mass_T))
 
-        return self.generator.general_moment(g_func_kin_T, cache=cache, **kwargs)
+        return self.generator.general_moment(params, g_func_kin_T, use_hermgauss)
+
+    def sample(self, params: torch.Tensor, mass_T: torch.Tensor, nsamples: int):
+        kin_T = self.generator.sample(params, nsamples)
+        return self._y_from_kin_T(kin_T, self._align_mass_T(mass_T, kin_T))
+
+    def tilt_energy(self, params: torch.Tensor, mass_T: torch.Tensor, power: int = 1):
+        """Expanded mixture tables for the E^power reweighting: with E = m_eff + T*z affine in
+        z=kin_T, E^power*mixture is exactly a (power+1)*n_dist mixture. power=1 gives the y^2*f
+        outer measure, power=2 the sampler matched to a y^2*E*f measure. Returns (normalized
+        log_weights, conc, rate, log_norm = log<E^power>)."""
+        m_eff = mass_T * self.temperature
+        if isinstance(m_eff, torch.Tensor) and m_eff.ndim:  # (B,) -> (B, 1) to broadcast on n_dist
+            m_eff = m_eff.reshape(m_eff.shape[0], 1)
+        T = self.temperature
+        if power == 1:
+            coeffs = [m_eff, T]
+        elif power == 2:
+            coeffs = [m_eff**2, 2 * m_eff * T, T**2]
+        else:
+            raise ValueError(f"tilt_energy supports power in {{1, 2}}, got {power!r}")
+
+        log_weights, conc, rate = self.generator._unpack_params(params)
+        log_rate, lgamma_c = rate.log(), torch.lgamma(conc)
+        logw_parts, conc_parts = [], []
+        for k, a_k in enumerate(coeffs):
+            a_k = torch.as_tensor(a_k, dtype=rate.dtype, device=rate.device)
+            # log(a_k)=-inf for a massless m_eff -> that branch gets weight 0, correct
+            logw_parts.append(
+                log_weights + a_k.log() + (torch.lgamma(conc + k) - lgamma_c) - k * log_rate
+            )
+            conc_parts.append(conc + k)
+        logw = torch.cat(logw_parts, dim=-1)
+        conc = torch.cat(conc_parts, dim=-1)
+        rate = torch.cat([rate] * len(coeffs), dim=-1)
+        log_norm = torch.logsumexp(logw, dim=-1, keepdim=True)
+        return logw - log_norm, conc, rate, log_norm.squeeze(-1)
+
+    def square_moment(self, params: torch.Tensor, mass_T: torch.Tensor):
+        """E[y^2] via y^2 = T^2*z*(z + 2*mass_T); boson convention, a fermion's Pauli correction is
+        the caller's."""
+        m1 = self.generator.power_moment(params, 1)
+        m2 = self.generator.power_moment(params, 2)
+        return self.temperature**2 * (m2 + 2 * self._align_mass_T(mass_T, m1) * m1)

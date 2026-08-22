@@ -1,0 +1,10 @@
+# Assembled solver: pseudo-inverse via a full SVD of J (Ns x Np) -- no J^T J, so it does not square
+# the condition number. The most precise Ns-space solver, and the slowest / heaviest in memory.
+defaults:
+ - natgrad
+ - _self_
+
+natgrad:
+ solver:
+  name: assembled
+  diag_shift: 1e-5    # no kappa^2 squaring, so it tolerates a smaller shift than gram

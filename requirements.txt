@@ -14,8 +14,3 @@ torch>=2.0.0
 
 # project-specific
 madspace
-
-# create gifs
-pdf2image
-pillow
-imageio[ffmpeg]

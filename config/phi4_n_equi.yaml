@@ -1,0 +1,10 @@
+# phi4_n: N species marched jointly, each a trainable equilibrium (T, mu) particle (the cheap
+# variant). Pins stay on, the march.yaml default (see phi4_1_equi.yaml).
+#   venv/bin/python run.py --config-name=phi4_n_equi seed=0
+# UNRUN: no scan, driver or test composes this; treat the command above as untested.
+defaults:
+ - phi4_n_base
+ - equiparticle_learned@particle0
+ - _self_
+
+exp_name: phi4_n_equi

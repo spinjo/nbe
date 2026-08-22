@@ -21,7 +21,6 @@ def sample_momenta(N, mass=None):
 
 
 def test_restframe_boost(N=1000):
-    torch.set_default_dtype(torch.float64)
     p, mass = sample_momenta(N)
 
     boost = restframe_boost(p)
@@ -33,7 +32,6 @@ def test_restframe_boost(N=1000):
 
 
 def test_trafo_to_z_axis(N=1000):
-    torch.set_default_dtype(torch.float64)
     p1 = sample_momenta(N)[0]
     p2 = sample_momenta(N)[0]
     psum = p1 + p2
@@ -64,7 +62,6 @@ def test_trafo_to_z_axis(N=1000):
 
 @pytest.mark.parametrize("mass_zero", [True])
 def test_madspace_agreement(mass_zero, N=1000):
-    torch.set_default_dtype(torch.float64)
     mass = torch.zeros(N) if mass_zero else None
     p1 = sample_momenta(N, mass=mass)[0]
     p2 = sample_momenta(N, mass=mass)[0]
@@ -95,8 +92,6 @@ def test_madspace_agreement(mass_zero, N=1000):
 
 def test_get_mass():
     """Known mass from E and p; massless case returns exactly 0."""
-    torch.set_default_dtype(torch.float64)
-
     # E=5, px=3, py=0, pz=0 -> mass = sqrt(25-9) = 4
     p = torch.tensor([[5.0, 3.0, 0.0, 0.0]])
     torch.testing.assert_close(get_mass(p), torch.tensor([4.0]), atol=1e-10, rtol=0)
@@ -108,7 +103,6 @@ def test_get_mass():
 
 def test_sample_spherical_angles(N=100000):
     """Shape, range, uniform cos(theta), and correct probability density."""
-    torch.set_default_dtype(torch.float64)
     phi, theta, prob = sample_spherical_angles((N,))
 
     assert phi.shape == (N,) and theta.shape == (N,)  # prob is a scalar float
@@ -126,8 +120,6 @@ def test_sample_spherical_angles(N=100000):
 
 def test_spherical_to_cartesian(N=1000):
     """Norm is preserved and known-direction cases are correct."""
-    torch.set_default_dtype(torch.float64)
-
     # random inputs: x^2 + y^2 + z^2 = r^2
     r = torch.rand(N) + 0.1
     phi = 2 * torch.pi * torch.rand(N)

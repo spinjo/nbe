@@ -1,0 +1,13 @@
+# Truncated solver: pseudo-inverse via a top-k randomized SVD of J (Sven, arXiv:2604.01279), the
+# cheapest of the three decompositions and the least precise.
+defaults:
+ - natgrad
+ - _self_
+
+natgrad:
+ solver:
+  name: truncated
+  k: 64                # rank cap; must cover the effective rank above the cut. Problem-specific
+  rtol: 1e-4           # sigma-space cut, sigma_i < rtol*sigma_max drops; nearly inert at this shift
+  diag_shift: 1e-5     # relative Tikhonov lambda = diag_shift * eval_max
+  power_iterations: 2  # randomized-SVD accuracy; raise if the top-k spectrum is poorly separated

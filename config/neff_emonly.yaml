@@ -1,0 +1,9 @@
+# Run A (fixed-background N_eff, step 1): march T_EM alone through e+e- annihilation, no neutrino.
+# Validates the exact energy-balance solve against the entropy reference.
+#   venv/bin/python run.py --config-name=neff_emonly
+defaults:
+ - neff
+ - emonly
+ - _self_
+
+exp_name: neff_emonly

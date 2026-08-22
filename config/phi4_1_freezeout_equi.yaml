@@ -1,0 +1,33 @@
+# Massive (mass=1) phi4 boson freeze-out marched as a trainable equilibrium (T, mu) particle: the
+# freeze-out deltas of phi4_1_freezeout re-applied on top of phi4_1_equi.
+#   venv/bin/python run.py --config-name=phi4_1_freezeout_equi seed=0
+defaults:
+ - phi4_1_equi
+ - _self_
+
+exp_name: phi4_1_freezeout_equi
+
+model:
+ mass: 1.0
+
+# The freeze-out boundary condition is the hard part: the shared pretrain budget fails the gate
+# reproducibly, and the same raise that fixed phi4_1_freezeout applies here.
+training:
+ iterations: 1500
+ validate_interval: 100
+ es_patience: 10000
+ es_min_delta: 0.0
+ batchsize: 600
+
+evolution:
+ logx_min: -10.0
+ logx_max: 1.0
+ dlogx_min: 0.01
+
+picard:
+ max_iters: 25
+ plateau_patience: 5
+ eta_plateau: 0.03
+
+evaluation:
+ nsamples: 250

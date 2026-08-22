@@ -6,7 +6,6 @@ from beans.bessel import bessel_z2k2, bessel_zk1
 
 def test_known_values():
     """Values match scipy and satisfy the identity z^2*K_2 = z^2*K_0 + 2*z*K_1."""
-    torch.set_default_dtype(torch.float64)
     z = torch.tensor([0.5, 1.0, 2.0, 5.0])
 
     # z*K_1(z)
@@ -25,7 +24,6 @@ def test_known_values():
 
 def test_scaled_small_z():
     """Scaled variants approach 1 and 2 as z -> 0 and remain finite throughout."""
-    torch.set_default_dtype(torch.float64)
     z_small = torch.tensor([1e-10, 1e-15, 1e-20])
 
     # z*K_1(z) -> 1 as z -> 0
@@ -44,7 +42,6 @@ def test_scaled_small_z():
 
 def test_gradients():
     """Backward pass is correct via torch.autograd.gradcheck."""
-    torch.set_default_dtype(torch.float64)
     z = torch.tensor([0.5, 1.0, 2.0], dtype=torch.float64)
 
     torch.autograd.gradcheck(bessel_zk1, z.clone().requires_grad_(True))
@@ -53,8 +50,6 @@ def test_gradients():
 
 def test_no_nan():
     """No NaN or Inf for large z; gradients at large z remain finite."""
-    torch.set_default_dtype(torch.float64)
-
     # large z: functions decay to 0 (underflow), must not become NaN
     large_z = torch.logspace(0, 2.8, 20)  # up to ~630
     assert torch.isfinite(bessel_zk1(large_z)).all()

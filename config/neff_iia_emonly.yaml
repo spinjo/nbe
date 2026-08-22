@@ -1,0 +1,11 @@
+# Run A analogue for the BSM EM sector: march T_EM alone (electron + photon + phi + A'), validated
+# against the BSM-aware entropy reference. The LOCAL validation vehicle -- a full Run C OOMs on the
+# laptop. With logx_min = ln(m_e/T_dec) the final T_EM/T0 is exactly the instantaneous-decoupling
+# heating ratio, so N_eff is comparable against scripts/neff_iia_reference.py.
+#   venv/bin/python run.py --config-name=neff_iia_emonly model.bsm.m_phi=10
+defaults:
+ - neff_iia
+ - emonly
+ - _self_
+
+exp_name: neff_iia_emonly

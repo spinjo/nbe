@@ -1,0 +1,9 @@
+# Trainable EquilibriumParticle: (T, mu) as free params via direct nn.Parameter, driven by the same
+# natgrad optimizer / ODEStepper / pins as LearnedParticle. Used by the *_equi configs only.
+defaults:
+ - equiparticle
+ - _self_
+
+learn_temperature: true
+learn_chemical_potential: true
+condition_dim: 0

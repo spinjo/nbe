@@ -1,20 +1,11 @@
+# Detailed-balance check: no x-march, so march.yaml is not composed.
+defaults:
+ - learnedparticle@particle0
+ - default
+ - _self_
+
 exp_type: detbal
 exp_name: detbal_debug
-
-bath:
- nu: 50
- boundary: minimal
- boundary_std: 1e-2
- boundary_only: false
- boundary_mdmm: true
- boundary_mdmm_damping: 1.0
-
-loss:
- _target_: beans.loss.REINFORCEStudentTLoss
- nu: ${bath.nu}
-
-training:
- batchsize: 1
 
 particles:
  _target_: torch.nn.ModuleList
@@ -22,13 +13,4 @@ particles:
   - ${particle0}
 
 evaluation:
- track_prob: true
  nsamples: 100000
-
-plotting:
- gifs: false
-
-defaults:
- - learnedparticle@particle0
- - default
- - _self_

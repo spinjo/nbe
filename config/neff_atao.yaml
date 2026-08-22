@@ -1,0 +1,49 @@
+# Neutrino flavour mixing in the ATAO-(V,0) scheme (NEFF_MIXING.md): the three eigen-occupations of
+# H_eff marched as ordinary species, oscillations and matter effects entering only through the frame
+# V(x, y). Physics baseline is Run C, which this composes -- (this arm) - (neff_runC) is the mixing
+# imprint, expected +5.7e-4 on N_eff (FPV 2008.01074 Table 1, Bennett 2012.02726 Table 4).
+#   venv/bin/python run.py --config-name=neff_atao
+# Variants: null = sin2_th12/13/23 all 0 (H_eff diagonal, V = 1, three independent no-mixing
+# species); inverted ordering = model.mixing.dm2_31=-2.49e-15.
+defaults:
+ - neff_runC
+ - learnedparticle@particle2       # the third eigenstate; neff.yaml declares particle0/1
+ - _self_
+
+exp_type: neff_atao
+exp_name: neff_atao
+
+model:
+ # one spec for all three: at x0 the eigenstates are degenerate (F = f*1 is frame-independent), and
+ # 2 dofs each = nu + nubar of ONE eigenstate. model.neutrino_x is unused here.
+ mixing:
+  # NuFIT normal ordering, delta_CP = 0 (upper theta23 octant)
+  sin2_th12: 0.307
+  sin2_th13: 0.0220
+  sin2_th23: 0.546
+  dm2_21: 7.42e-17         # MeV^2 (7.42e-5 eV^2)
+  dm2_31: 2.51e-15         # MeV^2 (2.51e-3 eV^2)
+  m_W: 80379.0
+  m_Z: 91187.6
+
+bath:
+ _target_: experiments.neff.bath.NeffATAO
+ sin2_th12: ${model.mixing.sin2_th12}
+ sin2_th13: ${model.mixing.sin2_th13}
+ sin2_th23: ${model.mixing.sin2_th23}
+ dm2_21: ${model.mixing.dm2_21}
+ dm2_31: ${model.mixing.dm2_31}
+ m_W: ${model.mixing.m_W}
+ m_Z: ${model.mixing.m_Z}
+
+particles:
+ modules:
+  - ${particle0}           # nu_1: the LOWEST eigenvalue of H_eff (e-like while matter dominates)
+  - ${particle1}           # nu_2
+  - ${particle2}           # nu_3
+
+collision:
+ nsamples: 4000            # TOTAL over the four ATAO carriers per species (self, pair, e-scattering,
+                           # e-annihilation), i.e. 1000 each -- the same per-carrier budget as runC
+evaluation:
+ nsamples: 8000            # likewise TOTAL over the four carriers (2000 each)
