@@ -312,7 +312,8 @@ def summarize(data):
         f"{meta['n_steps']} committed steps"
     )
     print(
-        f"processes={meta['processes']} qed_order={meta['qed_order']} sin2w={meta['sin2w']} "
+        f"processes={meta['processes']} qed_order={meta['qed_order']} "
+        f"couplings={meta.get('sin2w', (meta.get('gV'), meta.get('gA')))} "
         f"rtol={meta['rtol']:g} Ns={meta['batchsize']}x{meta['nsamples']}"
     )
     print(f"x: {data['x'][0]:.4g} -> {data['x'][-1]:.4g}   N_eff = {data['neff'][-1]:.5f}")

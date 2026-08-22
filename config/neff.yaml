@@ -45,8 +45,10 @@ model:
                             # an N x N field per (T, m) eval. 32 is far inside what N_eff needs
  me: 0.51099895             # electron mass (also mass0, the x-clock reference scale)
  GF: 1.1663787e-11          # Fermi constant
- sin2w: 0.23871             # weak mixing angle, zero-momentum MSbar (Bennett 2012.02726 Table 1);
-                            # the NC couplings scale with this
+ gV: -0.040                 # electron's EFFECTIVE low-energy NC couplings: gL=(gV+gA)/2=-0.273,
+ gA: -0.506                 # gR=(gV-gA)/2=0.233 (Bennett 2012.02726 Table 1 / PDG nu-e). The
+                            # tree-level -1/2+2 sin2w, -1/2 at sin2w(0)=0.23871 overstated the
+                            # nu_e-e rate by 3.4 % (+3e-4 in N_eff, NEFF_MIXING.md 12.17)
  mP: 1.22089e22             # Planck mass
  processes: self
  neutrino_fd: false         # march the neutrinos as trainable Fermi-Diracs (the literature's
@@ -63,7 +65,8 @@ bath:
  _target_: experiments.neff.bath.NeffNoMixing
  me: ${model.me}
  GF: ${model.GF}
- sin2w: ${model.sin2w}
+ gV: ${model.gV}
+ gA: ${model.gA}
  mP: ${model.mP}
  mass0: ${model.me}
  processes: ${model.processes}
@@ -74,6 +77,9 @@ evolution:
  logx_max: 0.0             # march end
  dlogx: 0.2                # the shared default is the phi4 ceiling; this one admits a larger start
  dlogx_max: 0.5            # a larger ceiling than the shared default; runC/mixing raise it further
+ logx_tail: -3.0           # from m_e/T = 0.05 on: the controller reads the neutrino error, and
+ dlogx_max_tail: 0.05      # at dlogx > 0.05 the e+- entropy handover (both ends) leaks from T_EM,
+                           # +2e-4 in N_eff (NEFF_MIXING.md 12.17-20); em_only: +2.1e-4 -> 9e-7
  max_holds: 25
  pi:
   err_floor: 1e-3          # floor the control signal: kills frozen-tail dt whiplash on MC noise

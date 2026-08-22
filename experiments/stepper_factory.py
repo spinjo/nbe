@@ -42,6 +42,14 @@ def make_controller(cfg, scheme):
     """Step-size controller from cfg.evolution.step_control (fixed | pi). pi needs an embedded error
     estimate (scheme.has_embedded_error) and controls on the scheme's order p."""
     ev = cfg.evolution
+    ctrl = _make_controller(ev, scheme)
+    if ev.logx_tail is not None:
+        ctrl.logx_tail = float(ev.logx_tail)
+        ctrl.dlogx_max_tail = float(ev.dlogx_max_tail)
+    return ctrl
+
+
+def _make_controller(ev, scheme):
     if ev.step_control == "fixed":
         return FixedStep(ev.dlogx)
     if ev.step_control == "pi":

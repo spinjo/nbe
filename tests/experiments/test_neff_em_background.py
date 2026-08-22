@@ -231,7 +231,8 @@ def test_escat_amplitude_sums_electron_and_positron_targets():
             particles=parts,
             me=ME,
             GF=1e-3,
-            sin2w=sin2w,
+            gV=gV,
+            gA=gA,
             C_alpha=C,
             delta=delta,
         )

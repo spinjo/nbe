@@ -6,15 +6,15 @@ table, a bad run shows up there and not in the picture.
 
 | figure | data |
 |---|---|
-| `equilibrium.pdf` | `bash paper/equilibrium_runs.sh` — local, ~11 min |
+| `equilibrium.pdf` | `bash paper/equilibrium_runs.sh` — local, ~21 min |
 | `best_collision.pdf` + `best_collision.txt` | `bash paper/collision_runs.sh` — local, ~25 min (BEST's own solver + beans plain and MadNIS-sampled, 2→2 and 2→3) |
 | `best_evolution.pdf` | copy `runs/<scan>/<run>/plots_0/coupling.npz` to `best_evolution.npz` — cluster (~4 h), `reproduce.sh` WAVE F |
 | `neff_evolution.pdf` | p1: a `neff_runC` march with `evaluation.march_npz_dir=paper` — local, ~8 min. p2: `neff_spectra.npz`, cluster, ~11.6 GPU-h (see below) |
 | `neff_bsm.pdf` | one amortized (m_phi, r) march over the scan grid — cluster; see `neff_iia/README.md` |
 | `neff_table.tex` | none: hand-maintained, every cell's run named in its header comment |
 
-`equilibrium.pdf`'s two pages come from two different run sets, and `equilibrium_runs.sh` produces
-both. Page 1 is the *converged* fit: one 1500-iteration seed-0 run per case, kept as
+`equilibrium.pdf`'s three pages come from three different run sets, and `equilibrium_runs.sh`
+produces all of them. Page 1 is the *converged* fit: one 1500-iteration seed-0 run per case, kept as
 `equi_<case>.mixture.npz`. Page 2 is the *convergence*, and the fit lands in a seed-dependent basin
 (so a single seed would be a lottery ticket, not a result): ten independent seeds per case per
 optimizer, each cut to just past the plotted 100-iteration window, kept as
@@ -23,6 +23,13 @@ a ±1σ band, both taken in log space — on a log axis spanning six decades an 
 the worst seed, and its band would reach below zero. A seed that *totally failed* (non-finite, or no
 improvement on the untrained network — `FAIL_GAIN`) is dropped from its band and named in the console
 table; as of 2026-08-20 none of the 40 runs is dropped.
+
+Page 3 is page 2's Adam arms alone, out to 10000 iterations instead of 100 (`equi_seeds_long/`, same
+optimizer settings, validated every 10th iteration; 2 x 10 runs, ~30 min). It reuses page 2's axes
+and limits so the two can be read against each other: 100x the iterations buys Adam 84x on the boson
+and 1.9x on the fermion (whose best is already reached before iteration 3000), leaving both at
+~1.4e-4 -- still one (boson) to four (fermion) decades above where natural gradient already sat
+inside page 2's 100-iteration window.
 
 Both run scripts regenerate their npz in place and delete the run directory afterwards. They can do
 that because neither figure marches: `equilibrium_runs.sh` sets `logx_max == logx_min` and

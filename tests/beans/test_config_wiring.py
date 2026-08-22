@@ -98,7 +98,7 @@ def test_march_npz_dir_off_by_default_in_every_neff_config():
         "neff_runC",
         "neff_runC_fd",
         "neff_emonly",
-        "neff_mixing",
+        "neff_atao",
         "neff_iia",
         "neff_iia_emonly",
         "neff_iia_rho",
@@ -243,22 +243,22 @@ def test_force_mlp_override_builds_net_at_zero_condition_dim():
     assert not hasattr(particle, "generator_params")
 
 
-def test_neff_mixing_config_marches_two_states_on_the_default_scheme():
-    """V8 surface: the SAME two marched species as the no-mixing Run C (nu_e dofs=2, nu_x dofs=4,
-    the latter carrying the mu and tau flavour slots), the closure knobs wired to the bath, and NO
-    bdf2 pin -- the off-diagonals are derived, so the relaxation is an ordinary scalar rate and
-    CrankNicolson is back on the menu (NEFF_MIXING_PLAN.md §v6.2/v8.1)."""
-    cfg = _compose("neff_mixing", overrides=["exp_type=neff_mixing"])
-    neff = _compose("neff")
-    assert len(cfg.particles.modules) == 2
-    assert [cfg.model.neutrino.dofs, cfg.model.neutrino_x.dofs] == [2, 4]  # 3 flavour slots
-    assert cfg.bath._target_ == "experiments.neff.bath.NeffMixing"
-    assert cfg.bath.osc_scale == cfg.model.mixing.osc_scale
-    assert cfg.bath.psd_cap == cfg.model.mixing.psd_cap
-    assert cfg.bath.kernel_offdiag == cfg.model.mixing.kernel_offdiag is True
-    # the flavour source stays OUT of the Patankar rate by default: the only setting for which the
-    # committed exchange is zero-sum, hence the only leak-free one (v8.1 (C))
-    assert cfg.bath.osc_implicit == cfg.model.mixing.osc_implicit == 0.0
-    assert cfg.evolution.integrator == neff.evolution.integrator
-    for gone in ("eps_floor", "dict_rate_scales", "dict_conc_shifts", "dict_dedup_rtol"):
-        assert gone not in cfg.model.mixing
+def test_neff_atao_config_marches_three_eigenstates_on_the_default_scheme():
+    """ATAO surface: three marched species at dofs=2 (one eigenstate each, nu + nubar), the seven
+    oscillation constants wired to the bath, and Run C's own physics -- same window, same processes,
+    nu->EM coupling ON -- so (this arm) - (neff_runC) is the mixing imprint and nothing else.
+    The V8 closure levers are gone with the closure."""
+    cfg = _compose("neff_atao", overrides=["exp_type=neff_atao"])
+    runC = _compose("neff_runC")
+    assert len(cfg.particles.modules) == 3
+    assert cfg.model.neutrino.dofs == 2  # applied to all three modules by init_physics_pre
+    assert cfg.bath._target_ == "experiments.neff.bath.NeffATAO"
+    for key in ("sin2_th12", "sin2_th13", "sin2_th23", "dm2_21", "dm2_31", "m_W", "m_Z"):
+        assert cfg.bath[key] == cfg.model.mixing[key], key
+    assert cfg.model.processes == runC.model.processes == "all"
+    assert cfg.model.background.coupling is runC.model.background.coupling is True
+    assert cfg.evolution.logx_min == runC.evolution.logx_min
+    assert cfg.evolution.logx_max == runC.evolution.logx_max
+    assert cfg.evolution.integrator == runC.evolution.integrator
+    for gone in ("osc_scale", "osc_implicit", "psd_cap", "kernel_offdiag"):
+        assert gone not in cfg.model.mixing and gone not in cfg.bath, gone

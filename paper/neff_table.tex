@@ -40,13 +40,13 @@
 %   3.0416 +- 0.0002 runs/scan20/nC_qed3_s0 (3.041278).
 %   ---              oscillations: the three-flavour closure is being reworked (V7). The osc_scale=1
 %                    number from scan20 is a mu-tau out-of-domain artefact, not a result.
-% CONVENTION: the scan20 runC arms were all taken at model.sin2w = 0.231; the three numbers above are
-% shifted by +0.00033 to the shipped default 0.23871 (Bennett Table 1's zero-momentum MSbar value, the
-% convention the literature column uses). The shift is measured, not modelled: nC_sin2w_s0 is nC_base_s0
-% with sin2w and nothing else changed, 3.032306 vs 3.031972. It is smaller than the quoted error bar.
-% To remove the caveat, rerun those three arms at the default -- a runC march is ~5 min locally at the
-% reduced budget in paper/README.md, which reproduces production to 5e-6 in N_eff.
-% The Run B rows need no shift: with the coupling off the neutrinos never heat, so sin2w cannot enter.
+% CONVENTION (2026-08-21, supersedes the +0.00033 shift that used to sit here): the rates now take the
+% electron's EFFECTIVE NC couplings gV=-0.040, gA=-0.506 (gL=-0.273, gR=0.233), which is what Bennett
+% Table 1 actually lists next to its sin2w=0.23871 and what the literature column computes with. The
+% tree-level -1/2+2 sin2w at 0.23871 we shipped before overstated the nu_e-e rate by 3.4 % (measured
+% +0.00033 for 0.231 -> 0.23871, scan20 nC_sin2w_s0 vs nC_base_s0), and the EM e+- tail was stepped
+% too coarsely (+0.0002, NEFF_MIXING.md 12.17-18). scan42.sh re-measures every row with both fixed;
+% the numbers above are STALE until it lands. Run B rows are unaffected (no heating, no couplings).
 %
 % The row to read is the third: 3.0323 vs 3.0341 is -0.0018, ~9x our error bar, and the QED row
 % repeats it (-0.0018) -- ONE QED-independent deficit. It is in the captured heating, not in the
@@ -76,7 +76,7 @@
     & $3.0432 \pm 0.0002$~\cite{Cielo:2023bqp}
     & --- \\
   \midrule
-  \multicolumn{3}{l}{\footnotesize All entries at $\sin^2\theta_W = 0.23871$~\cite{Bennett:2020zkv};
+  \multicolumn{3}{l}{\footnotesize All entries with the effective couplings $g_L=-0.273$, $g_R=0.233$~\cite{Bennett:2020zkv};
     \cite{EscuderoAbenza:2020cmq} quotes three digits and no uncertainty.} \\
   \bottomrule
 \end{tabular}

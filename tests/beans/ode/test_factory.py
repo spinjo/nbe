@@ -33,6 +33,8 @@ def _cfg(integrator, step_control="fixed"):
                 "dlogx": 0.1,
                 "dlogx_min": 0.01,
                 "dlogx_max": 0.5,
+                "logx_tail": None,
+                "dlogx_max_tail": None,
                 "pi": {
                     "tol": 1e-3,
                     "beta": 0.9,
@@ -102,3 +104,12 @@ def test_build_stepper_wires_every_pin_knob():
         if name != "on_exit":
             assert value == cfg.training[f"pin_{name}"], f"pin_{name} wired to the wrong value"
     assert set(pins) <= set(inspect.signature(Pins.__init__).parameters)
+
+
+def test_tail_ceiling_is_wired_onto_the_controller():
+    cfg = _cfg("crank_nicolson", "pi")
+    ctrl = make_controller(cfg, CrankNicolson())
+    assert ctrl.ceiling(10.0) == 0.5  # off by default
+    cfg.evolution.logx_tail, cfg.evolution.dlogx_max_tail = 2.0, 0.05
+    ctrl = make_controller(cfg, CrankNicolson())
+    assert ctrl.ceiling(1.99) == 0.5 and ctrl.ceiling(2.0) == 0.05

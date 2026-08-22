@@ -9,10 +9,9 @@ import math
 import torch
 
 from beans.bath import Bath, CollisionStepTerm, CollisionTerm
-from beans.estimators import ratio_flux
 from beans.kinematics import minkowski_inner
 from beans.logger import LOGGER
-from beans.particle import tilt_weight
+from experiments.neff import atao
 from experiments.neff import mixing as mx
 
 _TINY = torch.finfo(torch.float64).tiny
@@ -32,20 +31,25 @@ class NeffBathBase(Bath):
         self,
         me=0.51099895,
         GF=1.1663787e-11,
-        sin2w=0.23871,
+        gV=-0.040,
+        gA=-0.506,
         *args,
         em_coupling=False,
         em_marched=False,
         **kwargs,
     ):
-        # the three couplings lead the signature, so a caller passing `particles` positionally would
+        # the couplings lead the signature, so a caller passing `particles` positionally would
         # silently bind it to `me`; every real call site uses keywords
-        assert all(isinstance(v, (int, float)) for v in (me, GF, sin2w)), (
-            "me/GF/sin2w are floats -- pass particles/mP/mass0 by keyword"
+        assert all(isinstance(v, (int, float)) for v in (me, GF, gV, gA)), (
+            "me/GF/gV/gA are floats -- pass particles/mP/mass0 by keyword"
         )
         super().__init__(*args, **kwargs)
         self.me = me
-        self.couplings = {"me": me, "GF": GF, "sin2w": sin2w}
+        # (gV, gA) are the electron's EFFECTIVE low-energy NC couplings, gL = (gV+gA)/2, gR = (gV-gA)/2:
+        # the literature's g_L = -0.273, g_R = 0.233 (Bennett 2012.02726 Table 1, the PDG radiatively
+        # corrected values), NOT the tree-level -1/2 + sin2w / sin2w with sin2w(0) = 0.23871, which
+        # overstates the nu_e-e rate by 3.4 % (NEFF_MIXING.md 12.17)
+        self.couplings = {"me": me, "GF": GF, "gV": gV, "gA": gA}
         self.em_coupling = bool(em_coupling)  # nu->EM energy flux Q in the T_EM source (Run C)
         # the experiment wires the EM species in as ip=em_ip, so get_collision_step_term returns the
         # energy-balance source there
@@ -151,12 +155,13 @@ class NeffNoMixing(NeffBathBase):
         self,
         me=0.51099895,
         GF=1.1663787e-11,
-        sin2w=0.23871,
+        gV=-0.040,
+        gA=-0.506,
         *args,
         processes="self",
         **kwargs,
     ):
-        super().__init__(me, GF, sin2w, *args, **kwargs)
+        super().__init__(me, GF, gV, gA, *args, **kwargs)
         assert processes in ("none", "self", "elastic", "all"), (
             f"processes={processes} not supported"
         )
@@ -166,8 +171,6 @@ class NeffNoMixing(NeffBathBase):
             # (B.10/B.11) transfers energy between species; a collision term only evolves its first
             # incoming leg, so it needs a mirrored (1,2)/(2,1) pair.
             kw = {"particles": self.particles, **self.couplings}
-            gV = -0.5 + 2.0 * sin2w
-            gA = -0.5
             ge1 = gV + gA  # g_{e,1}
             ge2 = gV**2 + gA**2  # g_{e,2}
             C_e = ge2 + 2.0 * (1.0 + ge1)  # C_alpha with delta_{alpha,e}=1  (nu_e)
@@ -175,8 +178,8 @@ class NeffNoMixing(NeffBathBase):
             # Convention: get_amplitude returns |M|^2 summed over every partner/final mode the merged
             # species bundles (e = {e^-, e^+}; nu_e = {nu_e, nubar_e}; nu_x = {nu_mu, nu_tau + bars}).
             # The framework applies no symmetry factors (ordered final legs), so the identical-pair
-            # 1/2 rides INSIDE the amplitude and multiplicity stays 1 -- NeffMixing carries that 1/2
-            # the other way, in MixingNuSelf's multiplicity, since its kernels are unsummed.
+            # 1/2 rides INSIDE the amplitude and multiplicity stays 1 -- NeffATAO carries that 1/2
+            # the other way, in ATAONuSelf's multiplicity, since its kernels are unsummed.
             nue_scat = NeutrinoElectronScattering(
                 idxs_in=(1, 0), idxs_out=(1, 0), C_alpha=C_e, delta=1.0, **kw
             )
@@ -225,13 +228,11 @@ class NeffNoMixing(NeffBathBase):
 
 
 class NeffCollisionTerm(CollisionTerm):
-    def __init__(self, *args, me, GF, sin2w=0.23871, **kwargs):
+    def __init__(self, *args, me, GF, gV=-0.040, gA=-0.506, **kwargs):
         super().__init__(*args, **kwargs)
         self.me = me
         self.GF = GF
-        # electron weak couplings to the Z (PDF B.8/B.9); flavour-independent
-        gV = -0.5 + 2.0 * sin2w
-        gA = -0.5
+        # electron weak couplings to the Z (PDF B.8/B.9); flavour-independent, effective values
         self.ge1 = gV + gA  # g_{e,1}
         self.gt1 = gV - gA  # \tilde g_{e,1}
 
@@ -339,32 +340,29 @@ class NeutrinoFlavourAnnihilation(NuNuInteraction):
         self.a_u = float(flavour_weight)
 
 
-class NeffMixing(NeffBathBase):
-    """QKE bath: the flavour DIAGONALS as ordinary marched species, the six off-diagonals derived
-    from the adiabatic closure.
+class NeffATAO(NeffBathBase):
+    """ATAO-(V,0) bath: the three eigen-occupations of H_eff as ordinary marched species.
 
-    Two layouts, both driven by the neutrino particles' dofs (2 per flavour):
+    Layout ``[e=0, nu_1=1, nu_2=2, nu_3=3, photon=4]`` at dofs=2 each, species i = the i-th
+    eigenvalue of H_eff in ASCENDING order (see experiments/neff/atao.py). Each species runs the
+    standard per-species entry point on its own outer draw; the matrix kernels evaluate the full
+    F = V diag(f) V^H at every leg and the observed species' rate is the projection onto its own
+    eigenvector.
 
-    * TWO-STATE ``[e=0, nu_e=1, nu_x=2, photon=3]`` with dofs 2/4 -- the same layout as the no-mixing
-      Run C. ``f_mu = f_tau`` is imposed, which is what makes the flavour source non-stiff and so
-      lets the committed exchange stay zero-sum.
-    * three separate diagonals ``[e=0, nu_e=1, nu_mu=2, nu_tau=3, photon=4]`` with dofs 2/2/2, which
-      makes NO mu-tau approximation.
-
-    Each marched species runs the standard per-species entry point on its own outer draw; the matrix
-    kernels evaluate the full flavour matrix (diagonals + closure off-diagonals) at the drawn legs
-    and return that species' collision term plus every pair's damping D_ab, from which the
-    oscillation source is built.
+    Nothing is overridden below `NeffBathBase`: the net term and the Patankar rate are scalars, so
+    the base step term, the pins and the exact EM-flux identity apply unchanged -- which is why
+    `em_coupling` and conditional marches, both refused by the V8 flavour-basis closure, need no
+    special case here.
     """
 
     def __init__(
         self,
         me=0.51099895,
         GF=1.1663787e-11,
-        sin2w=0.23871,
+        gV=-0.040,
+        gA=-0.506,
         *args,
-        processes="self",
-        osc_scale=1.0,
+        processes="all",
         m_W=mx.M_W,
         m_Z=mx.M_Z,
         dm2_21=mx.DM2_21,
@@ -372,339 +370,129 @@ class NeffMixing(NeffBathBase):
         sin2_th12=mx.SIN2_TH12,
         sin2_th13=mx.SIN2_TH13,
         sin2_th23=mx.SIN2_TH23,
-        psd_cap=1.0,
-        kernel_offdiag=True,
-        osc_implicit=0.0,
         **kwargs,
     ):
-        super().__init__(me, GF, sin2w, *args, **kwargs)
+        super().__init__(me, GF, gV, gA, *args, **kwargs)
         assert processes in ("self", "elastic", "all"), f"processes={processes} not supported"
-        assert not self.em_coupling, (
-            "mixing + nu->EM coupling is unsupported: the sink integrates each species' committed "
-            "fit change, which under mixing also carries the flavour exchange -- zero-sum across "
-            "the sector, but only to the fit residual, and that has never been measured"
-        )
-        # the flavour slot map, from the dofs: neutrinos are the particles between the electron and
-        # the photon, and each carries dofs/2 flavours (nu + nubar per flavour)
+        # the neutrinos are the particles between the electron and the photon
         nu_ips = list(range(1, len(self.particles) - 1))
-        n_slots = [int(self.particles[i].dofs) // 2 for i in nu_ips]
-        assert nu_ips and sum(n_slots) == len(mx.DIAG_COMPONENTS), (
-            f"NeffMixing needs {len(mx.DIAG_COMPONENTS)} flavour slots across bath indices "
-            f"{nu_ips} (2 dofs per flavour); got dofs "
-            f"{[int(self.particles[i].dofs) for i in nu_ips]}"
+        assert len(nu_ips) == atao.N_FLAVOURS, (
+            f"ATAO marches {atao.N_FLAVOURS} eigenstates, so bath indices {nu_ips} must be "
+            f"{atao.N_FLAVOURS} neutrino species"
         )
-        ips = [
-            ip for ip, n in zip(nu_ips, n_slots, strict=True) for _ in range(n)
-        ]  # per SLOT, with repeats
-        # the exchange's share of the per-species Patankar rate. 0 (default) leaves the flavour
-        # source fully EXPLICIT, which makes the committed exchange exactly zero-sum and the energy
-        # leak vanish by construction, at the price of a nonzero Picard radius; 1.0 puts the
-        # own-slope back in the rate, trading that for a residual leak linear in this value.
-        # `osc_picard_rho` is the meter that says which regime a run is in.
-        self.osc_implicit = float(osc_implicit)
-        assert 0.0 <= self.osc_implicit <= 1.0, f"osc_implicit={osc_implicit} outside [0, 1]"
         self.osc = mx.Couplings(
             GF,
             m_W=m_W,
             m_Z=m_Z,
             dm2_21=dm2_21,
             dm2_31=dm2_31,
-            osc_scale=osc_scale,
             sin2_th12=sin2_th12,
             sin2_th13=sin2_th13,
             sin2_th23=sin2_th23,
         )
-        self.closure = mx.AdiabaticClosure(
-            [self.particles[i] for i in ips],
-            ips,
-            electron=self.electron,
-            couplings=self.osc,
-            hubble=self.get_hubble,
-            psd_cap=psd_cap,
-            kernel_offdiag=kernel_offdiag,
-        )
-        # per-species oscillation source of the live iterate, in the species' fitted g units; the EM
-        # sink subtracts it (the flavour exchange moves zero NET neutrino energy, analytically)
-        self._osc_step = {}
-        # per-species (y, D) of the live iterate: the step term computes all nine dampings anyway, so
-        # the closure's Delta >> D margin is free telemetry (mixing_diagnostics) instead of a redraw
-        self._mixing_D = {}
-        # per-species live step term + the oscillation's share of the Patankar rate: only needed on
-        # the osc_implicit > 0 branch, where the committed flux has a `frac` term to undo
-        self._live_step = {}
-        self._osc_frac = {}
-        # per-species energy-moment flux of the oscillation source and of the committed collision
-        # term: their dof-weighted sum is the `osc_trace_E` meter
-        self._osc_flux = {}
-        self._coll_flux = {}
-        self._alarmed = set()
-        if processes == "self" and osc_scale:
-            LOGGER.warning(
-                "processes='self' makes the nu-nu kernels flavour-BLIND: the three diagonals stay "
-                "degenerate, dF == 0, and the closure and its source are inert. Use "
-                "processes='elastic' or 'all' to exercise the mixing."
-            )
-        kw = {
-            "particles": self.particles,
-            "closure": self.closure,
-            "me": me,
-            "GF": GF,
-            "sin2w": sin2w,
-        }
+        self.frame = atao.MatterFrame(self.electron, self.osc)
+        self.state = atao.ATAOState([self.particles[i] for i in nu_ips], self.frame)
+
+        kw = {"particles": self.particles, "state": self.state, **self.couplings}
         em = self.em_ip
         self.process_list = []
         self.process_list_by_particle = {i: [] for i in range(len(self.particles))}
-        for nu in self.closure.species_ips:  # every free nu leg samples the OBSERVED species' law
+        for i, nu in enumerate(nu_ips):  # every free nu leg samples the OBSERVED species' law
             procs = [
-                mx.MixingNuSelf(idxs_in=(nu, nu), idxs_out=(nu, nu), multiplicity=0.5, **kw),
-                mx.MixingNuPair(idxs_in=(nu, nu), idxs_out=(nu, nu), **kw),
+                atao.ATAONuSelf(
+                    idxs_in=(nu, nu), idxs_out=(nu, nu), multiplicity=0.5, species=i, **kw
+                ),
+                atao.ATAONuPair(idxs_in=(nu, nu), idxs_out=(nu, nu), species=i, **kw),
             ]
             if processes in ("elastic", "all"):
-                procs.append(mx.MixingNuElectron(idxs_in=(nu, em), idxs_out=(nu, em), **kw))
+                procs.append(
+                    atao.ATAONuElectron(idxs_in=(nu, em), idxs_out=(nu, em), species=i, **kw)
+                )
             if processes == "all":
-                procs.append(mx.MixingNuAnnihilation(idxs_in=(nu, nu), idxs_out=(em, em), **kw))
+                procs.append(
+                    atao.ATAONuAnnihilation(idxs_in=(nu, nu), idxs_out=(em, em), species=i, **kw)
+                )
             self.process_list += procs
             self.process_list_by_particle[nu] = procs
-        self._nu_ips = list(self.closure.species_ips)
+        self._nu_ips = nu_ips
+        self._prev_frame = None  # (logx, V) of the last diagnostics call: the frame-rate meter
+        self._alarmed = set()
         LOGGER.info(
-            f"Initialized mixing: {len(self.process_list)} processes on {len(self._nu_ips)} marched "
-            f"species carrying flavour slots {self.closure.slots}, osc_scale={osc_scale}, "
-            f"kernel_offdiag={kernel_offdiag}, osc_implicit={self.osc_implicit}"
+            f"Initialized ATAO: {len(self.process_list)} processes on {len(nu_ips)} eigenstates, "
+            f"angles {self.osc.angles}, dm2 ({dm2_21:.3g}, {dm2_31:.3g})"
         )
 
-    _CACHES = ("_osc_step", "_mixing_D", "_live_step", "_osc_frac", "_osc_flux", "_coll_flux")
-
-    @contextlib.contextmanager
-    def diagnostic_eval(self):
-        saved = {k: dict(getattr(self, k)) for k in self._CACHES}
-        with super().diagnostic_eval():
-            try:
-                yield
-            finally:
-                for k, v in saved.items():
-                    setattr(self, k, v)
-
-    # --- the per-diagonal step term ------------------------------------------------------------------
+    # --- telemetry: the two ratios ATAO rests on, measured on the solution --------------------------
 
     @torch.no_grad()
-    def _mixing_step_term(self, y1, nsamples, ip, accumulate, for_training=True):
-        """Bath.get_collision_step_term for a flavour diagonal: the same inner-MC draw and budget
-        split (Bath._draw_species), but the kappa integrand carries ALL NINE dampings (the closure
-        needs the off-diagonal D_ab at these nodes) and the deterministic oscillation source S_a is
-        added to the step."""
-        y1 = y1.reshape(-1, 1)
-        self.madnis.build(y1.device)
-        p = self.particles[ip]
-        E1 = p.get_energy(y1)
-        H = self.get_hubble().reshape(-1, 1)
-        denom = 2 * E1 * H
-        # deliverable row weight needs the step term's own 2*E1*H (see Bath.get_collision_step_term)
-        self.madnis.set_train_denom(self.process_list_by_particle[ip], denom)
-
-        # net (Ns, N) and kappa (Ns, 9, N) -- the kappa grid carries the flavour axis, hence its own
-        # divisor. Budget split and per-process reduction are the base Bath's (see _draw_species).
-        totals, per_proc, kappa_over_h, counts = self._draw_species(
-            ip,
-            y1,
-            nsamples,
-            accumulate,
-            ("integrand",),
-            lambda raw: raw / denom,
-            for_training=for_training,
-            with_kappa=True,
-            kappa_scale=lambda raw: raw / denom.unsqueeze(-1),
-        )
-        c_over_h, std = totals[0]
-
-        y = y1.squeeze(-1)
-        y2 = y**2
-        weight = tilt_weight(y2, E1.reshape(-1).clamp(min=self.tiny), p.g_power)
-        if for_training:
-            self._observe_allocation(ip, per_proc, counts, accumulate, y1, weight)
-        slots = self.closure.index_of(ip)
-        i = self.closure.species_index(ip)
-        D = kappa_over_h.clamp(min=0.0)  # (Ns, 9), all nine component dampings
-        self._mixing_D[ip] = (y.detach(), D)  # the closure's margin meter, for free
-        step = weight * c_over_h
-        # the species' own collision damping: the mean over its flavour slots, matching the mean the
-        # kernels take for the observed diagonal (mx.MixingCollisionTerm._observed)
-        D_coll = torch.stack([D[..., a] for a in slots], dim=-1).mean(dim=-1)
-        # The flavour source is EXPLICIT by default: kappa = D_coll is the only per-species scalar rate
-        # whose committed flux s_eff = live - kappa*dg keeps the exchange zero-sum. Legal on the merged
-        # two-state layout, NOT at three separate diagonals. osc_implicit > 0 trades that zero-sum for
-        # a zero Picard residual (see __init__). S is linear in the MC-estimated D but unbiased and
-        # |S| << |C| where dF is real, so it stays out of `std`.
-        source, slope = self.closure.osc_source_at(y, D)
-        osc = weight * source[..., i]
-        # clamped like the base term's: the scheme divides by 1 + coef*kappa, and a negative
-        # (growth) direction falls back to explicit-in-f. `slope` is not sign-constrained here.
-        kappa = (D_coll + self.osc_implicit * slope[..., i]).clamp(min=0.0)
-        self._osc_step[ip] = osc
-        if self.osc_implicit:
-            # s_eff = live - (D_coll + osc_implicit*slope)*dg, so the oscillation's share of the
-            # limiter is frac*(live - s_eff); adding it back leaves live_C - D_coll*dg, and
-            # subtracting S_live then gives the sink the energy the neutrino absorbed. Both
-            # corrections vanish at the Picard fixed point (dg -> 0), and so does the leak they carry.
-            self._live_step[ip] = step + osc
-            # a kappa clamped away to zero limits nothing, so none of it is the exchange's share
-            self._osc_frac[ip] = torch.where(
-                kappa > 0.0,
-                self.osc_implicit * slope[..., i] / kappa.clamp(min=self.tiny),
-                torch.zeros_like(kappa),
-            )
-        return CollisionStepTerm(
-            step_term=step + osc,
-            std=weight * std,
-            c_over_h=c_over_h,
-            kappa=kappa,
-        )
-
-    @torch.no_grad()
-    def get_collision_step_term(self, y1, nsamples, ip=0, accumulate=1, for_training=True):
-        if ip not in self.closure.species_ips:  # EM source / any non-mixing species
-            return super().get_collision_step_term(
-                y1, nsamples, ip=ip, accumulate=accumulate, for_training=for_training
-            )
-        term = self._mixing_step_term(y1, nsamples, ip, accumulate, for_training=for_training)
-        # LIVE-iterate energy moments of the two halves of the step term; their dof-weighted sum is
-        # the `osc_trace_E` meter, which is worth reading on runs that couple no sectors at all
-        self._osc_flux[ip] = self._live_flux(ip, y1, self._osc_step[ip])
-        self._coll_flux[ip] = self._live_flux(ip, y1, term.step_term - self._osc_step[ip])
-        return term
-
-    def _live_flux(self, ip, y, step):
-        # drho/dlogx of a live step term: flux_E = sum(E step/q)/sum(E g/q), times rho. q must match
-        # the TILTED outer measure the y were drawn from, else the ratio picks up a spurious E.
-        p = self.particles[ip]
+    def atao_diagnostics(self, y: torch.Tensor):
+        """Per-step meters, no MC draw: the two small parameters of NEFF_MIXING.md §3.2 plus the
+        flavour read-outs. `y` follows the ordinary particle broadcasting rule (the prepared batch
+        must be 1 or len(y)), like every other telemetry grid."""
         y = y.reshape(-1)
-        E = p.get_energy(y).reshape(-1)
-        q = p.outer_log_prob(y).reshape(-1).exp()
-        g = y**2 * p.get_f(y).reshape(-1)  # live y^2*f, NUMBER units (the IS integrand for rho)
-        step = p.to_number_units(y, step.reshape(-1))  # untilt to match g's units (no-op at p=1)
-        flux_E, _ = ratio_flux(E, step / q, g / q)
-        return flux_E * float(p.get_energy_density().mean())
-
-    @torch.no_grad()
-    def mixing_diagnostics(self, y, nsamples=0):
-        """Per-step meters: the adiabaticity margin, the PSD/Cauchy-Schwarz guard, the perturbativity
-        parameter h/Delta and the Delta >> D margin the closure rests on.
-
-        `nsamples > 0` re-draws the damping at `y` and needs the particles prepared at B == len(y);
-        the default reuses the live step term's own D (one Picard iterate old, on the MARCHING draw),
-        so `max_D_over_gap` is read on a different grid than every other meter, by design."""
-        y = y.reshape(-1)
-        kappa = None
-        if nsamples:  # optional shadow draw: the D/Delta margin needs a damping estimate
-            y1 = y.reshape(-1, 1)
-            ip = self.closure.species_ips[0]
-            with self.diagnostic_eval():
-                kap = 0.0
-                for proc in self.process_list_by_particle[ip]:
-                    # for_training=False: an off-solution shadow draw must not arm the madnis stash
-                    proc.collision_contribution(
-                        nsamples, y1=y1, breakdown=False, with_kappa=True, for_training=False
-                    )
-                    kap = kap + proc.results["integrand_kappa"]
-            denom = 2 * self.particles[ip].get_energy(y1) * self.get_hubble().reshape(-1, 1)
-            kappa = (kap / denom.unsqueeze(-1)).mean(dim=-1).clamp(min=0.0)
-        out = self.closure.diagnostics(y, kappa)
-        ip0 = self.closure.species_ips[0]
-        if kappa is None and ip0 in self._mixing_D:
-            y_D, D = self._mixing_D[ip0]
-            out["max_D_over_gap"] = self.closure.damping_margin(y_D, D)
-        if ip0 in self._mixing_D:
-            rho, rho_max = self._picard_radius(*self._mixing_D[ip0])
-            out["osc_picard_rho"], out["osc_picard_rho_max"] = rho, rho_max
-        if self._osc_flux:
-            out["osc_trace_E"] = self._trace_residual()
-        if self.osc.osc_scale:
-            # osc_scale=0 (the null) leaves H_eff diagonal with mu and tau degenerate (their matter
-            # potentials are identical), so the eigenvalue gap is zero by construction -- there is
-            # nothing to be adiabatic about.
-            self._alarm(
-                "gap_over_H", out["gap_over_H"] < 30.0, f"gap/H = {out['gap_over_H']:.3g} < 30"
+        lam, V = self.frame.frame(y)
+        # row 0's Hubble stands for the batch: these are scalar meters, not the physics path
+        hubble = float(self.get_hubble().reshape(-1)[0])
+        omega = (lam.unsqueeze(-1) - lam.unsqueeze(-2)).abs() / hubble  # omega_ij in dlnx units
+        gap = (lam[..., 1:] - lam[..., :-1]).abs().amin(dim=-1) / hubble
+        # both dropped terms of ATAO -- [U_m^H dU_m, rho_m] (FPV 3.5) and the off-diagonal rho_m
+        # (3.6) -- vanish IDENTICALLY on a degenerate state, for any frame whatsoever. So a slow
+        # frame only threatens the scheme once the three occupations have separated, which is what
+        # gates the alarm: at x0 (T ~ 50 MeV) omega/H < 1 for the top-y modes AND Gamma/omega ~ 1e3
+        # holds f_1 = f_2 = f_3, so the premise is not thin there, it is empty.
+        # PER PAIR, and NUMBER-WEIGHTED: a raw max of (f_max - f_min)/f_mean reads the pretrain
+        # noise in the exponential tail, where there are no neutrinos -- scan40's null arm, whose
+        # frame is the identity to machine precision, reported 2.9 on that meter (§12.14).
+        f = self.state.occupancies(y)
+        w = y**3
+        norm = (w * f.mean(dim=-1)).sum().clamp(min=self.tiny)
+        split = w[:, None, None] * (f.unsqueeze(-1) - f.unsqueeze(-2)).abs()  # (N, 3, 3)
+        off = 1.0 - torch.eye(atao.N_FLAVOURS, dtype=f.dtype, device=f.device)
+        # the share of the neutrino number carried by pair (i, j), over how many e-folds that pair
+        # takes to oscillate: small either because the pair is degenerate or because its frame is
+        # fast. Threshold provisional -- scan41 calibrates it against the measured imprint.
+        risk = (split / omega.clamp(min=self.tiny)).sum(dim=0) / norm * off
+        out = {
+            "gap_over_H": float(gap.min()),
+            "f_split": float((split.sum(dim=0) / norm * off).max()),
+            "atao_risk": float(risk.max()),
+        }
+        self._alarm(
+            "atao_risk",
+            out["atao_risk"] > 1e-2,
+            f"{out['atao_risk']:.2g} of the neutrino number sits on an eigenstate pair that needs "
+            f"more than an e-fold to oscillate (min gap/H = {out['gap_over_H']:.3g}, split "
+            f"{out['f_split']:.2g}): the averaged-oscillation premise is thin",
+        )
+        # |Omega_ij|/|omega_ij| -- the adiabaticity condition, by finite difference of the frame
+        # between telemetry calls. eigh fixes column signs only up to a flip, so align first.
+        logx = float(self.electron.logx)
+        prev = self._prev_frame
+        if prev is not None and prev[1].shape == V.shape and logx > prev[0]:
+            sign = (prev[1] * V).sum(dim=-2, keepdim=True).sign()
+            dV = (torch.where(sign == 0, V, sign * V) - prev[1]) / (logx - prev[0])
+            frame_rate = (V.mH @ dV).abs()
+            eye = torch.eye(atao.N_FLAVOURS, dtype=V.dtype, device=V.device)
+            out["frame_rate_over_gap"] = float(
+                (frame_rate / omega.clamp(min=self.tiny) * (1.0 - eye)).max()
             )
-            # h/Delta is what the pairwise attractor expands in, but a pair's error only counts in
-            # proportion to what it transfers: mu-tau sits far above the threshold forever and
-            # carries dF ~ 0, so the threshold goes on the dF-weighted meter. The raw max stays in
-            # the telemetry.
-            self._alarm(
-                "h_over_delta_weighted",
-                out["h_over_delta_weighted"] > 0.3,
-                f"dF-weighted |h/Delta| = {out['h_over_delta_weighted']:.3g} > 0.3: the pairwise "
-                "closure is no longer perturbative where it actually transfers; the trace is safe, "
-                "per-flavour spectra are not",
-            )
-            # the MEAN is on the nodes the fit is actually weighted by (they are drawn from its own
-            # outer measure), so it is the radius the residual experiences; the max is one node's
-            # worst case and runs ~2x higher, which would make the alarm fire on every transfer-band
-            # run. Both stay in the telemetry.
-            self._alarm(
-                "osc_picard_rho",
-                out.get("osc_picard_rho", 0.0) > 0.7,
-                f"Picard radius {out.get('osc_picard_rho', 0.0):.3g} > 0.7 (worst node "
-                f"{out.get('osc_picard_rho_max', 0.0):.3g}): the explicit flavour source is close to "
-                "non-contractive, so the controller will hold dt down to keep h*kappa small. "
-                f"model.mixing.osc_implicit (now {self.osc_implicit}) trades this for a residual "
-                "energy leak",
-            )
-            self._alarm(  # what psd_clamp's pairwise+Gershgorin bounds are trying to achieve
-                "min_eig_F",
-                out["min_eig_F"] < -1e-12 or out["max_eig_F"] > 1.0 + 1e-12,
-                f"F is not a density matrix: eig in [{out['min_eig_F']:.3g}, "
-                f"{out['max_eig_F']:.3g}], outside [0, 1]",
-            )
+        self._prev_frame = (logx, V)
+        # flavour read-outs: F_aa = sum_i |V_ai|^2 f_i, in comoving energy-density units. Basis
+        # artefacts once collisions die (FPV §4.4) -- the marched f_i are the physics.
+        # sort for the trapezoid only: y may be an unsorted draw, and under the B == len(y)
+        # broadcast rule its ROW order is what the occupancies were evaluated at
+        ys, order = y.sort()
+        fl = self.state.flavour_occupancies(y)[order]
+        rho = torch.trapezoid(ys[:, None] ** 3 * fl, ys, dim=0)
+        out.update({f"rho_nu_{a}": float(v) for a, v in zip(mx.FLAVOURS, rho, strict=True)})
+        # T(e->e) at y = 5, the FPV Fig. 5 curve: |U_e1|^2 = 0.677 while matter dominates (the
+        # e-like state IS an eigenstate then), sum_i |U_ei|^4 = 0.55 once the frame is the vacuum one
+        U = self.frame.vacuum_frame(dtype=V.dtype, device=V.device)
+        out["transfer_ee"] = float((V.square() @ U.square().mT)[(y - 5.0).abs().argmin(), 0, 0])
         return out
-
-    @torch.no_grad()
-    def _picard_radius(self, y, D):
-        """(mean, max) over nodes of the Picard contraction radius the explicit flavour source costs.
-
-        One Picard sweep is a Jacobi iteration on the reduced generator, `dg^(k+1) =
-        diag(h/(1 + h*kappa_i)) What dg^(k)`, so the h-free spectral radius rho(What/kappa) bounds it
-        rigorously. The MEAN is the radius the residual experiences (`y` are drawn from the fit's own
-        outer measure); the max is one node's worst case. `osc_implicit` moves the own-species rate
-        into kappa, leaving only the cross terms lagged.
-        """
-        if not self.osc.osc_scale:
-            return 0.0, 0.0
-        Hh = self.closure.h_eff_over_hubble(y)
-        W = mx.reduce_generator(mx.exact_generator(Hh, mx.damping_matrix(D)), self.closure.slots)
-        rate = W.diagonal(dim1=-2, dim2=-1)
-        kappa = (
-            torch.stack(
-                [
-                    torch.stack([D[..., a] for a in slots], dim=-1).mean(dim=-1)
-                    for slots in self.closure.slots
-                ],
-                dim=-1,
-            )
-            - self.osc_implicit * rate
-        )
-        # _mixing_step_term clamps this same rate at 0, where the step is explicit-in-f and the h-free
-        # radius is undefined; dividing by `tiny` there instead reports ~1/tiny and trips the alarm.
-        live = (kappa > 0).all(dim=-1)
-        if not bool(live.any()):
-            return math.inf, math.inf
-        M = W[live] / kappa[live].clamp(min=self.tiny).unsqueeze(-1)
-        if self.osc_implicit:  # the own-species rate is implicit: only the cross terms are lagged
-            M = M - torch.diag_embed(M.diagonal(dim1=-2, dim2=-1))
-        rho = torch.linalg.eigvals(M).abs().amax(dim=-1)
-        return float(rho.mean()), float(rho.max())
-
-    def _trace_residual(self):
-        """`osc_trace_E`: the dof-weighted energy-moment trace residual of the flavour exchange.
-
-        The exchange is zero-sum POINTWISE, but each species estimates its own share on its own outer
-        draw with its own MC damping, so the sector sum of the energy moments is not: zero-mean
-        noise, not a drain.
-        """
-        osc = _mean(sum(self._osc_flux.values()))
-        scale = _mean(sum(abs(f) for f in self._coll_flux.values()))
-        return osc / scale if scale else 0.0
 
     def _alarm(self, key, fired, message):
         # one warning per meter per run: these fire on a REGIME, so they would repeat every step
         if fired and key not in self._alarmed:
             self._alarmed.add(key)
-            LOGGER.warning(f"mixing closure: {message}")
+            LOGGER.warning(f"ATAO: {message}")

@@ -19,8 +19,8 @@ from beans import madnis
 from experiments.best.experiment import BestThermalizationExperiment
 from experiments.detbal.experiment import DetailedBalanceExperiment
 from experiments.neff.experiment import (
+    NeffATAOExperiment,
     NeffIIAExperiment,
-    NeffMixingExperiment,
     NeffNoMixingExperiment,
 )
 from experiments.phi4.experiment import Phi4SingleExperiment
@@ -31,7 +31,7 @@ EXPERIMENTS = {
     "phi4_1": Phi4SingleExperiment,
     "phi4_n": Phi4NExperiment,
     "neff": NeffNoMixingExperiment,
-    "neff_mixing": NeffMixingExperiment,
+    "neff_atao": NeffATAOExperiment,
     "neff_iia": NeffIIAExperiment,
     "best_2to2": BestThermalizationExperiment,
     "best_2to3": BestThermalizationExperiment,

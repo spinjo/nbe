@@ -66,7 +66,8 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, condition
     end_eps = 1e-9 * max(abs(logx_max), abs(logx0), 1.0)
     while logx < logx_max - end_eps:
         slot_t0 = time.monotonic()
-        dlogx = min(controller.next_dlogx(last), logx_max - logx)  # clip to the remaining interval
+        # clip to the ceiling in force here and to the remaining interval
+        dlogx = min(controller.next_dlogx(last), controller.ceiling(logx), logx_max - logx)
         shrink_used = resample_used = 0
         rejected = []  # telemetry_inj of every discarded attempt
         while True:

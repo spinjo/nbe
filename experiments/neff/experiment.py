@@ -22,7 +22,6 @@ from experiments.eval_utils import (
     xdependence_point,
 )
 from experiments.march_experiment import MarchingExperiment
-from experiments.neff import mixing as mx
 from experiments.neff.analytic import (
     T_EM_ASYMPTOTE,
     em_asymptote,
@@ -40,6 +39,7 @@ class NeffNoMixingExperiment(MarchingExperiment):
     _train_plotter = staticmethod(train_plotter)
     _eval_plotter = staticmethod(eval_plotter)
     SPECIES_LABELS = ("nu_e", "nu_x")  # self.particles order; names the paper npz's rho_nu columns
+    SPECIES_SPECS = ("neutrino", "neutrino_x")  # model.<name> spec per particle module
 
     def init_physics_pre(self):
         m = self.cfg.model
@@ -48,12 +48,15 @@ class NeffNoMixingExperiment(MarchingExperiment):
         # FD cross-check mode: retarget the module template to a trainable (T,mu) EquilibriumParticle
         # before init_particles instantiates it, dropping the LearnedParticle-only keys
         fd = bool(m.neutrino_fd)
-        # two trained neutrino species: nu_e (module 0, dofs=2, CC+NC) and nu_x (module 1, dofs=4, NC)
-        for mod, spec in (
-            (self.cfg.particles.modules[0], m.neutrino),
-            (self.cfg.particles.modules[1], m.neutrino_x),
-        ):
-            apply_species_spec(mod, spec)
+        # one module per marched species, each taking the physical keys of its SPECIES_SPECS entry:
+        # here nu_e (dofs=2, CC+NC) and nu_x (dofs=4, NC); three eigenstates under ATAO
+        mods = self.cfg.particles.modules
+        assert len(mods) == len(self.SPECIES_SPECS), (
+            f"{len(self.SPECIES_SPECS)} species specs {self.SPECIES_SPECS} but {len(mods)} "
+            "particle modules"
+        )
+        for mod, name in zip(mods, self.SPECIES_SPECS, strict=True):
+            apply_species_spec(mod, getattr(m, name))
             if fd:
                 gk = mod.generator_kwargs
                 with open_dict(mod):
@@ -391,9 +394,9 @@ class NeffNoMixingExperiment(MarchingExperiment):
             LOGGER.info(
                 "Per-species heating e/e0: "
                 + ", ".join(
-                    f"nu[{i}](dofs={int(dofs[i])})={ratios[i]:.5f}" for i in range(len(ratios))
+                    f"{self.SPECIES_LABELS[i]}(dofs={int(dofs[i])})={ratios[i]:.5f}"
+                    for i in range(len(ratios))
                 )
-                + "  (nu_e should exceed nu_x)"
             )
         if self._em_closure_on and self.em_closure:
             per_sp = ", ".join(f"ip{ip}={v[-1]:+.3e}" for ip, v in self.q_leak_by_ip.items() if v)
@@ -433,7 +436,8 @@ class NeffNoMixingExperiment(MarchingExperiment):
             em_only=bool(self.em_only),
             qed_order=int(m.background.qed_order),
             processes=str(m.processes),
-            sin2w=float(m.sin2w),
+            gV=float(m.gV),
+            gA=float(m.gA),
             me=float(m.me),
             mass0=float(m.electron.mass0),
             dofs_e=int(m.electron.dofs),
@@ -557,7 +561,7 @@ class NeffNoMixingExperiment(MarchingExperiment):
                 self._log_crossflavour_transfer(logx, y_s, q_s, per, nsamples)
                 c_over_h = f"{bd.net.abs().mean().item():.2e} +/- {bd.net_std.mean().item():.2e}"
             else:
-                # telemetry-only, so the per-iterate state NeffMixing caches here must not survive
+                # telemetry-only, so any per-iterate state the bath caches here must not survive
                 with self.bath.diagnostic_eval():
                     live = self.bath.get_collision_step_term(
                         y_s, nsamples, ip=nu_ip, for_training=False
@@ -688,41 +692,30 @@ class NeffNoMixingExperiment(MarchingExperiment):
         return dict(eval_T_ref_ratio=self.eval_T_ref_ratio)
 
 
-class NeffMixingExperiment(NeffNoMixingExperiment):
-    """`model.mixing=true`: the QKEs of Sec. 5.1 with the V6 adiabatic closure and the V8 two-state
-    reduction.
+class NeffATAOExperiment(NeffNoMixingExperiment):
+    """`neff_atao`: the QKEs of Sec. 5.1 in the ATAO-(V,0) scheme (NEFF_MIXING.md).
 
-    ``self.particles`` are the flavour DIAGONALS and nothing else -- ordinary marched species on the
-    standard path (own draw, own scalar Patankar rate, standard pretrain/pins/telemetry). The six
-    off-diagonals are never marched: they are derived from the quasi-static attractor inside the
-    bath, so this class only checks the species spec and adds the closure's meters.
+    ``self.particles`` are the three eigenstates of H_eff, ordinary marched species on the standard
+    path (own draw, own SCALAR Patankar rate, standard pretrain/pins/telemetry). Oscillations and
+    matter effects live entirely in the frame V(x, y) that the bath rebuilds from the live state,
+    so this class only fixes the species spec and adds the frame's meters.
 
-    The layout is the parent's own (nu_e dofs=2, nu_x dofs=4), where nu_x carries the mu and tau
-    flavour slots at f_mu = f_tau (V8 (B)). `NeffMixing` reads its slot map off the dofs and also
-    supports three separate diagonals at dofs 2/2/2, which the unit tests exercise directly; that
-    layout is not offered through the config, because it reinstates the energy leak V8 removes.
+    Labels are eigenstate indices, not flavours: species 0 is the lowest eigenvalue, which is the
+    e-like state while the matter potential dominates and nu_1 once the frame reaches vacuum.
     """
+
+    SPECIES_LABELS = ("nu_1", "nu_2", "nu_3")
+    SPECIES_SPECS = ("neutrino",) * 3  # one spec (dofs=2), three modules
 
     def init_physics_pre(self):
         m = self.cfg.model
-        assert not m.neutrino_fd, "mixing has no Fermi-Dirac cross-check mode"
-        assert not m.background.em_only, "mixing needs the neutrino sector"
-        specs = (m.neutrino, m.neutrino_x)
-        mods = self.cfg.particles.modules
-        assert len(mods) == len(specs), (
-            f"the two-state mixing march wants {len(specs)} particle modules (nu_e, nu_x); "
-            f"got {len(mods)}"
-        )
-        n_slots = sum(int(s.dofs) // 2 for s in specs)
-        assert n_slots == len(mx.DIAG_COMPONENTS), (
-            f"nu_e/nu_x dofs {[int(s.dofs) for s in specs]} carry {n_slots} flavour slots, not the "
-            f"{len(mx.DIAG_COMPONENTS)} the QKEs have (2 dofs per flavour)"
-        )
+        assert not m.neutrino_fd, "ATAO has no Fermi-Dirac cross-check mode"
+        assert not m.background.em_only, "ATAO needs the neutrino sector"
         super().init_physics_pre()
 
     def record_step_telemetry(self):
         y = self.val_grids[0].reshape(-1)
-        for key, val in self.bath.mixing_diagnostics(y).items():
+        for key, val in self.bath.atao_diagnostics(y).items():
             self.telemetry.rec(key, val)
 
 

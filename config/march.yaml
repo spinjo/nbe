@@ -10,6 +10,9 @@ evolution:
  step_control: pi         # pi (embedded-error adaptive; needs crank_nicolson or bdf2) | fixed
  dlogx_min: 0.02          # floor, and the reject-and-retry floor
  dlogx_max: 0.075         # ceiling
+ logx_tail: null          # from this logx on, the ceiling is dlogx_max_tail instead (null -> off).
+ dlogx_max_tail: null     # For a sector the error norm is blind to: neff's EM e+- tail loses
+                          # 2e-4 of N_eff at dlogx > 0.05 (NEFF_MIXING.md 12.17-18)
  shrink: 0.5              # shrink dlogx on a rejected step (pi only; inert under fixed)
  max_retries: 4           # reject-and-retry attempts per step
  max_holds: 5             # consecutive held (rolled-back) slots before the march stops gracefully

@@ -8,9 +8,20 @@ class StepController:
     dlogx = None
     dlogx_floor = None
     dlogx_max = math.inf
+    # optional second ceiling from logx_tail on: a sector whose error the control signal does not
+    # see (the neff EM tail) needs its own cap there; None -> off
+    logx_tail = None
+    dlogx_max_tail = None
 
     def next_dlogx(self, last_result=None):
         raise NotImplementedError
+
+    def ceiling(self, logx):
+        """The ceiling in force at logx: dlogx_max, or dlogx_max_tail past logx_tail. The march clips
+        the proposed step to it, leaving the control law's own state untouched."""
+        if self.logx_tail is not None and logx >= self.logx_tail:
+            return min(self.dlogx_max, self.dlogx_max_tail)
+        return self.dlogx_max
 
     def on_reject(self, *, shrink):
         return self._commit_dlogx(self.dlogx * shrink)

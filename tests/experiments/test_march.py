@@ -3,6 +3,7 @@ Fakes only -- no real stepper/collision machinery, per the standing no-heavy-e2e
 
 import pytest
 
+from beans.ode.controllers import StepController
 from beans.telemetry import Telemetry
 from experiments.march import committed_clock, log_step, run_march
 
@@ -82,7 +83,7 @@ class FakeStepper:
         return r
 
 
-class FakeFixedController:
+class FakeFixedController(StepController):  # the base supplies ceiling()
     def __init__(self, dlogx):
         self.dlogx = dlogx
         self.dlogx_floor = dlogx  # as FixedStep: on_reject is then a well-defined no-op
