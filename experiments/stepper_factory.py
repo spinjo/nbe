@@ -84,6 +84,22 @@ def _make_controller(ev, scheme):
     raise NotImplementedError(f"step_control {ev.step_control!r} not implemented")
 
 
+def _checked_picard(cfg):
+    """PicardConfig from cfg, refusing one no march can advance under.
+
+    By field name, so a knob added to PicardConfig is wired the moment config/march.yaml declares it,
+    and raises here if it does not. Listing them by hand silently drops the ones nobody remembered."""
+    picard = PicardConfig(**{f.name: cfg.picard[f.name] for f in fields(PicardConfig)})
+    if not picard.has_accept:
+        raise ValueError(
+            "picard has no reachable accept criterion, so no step can ever be committed and the "
+            "march would stop at logx_min having advanced nothing: arm at least one of "
+            "picard.fixed_iters, .inner_tol, .res_acc, .chi2_acc, .eta_plateau -- or set "
+            "picard.cap_commits=true to make the max_iters exit commit"
+        )
+    return picard
+
+
 def build_stepper(
     cfg, particles, bath, optimizer, scheme, *, condition0, telemetry, ip=None, condition_prior=None
 ):
@@ -122,10 +138,8 @@ def build_stepper(
         batchsize=cfg.training.batchsize,
         nsamples=c.nsamples,
         accumulate_nsamples=c.accumulate_nsamples,
-        # by field name, so a knob added to PicardConfig is wired the moment config/march.yaml
-        # declares it, and raises here if it does not. Listing them by hand silently drops the ones
-        # nobody remembered to add. `picard.pin_on_exit` is not a field -- it belongs to Pins.
-        picard=PicardConfig(**{f.name: cfg.picard[f.name] for f in fields(PicardConfig)}),
+        # `picard.pin_on_exit` is not a PicardConfig field -- it belongs to Pins.
+        picard=_checked_picard(cfg),
         error_norm=ErrorNorm(
             atol=en.atol,
             rtol=en.rtol,

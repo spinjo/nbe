@@ -6,7 +6,14 @@ import math
 import pytest
 import torch
 
-from beans.ode import BDF2, CrankNicolson, FixedStep, ImplicitEuler, ParameterTrajectory
+from beans.ode import (
+    BDF2,
+    CrankNicolson,
+    FixedStep,
+    ImplicitEuler,
+    ParameterTrajectory,
+    PicardConfig,
+)
 from beans.particle import G_MEASURE_POWERS
 
 from ...conftest import direct_particle
@@ -451,3 +458,45 @@ def test_reduced_chi2_worst_species_and_noisefree_residual():
         stepper.error_norm.atol + stepper.error_norm.rtol * 0.7
     )  # std == 0 for the noise-free species
     assert fres2 == pytest.approx((0.35 / sc_f) ** 2, rel=1e-9)
+
+
+def test_has_accept_sees_every_opt_in_exit():
+    # every exit in _exit_decision is opt-in, so disarming the last leaves a config that can run one
+    # step (it caps, unusable) but can never march: hscan1's plat_off arm held every slot, committed
+    # 0 steps and still exited 0 with a full npz holding the untouched initial value. build_stepper
+    # is what refuses it; the dataclass stays constructible so run_step can still be unit-tested.
+    assert not PicardConfig(chi2_acc=None, eta_plateau=None).has_accept
+    assert PicardConfig().has_accept  # the default arms chi2_acc and eta_plateau
+    for armed in (
+        dict(cap_commits=True),
+        dict(inner_tol=0.1),
+        dict(res_acc=0.1),
+        dict(fixed_iters=5),
+        dict(chi2_acc=1.2),
+        dict(eta_plateau=0.05),
+    ):
+        assert PicardConfig(**{"chi2_acc": None, "eta_plateau": None, **armed}).has_accept
+
+
+def test_solver_conditioning_is_recorded_per_species_not_only_folded():
+    """`dof` is folded to the MINIMUM over species, which on a coupled march reports the smallest
+    model and never the one whose conditioning is in question.
+
+    On `neff_runC` that fold pins the curve at the 2-parameter EM particle's dof = 1.0000 at every
+    iterate of every arm, while the 150-parameter ansatz -- the thing `rcond` and `diag_shift`
+    actually act on -- is invisible. The per-species record is what makes that ladder readable."""
+    torch.manual_seed(0)
+    particles = [ConstParticle(0.5), ConstParticle(1.5)]
+    stepper = make_stepper(particles, ConstBath(const=[2.0, -1.5]), batchsize=8)
+    for p in particles:
+        p.set_logx(0.0)
+        p.prepare(torch.zeros(1, 0).expand(8, -1))
+    stepper.run_step(0.0, 0.1)
+
+    per_species = stepper.tel._sspec["solver_dof"]
+    assert len(per_species) == len(particles)
+    assert all(v is not None for v in per_species)
+    # the folded curve is exactly the worst of them, so it carries no information the other way
+    solved = [v for v in stepper.tel._spic["dof"] if v is not None]  # the exit iterate has no solve
+    assert solved[-1] == pytest.approx(min(per_species))
+    assert len(stepper.tel._sspec["solver_rank"]) == len(particles)

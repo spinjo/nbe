@@ -260,3 +260,78 @@ def test_detailed_balance_kills_every_kernel_at_a_common_temperature(process):
     scale = max(float(k.abs().max()) for k in ks)
     assert float(re.abs().max()) < 1e-14 * scale
     assert float(im.abs().max()) < 1e-14 * scale
+
+
+# --- the real (delta_CP = 0) short circuit ---------------------------------------------------------
+
+
+def _real_state(batch, seed):
+    """A PSD real-symmetric F, i.e. what ATAO's V diag(f) V^T always is."""
+    gen = torch.Generator().manual_seed(seed)
+    q, _ = torch.linalg.qr(torch.randn(batch, 3, 3, generator=gen, dtype=torch.float64))
+    f = torch.rand(batch, 3, generator=gen, dtype=torch.float64)
+    return q @ torch.diag_embed(f) @ q.mT
+
+
+@pytest.mark.parametrize("process", ["electron", "annihilation", "self", "pair"])
+def test_a_none_imaginary_part_is_the_same_answer_as_an_explicit_zero_one(process):
+    """ATAO runs at delta_CP = 0, where F is real symmetric at every leg and every Im matrix in
+    eqs. (124)-(154) is IDENTICALLY zero. Passing None instead of a zero tensor must change the
+    answer by nothing at all -- it only stops the kernels from multiplying zeros, which is most of
+    the 3x3 algebra in the nu-nu processes."""
+    B = 9
+    F = [_real_state(B, seed=60 + k) for k in range(4)]
+    zero = [torch.zeros_like(F[0]) for _ in range(4)]
+    gen = torch.Generator().manual_seed(61)
+    f = torch.rand(B, 4, generator=gen, dtype=torch.float64)
+    pref = torch.rand(B, generator=gen, dtype=torch.float64) + 0.5
+    w = pref[..., None, None] * (1.0 + 0.1 * torch.arange(9, dtype=torch.float64).reshape(3, 3))
+    w = 0.5 * (w + w.mT)
+
+    def kernels(imag):
+        if process == "electron":
+            return mx.kernels_nu_electron(F[2], imag[2], f[:, 1], f[:, 3], w)
+        if process == "annihilation":
+            return mx.kernels_nu_annihilation(F[1], imag[1], f[:, 2], f[:, 3], w)
+        fn = mx.kernels_nu_self if process == "self" else mx.kernels_nu_pair
+        return fn(F[1], imag[1], F[2], imag[2], F[3], imag[3], pref)
+
+    fast = kernels([None] * 4)
+    want = kernels(zero)
+    assert all(k is None for k in fast[1::2])  # Im[K_G], Im[K_L] carried through as None
+    for got, ref in zip(fast[::2], want[::2], strict=True):
+        assert torch.allclose(got, ref, rtol=0, atol=1e-15 * float(ref.abs().max()))
+
+    re, im = mx.collision_re_im(*fast, F[0], None)
+    re_ref, _ = mx.collision_re_im(*want, F[0], zero[0])
+    assert im is None
+    assert torch.allclose(re, re_ref, rtol=0, atol=1e-15 * float(re_ref.abs().max()))
+
+    for got, ref in zip(
+        mx.collision_gain_loss_re(*fast, F[0], None),
+        mx.collision_gain_loss_re(*want, F[0], zero[0]),
+        strict=True,
+    ):
+        assert torch.allclose(got, ref, rtol=0, atol=1e-15 * float(ref.abs().max()))
+
+
+def test_the_arrowhead_reduction_is_a_similarity_that_fixes_the_matter_axis():
+    """`arrowhead_reduction` is what lets the frame skip `eigh` entirely: it must (i) be an exact
+    orthogonal similarity of the vacuum term, (ii) leave Pi_e = diag(1,0,0) alone, so the matter
+    potential still only moves the head, and (iii) come back with ASCENDING poles."""
+    for angles, dm in (
+        ({}, {}),
+        (dict(sin2_th12=0.0, sin2_th13=0.0, sin2_th23=0.0), {}),
+        ({}, dict(dm2_31=-2.49e-15)),
+    ):
+        vac = mx.vacuum_matrix(angles=angles or None, **dm, dtype=torch.float64)
+        R, head, z, s = mx.arrowhead_reduction(vac)
+        arrow = R.mT @ vac @ R
+        assert torch.allclose(R.mT @ R, torch.eye(3, dtype=torch.float64), atol=1e-15)
+        assert torch.allclose(R[0], torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64), atol=0)
+        assert torch.allclose(R[:, 0], torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64), atol=0)
+        scale = float(vac.abs().max())
+        assert abs(float(arrow[1, 2])) < 1e-15 * scale  # the mu-tau block is diagonal
+        assert float(s[0]) <= float(s[1])
+        assert abs(float(head) - float(arrow[0, 0])) == 0.0
+        assert torch.allclose(z, torch.stack([arrow[0, 1], arrow[0, 2]]), atol=0)

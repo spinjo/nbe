@@ -94,3 +94,21 @@ def test_tail_ceiling_clips_without_touching_the_control_state():
     assert c.ceiling(1.0) == 0.5 and c.ceiling(2.0) == 0.05
     assert min(c.next_dlogx(None), c.ceiling(3.0)) == 0.05 and c.dlogx == 0.4
     assert FixedStep(0.1).ceiling(3.0) == 0.1  # a fixed grid has no second ceiling
+
+
+def test_step_ceiling_lands_on_the_boundary_instead_of_crossing_it_uncapped():
+    # ceiling() reads the ceiling AT a point, so clipping to it alone lets a step that STARTS before
+    # logx_tail carry the loose pre-tail ceiling across: hscan1's base march committed 0.1233 from
+    # logx=-3.1175 against a 0.05 cap. step_ceiling stops on the boundary instead.
+    c = PIController(1.5, tol=1e-3, dlogx_floor=0.01, dlogx_max=1.5)
+    c.logx_tail, c.dlogx_max_tail = -3.0, 0.05
+    assert c.ceiling(-3.1175) == 1.5  # unchanged: the ceiling AT that point really is the loose one
+    assert c.step_ceiling(-3.1175) == pytest.approx(0.1175)  # ... but the STEP stops at -3.0
+    assert c.step_ceiling(-4.0) == pytest.approx(1.0)
+    # once inside the tail the two agree, and a step shorter than the tail cap may cross freely
+    assert c.step_ceiling(-3.0) == 0.05 and c.step_ceiling(-2.0) == 0.05
+    assert c.step_ceiling(-3.01) == pytest.approx(0.05)
+    # no tail cap configured -> step_ceiling is just the ceiling
+    d = PIController(0.4, tol=1e-3, dlogx_floor=0.01, dlogx_max=0.5)
+    assert d.step_ceiling(1.0) == 0.5
+    assert FixedStep(0.1).step_ceiling(3.0) == 0.1

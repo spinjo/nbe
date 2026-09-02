@@ -22,6 +22,7 @@ import torch
 
 from beans.bath import CollisionTerm
 from beans.kinematics import minkowski_inner
+from beans.linalg import arrowhead_eigh, matmul_small
 from experiments.neff import mixing as mx
 
 N_FLAVOURS = len(mx.FLAVOURS)
@@ -32,7 +33,17 @@ def rotated_diag(m, V):
 
     `.mH` rather than `.mT` throughout, so a complex V (delta_CP != 0) needs no rewrite.
     """
-    return (V.mH @ m @ V).diagonal(dim1=-2, dim2=-1)
+    return matmul_small(matmul_small(V.mH, m), V).diagonal(dim1=-2, dim2=-1)
+
+
+def project(m, v):
+    """(...,) v^H m v: ONE entry of `rotated_diag`, contracted against a single eigenvector.
+
+    Every collision term reads exactly one diagonal entry -- its own species' -- so rotating the
+    whole 3x3 twice and throwing two thirds away is pure waste. Contracting on the column also
+    broadcasts a (Ns, 1, 3) observed-leg frame against a (Ns, N, 3, 3) kernel for free.
+    """
+    return torch.einsum("...ab,...a,...b->...", m, v.conj(), v)
 
 
 # The batched symmetric solver allocates a WORKSPACE of ~8.5 KB per 3x3 fp64 matrix (measured on
@@ -64,9 +75,16 @@ def _pad_like(t, ref):
 class MatterFrame:
     """V(x, y) = the sorted eigenframe of H_eff(x, y).
 
-    H_eff is built and diagonalised in float64 unconditionally: at T ~ 5 MeV its spectrum spans
-    V_mat/omega_21 ~ 1e5-1e7, and eigenvector error is eps_mach*||H||/gap, i.e. 1e-9 in fp64 but
-    O(1) in fp32. The 3x3 cost is nil next to the collision MC.
+    The eigenproblem runs in float64 unconditionally: at T ~ 5 MeV the spectrum spans
+    V_mat/omega_21 ~ 1e5-1e7 (and ~1e9 in the tail at the march start), and eigenvector error is
+    eps_mach*||H||/gap -- fine in fp64, O(1) in fp32.
+
+    It is also never SOLVED as a general 3x3 problem. The matter term is rank one along Pi_e and
+    is the only y- and x-dependence there is, so `mx.arrowhead_reduction` collapses the whole
+    family onto one arrowhead whose head alone moves and `beans.linalg.arrowhead_eigh` closes it
+    elementwise (see `frame`). That is ~9x faster than the batched `eigh` it replaces AND more
+    accurate at the matter-dominated start; it also retires the per-matrix cuSOLVER workspace that
+    used to OOM a production leg.
 
     Unlike the V6/V8 closure this never divides by the Hubble rate -- eigenvectors are invariant
     under H_eff -> H_eff/(Hx) -- so nothing here reads a single row of a batched quantity, and
@@ -88,7 +106,8 @@ class MatterFrame:
     def _vacuum(self, a, device):
         key = (a, device)
         if self._vac_key != key:
-            self._vac = self.couplings.vacuum(a, dtype=torch.float64, device=device)
+            vac = self.couplings.vacuum(a, dtype=torch.float64, device=device)
+            self._vac = (vac, *mx.arrowhead_reduction(vac))
             self._vac_key = key
         return self._vac
 
@@ -106,7 +125,7 @@ class MatterFrame:
         )
         H = mx.h_eff(
             y64,
-            self._vacuum(a, y.device),
+            self._vacuum(a, y.device)[0],
             _pad_like(rho_ep, y64),
             rho_nu,
             self.couplings.c_w(a),
@@ -118,10 +137,28 @@ class MatterFrame:
     def frame(self, y: torch.Tensor):
         """(lam (..., 3), V (..., 3, 3)) at `y`, eigenvalues ASCENDING, cast back to y's dtype.
 
-        The column-sign ambiguity of eigh is irrelevant: only V e_i e_i^H V^H and |V_ai|^2 appear.
+        The column-sign ambiguity is irrelevant: only V e_i e_i^H V^H and |V_ai|^2 appear.
+
+        H_eff never has to be BUILT here. With the nu self-potential dropped its whole (x, y)
+        dependence is the single scalar sigma = 2 y^2 c_w (rho_e+P_e) multiplying Pi_e, so
+        `mx.arrowhead_reduction` turns the entire family into one arrowhead whose head alone
+        moves, and `arrowhead_eigh` diagonalises it elementwise -- no eigh, no per-matrix
+        workspace, and better conditioned than eigh at the matter-dominated start.
         """
-        lam, V = chunked_eigh(self.h_eff(y))
-        return lam.to(y.dtype), V.to(y.dtype)
+        if self.rho_nu_fn is not None:  # rho_nu is not proportional to Pi_e: no rank-one structure
+            lam, V = chunked_eigh(self.h_eff(y))
+            return lam.to(y.dtype), V.to(y.dtype)
+        e = self.electron
+        a = self._scale_factor()
+        _, R, head, z, s = self._vacuum(a, y.device)
+        y64 = y.double().clamp(min=e.tiny)
+        rho_ep = (e.get_energy_density() + e.get_pressure_density()).detach().double()
+        sigma = (2.0 * self.couplings.c_w(a)) * y64.square() * _pad_like(rho_ep, y64)
+        mu, W = arrowhead_eigh(head - sigma, z, s)
+        lam = mu / (2.0 * y64)[..., None]  # the arrowhead solves 2y*H_eff, whose order is H_eff's
+        # a fixed 3x3 against a batch: einsum keeps it a single GEMM, `R @ W` would
+        # broadcast R into a batched one and cost ~9x
+        return lam.to(y.dtype), torch.einsum("ij,...jk->...ik", R, W).to(y.dtype)
 
     def vacuum_frame(self, dtype=None, device=None):
         """(3, 3) the vacuum eigenframe, columns ASCENDING -- what an adiabatic eigenstate i ends on.
@@ -139,7 +176,7 @@ class MatterFrame:
         frame has relaxed to vacuum. Read-out only."""
         _, V = self.frame(y)
         U = self.vacuum_frame(dtype=y.dtype, device=y.device)
-        return V.square() @ U.square().mT
+        return torch.einsum("...ai,bi->...ab", V.square(), U.square())
 
 
 class ATAOState:
@@ -166,12 +203,14 @@ class ATAOState:
         return torch.stack([p.get_f(y) for p in self.particles], dim=-1)
 
     def frame_and_matrices(self, y: torch.Tensor):
-        """(V, R, I) at `y` -- one eigh, for the observed leg where the projection also needs V."""
+        """(V, R, I) at `y` -- one frame solve, for the observed leg where the projection wants V."""
         _, V = self.frame.frame(y)
         f = self.occupancies(y)
         # [HOOK, ATAO-1] the quasi-static coherence enters here: V (diag f + G1) V^H
-        R = V @ torch.diag_embed(f) @ V.mH
-        return V, R, torch.zeros_like(R)  # delta_CP = 0: V real, F real symmetric
+        R = matmul_small(V * f.unsqueeze(-2), V.mH)  # V diag(f) V^H, no diag(f) in between
+        # delta_CP = 0: V is real, so F is real symmetric and Im[F] is IDENTICALLY zero. None says
+        # so to the kernels, which then skip the Im half outright (see mx.tilde)
+        return V, R, None
 
     def matrices(self, y: torch.Tensor):
         """(R, I) the flavour matrix at `y`: the kernels' entry point at every leg."""
@@ -225,19 +264,23 @@ class ATAOCollisionTerm(CollisionTerm):
         p, det = self.sample_phase_space(nsamples, y1=y1, for_training=for_training)
         ys = self._leg_momenta(p)
         re_g, im_g, re_l, im_l = self.kernels(p, ys)
-        V1, R1, I1 = self.state.frame_and_matrices(ys[0])
-        i = self.species
-        re, _ = mx.collision_re_im(re_g, im_g, re_l, im_l, R1, I1)
-        self.results = {"integrand": self.multiplicity * rotated_diag(re, V1)[..., i] * det}
+        # The observed leg IS y1: `sample_phase_space` pins p1 to +z and broadcasts it over the
+        # inner draw, so its frame is Ns eigenproblems, not Ns*N, and broadcasts back against the
+        # kernels. (The masked-out samples, where p1 was zeroed, carry det = 0 either way.)
+        V1, R1, I1 = self.state.frame_and_matrices(y1.clamp(min=self.f_eval_floor))
+        v1 = V1[..., self.species]
+        # the gain and loss anticommutators ARE this eigenstate's rates, and their difference is
+        # the net term -- one evaluation serves both, whether or not the breakdown is asked for
+        gain, loss = mx.collision_gain_loss_re(re_g, im_g, re_l, im_l, R1, I1)
+        self.results = {"integrand": self.multiplicity * project(gain - loss, v1) * det}
         if with_kappa:
-            # kappa_i = Ghat_i + Lhat_i: ONE rotation of K_G + K_L. Affine in f_i because G is
+            # kappa_i = Ghat_i + Lhat_i: ONE projection of K_G + K_L. Affine in f_i because G is
             # diagonal in this basis, which is exactly the structure get_Lambda's Patankar rate has.
-            kappa = rotated_diag(re_g + re_l, V1)[..., i]
+            kappa = project(re_g + re_l, v1)
             self.results["integrand_kappa"] = self.multiplicity * kappa * det
-        if breakdown:  # the two anticommutator halves ARE this eigenstate's gain and loss rates
-            gain, loss = mx.collision_gain_loss_re(re_g, im_g, re_l, im_l, R1, I1)
-            self.results["integrand_pls"] = self.multiplicity * rotated_diag(gain, V1)[..., i] * det
-            self.results["integrand_mns"] = self.multiplicity * rotated_diag(loss, V1)[..., i] * det
+        if breakdown:
+            self.results["integrand_pls"] = self.multiplicity * project(gain, v1) * det
+            self.results["integrand_mns"] = self.multiplicity * project(loss, v1) * det
         if for_training and self.madnis is not None:  # same contract as the base term
             self.madnis.finish_stash(self.results["integrand"])
 

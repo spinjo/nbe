@@ -73,10 +73,10 @@ def madnis_pretrain(stepper, bath, cfg, *, logx0, condition0):
             "collision.madnis.training.enabled=true, and check the bath actually builds collision "
             "processes"
         )
-    saved_fractions = [t.train_fraction for t in trainers]
-    if pre.train_fraction is not None:
+    saved_train_nsamples = [t.train_nsamples for t in trainers]
+    if pre.train_nsamples is not None:
         for t in trainers:
-            t.train_fraction = pre.train_fraction
+            t.train_nsamples = int(pre.train_nsamples)
 
     ys_fixed = [stepper._draw_outer(p, 1).reshape(-1).detach() for p in stepper.particles]
     std_before = _madnis_collision_std(bath, stepper, ys_fixed, int(pre.nsamples))
@@ -119,8 +119,8 @@ def madnis_pretrain(stepper, bath, cfg, *, logx0, condition0):
                 LOGGER.info(f"  madnis pretrain plateaued after {used} iterations")
                 break
     finally:
-        for t, f in zip(trainers, saved_fractions, strict=True):
-            t.train_fraction = f
+        for t, n in zip(trainers, saved_train_nsamples, strict=True):
+            t.train_nsamples = n
 
     prepare(condition_ref)
     std_after = _madnis_collision_std(bath, stepper, ys_fixed, int(pre.nsamples))

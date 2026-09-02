@@ -15,7 +15,6 @@ import hydra
 import torch
 import torch.distributed as dist
 
-from beans import madnis
 from experiments.best.experiment import BestThermalizationExperiment
 from experiments.detbal.experiment import DetailedBalanceExperiment
 from experiments.neff.experiment import (
@@ -74,18 +73,4 @@ def main(cfg):
 
 
 if __name__ == "__main__":
-    # A CUDA madnis run leaves through beans.madnis's teardown guard (os._exit), which cannot read
-    # the status the interpreter was about to use.  Report it here -- re-raising first, so the
-    # traceback still prints -- rather than letting a crashed run exit 0.
-    # Reporting on every path is what arms it: an entry point that stays silent (pytest, a paper
-    # script) keeps the plain exit 134 rather than a hard exit that could mask its own failures.
-    try:
-        main()
-    except SystemExit as exc:  # hydra's sys.exit(1) for a failed job never reaches sys.excepthook
-        madnis.set_exit_status(exc.code)
-        raise
-    except BaseException:
-        madnis.set_exit_status(1)
-        raise
-    else:
-        madnis.set_exit_status(0)
+    main()

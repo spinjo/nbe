@@ -5,6 +5,7 @@ from hydra import compose, initialize_config_dir
 from hydra.core.global_hydra import GlobalHydra
 from hydra.errors import ConfigCompositionException
 from hydra.utils import instantiate
+from omegaconf import open_dict
 
 from beans.mlp import MLP
 
@@ -99,6 +100,7 @@ def test_march_npz_dir_off_by_default_in_every_neff_config():
         "neff_runC_fd",
         "neff_emonly",
         "neff_atao",
+        "neff_atao_fd",
         "neff_iia",
         "neff_iia_emonly",
         "neff_iia_rho",
@@ -120,6 +122,11 @@ def test_neutrino_fd_is_declared_in_every_neff_config():
         # the richer (T, mu) ansatz is the default arm; false is the one-parameter T-only form
         assert cfg.model.neutrino_fd_mu is True, name
     assert _compose("neff_runC_fd").model.neutrino_fd is True
+    # the ATAO twin: same ansatz, one per EIGENSTATE, and it must keep the mixing bath (scan42_c)
+    atao_fd = _compose("neff_atao_fd", overrides=["exp_type=neff_atao"])
+    assert atao_fd.model.neutrino_fd is True
+    assert atao_fd.bath._target_ == "experiments.neff.bath.NeffATAO"
+    assert len(atao_fd.particles.modules) == 3
 
 
 def test_neff_iia_config_wires_the_bsm_species_to_the_em_node():
@@ -262,3 +269,54 @@ def test_neff_atao_config_marches_three_eigenstates_on_the_default_scheme():
     assert cfg.evolution.integrator == runC.evolution.integrator
     for gone in ("osc_scale", "osc_implicit", "psd_cap", "kernel_offdiag"):
         assert gone not in cfg.model.mixing and gone not in cfg.bath, gone
+
+
+def test_build_stepper_refuses_a_picard_with_no_reachable_accept():
+    """config/march.yaml arms chi2_acc and eta_plateau; disarming both is reachable from the CLI and
+    was not an error before -- the march simply held every slot and saved the untouched initial state
+    with exit code 0 (hscan1's plat_off arm, 2 x 74 min of GPU for a garbage npz)."""
+    from experiments.stepper_factory import _checked_picard
+
+    cfg = _compose("neff_runC")
+    assert _checked_picard(cfg).has_accept  # the shipped defaults are fine
+    cfg.picard.chi2_acc = None
+    cfg.picard.eta_plateau = None
+    with pytest.raises(ValueError, match="no reachable accept criterion"):
+        _checked_picard(cfg)
+    cfg.picard.cap_commits = True  # the max-iters exit now commits, so the march can advance
+    assert _checked_picard(cfg).has_accept
+
+
+@pytest.mark.parametrize("shift", [None, 1e-9])
+def test_electron_particle_solver_diag_shift_reaches_both_targets(shift):
+    """`electron_particle.solver_diag_shift` has to construct under BOTH classes the node resolves
+    to, because `experiments/neff/experiment.py` rewrites its `_target_` at runtime.
+
+    The hscan dry run cannot catch this: it composes the config and checks the key is declared, so a
+    key the constructor rejects passes the check and then dies in every array task. Putting the knob
+    on `AbstractParticle` rather than on `EMParticle` is what makes it target-independent."""
+    over = [] if shift is None else [f"electron_particle.solver_diag_shift={shift}"]
+    cfg = _compose("neff_runC", ["model.background.qed_order=3", *over])
+    m = cfg.model
+    want = 1e-12 if shift is None else shift
+
+    plain = instantiate(cfg.electron_particle, _convert_="all")
+    assert plain.solver_diag_shift == want
+
+    e = cfg.electron_particle.copy()
+    with open_dict(e):  # what init_physics does to the node before instantiate
+        e._target_ = "experiments.neff.particle.EMParticle"
+        e.learn_temperature = True
+        e.is_boson, e.mass, e.mass0, e.dofs = (
+            False,
+            m.electron.mass,
+            m.electron.mass0,
+            m.electron.dofs,
+        )
+        e.photon_dofs = m.photon.dofs
+        e.qed_order = m.background.qed_order
+        e.qed_num_quad_2d = m.background.qed_num_quad_2d
+    em = instantiate(e, _convert_="all")
+    assert em.solver_diag_shift == want
+    # one parameter, so this knob can only rescale the step by 1/(1+ds) -- see HSCAN_PRECISION R23
+    assert sum(p.numel() for p in em.parameters()) == 1

@@ -175,3 +175,36 @@ def test_zero_mixing_angles_leave_the_frame_at_the_identity():
     for rho in (0.0, 1e-3, 1e6):
         lam, V = _frame(rho, **NULL_ANGLES).frame(y)
         assert torch.equal(V, torch.eye(3).expand_as(V))
+
+
+def test_the_closed_form_frame_reproduces_eigh_over_the_whole_matter_sweep():
+    """The frame no longer builds or diagonalises H_eff: it solves the arrowhead the rank-one
+    matter term collapses onto. That is an EXACT rewrite, so it has to agree with `eigh` on
+    `h_eff` everywhere -- and it stays accurate where eigh's own dynamic range bites, out in the
+    y-tail at the march start where ||H||/gap reaches ~1e9. Compared projector by projector,
+    since column signs are conventional."""
+    f = _frame(1.53)  # rho_e + P_e at T ~ 50 MeV, in the comoving units MatterFrame reads
+    for logx in (-4.605, -3.0, -2.0, 0.0, 2.0):
+        f.electron.logx = logx
+        y = torch.logspace(-3.0, 2.0, 41, dtype=torch.float64)
+        lam, V = f.frame(y)
+        ref_lam, ref_V = torch.linalg.eigh(f.h_eff(y))
+        scale = f.h_eff(y).abs().amax(dim=(-2, -1))
+        assert float(((lam - ref_lam) / scale[..., None]).abs().max()) < 1e-13
+        P = V.mT.unsqueeze(-1) * V.mT.unsqueeze(-2)
+        Q = ref_V.mT.unsqueeze(-1) * ref_V.mT.unsqueeze(-2)
+        assert float((P - Q).abs().max()) < 1e-9
+
+
+def test_a_neutrino_self_potential_falls_back_on_the_general_solver():
+    """rho_nu is not proportional to Pi_e, so it breaks the rank-one structure the arrowhead rests
+    on. The hook must therefore route back through eigh rather than silently ignoring it."""
+    y = torch.linspace(0.5, 10.0, 5, dtype=torch.float64)
+    rho_nu = torch.diag(torch.tensor([0.3, -0.2, 0.05], dtype=torch.float64))
+    f = MatterFrame(_Electron(1e-3, 0.0), mx.Couplings(GF), rho_nu_fn=lambda: rho_nu)
+    lam, V = f.frame(y)
+    ref_lam, _ = torch.linalg.eigh(f.h_eff(y))
+    assert torch.allclose(lam, ref_lam, rtol=1e-12)
+    # ... and the potential is actually felt: dropping it moves the spectrum
+    plain, _ = MatterFrame(_Electron(1e-3, 0.0), mx.Couplings(GF)).frame(y)
+    assert float((plain - lam).abs().max()) > 0.0

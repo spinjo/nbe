@@ -1,5 +1,7 @@
 import torch
 
+from beans.linalg import matmul_small
+
 _CONST_CACHE = {}
 
 
@@ -12,11 +14,11 @@ def _get_eye3(device, dtype):
     return t
 
 
-def _get_minkowski(device, dtype):
-    key = ("g", device, dtype)
+def _get_minkowski_diag(device, dtype):
+    key = ("g_diag", device, dtype)
     t = _CONST_CACHE.get(key)
     if t is None:
-        t = torch.diag(torch.tensor([1, -1, -1, -1], device=device, dtype=dtype))
+        t = torch.tensor([1, -1, -1, -1], device=device, dtype=dtype)
         _CONST_CACHE[key] = t
     return t
 
@@ -77,7 +79,7 @@ def trafo_to_z_axis(p1, p2, tiny=None):
     tiny = torch.finfo(p1.dtype).tiny ** 0.2 if tiny is None else tiny
     boost = restframe_boost(p1 + p2, tiny=tiny)
 
-    p1_3 = torch.einsum("...ij,...j->...i", boost, p1)[..., 1:]
+    p1_3 = matmul_small(boost, p1.unsqueeze(-1)).squeeze(-1)[..., 1:]
     kx, ky, kz = p1_3.unbind(dim=-1)
     k = p1_3.norm(dim=-1).clamp(min=tiny)
     kT = (kx**2 + ky**2).sqrt().clamp(min=tiny)
@@ -99,9 +101,9 @@ def trafo_to_z_axis(p1, p2, tiny=None):
         dim=-2,
     )
 
-    trafo = torch.einsum("...ij,...jk->...ik", rotation, boost)
+    trafo = matmul_small(rotation, boost)
 
-    g = _get_minkowski(p1.device, p1.dtype)
-    trafo_inv = g @ trafo.transpose(-1, -2) @ g
+    g = _get_minkowski_diag(p1.device, p1.dtype)
+    trafo_inv = trafo.transpose(-1, -2) * g.unsqueeze(-1) * g  # g @ . @ g, g diagonal
 
     return trafo, trafo_inv

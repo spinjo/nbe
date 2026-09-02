@@ -78,8 +78,7 @@ def test_madspace_agreement(mass_zero, N=1000):
     r1, r2 = torch.rand((N, 2)).unbind(dim=-1)
     mass_zero = torch.zeros(N)
     inputs = [r1, r2, e_cm, mass_zero, mass_zero]
-    p_madevent = mapping.map_forward(inputs)[0]
-    p_madevent = torch.stack(p_madevent, dim=-2)
+    p_madevent = torch.stack(mapping.map_forward(inputs)[:-1], dim=-2)
 
     # check that madevent7 frame agrees with our transformation
     p_raw_prime = torch.einsum("...ij,...kj->...ki", trafo, praw)

@@ -60,6 +60,9 @@ model:
 
 electron_particle:
  num_quad: 32               # EM source-moment quadrature (separate from the collision MC)
+ solver_diag_shift: 1e-12   # THIS particle's natgrad damping, overriding
+                            # training.natgrad.solver.diag_shift: its fit is noise-free, so the
+                            # shift tuned for the noisy neutrino MLPs would only blur it
 
 bath:
  _target_: experiments.neff.bath.NeffNoMixing

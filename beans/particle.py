@@ -107,6 +107,7 @@ class AbstractParticle(Module):
         mass0: float = 1.0,
         chem_pot: float = 0.0,
         g_measure: str = "number",
+        solver_diag_shift: float | None = None,
     ):
         super().__init__()
         self._mass = mass
@@ -121,6 +122,13 @@ class AbstractParticle(Module):
         # True on species the pin channel constrains to the target's (n, <E>); a species whose fit
         # target IS a moment stays False, pinning would be circular
         self.supports_pins = False
+
+        # None -> use training.natgrad.solver.diag_shift. A species whose fit is far better (or far
+        # worse) conditioned than the rest can override it; NaturalGradientOptimizer._damp_for reads
+        # it off the particle. It lives here rather than on the subclass that needs it because the
+        # config node's `_target_` is rewritten per experiment, so a subclass-only kwarg is accepted
+        # or rejected depending on which experiment composed the node.
+        self.solver_diag_shift = None if solver_diag_shift is None else float(solver_diag_shift)
 
         finfo = torch.finfo(torch.get_default_dtype())
         self.eps = finfo.eps

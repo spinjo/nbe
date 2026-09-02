@@ -104,7 +104,7 @@ def test_the_flavour_matrix_is_frame_independent_only_when_the_eigenstates_agree
     _degenerate(diag)
     R, imag = bath.state.matrices(y)
     f = bath.state.occupancies(y)
-    assert float(imag.abs().max()) == 0.0  # delta_CP = 0
+    assert imag is None  # delta_CP = 0: Im[F] is IDENTICALLY zero, and the kernels are told so
     assert torch.allclose(R, torch.diag_embed(f), atol=1e-14)  # F = f*1 in every frame
     _heat(diag[0], 0.5)
     R, _ = bath.state.matrices(y)

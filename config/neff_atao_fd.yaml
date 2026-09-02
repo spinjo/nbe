@@ -1,0 +1,15 @@
+# FD-neutrino cross-check WITH mixing: marches the three eigenstates of H_eff as TRAINABLE (T, mu)
+# EquilibriumParticles instead of LearnedParticles; otherwise identical to neff_atao. The ansatz is
+# per EIGENSTATE (what this scheme marches), not per flavour -- the frame keeps mixing the three
+# collapsed spectra, so the flavour spectra it predicts are a PMNS combination of three Fermi-Diracs.
+# (this arm) - (neff_atao) is the FD-ansatz error with oscillations on; without them it is +2.7e-5
+# (scan42 C-B). Pairs with neff_atao for paper/neff_evolution.pdf page 2, see scan42_c.sh.
+#   venv/bin/python run.py --config-name=neff_atao_fd
+defaults:
+ - neff_atao
+ - _self_
+
+exp_name: neff_atao_fd
+
+model:
+ neutrino_fd: true

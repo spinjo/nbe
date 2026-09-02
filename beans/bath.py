@@ -14,6 +14,7 @@ from beans.kinematics import (
     spherical_to_cartesian,
     trafo_to_z_axis,
 )
+from beans.linalg import matmul_small
 from beans.madnis import MadnisFlows, MadnisSampler
 from beans.particle import tilt_weight
 
@@ -472,7 +473,7 @@ class CollisionTerm:
         # boost back to lab frame
         p1_bcast = p1.expand_as(p_rest_sum)
         _, trafo_inv = trafo_to_z_axis(p1_bcast, p_rest_sum)
-        p_final = p[..., 2:, :] @ trafo_inv.transpose(-1, -2)
+        p_final = matmul_small(p[..., 2:, :], trafo_inv.transpose(-1, -2))
         p_lab = torch.cat([torch.stack([p1_bcast, *p_rest], dim=-2), p_final], dim=-2)
         p_lab.masked_fill_(~(det_out >= self.tiny).unsqueeze(-1).unsqueeze(-1), 0.0)
 

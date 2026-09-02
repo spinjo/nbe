@@ -33,6 +33,9 @@ class EMParticle(EquilibriumParticle):
         **kwargs,
     ):
         kwargs.setdefault("learn_temperature", True)
+        # the EM fit is solved to the noise-free tolerance each Picard iterate, so the configured
+        # diag_shift (tuned for the noisy neutrino MLPs) must not damp it -- see optimizer._damp_for
+        kwargs.setdefault("solver_diag_shift", 1e-12)
         super().__init__(*args, **kwargs)
         # the experiment's ConditionPrior, so every amortized axis is read through it rather than
         # re-derived from raw widths/bounds (BSMEMParticle below uses the "mass" and "r" axes)
@@ -46,9 +49,6 @@ class EMParticle(EquilibriumParticle):
             with torch.no_grad():
                 self.net.output_layer.weight.zero_()
                 self.net.output_layer.bias.zero_()
-        # the EM fit is solved to the noise-free tolerance each Picard iterate, so the configured
-        # diag_shift (tuned for the noisy neutrino MLPs) must not damp it -- see optimizer._direction
-        self.solver_diag_shift = 1e-12
         assert not self.is_boson, "EMParticle wraps the (fermionic) electron"
         assert self.learn_temperature and not self.learn_chemical_potential, (
             "EMParticle marches the single log(T_EM/T0) parameter"

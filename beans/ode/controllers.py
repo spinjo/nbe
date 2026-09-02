@@ -23,6 +23,20 @@ class StepController:
             return min(self.dlogx_max, self.dlogx_max_tail)
         return self.dlogx_max
 
+    def step_ceiling(self, logx):
+        """The largest step allowed FROM logx -- what the march must clip to.
+
+        `ceiling` reads the ceiling AT a point, so clipping to `ceiling(logx)` alone lets a step that
+        starts just before logx_tail cross the boundary carrying the loose pre-tail ceiling: hscan1's
+        base march committed dlogx=0.1233 from logx=-3.1175 against a 0.05 tail cap, in exactly the
+        sector the cap exists for. Landing on the boundary instead costs one shortened step and makes
+        the ceiling change a grid point rather than a leak."""
+        ceil = self.ceiling(logx)
+        if self.logx_tail is not None and logx < self.logx_tail:
+            # cross only if the step already respects the tighter ceiling; otherwise stop at it
+            ceil = min(ceil, max(self.logx_tail - logx, min(ceil, self.dlogx_max_tail)))
+        return ceil
+
     def on_reject(self, *, shrink):
         return self._commit_dlogx(self.dlogx * shrink)
 

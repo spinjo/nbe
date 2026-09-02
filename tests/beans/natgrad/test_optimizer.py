@@ -271,3 +271,28 @@ def test_per_particle_diag_shift_override(make_const_case):
     torch.testing.assert_close(d_over, d_ref)
     assert not torch.allclose(d_over, d_damped)
     assert solver.diag_shift == heavy  # restored for the next particle's factorize
+
+
+def test_per_particle_diag_shift_survives_a_relinearize(make_const_case):
+    """`relinearize` re-factorizes, so it has to re-apply the override the way `_direction` does.
+
+    It did not. Nothing broke, because the only particle that declares a `solver_diag_shift` today
+    is the EM node and it sets `supports_pins = False`, so the pin solve never relinearizes it --
+    but the moment a PINNED particle declares one, its first Newton iteration would run in its own
+    damping and every later one in the configured damping instead."""
+    case = make_const_case(seed=3)
+    heavy = 0.8
+    case["particle"].solver_diag_shift = 0.0
+    opt = NaturalGradientOptimizer(
+        [case["particle"]], solver=AssembledSVDSolver(diag_shift=heavy), lr=1.0, step_control="none"
+    )
+    weights = torch.ones_like(case["y"].reshape(-1))
+    solver = opt.relinearize(0, case["condition"], case["y"], weights)
+
+    rhs = torch.ones_like(solver.rhs)
+    got = solver.apply_pinv(rhs)
+    solver.refilter(0.0)  # what the particle asked for, applied by hand
+    torch.testing.assert_close(got, solver.apply_pinv(rhs))
+    assert (
+        opt.solver.diag_shift == 0.0
+    )  # refilter above wrote it; _damp_for restores, refilter does not

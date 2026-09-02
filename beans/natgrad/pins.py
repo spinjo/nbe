@@ -9,6 +9,7 @@ from dataclasses import dataclass, fields
 import torch
 
 from ..distributed import broadcast_list
+from ..logger import LOGGER
 from .solvers import filtered_inverse, robust_eigh
 
 
@@ -24,6 +25,7 @@ class PinDiag:
     length: float = 0.0  # largest Fisher-Rao move length taken
     iters: float = 0.0
     skipped: float = 0.0  # float, not bool: it rides the one broadcast with everything else
+    res: float = 0.0  # max|r| the solve exited on, in the same units as `tol`
 
     def flatten(self):
         return [getattr(self, f.name) for f in fields(self)]
@@ -152,6 +154,7 @@ class Pins:
         self.on_exit = on_exit  # also solve on the accepted TERMINAL iterate (state/flux agree)
         self.diag = [PinDiag() for _ in particles]  # this Picard iteration
         self.total = [PinDiag() for _ in particles]  # summed over the step's iterations
+        self._unpinned_hits = 0
         self._channels, self._targets = [], []
 
     # --- per-step bookkeeping -----------------------------------------------------------------
@@ -170,12 +173,40 @@ class Pins:
         k = len(fields(PinDiag))
         flat = broadcast_list([v for d in self.diag for v in d.flatten()], self._device)
         self.diag = [PinDiag(*flat[i * k : (i + 1) * k]) for i in range(len(self.diag))]
+        self._warn_unpinned()
         if accumulate:
             for tot, d in zip(self.total, self.diag, strict=True):
                 tot.solve_mot_n += d.solve_mot_n
                 tot.solve_mot_E += d.solve_mot_E
                 tot.pin_n += d.pin_n
                 tot.pin_E += d.pin_E
+                # worst over the step's iterations, not summed: these describe how hard the hardest
+                # solve had to work and where it landed. They MUST live on `total` -- the step's
+                # exit iteration does not pin, so it runs `clear()` and `self.diag` is all zeros by
+                # the time `record` reads it
+                tot.length = max(tot.length, d.length)
+                tot.iters = max(tot.iters, d.iters)
+                tot.res = max(tot.res, d.res)
+                tot.skipped = max(tot.skipped, d.skipped)
+
+    def _warn_unpinned(self):
+        """Warn once per 200 hits when a solve refused its move and left the moments where they were.
+
+        The GN step is `neutralize`d, so it moves the pinned moments by construction-zero and this
+        solve is the ONLY thing that carries (n, <E>) to the target. Giving up therefore does not
+        degrade gracefully to "unpinned": it freezes the moments while the shape keeps evolving.
+        Loosening `tol` is the same failure without the flag -- the loop exits SATISFIED at a bad
+        residual -- so that one is only visible in the `pin_res` telemetry."""
+        bad = [j for j, d in enumerate(self.diag) if d.skipped]
+        if not bad:
+            return
+        self._unpinned_hits += 1
+        if self._unpinned_hits == 1 or self._unpinned_hits % 200 == 0:
+            d = self.diag[bad[0]]
+            LOGGER.warning(
+                f"[event] pin refused species={bad[0]} max|r|={d.res:.2e} vs tol={self.tol:.1e}"
+                f" hit={self._unpinned_hits} -- the moments are frozen, not unpinned"
+            )
 
     def record(self, tel, n_old, e_old):
         """This step's pin telemetry: per-species solve/pin motion, their abundance-weighted joint
@@ -190,8 +221,11 @@ class Pins:
                         sum(sh) or self.eps
                     )
                     tel.rec(f"joint_{key}_{c}", joint)
-        tel.rec("pin_len", self.diag[0].length)
-        tel.rec("pin_iters", self.diag[0].iters)
+        # worst over species AND over the step's Picard iterations. Reading `self.diag` here instead
+        # reports identically zero: the exit iteration never pins, so it has already `clear()`ed it
+        for key in ("len", "iters", "res", "skipped"):
+            attr = "length" if key == "len" else key
+            tel.rec(f"pin_{key}", max((getattr(d, attr) for d in self.total), default=0.0))
 
     # --- rows, targets, residual --------------------------------------------------------------
 
@@ -372,6 +406,7 @@ class Pins:
                 r, n, e, worst = r_try, n_try, e_try, new
                 d.length = max(d.length, length * scale)
                 d.iters = it + 1.0
+            d.res = worst
             if base_n:
                 d.pin_n = (n - gn_n) / base_n
             if base_E:

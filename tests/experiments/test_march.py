@@ -467,3 +467,42 @@ def test_committed_clock_held_slot_uses_the_prior_position():
 
 def test_committed_clock_committed_slot_uses_the_new_position():
     assert committed_clock(5.0, 2.0, held_slot=False) == pytest.approx(5.0)
+
+
+def test_no_step_crosses_logx_tail_carrying_the_loose_ceiling():
+    """The march clips to step_ceiling, so the tail cap cannot be leaked at its own boundary.
+
+    Before the fix the clip was ceiling(logx) -- the ceiling AT the step's start -- so a step
+    beginning just before logx_tail crossed into the capped sector at the loose pre-tail ceiling.
+    hscan1's neff base march committed dlogx=0.1233 from logx=-3.1175 against a 0.05 cap, in exactly
+    the e+- entropy sector the cap exists for."""
+    ctrl = FakeFixedController(0.5)
+    ctrl.dlogx_max, ctrl.logx_tail, ctrl.dlogx_max_tail = 0.5, 0.6, 0.05
+    stepper = FakeStepper([_rec(True, "healthy") for _ in range(40)])
+    trajectory = FakeTrajectory()
+    steps = []
+    orig = stepper.run_step
+
+    def spy(logx, logx_new, **kw):
+        steps.append((logx, logx_new))
+        return orig(logx, logx_new, **kw)
+
+    stepper.run_step = spy
+    march = run_march(
+        stepper,
+        ctrl,
+        trajectory,
+        _ev(),
+        logx0=0.0,
+        logx_max=1.0,
+        condition0=None,
+        telemetry=stepper.telemetry,
+    )
+    for _ in march:  # run_march yields one commit per slot
+        pass
+    assert steps, "the march took no step"
+    # the boundary is a grid point: some step ends exactly on it, and none straddles it
+    assert any(hi == pytest.approx(0.6) for _, hi in steps)
+    assert not any(lo < 0.6 - 1e-12 < hi - 1e-12 for lo, hi in steps)
+    # ... and every step inside the tail respects the tighter cap
+    assert all(hi - lo <= 0.05 + 1e-12 for lo, hi in steps if lo >= 0.6 - 1e-12)

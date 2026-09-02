@@ -13,6 +13,8 @@ import math
 
 import torch
 
+from beans.linalg import matmul_small
+
 
 def _tiny_like(t):
     # clamp floor at the TENSOR's own dtype: a float64 tiny rounds to exactly 0 in float32, which
@@ -123,17 +125,29 @@ def from_matrices(real: torch.Tensor, imag: torch.Tensor):
 
 
 def tilde(real: torch.Tensor, imag: torch.Tensor):
-    """Fermionic tilded matrices (eq. 113, lower sign): Rt = 1 - R, It = -I."""
+    """Fermionic tilded matrices (eq. 113, lower sign): Rt = 1 - R, It = -I.
+
+    An imaginary part given as None means IDENTICALLY zero -- the delta_CP = 0 state, where U,
+    H_eff and hence F are all real -- and every kernel below carries that None through instead of
+    running the Im half against zeros. That is where the bulk of the matrix algebra sits: it
+    turns the nu-nu kernels from 16 3x3 products into 4 and the anticommutator pair from 8 into 4,
+    at no cost to the general path, which is entered by passing a real Im tensor as before.
+    """
     eye = torch.eye(3, dtype=real.dtype, device=real.device).expand_as(real)
-    return eye - real, -imag
+    return eye - real, None if imag is None else -imag
+
+
+def _scaled(w, m):
+    """w * m, propagating an identically-zero (None) matrix."""
+    return None if m is None else w * m
 
 
 def commutator(A: torch.Tensor, B: torch.Tensor):
-    return A @ B - B @ A
+    return matmul_small(A, B) - matmul_small(B, A)
 
 
 def anticommutator(A: torch.Tensor, B: torch.Tensor):
-    return A @ B + B @ A
+    return matmul_small(A, B) + matmul_small(B, A)
 
 
 # --- effective Hamiltonian (eqs. 100-102) --------------------------------------------------------
@@ -186,6 +200,43 @@ def h_eff(y, vac, rho_e_plus_p_e, rho_nu, c_w, c_z, y_min=None):
     if matter.ndim:
         matter = matter.reshape(*matter.shape, 1, 1)
     return inv_2p * vac - yy * (matter * pi_e + c_z * rho_nu)
+
+
+def arrowhead_reduction(vac: torch.Tensor):
+    """(R, head, z, s): 2y*H_eff = vac - sigma*Pi_e written as an ARROWHEAD in a fixed frame.
+
+    Pi_e = diag(1, 0, 0) is rank one, and the whole y- and x-dependence of H_eff sits in the single
+    scalar `sigma = 2 y^2 (c_w (rho_e+P_e) + ...)`. So one Jacobi rotation in the (mu, tau) plane --
+    which commutes with Pi_e, hence leaves the matter term untouched -- diagonalises the mu-tau
+    block of `vac` once and for all and turns the entire family into
+
+        R^T (2y H_eff) R = [[head - sigma, z1, z2], [z1, s1, 0], [z2, 0, s2]] ,   s1 <= s2
+
+    with R, head, z, s constant over the batch. `beans.linalg.arrowhead_eigh` then solves it in
+    closed form: no `eigh`, no per-matrix workspace, and better conditioned (see that module).
+
+    Only valid while the matter matrix is proportional to Pi_e, i.e. with the nu self-potential
+    dropped -- `MatterFrame` keeps the general solver for the other case.
+    """
+    b11, b12, b22 = vac[1, 1], vac[1, 2], vac[2, 2]
+    # the |theta| <= pi/4 branch of the Jacobi angle, so an already-diagonal block (the null-mixing
+    # arm) leaves R at exactly the identity rather than at a signed permutation
+    flat = b12 == 0
+    tau = (b22 - b11) / torch.where(flat, torch.ones_like(b12), 2.0 * b12)
+    sgn = torch.where(tau < 0, -torch.ones_like(tau), torch.ones_like(tau))
+    t = torch.where(flat, torch.zeros_like(tau), sgn / (tau.abs() + (1.0 + tau * tau).sqrt()))
+    c = 1.0 / (1.0 + t * t).sqrt()
+    sn = t * c
+    R = torch.eye(3, dtype=vac.dtype, device=vac.device).clone()
+    R[1, 1], R[1, 2], R[2, 1], R[2, 2] = c, sn, -sn, c
+    arrow = R.mT @ vac @ R
+    s = torch.stack([arrow[1, 1], arrow[2, 2]])
+    z = torch.stack([arrow[0, 1], arrow[0, 2]])
+    swap = s[0] > s[1]  # the poles must ascend for the secular interlacing to hold
+    kept = vac.new_tensor([0, 1, 2], dtype=torch.long)
+    order = torch.where(swap, vac.new_tensor([0, 2, 1], dtype=torch.long), kept)
+    z, s = torch.where(swap, z.flip(0), z), torch.where(swap, s.flip(0), s)
+    return R[:, order], arrow[0, 0], z, s
 
 
 def h_eff_gap(H: torch.Tensor):
@@ -257,28 +308,31 @@ def _trace_map(Y):
 def kernels_nu_electron(R3, I3, f2, f4, w):
     """Merged nu_alpha e^pm elastic (5.1.1 + 5.1.2), eqs. 124/125 with the summed W of eq. 123+130."""
     R3t, I3t = tilde(R3, I3)
-    gain = ((1.0 - f2) * f4)[..., None, None]
-    loss = (f2 * (1.0 - f4))[..., None, None]
-    return gain * w * R3, gain * w * I3, loss * w * R3t, loss * w * I3t
+    gain = ((1.0 - f2) * f4)[..., None, None] * w
+    loss = (f2 * (1.0 - f4))[..., None, None] * w
+    return gain * R3, _scaled(gain, I3), loss * R3t, _scaled(loss, I3t)
 
 
 def kernels_nu_annihilation(R2, I2, f3, f4, w):
     """nu nubar -> e^- e^+ (5.1.3), eqs. 139/140; the leg-2 transpose is folded via R^T = R,
     I^T = -I, so the printed Itilde entries appear with an explicit minus."""
     R2t, I2t = tilde(R2, I2)
-    gain = (f3 * f4)[..., None, None]
-    loss = ((1.0 - f3) * (1.0 - f4))[..., None, None]
-    return gain * w * R2t, -gain * w * I2t, loss * w * R2, -loss * w * I2
+    gain = (f3 * f4)[..., None, None] * w
+    loss = ((1.0 - f3) * (1.0 - f4))[..., None, None] * w
+    return gain * R2t, _scaled(-gain, I2t), loss * R2, _scaled(-loss, I2)
 
 
 def _self_kernel(R2s, I2s, R3s, I3s, R4s, I4s, pref):
     # 8 G_F^2 s^2 (F3 T[F2 F4] + F4 T[F2 F3]) split by eqs. 146/147. The "s" slots carry the tilde
     # pattern: gain = (F2t, F3, F4), loss = (F2, F3t, F4t).
+    p = pref[..., None, None]
+    if I2s is None:  # real state: a_im and b_im vanish, and with them the whole Im half
+        a_re, b_re = _trace_map(matmul_small(R2s, R4s)), _trace_map(matmul_small(R2s, R3s))
+        return p * (matmul_small(R3s, a_re) + matmul_small(R4s, b_re)), None
     a_re = _trace_map(R2s @ R4s - I2s @ I4s)
     a_im = _trace_map(I2s @ R4s + R2s @ I4s)
     b_re = _trace_map(R2s @ R3s - I2s @ I3s)
     b_im = _trace_map(I2s @ R3s + R2s @ I3s)
-    p = pref[..., None, None]
     re = p * (R3s @ a_re + R4s @ b_re - I3s @ a_im - I4s @ b_im)
     im = p * (I3s @ a_re + I4s @ b_re + R3s @ a_im + R4s @ b_im)
     return re, im
@@ -297,11 +351,14 @@ def kernels_nu_self(R2, I2, R3, I3, R4, I4, pref):
 def _pair_kernel(R2s, I2s, R3s, I3s, R4s, I4s, pref):
     # 8 G_F^2 u^2 (T[F2^T F4^T] F3 + T[F3 F4^T] F2^T) split by eqs. 153/154; legs 2 and 4 are the
     # antineutrinos, whose transposes are folded via R^T = R, I^T = -I.
+    p = pref[..., None, None]
+    if I2s is None:  # real state: a_im and b_im vanish, and with them the whole Im half
+        a_re, b_re = _trace_map(matmul_small(R2s, R4s)), _trace_map(matmul_small(R3s, R4s))
+        return p * (matmul_small(a_re, R3s) + matmul_small(b_re, R2s)), None
     a_re = _trace_map(R2s @ R4s - I2s @ I4s)
     a_im = -_trace_map(R2s @ I4s + I2s @ R4s)
     b_re = _trace_map(R3s @ R4s + I3s @ I4s)
     b_im = _trace_map(I3s @ R4s - R3s @ I4s)
-    p = pref[..., None, None]
     re = p * (a_re @ R3s - a_im @ I3s + b_re @ R2s + b_im @ I2s)
     im = p * (a_re @ I3s + a_im @ R3s - b_re @ I2s + b_im @ R2s)
     return re, im
@@ -323,6 +380,8 @@ def collision_gain_loss_re(re_kg, im_kg, re_kl, im_kl, R1, I1):
     scalar gain/loss, but the two anticommutator halves ARE the gain and loss rates of the observed
     diagonal, so the eval page can show a real split instead of a zeroed loss channel."""
     R1t, I1t = tilde(R1, I1)
+    if im_kg is None:  # real state: nothing to subtract
+        return 0.5 * anticommutator(re_kg, R1t), 0.5 * anticommutator(re_kl, R1)
     gain = 0.5 * (anticommutator(re_kg, R1t) - anticommutator(im_kg, I1t))
     loss = 0.5 * (anticommutator(re_kl, R1) - anticommutator(im_kl, I1))
     return gain, loss
@@ -331,6 +390,8 @@ def collision_gain_loss_re(re_kg, im_kg, re_kl, im_kl, R1, I1):
 def collision_re_im(re_kg, im_kg, re_kl, im_kl, R1, I1):
     """Re/Im of the collision integrand (eqs. 116/117), without 1/(2E1) and S^(p)."""
     R1t, I1t = tilde(R1, I1)
+    if im_kg is None:  # real state: the three zero terms drop and Im[C] vanishes identically
+        return 0.5 * (anticommutator(re_kg, R1t) - anticommutator(re_kl, R1)), None
     re = 0.5 * (
         anticommutator(re_kg, R1t)
         - anticommutator(im_kg, I1t)

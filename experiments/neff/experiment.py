@@ -381,8 +381,8 @@ class NeffNoMixingExperiment(MarchingExperiment):
             value, label = self.neff_expected()
             expected = "3.0 exactly" if value == 3.0 else (label or "no closed-form target")
             LOGGER.info(
-                f"Final: N_eff={self.march_neff[-1]:.6f} (expected {expected}); "
-                f"T_EM/T0={self.march_T_EM_ratio[-1]:.7f} "
+                f"Final: N_eff={self.march_neff[-1]:.9f} (expected {expected}); "
+                f"T_EM/T0={self.march_T_EM_ratio[-1]:.9f} "
                 f"(expected {self.T_EM_asymptote:.7f})" + self._ref_deviation(self.march_neff[-1])
             )
         if self.march_e_species and self.e_start_species:
@@ -709,8 +709,10 @@ class NeffATAOExperiment(NeffNoMixingExperiment):
 
     def init_physics_pre(self):
         m = self.cfg.model
-        assert not m.neutrino_fd, "ATAO has no Fermi-Dirac cross-check mode"
         assert not m.background.em_only, "ATAO needs the neutrino sector"
+        # neutrino_fd collapses each EIGENSTATE to a trainable (T, mu) Fermi-Dirac -- the ansatz arm
+        # of THIS scheme, not of the flavour basis. ATAOState reads the species through get_f alone,
+        # so nothing else changes; the frame keeps mixing the three collapsed spectra.
         super().init_physics_pre()
 
     def record_step_telemetry(self):

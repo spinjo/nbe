@@ -23,6 +23,7 @@ from experiments.neff.atao import (
     ATAONuElectron,
     ATAONuPair,
     ATAONuSelf,
+    project,
     rotated_diag,
 )
 from experiments.neff.bath import (
@@ -324,3 +325,42 @@ def test_kappa_is_the_derivative_of_the_rate_it_damps():
     jac = torch.autograd.functional.jacobian(rate, f1)  # (B, 3, B, 3)
     own = torch.stack([torch.stack([jac[b, i, b, i] for i in range(3)]) for b in range(B)])
     assert torch.allclose(-own, kappa, rtol=1e-10)
+
+
+# --- the two contractions the projection rests on ------------------------------------------------
+
+
+def test_project_is_the_one_diagonal_entry_the_term_actually_reads():
+    """Each term reads exactly its own species' entry of V^H m V, so it contracts on that column
+    instead of rotating the whole 3x3 twice."""
+    V = _random_frames(6, seed=9)
+    m = torch.randn(6, 3, 3, dtype=torch.float64)
+    want = rotated_diag(m, V)
+    for i in range(3):
+        got = project(m, V[..., i])
+        assert torch.allclose(got, want[..., i], rtol=1e-12)
+
+
+def test_project_broadcasts_the_observed_legs_frame_over_the_inner_draw():
+    """The observed leg's frame is one row per outer point; the kernels carry the full inner grid.
+    The contraction has to broadcast the two, which is what makes the (Ns, 1) frame legal."""
+    V = _random_frames(6, seed=10).unsqueeze(1)  # (Ns, 1, 3, 3)
+    m = torch.randn(6, 5, 3, 3, dtype=torch.float64)
+    got = project(m, V[..., 1])
+    want = rotated_diag(m, V.expand(6, 5, 3, 3))[..., 1]
+    assert got.shape == (6, 5)
+    assert torch.allclose(got, want, rtol=1e-12)
+
+
+def test_the_observed_leg_momentum_is_exactly_the_outer_draw(mixed_bath):
+    """`collision_contribution` evaluates the observed leg's frame at y1 rather than at the inner
+    grid's leg-1 momenta. That is only legal because `sample_phase_space` pins p1 to +z and
+    broadcasts it: every accepted sample of a row carries that row's y1 exactly."""
+    bath, _, y1 = mixed_bath
+    for proc in bath.process_list_by_particle[1]:
+        torch.manual_seed(23)
+        p, det = proc.sample_phase_space(64, y1=y1, for_training=False)
+        ys0 = proc._leg_momenta(p)[0]
+        live = det.abs() > 0.0
+        assert bool(live.any())
+        assert float((ys0 - y1)[live].abs().max()) == 0.0

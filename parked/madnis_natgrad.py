@@ -43,7 +43,7 @@ from beans.natgrad.solvers import (
 _TINY = torch.finfo(torch.float64).tiny
 
 # natgrad's cost is quadratic-ish in the batch (a gram solve on n_train x n_train) on top of one
-# vmapped backward sweep PER ROW, so it cannot follow gd up the train_fraction ladder
+# vmapped backward sweep PER ROW, so it cannot follow gd up the train_nsamples ladder
 _NATGRAD_MAX_TRAIN = 4096
 
 # no 'naive' here: it factorizes Np x Np ~ 10^4 x 10^4 for the flow -- an OOM footgun

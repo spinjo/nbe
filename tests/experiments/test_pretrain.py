@@ -177,7 +177,7 @@ def _madnis_cfg(**pretrain):
         iterations=3,
         batchsize=4,
         nsamples=8,
-        train_fraction=0.5,
+        train_nsamples=2,
         plateau_patience=50,
         plateau_tol=0.02,
         warn_ratio=0.9,
@@ -207,8 +207,8 @@ def test_madnis_pretrain_trains_and_records_curves():
     assert out["iterations"] == 3
     assert len(stepper.tel.get_aux("madnis_pretrain_loss_pre")) == 3
     assert len(out["std_ratio"]) == 1
-    # the pretrain's train_fraction override is restored for the march that follows
-    assert bath.process_list[0].madnis.trainer.train_fraction == TRAIN_CFG["train_fraction"]
+    # the pretrain's train_nsamples override is restored for the march that follows
+    assert bath.process_list[0].madnis.trainer.train_nsamples == TRAIN_CFG["train_nsamples"]
 
 
 def test_madnis_pretrain_is_a_noop_when_disabled():

@@ -12,6 +12,7 @@ from beans.kinematics import (
     spherical_to_cartesian,
     trafo_to_z_axis,
 )
+from beans.linalg import matmul_small
 
 
 class SingleParticleBath(CollisionTerm):
@@ -58,7 +59,7 @@ class SingleParticleBath(CollisionTerm):
 
         # boost back to lab frame
         _, trafo_inv = trafo_to_z_axis(p1, p2)
-        p_lab = torch.einsum("...ij,...kj->...ki", trafo_inv, p)
+        p_lab = matmul_small(p, trafo_inv.transpose(-1, -2))
         p_lab[..., 0, :] = p1  # overwrite initial states because madspace assumes mass=0
         p_lab[..., 1, :] = p2
         # underflowed rows carry no weight; zero them before get_Lambda reads them

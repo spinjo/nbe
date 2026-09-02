@@ -89,6 +89,22 @@ class PicardConfig:
                 f"picard.fixed_iters={self.fixed_iters} exceeds max_iters={self.max_iters}"
             )
 
+    @property
+    def has_accept(self):
+        """Whether ANY exit in _exit_decision can accept. Every one of them is opt-in, so disarming
+        the last leaves a config that can run a single step (it caps, and is not usable) but can
+        never MARCH: every slot is held and the march stops at logx_min having committed nothing --
+        with exit code 0, a warning, and a full npz holding the untouched initial value. hscan1's
+        plat_off arm burned 2 x 74 min discovering that, so build_stepper refuses it."""
+        return (
+            self.fixed_iters is not None
+            or self.inner_tol is not None
+            or self.res_acc is not None
+            or self.chi2_acc is not None
+            or self.eta_plateau is not None
+            or self.cap_commits
+        )
+
 
 @dataclass
 class ErrorNorm:
@@ -387,6 +403,17 @@ class ODEStepper:
                 worst = max(worst, math.sqrt(float((w * dg * dg).sum()) / den))
         return worst
 
+    @staticmethod
+    def _rec_solver_species(tel, info):
+        """Per-species solver conditioning, off the same `info` the folded curves come from.
+
+        The step's LAST SOLVED iterate wins: the exit iterate carries an empty `info`, and
+        `rec_species` overwrites rather than appending, so recording it unguarded would null every
+        step. The folded `rec_iter` curves keep their own per-iterate history either way."""
+        for key in ("dof", "rank", "n_truncated"):
+            if info.get(key) is not None:
+                tel.rec_species(f"solver_{key}", info[key])
+
     def _record_iteration_diagnostics(self, info, redchi2, fres, sval, madnis_diag):
         # this iteration's fit/conditioning (axis D), optimizer diagnostics folded worst-species
         tel = self.tel
@@ -398,12 +425,22 @@ class ODEStepper:
         tel.rec_iter("fres", fres)
         tel.rec_iter("sval", sval)
         tel.rec_iter("step_scale", fold("step_scale", _mean))
-        smax, smin = fold("sigma_max", max), fold("sigma_min", min)
-        tel.rec_iter("cond", (smax / smin) if (smax and smin and smin > 0) else None)
+        # per species, then folded: sigma_max and sigma_min belong to ONE spectrum, and a ratio taken
+        # across two species is not a condition number of anything
+        conds = [
+            (a / b)
+            for a, b in zip(info.get("sigma_max") or [], info.get("sigma_min") or [], strict=False)
+            if a and b and b > 0
+        ]
+        tel.rec_iter("cond", max(conds) if conds else None)
         tel.rec_iter("rank_kept", fold("rank", lambda v: int(min(v))))
         tel.rec_iter("rank_trunc", fold("n_truncated", lambda v: int(max(v))))
-        # damped dof: unlike rank_kept it responds to diag_shift, which is what suppresses the tail
+        # damped dof: unlike rank_kept it responds to diag_shift, which is what suppresses the tail.
+        # Folded to the MINIMUM, so on a coupled march it reports the 2-parameter EM particle and the
+        # 150-parameter ansatz -- the one whose conditioning is in question -- never appears. Keep
+        # the fold for the curve, but record the per-species values too or the knob is unreadable.
         tel.rec_iter("dof", fold("dof", lambda v: float(min(v))))
+        self._rec_solver_species(tel, info)
         tel.rec_iter("tr_norm", fold("metric_norm_sq", lambda v: math.sqrt(float(sum(v)))))
         tel.rec_iter("tr_scale", fold("cap_scale", lambda v: float(min(v))))
         tel.rec_iter("tr_capped", fold("cap_active", lambda v: float(any(v))))

@@ -24,7 +24,7 @@ MADNIS_CFG = OmegaConf.create(
         training=dict(
             enabled=False,
             lr=1e-3,
-            train_fraction=0.01,
+            train_nsamples=1,
             init_seed=None,
         ),
     )

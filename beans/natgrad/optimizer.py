@@ -103,6 +103,21 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         wr = r if weights is None else weights * r
         return 0.5 * (wr * r).sum()
 
+    def _damp_for(self, i):
+        """Re-damp the fresh factorization at THIS particle's own shift, if it declares one.
+
+        Must follow EVERY factorize, not just the shape step's: a pin solve that relinearizes would
+        otherwise silently drop the override and finish its Newton iterations in the configured
+        damping instead. `_inv` is deliberately left at the particle's value while `diag_shift` is
+        restored -- whatever binds against this factorization next (the pin channel) has to see the
+        metric the direction was solved in, while the NEXT particle's factorize must not inherit it.
+        """
+        ds = getattr(self._particles[i], "solver_diag_shift", None)
+        ds_cfg = self.solver.diag_shift
+        if ds is not None and ds != ds_cfg:
+            self.solver.refilter(ds)
+            self.solver.diag_shift = ds_cfg
+
     def _build_op(self, i, condition, y):
         particle = self._particles[i]
         args = (condition, y, *particle.natgrad_constants(condition))
@@ -122,14 +137,8 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         cached one, so the returned step is exactly free of the pinned moments."""
         extra = dict.fromkeys(self._STEP_CONTROL_KEYS)
         self.solver.factorize(op, r, weights=weights, chunk_size=self.chunk_size)
-        # particle.solver_diag_shift overrides the configured damping for this particle only
-        ds_cfg = self.solver.diag_shift
-        ds = getattr(self._particles[i], "solver_diag_shift", None)
-        if ds is not None and ds != ds_cfg:
-            self.solver.refilter(ds)
+        self._damp_for(i)
         delta_flat = self.solver.apply_pinv(self.solver.rhs)
-        if ds is not None and ds != ds_cfg:
-            self.solver.diag_shift = ds_cfg
         if pins is not None:
             delta_flat = pins.bind(self.solver).neutralize(delta_flat)
 
@@ -163,6 +172,7 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
             weights=weights,
             chunk_size=self.chunk_size,
         )
+        self._damp_for(i)
         return self.solver
 
     @torch.no_grad()

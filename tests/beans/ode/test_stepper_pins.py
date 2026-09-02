@@ -6,6 +6,7 @@ import torch
 
 from beans.mlp import MLP
 from beans.natgrad import GramEighSolver
+from beans.telemetry import Telemetry
 
 from ...conftest import direct_particle
 from .conftest import (
@@ -336,3 +337,131 @@ def test_rejected_exit_does_not_run_the_pin_channel():
     res = s.run_step(0.0, 0.1)
     assert res["flag"] == "stall" and not res["converged"]
     assert s.pins.diag[1].pin_n == 0.0 and s.pins.diag[1].solve_mot_n == 0.0
+
+
+def test_a_loose_pin_tol_leaves_the_moments_off_target_at_that_tol():
+    """`pin_tol` is the achieved moment accuracy, and `pin_res` is where it landed.
+
+    `neutralize` makes the GN step move the pinned moments by construction-zero, so this solve is
+    the only thing carrying (n, <E>) to the target: a loose `tol` exits SATISFIED at a bad residual
+    and freezes the moments there, and the error compounds over a march. Nothing reported the
+    achieved residual before, so the whole regime was invisible from a run's output."""
+    Ns = 64
+    y = torch.linspace(0.05, 6.0, Ns)
+    p, rs = eta_particle(Ns=Ns, is_boson=False)
+    q = p.outer_log_prob(y).reshape(-1).exp().detach()
+    target = 1.3 * p.fit_quantity(rs, y).reshape(-1).detach()
+    s = make_stepper(p, ConstBath(const=0.0), pins=dict(number=True, energy=False, tol=1e-3))
+    run_pin_solve(s, rs, [y], [target])
+    g = p.fit_quantity(rs, y).reshape(-1).detach()
+    off = abs(float((g / q).sum()) / float((target / q).sum()) - 1.0)
+
+    assert 1e-9 < off <= 1e-3  # stopped at its own tol, decades short of a converged pin
+    assert s.pins.diag[0].res == pytest.approx(off, rel=0.5)  # and `pin_res` reports that
+
+
+def test_a_rank_filtered_pin_gram_freezes_the_moments_and_says_so(caplog):
+    """An `rcond` past the Gram's spectrum leaves rank 0, which skips the move entirely.
+
+    That is the one pin failure a run can flag by itself, and nothing consumed `skipped` before."""
+    Ns = 64
+    y = torch.linspace(0.05, 6.0, Ns)
+    p, rs = eta_particle(Ns=Ns, is_boson=False)
+    q = p.outer_log_prob(y).reshape(-1).exp().detach()
+    target = 1.3 * p.fit_quantity(rs, y).reshape(-1).detach()
+    s = make_stepper(p, ConstBath(const=0.0), pins=dict(number=True, energy=False, rcond=1e100))
+    with caplog.at_level("WARNING"):
+        run_pin_solve(s, rs, [y], [target])
+        s.pins.sync(accumulate=True)  # where the march raises it, and the only rank-safe place
+    g = p.fit_quantity(rs, y).reshape(-1).detach()
+
+    assert float((g / q).sum()) != pytest.approx(float((target / q).sum()), rel=1e-6)
+    assert s.pins.diag[0].skipped == 1.0
+    assert any("pin refused" in r.message for r in caplog.records)
+
+
+def test_pin_record_emits_the_achieved_residual():
+    """`record` is the only path the npz sees, so `pin_res` has to arrive through it.
+
+    A loose `tol` exits satisfied and cannot warn, which leaves this key as the only way a finished
+    run says how well its moments were actually pinned."""
+    Ns = 64
+    y = torch.linspace(0.05, 6.0, Ns)
+    p, rs = eta_particle(Ns=Ns, is_boson=False)
+    target = 1.3 * p.fit_quantity(rs, y).reshape(-1).detach()
+    s = make_stepper(p, ConstBath(const=0.0), pins=dict(number=True, energy=False))
+    run_pin_solve(s, rs, [y], [target])
+    s.pins.sync(accumulate=True)
+    tel = Telemetry(1)
+    s.pins.record(tel, [1.0], [1.0])
+    tel.end_step(0.0)
+
+    assert tel.step["pin_res"] == [s.pins.diag[0].res]
+    assert tel.step["pin_skipped"] == [0.0]
+
+
+@pytest.mark.parametrize("diag_shift", [1e-8, 1e-4, 1e-2])
+def test_pinned_moments_land_on_target_at_any_conditioning(diag_shift):
+    """The neutralized shape step plus the pin solve must reach the SAME moments however the natgrad
+    inverse is damped -- only the shape is allowed to differ.
+
+    This is the end-to-end version of the `neutralize`/`step` algebra: if the constrained GN and the
+    pin channel disagreed about the metric, the residual the Newton loop drives to `pin_tol` would
+    not be the residual of the moments that actually result, and the landing point would drift with
+    the damping. The target is built the same reachable way as
+    `test_fermion_energy_pin_recovers_reachable_target` -- an unreachable one is refused whole and
+    lands identically at every conditioning, which would pass this for the wrong reason."""
+    Ns = 64
+    y = torch.linspace(0.05, 6.0, Ns)
+    p0, rs = eta_particle(Ns=Ns, is_boson=False)
+    q = p0.outer_log_prob(y).reshape(-1).exp().detach()
+    E = p0.get_energy(y).reshape(-1).detach()
+
+    p_ref, _ = eta_particle(Ns=Ns, is_boson=False)
+    sharpen_rate(p_ref, 0.3)
+    gp = p_ref.net.generator_params
+    gp.data.copy_(p_ref.generator.generator.shift_log_norm(gp.data, 0.2))
+    p_ref.prepare(rs)
+    t = p_ref.fit_quantity(rs, y).reshape(-1).detach()
+    n_t = float((t / q).sum())
+    ebar_t = float((E * t / q).sum()) / n_t
+
+    p, _ = eta_particle(Ns=Ns, is_boson=False)
+    s = make_stepper(
+        p,
+        ConstBath(const=0.0),
+        solver=GramEighSolver(rcond=1e-12, diag_shift=diag_shift),
+        pins=dict(number=True, energy=True),
+    )
+    run_pin_solve(s, rs, [y], [t])
+    n, ebar, _ = moments(p, rs, y, q, E)
+
+    assert not s.pins.diag[0].skipped  # a refused move would make this test vacuous
+    assert n == pytest.approx(n_t, rel=s.pins.tol)
+    assert ebar == pytest.approx(ebar_t, rel=s.pins.tol)
+
+
+def test_pin_activity_survives_the_exit_iteration_that_clears_the_diag():
+    """`pin_len`/`pin_iters`/`pin_res`/`pin_skipped` must come off `total`, not off `diag`.
+
+    A step's LAST Picard iteration is the one that decides to exit, and it does not pin -- so
+    `run_step` calls `pins.clear()` on it and `self.diag` is all zeros by the time `record` runs.
+    Reading `diag` there makes every one of these curves identically zero on every committed step,
+    which is what made `pin_iters` look like "the pin loop never fires"."""
+    torch.manual_seed(0)
+    p, _ = eta_particle(Ns=64)
+    s = make_stepper(
+        p, ConstBath(const=0.3, std=1e-2), batchsize=64, pins=dict(number=True, energy=True)
+    )
+    p.set_logx(0.0)
+    p.prepare(torch.zeros(64, 0))
+
+    s.run_step(0.0, 0.05)
+    tel = s.tel
+    assert all(
+        d.iters == 0.0 and d.length == 0.0 for d in s.pins.diag
+    )  # cleared, as the march does
+    assert tel._sstep["pin_iters"] > 0  # ... yet the step still reports the solve that ran
+    assert tel._sstep["pin_len"] > 0
+    assert 0 < tel._sstep["pin_res"] <= s.pins.tol  # landed at its own tolerance
+    assert tel._sstep["pin_skipped"] == 0.0

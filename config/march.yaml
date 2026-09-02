@@ -89,9 +89,10 @@ collision:
   training:
    enabled: true          # false -> sampling only, the flow never trains
    lr: 1e-3               # Adam learning rate
-   train_fraction: 0.001  # share of the (batchsize*nsamples) chunk each update trains
-                          # on -- a share, not a count, so the flow's slice is fixed
-                          # as nsamples moves. Measured flat
+   train_nsamples: 1      # inner-MC samples PER OUTER ROW each update trains on, so one
+                          # update sees train_nsamples*batchsize rows out of the
+                          # (batchsize*nsamples) chunk and the flow's slice is fixed as
+                          # nsamples moves. Measured flat
    init_seed: ${seed}     # seeds the (madspace-unseeded) hidden-layer reinit; null -> the run is
                           # not reproducible from cfg.seed at all
   pretrain:               # flow-only phase against the collision integrand at the march START
@@ -100,7 +101,7 @@ collision:
    iterations: 300        # cap; the plateau rule usually exits earlier
    batchsize: 128         # outer y1 rows per term per iteration
    nsamples: 250          # inner MC per outer row
-   train_fraction: null   # override training.train_fraction during pretrain; null -> same
+   train_nsamples: null   # override training.train_nsamples during pretrain; null -> same
    plateau_patience: 50   # iters without >plateau_tol relative improvement (25-wide MA) -> stop
    plateau_tol: 0.02
    warn_ratio: 0.9        # WARN-only: a post/pre collision-std ratio above this means no gain

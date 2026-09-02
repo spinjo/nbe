@@ -17,7 +17,7 @@ from .conftest import MADNIS_CFG, madnis_bath
 TRAIN_CFG = dict(
     enabled=True,
     lr=1e-3,
-    train_fraction=0.25,
+    train_nsamples=2,
     init_seed=None,
 )
 
@@ -45,13 +45,25 @@ def _cond_rows(proc, n):
 # scripts/madnis_training_driver.py (manual driver, not the unit suite -- no-heavy-e2e rule).
 
 
+def test_train_size_counts_inner_samples_per_outer_row():
+    """train_nsamples is a PER-OUTER-ROW inner-MC count, not a share of the pool: the update's row
+    count scales with the outer batch and is blind to nsamples (until it runs out of pool)."""
+    trainer = _flow_proc(train_nsamples=3).madnis.trainer
+    assert trainer.train_size((16, 1000)) == 48
+    assert trainer.train_size((16, 250)) == 48  # nsamples moves, the flow's cut does not
+    assert trainer.train_size((16, 2)) == 32  # capped by the pool
+    assert trainer.train_size((1, 5)) == 3
+    single = _flow_proc(train_nsamples=1).madnis.trainer
+    assert single.train_size((1, 5)) == 2  # floored: a 1-row batch is degenerate
+
+
 def test_train_stash_gd_resamples_the_minibatch_by_its_loss_weight():
     """The gd stash path importance-resamples the minibatch with p ~ c (the loss's own regression
     weight) and hands the trainer UNIFORM rows (hat_w = +-1): the deliverable weight rides in the
     row selection. Replays the multinomial with the same seeded generator, checks every sampled row
     carries positive c, and that the resampled index frequencies follow c (the law, not just the
     draw)."""
-    proc = _flow_proc(loss="variance", lr=1e-3, train_fraction=1 / 9)
+    proc = _flow_proc(loss="variance", lr=1e-3, train_nsamples=5)
     p = proc.particles[0]
     p.prepare(torch.zeros(6, 0))
     y1, _ = p.sample(1)
@@ -66,7 +78,7 @@ def test_train_stash_gd_resamples_the_minibatch_by_its_loss_weight():
     weighted = (row_weight.reshape(-1, 1) * integrand).reshape(-1)
     weighted = weighted / weighted.abs().amax().clamp(min=proc.tiny)
     c = weighted.square()  # loss=variance
-    n_train = proc.madnis.trainer.train_size(c.numel())
+    n_train = proc.madnis.trainer.train_size(integrand.shape)  # (Ns, N)
     idx = torch.multinomial(
         c, n_train, replacement=True, generator=torch.Generator().manual_seed(123)
     )

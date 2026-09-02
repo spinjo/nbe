@@ -1,0 +1,19 @@
+# N_eff at 1e-6 METHOD precision, with oscillations. neff_atao (ATAO-(V,0) mixing) at the converged
+# stepping and quadrature. THIS is the config the headline number is quoted from:
+#
+#   N_eff = 3.043917 +- 1.1e-6   (method uncertainty only; see HSCAN_PRECISION.md)
+#
+# NO POST-HOC CORRECTION APPLIES TO A RUN OF THIS CONFIG. Both corrections that the headline number
+# had to apply to the legacy hscan arms are now IN the config: num_quad=24 (the -1.86e-6 moment
+# quadrature) and electron_particle.n_dist=1000 (the -0.92e-6 photon Bose truncation). A fresh run
+# lands on the corrected value directly -- do NOT subtract either again.
+#   venv/bin/python run.py --config-name=neff_precision
+# Pairs with neff_precision_nomix; the difference is the mixing imprint, +5.583e-4 +- 2.0e-6.
+defaults:
+ - neff_atao
+ - neff_converged                 # the overlay; every value justified there
+ - _self_
+
+exp_name: neff_precision
+
+particle2: {generator_kwargs: {num_quad: 24}}   # the third eigenstate; the overlay only knows 0/1
