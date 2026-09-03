@@ -1,5 +1,6 @@
-"""Step-size controllers for the x-march. next_dlogx(last_result) reads the previous ODEStepper
-result dict -- its "err" (the control signal) and "converged" (a non-converged step never grows dt)."""
+"""Step-size controllers for the x-march. next_dlogx(last_result, logx) reads the previous ODEStepper
+result dict -- its "err" (the control signal) and "converged" (a non-converged step never grows dt) --
+and `logx`, which selects the ceiling the control state is clamped to."""
 
 import math
 
@@ -13,7 +14,7 @@ class StepController:
     logx_tail = None
     dlogx_max_tail = None
 
-    def next_dlogx(self, last_result=None):
+    def next_dlogx(self, last_result=None, logx=None):
         raise NotImplementedError
 
     def ceiling(self, logx):
@@ -37,11 +38,17 @@ class StepController:
             ceil = min(ceil, max(self.logx_tail - logx, min(ceil, self.dlogx_max_tail)))
         return ceil
 
-    def on_reject(self, *, shrink):
-        return self._commit_dlogx(self.dlogx * shrink)
+    def on_reject(self, *, shrink, logx=None):
+        return self._commit_dlogx(self.dlogx * shrink, logx)
 
-    def _commit_dlogx(self, dlogx):
-        self.dlogx = min(max(dlogx, self.dlogx_floor), self.dlogx_max)
+    def _commit_dlogx(self, dlogx, logx=None):
+        """Commit the control state, clamped to the ceiling in force at `logx`.
+
+        Clamping to dlogx_max alone leaves the loop open past logx_tail: the state saturates above
+        the tail cap, every applied step is clipped to it regardless of `err`, and a rejection's
+        shrink is forgotten. `logx=None` keeps the dlogx_max clamp for callers with no position."""
+        ceil = self.dlogx_max if logx is None else self.ceiling(logx)
+        self.dlogx = min(max(dlogx, self.dlogx_floor), ceil)
         return self.dlogx
 
 
@@ -49,7 +56,7 @@ class FixedStep(StepController):
     def __init__(self, dlogx: float):
         self.dlogx = self.dlogx_floor = self.dlogx_max = float(dlogx)
 
-    def next_dlogx(self, last_result=None):
+    def next_dlogx(self, last_result=None, logx=None):
         return self.dlogx
 
 
@@ -90,16 +97,16 @@ class PIController(StepController):
         self.rho_grow = float(rho_grow)
         self._err_prev = None
 
-    def next_dlogx(self, last_result=None):
+    def next_dlogx(self, last_result=None, logx=None):
         # err_trusted=False: the accept gate refused to judge this exit on err, so neither may the
         # control law -- hold dlogx and leave _err_prev clean for the next trusted step
         if last_result is None or not last_result.get("err_trusted", True):
-            return self._commit_dlogx(self.dlogx)
+            return self._commit_dlogx(self.dlogx, logx)
         converged = last_result["converged"]
         err = last_result.get("err")
         if err is None or not math.isfinite(err) or err <= 0.0:
             # no usable estimate (Euler / under-solved): fall back to a coarse shrink-on-reject
-            return self._commit_dlogx(self.dlogx * (1.0 if converged else self.rho_min))
+            return self._commit_dlogx(self.dlogx * (1.0 if converged else self.rho_min), logx)
         err = max(err, self.err_floor)
         rho = self.beta * (self.tol / err) ** (self.kI / (self.p + 1))
         if self._err_prev:
@@ -108,4 +115,4 @@ class PIController(StepController):
         if not converged:
             rho = min(rho, 1.0)  # a rejected step never earns a larger dt
         self._err_prev = err
-        return self._commit_dlogx(self.dlogx * rho)
+        return self._commit_dlogx(self.dlogx * rho, logx)

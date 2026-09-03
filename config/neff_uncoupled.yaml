@@ -1,0 +1,39 @@
+# Fixed-background N_eff, step 2: + neutrino, processes=self, nu->EM coupling off
+# (model.background.coupling). The neutrinos still collide among themselves; they just never feed
+# energy back into the EM bath.
+#
+# Expected N_eff = 3 exactly, so any deviation is pure neutrino-solver error. That reference needs
+# an ideal EM sector -- hence the qed_order=0 below, the one departure from the family default.
+#   venv/bin/python run.py --config-name=neff_uncoupled
+defaults:
+ - neff
+ - _self_
+
+exp_name: neff_uncoupled
+
+model:
+ background:
+  qed_order: 0             # the finite-T QED EoS shifts T_EM and with it the readout, so the
+                           # "exactly 3" reference only holds for the ideal EM sector. Override on
+                           # the CLI to run this arm on the family's production physics
+
+# precision meter: a small fixed dlogx from a deep start. A variable step evaluates its source
+# only at the new endpoint -> a +T_EM overshoot bias that fakes the meter. Override
+# step_control=pi to stride.
+evolution:
+ logx_min: -7.0            # x0 = 9.1e-4, deeper than FortEPiaNO's x_in=0.01: at larger x0 the
+                           # electron is not yet fully relativistic and biases the T_EM
+                           # asymptote low, and the IC error scales x0^2, so this is
+                           # negligible for a few cheap extra steps
+ logx_max: 5.0             # x ~ 148; T_EM/T0 asymptotic by logx ~ 4.4
+ step_control: fixed
+ dlogx: 0.01               # fixed grid
+ dlogx_min: 0.01           # inert under fixed; kept for the pi override, whose floor would else
+ dlogx_max: 1.5            # be the shared 0.02 and silently double the step
+
+collision:
+ nsamples: 750             # 250 per carrier x 3: the neutrino is frozen for the whole march, so
+                           # the meter depends only on the noise-free T_EM solve
+
+em_closure:
+ enabled: true             # null check: Q_fitted - Q ~ 0

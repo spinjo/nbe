@@ -58,7 +58,9 @@ def build(processes="all", em_coupling=False, seed=0, logx=-2.0, dofs=None, **ba
         mass0=ME,
         processes=processes,
         em_coupling=em_coupling,
-        **bath_kwargs,
+        # the scalar operator these tests A/B against carries ONE flavour-blind (gV, gA), so the
+        # fixture keeps the ATAO bath on the same scalar path rather than a per-flavour scheme
+        **{"coupling_scheme": "gv_ga", "self_potential": False, **bath_kwargs},
     )
     for p in parts:
         p.set_logx(logx)

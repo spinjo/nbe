@@ -76,7 +76,7 @@ def test_pi_falls_back_without_error_estimate():
 
 def test_on_reject_shrinks_and_floors():
     # the controller owns dlogx AND its own floor: on_reject shrinks through _commit_dlogx, so a
-    # retry can never step below dlogx_floor (which run_march used to bypass by passing dlogx_min)
+    # retry can never step below dlogx_floor
     c = PIController(0.2, tol=1e-3, dlogx_floor=0.01, dlogx_max=0.5)
     assert c.on_reject(shrink=0.5) == pytest.approx(0.1)
     assert c.dlogx == pytest.approx(0.1)  # state updated in place
@@ -86,20 +86,59 @@ def test_on_reject_shrinks_and_floors():
     assert f.on_reject(shrink=0.5) == pytest.approx(0.2)  # FixedStep sits at its floor
 
 
-def test_tail_ceiling_clips_without_touching_the_control_state():
+def test_tail_ceiling_clips_the_step_and_the_control_state_follows_it():
     # the neff EM tail: the error norm does not see the sector that needs the small step, so a second
-    # ceiling applies from logx_tail on -- as a clip in the march loop, not a change of dlogx
+    # ceiling applies from logx_tail on. The march clips the STEP to it; the control state has to be
+    # clamped to it too, or the loop runs open -- see the next test.
     c = PIController(0.4, tol=1e-3, dlogx_floor=0.01, dlogx_max=0.5)
     c.logx_tail, c.dlogx_max_tail = 2.0, 0.05
     assert c.ceiling(1.0) == 0.5 and c.ceiling(2.0) == 0.05
-    assert min(c.next_dlogx(None), c.ceiling(3.0)) == 0.05 and c.dlogx == 0.4
+    assert c.next_dlogx(None, 1.0) == 0.4  # before the tail: the loose ceiling, state untouched
+    assert c.next_dlogx(None, 3.0) == 0.05  # inside it: the state itself lands on the tail cap
+    assert c.next_dlogx(None) == 0.05  # no logx offered -> dlogx_max, which no longer binds
     assert FixedStep(0.1).ceiling(3.0) == 0.1  # a fixed grid has no second ceiling
+
+
+def test_control_state_clamped_to_the_tail_cap_so_the_loop_is_not_open_past_logx_tail():
+    # with dlogx_max=1.5 against dlogx_max_tail=0.05, clamping the state to dlogx_max alone leaves
+    # it saturated at 1.5 for the whole tail: the applied step is the cap whatever `err` says, and a
+    # rejection's shrink (1.5 -> 0.75) is still above the cap, so the next slot forgets it
+    kw = dict(tol=1e-3, dlogx_floor=1e-4, dlogx_max=1.5, rho_min=0.5)
+    c = PIController(1.5, **kw)
+    c.logx_tail, c.dlogx_max_tail = -3.0, 0.05
+    inside = -2.0
+    assert c.next_dlogx({"converged": True, "err": 1e-9}, inside) == 0.05  # state ON the cap
+    assert c.on_reject(shrink=0.5, logx=inside) == pytest.approx(0.025)  # ... so a shrink bites
+    assert c.next_dlogx({"converged": False, "err": 1.0}, inside) < 0.025  # and err drives it down
+
+    # the legacy path, kept for callers with no position: the state stays open at dlogx_max
+    d = PIController(1.5, **kw)
+    d.logx_tail, d.dlogx_max_tail = -3.0, 0.05
+    assert d.next_dlogx({"converged": True, "err": 1e-9}) == 1.5
+    assert d.on_reject(shrink=0.5) == 0.75  # >> the 0.05 the march will clip to: no effect at all
+
+
+def test_equal_ceilings_are_bit_identical_with_and_without_logx():
+    # every config that sets dlogx_max == dlogx_max_tail (neff_converged, and so both precision
+    # configs) is unchanged by the clamp above, exactly: ceiling(logx) == dlogx_max everywhere
+    states = [
+        {"converged": True, "err": 1e-9},
+        {"converged": False, "err": 1.0},
+        {"converged": True, "err": 1e-4},
+        {"converged": True, "err": 3e-3, "err_trusted": False},
+    ]
+    a, b = (PIController(0.02, tol=1.0, dlogx_floor=0.0025, dlogx_max=0.025) for _ in range(2))
+    for ctrl in (a, b):
+        ctrl.logx_tail, ctrl.dlogx_max_tail = -3.0, 0.025
+    for logx, state in zip([-4.0, -3.5, -2.0, 0.0], states, strict=True):
+        assert a.next_dlogx(dict(state), logx) == b.next_dlogx(dict(state))
+    assert a.on_reject(shrink=0.5, logx=0.0) == b.on_reject(shrink=0.5)
 
 
 def test_step_ceiling_lands_on_the_boundary_instead_of_crossing_it_uncapped():
     # ceiling() reads the ceiling AT a point, so clipping to it alone lets a step that STARTS before
-    # logx_tail carry the loose pre-tail ceiling across: hscan1's base march committed 0.1233 from
-    # logx=-3.1175 against a 0.05 cap. step_ceiling stops on the boundary instead.
+    # logx_tail carry the loose pre-tail ceiling across -- 0.1233 from logx=-3.1175 against a 0.05
+    # cap. step_ceiling stops on the boundary instead.
     c = PIController(1.5, tol=1e-3, dlogx_floor=0.01, dlogx_max=1.5)
     c.logx_tail, c.dlogx_max_tail = -3.0, 0.05
     assert c.ceiling(-3.1175) == 1.5  # unchanged: the ceiling AT that point really is the loose one

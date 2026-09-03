@@ -83,6 +83,9 @@ class Bath:
             particle.get_number_density()
             particle.get_energy_density()
 
+    def on_iterate(self):
+        """Refresh bath state that depends on the whole fit, once per Picard iterate."""
+
     def get_hubble(self):
         condition = self.particles[0].condition
         x = math.exp(self.particles[0].logx) * condition.new_ones(condition.shape[0]).view(-1, 1, 1)

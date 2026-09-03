@@ -1,4 +1,4 @@
-"""ATAO-(V,0): the three-flavour QKEs marched in the eigenbasis of H_eff (NEFF_MIXING.md).
+"""ATAO-(V,0): the three-flavour QKEs marched in the eigenbasis of H_eff.
 
 Write H_eff(x,y) = V Lambda V^H and G = V^H F V. The diagonal of G obeys, EXACTLY,
 `dG_ii/dx = (V^H K V)_ii - 2 Re sum_k Omega_ik G_ki` with Omega = V^H dV/dx -- the commutator has
@@ -9,11 +9,11 @@ dropped out. ATAO sets the off-diagonal G to zero, leaving three ordinary marche
 
 Oscillations and matter effects enter entirely through V(x,y); the fast phase is gone analytically,
 so the state stays smooth in y and every species rides the standard CN/Picard path with a SCALAR
-Patankar rate. Validity: H/omega and Gamma/omega, both <~ 1e-3 where anything happens
-(NEFF_MIXING.md §2-§3); FPV 2008.01074 measure ATAO against the full QKE at 1e-6 on N_eff.
+Patankar rate. Validity: H/omega and Gamma/omega, both <~ 1e-3 where anything happens; FPV
+2008.01074 measure ATAO against the full QKE at 1e-6 on N_eff.
 
 Species i is the i-th eigenvalue of H_eff in ASCENDING order -- a labelling that is continuous in
-both x and y (no level crossings, NEFF_MIXING.md §2.3) and ends on the mass eigenstates.
+both x and y (no level crossings) and ends on the mass eigenstates.
 """
 
 import math
@@ -55,7 +55,9 @@ EIGH_CHUNK = 8192
 
 
 def chunked_eigh(H):
-    """`torch.linalg.eigh` on (..., 3, 3), with the batch split into workspace-sized chunks."""
+    """`torch.linalg.eigh` on (..., 3, 3), with the batch split into workspace-sized chunks.
+
+    The general solver, kept as the reference `MatterFrame.frame` is checked against."""
     flat = H.reshape(-1, N_FLAVOURS, N_FLAVOURS)
     if flat.shape[0] <= EIGH_CHUNK:
         return torch.linalg.eigh(H)
@@ -72,6 +74,21 @@ def _pad_like(t, ref):
     return t.reshape(t.shape[0], *([1] * (ref.ndim - 1)))
 
 
+def _pad_matrix_like(m, ref):
+    """(B, 3, 3) -> (B, 1, ..., 1, 3, 3), the same rule for a per-control-point MATRIX. A bare
+    (3, 3) is already broadcastable and passes through."""
+    if m.ndim == 2:
+        return m
+    return m.reshape(m.shape[0], *([1] * (ref.ndim - 1)), N_FLAVOURS, N_FLAVOURS)
+
+
+def _traceless(m):
+    """m - Tr[m]/3 * 1, per matrix. The identity commutes with H_eff, so only this part acts."""
+    tr = m.diagonal(dim1=-2, dim2=-1).sum(-1)
+    eye = torch.eye(N_FLAVOURS, dtype=m.dtype, device=m.device)
+    return m - (tr / N_FLAVOURS)[..., None, None] * eye
+
+
 class MatterFrame:
     """V(x, y) = the sorted eigenframe of H_eff(x, y).
 
@@ -79,26 +96,50 @@ class MatterFrame:
     V_mat/omega_21 ~ 1e5-1e7 (and ~1e9 in the tail at the march start), and eigenvector error is
     eps_mach*||H||/gap -- fine in fp64, O(1) in fp32.
 
-    It is also never SOLVED as a general 3x3 problem. The matter term is rank one along Pi_e and
-    is the only y- and x-dependence there is, so `mx.arrowhead_reduction` collapses the whole
-    family onto one arrowhead whose head alone moves and `beans.linalg.arrowhead_eigh` closes it
-    elementwise (see `frame`). That is ~9x faster than the batched `eigh` it replaces AND more
-    accurate at the matter-dominated start; it also retires the per-matrix cuSOLVER workspace that
-    used to OOM a production leg.
+    It is also never SOLVED as a general 3x3 problem. The whole y- and x-dependence is the single
+    scalar s = 2 y^2 multiplying a fixed matter matrix, so `mx.arrowhead_reduction` collapses the
+    family onto one arrowhead and `beans.linalg.arrowhead_eigh` closes it elementwise (see
+    `frame`). That is ~9x faster than the batched `eigh` it replaces AND more accurate at the
+    matter-dominated start; it also retires the per-matrix cuSOLVER workspace that used to OOM a
+    production leg. The nu self-potential costs one more per-y rotation, not the general solver:
+    `rho_nu` is momentum-integrated, so the pencil structure survives it.
 
     Unlike the V6/V8 closure this never divides by the Hubble rate -- eigenvectors are invariant
     under H_eff -> H_eff/(Hx) -- so nothing here reads a single row of a batched quantity, and
     conditional marches work per control point.
     """
 
-    def __init__(self, electron, couplings: mx.Couplings, rho_nu_fn=None):
+    def __init__(self, electron, couplings: mx.Couplings, rho_nu_fn=None, rho_nu_floor=0.0):
         self.electron = electron
         self.couplings = couplings
         # None -> the nu self-potential is dropped (FPV's choice; B21 keep it and agree to 1e-5).
-        # A callable returning the (3, 3) matter matrix rho_nu is the hook for switching it on.
+        # A callable returning the (..., 3, 3) matrix rho_nu = 2 int d^3p/(2pi)^3 p F switches it
+        # on; `refresh_rho_nu` calls it, so the frame itself never triggers the integral it feeds.
         self.rho_nu_fn = rho_nu_fn
+        # relative size below which the traceless part is treated as zero: at x_0 the three
+        # eigen-occupations are degenerate, so it is fit noise there -- physically inert, but
+        # enough, times 2 y^2, to set the near-degenerate mu-tau frame. 0 disables the gate.
+        self.rho_nu_floor = float(rho_nu_floor)
+        self._rho_nu = None  # cached TRACELESS self-potential; None == identically zero
+        self.rho_nu_split = 0.0  # meter: ||traceless rho_nu||_F / Tr rho_nu
         self._vac = None
         self._vac_key = None
+
+    @torch.no_grad()
+    def refresh_rho_nu(self):
+        """Recompute the cached self-potential from the current neutrino state.
+
+        The frame depends on rho_nu, which depends on the frame; this closes the loop, evaluating
+        `rho_nu_fn` against the previous cached value. The map is a contraction (the traceless
+        self-term is <= 1e-3 of the charged-lepton term), so once per Picard iterate is implicit
+        at convergence."""
+        if self.rho_nu_fn is None:
+            return
+        m = self.rho_nu_fn().double()
+        tl = _traceless(m)
+        tr = m.diagonal(dim1=-2, dim2=-1).sum(-1).abs().amax().clamp(min=self.electron.tiny)
+        self.rho_nu_split = float(tl.norm(dim=(-2, -1)).amax() / tr)
+        self._rho_nu = None if self.rho_nu_split < self.rho_nu_floor else tl
 
     def _scale_factor(self):
         return math.exp(self.electron.logx) / self.electron.mass0
@@ -120,8 +161,8 @@ class MatterFrame:
         rho_ep = (e.get_energy_density() + e.get_pressure_density()).detach().double()
         rho_nu = (
             torch.zeros(N_FLAVOURS, N_FLAVOURS, dtype=torch.float64, device=y.device)
-            if self.rho_nu_fn is None
-            else self.rho_nu_fn().double()
+            if self._rho_nu is None
+            else _pad_matrix_like(self._rho_nu, y64)
         )
         H = mx.h_eff(
             y64,
@@ -139,22 +180,42 @@ class MatterFrame:
 
         The column-sign ambiguity is irrelevant: only V e_i e_i^H V^H and |V_ai|^2 appear.
 
-        H_eff never has to be BUILT here. With the nu self-potential dropped its whole (x, y)
-        dependence is the single scalar sigma = 2 y^2 c_w (rho_e+P_e) multiplying Pi_e, so
-        `mx.arrowhead_reduction` turns the entire family into one arrowhead whose head alone
-        moves, and `arrowhead_eigh` diagonalises it elementwise -- no eigh, no per-matrix
-        workspace, and better conditioned than eigh at the matter-dominated start.
+        H_eff never has to be BUILT here. Its whole (x, y) dependence is the single scalar
+        s = 2 y^2 multiplying a fixed matter matrix B, so `mx.arrowhead_reduction` turns the entire
+        family into one arrowhead and `arrowhead_eigh` diagonalises it elementwise -- no eigh, no
+        per-matrix workspace, and better conditioned than eigh at the matter-dominated start.
+        With the self-potential off, B = c_w (rho_e+P_e) Pi_e is rank one and only the arrowhead's
+        HEAD moves; with it on, `mx.matter_arrowhead` adds one per-y mu-tau rotation and the poles
+        and arms move too. Both paths are the same elementwise cost -- neither builds H.
         """
-        if self.rho_nu_fn is not None:  # rho_nu is not proportional to Pi_e: no rank-one structure
-            lam, V = chunked_eigh(self.h_eff(y))
-            return lam.to(y.dtype), V.to(y.dtype)
         e = self.electron
         a = self._scale_factor()
         _, R, head, z, s = self._vacuum(a, y.device)
         y64 = y.double().clamp(min=e.tiny)
         rho_ep = (e.get_energy_density() + e.get_pressure_density()).detach().double()
-        sigma = (2.0 * self.couplings.c_w(a)) * y64.square() * _pad_like(rho_ep, y64)
-        mu, W = arrowhead_eigh(head - sigma, z, s)
+        ss = 2.0 * y64.square()
+        sigma = self.couplings.c_w(a) * ss * _pad_like(rho_ep, y64)  # the charged-lepton term
+        if self._rho_nu is None:
+            mu, W = arrowhead_eigh(head - sigma, z, s)
+        else:
+            # R acts on the mu-tau plane alone, so it leaves Pi_e -- and hence the charged-lepton
+            # term -- exactly where it was: only rho_nu has to be carried into the arrowhead's
+            # frame, and `sigma` still just shifts the head.
+            rot = torch.einsum("ji,...jk,kl->...il", R, _pad_matrix_like(self._rho_nu, y64), R)
+            head_y, z_y, s_y, ja, jb = mx.matter_arrowhead(
+                head, z, s, self.couplings.c_z(a) * rot, ss
+            )
+            mu, W = arrowhead_eigh(head_y - sigma, z_y, s_y)
+            # W <- J W, J being the mu-tau rotation whose two columns are (ja, jb): three row
+            # updates, since J's first row and column are the identity's
+            W = torch.stack(
+                [
+                    W[..., 0, :],
+                    ja[..., 0:1] * W[..., 1, :] + jb[..., 0:1] * W[..., 2, :],
+                    ja[..., 1:2] * W[..., 1, :] + jb[..., 1:2] * W[..., 2, :],
+                ],
+                dim=-2,
+            )
         lam = mu / (2.0 * y64)[..., None]  # the arrowhead solves 2y*H_eff, whose order is H_eff's
         # a fixed 3x3 against a batch: einsum keeps it a single GEMM, `R @ W` would
         # broadcast R into a batched one and cost ~9x
@@ -216,6 +277,22 @@ class ATAOState:
         """(R, I) the flavour matrix at `y`: the kernels' entry point at every leg."""
         return self.frame_and_matrices(y)[1:]
 
+    @torch.no_grad()
+    def energy_matrix(self, y: torch.Tensor, w: torch.Tensor):
+        """(B, 3, 3) rho_nu = 2 int d^3p/(2pi)^3 p F (B21 eq. 2.4), the nu self-potential's source.
+
+        `y` is a (B, Nq) quadrature grid and `w` the matching weights for INT dy y^3 (.), up to
+        any constant: the integral is not evaluated directly but as (each eigenstate's exact energy
+        density) x (its f y^3-weighted average projector V_i V_i^H). The averaged projector has
+        unit trace, so the quadrature can only tilt the flavour composition, never the size --
+        Tr rho_nu is exactly sum_i rho_i whatever the rule does in the tail."""
+        _, V = self.frame.frame(y)  # (B, Nq, 3, 3)
+        g = w[..., None] * self.occupancies(y)  # (B, Nq, 3), the y^3 f measure per eigenstate
+        proj = torch.einsum("...qi,...qai,...qbi->...abi", g, V, V)
+        proj = proj / g.sum(dim=-2).clamp(min=self.particles[0].tiny)[..., None, None, :]
+        rho = torch.stack([p.get_energy_density().reshape(-1) for p in self.particles], dim=-1)
+        return (proj * rho[..., None, None, :]).sum(dim=-1)
+
     def flavour_occupancies(self, y: torch.Tensor):
         """(..., 3) F_aa = sum_i |V_ai|^2 f_i, the time-averaged flavour spectra. Read-outs only:
         per-flavour spectra are basis-dependent once collisions die (FPV §4.4)."""
@@ -235,14 +312,21 @@ class ATAOCollisionTerm(CollisionTerm):
     """
 
     def __init__(
-        self, *args, state: ATAOState, species: int, me, GF, gV=-0.040, gA=-0.506, **kwargs
+        self,
+        *args,
+        state: ATAOState,
+        species: int,
+        me,
+        GF,
+        weak: mx.WeakCouplings,
+        **kwargs,
     ):
         super().__init__(*args, **kwargs)
         self.state = state
         self.species = int(species)
         self.me = me
         self.GF = GF
-        self.gV, self.gA = gV, gA
+        self.weak = weak
 
     def _comoving_couplings(self):
         # comoving rule (see NeffCollisionTerm): GF^2 -> GF^2/a^4, me^2 -> a^2 me^2
@@ -299,7 +383,7 @@ class ATAONuElectron(ATAOCollisionTerm):
         u = 2.0 * me2 - s - t
         gf2 = mx.as_field(gf2, s)
         me2_t = mx.as_field(me2, s)
-        w = mx.w_nu_electron(s, t, u, me2_t, gf2, self.gV, self.gA)
+        w = mx.w_nu_electron(s, t, u, me2_t, gf2, self.weak)
         electron = self.particles[self.idxs_in[1]]
         f2, f4 = electron.get_f(ys[1]), electron.get_f(ys[3])
         R3, I3 = self.state.matrices(ys[2])
@@ -317,7 +401,7 @@ class ATAONuAnnihilation(ATAOCollisionTerm):
         u = 2.0 * me2 - s - t
         gf2 = mx.as_field(gf2, s)
         me2_t = mx.as_field(me2, s)
-        w = mx.w_nu_annihilation(s, t, u, me2_t, gf2, self.gV, self.gA)
+        w = mx.w_nu_annihilation(s, t, u, me2_t, gf2, self.weak)
         electron = self.particles[self.idxs_out[0]]
         f3, f4 = electron.get_f(ys[2]), electron.get_f(ys[3])
         R2, I2 = self.state.matrices(ys[1])

@@ -1,65 +1,23 @@
-# The converged stepping + quadrature for a 1e-6 N_eff answer. Compose this ON TOP of a neff base
-# (neff_runC / neff_atao) -- it is an overlay, never a primary config. HSCAN_PRECISION.md is the
-# evidence: seven rounds, ~1770 runs, and the numbers below are the `rtol8` arm.
+# The converged stepping for a ~3e-6 N_eff answer. Compose this on top of a neff base
+# (neff_nomix / neff_atao) -- an overlay, never a primary config.
 #
-# Each value and what it is worth, all measured with mixing on:
-#   dlogx_max / dlogx_max_tail 0.025  the shipped 1.5 costs +3.6e-6 (R44). The ceiling is a MIN of
-#                                     the two past logx_tail, so they are set EQUAL on purpose
-#                                     ([[dlogx-max-ceiling-is-a-min]]) -- a tighter dlogx_max_tail
-#                                     silently becomes global, and a tighter pair is not a
-#                                     refinement: `L3`'s 0.0125 binds 27 % of its steps (R68)
-#   rtol 1.56e-6                      the shipped 1e-4 is ~15e-6 off. Verified converged against
-#                                     rtol 1.95e-7, which agrees to +0.05 +- 0.56e-6 (R68)
-#   dlogx_min 0.0025                  must fall with rtol or the dip floor-locks. Releasing it to
-#                                     6.25e-4 (0.00 % floor occupancy) moves N_eff -0.78 +- 1.17e-6
-#   atol 1e-8                         the march's g = y^2 f is O(1e-2); 1e-6 lets atol own the band
-#   pin_tol 1e-10                     1e-3 is 370x worse than pins off ([[pin-tol-half-applied-...]])
-#   num_quad 24                       16 is NOT converged: 16 -> >=24 is -1.86 +- 0.97e-6 and it
-#                                     saturates at 24 (R70). This is the neutrino generator's knob,
-#                                     distinct from electron_particle's 64 and neff.yaml's 32
-#   qed_order 3                       all 1772 campaign runs are O(e^3); O(e^2) deliberately not chased
-#   electron_particle.n_dist 1000     the PHOTON's Bose k-series order, not the electron's: for a
-#                                     fermion k_vec is (Ns,1) and n_dist is inert (particle.py:1112),
-#                                     but the photon inherits this key (experiment.py:103) and
-#                                     neff_from_densities divides by its TRUNCATED rho_gamma while
-#                                     the numerator is closed-form. At 100 that biased every N_eff
-#                                     this repo ever quoted by +0.924e-6; 1000 leaves +0.001e-6
-#                                     ([[neff-photon-bose-truncation-bias]]). Cost: an 8 KB k buffer
-#                                     and 2 ms of prepare -- the photon is never sampled, only read.
-#                                     Readout-only: the march is bit-identical, so this is a
-#                                     deterministic shift, not a re-measurement
+# SCOPE RULE: this file holds only knobs that cost wall. Anything cheap belongs in neff.yaml, where
+# it reaches the whole family. A per-particle knob here is also a trap: an overlay can only set
+# particles the base has already declared, so a `particle0/1` line here misses neff_atao's third
+# eigenstate.
 #
-# NOT changed, and why: n_dist stays 50 (flat 25-100, kept as the expressivity guarantee for runs
-# with no reference, [[neff-ndist-keep-full-range]]); rcond stays 1e-12 and c_mc stays 2.0 (both
-# re-measured null at this rung, +0.50 +- 1.07e-6 and +0.33 +- 1.07e-6).
+#   dlogx_max 0.025    the loose 1.5 costs +3.6e-6. Halving again is null and buys 1.15x steps
+#   rtol 1.56e-6       the loose 1e-4 is ~15e-6 off; converged against 1.95e-7
+#   dlogx_min 0.0025   must fall with rtol or the dip floor-locks
+#   atol 1e-8          the march's g = y^2 f is O(1e-2); 1e-6 lets atol own the band
 #
-# COST at this rung, MEASURED from the run logs (an earlier draft said 165 min / 72 min; that was
-# osc_L3 on the H100 and was wrong): 1319 committed steps, 10.9 GB peak,
-#     5.49 h on an A30  |  2.38 h on an H100   (2.31x, and pretrain is 0.5% of it)
-# The march is 9090 Picard iterates at 2.16 s each; 79% of steps are free of both the floor and the
-# ceiling. Do NOT try to buy wall back on the head cap: dlogx_max 0.025 -> 0.05 is +7.07e-6 (z=3.6),
-# the largest effect in the campaign. See HSCAN_PRECISION.md "Runtime: where the 5.5 h goes".
-# Per-seed sigma at this rung: 2.20e-6 (A30, n=12) / 0.93e-6 (H100, n=12). Pooled over all seven
-# pure step-control arms it is 2.34e-6 vs 1.31e-6, F = 3.18, p = 0.005 -- run precision ensembles on
-# the H100, which is 1.8x more precise as well as 2.31x faster ([[neff-h100-is-more-precise]]).
+# n_dist stays 50, rcond stays 1e-12 and c_mc stays 2.0: all measured null at this rung.
+# Cost: ~1300 committed steps, 10.9 GB peak, 5.5 h on an A30 and 2.4 h on an H100. Do not try to
+# buy wall back on the head cap -- dlogx_max 0.025 -> 0.05 is +7e-6, the largest effect measured.
 
 evolution:
- dlogx_max: 0.025
- dlogx_max_tail: 0.025          # kept EQUAL to dlogx_max -- see above
+ dlogx_max: 0.025               # global: tighter than the inherited tail cap, so it wins the min()
  dlogx_min: 0.0025
  error_norm:
   rtol: 1.56e-6
   atol: 1.0e-8
-
-model:
- background:
-  qed_order: 3
-
-training:
- pin_tol: 1.0e-10
-
-particle0: {generator_kwargs: {num_quad: 24}}
-particle1: {generator_kwargs: {num_quad: 24}}
-
-electron_particle:
- n_dist: 1000                   # the PHOTON's k-series -- inert for the fermion; see above

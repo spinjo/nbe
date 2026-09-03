@@ -59,7 +59,7 @@ def test_stepper_integrates_constant_ode():
 
 
 def test_sigma_rel_and_wall_meters_recorded():
-    """The scan25 cross-run meters land in the committed slot: per-species sigma_rel (IS-integrated
+    """The cross-run meters land in the committed slot: per-species sigma_rel (IS-integrated
     relative MC sigma = sum(std/q)/sum(|s|/q); the outer q cancels for a constant term, so the mock's
     std/|const| is exact) and the per-attempt wall split (wall_train only under a madnis bath)."""
     torch.manual_seed(0)
@@ -459,12 +459,22 @@ def test_reduced_chi2_worst_species_and_noisefree_residual():
     )  # std == 0 for the noise-free species
     assert fres2 == pytest.approx((0.35 / sc_f) ** 2, rel=1e-9)
 
+    # the four maxima are reductions of per-species vectors, and the vectors go to telemetry
+    # before they are collapsed: which species owns the error band is what a regional reading needs
+    tel = stepper.tel
+    assert tel._sspec["res_redchi2"] == pytest.approx([0.0, (0.35 / sc) ** 2], rel=1e-9)
+    assert tel._sspec["res_fres"][1] == pytest.approx((0.35 / sc_f) ** 2, rel=1e-9)
+    assert tel._sspec["res_err"] is None  # no embedded estimate was supplied
+    # sval is an unnormalised objective in each species' own units, so its argmax is not a ranking --
+    # but the plateau/diverged tests compare across the window as if it were, so record the owner
+    assert tel._sstep["sval_owner"] == max(range(2), key=tel._sspec["res_sval"].__getitem__)
+
 
 def test_has_accept_sees_every_opt_in_exit():
-    # every exit in _exit_decision is opt-in, so disarming the last leaves a config that can run one
-    # step (it caps, unusable) but can never march: hscan1's plat_off arm held every slot, committed
-    # 0 steps and still exited 0 with a full npz holding the untouched initial value. build_stepper
-    # is what refuses it; the dataclass stays constructible so run_step can still be unit-tested.
+    # every exit in _exit_decision is opt-in, so disarming the last leaves a config that can run
+    # one step (it caps, unusable) but can never march -- it holds every slot, commits 0 steps and
+    # still exits 0 with a full npz holding the untouched initial value. build_stepper is what
+    # refuses it; the dataclass stays constructible so run_step can still be unit-tested.
     assert not PicardConfig(chi2_acc=None, eta_plateau=None).has_accept
     assert PicardConfig().has_accept  # the default arms chi2_acc and eta_plateau
     for armed in (
@@ -482,7 +492,7 @@ def test_solver_conditioning_is_recorded_per_species_not_only_folded():
     """`dof` is folded to the MINIMUM over species, which on a coupled march reports the smallest
     model and never the one whose conditioning is in question.
 
-    On `neff_runC` that fold pins the curve at the 2-parameter EM particle's dof = 1.0000 at every
+    On `neff_nomix` that fold pins the curve at the 2-parameter EM particle's dof = 1.0000 at every
     iterate of every arm, while the 150-parameter ansatz -- the thing `rcond` and `diag_shift`
     actually act on -- is invisible. The per-species record is what makes that ladder readable."""
     torch.manual_seed(0)

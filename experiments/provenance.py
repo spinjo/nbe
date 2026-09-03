@@ -1,19 +1,29 @@
-"""Run provenance (git_sha, run_meta for every npz) and species-spec wiring onto particle cfg."""
+"""Run provenance (git_sha, the source fingerprint, run_meta for every npz) and species-spec
+wiring onto particle cfg."""
 
 import functools
+import hashlib
+import os
+import socket
 import subprocess
 from pathlib import Path
 
 import torch
 
+REPO = Path(__file__).resolve().parent.parent  # this repo, not the launcher's cwd
+SOURCE_TREES = ("beans", "experiments")
+
 
 @functools.cache
 def git_sha():
     """Short beans commit with a "-dirty" suffix when the tree has uncommitted changes, "unknown"
-    outside a git tree. Provenance for the paper npz meta; source.zip is the authoritative record.
+    outside a git tree.
+
+    Not a provenance key on its own: a dirty tree stamps the same "<sha>-dirty" whatever it
+    contains. Use `source_hash`.
 
     Cached: names the tree the process started on, not the tree at npz-write time."""
-    repo = Path(__file__).resolve().parent.parent  # this repo, not the launcher's cwd
+    repo = REPO
     try:
         sha = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], text=True, cwd=repo, stderr=subprocess.DEVNULL
@@ -24,6 +34,36 @@ def git_sha():
         return f"{sha}-dirty" if dirty else sha
     except (subprocess.CalledProcessError, FileNotFoundError):
         return "unknown"
+
+
+def source_files():
+    """(archive name, path) for every file that defines what ran, sorted, off the imported repo
+    rather than cfg.base_dir (which is the launcher's cwd and need not be this tree).
+
+    Archive names keep the tree prefix: flattening maps `beans/pretrain.py` and
+    `experiments/pretrain.py` onto one name. `__pycache__` is excluded -- it is bytecode of the
+    files already listed, and its mtimes move the hash without the source moving."""
+    out = []
+    for tree in SOURCE_TREES:
+        for root, dirs, files in os.walk(REPO / tree):
+            dirs[:] = [d for d in dirs if d != "__pycache__"]
+            for name in files:
+                path = Path(root) / name
+                out.append((str(path.relative_to(REPO)), path))
+    return sorted(out)
+
+
+@functools.cache
+def source_hash():
+    """Short content hash over `source_files`, the provenance key `git_sha` cannot be.
+
+    Not a hash of source.zip: a zip also covers its members' mtimes. Two runs may be pooled iff
+    this field agrees."""
+    h = hashlib.sha256()
+    for name, path in source_files():
+        h.update(name.encode())
+        h.update(path.read_bytes())
+    return h.hexdigest()[:10]
 
 
 SPECIES_KEYS = ("is_boson", "mass", "mass0", "dofs", "temperature")
@@ -46,6 +86,8 @@ def run_meta(cfg, source, *, device, wall_s):
     return dict(
         source=source,
         beans_git_sha=git_sha(),
+        beans_source_hash=source_hash(),  # what git_sha cannot say on a dirty tree
+        host=socket.gethostname(),
         exp_name=cfg.exp_name,
         run_name=Path(cfg.run_dir).name,
         run_idx=cfg.run_idx,

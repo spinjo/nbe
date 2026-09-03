@@ -100,6 +100,9 @@ class BathDouble:
     def set_coupling_source(self, sources):
         pass
 
+    def on_iterate(self):
+        pass
+
     def commit_allocation(self):
         pass
 

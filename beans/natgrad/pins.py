@@ -1,5 +1,5 @@
 """The pin channel: constrains a species' (n, <E>) to the target's instead of leaving these weak,
-near-degenerate Fisher directions to a naive joint fit. Theory in PINS_THEORY.md."""
+near-degenerate Fisher directions to a naive joint fit."""
 
 from __future__ import annotations
 

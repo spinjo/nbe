@@ -88,6 +88,13 @@ class PicardConfig:
             raise ValueError(
                 f"picard.fixed_iters={self.fixed_iters} exceeds max_iters={self.max_iters}"
             )
+        if self.conv_patience != 1 and self.inner_tol is None and self.res_acc is None:
+            # conv_patience gates the tol-conv exit, which needs inner_tol or res_acc armed
+            raise ValueError(
+                f"picard.conv_patience={self.conv_patience} is inert: it gates the tol-conv exit, "
+                f"and neither picard.inner_tol nor picard.res_acc is set (both null -> that exit "
+                f"never fires). Arm one of them, or leave conv_patience at 1"
+            )
 
     @property
     def has_accept(self):
@@ -275,6 +282,8 @@ class ODEStepper:
         left. Combined across species by MAX, never pooled: pooling dilutes a small heterogeneous
         block by 1/sqrt(N_total) and hides an under-resolved step.
 
+        Records the per-species vectors to telemetry before collapsing them.
+
         Two device fetches rather than the four the separate reductions would cost."""
         n = len(self.particles)
         if not n:
@@ -306,9 +315,24 @@ class ODEStepper:
         got = torch.stack(chi + sv + fr + (err_terms or [])).tolist()
         chi_by = [v if noisefree[j] else v / self._CHI2_1_MEDIAN for j, v in enumerate(got[:n])]
         fres_by = [v / rows for v in got[2 * n : 3 * n]]
-        sval = max(v / rows for v in got[n : 2 * n])
-        err = None if err_terms is None else self._worst([math.sqrt(v) for v in got[3 * n :]])
-        return self._worst(chi_by), sval, self._worst(fres_by), err
+        sval_by = [v / rows for v in got[n : 2 * n]]
+        err_by = None if err_terms is None else [math.sqrt(v) for v in got[3 * n :]]
+        self._record_species_residuals(chi_by, sval_by, fres_by, err_by)
+        err = None if err_by is None else self._worst(err_by)
+        return self._worst(chi_by), max(sval_by), self._worst(fres_by), err
+
+    def _record_species_residuals(self, chi_by, sval_by, fres_by, err_by):
+        """The per-species residual vectors, plus which species `sval`'s max belongs to.
+
+        `sval` is unnormalised and in each species' own units, so its argmax is not a ranking:
+        `plateau`/`diverged` compare different species whenever it switches inside the patience
+        window. Recording the owner is what lets that be checked."""
+        tel = self.tel
+        tel.rec_species("res_redchi2", chi_by)
+        tel.rec_species("res_sval", sval_by)
+        tel.rec_species("res_fres", fres_by)
+        tel.rec_species("res_err", err_by)
+        tel.rec("sval_owner", max(range(len(sval_by)), key=sval_by.__getitem__))
 
     @staticmethod
     def _worst(values):
@@ -433,6 +457,8 @@ class ODEStepper:
             if a and b and b > 0
         ]
         tel.rec_iter("cond", max(conds) if conds else None)
+        # smallest KEPT singular value, not the ratio: says whether an rcond change bit
+        tel.rec_iter("sigma_min", fold("sigma_min", min))
         tel.rec_iter("rank_kept", fold("rank", lambda v: int(min(v))))
         tel.rec_iter("rank_trunc", fold("n_truncated", lambda v: int(max(v))))
         # damped dof: unlike rank_kept it responds to diag_shift, which is what suppresses the tail.
@@ -605,6 +631,7 @@ class ODEStepper:
         # every collision reads every species' f, so prepare ALL before assembling any step term
         for p in (*self.particles, *self._extra_particles):
             p.prepare(condition)
+        self.bath.on_iterate()  # state-functional bath terms, at the live iterate
         ys, g_targets, errs, err_stds, g_minuses, live_steps = [], [], [], [], [], []
         n_prev, wall = self.scheme.n_prev_solutions, 0.0
         self._push_coupling_source(dlogx, history, snapshots, it)
@@ -843,6 +870,7 @@ class ODEStepper:
             # the terminal iteration wrote theta past the state it prepared at
             for p in (*self.particles, *self._extra_particles):
                 p.prepare(condition)
+            self.bath.on_iterate()
         # a generic "big jump" bound that still allows large steps where the solution is frozen.
         # Cheap (no collision MC), so computed on every usable exit even when the guard is off.
         cfl = self._cfl_step(condition, itr.ys, itr.g_minuses, itr.weights)

@@ -9,6 +9,10 @@ import torch
 from beans.bessel import bessel_z2k2, bessel_zk1
 from beans.quadrature import get_nodes_weights
 from experiments.neff.qed import (
+    C4,
+    C5,
+    E_FIVE,
+    E_FOUR,
     E_SQ,
     make_qed_nodes,
     qed_correction,
@@ -105,17 +109,71 @@ def test_1d_moments_match_bessel_series(w):
 
 
 # --- the decisive test: thermodynamic consistency ------------------------------------------------
-@pytest.mark.parametrize("order", [2, 3])
+@pytest.mark.parametrize("order", [2, 3, 4, 5])
 @pytest.mark.parametrize("w", [0.3, 1.0, 3.0, 8.0])
-def test_rho_equals_T_dP_dT_minus_P(order, w):
+@pytest.mark.parametrize("k", [0, 1, 2])
+def test_rho_equals_T_dP_dT_minus_P(order, w, k):
     # exact for the continuum expressions, so any error in a coefficient, in the Delta hierarchy, or
     # in the 2D scheme's claim that L1 = T^2 dL0/dT shows up here. Residual = quadrature error only.
+    # At O(e^4)/O(e^5) it is also the ONLY check on tau dp/dtau, which those orders reconstruct from
+    # beans' own (rho, P) pairs rather than from EJLS's special functions j and k.
+    if order < 4 and k:
+        pytest.skip("the profile only enters from O(e^4)")
     nodes = _nodes()
     mass = torch.tensor(float(w))
     T = torch.tensor(1.0, requires_grad=True)
-    rho, P = qed_correction(T, mass, order, *nodes)
+    rho, P = qed_correction(T, mass, order, *nodes, profile_power=k)
     (dP_dT,) = torch.autograd.grad(P, T, create_graph=False, retain_graph=True)
     assert float(rho.detach()) == pytest.approx(float((T * dP_dT - P).detach()), rel=1e-9)
+
+
+# --- O(e^4) and O(e^5): EJLS 2511.04747 (D.41)-(D.44) --------------------------------------------
+def _order_increment(order, w, k=1, nodes=None):
+    """(rho, P) of `order` alone, i.e. minus everything below it."""
+    nodes = nodes or _nodes()
+    T, mass = torch.tensor(1.0), torch.tensor(float(w))
+    hi = qed_correction(T, mass, order, *nodes, profile_power=k)
+    lo = qed_correction(T, mass, order - 1 if order == 5 else 3, *nodes, profile_power=k)
+    return tuple(float(a - b) for a, b in zip(hi, lo, strict=True))
+
+
+@pytest.mark.parametrize("order,const", [(4, C4 * E_FOUR), (5, C5 * E_FIVE)])
+def test_the_massless_constant_is_all_that_survives_at_low_T(order, const):
+    """At T << m_e the e+- are gone, so p~^(2) and p~^(3) -- and with them both RG log terms -- die.
+    What is left is EJLS's constant, and whether it survives is exactly the profile question: k = 0
+    leaves the massless value standing forever (their treatment), k >= 1 damps it away."""
+    rho0, P0 = _order_increment(order, 40.0, k=0)
+    assert P0 == pytest.approx(math.pi**2 / 45 * const, rel=1e-9)
+    assert rho0 == pytest.approx(3 * P0, rel=1e-9)  # a constant pressure is a pure T^4
+    # ... and it is not small: as a share of the photon energy density it is a 1e-5 offset that
+    # never goes away, on a readout that divides by the ideal rho_gamma
+    assert abs(rho0) / (math.pi**2 / 15) > 1e-6
+    for k in (1, 2):
+        assert abs(_order_increment(order, 40.0, k=k)[0]) < 1e-12 * abs(rho0)
+
+
+def test_the_high_orders_carry_a_trace_anomaly_at_high_T():
+    """EJLS §4: from O(e^4) on, rho - 3P is nonzero even for T >> m_e, because the RG logs make the
+    pressure depend on T beyond T^4. It is why `qed_correction` must return rho and P separately."""
+    # laggauss: at w -> 0 the sqrt branch degenerates to a polynomial and the folded-Hermite
+    # rule built for that branch is ~1e-5 off here (see test_massless_anchors)
+    rho, P = _order_increment(4, 1e-6, k=0, nodes=_nodes(use_hermgauss=False))
+    # rho - 3P = -tau p' -> -(-e^2/(6 pi^2)) p~^(2)_/ln(0), the ln tau term's own derivative
+    want = -(E_SQ / (6 * math.pi**2)) * (-5 * E_SQ / 288)
+    assert rho - 3 * P == pytest.approx(-want, rel=1e-6)
+    assert abs(rho - 3 * P) > 1e-3 * abs(rho)
+
+
+def test_the_high_orders_are_a_1e_5_class_effect_where_decoupling_happens():
+    """Sizes in the delta-g_eff units of the instantaneous-decoupling estimate: a term e^n c_n in
+    EJLS eq. 4.1 adds delta_g = 2 e^n c_n while the plasma is relativistic. O(e^4) is a few 1e-5
+    and O(e^5) a few 1e-6, both above beans' solver bar."""
+    scale = 2 * 45 / math.pi**2  # P/T^4 -> delta g_eff
+    for w, lo4, hi4, hi5 in ((0.1, 1e-5, 3e-4, 3e-5), (1.0, 1e-6, 1e-4, 1e-5)):
+        d4 = abs(_order_increment(4, w)[1]) * scale
+        d5 = abs(_order_increment(5, w)[1]) * scale
+        assert lo4 < d4 < hi4, (w, d4)
+        assert d5 < hi5 and d5 < d4, (w, d5)
 
 
 def test_log_kernel_prefactor_is_pinned():
@@ -156,11 +214,14 @@ def test_vmap_and_grad_compose():
     torch.testing.assert_close(jac, grad, rtol=1e-10, atol=0)
 
 
-def test_deep_nonrelativistic_tail_is_finite():
+@pytest.mark.parametrize("order,k", [(3, 1), (4, 1), (5, 1), (5, 2)])
+def test_deep_nonrelativistic_tail_is_finite(order, k):
     # Run A marches to x = 1e3, i.e. w ~ 700: every moment underflows and the O(e^3) sqrt(d1) must
-    # not produce a NaN gradient.
+    # not produce a NaN gradient. From O(e^4) the same underflow reaches the mass profile, whose
+    # naive f**k form would differentiate to 0 * inf on exactly the autograd path the T_EM Newton
+    # solve takes -- and it takes it at every step, not only in a diagnostic.
     T = torch.tensor(1.0, requires_grad=True)
-    rho, P = qed_correction(T, torch.tensor(700.0), 3, *_nodes())
+    rho, P = qed_correction(T, torch.tensor(700.0), order, *_nodes(), profile_power=k)
     assert abs(float(rho.detach())) < 1e-300 and abs(float(P.detach())) < 1e-300
     (grad,) = torch.autograd.grad(rho, T)
     assert torch.isfinite(grad).all()

@@ -9,7 +9,7 @@ import pytest
 
 from experiments.neff.export import march_npz_arrays, write_march_npz
 
-META = {"exp_name": "neff_runC", "coupling": True, "species": ["nu_e", "nu_x"]}
+META = {"exp_name": "neff_nomix", "coupling": True, "species": ["nu_e", "nu_x"]}
 
 
 def _run_c(n=4):
@@ -38,7 +38,7 @@ def test_run_c_arrays_and_meta_roundtrip(tmp_path):
     assert np.allclose(d["rho_nu"][0], d["rho_nu0"])
 
     meta = json.loads(str(d["meta"]))
-    assert meta["exp_name"] == "neff_runC" and meta["species"] == ["nu_e", "nu_x"]
+    assert meta["exp_name"] == "neff_nomix" and meta["species"] == ["nu_e", "nu_x"]
     assert meta["n_steps"] == 4
 
 

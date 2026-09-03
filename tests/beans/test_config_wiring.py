@@ -61,7 +61,7 @@ def test_inner_mc_allocation_is_one_bool():
     """The per-process inner-MC split is a single bool: the old `collision.allocation` section
     (mode/floor/halflife) is gone, so a stale override of it fails to compose instead of silently
     doing nothing."""
-    for name in ("best_2to3", "neff_runC", "phi4_1"):
+    for name in ("best_2to3", "neff_nomix", "phi4_1"):
         cfg = _compose(name)
         assert "allocation" not in cfg.collision
         assert cfg.collision.allocate_dynamic is True
@@ -95,9 +95,9 @@ def test_march_npz_dir_off_by_default_in_every_neff_config():
     the stem is shared, so the caller separates arms by directory or by overriding the name."""
     for name in (
         "neff",
-        "neff_runB",
-        "neff_runC",
-        "neff_runC_fd",
+        "neff_uncoupled",
+        "neff_nomix",
+        "neff_nomix_fd",
         "neff_emonly",
         "neff_atao",
         "neff_atao_fd",
@@ -114,15 +114,15 @@ def test_march_npz_dir_off_by_default_in_every_neff_config():
 
 def test_neutrino_fd_is_declared_in_every_neff_config():
     """The FD cross-check has to be reachable as a plain CLI override from any neff-family config --
-    hydra's struct mode rejects an override of a key that only neff_runC_fd.yaml introduces, so the
+    hydra's struct mode rejects an override of a key that only neff_nomix_fd.yaml introduces, so the
     key is declared (false) in the base and the arm dies at config parse without it."""
-    for name in ("neff", "neff_runC", "neff_emonly", "neff_iia", "neff_iia_emonly"):
+    for name in ("neff", "neff_nomix", "neff_emonly", "neff_iia", "neff_iia_emonly"):
         cfg = _compose(name)
         assert cfg.model.neutrino_fd is False, name
         # the richer (T, mu) ansatz is the default arm; false is the one-parameter T-only form
         assert cfg.model.neutrino_fd_mu is True, name
-    assert _compose("neff_runC_fd").model.neutrino_fd is True
-    # the ATAO twin: same ansatz, one per EIGENSTATE, and it must keep the mixing bath (scan42_c)
+    assert _compose("neff_nomix_fd").model.neutrino_fd is True
+    # the ATAO twin: same ansatz, one per EIGENSTATE, and it must keep the mixing bath
     atao_fd = _compose("neff_atao_fd", overrides=["exp_type=neff_atao"])
     assert atao_fd.model.neutrino_fd is True
     assert atao_fd.bath._target_ == "experiments.neff.bath.NeffATAO"
@@ -143,9 +143,9 @@ def test_neff_iia_config_wires_the_bsm_species_to_the_em_node():
     assert not cfg.em_closure.enabled  # its rho_EM0 baseline does not know about the BSM species
     # the first march step is committed with NO error estimate, and with BSM species x0 can already be
     # inside the phi/A' annihilation: 0.2 costs -3.4e-3 in N_eff at m_phi=30, 0.02 costs +4e-5
-    assert cfg.evolution.dlogx <= 0.02 < _compose("neff_runC").evolution.dlogx
+    assert cfg.evolution.dlogx <= 0.02 < _compose("neff_nomix").evolution.dlogx
     # the neutrino sector is untouched: same species, same processes as Run C
-    runc = _compose("neff_runC")
+    runc = _compose("neff_nomix")
     assert cfg.model.processes == runc.model.processes
     assert len(cfg.particles.modules) == len(runc.particles.modules)
     # Run A variant marches the EM sector alone on a dense fixed grid
@@ -251,17 +251,38 @@ def test_force_mlp_override_builds_net_at_zero_condition_dim():
 
 
 def test_neff_atao_config_marches_three_eigenstates_on_the_default_scheme():
-    """ATAO surface: three marched species at dofs=2 (one eigenstate each, nu + nubar), the seven
-    oscillation constants wired to the bath, and Run C's own physics -- same window, same processes,
-    nu->EM coupling ON -- so (this arm) - (neff_runC) is the mixing imprint and nothing else.
-    The V8 closure levers are gone with the closure."""
+    """ATAO surface: three marched species at dofs=2 (one eigenstate each, nu + nubar), every
+    oscillation, coupling-scheme and self-potential knob wired to the bath, and Run C's own physics
+    -- same window, same processes, nu->EM coupling ON -- so (this arm) - (neff_nomix) is the mixing
+    imprint and nothing else. The V8 closure levers are gone with the closure."""
     cfg = _compose("neff_atao", overrides=["exp_type=neff_atao"])
-    runC = _compose("neff_runC")
+    runC = _compose("neff_nomix")
     assert len(cfg.particles.modules) == 3
     assert cfg.model.neutrino.dofs == 2  # applied to all three modules by init_physics_pre
     assert cfg.bath._target_ == "experiments.neff.bath.NeffATAO"
-    for key in ("sin2_th12", "sin2_th13", "sin2_th23", "dm2_21", "dm2_31", "m_W", "m_Z"):
+    wired = (
+        "sin2_th12",
+        "sin2_th13",
+        "sin2_th23",
+        "inverted_ordering",
+        "dm2_21",
+        "dm2_3l_no",
+        "dm2_3l_io",
+        "m_W",
+        "m_Z",
+        "coupling_scheme",
+        "coupling_shift",
+        "self_potential",
+        "self_potential_num_quad",
+        "self_potential_floor",
+    )
+    for key in wired:
         assert cfg.bath[key] == cfg.model.mixing[key], key
+    # every mixing key reaches the bath: an undeclared one is a silent hole, not an override
+    assert set(cfg.model.mixing) == set(wired)
+    assert cfg.model.mixing.inverted_ordering is False
+    assert cfg.model.mixing.self_potential is True
+    assert cfg.model.mixing.coupling_scheme == "ht_me"
     assert cfg.model.processes == runC.model.processes == "all"
     assert cfg.model.background.coupling is runC.model.background.coupling is True
     assert cfg.evolution.logx_min == runC.evolution.logx_min
@@ -277,7 +298,7 @@ def test_build_stepper_refuses_a_picard_with_no_reachable_accept():
     with exit code 0 (hscan1's plat_off arm, 2 x 74 min of GPU for a garbage npz)."""
     from experiments.stepper_factory import _checked_picard
 
-    cfg = _compose("neff_runC")
+    cfg = _compose("neff_nomix")
     assert _checked_picard(cfg).has_accept  # the shipped defaults are fine
     cfg.picard.chi2_acc = None
     cfg.picard.eta_plateau = None
@@ -296,7 +317,7 @@ def test_electron_particle_solver_diag_shift_reaches_both_targets(shift):
     key the constructor rejects passes the check and then dies in every array task. Putting the knob
     on `AbstractParticle` rather than on `EMParticle` is what makes it target-independent."""
     over = [] if shift is None else [f"electron_particle.solver_diag_shift={shift}"]
-    cfg = _compose("neff_runC", ["model.background.qed_order=3", *over])
+    cfg = _compose("neff_nomix", ["model.background.qed_order=3", *over])
     m = cfg.model
     want = 1e-12 if shift is None else shift
 
@@ -318,5 +339,5 @@ def test_electron_particle_solver_diag_shift_reaches_both_targets(shift):
         e.qed_num_quad_2d = m.background.qed_num_quad_2d
     em = instantiate(e, _convert_="all")
     assert em.solver_diag_shift == want
-    # one parameter, so this knob can only rescale the step by 1/(1+ds) -- see HSCAN_PRECISION R23
+    # one parameter, so this knob can only rescale the step by 1/(1+ds)
     assert sum(p.numel() for p in em.parameters()) == 1

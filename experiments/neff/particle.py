@@ -19,7 +19,7 @@ import torch
 from beans.conditioning import ConditionPrior
 from beans.particle import EquilibriumParticle, boson_rho_P
 from beans.quadrature import get_nodes_weights
-from experiments.neff.qed import QED_ORDERS, make_qed_nodes, qed_correction
+from experiments.neff.qed import QED_ORDERS, QED_PROFILE_POWERS, make_qed_nodes, qed_correction
 
 
 class EMParticle(EquilibriumParticle):
@@ -29,6 +29,7 @@ class EMParticle(EquilibriumParticle):
         photon_dofs: int = 2,
         qed_order: int = 0,
         qed_num_quad_2d: int = 32,
+        qed_profile_power: int = 1,
         condition_prior=None,
         **kwargs,
     ):
@@ -64,6 +65,10 @@ class EMParticle(EquilibriumParticle):
         self.supports_pins = False
         self._qed_order = int(qed_order)
         assert self._qed_order in QED_ORDERS, f"qed_order={qed_order} not in {QED_ORDERS}"
+        self._qed_profile_power = int(qed_profile_power)
+        assert self._qed_profile_power in QED_PROFILE_POWERS, (
+            f"qed_profile_power={qed_profile_power} not in {QED_PROFILE_POWERS}"
+        )
         if self._qed_order:
             assert self.dofs == 4, "qed.py bakes in the e+- dofs=4 moment prefactor"
             for name, buf in zip(
@@ -107,6 +112,7 @@ class EMParticle(EquilibriumParticle):
             self._qed_uz,
             self._qed_t,
             self._qed_tw,
+            profile_power=self._qed_profile_power,
         )
 
     def qed_eos_reference(self):

@@ -1,7 +1,7 @@
 """The ATAO frame V(x, y) -- the ONE place oscillations and matter effects enter the march.
 
-No Monte Carlo here: V is a closed-form function of H_eff, so every claim NEFF_MIXING.md §3 makes
-about it (limits, continuity, no level crossings, the transfer function) is a cheap exact check.
+No Monte Carlo here: V is a closed-form function of H_eff, so every claim about it (limits,
+continuity, no level crossings, the transfer function) is a cheap exact check.
 The vacuum transfer asymptote is also the sign/normalisation test on `mx.h_eff`.
 """
 
@@ -86,9 +86,9 @@ def test_the_matter_limit_pins_the_lowest_state_on_the_electron_flavour():
 
 
 def test_sorted_labels_never_cross_over_the_whole_matter_to_vacuum_sweep():
-    """No level crossings (NEFF_MIXING.md §2.3): the minimum sorted gap over the whole sweep is the
-    VACUUM 1-2 splitting dm2_21, i.e. 0.0296 * omega_31 -- so an ascending-eigenvalue labelling is
-    continuous and needs no tracking."""
+    """No level crossings: the minimum sorted gap over the whole sweep is the vacuum 1-2 splitting
+    dm2_21, i.e. 0.0296 * omega_31 -- so an ascending-eigenvalue labelling is continuous and needs
+    no tracking."""
     y = torch.tensor([5.0])
     a = math.exp(0.0) / ME
     w31_vac = float(mx.DM2_31 * a**2 / (2 * y))
@@ -196,15 +196,68 @@ def test_the_closed_form_frame_reproduces_eigh_over_the_whole_matter_sweep():
         assert float((P - Q).abs().max()) < 1e-9
 
 
-def test_a_neutrino_self_potential_falls_back_on_the_general_solver():
-    """rho_nu is not proportional to Pi_e, so it breaks the rank-one structure the arrowhead rests
-    on. The hook must therefore route back through eigh rather than silently ignoring it."""
-    y = torch.linspace(0.5, 10.0, 5, dtype=torch.float64)
-    rho_nu = torch.diag(torch.tensor([0.3, -0.2, 0.05], dtype=torch.float64))
+@pytest.mark.parametrize("scale", [1e-3, 1.0])
+def test_the_self_potential_keeps_the_arrowhead_path(scale):
+    """rho_nu is not proportional to Pi_e, so it breaks the rank-one structure `arrowhead_reduction`
+    rests on -- but not the one-parameter pencil, because rho_nu is momentum-integrated. One per-y
+    mu-tau rotation (`mx.matter_arrowhead`) restores the shape, and it has to agree with `eigh` on
+    BOTH the spectrum and the projectors, at a self-term worth 1e-3 of the matter term and at one
+    worth all of it.
+
+    `scale` is relative to rho_e + P_e: physically it is <= 1e-3, and the large arm is there to show
+    the rotation, not a small perturbation, is what makes this exact."""
+    torch.manual_seed(3)
+    y = torch.logspace(-1.0, 1.0, 32, dtype=torch.float64)
+    m = torch.randn(3, 3, dtype=torch.float64)
+    rho_nu = scale * 1e-3 * (m + m.T) / (m + m.T).norm()
     f = MatterFrame(_Electron(1e-3, 0.0), mx.Couplings(GF), rho_nu_fn=lambda: rho_nu)
+    f.refresh_rho_nu()
     lam, V = f.frame(y)
-    ref_lam, _ = torch.linalg.eigh(f.h_eff(y))
+    ref_lam, ref_V = torch.linalg.eigh(f.h_eff(y))
     assert torch.allclose(lam, ref_lam, rtol=1e-12)
+    # projectors, so the column-sign convention is not part of the comparison
+    P = torch.einsum("...ai,...bi->...iab", V, V)
+    Q = torch.einsum("...ai,...bi->...iab", ref_V, ref_V)
+    assert float((P - Q).abs().max()) < 1e-12
     # ... and the potential is actually felt: dropping it moves the spectrum
     plain, _ = MatterFrame(_Electron(1e-3, 0.0), mx.Couplings(GF)).frame(y)
     assert float((plain - lam).abs().max()) > 0.0
+
+
+@pytest.mark.parametrize("n", [1, 5, 64])
+def test_the_self_potential_broadcasts_over_any_momentum_grid(n):
+    """One control point, any number of momenta: the cached rho_nu is a single matrix and the
+    per-y rotation is what carries the y-dependence, so no grid length is special."""
+    rho_nu = 1e-4 * torch.tensor([[2.0, 1.0, -0.5], [1.0, -1.0, 0.3], [-0.5, 0.3, -1.0]])
+    f = MatterFrame(_Electron(1e-3, 0.0), mx.Couplings(GF), rho_nu_fn=lambda: rho_nu[None])
+    f.refresh_rho_nu()
+    y = torch.logspace(-1.0, 1.0, n, dtype=torch.float64)
+    lam, V = f.frame(y)
+    assert lam.shape == (n, 3) and V.shape == (n, 3, 3)
+    assert torch.allclose(lam, torch.linalg.eigvalsh(f.h_eff(y)), rtol=1e-12)
+
+
+def test_the_self_potential_is_traceless_and_gated_below_the_floor():
+    """Only the traceless part acts, and below `rho_nu_floor` even that is dropped: at x_0 the
+    three eigen-occupations are equal up to fit noise, so the traceless rho_nu there is noise."""
+    y = torch.logspace(-1.0, 1.0, 16, dtype=torch.float64)
+    pure_trace = 3.7 * torch.eye(3, dtype=torch.float64)
+    f = MatterFrame(_Electron(1e-3, 0.0), mx.Couplings(GF), rho_nu_fn=lambda: pure_trace)
+    f.refresh_rho_nu()
+    assert f.rho_nu_split == pytest.approx(0.0, abs=1e-15)
+    plain, _ = MatterFrame(_Electron(1e-3, 0.0), mx.Couplings(GF)).frame(y)
+    assert torch.allclose(f.frame(y)[0], plain, rtol=1e-14)
+    tilt = pure_trace + 1e-8 * torch.diag(torch.tensor([1.0, -1.0, 0.0], dtype=torch.float64))
+    gated = MatterFrame(
+        _Electron(1e-3, 0.0), mx.Couplings(GF), rho_nu_fn=lambda: tilt, rho_nu_floor=1e-6
+    )
+    gated.refresh_rho_nu()
+    assert gated._rho_nu is None  # 1.3e-9 of the trace: below the floor
+    live = MatterFrame(
+        _Electron(1e-3, 0.0), mx.Couplings(GF), rho_nu_fn=lambda: tilt, rho_nu_floor=1e-12
+    )
+    live.refresh_rho_nu()
+    assert live._rho_nu is not None
+    # the trace is gone: what is left is roundoff on the 3.7 that went in
+    assert float(live._rho_nu.diagonal().sum().abs()) < 1e-14
+    assert float((live.frame(y)[0] - gated.frame(y)[0]).abs().max()) > 0.0

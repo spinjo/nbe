@@ -11,6 +11,7 @@ import torch
 from beans.bath import Bath, CollisionStepTerm, CollisionTerm
 from beans.kinematics import minkowski_inner
 from beans.logger import LOGGER
+from beans.quadrature import get_nodes_weights
 from experiments.neff import atao
 from experiments.neff import mixing as mx
 
@@ -48,9 +49,9 @@ class NeffBathBase(Bath):
         # (gV, gA) are the electron's EFFECTIVE low-energy NC couplings, gL = (gV+gA)/2, gR = (gV-gA)/2:
         # the literature's g_L = -0.273, g_R = 0.233 (Bennett 2012.02726 Table 1, the PDG radiatively
         # corrected values), NOT the tree-level -1/2 + sin2w / sin2w with sin2w(0) = 0.23871, which
-        # overstates the nu_e-e rate by 3.4 % (NEFF_MIXING.md 12.17)
+        # overstates the nu_e-e rate by 3.4 %
         self.couplings = {"me": me, "GF": GF, "gV": gV, "gA": gA}
-        self.em_coupling = bool(em_coupling)  # nu->EM energy flux Q in the T_EM source (Run C)
+        self.em_coupling = bool(em_coupling)  # nu->EM energy flux Q in the T_EM source
         # the experiment wires the EM species in as ip=em_ip, so get_collision_step_term returns the
         # energy-balance source there
         self.em_marched = bool(em_marched)
@@ -366,10 +367,17 @@ class NeffATAO(NeffBathBase):
         m_W=mx.M_W,
         m_Z=mx.M_Z,
         dm2_21=mx.DM2_21,
-        dm2_31=mx.DM2_31,
+        inverted_ordering=False,
+        dm2_3l_no=mx.DM2_3L_NO,
+        dm2_3l_io=mx.DM2_3L_IO,
         sin2_th12=mx.SIN2_TH12,
         sin2_th13=mx.SIN2_TH13,
         sin2_th23=mx.SIN2_TH23,
+        coupling_scheme="ht_me",
+        coupling_shift=0.0,
+        self_potential=True,
+        self_potential_num_quad=48,
+        self_potential_floor=1e-6,
         **kwargs,
     ):
         super().__init__(me, GF, gV, gA, *args, **kwargs)
@@ -379,6 +387,9 @@ class NeffATAO(NeffBathBase):
         assert len(nu_ips) == atao.N_FLAVOURS, (
             f"ATAO marches {atao.N_FLAVOURS} eigenstates, so bath indices {nu_ips} must be "
             f"{atao.N_FLAVOURS} neutrino species"
+        )
+        dm2_31 = mx.dm2_31(
+            inverted_ordering, dm2_21=dm2_21, dm2_3l_no=dm2_3l_no, dm2_3l_io=dm2_3l_io
         )
         self.osc = mx.Couplings(
             GF,
@@ -390,10 +401,27 @@ class NeffATAO(NeffBathBase):
             sin2_th13=sin2_th13,
             sin2_th23=sin2_th23,
         )
-        self.frame = atao.MatterFrame(self.electron, self.osc)
+        # `gv_ga` is the flavour-blind scalar pair; every other key is a row of
+        # mx.COUPLING_SCHEMES, flavour-diagonal
+        self.weak = (
+            mx.WeakCouplings.from_gv_ga(gV, gA)
+            if coupling_scheme == "gv_ga"
+            else mx.WeakCouplings.from_scheme(coupling_scheme, shift=coupling_shift)
+        )
+        self.frame = atao.MatterFrame(
+            self.electron,
+            self.osc,
+            rho_nu_fn=(self._rho_nu if self_potential else None),
+            rho_nu_floor=self_potential_floor,
+        )
         self.state = atao.ATAOState([self.particles[i] for i in nu_ips], self.frame)
+        # Gauss-Laguerre in y for the self-potential's f y^3 average; the rule only has to weight
+        # the projector (see ATAOState.energy_matrix), so it is nowhere near the moment quadrature
+        self._sp_num_quad = int(self_potential_num_quad)
+        self._sp_rule = None  # (nodes, weights), built on the first call at the live device
 
-        kw = {"particles": self.particles, "state": self.state, **self.couplings}
+        kw = {"particles": self.particles, "state": self.state, "me": me, "GF": GF}
+        kw["weak"] = self.weak
         em = self.em_ip
         self.process_list = []
         self.process_list_by_particle = {i: [] for i in range(len(self.particles))}
@@ -419,16 +447,48 @@ class NeffATAO(NeffBathBase):
         self._alarmed = set()
         LOGGER.info(
             f"Initialized ATAO: {len(self.process_list)} processes on {len(nu_ips)} eigenstates, "
-            f"angles {self.osc.angles}, dm2 ({dm2_21:.3g}, {dm2_31:.3g})"
+            f"angles {self.osc.angles}, {'inverted' if inverted_ordering else 'normal'} ordering, "
+            f"dm2 ({dm2_21:.3g}, {dm2_31:.3g}), "
+            f"couplings {coupling_scheme}{f'{coupling_shift:+g} sigma' if coupling_shift else ''} "
+            f"{self.weak}, self-potential {'on' if self_potential else 'off'}"
         )
+
+    # --- the nu self-potential (B21 eq. 2.4) -------------------------------------------------------
+
+    @torch.no_grad()
+    def _rho_nu(self):
+        """(B, 3, 3) the neutrino energy-density matrix H_eff's self-term reads.
+
+        Called only from `MatterFrame.refresh_rho_nu`, against the frame the previous value built.
+        """
+        nu = self.state.particles[0]
+        if self._sp_rule is None:
+            nodes, weights = get_nodes_weights(self._sp_num_quad, dtype=torch.float64)
+            device = nu.get_energy_density().device
+            self._sp_rule = (
+                nodes.to(device=device),
+                (weights * nodes.exp() * nodes**3).to(device=device),
+            )
+        nodes, weights = self._sp_rule
+        cond = nu.condition
+        # the neutrinos' prepared batch is the outer sample count, not a control-point grid, so
+        # the quadrature is laid out over it and then collapsed: with no condition axes every row
+        # is the same control point, and a single row broadcasts against the other grids the frame
+        # is evaluated on
+        y = nodes.to(dtype=cond.dtype).unsqueeze(0).expand(cond.shape[0], -1)
+        m = self.state.energy_matrix(y, weights.to(dtype=y.dtype))
+        return m[:1] if cond.shape[1] == 0 else m
+
+    def on_iterate(self):
+        self.frame.refresh_rho_nu()
 
     # --- telemetry: the two ratios ATAO rests on, measured on the solution --------------------------
 
     @torch.no_grad()
     def atao_diagnostics(self, y: torch.Tensor):
-        """Per-step meters, no MC draw: the two small parameters of NEFF_MIXING.md §3.2 plus the
-        flavour read-outs. `y` follows the ordinary particle broadcasting rule (the prepared batch
-        must be 1 or len(y)), like every other telemetry grid."""
+        """Per-step meters, no MC draw: ATAO's two small parameters plus the flavour read-outs.
+        `y` follows the ordinary particle broadcasting rule (the prepared batch must be 1 or
+        len(y)), like every other telemetry grid."""
         y = y.reshape(-1)
         lam, V = self.frame.frame(y)
         # row 0's Hubble stands for the batch: these are scalar meters, not the physics path
@@ -441,8 +501,8 @@ class NeffATAO(NeffBathBase):
         # gates the alarm: at x0 (T ~ 50 MeV) omega/H < 1 for the top-y modes AND Gamma/omega ~ 1e3
         # holds f_1 = f_2 = f_3, so the premise is not thin there, it is empty.
         # PER PAIR, and NUMBER-WEIGHTED: a raw max of (f_max - f_min)/f_mean reads the pretrain
-        # noise in the exponential tail, where there are no neutrinos -- scan40's null arm, whose
-        # frame is the identity to machine precision, reported 2.9 on that meter (§12.14).
+        # noise in the exponential tail, where there are no neutrinos -- a null arm whose frame is
+        # the identity to machine precision reads 2.9 on that meter.
         f = self.state.occupancies(y)
         w = y**3
         norm = (w * f.mean(dim=-1)).sum().clamp(min=self.tiny)
@@ -450,12 +510,15 @@ class NeffATAO(NeffBathBase):
         off = 1.0 - torch.eye(atao.N_FLAVOURS, dtype=f.dtype, device=f.device)
         # the share of the neutrino number carried by pair (i, j), over how many e-folds that pair
         # takes to oscillate: small either because the pair is degenerate or because its frame is
-        # fast. Threshold provisional -- scan41 calibrates it against the measured imprint.
+        # fast. The threshold is provisional, not calibrated against the measured imprint.
         risk = (split / omega.clamp(min=self.tiny)).sum(dim=0) / norm * off
         out = {
             "gap_over_H": float(gap.min()),
             "f_split": float((split.sum(dim=0) / norm * off).max()),
             "atao_risk": float(risk.max()),
+            # ||traceless rho_nu||_F / Tr rho_nu: the share of the self-potential that acts at
+            # all. Below `self_potential_floor` the frame reads it as zero.
+            "rho_nu_split": self.frame.rho_nu_split,
         }
         self._alarm(
             "atao_risk",

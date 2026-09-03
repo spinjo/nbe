@@ -4,7 +4,7 @@ Replaces B iid outer-momentum draws with an equal-mass stratified draw (one jitt
 1/B-quantile stratum), which keeps every weighted sum S[h] = sum_i h(y_i)/(B q(y_i)) unbiased while
 cutting its variance from the iid O(1/B) to O(1/B^2). Not the O(1/B^3) a bounded-derivative
 integrand would give: the exponential momentum tail makes h/q polylog rather than smooth in
-quantile space, and that sets the realized rate (STRATIFIED_THEORY.md).
+quantile space, and that sets the realized rate.
 
 Every outer-draw law is, in z = kin/T space, q(z) = M(z)*w(z)/Z: a Gamma mixture M times an
 optional bounded acceptance weight w in (0,1]. w=None means an exact closed-form CDF; w!=None needs

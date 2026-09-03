@@ -8,7 +8,7 @@ runs the real `collision_contribution` on ONE FIXED phase-space draw -- no Monte
 statistics, machine precision -- for all four families and both a CC-enhanced and an NC-only
 eigenstate.
 
-Two exact statements do the work (NEFF_MIXING.md §4):
+Two exact statements do the work:
   * degenerate occupations make F = f*1 in EVERY frame, and Tr is frame-independent, so the three
     species' rates must SUM to the scalar sector total at any mixing angles;
   * at zero angles V = 1 exactly, so each species must match its scalar twin one by one.
@@ -62,6 +62,9 @@ def _no_mixing_kwargs(parts):
     return {"particles": parts, "me": ME, "GF": GF, "gV": GV, "gA": GA}
 
 
+WEAK = mx.WeakCouplings.from_gv_ga(GV, GA)  # the ATAO form of the scalar reference's couplings
+
+
 def _fixed_draw(proc, y1, nsamples=8, seed=17):
     """One phase-space draw, frozen: both operators then integrate the SAME points."""
     torch.manual_seed(seed)
@@ -87,7 +90,9 @@ def _assert_matches(atao_procs, scalar_proc, y1, seed, key="integrand"):
 
 
 def _atao_procs(bath, parts, nu, cls, **kwargs):
-    kw = {"state": bath.state, "species": nu - 1, **_no_mixing_kwargs(parts), **kwargs}
+    scalar = _no_mixing_kwargs(parts)
+    kw = {"state": bath.state, "species": nu - 1, "weak": WEAK, **kwargs}
+    kw.update({k: scalar[k] for k in ("particles", "me", "GF")})
     return cls(**kw)
 
 
@@ -283,7 +288,7 @@ def test_the_rotated_trace_is_the_flavour_trace():
 def test_the_rotated_gain_and_loss_rates_are_non_negative_on_any_physical_state():
     """Ghat_i, Lhat_i >= 0 is what makes kappa a Patankar rate. It is rigorous: each W map is a sum
     of congruences with a PSD coefficient matrix, so K_G and K_L are PSD on a PSD state and their
-    rotated diagonals are expectation values (NEFF_MIXING.md §4)."""
+    rotated diagonals are expectation values."""
     gen = torch.Generator().manual_seed(7)
     B = 8
     Fs = []

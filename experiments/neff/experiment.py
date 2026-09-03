@@ -78,6 +78,7 @@ class NeffNoMixingExperiment(MarchingExperiment):
             e.photon_dofs = m.photon.dofs
             e.qed_order = m.background.qed_order
             e.qed_num_quad_2d = m.background.qed_num_quad_2d
+            e.qed_profile_power = m.background.qed_profile_power
 
     def init_physics_post(self):
         m = self.cfg.model
@@ -435,6 +436,7 @@ class NeffNoMixingExperiment(MarchingExperiment):
             coupling=bool(self.bath.em_coupling),
             em_only=bool(self.em_only),
             qed_order=int(m.background.qed_order),
+            qed_profile_power=int(m.background.qed_profile_power),
             processes=str(m.processes),
             gV=float(m.gV),
             gA=float(m.gA),
@@ -693,7 +695,7 @@ class NeffNoMixingExperiment(MarchingExperiment):
 
 
 class NeffATAOExperiment(NeffNoMixingExperiment):
-    """`neff_atao`: the QKEs of Sec. 5.1 in the ATAO-(V,0) scheme (NEFF_MIXING.md).
+    """`neff_atao`: the QKEs of Sec. 5.1 in the ATAO-(V,0) scheme.
 
     ``self.particles`` are the three eigenstates of H_eff, ordinary marched species on the standard
     path (own draw, own SCALAR Patankar rate, standard pretrain/pins/telemetry). Oscillations and
@@ -719,6 +721,24 @@ class NeffATAOExperiment(NeffNoMixingExperiment):
         y = self.val_grids[0].reshape(-1)
         for key, val in self.bath.atao_diagnostics(y).items():
             self.telemetry.rec(key, val)
+
+    def _npz_meta_extra(self):
+        # the physics inputs an arm is scanned over, without which two arms of one config match
+        mix = self.cfg.model.mixing
+        return dict(
+            sin2_th12=float(mix.sin2_th12),
+            sin2_th13=float(mix.sin2_th13),
+            sin2_th23=float(mix.sin2_th23),
+            inverted_ordering=bool(mix.inverted_ordering),
+            dm2_21=float(mix.dm2_21),
+            dm2_31=float(self.bath.osc.dm2_31),
+            coupling_scheme=str(mix.coupling_scheme),
+            coupling_shift=float(mix.coupling_shift),
+            self_potential=bool(mix.self_potential),
+            g_l=list(self.bath.weak.g_l),
+            g_r=list(self.bath.weak.g_r),
+            neutrino_fd=bool(self.cfg.model.neutrino_fd),
+        )
 
 
 class NeffIIAExperiment(NeffNoMixingExperiment):

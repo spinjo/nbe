@@ -157,6 +157,16 @@ def test_picard_config_rejects_an_iterate_floor_above_its_cap():
     PicardConfig(max_iters=30, min_iters=29, fixed_iters=30)
 
 
+def test_picard_config_rejects_an_inert_conv_patience():
+    """conv_patience counts iterates inside the inner_tol/res_acc bar; with neither armed the
+    counter never leaves 0, so an arm that raised it and reported a null measured nothing."""
+    with pytest.raises(ValueError, match="conv_patience=3 is inert"):
+        PicardConfig(conv_patience=3)
+    PicardConfig(conv_patience=3, inner_tol=0.1)
+    PicardConfig(conv_patience=3, res_acc=1e-3)
+    PicardConfig(conv_patience=1)  # the default is inert too, but says nothing and asks for nothing
+
+
 def test_windowed_plateau_lets_steady_slow_descent_continue():
     """The exit-plateau criterion is windowed: a steady descent that improves the solve loss by less
     than eta_plateau EACH iteration but clears it CUMULATIVELY over `patience` iterations is NOT a

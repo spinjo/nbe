@@ -89,10 +89,12 @@ class FakeFixedController(StepController):  # the base supplies ceiling()
         self.dlogx_floor = dlogx  # as FixedStep: on_reject is then a well-defined no-op
         self.on_reject_calls = 0
 
-    def next_dlogx(self, last_result=None):
+    # `logx` says which ceiling the control state may sit at; the march passes it so the state
+    # cannot stay parked above dlogx_max_tail for the whole tail (controllers.py _commit_dlogx)
+    def next_dlogx(self, last_result=None, logx=None):
         return self.dlogx
 
-    def on_reject(self, *, shrink):
+    def on_reject(self, *, shrink, logx=None):
         self.on_reject_calls += 1
         self.dlogx = max(self.dlogx * shrink, self.dlogx_floor)
         return self.dlogx

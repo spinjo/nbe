@@ -1,5 +1,5 @@
-"""T1 of NEFF_MIXING_PLAN.md: the real/imaginary-split QKE kernels against a slow complex
-reference of eqs. (121)-(154), plus the flavour algebra (layout, H_eff, Omega) of §1.1-§1.3."""
+"""The real/imaginary-split QKE kernels against a slow complex reference of eqs. (121)-(154),
+plus the flavour algebra (layout, H_eff, Omega)."""
 
 import math
 
@@ -62,11 +62,14 @@ def test_pmns_is_orthogonal_and_matches_pdg_entries():
 
 
 def test_vacuum_matrix_has_the_nufit_offdiagonal_scale():
-    # §3's sign analysis quotes these entries in eV^2; the module works in MeV^2 (1 eV^2 = 1e-12 MeV^2)
+    # §3's sign analysis quotes these entries in eV^2; the module works in MeV^2 (1 eV^2 = 1e-12
+    # MeV^2). Values at the NuFIT 6.1 defaults; §3 was written at 0.307/0.0220/0.546, whose
+    # upper-octant theta23 puts (0, 2) at 2.21e-4 instead. The 5 % window is the point -- these
+    # are the SCALES the sign analysis rests on, not a fit.
     vac = mx.vacuum_matrix(dtype=torch.float64) * 1e12
     assert torch.allclose(vac, vac.T, atol=1e-18)
-    assert vac[0, 1].item() == pytest.approx(2.92e-4, rel=0.05)
-    assert vac[0, 2].item() == pytest.approx(2.21e-4, rel=0.05)
+    assert vac[0, 1].item() == pytest.approx(2.79e-4, rel=0.05)
+    assert vac[0, 2].item() == pytest.approx(2.46e-4, rel=0.05)
     assert vac[1, 2].item() == pytest.approx(1.20e-3, rel=0.05)
 
 
@@ -105,7 +108,7 @@ def _assert_kernels_match(re_g, im_g, re_l, im_l, k_g_ref, k_l_ref):
 def test_nu_electron_kernels_match_the_complex_reference():
     B = 6
     s, t, u, me2, gf2 = _mandelstams(B, seed=11)
-    w = mx.w_nu_electron(s, t, u, me2, gf2, -0.5 + 2.0 * 0.231, -0.5)
+    w = mx.w_nu_electron(s, t, u, me2, gf2, mx.WeakCouplings.from_gv_ga(-0.5 + 2.0 * 0.231, -0.5))
     F3 = _random_state(B, seed=1)
     gen = torch.Generator().manual_seed(2)
     f2, f4 = (torch.rand(B, generator=gen, dtype=torch.float64) * 0.8 for _ in range(2))
@@ -117,7 +120,9 @@ def test_nu_electron_kernels_match_the_complex_reference():
 def test_nu_annihilation_kernels_match_the_complex_reference():
     B = 6
     s, t, u, me2, gf2 = _mandelstams(B, seed=12)
-    w = mx.w_nu_annihilation(s, t, u, me2, gf2, -0.5 + 2.0 * 0.231, -0.5)
+    w = mx.w_nu_annihilation(
+        s, t, u, me2, gf2, mx.WeakCouplings.from_gv_ga(-0.5 + 2.0 * 0.231, -0.5)
+    )
     F2 = _random_state(B, seed=4)
     gen = torch.Generator().manual_seed(5)
     f3, f4 = (torch.rand(B, generator=gen, dtype=torch.float64) * 0.8 for _ in range(2))
@@ -169,7 +174,7 @@ def test_nu_electron_weight_reproduces_the_scalar_scattering_amplitude():
     B = 5
     s, t, u, me2, gf2 = _mandelstams(B, seed=21)
     gV, gA = -0.5 + 2.0 * 0.231, -0.5
-    w = mx.w_nu_electron(s, t, u, me2, gf2, gV, gA)
+    w = mx.w_nu_electron(s, t, u, me2, gf2, mx.WeakCouplings.from_gv_ga(gV, gA))
     ge1, gt1, ge2 = gV + gA, gV - gA, gV**2 + gA**2
     for a, delta in ((0, 1.0), (1, 0.0), (2, 0.0)):
         C = ge2 + 2.0 * delta * (1.0 + ge1)
@@ -185,7 +190,7 @@ def test_nu_annihilation_weight_reproduces_the_scalar_annihilation_amplitude():
     B = 5
     s, t, u, me2, gf2 = _mandelstams(B, seed=22)
     gV, gA = -0.5 + 2.0 * 0.231, -0.5
-    w = mx.w_nu_annihilation(s, t, u, me2, gf2, gV, gA)
+    w = mx.w_nu_annihilation(s, t, u, me2, gf2, mx.WeakCouplings.from_gv_ga(gV, gA))
     ge1, gt1 = gV + gA, gV - gA
     for a, delta in ((0, 1.0), (1, 0.0), (2, 0.0)):
         cL, cR = ge1 + 2.0 * delta, gt1
@@ -335,3 +340,72 @@ def test_the_arrowhead_reduction_is_a_similarity_that_fixes_the_matter_axis():
         assert float(s[0]) <= float(s[1])
         assert abs(float(head) - float(arrow[0, 0])) == 0.0
         assert torch.allclose(z, torch.stack([arrow[0, 1], arrow[0, 2]]), atol=0)
+
+
+# --- inputs: mass ordering and the weak-coupling schemes -----------------------------------------
+
+
+def test_the_mass_ordering_follows_nufits_dm2_3l_convention():
+    """NuFIT quotes ONE splitting per ordering: Dm2_31 for NO, Dm2_32 for IO. The vacuum matrix
+    wants m3^2 - m1^2 in both cases, so IO has to pick up dm2_21."""
+    assert mx.dm2_31(False) == mx.DM2_3L_NO
+    assert mx.dm2_31(True) == pytest.approx(mx.DM2_3L_IO + mx.DM2_21, rel=1e-15)
+    assert mx.dm2_31(True) < 0.0 < mx.dm2_31(False)
+    with pytest.raises(AssertionError, match="inverted_ordering"):
+        mx.dm2_31("inverted")  # a truthy STRING would silently select IO
+    # the ordering is the only thing that flips the sign of the (0,2)/(1,2) vacuum structure
+    no = mx.vacuum_matrix(dm2_31=mx.dm2_31(False), dtype=torch.float64)
+    io = mx.vacuum_matrix(dm2_31=mx.dm2_31(True), dtype=torch.float64)
+    assert float(no[2, 2]) > 0.0 > float(io[2, 2])
+
+
+def test_b21_scheme_reproduces_the_archived_scalar_couplings_exactly():
+    """The archived arm is model.gV = -0.040, gA = -0.506, i.e. one flavour-blind NC pair with the
+    CC +1 on nu_e. `b21` is the same three digits per flavour, so switching a run to the scheme key
+    must not move a single number."""
+    legacy = mx.WeakCouplings.from_gv_ga(-0.040, -0.506)
+    b21 = mx.WeakCouplings.from_scheme("b21")
+    assert legacy.g_l == pytest.approx(b21.g_l, abs=1e-15)
+    assert legacy.g_r == pytest.approx(b21.g_r, abs=1e-15)
+
+
+def test_the_hill_tomalak_running_moves_nu_e_alone():
+    """m_mu -> m_e is the electron-loop running of the VECTOR coupling, so it shifts each flavour by
+    its own g_V: -0.0040 on both nu_e coefficients, and nothing measurable on nu_mu/nu_tau, whose
+    g_V ~ -0.04 is 25x smaller. That is -1.3 % on the nu_e rate (-1.2 % measured from B21's rounded
+    values), the LO scheme ambiguity: roughly 1e-4 on N_eff, not rounding."""
+    mmu, me = (mx.WeakCouplings.from_scheme(s) for s in ("ht_mmu", "ht_me"))
+    assert me.g_l[0] - mmu.g_l[0] == pytest.approx(-0.0040, abs=1e-6)
+    assert me.g_r[0] - mmu.g_r[0] == pytest.approx(-0.0040, abs=1e-6)
+    for a in (1, 2):
+        assert abs(me.g_l[a] - mmu.g_l[a]) < 3e-4 and abs(me.g_r[a] - mmu.g_r[a]) < 3e-4
+    rate_mmu, rate_me = mmu.rate_factor(), me.rate_factor()
+    assert rate_me[0] / rate_mmu[0] - 1.0 == pytest.approx(-0.0131, abs=5e-4)
+    assert rate_me[1] / rate_mmu[1] - 1.0 == pytest.approx(0.0, abs=1e-3)  # 0.05 %
+
+
+def test_the_hadronic_shift_is_one_common_move_of_all_six_coefficients():
+    """HT's uncertainty is a gamma-Z hadronic input, i.e. one shift of sin^2 th_W, which enters
+    g_L = -1/2 + s^2 and g_R = s^2 identically. JL24 eq. 4.28 turn it into +0.2976 % on the nu_e
+    energy-transfer rate and ~0.03 % on nu_mu,tau -- the asymmetry this test pins."""
+    base = mx.WeakCouplings.from_scheme("ht_me")
+    up = mx.WeakCouplings.from_scheme("ht_me", shift=1.0)
+    for a in range(3):
+        assert up.g_l[a] - base.g_l[a] == pytest.approx(mx.HT_HADRONIC_SIGMA, abs=1e-12)
+        assert up.g_r[a] - base.g_r[a] == pytest.approx(mx.HT_HADRONIC_SIGMA, abs=1e-12)
+    rate = [u / b - 1.0 for u, b in zip(up.rate_factor(), base.rate_factor(), strict=True)]
+    assert rate[0] == pytest.approx(0.0030, abs=3e-4)
+    assert abs(rate[1]) < 1e-3 and rate[1] < 0.0  # nu_mu moves the other way, and far less
+
+
+def test_a_flavour_dependent_g_r_is_what_the_general_w_map_adds():
+    """The old form assumed one scalar g_R (it wrote R_a R_b as g_R^2 and L_a R_b + R_a L_b as
+    g_R (L_a + L_b)). Hill-Tomalak's nu_tau row breaks that, so the W map must see a per-flavour
+    G_R -- otherwise the nu_tau rate silently inherits nu_mu's."""
+    s, t, u, me2, gf2 = _mandelstams(4, seed=31)
+    w = mx.w_nu_electron(s, t, u, me2, gf2, mx.WeakCouplings.from_scheme("ht_me"))
+    # atol=0: the weights are O(1e-20), so the default absolute tolerance would pass anything
+    assert not torch.allclose(w[..., 1, 1], w[..., 2, 2], rtol=1e-6, atol=0.0)
+    assert torch.allclose(w[..., 1, 1], w[..., 2, 2], rtol=5e-3)  # ... but only by 0.1 %
+    flat = mx.w_nu_electron(s, t, u, me2, gf2, mx.WeakCouplings.from_scheme("b21"))
+    assert torch.allclose(flat[..., 1, 1], flat[..., 2, 2], rtol=1e-14, atol=0.0)

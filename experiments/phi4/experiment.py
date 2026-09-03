@@ -34,7 +34,7 @@ class Phi4SingleExperiment(MarchingExperiment):
                 "run_name": self.cfg.run_name,
                 "logx": self.logx0,
                 "seed": self.cfg.seed,
-                "beans_git_sha": git_sha(),  # paper/README.md: every npz names its source tree
+                "beans_git_sha": git_sha(),  # every npz names its source tree
             },
         )
 

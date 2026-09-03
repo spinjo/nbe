@@ -12,7 +12,7 @@ evolution:
  dlogx_max: 0.075         # ceiling
  logx_tail: null          # from this logx on, the ceiling is dlogx_max_tail instead (null -> off).
  dlogx_max_tail: null     # For a sector the error norm is blind to: neff's EM e+- tail loses
-                          # 2e-4 of N_eff at dlogx > 0.05 (NEFF_MIXING.md 12.17-18)
+                          # 2e-4 of N_eff at dlogx > 0.05
  shrink: 0.5              # shrink dlogx on a rejected step (pi only; inert under fixed)
  max_retries: 4           # reject-and-retry attempts per step
  max_holds: 5             # consecutive held (rolled-back) slots before the march stops gracefully
@@ -48,7 +48,8 @@ picard:
  plateau_patience: 3      # iters without progress -> accept at the expressivity-floor plateau; also
                           # a floor on the iteration count, since the windowed test needs samples
  conv_patience: 1         # consecutive iterates inner_tol must hold for; separate from
-                          # plateau_patience, whose window is noise-conditioned and this is not
+                          # plateau_patience, whose window is noise-conditioned and this is not.
+                          # Inert unless inner_tol or res_acc is armed, and refused if raised there
  div_factor: 5.0          # reject (stall) when the solve loss grows past this x its start
  div_fres: 1.0            # ...and only once fres exceeds this. fres is already normalized by the
                           # error band, so >1 means the fit is worse than the step's own tolerance

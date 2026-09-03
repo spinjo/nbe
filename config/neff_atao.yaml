@@ -1,12 +1,12 @@
-# Neutrino flavour mixing in the ATAO-(V,0) scheme (NEFF_MIXING.md): the three eigen-occupations of
-# H_eff marched as ordinary species, oscillations and matter effects entering only through the frame
-# V(x, y). Physics baseline is Run C, which this composes -- (this arm) - (neff_runC) is the mixing
-# imprint, expected +5.7e-4 on N_eff (FPV 2008.01074 Table 1, Bennett 2012.02726 Table 4).
+# Neutrino flavour mixing in the ATAO-(V,0) scheme: the three eigen-occupations of H_eff marched as
+# ordinary species, oscillations and matter effects entering only through the frame V(x, y). This
+# composes neff_nomix, and (this arm) - (neff_nomix) is the mixing imprint, expected +5.7e-4 on
+# N_eff (FPV 2008.01074 Table 1, Bennett 2012.02726 Table 4).
 #   venv/bin/python run.py --config-name=neff_atao
 # Variants: null = sin2_th12/13/23 all 0 (H_eff diagonal, V = 1, three independent no-mixing
-# species); inverted ordering = model.mixing.dm2_31=-2.49e-15.
+# species); inverted ordering = model.mixing.inverted_ordering=true.
 defaults:
- - neff_runC
+ - neff_nomix
  - learnedparticle@particle2       # the third eigenstate; neff.yaml declares particle0/1
  - _self_
 
@@ -17,24 +17,53 @@ model:
  # one spec for all three: at x0 the eigenstates are degenerate (F = f*1 is frame-independent), and
  # 2 dofs each = nu + nubar of ONE eigenstate. model.neutrino_x is unused here.
  mixing:
-  # NuFIT normal ordering, delta_CP = 0 (upper theta23 octant)
-  sin2_th12: 0.307
-  sin2_th13: 0.0220
-  sin2_th23: 0.546
-  dm2_21: 7.42e-17         # MeV^2 (7.42e-5 eV^2)
-  dm2_31: 2.51e-15         # MeV^2 (2.51e-3 eV^2)
+  # NuFIT 6.1 (with JUNO), normal ordering, delta_CP = 0. The two angles are the only 1e-5-level
+  # neutrino inputs: sigma(th12) -> 9e-6 and sigma(th13) -> 7e-6 on N_eff via FPV 2008.01074
+  # eq. 4.11. Scan them one at a time:
+  #   +model.mixing.sin2_th12=0.3155,0.3022   (+-1 sigma: +0.0067 -0.0066)
+  #   +model.mixing.sin2_th13=0.02306,0.02192 (+-1 sigma: +-0.00057)
+  # theta23, the mass splittings and delta_CP are nulls.
+  sin2_th12: 0.3088
+  sin2_th13: 0.02249
+  sin2_th23: 0.470         # lower octant; a full IO arm should also take NuFIT's IO row,
+                           # sin2_th13 = 0.02273 and sin2_th23 = 0.550 (both nulls at 1e-5)
+  inverted_ordering: false # true picks the dm2_3l_io row below instead of dm2_3l_no. FPV §4.4
+                           # measure IO - NO = +5e-6 on N_eff; quote NO, give IO
+  dm2_21: 7.537e-17        # MeV^2 (7.537e-5 eV^2)
+  dm2_3l_no: 2.521e-15     # NO: Dm2_3l = Dm2_31 = m3^2 - m1^2 (+2.521e-3 eV^2)
+  dm2_3l_io: -2.500e-15    # IO: Dm2_3l = Dm2_32 = m3^2 - m2^2 (-2.500e-3 eV^2); the bath adds
+                           # dm2_21 to get the m3^2 - m1^2 the vacuum matrix wants
   m_W: 80379.0
   m_Z: 91187.6
+  # Wilson coefficients of the nu-e Fermi EFT. ht_me is Hill-Tomalak 1911.01493 Table 4 at
+  # mu = m_e, six flavour-diagonal numbers. Comparison schemes: ht_mmu, b21, fpv_tree, and gv_ga
+  # (the model.gV/gA scalars, identical to b21 at -0.040/-0.506).
+  coupling_scheme: ht_me
+  coupling_shift: 0.0      # sigmas of the HT hadronic input, moving all six coefficients together
+                           # (8.79e-4 each). Run +-1 for the coupling error line
+  # The nu self-potential -c_z y rho_nu in H_eff (B21 eq. 2.4). B21 keep it, FPV drop it, nobody
+  # has published the difference. On by default; the off arm is the comparison.
+  self_potential: true
+  self_potential_num_quad: 48   # Gauss-Laguerre nodes for the f y^3 projector average
+  self_potential_floor: 1e-6    # zero the traceless part below this share of Tr rho_nu: at x0 the
+                                # eigenstates are degenerate and it is fit noise, physically inert
 
 bath:
  _target_: experiments.neff.bath.NeffATAO
  sin2_th12: ${model.mixing.sin2_th12}
  sin2_th13: ${model.mixing.sin2_th13}
  sin2_th23: ${model.mixing.sin2_th23}
+ inverted_ordering: ${model.mixing.inverted_ordering}
  dm2_21: ${model.mixing.dm2_21}
- dm2_31: ${model.mixing.dm2_31}
+ dm2_3l_no: ${model.mixing.dm2_3l_no}
+ dm2_3l_io: ${model.mixing.dm2_3l_io}
  m_W: ${model.mixing.m_W}
  m_Z: ${model.mixing.m_Z}
+ coupling_scheme: ${model.mixing.coupling_scheme}
+ coupling_shift: ${model.mixing.coupling_shift}
+ self_potential: ${model.mixing.self_potential}
+ self_potential_num_quad: ${model.mixing.self_potential_num_quad}
+ self_potential_floor: ${model.mixing.self_potential_floor}
 
 particles:
  modules:
@@ -42,8 +71,15 @@ particles:
   - ${particle1}           # nu_2
   - ${particle2}           # nu_3
 
+# the third eigenstate's moment quadrature. neff.yaml sets particle0/1; particle2 is declared here,
+# so it has to be raised here too or the three eigenstates run at different orders.
+particle2: {generator_kwargs: {num_quad: 32}}
+
 collision:
- nsamples: 4000            # TOTAL over the four ATAO carriers per species (self, pair, e-scattering,
-                           # e-annihilation), i.e. 1000 each -- the same per-carrier budget as runC
+ nsamples: 4000            # 1000 per carrier x 4 (ATAO: self, pair, e-scattering, e-annihilation).
+                           # Not 5000: this leg has four carriers where neff_nomix has five, and it
+                           # is the per-carrier budget that must match, so the MC-noise bias
+                           # cancels in the mixing imprint
+
 evaluation:
- nsamples: 8000            # likewise TOTAL over the four carriers (2000 each)
+ nsamples: 8000            # likewise 2000 per carrier x 4

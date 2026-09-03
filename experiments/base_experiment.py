@@ -24,7 +24,7 @@ from beans.natgrad import (
     NaturalGradientOptimizer,
     TruncatedSVDSolver,
 )
-from experiments.provenance import git_sha
+from experiments.provenance import git_sha, source_files, source_hash
 
 # True to debug autograd issues (slow)
 torch.autograd.set_detect_anomaly(False)
@@ -69,7 +69,8 @@ class BaseExperiment:
             run_name = self._init()
             git_hash = git_sha()
             LOGGER.info(
-                f"### Starting experiment {self.cfg.exp_name}/{run_name} (git_hash={git_hash}, jobid={self.cfg.jobid}) ###"
+                f"### Starting experiment {self.cfg.exp_name}/{run_name} (git_hash={git_hash}, "
+                f"source={source_hash()}, jobid={self.cfg.jobid}) ###"
             )
             self.full_run()
         except errors.ConfigAttributeError:
@@ -214,16 +215,11 @@ class BaseExperiment:
 
         if self.cfg.save_source and not self.warm_start:  # keep the source that produced the run
             zip_name = os.path.join(self.cfg.run_dir, "source.zip")
-            LOGGER.debug(f"Saving source to {zip_name}")
-            zipf = zipfile.ZipFile(zip_name, "w", zipfile.ZIP_DEFLATED)
-            path_code = os.path.join(self.cfg.base_dir, "beans")
-            path_experiment = os.path.join(self.cfg.base_dir, "experiments")
-            for path in [path_code, path_experiment]:
-                for root, _, files in os.walk(path):
-                    for file in files:
-                        file_path = os.path.join(root, file)
-                        zipf.write(file_path, os.path.relpath(file_path, path))
-            zipf.close()
+            LOGGER.debug(f"Saving source to {zip_name} ({source_hash()})")
+            # same file list as beans_source_hash, so archive and hash describe the same tree
+            with zipfile.ZipFile(zip_name, "w", zipfile.ZIP_DEFLATED) as zipf:
+                for name, file_path in source_files():
+                    zipf.write(file_path, name)
 
     def _init_logger(self):
         # silence third-party loggers (hydra, torch, matplotlib, fontTools, ...). PlaceHolder

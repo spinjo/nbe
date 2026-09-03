@@ -1,20 +1,16 @@
-# N_eff at 1e-6 METHOD precision, WITHOUT oscillations -- the no-mixing partner of neff_precision.
+# N_eff at method precision, without oscillations -- the no-mixing partner of neff_precision.
 #   venv/bin/python run.py --config-name=neff_precision_nomix
 #
 #   N_eff = 3.043359 +- 2.0e-6
 #
-# The bar is 2x the mixing leg's because this leg is NOT converged: it has no rtol-1.95e-7-class
-# arm and its rungs still drift (+1.03e-6, +1.59e-6 across L2->L3->L4), so +-1.6e-6 of unresolved
-# rung motion is carried explicitly. Closing it is ~10 A30 arms and was judged not worth it -- the
-# physics-model truncation is 20-100x larger. If you need it, run this config against
-# evolution.error_norm.rtol=1.95e-7 evolution.dlogx_min=6.25e-4 and check the two agree.
-#
-# CAVEAT, read before quoting: the no-mixing leg was measured at `L3` (dlogx_max 0.0125), not at
-# this config's `rtol8` ceiling (0.025). The two are validated equivalent in the MIXING leg
-# (+0.29 +- 1.2e-6) and that is expected to transfer, but it has not been checked here. Both legs
-# are on the same stepping on purpose, so the imprint stays a matched difference.
+# The bar is twice the mixing leg's because this leg is not converged: it has no rtol-1.95e-7-class
+# arm and its rungs still drift, so ~1.6e-6 of unresolved rung motion is carried explicitly. The
+# physics-model truncation is 20-100x larger, so closing it was judged not worth the wall. To close
+# it, run this against evolution.error_norm.rtol=1.95e-7 evolution.dlogx_min=6.25e-4 and check the
+# two agree. Both legs are kept on the same stepping on purpose, so the imprint stays a matched
+# difference.
 defaults:
- - neff_runC
+ - neff_nomix
  - neff_converged
  - _self_
 

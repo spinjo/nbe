@@ -68,7 +68,9 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, condition
         slot_t0 = time.monotonic()
         # clip to the largest step allowed FROM here (which stops at a ceiling change rather than
         # crossing it uncapped) and to the remaining interval
-        dlogx = min(controller.next_dlogx(last), controller.step_ceiling(logx), logx_max - logx)
+        dlogx = min(
+            controller.next_dlogx(last, logx), controller.step_ceiling(logx), logx_max - logx
+        )
         shrink_used = resample_used = 0
         rejected = []  # telemetry_inj of every discarded attempt
         while True:
@@ -116,7 +118,7 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, condition
                 # step the latter is already larger than the remaining interval, so clipping its
                 # return alone would re-run the identical step and burn a retry
                 dlogx = min(
-                    controller.on_reject(shrink=shrink_factor),
+                    controller.on_reject(shrink=shrink_factor, logx=logx),
                     dlogx * shrink_factor,
                     logx_max - logx,
                 )

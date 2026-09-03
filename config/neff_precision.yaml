@@ -1,19 +1,23 @@
-# N_eff at 1e-6 METHOD precision, with oscillations. neff_atao (ATAO-(V,0) mixing) at the converged
-# stepping and quadrature. THIS is the config the headline number is quoted from:
+# N_eff at ~3e-6 method precision, with oscillations: neff_atao (ATAO-(V,0) mixing) at the
+# converged stepping and quadrature. The config the headline number is quoted from.
 #
-#   N_eff = 3.043917 +- 1.1e-6   (method uncertainty only; see HSCAN_PRECISION.md)
+#   N_eff = 3.043919 +- 3.5e-6    (method uncertainty only)
 #
-# NO POST-HOC CORRECTION APPLIES TO A RUN OF THIS CONFIG. Both corrections that the headline number
-# had to apply to the legacy hscan arms are now IN the config: num_quad=24 (the -1.86e-6 moment
-# quadrature) and electron_particle.n_dist=1000 (the -0.92e-6 photon Bose truncation). A fresh run
-# lands on the corrected value directly -- do NOT subtract either again.
+# The bar is the num_quad ladder spread, not the statistical sem of a single rung: the 16/24/32/48
+# ladder alternates instead of converging, and whether that is an unexplained quadrature bias or
+# arm-level heterogeneity, both readings give ~3e-6. Saturation above 32 is screened, not proven.
+# Do not quote below 3.5e-6. No post-hoc correction applies -- the moment quadrature and the photon
+# Bose truncation (electron_particle.n_dist) are both set in neff.yaml.
 #   venv/bin/python run.py --config-name=neff_precision
-# Pairs with neff_precision_nomix; the difference is the mixing imprint, +5.583e-4 +- 2.0e-6.
+#
+# Pairs with neff_precision_nomix; the difference is the mixing imprint, +5.574e-4. That difference
+# is 3-species ATAO minus the 2-species no-mixing leg -- an unavoidable confound, and the only one:
+# the two legs' collision.nsamples (4000 vs 5000) are the same per-carrier budget, 1000 each over
+# four and five carriers. Do not "match" the totals -- that would unmatch the per-carrier budgets,
+# and with them the MC-noise bias that cancels in the difference.
 defaults:
  - neff_atao
  - neff_converged                 # the overlay; every value justified there
  - _self_
 
 exp_name: neff_precision
-
-particle2: {generator_kwargs: {num_quad: 24}}   # the third eigenstate; the overlay only knows 0/1

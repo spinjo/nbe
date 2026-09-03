@@ -128,6 +128,7 @@ def test_the_diagnostics_report_both_atao_conditions():
         "gap_over_H",
         "f_split",
         "atao_risk",
+        "rho_nu_split",
         "rho_nu_e",
         "rho_nu_mu",
         "rho_nu_tau",
@@ -179,11 +180,10 @@ def test_the_gap_alarm_is_gated_on_the_state_being_split():
 
 
 def test_the_split_meter_is_number_weighted_not_a_raw_max():
-    """scan40's gate read max (f_max - f_min)/f_mean over the whole grid, which lands in the
-    exponential tail where f ~ 1e-20 and three separately pretrained networks disagree by O(1); the
-    NULL arm, frame = identity to machine precision, reported 2.9 on it (§12.14). The meter is
-    sum_y y^3 |f_i - f_j| / sum_y y^3 f_mean instead, so a split carries only the neutrinos it
-    actually holds."""
+    """A raw max of (f_max - f_min)/f_mean over the whole grid lands in the exponential tail where
+    f ~ 1e-20 and three separately pretrained networks disagree by O(1) -- a null arm whose frame is
+    the identity to machine precision reads 2.9 on it. The meter is sum_y y^3 |f_i - f_j| / sum_y
+    y^3 f_mean instead, so a split carries only the neutrinos it actually holds."""
     bath, _, _, y = _build()
     f = (1.0 / (torch.exp(y) + 1.0))[:, None].repeat(1, N)
     f[y.argmax(), 0] *= 3.0  # a factor-3 split, on the emptiest mode of the grid
@@ -209,3 +209,57 @@ def test_the_frame_never_reads_a_single_row_of_a_batched_quantity():
 def test_the_bath_refuses_a_neutrino_sector_that_is_not_three_eigenstates():
     with pytest.raises(AssertionError, match="eigenstates"):
         _build(dofs=(2, 2))
+
+
+# --- the nu self-potential -----------------------------------------------------------------------
+
+
+def test_the_self_potential_matrix_carries_the_exact_species_energies():
+    """rho_nu's trace is the total neutrino energy density, EXACTLY -- the quadrature only weights
+    each eigenstate's projector, never its size (ATAOState.energy_matrix). That is what keeps a
+    learned f's tail, where the y^3 measure has its largest weights, from setting the frame."""
+    bath, parts, diag, _ = _build(self_potential=True)
+    m = bath._rho_nu()
+    assert m.shape[-2:] == (3, 3)
+    total = sum(float(p.get_energy_density().reshape(-1)[0]) for p in diag)
+    assert float(m[0].diagonal().sum()) == pytest.approx(total, rel=1e-12)
+    assert torch.allclose(m, m.mT, atol=1e-14 * float(m.abs().max()))
+
+
+def test_the_self_potential_collapses_to_one_control_point():
+    """The neutrinos' prepared batch is the OUTER SAMPLE COUNT, not a control-point grid, and with
+    no condition axes every one of those rows is the same control point. rho_nu has to collapse to
+    one: keeping the rows would pin the frame to that batch size, and the frame is also evaluated
+    on the telemetry and eval grids, whose lengths are unrelated. That bit the first smoke march --
+    it marched fine and died in `atao_diagnostics` on the first committed step."""
+    bath, parts, diag, y = _build(self_potential=True)
+    _heat(diag[0], 0.4)
+    assert diag[0].condition.shape == (NS, 0)  # NS rows in, one control point out
+    bath.on_iterate()
+    assert bath.frame._rho_nu.shape == (1, 3, 3)
+    assert set(bath.atao_diagnostics(y))
+
+
+def test_on_iterate_is_what_puts_the_self_potential_in_the_frame():
+    """The frame reads a CACHED rho_nu and never triggers the integral itself -- otherwise the
+    momentum integral over V(y) would recurse into V(y). `Bath.on_iterate` is the one place the
+    fixed point advances, and the stepper calls it once per Picard iterate."""
+    bath, parts, diag, y = _build(self_potential=True)
+    _heat(diag[0], 0.4)  # break the degeneracy, else the traceless part is zero by construction
+    assert bath.frame._rho_nu is None  # nothing before the first iterate
+    before, _ = bath.frame.frame(y)
+    bath.on_iterate()
+    assert bath.frame._rho_nu is not None and bath.frame.rho_nu_split > 0.0
+    after, _ = bath.frame.frame(y)
+    assert float((after - before).abs().max()) > 0.0
+
+
+def test_the_self_potential_can_be_switched_off():
+    """FPV drop the term, B21 keep it; the OFF arm is the comparison, so it has to be reachable
+    and to leave the frame bit-for-bit where it was."""
+    bath, parts, diag, y = _build(self_potential=False)
+    _heat(diag[0], 0.4)
+    before, _ = bath.frame.frame(y)
+    bath.on_iterate()
+    assert bath.frame._rho_nu is None
+    assert torch.equal(bath.frame.frame(y)[0], before)
