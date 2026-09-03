@@ -63,6 +63,7 @@ class EMParticle(EquilibriumParticle):
         self.register_buffer("_em_weights", weights, persistent=False)
         # T is the fit target, so a number/energy pin on it would be circular
         self.supports_pins = False
+        self._ideal_ep = None  # set by prepare()
         self._qed_order = int(qed_order)
         assert self._qed_order in QED_ORDERS, f"qed_order={qed_order} not in {QED_ORDERS}"
         self._qed_profile_power = int(qed_profile_power)
@@ -133,8 +134,16 @@ class EMParticle(EquilibriumParticle):
             rho = rho + self.qed_eos(T, mass)[0]
         return rho
 
+    def ideal_rho_plus_P(self):
+        """rho_e + P_e of the ideal e+- fluid, per row. The nu matter potential is a W self-energy
+        on an e+- loop, so it takes neither the QED EoS (which qed_eos returns for the whole EM
+        bath) nor a subclass's extra species -- Bennett et al. 2012.02726 eqs. 5/6."""
+        return self._ideal_ep
+
     def prepare(self, condition: torch.Tensor):
         super().prepare(condition)
+        # must stay above the additions below, and above BSMEMParticle's
+        self._ideal_ep = (self.energy_density + self.pressure_density).detach()
         if self._qed_order:
             # keeps the moment accessors in step with _rho_em: the EM energy-balance source
             # (NeffBathBase._em_step_term) and the Hubble rho_total both read them. eta/number stay

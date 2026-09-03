@@ -158,7 +158,7 @@ class MatterFrame:
         e = self.electron
         a = self._scale_factor()
         y64 = y.double()
-        rho_ep = (e.get_energy_density() + e.get_pressure_density()).detach().double()
+        rho_ep = e.ideal_rho_plus_P().double()
         rho_nu = (
             torch.zeros(N_FLAVOURS, N_FLAVOURS, dtype=torch.float64, device=y.device)
             if self._rho_nu is None
@@ -192,7 +192,7 @@ class MatterFrame:
         a = self._scale_factor()
         _, R, head, z, s = self._vacuum(a, y.device)
         y64 = y.double().clamp(min=e.tiny)
-        rho_ep = (e.get_energy_density() + e.get_pressure_density()).detach().double()
+        rho_ep = e.ideal_rho_plus_P().double()
         ss = 2.0 * y64.square()
         sigma = self.couplings.c_w(a) * ss * _pad_like(rho_ep, y64)  # the charged-lepton term
         if self._rho_nu is None:
