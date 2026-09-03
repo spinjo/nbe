@@ -29,7 +29,18 @@ pytest tests/beans -s
 
 Advanced unit tests might follow in other subdirectories of `tests/`
 
-## 3) Run experiments
+## 3) Reproduce the paper
+
+A complete explanation of how to reproduce the results of the paper is in
+[REPRODUCE.md](REPRODUCE.md). It covers
+
+- setting up the environment and the BEST reference solver
+- which runs each figure needs, and whether they fit a laptop or need a cluster
+- rebuilding every figure from the data shipped in `paper/`
+
+`paper/README.md` describes what each figure claims and how it checks itself.
+
+## 4) Run experiments
 
 We use hydra for config management. More information will follow once we have proper experiments.
 

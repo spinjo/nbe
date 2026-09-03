@@ -1,10 +1,9 @@
-"""Equilibrium-pretraining quality: NBE's fitted y^2*f against the analytic BE/FD distribution, and
-its convergence against a tuned Adam.
+"""Equilibrium pretraining: NBE's fitted y^2 f against the analytic BE/FD distribution (page 1), its
+convergence against a tuned Adam over ten seeds (page 2), and the same Adam arms out to 10000
+iterations (page 3).
 
-Reads this directory's npz (equi_<case>.mixture.npz from LearnedParticle.export_mixture for the
-fit, equi_seeds/<case>.s<seed>.[adam_]telemetry.npz from Telemetry.save_npz -- one pair of
-optimizer histories per seed -- for the convergence, and equi_seeds_long/<case>.s<seed>.adam_telemetry.npz for the long Adam window, all written by equilibrium_runs.sh) and writes
-equilibrium.pdf.
+Reads this directory's equi_<case>.mixture.npz and equi_seeds{,_long}/<case>.s<seed>.*.npz, all
+written by equilibrium_runs.sh, and writes equilibrium.pdf.
 Run: venv/bin/python paper/equilibrium.py
 """
 
@@ -33,10 +32,9 @@ CASES = (
 SEED = 0  # page 1 only: the fit lands in a seed-dependent basin, so the seed IS the result there.
 # Page 2 instead shows that basin lottery, as a band over independent seeds (SEEDS_DIR).
 SEEDS_DIR = "equi_seeds"
-# Page 3 is page 2's Adam arms alone, over a 100x longer window and out of their own npz set (the
-# page-2 runs stop at SEED_ITERS). Same optimizer settings, so each curve is the page-2 one
-# continued: what the short window cannot show is that Adam's descent then STALLS, decades above
-# where natural gradient already sat after ~40 steps.
+# Page 3 is page 2's Adam arms alone over a 100x longer window, out of their own npz set. Same
+# optimizer settings, so each curve is the page-2 one continued: what the short window cannot show
+# is that Adam's descent then STALLS, decades above where natural gradient sat after ~40 steps.
 LONG_SEEDS_DIR = "equi_seeds_long"
 GRID_RTOL = 1e-12  # the four runs share one validation_grid; a mismatch means mismatched configs
 XLIM = (0.0, 12.0)  # every case is below 1e-3 of its peak past y ~ 11
@@ -45,11 +43,9 @@ DEV_YLIM = (1e-9, 1e-3)
 DEV_YREF = (1e-4, 1e-6, 1e-8)  # gridlines, the experiments/distribution_plots.py YREF idiom
 MAE_YLIM = (1e-8, 1e1)  # the massless fermion band floors near 2e-8; the top decade is
 # legend headroom, clearing the Adam band at ~2e-2 under the legend. Page 3 reuses it unchanged,
-# empty lower half and all: that emptiness IS the statement, and a shared axis lets the reader
-# carry page 2's natural-gradient floor over by eye.
-# page 2 runs on iterations; the wall-clock asymmetry (an Adam step is cheaper than a
-# natural-gradient one, see `summarize`) is quoted in the caption rather than folded into the axis.
-# The window is well past natural gradient's noise floor at ~40 steps.
+# empty lower half and all: that emptiness IS the statement, and a shared axis lets the reader carry
+# page 2's natural-gradient floor over by eye. Both pages run on iterations; the wall-clock
+# asymmetry (an Adam step is cheaper, see `summarize`) is quoted in the caption instead.
 ITER_REF = 100
 ITER_LONG = 10000  # page 3; its 2 x 10 seed runs are ~30 min on a laptop GPU
 ADAM_STYLE = dict(ls="--")
@@ -57,8 +53,8 @@ LOSS_CASES = ("boson_m0", "fermion_m0")
 BAND_ALPHA = 0.18
 # a seed counts as "totally failed", and is dropped from the band, if its MAE went non-finite or
 # never improved on the untrained network by this factor inside the window. Set well under the
-# weakest healthy arm -- Adam on boson_m0 only gains ~5x in 100 iterations -- so this catches a run
-# that did nothing, not a slow one. As of 2026-08-20 it drops none of the 40 runs.
+# weakest healthy arm -- Adam on boson_m0 only gains ~5x in 100 iterations -- so it catches a run
+# that did nothing, not a slow one. It drops none of the shipped 40 runs.
 FAIL_GAIN = 2.0
 XLABEL = r"$y$"
 YLABEL_X = -0.18  # shared x-offset of both y-labels, in axes coordinates

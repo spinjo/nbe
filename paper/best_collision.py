@@ -1,19 +1,15 @@
 """BEST Fig. 2 (right/massive panel): NBE's collision integral against the official BEST solver.
 
 Both pages plot R = y^2 C_{phiphi->phiphi}[f](y), the rate as it enters the Boltzmann equation's
-moments, over a ratio and a relative-deviation panel against the semi-analytical R. They differ only
-in the top panel: page 1 is linear R, page 2 log |R|.
+moments, over a ratio and a relative-deviation panel against the semi-analytical R; they differ only
+in the top panel, linear R against log |R|. NBE runs at one budget in two sampling modes -- plain,
+and the same budget drawn through the trained MadNIS flow -- so the pair reads as a precision ladder
+at fixed N: both are unbiased for the same integral, and what the flow buys is entirely in sigma_bar.
 
-Reads this directory's npz (best_baseline.npz + beans_collision_*.npz, see experiments/best/
-export.py for the format) and writes best_collision.pdf plus best_collision.txt, the console tables
-behind it. The txt also carries the 2->3 (phi phi <-> phi phi phi) block, which has no figure. The
-precision meter both blocks quote, sigma_bar, is each series' own MC error over its own rate, so it
-needs no reference curve and reads the same on both processes -- see `_sigma_bar`.
-
-NBE runs at one budget in two sampling modes: plain phase-space sampling and the same budget drawn
-through the trained MadNIS flow (`beans_collision_madnis_*`, the same config re-run with madnis on;
-paper/collision_runs.sh does both legs). Both are unbiased for the same integral, so the pair reads
-as a precision ladder at fixed N: what the flow buys is entirely in sigma_bar.
+Reads this directory's best_baseline.npz and beans_collision_*.npz (see experiments/best/export.py)
+and writes best_collision.pdf plus best_collision.txt, the console tables behind it -- including a
+2->3 block that has no figure. Both blocks quote sigma_bar, each series' own MC error over its own
+rate, which needs no reference curve and so reads the same on both processes.
 Run: venv/bin/python paper/best_collision.py
 """
 
@@ -298,11 +294,10 @@ def _series(mc, best):
 
 def _budgets(best, mc):
     """(curve, samples per momentum point). Not the legend's N_s: BEST's is `neval` times its own
-    `vegas_integrals_per_point`, since Vegas' neval is per iteration (nitn=2) and per integrator
-    (gain and loss are separate, and 2->3 runs two observed-particle slots on top of that), while
-    NBE forms every piece from a single draw -- 4x on 2->2, 8x on 2->3. Even that is not an
+    `vegas_integrals_per_point` (per iteration, per integrator, per observed-particle slot -- 4x on
+    2->2, 8x on 2->3), while NBE forms every piece from a single draw. Even that is not an
     equivalence: BEST integrates with a Gaussian energy delta, NBE with exact 4-momentum
-    conservation in one dimension less, and both samplers are adaptive."""
+    conservation in one dimension less."""
     per_point = float(best["meta"]["vegas_integrals_per_point"]) * float(best["meta"]["neval"])
     # nsamples_drawn, not nsamples: a budget that is not a multiple of collision.nsamples is rounded
     # UP to a whole chunk (_eval_collision), so the requested number the npz is NAMED for can undercount
@@ -340,12 +335,9 @@ def _save(fig, file):
 
 
 def plot_collision(best, analytic, mc, file, log):
-    """Both pages: the rate over R_true and over |Delta R| / R_true, under R itself.
-
-    The two differ only in that top panel. Linear R is the honest one -- it shows the sign and the
-    relative size of the three lobes, which is what the reader is after -- so it leads. Log |R| is
-    the same data over five decades: it resolves the tails and the sign changes, which the linear
-    axis flattens onto the zero line."""
+    """Both pages: the rate over R_true and over |Delta R| / R_true, under R itself. They differ
+    only in that top panel -- linear R leads because it shows the sign and relative size of the
+    three lobes; log |R| is the same data over five decades, resolving the tails."""
     fig, (ax, ax_ratio, ax_logratio) = plt.subplots(
         3,
         1,
@@ -449,10 +441,8 @@ def _sigma_bar(curve):
     has no semi-analytical C_true to normalize by, and 2->2 does not need one.
 
     The denominator is |C| rather than C because the rate changes sign; that also makes it pick up
-    |noise| where C ~ 0, which understates sigma_bar at coarse budgets. Measured against the finest
-    NBE curve as a common denominator, the effect is -2.7% relative on the noisiest series here
-    (NBE 1e3, sigma_bar = 12.6%) and under 1% on every other, i.e. below the displayed precision.
-    On 2->2, where C_true exists, normalizing by it instead moves every entry by <0.6% relative."""
+    |noise| where C ~ 0, which understates sigma_bar at coarse budgets -- measured at -2.7% relative
+    on the noisiest series here and under 1% on every other, i.e. below the displayed precision."""
     return _moment(curve["p"], curve["C_std"]) / _moment(curve["p"], np.abs(curve["C"]))
 
 
@@ -479,17 +469,13 @@ def _pull_line(mc, best, mask):
 def summarize(best, analytic, mc):
     """One row per solver; also appends sigma_bar to each legend label, so call before plotting.
 
-    sigma_bar is `_sigma_bar`, each series' own MC error AT THE BUDGET ACTUALLY RUN, which is what
-    compares two solvers; sqrt(N)*sigma_bar removes the budget and compares the sampling schemes
-    alone. It quotes no reference, so it is the same number `summarize_2to3` reports.
-
-    The remaining columns are this page's accuracy check, and they DO use the semi-analytical
-    C_true -- that is what makes sigma_bar readable as a precision number here and, by extension,
-    on 2->3. err/quoted is the sigma_bar functional applied to the actual deviation, over
-    sqrt(2/pi) = mean |x| of a unit normal: 1 when the scatter is Gaussian, unbiased and correctly
-    sized, growing once a systematic dominates. The two pull columns split each residual, since
-    NBE's MC is unbiased for C[f_fit] and not for C_true: a column near 1 is MC-limited, one that
-    grows with budget is limited by its own f.
+    sigma_bar is each series' own MC error AT THE BUDGET ACTUALLY RUN, which is what compares two
+    solvers; sqrt(N)*sigma_bar removes the budget and compares the sampling schemes alone. The
+    remaining columns are the accuracy check and DO use the semi-analytical C_true, which is what
+    makes sigma_bar readable as a precision number here and, by extension, on 2->3. err/quoted is
+    the sigma_bar functional applied to the deviation, normalized to 1 for correctly-sized Gaussian
+    scatter. The two pull columns split each residual, since NBE's MC is unbiased for C[f_fit] and
+    not for C_true: a column near 1 is MC-limited, one that grows with budget is limited by its f.
     """
     y, C_true, fit = analytic["p"], analytic["C"], analytic["fit"]
     big = np.abs(C_true) > BIG_C_FRAC * np.abs(C_true).max()
@@ -520,11 +506,10 @@ def summarize(best, analytic, mc):
 
 
 def summarize_2to3(best, mc):
-    """The same sigma_bar ladder for phi phi <-> phi phi phi -- literally the same function, since
-    `_sigma_bar` quotes no reference. What is missing here is only `summarize`'s accuracy check:
-    experiments/best/analytic.py implements the Sec IV benchmark for 2->2 alone, so there is no
-    C_true to test sigma_bar's unbiasedness against. The pull line below stands in for it, comparing
-    the two solvers in units of their own quoted errors, which needs no reference curve."""
+    """The same sigma_bar ladder for phi phi <-> phi phi phi, since `_sigma_bar` quotes no
+    reference. Missing here is only the accuracy check: experiments/best/analytic.py implements the
+    Sec IV benchmark for 2->2 alone. The pull line below stands in for it, comparing the two solvers
+    in units of their own quoted errors."""
     print(f"\n\n2->3  ({len(mc[-1]['p'])} points, no semi-analytical reference)\n")
     print(f"{'series':>17} {'N/point':>9} {'sigma_bar':>10} {'sqrt(N)*sb':>11}")
     for curve, n in _budgets(best, mc):

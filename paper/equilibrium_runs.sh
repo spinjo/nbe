@@ -14,9 +14,7 @@
 # Page 2 compares the optimizers at a FIXED ITERATION COUNT, and the per-step MAEs come out
 # byte-identical run to run, so the plotted band reproduces exactly. Only the ms/it columns -- the
 # quoted price of a natural-gradient step over an Adam one -- move with load, clocks and thermals;
-# read those as an order of magnitude, not a number. (Until 2026-08-17 the window was defined in
-# SECONDS instead, which made the ratio itself load-dependent by ~3x across runs; that is gone.)
-# A contended run is still a valid ACCURACY check.
+# read those as an order of magnitude, not a number. A contended run is still a valid ACCURACY check.
 set -e
 
 EXP=paper_equilibrium

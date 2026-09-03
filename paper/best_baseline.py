@@ -3,52 +3,20 @@
 `--process 2to2` (default) is Fig. 2's right/massive panel, phi phi -> phi phi; `--process 2to3` is
 Fig. 4's cannibal, phi phi <-> phi phi phi. Each produces C[f](p) and its Monte-Carlo error on the
 same momentum grid beans records, for overlaying beans' `best_*_collision` output on the paper's
-reference points.
+reference points. Setup follows Yoon, arXiv:2603.28848 Sec. V.A + App. C and
+`best/scripts/compare_rates.py`.
 
-Setup follows Yoon, arXiv:2603.28848 Sec. V.A + App. C and `best/scripts/compare_rates.py`:
-single scalar phi, |M|^2 = lambda^2 = 1, m_phi = 1, H = 0, f0(p) = 1/(1 + exp((p - 3)/2)), solver
-grid q in [0.1, 50] with 272 log-spaced points, Vegas neval = 1e6, nitn = 2, alpha = 0.5, fractional
-energy-delta width w = 0.01 (sigma_E = w (E_in + E_out)/2). Rates are recorded on 100 log-spaced
-points over [0.1, 20] -- a subrange of the solver grid, not a change to it.
+Staying faithful to BEST takes four things. It parallelises over grid points with MPI and reuses one
+cached Vegas integrator per rank, so this script takes the one-rank limit -- a single integrator
+adapting over the whole grid in ascending order, warmed on a discarded pass so no recorded point
+sees a cold map. `_compute_rates_vegas` returns means only, so the loop below mirrors
+`besthep.BEST.compute_collision_rate` to keep the Vegas `sdev`. `SLOTS` is BEST's own
+target-placement table, which is what makes 2->2 one weighted pass and 2->3 two. And neval stays at
+1e6 for both processes, so the two baselines are quoted at the same budget.
 
-Run: venv/bin/python paper/best_baseline.py                          (~3 min, single process)
-     venv/bin/python paper/best_baseline.py --process 2to3           (~9 min: 8 Vegas integrals per
-                                                                     point in 9-D, not 4 in 6-D)
-     venv/bin/python paper/best_baseline.py --n-grid 20 --neval 1e4  (pipeline check, <1 min,
-                                                                     writes *_check.npz)
-
-Three implementation notes:
-
-  * BEST parallelises over grid points with MPI, one cached Vegas integrator per rank reused
-    across that rank's points ("integrator reuse", Sec. III D; App. C notes that nitn = 2 only
-    suffices because of it). The rank count behind Fig. 2 is not recorded, so this script takes
-    the one-rank limit: a single integrator adapting over the whole grid in ascending order --
-    both the simplest way to run it and the best-adapted one. Measured on the 200-point grid,
-    the per-point MC error is 1.6% under full reuse, 2.0% under 16 blocks (results
-    statistically indistinguishable, median pull 0.8 sigma) and 7.5% with a fresh integrator
-    per point, whose scatter is visibly larger than Fig. 2's.
-
-  * BEST's `_compute_rates_vegas` returns means only, so the loop below mirrors
-    `besthep.BEST.compute_collision_rate` in order to keep the Vegas `sdev`. Everything it
-    calls -- integrator setup, integrand, multiplicity, the rel_err > 1 drop rule -- is BEST's.
-
-  * The two processes differ only in their SLOTS. For phi phi -> phi phi the observed phi appears
-    twice on each side of an otherwise symmetric reaction, so `_compute_rates_vegas` takes one pass
-    with the target auto-placed on the input side and weights it by 2. For phi phi <-> phi phi phi
-    the sides are not interchangeable, so it takes two passes -- target forced onto the input side
-    (weight 2) and onto the output side (weight 3) -- with a separate integrator cache each
-    (`_integrator_suffix`). `SLOTS` below is exactly that table; the observed-side sign is already
-    folded into BEST's integrand, which is why `backward - forward` is the rate on both slots.
-
-The map is warmed on a discarded pass before the first recorded point. BEST preserves it across
-grid points *and time steps* (Sec. III D), so in an evolution run no map is ever cold; only a
-one-shot t=0 benchmark starts from scratch, and without the warm-up the first four points carry
-an inflated MC error (5.8%, 3.0%, 1.9%, 1.5% against a settled 1.3%) that is an artefact of the
-benchmark rather than of the method. The pass costs one grid point's worth of evaluations, per slot.
-
-BEST's own 2->3 example (`best/examples/2to3m1.py`) runs neval = 1e7; this script keeps 1e6 for both
-processes, so the two baselines are quoted at the same budget. The recorded MC error says what that
-costs.
+Run: venv/bin/python paper/best_baseline.py                          (~3 min)
+     venv/bin/python paper/best_baseline.py --process 2to3           (~9 min)
+     venv/bin/python paper/best_baseline.py --n-grid 20 --neval 1e4  (pipeline check, <1 min)
 """
 
 import argparse

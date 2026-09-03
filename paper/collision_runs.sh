@@ -1,11 +1,10 @@
 #!/bin/bash
 # Produces every npz paper/best_collision.py reads, for both processes. Run from the repo root:
 #   bash paper/collision_runs.sh
-# ~25 min on one laptop GPU: ~5 min BEST 2->2, ~9 min BEST 2->3 (8 Vegas integrals per point in 9-D,
-# not 4 in 6-D), the rest beans -- each collision config run TWICE, once sampling plainly and once
-# through its own trained MadNIS flow. There is no march anywhere here (t_max=0), only the pretrain
-# and a t=0 collision sweep. 2->2 feeds best_collision.pdf; 2->3 has no figure and appears in
-# best_collision.txt alone.
+# ~25 min on one laptop GPU: ~5 min BEST 2->2, ~9 min BEST 2->3, the rest beans -- each collision
+# config run TWICE, once sampling plainly and once through its own trained MadNIS flow. No march
+# anywhere (t_max=0), only the pretrain and a t=0 collision sweep. 2->2 feeds best_collision.pdf;
+# 2->3 has no figure and appears in best_collision.txt alone.
 set -e
 
 export BEST_DIR=${BEST_DIR:-../best}
@@ -35,9 +34,8 @@ run_leg() {
 # plainly and one through the flow that madnis_pretrain trains at t=0 (it runs before _march's
 # t_max gate, so a t_max=0 config trains it too). best_collision.py checks the pair came from the
 # same system -- pretrain_rel_l2 to rtol=1e-9 -- and refuses to plot it otherwise.
-#   evaluation.nsamples only feeds the xdependence walk (batchsize x nsamples phase-space points at
-# once, which OOMs a 6 GB GPU); no paper npz depends on it. The npz budgets are nsamples_collision,
-# drawn in chunks of collision.nsamples, and those keep their config values.
+#   evaluation.nsamples only feeds the xdependence walk, which OOMs a 6 GB GPU at its default; no
+# paper npz depends on it. The npz budgets are nsamples_collision and keep their config values.
 MAD="collision.madnis.enabled=true collision.madnis.pretrain.enabled=true
      collision.madnis.training.init_seed=0"
 

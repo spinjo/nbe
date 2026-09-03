@@ -3,22 +3,16 @@ coupling, against the exact asymptote.
 
 |M|^2 = coupling^2 is a flat rate factor and H = 0, so lambda is exactly the time rescale
 t -> lambda^2 t: the curves are one master curve read at different speeds, and a single conditional
-network produces all of them. The bottom panel is that statement as a meter: n on the rescaled clock
-over the lambda = 1 arm, which is exactly 1 if the conditioning is exact, and needs no reference run
-of any kind. It shares the middle panel's scale, so the collapse error and the energy leak can be
-read against each other. Neither dashed level is fitted: 2<->3 conserves energy
-(rho/rho0 = 1) and drives mu to 0, so the endpoint temperature, and with it n/n0, follows from
-e_BE(T) = e0 alone.
+network produces all of them. The bottom panel is that statement as a meter -- n on the rescaled
+clock over the lambda = 1 arm, exactly 1 if the conditioning is exact -- and it needs no reference
+run of any kind. Neither dashed level is fitted: 2<->3 conserves energy and drives mu to 0, so the
+endpoint temperature, and with it n/n0, follows from e_BE(T) = e0 alone.
 
-Reads this directory's best_evolution.npz (a run's plots_0/coupling.npz, see experiments/best/
-plots.py::_plot_coupling) and writes best_evolution.pdf.
-
-Unlike the other paper figures this one has no run script: it needs a full coupling-conditional 2<->3
-march at production budget, which is a cluster job (see README.md). Produce and use it with
-  venv/bin/python run.py --config-name=best_2to3_rho exp_type=best_2to3 seed=0
-  cp runs/<scan>/<run>/plots_0/coupling.npz paper/best_evolution.npz
+Reads this directory's best_evolution.npz (a run's plots_0/coupling.npz, see
+experiments/best/plots.py::_plot_coupling) and writes best_evolution.pdf. The march behind it is a
+cluster job; see ../REPRODUCE.md.
 Run: venv/bin/python paper/best_evolution.py
-     venv/bin/python paper/best_evolution.py --npz runs/<scan>/<run>/plots_0/coupling.npz
+     venv/bin/python paper/best_evolution.py --npz <run>/plots_0/coupling.npz
 """
 
 import argparse
@@ -40,9 +34,9 @@ F0 = dict(p0=3.0, w=2.0)  # BEST examples/2to3m1.py::init_f, hard-coded there to
 Y_MAX = 200.0  # y^2*f0 is below 1e-38 of the peak here; an infinite limit only overflows the exp
 QUAD = dict(limit=400, epsabs=1e-13, epsrel=1e-13)
 # The endpoint this script's quadrature must reproduce, derived independently at m = 1 (n0 =
-# 2.632069, e0 = 18.417377, both in the 1/2pi^2 measure). Checked at run time rather than in the
-# test suite, so this file stands alone: a drift in F0, Y_MAX or the measure moves the paper's
-# reference line and must not pass silently.
+# 2.632069, e0 = 18.417377, in the 1/2pi^2 measure). Checked at run time rather than in the test
+# suite, so this file stands alone: a drift in F0, Y_MAX or the measure moves the paper's reference
+# line and must not pass silently.
 FIG4_ENDPOINT = dict(T=2.746628, n_over_n0=0.900272)
 ENDPOINT_TOL = 1e-6
 
