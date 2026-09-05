@@ -65,7 +65,7 @@ def test_loop_integral_scales_with_the_occupation():
     eta0 = float(particle.get_eta_density().reshape(-1)[0])
 
     gp = particle.net.generator_params  # uniform logit shift: doubles eta at fixed mixture shape
-    gp.data.copy_(particle.generator.generator.shift_log_norm(gp.data, math.log(2.0)))
+    gp.data.copy_(particle.generator.mixture.shift_log_norm(gp.data, math.log(2.0)))
     particle.prepare(torch.zeros(1, 0))
     torch.manual_seed(1)
     scaled, _ = master_cut1_signed(particle, particle, Pabs, P0)

@@ -89,7 +89,7 @@ def test_natgrad_recovers_perturbed_T_mu(is_boson):
     with torch.no_grad():
         p.net.generator_params.zero_()
     p.prepare(condition)
-    opt = NaturalGradientOptimizer([p], lr=1.0, step_control="line_search")
+    opt = NaturalGradientOptimizer([p], lr=1.0)
     for _ in range(6):
         opt.step_batch([(condition, y, target, None)])
         p.prepare(condition)

@@ -334,10 +334,6 @@ class ATAOCollisionTerm(CollisionTerm):
         a = math.exp(e.logx) / e.mass0
         return self.GF**2 / a**4, (a * self.me) ** 2
 
-    def _leg_momenta(self, p):
-        ys = p[..., 1:].square().sum(dim=-1).clamp(min=self.tiny).sqrt()
-        return ys.clamp(min=self.f_eval_floor).unbind(dim=-1)
-
     def kernels(self, p, ys):
         """(Re[K_G], Im[K_G], Re[K_L], Im[K_L]) for this process, each (..., 3, 3)."""
         raise NotImplementedError

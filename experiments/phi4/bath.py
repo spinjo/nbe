@@ -170,4 +170,4 @@ class Phi4CollisionTerm(CollisionTerm):
                 self.particles[self.idxs_in[0]].temperature ** 2,
                 cfg_NLO=self.cfg_NLO,
             )
-        return amp / self.symmetry_factor, 0.0  # slot 2 = the unused log-prob channel
+        return amp / self.symmetry_factor

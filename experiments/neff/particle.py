@@ -16,10 +16,20 @@ import math
 
 import torch
 
+from beans.bessel import bessel_z2k2, bessel_zk1
 from beans.conditioning import ConditionPrior
-from beans.particle import EquilibriumParticle, boson_rho_P
+from beans.particle import EquilibriumParticle
 from beans.quadrature import get_nodes_weights
 from experiments.neff.qed import QED_ORDERS, QED_PROFILE_POWERS, make_qed_nodes, qed_correction
+
+
+def boson_rho_P(temperature, mass, dofs, k):
+    """(rho, P) of an ideal boson gas at mu=0; k is a (K,) index buffer."""
+    arg = k * (mass / temperature).unsqueeze(-1)
+    common = dofs / (2 * math.pi**2)  # mu=0, so the exp(k*mu/T) fugacity is out of the sum
+    eta = common * temperature**2 * (bessel_zk1(arg) / (2 * k**2)).sum(-1)
+    pressure = common * temperature**4 * (bessel_z2k2(arg) / k**4).sum(-1)
+    return 3 * pressure + 2 * mass**2 * eta, pressure
 
 
 class EMParticle(EquilibriumParticle):
@@ -35,7 +45,7 @@ class EMParticle(EquilibriumParticle):
     ):
         kwargs.setdefault("learn_temperature", True)
         # the EM fit is solved to the noise-free tolerance each Picard iterate, so the configured
-        # diag_shift (tuned for the noisy neutrino MLPs) must not damp it -- see optimizer._damp_for
+        # diag_shift (tuned for the noisy neutrino MLPs) must not damp it -- see optimizer._factorize
         kwargs.setdefault("solver_diag_shift", 1e-12)
         super().__init__(*args, **kwargs)
         # the experiment's ConditionPrior, so every amortized axis is read through it rather than

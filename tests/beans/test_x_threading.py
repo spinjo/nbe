@@ -14,7 +14,7 @@ _particle = partial(direct_particle, n_dist=5)
 
 def test_set_logx_default_is_zero():
     p = _particle(mass=2.0)  # mass0 == 1.0
-    assert p._logx == 0.0
+    assert p.logx == 0.0
     p.prepare(torch.zeros(1, 0))
     torch.testing.assert_close(p.get_mass(), torch.full((1,), 2.0))
 
@@ -37,7 +37,7 @@ def test_set_logx_propagates_to_partner():
     """set_logx propagates to the equilibrium partner."""
     p = _particle(mass=2.0)
     p.set_logx(math.log(3.0))
-    assert p.equilibrium_partner._logx == math.log(3.0)
+    assert p.equilibrium_partner.logx == math.log(3.0)
 
     p.prepare(torch.zeros(1, 0))
     torch.testing.assert_close(p.equilibrium_partner.get_mass(), torch.full((1,), 6.0))

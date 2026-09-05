@@ -5,7 +5,7 @@ import torch
 from beans.conditioning import ConditionPrior
 from beans.pretrain import (
     Z_DECADES,
-    equilibrium_pretrain_closure,
+    equilibrium_pretrain_batches,
     fisher_rao_weights,
     pretrain_batch,
     validation_grid,
@@ -28,7 +28,7 @@ def test_validation_grid_spans_the_fit_window():
 
 
 def test_pretrain_batch_draws_from_the_particles_own_law():
-    """The draw is the particle's own outer law, weighted by the LOG density it was drawn from --
+    """The draw is the particle's own outer law, weighted by the log density it was drawn from and
     never exponentiated, so a tail sample with q below the dtype's tiny stays exact."""
     torch.manual_seed(0)
     p = _particle()
@@ -39,8 +39,8 @@ def test_pretrain_batch_draws_from_the_particles_own_law():
 
 
 def test_pretrain_support_follows_the_model():
-    """The support is DYNAMICAL: it tracks wherever training puts the model's mass, so no region of
-    the line is left unsampled by construction (a fixed window leaves everything outside it free)."""
+    """The support is dynamical: it tracks wherever training puts the model's mass, so no region of
+    the line is left unsampled by construction, as a fixed window would."""
     p = _particle(temperature=2.5)
     condition0 = torch.zeros(1, p.condition_dim)
 
@@ -54,8 +54,8 @@ def test_pretrain_support_follows_the_model():
 
 
 def test_fisher_rao_weights_cancel_the_draw_density():
-    """w = 1/(q*t) exactly, up to the mean-1 normalization: the q-sampled sum sum_i w_i r_i^2 is then
-    an estimate of the fixed functional int r^2/t dy, whatever proposal q the draw came from."""
+    """w = 1/(q*t) exactly, up to the mean-1 normalization, so the q-sampled sum sum_i w_i r_i^2
+    estimates the fixed functional int r^2/t dy whatever proposal q the draw came from."""
     torch.manual_seed(0)
     q = torch.rand(500) + 0.5
     t = torch.rand(500) + 0.5
@@ -79,8 +79,8 @@ def test_fisher_rao_weight_floor_bounds_the_relative_error_regime():
 
 
 def test_fisher_rao_weights_survive_an_underflowing_product():
-    """q and t both decay exponentially, so q*t underflows in the tail; the log-space build keeps the
-    ratios exact where a direct 1/(q*t) would divide by zero."""
+    """q and t both decay exponentially, so q*t underflows in the tail; the log-space build keeps
+    the ratios exact where a direct 1/(q*t) would divide by zero."""
     log_q = torch.tensor([1e-30, 1e-200, 1e-300]).log()
     t = torch.tensor([1e-30, 1e-200, 1e-300])
     w = fisher_rao_weights(
@@ -91,20 +91,20 @@ def test_fisher_rao_weights_survive_an_underflowing_product():
 
 
 def test_fisher_rao_weights_keep_a_tail_sample_whose_density_is_subnormal():
-    """The draw density is consumed as a log, never as q: a tail sample with q below finfo.tiny keeps
-    its true 1/q weight instead of being clamped up towards the whole batch's weight."""
+    """The draw density is consumed as a log, never as q, so a tail sample with q below finfo.tiny
+    keeps its true 1/q weight instead of being clamped up towards the whole batch's weight."""
     log_q = torch.tensor([-700.0, -720.0])  # q = 9.9e-305 and 2.0e-313 (subnormal)
     assert float(log_q[1].exp()) < torch.finfo(torch.float64).tiny
     w = fisher_rao_weights(log_q, torch.ones(2), rel_floor=0.0)
     torch.testing.assert_close(w[1] / w[0], torch.tensor(20.0).exp())
 
 
-def test_equilibrium_closure_targets_equilibrium_g_on_its_own_support():
-    """The closure emits (condition, y, equilibrium_g(y), w) per particle, condition broadcast to the batch."""
+def test_equilibrium_batches_target_equilibrium_g_on_their_own_support():
+    """One (condition, y, equilibrium_g(y), w) per particle, condition broadcast to the batch."""
     torch.manual_seed(0)
     particles = [_particle(), _particle(mass=1.0)]
     condition0 = torch.zeros(1, particles[0].condition_dim)
-    batch = equilibrium_pretrain_closure(particles, condition0, 64, ConditionPrior())()
+    batch = equilibrium_pretrain_batches(particles, condition0, 64, ConditionPrior())
 
     assert len(batch) == 2
     for p, (condition, y, target, weights) in zip(particles, batch, strict=True):

@@ -8,7 +8,6 @@ from .solvers import (
     GradientSolver,
     GramEighSolver,
     NaiveEighSolver,
-    TruncatedSVDSolver,
 )
 
 __all__ = [
@@ -18,5 +17,4 @@ __all__ = [
     "GradientSolver",
     "GramEighSolver",
     "NaiveEighSolver",
-    "TruncatedSVDSolver",
 ]

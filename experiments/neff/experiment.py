@@ -484,11 +484,8 @@ class NeffNoMixingExperiment(MarchingExperiment):
         return NaturalGradientOptimizer(
             particles,
             solver=old.solver,
-            lr=old.param_groups[0]["lr"],
+            lr=old.lr,
             chunk_size=old.chunk_size,
-            max_backtracks=old.max_backtracks,
-            step_control=old.step_control,
-            norm_constraint_C=old.norm_constraint_C,
         )
 
     def _evaluate(self):
@@ -558,7 +555,11 @@ class NeffNoMixingExperiment(MarchingExperiment):
                     y_s, nsamples, ip=nu_ip, by_process=True
                 )
                 collision_breakdown_features(
-                    feats, bd, per_process=per if len(per) > 1 else None, labels=proc_labels
+                    feats,
+                    bd,
+                    self.bath.get_hubble().mean().item(),
+                    per_process=per if len(per) > 1 else None,
+                    labels=proc_labels,
                 )
                 self._log_crossflavour_transfer(logx, y_s, q_s, per, nsamples)
                 c_over_h = f"{bd.net.abs().mean().item():.2e} +/- {bd.net_std.mean().item():.2e}"
@@ -733,7 +734,7 @@ class NeffATAOExperiment(NeffNoMixingExperiment):
             dm2_21=float(mix.dm2_21),
             dm2_31=float(self.bath.osc.dm2_31),
             coupling_scheme=str(mix.coupling_scheme),
-            coupling_shift=float(mix.coupling_shift),
+            sin2w_shift=float(mix.sin2w_shift),
             self_potential=bool(mix.self_potential),
             g_l=list(self.bath.weak.g_l),
             g_r=list(self.bath.weak.g_r),
@@ -762,8 +763,7 @@ class NeffIIAExperiment(NeffNoMixingExperiment):
     def init_physics_pre(self):
         super().init_physics_pre()
         assert str(self.cfg.bath._target_).endswith("NeffNoMixing"), (
-            "BSM + mixing is not supported: the mixing matter potential reads the electron's rho+P, "
-            "which the extra equilibrium species contaminate"
+            "BSM + mixing is untested: no config composes the two"
         )
         b = self.cfg.model.bsm
         r_bounds = None if b.r_bounds is None else tuple(float(v) for v in b.r_bounds)

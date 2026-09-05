@@ -23,7 +23,7 @@ WHAT IT NEEDS TO COME BACK:
 
 The mirror also sidestepped madspace's multi-threaded CPU backward, which drops gradient
 contributions at fan-out locals (fixed upstream, unreleased as of 0.1.2); the live tree pins CPU
-madspace to one thread instead (`beans/phasespace.py::context`).
+madspace to one thread instead (`beans/madnis.py`, where the Context is built).
 """
 
 from __future__ import annotations
@@ -33,11 +33,11 @@ import math
 import torch
 
 from beans.madnis import FlowTrainer
+from beans.natgrad.optimizer import NaturalGradientOptimizer
 from beans.natgrad.solvers import (
     AssembledSVDSolver,
     GradientSolver,
     GramEighSolver,
-    TruncatedSVDSolver,
 )
 
 _TINY = torch.finfo(torch.float64).tiny
@@ -50,7 +50,6 @@ _NATGRAD_MAX_TRAIN = 4096
 _SOLVER_CLASSES = {
     "gram": GramEighSolver,
     "assembled": AssembledSVDSolver,
-    "truncated": TruncatedSVDSolver,
     "gradient": GradientSolver,
 }
 
@@ -362,14 +361,9 @@ class MadnisNatgradTrainer(FlowTrainer):
                 f"madnis solver.name must be one of {sorted(_SOLVER_CLASSES)}, "
                 f"got {solver_cfg.name!r}"
             )
-        solver_kwargs = dict(diag_shift=solver_cfg.diag_shift)
-        if solver_cfg.name == "truncated":  # rank cap + its own sigma-space cut, not rcond
-            solver_kwargs.update(
-                rtol=solver_cfg.rtol, k=solver_cfg.k, power_iterations=solver_cfg.power_iterations
-            )
-        else:
-            solver_kwargs["rcond"] = solver_cfg.rcond
-        self.solver = _SOLVER_CLASSES[solver_cfg.name](**solver_kwargs)
+        self.solver = _SOLVER_CLASSES[solver_cfg.name](
+            rcond=solver_cfg.rcond, diag_shift=solver_cfg.diag_shift
+        )
         self.line_search = training_cfg.line_search
         self.max_backtracks = training_cfg.max_backtracks
         self.holdout_frac = training_cfg.holdout_frac
@@ -480,7 +474,7 @@ class MadnisNatgradTrainer(FlowTrainer):
             if not bool(torch.isfinite(delta_flat).all()):
                 return None  # NaN direction (blown scores): the trust region cannot cap it
             # natural-metric trust region: delta^T F_hat delta / n_solve <= trust_region_c
-            mns = float((self.solver.jvp(delta_flat) ** 2).sum()) / n_solve
+            mns = float((self.solver._J @ delta_flat).square().sum()) / n_solve
             scale_tr = min(1.0, math.sqrt(self.trust_region_c / max(mns, _TINY)))
             capped = delta_flat * scale_tr
             delta_norm = float(capped.norm())
@@ -515,7 +509,7 @@ class MadnisNatgradTrainer(FlowTrainer):
                 delta_flat = self.solver.apply_pinv(self.solver.rhs)
         if lm_retries and step_scale == 1.0 and scale_tr == 1.0:  # clean uncapped accept
             self.diag_shift = max(self.diag_shift / self.lm.decay_factor, self.lm.diag_shift_min)
-        diag = self.solver.diagnostics()
+        diag = {k: getattr(self.solver, k) for k in NaturalGradientOptimizer.DIAGNOSTIC_KEYS}
         return self._diagnostics(
             **diag,
             loss_pre=pre,

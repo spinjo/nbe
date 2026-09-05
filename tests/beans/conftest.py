@@ -1,8 +1,8 @@
 """Shared doubles for the beans tests: a mock-process bath (the particle builder lives in
-`tests/conftest.py`).
+tests/conftest.py).
 
 fp64 is the default throughout -- the Gauss-Newton solve's conditioning depends on it, and
-`tests/conftest.py` restores the caller's dtype afterwards.
+tests/conftest.py restores the caller's dtype afterwards.
 """
 
 from functools import partial
@@ -30,6 +30,14 @@ MADNIS_CFG = OmegaConf.create(
     )
 )
 
+# the training-on counterpart, for tests that drive a FlowTrainer
+TRAIN_CFG = dict(
+    enabled=True,
+    lr=1e-3,
+    train_nsamples=2,
+    init_seed=None,
+)
+
 
 @pytest.fixture(autouse=True)
 def _fp64():
@@ -37,13 +45,13 @@ def _fp64():
 
 
 class ConstAmpCollision(CollisionTerm):
-    """Constant positive amplitude `amp`; keeps the real get_Lambda (so equilibrium -> 0)."""
+    """Constant positive amplitude amp; keeps the real get_Lambda (so equilibrium -> 0)."""
 
     amp = 1.0
 
     def get_amplitude(self, p):
         s = p[..., 0, 0]  # (Ns, N) shape carrier
-        return self.amp * torch.ones_like(s), torch.zeros_like(s)
+        return self.amp * torch.ones_like(s)
 
 
 class PosLambdaCollision(ConstAmpCollision):
@@ -56,7 +64,7 @@ class PosLambdaCollision(ConstAmpCollision):
 
 
 class MockBath(Bath):
-    """A real Bath whose process list is hand-built from `cls` (a class or a list of them), all
+    """A real Bath whose process list is hand-built from cls (a class or a list of them), all
     sharing the same legs and all attributed to particle 0."""
 
     def __init__(

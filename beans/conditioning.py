@@ -5,25 +5,16 @@ from __future__ import annotations
 import torch
 
 
-class Axis:
-    """One condition channel: a prior on a latent c in [-1, 1] plus its map to a physical value."""
-
-    interior = False
-
-    def grid(self, n, interior=False, *, device=None, dtype=None):
-        """(n, 1) evenly spaced latent grid, strictly inside (-1, 1) if `interior`; odd n hits 0."""
-        n = max(int(n), 1)
-        if n == 1:
-            return torch.zeros(1, 1, device=device, dtype=dtype)
-        edge = 2.0 / (n + 1) if interior else 0.0
-        return torch.linspace(-1.0 + edge, 1.0 - edge, n, device=device, dtype=dtype).unsqueeze(-1)
-
-    def value(self, c):
-        """Physical coordinate at each row of this axis's own latent column."""
-        raise NotImplementedError
+def latent_grid(n, interior, *, device=None, dtype=None):
+    """(n,) evenly spaced latent grid, strictly inside (-1, 1) if `interior`; odd n hits 0."""
+    n = int(n)
+    if n < 2:
+        return torch.zeros(1, device=device, dtype=dtype)
+    edge = 2.0 / (n + 1) if interior else 0.0
+    return torch.linspace(-1.0 + edge, 1.0 - edge, n, device=device, dtype=dtype)
 
 
-class LogAxis(Axis):
+class LogAxis:
     """Log-uniform prior on the factor 10**(width*c); `width` is a half-width in decades."""
 
     interior = True
@@ -38,19 +29,18 @@ class LogAxis(Axis):
         return 10.0 ** (self.width * c)
 
 
-class LinearAxis(Axis):
-    """Uniform prior on v = mid + half*c in [lo, hi]; its eval anchors sit AT the bounds."""
+class LinearAxis:
+    """Uniform prior on v = mid + half*c in [lo, hi]; its eval anchors sit at the bounds."""
+
+    interior = False
 
     def __init__(self, lo: float, hi: float):
-        self.lo, self.hi = float(lo), float(hi)
-        assert self.hi > self.lo, "linear prior needs hi > lo"
-
-    @property
-    def mid(self) -> float:
-        return 0.5 * (self.hi + self.lo)
+        lo, hi = float(lo), float(hi)
+        assert hi > lo, "linear prior needs hi > lo"
+        self.mid, self.half = 0.5 * (hi + lo), 0.5 * (hi - lo)
 
     def value(self, c):
-        return self.mid + 0.5 * (self.hi - self.lo) * c
+        return self.mid + self.half * c
 
 
 class ConditionPrior:
@@ -67,15 +57,13 @@ class ConditionPrior:
     def dim(self) -> int:
         return len(self.axes)
 
-    def zeros(self, n: int = 1, *, device=None, dtype=None):
-        """(n, dim) reference control point: the centre of every axis."""
-        return torch.zeros(n, self.dim, device=device, dtype=dtype)
+    def zeros(self, *, device=None, dtype=None):
+        """(1, dim) reference control point: the centre of every axis."""
+        return torch.zeros(1, self.dim, device=device, dtype=dtype)
 
     def sample(self, n, *, device=None, dtype=None):
-        """(n, dim) latent, every axis drawn independently and iid U(-1, 1) down the batch: every
-        row is its own control point. The march learns the FULL continuous dependence, so nothing
-        downstream may key on repeated condition values. Column-at-a-time, so adding an axis does
-        not disturb the earlier ones' draw."""
+        """(n, dim) iid U(-1, 1): every row is its own control point, so nothing downstream may key
+        on repeats. Column at a time, so adding an axis does not disturb the earlier ones' draw."""
         cols = [2.0 * torch.rand(n, 1, device=device, dtype=dtype) - 1.0 for _ in range(self.dim)]
         return torch.cat(cols, dim=-1) if cols else torch.zeros(n, 0, device=device, dtype=dtype)
 
@@ -88,11 +76,11 @@ class ConditionPrior:
         """(prod(counts), dim) report grid, axis 0 slowest; `counts` int or a dict by axis name."""
         return self._grid(counts, None, False, device, dtype)
 
-    def gate_grid(self, counts, continuous_points=None, *, device=None, dtype=None):
-        """Gate grid: every axis spans its bounds at `continuous_points` (or the eval count)."""
-        return self._grid(counts, continuous_points, True, device, dtype)
+    def gate_grid(self, counts, gate_points=None, *, device=None, dtype=None):
+        """Gate grid: every axis spans its bounds at `gate_points` (or the eval count)."""
+        return self._grid(counts, gate_points, True, device, dtype)
 
-    def _grid(self, counts, continuous_points, gate, device, dtype):
+    def _grid(self, counts, gate_points, gate, device, dtype):
         counts = (
             [int(counts[k]) for k in self.axes]
             if isinstance(counts, dict)
@@ -100,14 +88,9 @@ class ConditionPrior:
         )
         cols = []
         for a, n in zip(self.axes.values(), counts, strict=True):
-            # the gate walks its points in a python loop, so it gets its own (coarser) count; it
-            # spans the bounds, while the eval grid keeps each axis's own endpoint policy
             interior = False if gate else a.interior
-            cols.append(
-                a.grid(
-                    int(continuous_points or n) if gate else n, interior, device=device, dtype=dtype
-                )[:, 0]
-            )
+            points = int(gate_points or n) if gate else n
+            cols.append(latent_grid(points, interior, device=device, dtype=dtype))
         if not cols:
             return torch.zeros(1, 0, device=device, dtype=dtype)
         mesh = torch.meshgrid(*cols, indexing="ij")

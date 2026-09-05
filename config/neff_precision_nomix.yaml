@@ -15,3 +15,8 @@ defaults:
  - _self_
 
 exp_name: neff_precision_nomix
+
+model:
+ background:
+  qed_order: 4                    # matched to neff_precision, so the imprint stays a same-EoS
+                                  # difference; 3.043359 above was measured at order 3

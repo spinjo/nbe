@@ -48,9 +48,9 @@ def test_quadrature_exactness(num):
 
 
 def test_caching_returns_equal_but_independent_tensors():
-    """Repeated calls hit the cache but each gets its own copy: EMParticle registers these as module
-    buffers, and load_state_dict does buf.copy_(input) IN PLACE -- handing out the cached tensor lets
-    one restore (ParameterTrajectory.restore_nearest, every march rollback) rewrite the rule for every
+    """Repeated calls hit the cache but each gets its own copy: EMParticle registers these as
+    module buffers, and load_state_dict does buf.copy_(input) in place, so handing out the cached
+    tensor would let one restore -- and every march rollback does one -- rewrite the rule for every
     later caller in the process."""
     nodes1, weights1 = get_nodes_weights(10)
     nodes2, weights2 = get_nodes_weights(10)
@@ -91,7 +91,7 @@ def test_cap_is_keyed_not_just_applied():
     torch.testing.assert_close(n200, n500)
     torch.testing.assert_close(w200, w500)
     keys = [k for k in _LAGUERRE_CACHE if not k[0] and k[1] >= cap]
-    assert len(keys) == 1  # keyed on the CAPPED count, so both requests share one entry
+    assert len(keys) == 1  # keyed on the capped count, so both requests share one entry
 
 
 @pytest.mark.parametrize("dtype", [None, torch.float32, torch.float16])
@@ -114,9 +114,10 @@ def test_default_device_is_resolved_in_the_cache_key():
 
 @pytest.mark.parametrize("num", [4, 16, 64])
 def test_hermite_same_convention_exact_on_sqrt_integrands(num):
-    """The zeta=u^2 folded Hermite rule shares Laguerre's convention -- sum w g ~ INT_0^inf e^{-zeta} g
-    dzeta -- with positive nodes/weights, and is EXACT for g = zeta^{k+1/2} = sqrt(zeta)*polynomial
-    (INT e^{-zeta} zeta^{k+1/2} = Gamma(k+3/2)), the massive-phase-space integrand class it targets."""
+    """The zeta=u^2 folded Hermite rule shares Laguerre's convention, sum w g ~ int_0^inf e^{-zeta}
+    g dzeta with positive nodes and weights, and is exact for g = zeta^{k+1/2} =
+    sqrt(zeta)*polynomial (int e^{-zeta} zeta^{k+1/2} = Gamma(k+3/2)) -- the massive-phase-space
+    integrand class it targets."""
     nodes, weights = get_nodes_weights(num, use_hermgauss=True)
     assert nodes.shape == (num,) and weights.shape == (num,)
     assert (nodes > 0).all() and (weights > 0).all()
@@ -127,9 +128,9 @@ def test_hermite_same_convention_exact_on_sqrt_integrands(num):
 
 
 def test_hermite_beats_laguerre_on_sqrt_branch():
-    """The neff EM source moment INT_0^inf e^{-zeta} sqrt(zeta) dzeta = sqrt(pi)/2 has a sqrt(zeta)
-    endpoint branch: folded-Hermite is spectral, Laguerre only algebraic. n=32 Hermite must beat the
-    fp64 Laguerre node ceiling by orders."""
+    """The neff EM source moment int_0^inf e^{-zeta} sqrt(zeta) dzeta = sqrt(pi)/2 has a sqrt(zeta)
+    endpoint branch: folded Hermite is spectral, Laguerre only algebraic, so Hermite at 32 nodes
+    must beat the whole fp64 Laguerre node ceiling by orders."""
     exact = math.sqrt(math.pi) / 2.0
 
     def err(use_hermgauss, n):
@@ -150,8 +151,8 @@ def test_resolve_use_hermgauss_static_policies():
 
 
 def test_resolve_use_hermgauss_adaptive_collapses_uniform_but_keeps_mixed():
-    """'adaptive' collapses a UNIFORM concrete mask to a scalar bool (fixed-mass 1x path) and keeps a
-    genuinely MIXED mask as a per-element bool tensor (batch-varying mass)."""
+    """adaptive collapses a uniform concrete mask to a scalar bool (the fixed-mass path) and keeps
+    a genuinely mixed mask as a per-element bool tensor (batch-varying mass)."""
     # uniform -> scalar python bool (not a tensor)
     assert resolve_use_hermgauss("adaptive", mass_T=torch.tensor(0.5), mT_crit=1.0) is False
     assert resolve_use_hermgauss("adaptive", mass_T=torch.tensor([2.0, 5.0]), mT_crit=1.0) is True

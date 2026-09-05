@@ -4,7 +4,7 @@ import os
 import torch
 
 from beans.logger import LOGGER
-from beans.pretrain import equilibrium_pretrain_closure, validation_grid
+from beans.pretrain import equilibrium_pretrain_batches, validation_grid
 from experiments.base_experiment import BaseExperiment
 from experiments.detbal.bath import SingleParticleBath
 from experiments.detbal.plots import train_plotter
@@ -32,8 +32,8 @@ class DetailedBalanceExperiment(BaseExperiment):
         self.val_grids = [self.val_z * p.temperature for p in self.particles]
         self.setpoints = {}  # iteration -> setpoint_vals, the source of every distribution page
 
-    def make_closure(self):
-        return equilibrium_pretrain_closure(
+    def make_batch(self):
+        return equilibrium_pretrain_batches(
             self.particles, self.condition0, self.cfg.training.batchsize, self.condition_prior
         )
 

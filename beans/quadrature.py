@@ -17,45 +17,47 @@ NUM_MAX = {
 
 
 def _resolve_device(device):
-    """The device the tensors land on: None -> the current default, cuda -> cuda:0."""
+    # None -> the current default device, cuda -> cuda:0
     return torch.empty(0, device=device).device
+
+
+def _cached(cache, key, build, dtype, device):
+    if key not in cache:
+        nodes, weights = (torch.as_tensor(a) for a in build())
+        if dtype is not None:
+            nodes, weights = nodes.to(dtype), weights.to(dtype)
+        cache[key] = (nodes.to(device), weights.to(device))
+    nodes, weights = cache[key]
+    return nodes.clone(), weights.clone()  # callers register these as mutable buffers
 
 
 def get_nodes_weights(num: int, dtype=torch.float64, device=None, use_hermgauss: bool = False):
     """(nodes, weights) of shape (num,) for sum(w * g) ~ INT_0^inf e^{-zeta} g(zeta) dzeta."""
-    rule = bool(use_hermgauss)  # an unlisted dtype (incl. None) falls back to the fp64 ceiling
+    rule = bool(use_hermgauss)
+    # an unlisted dtype (incl. None) falls back to the fp64 ceiling
     num = min(int(num), NUM_MAX.get((rule, dtype), NUM_MAX[(rule, torch.float64)]))
-    key = (rule, num, dtype, _resolve_device(device))
-    if key not in _LAGUERRE_CACHE:
-        if use_hermgauss:  # zeta=u^2 fold: resolves a sqrt(zeta) phase-space factor spectrally
-            u, w = _np_hermgauss(2 * num)  # symmetric -> num strictly-positive nodes after folding
-            pos = u > 0.0
-            nodes, weights = u[pos] ** 2, 2.0 * w[pos] * u[pos]
-        else:
-            nodes, weights = _np_laggauss(num)
-        nodes = torch.as_tensor(nodes)
-        weights = torch.as_tensor(weights)
-        if dtype is not None:
-            nodes, weights = nodes.to(dtype=dtype), weights.to(dtype=dtype)
-        nodes, weights = nodes.to(device=key[-1]), weights.to(device=key[-1])
-        _LAGUERRE_CACHE[key] = (nodes, weights)
-    nodes, weights = _LAGUERRE_CACHE[key]
-    return nodes.clone(), weights.clone()  # fresh copy: callers register these as mutable buffers
+
+    def build():
+        if not rule:
+            return _np_laggauss(num)
+        # zeta=u^2 fold: resolves a sqrt(zeta) phase-space factor spectrally
+        u, w = _np_hermgauss(2 * num)  # symmetric -> num strictly-positive nodes after folding
+        pos = u > 0.0
+        return u[pos] ** 2, 2.0 * w[pos] * u[pos]
+
+    device = _resolve_device(device)
+    return _cached(_LAGUERRE_CACHE, (rule, num, dtype, device), build, dtype, device)
 
 
 def get_legendre_nodes_weights(num: int, dtype=torch.float64, device=None):
     """(nodes, weights) of shape (num,) for sum(w * g) ~ INT_0^1 g(x) dx, rescaled to any panel."""
-    key = (int(num), dtype, _resolve_device(device))
-    if key not in _LEGENDRE_CACHE:
-        x, w = _np_leggauss(num)
-        nodes = torch.as_tensor(0.5 * (x + 1.0))
-        weights = torch.as_tensor(0.5 * w)
-        if dtype is not None:
-            nodes, weights = nodes.to(dtype=dtype), weights.to(dtype=dtype)
-        nodes, weights = nodes.to(device=key[-1]), weights.to(device=key[-1])
-        _LEGENDRE_CACHE[key] = (nodes, weights)
-    nodes, weights = _LEGENDRE_CACHE[key]
-    return nodes.clone(), weights.clone()  # fresh copy: callers register these as mutable buffers
+
+    def build():
+        x, w = _np_leggauss(int(num))
+        return 0.5 * (x + 1.0), 0.5 * w
+
+    device = _resolve_device(device)
+    return _cached(_LEGENDRE_CACHE, (int(num), dtype, device), build, dtype, device)
 
 
 QUADRATURES = ("laggauss", "hermgauss", "adaptive")
@@ -69,7 +71,7 @@ def resolve_use_hermgauss(quadrature, mass_T=None, mT_crit: float = 0.1):
         return True
     assert quadrature == "adaptive", f"quadrature={quadrature!r} not in {QUADRATURES}"
     assert mass_T is not None, "adaptive quadrature needs mass_T"
-    # mT_crit=0.1 is conservative: the measured accuracy crossover sits near 0.02-0.03
+    # mT_crit=0.1 sits well above the measured accuracy crossover
     mask = torch.as_tensor(mass_T).abs() > mT_crit
     try:  # collapse a uniform, concrete mask -> scalar; a vmap-traced mask raises instead
         if bool(mask.all()):
@@ -78,4 +80,4 @@ def resolve_use_hermgauss(quadrature, mass_T=None, mT_crit: float = 0.1):
             return False
     except RuntimeError:
         pass
-    return mask.to(torch.bool)  # mixed -> per-element dispatch, moment routine does both + where
+    return mask  # mixed -> per-element dispatch, moment routine does both + where

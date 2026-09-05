@@ -18,8 +18,8 @@ def test_prior_without_axes_is_inert():
 
 
 def test_a_none_axis_is_dropped_at_construction():
-    """One way to turn an axis off, so no branch downstream has to ask -- and a degenerate LogAxis is
-    a loud error rather than a silent drop."""
+    """One way to turn an axis off, so no branch downstream has to ask; a degenerate LogAxis is a
+    loud error rather than a silent drop."""
     prior = ConditionPrior(coupling=None, mass=None)
     assert prior.dim == 0 and "coupling" not in prior
     assert prior.sample(7).shape == (7, 0)
@@ -71,7 +71,7 @@ def test_linear_axis_maps_onto_the_bounds():
     v = prior.value("r", c)
     assert float(v.min()) >= 2.01 and float(v.max()) <= 2.7
     assert abs(float(v.mean()) - 2.355) < 0.01
-    # a linear axis keeps the endpoints on BOTH grids: its anchors sit AT the bounds
+    # a linear axis keeps the endpoints on both grids: its anchors sit at the bounds
     for g in (prior.eval_grid(3), prior.gate_grid(3)):
         assert prior.value("r", g).tolist() == pytest.approx([2.01, 2.355, 2.7])
     with pytest.raises(AssertionError, match="hi > lo"):

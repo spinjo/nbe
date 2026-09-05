@@ -169,8 +169,7 @@ class _StepperStub:
 def _madnis_cfg(**pretrain):
     from omegaconf import OmegaConf
 
-    from tests.beans.conftest import MADNIS_CFG
-    from tests.beans.test_madnis_training import TRAIN_CFG
+    from tests.beans.conftest import MADNIS_CFG, TRAIN_CFG
 
     base = dict(
         enabled=True,
@@ -199,13 +198,13 @@ def _pretrain_fixture(cfg):
 
 
 def test_madnis_pretrain_trains_and_records_curves():
-    from tests.beans.test_madnis_training import TRAIN_CFG
+    from tests.beans.conftest import TRAIN_CFG
 
     cfg = _madnis_cfg()
     stepper, bath, condition0 = _pretrain_fixture(cfg)
     out = madnis_pretrain(stepper, bath, cfg, logx0=0.0, condition0=condition0)
     assert out["iterations"] == 3
-    assert len(stepper.tel.get_aux("madnis_pretrain_loss_pre")) == 3
+    assert len(stepper.tel.aux["madnis_pretrain_loss_pre"]) == 3
     assert len(out["std_ratio"]) == 1
     # the pretrain's train_nsamples override is restored for the march that follows
     assert bath.process_list[0].madnis.trainer.train_nsamples == TRAIN_CFG["train_nsamples"]

@@ -1,8 +1,8 @@
 """MadNIS importance-sampling flow: unit-cube transforms, unbiasedness, and the score identity.
 
 Kept light (no march / no heavy e2e): tiny flows, small batches. The plain-path byte-identity is
-covered by the existing test_collision_step_term.py exact-equality tests (they run the madnis=None
-branch), so here we only assert the off-path builds no flow.
+covered by test_collision_step_term.py's exact-equality tests, which run the madnis=None branch, so
+here we only assert that the off path builds no flow.
 """
 
 import math
@@ -76,7 +76,7 @@ def test_dynamic_map_params_track_a_mixture_shift():
     p = direct_particle(mass=0.0, is_boson=True)
     p.prepare(torch.zeros(4, 0))
     b_before = p.unit_map_scale
-    gen = p.generator.generator
+    gen = p.generator.mixture
     with torch.no_grad():  # raise every rate -> shrinks E[z] -> raises b=1/E[z]
         gp = p.net.generator_params
         raw = gp.reshape(*gp.shape[:-1], gen.n_dist, gen.CHANNELS).clone()
@@ -153,9 +153,9 @@ def test_unbiased_2to3():
 
 def test_get_Lambda_is_rotation_invariant():
     """The premise the gauge-fixed parametrization rests on (madnis.FlowLayout): the integrand is a
-    function of |p| and invariants only, so rotating the WHOLE configuration changes nothing -- which
+    function of |p| and invariants only, so rotating the whole configuration changes nothing, which
     is what makes pinning the observed leg to +z a free choice. If a species ever reads momentum
-    COMPONENTS, this is the test that catches it."""
+    components, this is the test that catches it."""
     p = direct_particle(mass=1.0)
     p.prepare(torch.zeros(4, 0))
     torch.manual_seed(0)
@@ -179,9 +179,9 @@ def test_flow_layout_drops_exactly_one_gauge_azimuth():
     """The first free leg's azimuth is the residual rotation about the observed leg and carries no
     integrand dependence, so it is drawn but never flowed; every other integration variable is."""
     for idxs_in, idxs_out, dim in (
-        ((0, 0), (0, 0), 4),  # 2->2: was 5
-        ((0, 0), (0, 0, 0), 7),  # 2->3: was 8
-        ((0, 0, 0), (0, 0, 0), 10),  # 3->3: was 11
+        ((0, 0), (0, 0), 4),  # 2->2, one below the naive 5
+        ((0, 0), (0, 0, 0), 7),  # 2->3
+        ((0, 0, 0), (0, 0, 0), 10),  # 3->3
     ):
         proc = CollisionTerm(idxs_in=idxs_in, idxs_out=idxs_out, particles=[direct_particle()])
         lay = FlowLayout.of(proc)
@@ -193,15 +193,15 @@ def test_flow_layout_drops_exactly_one_gauge_azimuth():
 
 
 def test_the_gauge_azimuth_cannot_reach_the_integrand():
-    """Freezing the gauge azimuth at two different values, everything else identical, must leave the
-    estimator bit-identical -- with a NON-identity flow, so this also proves the column really is
-    excluded from the flow's input (an identity flow would pass either way)."""
+    """Freezing the gauge azimuth at two different values, everything else identical, must leave
+    the estimator bit-identical. The flow is deliberately non-identity, so this also proves the
+    column really is excluded from the flow's input; an identity flow would pass either way."""
     real_angles = bath_mod.sample_spherical_angles
     p = direct_particle(mass=1.0)
     p.prepare(torch.zeros(6, 0))
     torch.manual_seed(0)
     y1, _ = p.sample(1)
-    # ONE bath: madspace's own parameter init is unseeded, so two flows are never comparable
+    # one bath: madspace's own parameter init is unseeded, so two flows are never comparable
     bath = madnis_bath([p], (0, 0), (0, 0), madnis=MADNIS_CFG)
     bath.madnis.build(y1.device)
     g = torch.Generator().manual_seed(11)  # a flow that actually moves the cube
@@ -211,8 +211,8 @@ def test_the_gauge_azimuth_cannot_reach_the_integrand():
 
     def step_term_at(phi_value):
         def fixed_phi(shape, device=None, dtype=None):
-            phi, theta, prob = real_angles(shape, device, dtype)
-            return torch.full_like(phi, phi_value), theta, prob
+            phi, theta = real_angles(shape, device, dtype)
+            return torch.full_like(phi, phi_value), theta
 
         bath_mod.sample_spherical_angles = fixed_phi
         try:
@@ -251,6 +251,7 @@ def test_score_matches_log_q_sample():
     y1, _ = p.sample(1)
     proc = bath.process_list[0]
     bath.madnis.build(y1.device)
+    proc.madnis.train_denom = torch.ones(1, 1)  # arming needs the bath's 2*E1*H; only log_q matters
     with torch.no_grad():
         proc.sample_phase_space(128, y1)
         stash = proc.madnis.stash
@@ -261,10 +262,10 @@ def test_score_matches_log_q_sample():
 
 
 def test_unit_map_truncates_the_far_tail_at_its_own_scale():
-    """u = 1-exp(-b*z) clamps at 1-eps, so every z past -log(eps)/b ~ 36/b collapses onto the same u
-    and the y <-> u round trip loses the value there. A [0,1] spline cannot undo that: the base map
-    alone owns the tail exponent. The ceiling MOVES with the fitted scale, which is the whole content
-    of the knob -- so probe it relative to b, not at a fixed z."""
+    """u = 1-exp(-b*z) clamps at 1-eps, so every z past -log(eps)/b collapses onto the same u and
+    the y <-> u round trip loses the value there. A [0,1] spline cannot undo that: the base map
+    alone owns the tail exponent. The ceiling moves with the fitted scale, which is the whole
+    content of the knob, so probe it relative to b rather than at a fixed z."""
     p = direct_particle(mass=1.0, is_boson=True)
     p.prepare(torch.zeros(1, 0))
     z_cut = -math.log(torch.finfo(torch.float64).eps) / float(p.unit_map_scale)
@@ -289,10 +290,10 @@ def _cond_proc(condition):
 
 
 def test_condition_set_follows_the_march():
-    """y1 always; condition only when the march carries control points -- no config knob either way."""
+    """y1 always; condition only when the march carries control points, with no config knob."""
     proc = _cond_proc(torch.zeros(4, 0))
     assert proc.madnis is not None and proc.madnis.condition.dim == 1
-    assert repr(proc.madnis.condition) == "[y1:1]"
+    assert repr(proc.madnis.condition) == "[y1:1,condition:0]"
 
     condition_proc = _cond_proc(torch.zeros(4, 2))  # a 2-wide condition-conditional march
     assert condition_proc.madnis.condition.dim == 3
@@ -321,7 +322,7 @@ def test_flow_build_before_prepare_raises():
 
 
 def test_two_flows_independent():
-    """Two madnis-enabled terms in one bath build without a prefix collision and have distinct params."""
+    """Two madnis terms in one bath build without a prefix collision and have distinct params."""
     torch.manual_seed(0)
     p = direct_particle(mass=1.0, is_boson=True)
     p.prepare(torch.zeros(4, 0))  # the flow build reads the march's control points off the particle

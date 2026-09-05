@@ -54,13 +54,17 @@ model:
                             # neff_nomix up
   em_only: false            # march T_EM alone (electron + photon), no neutrino
   qed_order: 3              # finite-T QED EoS corrections: 0=off, 2=O(e^2), 3=+O(e^3),
-                            # 4=+O(e^4), 5=+O(e^5). Worth +9.3e-3 in N_eff. Set 0 to recover the
-                            # ideal-gas EM sector the archived benchmarks quote; neff_uncoupled's
-                            # "exactly 3" null test needs that. The e^4/e^5 terms are EJLS
-                            # 2511.04747 App. D 6
+                            # 4=+O(e^4), 5=+O(e^5). Worth +9.3e-3 in N_eff. The family default stays
+                            # at 3 (every archived campaign ran it); the precision configs set 4,
+                            # the O(e^4) term being +4.5e-5 (nbe1) while O(e^5) is -0.3 +- 2.7e-6
+                            # and is left out. Set 0 to recover the ideal-gas EM sector the archived
+                            # benchmarks quote; neff_uncoupled's "exactly 3" null test needs that.
+                            # The e^4/e^5 terms are EJLS 2511.04747 App. D 6, verified against the
+                            # nudec_BSM_v2 tables at 5e-5 relative (NEFF_BUDGET.md §3.5)
   qed_profile_power: 1      # how the massless c_4/c_5 constants are carried to T < m_e: 0 leaves
-                            # them constant (EJLS's own treatment, which does not vanish with the
-                            # e+-), 1 and 2 damp them by (c_2(tau)/c_2(0))^k
+                            # them constant (EJLS's own treatment; a T^4 term that survives into the
+                            # photon gas, -6.2e-5 on N_eff), 1 and 2 damp them by (c_2(tau)/c_2(0))^k;
+                            # 1 vs 2 is +3.4e-6, the "massive c_4 unknown" bracket
   qed_num_quad_2d: 32       # nodes per axis for the 2D log-kernel L_e integrals -- the cost driver,
                             # an N x N field per (T, m) eval
  me: 0.51099895             # electron mass (also mass0, the x-clock reference scale)

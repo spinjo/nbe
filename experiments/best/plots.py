@@ -167,7 +167,9 @@ def _plot_results(cfg, plot_path, plot_dict, be_fit, be_label):
     # conservation-meter series (t, n/n0, e/e0) reconstructed from the telemetry curves
     tel = plot_dict["telemetry"]
     steps = []
-    for t, n, e in zip(tel.clock, tel.get("n_over_n0"), tel.get("e_over_e0"), strict=False):
+    for t, n, e in zip(
+        tel.clock, tel.step.get("n_over_n0", []), tel.step.get("e_over_e0", []), strict=False
+    ):
         if n is not None:
             steps.append({"t": t, "n_over_n0": n, "e_over_e0": e})
     ts = _nearest_keys(sorted(setpoints), snapshot_times(cfg.evolution.t_max))

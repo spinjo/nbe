@@ -4,9 +4,8 @@ defaults:
  - natgrad
  - _self_
 
-lr: 3e-4              # fixed SGD step; the raw gradient has no natural scale, so tune it per run
+lr: 3e-4              # where the line search starts; the raw gradient has no natural scale, tune it
 
 natgrad:
- step_control: none   # plain fixed-step descent, theta += lr * -J^T(w r)
  solver:
   name: gradient      # rcond/diag_shift accepted for ctor uniformity but IGNORED

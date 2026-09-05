@@ -9,7 +9,7 @@ import torch
 from beans.madnis import ArmedStash
 from beans.particle import tilt_weight
 from experiments.neff import atao
-from tests.beans.test_madnis_sampling import MADNIS_CFG
+from tests.beans.conftest import MADNIS_CFG
 from tests.experiments.neff_atao_fixtures import NS, NULL_ANGLES
 from tests.experiments.neff_atao_fixtures import build as _build
 from tests.experiments.neff_atao_fixtures import degenerate as _degenerate

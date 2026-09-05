@@ -77,7 +77,7 @@ def heat(p, b):
     A shift of the mixture's rate channel: b > 0 raises every component's rate (a colder spectrum),
     b < 0 lowers it. Deliberately not an exact exp(-b*E) reweight -- these tests need a distortion
     with a sign, not a calibrated temperature shift."""
-    gen = p.generator.generator
+    gen = p.generator.mixture
     with torch.no_grad():
         gp = p.net.generator_params
         raw = gp.reshape(*gp.shape[:-1], gen.n_dist, gen.CHANNELS).clone()

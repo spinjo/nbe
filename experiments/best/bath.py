@@ -31,7 +31,7 @@ class BestCollisionTerm(CollisionTerm):
 
     def get_amplitude(self, p):
         s = p[..., 0, 0]  # (B, N) shape carrier
-        return self.coupling_sq() * torch.ones_like(s), 0.0
+        return self.coupling_sq() * torch.ones_like(s)
 
 
 class StaticBox(Bath):

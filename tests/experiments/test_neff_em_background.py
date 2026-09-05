@@ -130,7 +130,7 @@ def test_amplitude_comoving_invariance():
         vals = []
         for a in (1.0, 7.0, 0.3):
             el.set_logx(math.log(a * MASS0))  # scale factor a = exp(logx)/mass0
-            amp, _ = term.get_amplitude(a * p_phys)
+            amp = term.get_amplitude(a * p_phys)
             vals.append(amp)
         for v in vals[1:]:
             torch.testing.assert_close(v, vals[0], rtol=1e-9, atol=1e-12)
@@ -160,8 +160,8 @@ def test_annihilation_cc_split_by_flavour():
     p3 = torch.stack([E * o, pe * st, z, pe * ct], -1)
     p4 = torch.stack([E * o, -pe * st, z, -pe * ct], -1)
     p = torch.stack([p1, p2, p3, p4], dim=-2)
-    amp_e, _ = ann_e.get_amplitude(p)
-    amp_x, _ = ann_x.get_amplitude(p)
+    amp_e = ann_e.get_amplitude(p)
+    amp_x = ann_x.get_amplitude(p)
     assert (amp_x >= -1e-9).all() and (amp_e >= -1e-9).all()
     assert (amp_e > amp_x).all()  # CC enhancement strictly positive on-shell
 
@@ -190,8 +190,8 @@ def test_cross_scattering_amplitude_and_flavour_weight():
     cross1 = NeutrinoCrossScattering(flavour_weight=1.0, **kw)
     cross2 = NeutrinoCrossScattering(flavour_weight=2.0, **kw)
     p = _boosted_massless_2to2(2.0, torch.linspace(0.3, 2.8, 16), beta_x=0.4)
-    a1, _ = cross1.get_amplitude(p)
-    a2, _ = cross2.get_amplitude(p)
+    a1 = cross1.get_amplitude(p)
+    a2 = cross2.get_amplitude(p)
     assert (a1 >= -1e-9).all()
     torch.testing.assert_close(a2, 2.0 * a1, rtol=1e-10, atol=1e-12)
 
@@ -236,7 +236,7 @@ def test_escat_amplitude_sums_electron_and_positron_targets():
             C_alpha=C,
             delta=delta,
         )
-        amp, _ = term.get_amplitude(p)
+        amp = term.get_amplitude(p)
         ref = single_target(gL, gR) + single_target(gR, gL)
         torch.testing.assert_close(amp, ref, rtol=1e-10, atol=1e-12)
         # 2 A(e^-) must NOT reproduce the target sum (gL != gR)
@@ -283,7 +283,7 @@ def test_nunu_weight_table():
     u2 = 4.0 * dot(p1, p4) * dot(p2, p3)  # u^2 = 4 (p1 p4)(p2 p3), massless conserving kinematics
     for term, a_s, a_u in terms:
         assert (term.a_s, term.a_u) == (a_s, a_u)
-        amp, _ = term.get_amplitude(p)
+        amp = term.get_amplitude(p)
         torch.testing.assert_close(amp, 8.0 * gf2 * (a_s * s2 + a_u * u2), rtol=1e-9, atol=1e-12)
 
 

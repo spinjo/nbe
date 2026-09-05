@@ -1,13 +1,8 @@
 """Telemetry collection-class unit tests: slot lifecycle, curve alignment, step_line, the npz
-layout, and the ess / pareto_k / max_share / _cumsum helpers."""
-
-import math
+layout, and the _cumsum helper."""
 
 import numpy as np
-import pytest
-import torch
 
-from beans.estimators import ess, max_share, pareto_k
 from beans.telemetry import Telemetry
 from beans.telemetry_plots import _cumsum
 
@@ -27,8 +22,8 @@ def test_slot_alignment_and_backpad():
     tel.rec("fres", 0.5)
     tel.rec("err", 0.3)
     tel.end_step(1.0)
-    assert tel.get("fres") == [1.0, 0.5]
-    assert tel.get("err") == [None, 0.3]
+    assert tel.step.get("fres", []) == [1.0, 0.5]
+    assert tel.step.get("err", []) == [None, 0.3]
     assert tel.clock == [0.0, 1.0]
 
 
@@ -39,7 +34,7 @@ def test_rebegin_discards_scratch():
     tel.begin_step()  # re-begin drops it
     tel.rec("fres", 0.1)
     tel.end_step(0.0)
-    assert tel.get("fres") == [0.1]
+    assert tel.step.get("fres", []) == [0.1]
 
 
 def test_species_and_picard():
@@ -51,7 +46,7 @@ def test_species_and_picard():
     tel.end_step(0.0)
     assert tel.get_species_line("ess", 1) == [2.0]
     assert tel.get_species_line("ess", 2) == [None]
-    assert tel.get_picard("step_scale") == [[1.0, 0.5]]
+    assert tel.picard.get("step_scale", []) == [[1.0, 0.5]]
 
 
 def test_step_line_omits_absent_fields():
@@ -100,8 +95,8 @@ def test_step_line_renders_ess_as_a_batch_percentage():
 
 
 def test_npz_layout(tmp_path):
-    """The saved layout is the contract the scan/paper analysis scripts read with a plain np.load."""
-    tel = Telemetry(n_species=2, clock_label="x", log_clock=True, batchsize=64)
+    """The saved layout is the contract the analysis scripts read with a plain np.load."""
+    tel = Telemetry(n_species=2)
     tel.begin_step()
     tel.rec("fres", 0.5)
     tel.rec("flag", "healthy")
@@ -123,10 +118,6 @@ def test_npz_layout(tmp_path):
     tel.save_npz(str(path))
     back = np.load(str(path), allow_pickle=True)
 
-    assert int(back["meta/n_species"]) == 2
-    assert str(back["meta/clock_label"]) == "x"
-    assert int(back["meta/log_clock"]) == 1
-    assert int(back["meta/batchsize"]) == 64
     assert back["clock"].tolist() == [0.1, 0.2]
     assert back["step/fres"].tolist() == [0.5, 0.2]
     assert back["legend/flag"].tolist() == ["healthy"]
@@ -139,14 +130,6 @@ def test_npz_layout(tmp_path):
     assert back["aux/pretrain_val_loss"].tolist() == [1e-2, 1e-4, 1e-6]  # 3 entries, 2 clock slots
 
 
-def test_ess():
-    assert ess([1.0] * 100) == pytest.approx(100.0)  # uniform -> every draw counts
-    assert ess([1e6] + [1.0] * 99) == pytest.approx(1.0, abs=1e-3)  # one draw carries it all
-    assert ess([2.0, 2.0, 0.0, 0.0]) == pytest.approx(2.0)  # zero weights don't count
-    assert math.isnan(ess([]))
-    assert math.isnan(ess([0.0, 0.0]))
-
-
 def test_cumsum_skips_held_slots():
     clock = [0.0, 1.0, 2.0, 3.0]
     vals = [1.0, 10.0, None, 2.0]
@@ -154,20 +137,3 @@ def test_cumsum_skips_held_slots():
     # a held slot was rolled back, so it contributes nothing to the running sum
     assert _cumsum(clock, vals, skip=[False, True, False, False]) == ([0.0, 3.0], [1.0, 3.0])
     assert _cumsum(clock, [], skip=[False] * 4) == ([], [])
-
-
-def test_max_share():
-    assert max_share([1.0, 1.0, 1.0, 1.0]) == pytest.approx(0.25)
-    assert max_share([0.0, 0.0, 10.0]) == pytest.approx(1.0)
-    assert math.isnan(max_share([]))
-
-
-def test_pareto_k_heavy_vs_light():
-    torch.manual_seed(0)
-    light = torch.rand(2000) + 0.5  # bounded -> thin tail
-    k_light = pareto_k(light)
-    heavy = torch.rand(2000) ** (-1.0 / 0.9)  # Pareto-like, shape ~0.9 -> fat tail
-    k_heavy = pareto_k(heavy)
-    assert k_light < 0.7
-    assert k_heavy > 0.7
-    assert math.isnan(pareto_k(torch.ones(5)))  # too small to fit

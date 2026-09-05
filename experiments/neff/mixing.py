@@ -329,8 +329,11 @@ COUPLING_SCHEMES = {
 }
 
 # Hill-Tomalak's quoted uncertainty, 0.0029e-5 GeV^-2 on every coefficient, divided by 2 sqrt2 G_F.
-# It is a hadronic gamma-Z input, i.e. one common shift of sin^2 th_W, so all six coefficients move
-# together and by the same amount -- hence a single scalar arm.
+# It is a hadronic gamma-Z input, i.e. one common shift of sin^2 th_W(0), so all six coefficients
+# move together and by the same amount -- hence a single scalar knob, `shift` below, in ABSOLUTE
+# units of sin^2 th_W(0). HT's number rests on a +-20 % SU(3)_f guess (Tomalak-Hill 1907.03379
+# eq. 54) that lattice flavour separation has since superseded; the budget carries 2e-4 and quotes
+# this one (NEFF_BUDGET.md §2.5).
 HT_HADRONIC_SIGMA = 8.79e-4
 
 
@@ -349,10 +352,10 @@ class WeakCouplings:
 
     @classmethod
     def from_scheme(cls, scheme: str, shift: float = 0.0):
-        """A `COUPLING_SCHEMES` row, optionally moved by `shift` sigma of the hadronic input."""
+        """A `COUPLING_SCHEMES` row, every coefficient moved by `shift` (= delta sin^2 th_W(0))."""
         assert scheme in COUPLING_SCHEMES, f"scheme={scheme!r} not in {tuple(COUPLING_SCHEMES)}"
         g_l, g_r = COUPLING_SCHEMES[scheme]
-        d = shift * HT_HADRONIC_SIGMA
+        d = float(shift)
         return cls([v + d for v in g_l], [v + d for v in g_r])
 
     @classmethod

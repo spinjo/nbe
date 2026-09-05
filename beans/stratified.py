@@ -20,16 +20,13 @@ from dataclasses import dataclass
 
 import torch
 
-from beans.generator import GammaMixture
+from beans.generator import gamma_log_prob
 from beans.quadrature import get_legendre_nodes_weights
 
 # CDF-residual accuracy of the inverse-CDF solve: a BIAS knob (the sampling density is displaced
 # from the outer_log_prob its consumer evaluates by O(tol)), not a variance knob. 1e-6 sits well
 # below the solve's own MC accuracy floor.
 DEFAULT_TOL = 1e-6
-
-# rate-parameterized Gamma log-density; the mixture's own staticmethod, not a second copy of it
-_gamma_log_pdf = GammaMixture._gamma_log_prob
 
 
 def _safeguarded_newton(z, cdf_fn, pdf_fn, u, iters, tol=1e-13):
@@ -110,7 +107,7 @@ def mixture_cdf(log_weights, conc, rate, z):
 def _mixture_log_pdf(log_weights, conc, rate, z):
     log_weights, conc, rate = _align_row_params(log_weights, conc, rate, z)
     z = z.unsqueeze(-1)
-    return torch.logsumexp(log_weights + _gamma_log_pdf(z, conc, rate), dim=-1)
+    return torch.logsumexp(log_weights + gamma_log_prob(z, conc, rate), dim=-1)
 
 
 def _gl16_panel_integrate(z_lo, z_hi, integrand_fn):

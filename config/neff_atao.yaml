@@ -39,8 +39,10 @@ model:
   # mu = m_e, six flavour-diagonal numbers. Comparison schemes: ht_mmu, b21, fpv_tree, and gv_ga
   # (the model.gV/gA scalars, identical to b21 at -0.040/-0.506).
   coupling_scheme: ht_me
-  coupling_shift: 0.0      # sigmas of the HT hadronic input, moving all six coefficients together
-                           # (8.79e-4 each). Run +-1 for the coupling error line
+  sin2w_shift: 0.0         # ABSOLUTE common shift of all six coefficients = delta sin^2 th_W(0), the
+                           # one hadronic (gamma-Z) input they share. The error line is +-2e-4 (3 sigma
+                           # equivalent, NEFF_BUDGET.md §2.5); HT's own 1 sigma is 8.79e-4 and is
+                           # quoted, not carried. nbe1's cpl_shift_p/m arms ran +-8.79e-4
   # The nu self-potential -c_z y rho_nu in H_eff (B21 eq. 2.4). B21 keep it, FPV drop it, nobody
   # has published the difference. On by default; the off arm is the comparison.
   self_potential: true
@@ -60,7 +62,7 @@ bath:
  m_W: ${model.mixing.m_W}
  m_Z: ${model.mixing.m_Z}
  coupling_scheme: ${model.mixing.coupling_scheme}
- coupling_shift: ${model.mixing.coupling_shift}
+ sin2w_shift: ${model.mixing.sin2w_shift}
  self_potential: ${model.mixing.self_potential}
  self_potential_num_quad: ${model.mixing.self_potential_num_quad}
  self_potential_floor: ${model.mixing.self_potential_floor}

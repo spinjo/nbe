@@ -10,15 +10,17 @@ _particle = partial(direct_particle, n_dist=5)
 
 
 def test_matches_detbal_inline_formula():
-    """p*(y) equals detbal's inline prob_true expression recomputed independently (same flat shape)."""
-    particle = _particle()
+    """p*(y) equals detbal's inline prob_true expression recomputed independently (same flat shape).
+
+    A massive boson, so eta_true is the partner's live eta_density rather than the massless
+    boson's analytic substitute."""
+    particle = _particle(mass=2.0)
     particle.prepare(torch.zeros(1, 0))
     y = torch.linspace(0.05, 8.0, 64)
 
-    f_true = 1.0 / ((y / particle.temperature).exp() - particle.sign)
-    # eta_true: the partner's live eta_density, which normalizes f_true
-    eta_true = particle.equilibrium_partner.eta_density.squeeze()
     energy = particle.get_energy(y)
+    f_true = 1.0 / ((energy / particle.temperature).exp() - particle.sign)
+    eta_true = particle.equilibrium_partner.eta_density.squeeze()
     expected = particle.dofs * y**2 / (4 * math.pi**2 * energy * eta_true) * f_true
 
     p = particle.equilibrium_density(y)
@@ -27,21 +29,18 @@ def test_matches_detbal_inline_formula():
 
 
 def test_is_normalized_density():
-    """p*(y) integrates to ~1; the k<=100 Bose truncation matches dofs*T^2/24/eta_true, ~0.6% off"""
-    T = 1.0
-    particle = _particle(temperature=T)
+    """p*(y) integrates to 1: the massless boson is normalized by the analytic dofs*T^2/24."""
+    particle = _particle(temperature=1.0)
     particle.prepare(torch.zeros(1, 0))
     y = torch.linspace(1e-6, 50.0, 200_000)
 
     integral = torch.trapezoid(particle.equilibrium_density(y), y)
-    eta_true = particle.equilibrium_partner.eta_density.squeeze()
-    expected = particle.dofs * T**2 / 24 / eta_true  # analytic continuum integral / eta_true
-    torch.testing.assert_close(integral, expected, rtol=0, atol=1e-4)
-    assert abs(integral.item() - 1.0) < 0.01  # ~normalized; 0.6% off from k<=100 truncation
+    assert abs(integral.item() - 1.0) < 1e-4
 
 
 def test_analytic_massless_shape():
-    """For the massless boson p*(y) is proportional to the Bose form y/(exp(y/T)-1): ratio constant to round-off"""
+    """For the massless boson p*(y) is proportional to the Bose form y/(exp(y/T)-1), so the ratio
+    is constant to round-off."""
     T = 2.0
     particle = _particle(temperature=T)
     particle.prepare(torch.zeros(1, 0))
@@ -64,54 +63,53 @@ def test_shape_and_positive():
     assert (p > 0).all()
 
 
-def test_not_partner_truncated_series_at_small_y():
-    """equilibrium_density (exact f_true) vs partner's truncated-series log_prob: >10% apart at small y, agree on the tail"""
+def test_occupancy_not_partner_truncated_series_at_small_y():
+    """Exact _equilibrium_f vs the partner's truncated k-series get_f: >10% apart at small y,
+    converged on the tail."""
     particle = _particle(n_dist=50, temperature=1.0)
     particle.prepare(torch.zeros(1, 0))
 
     y_small = torch.tensor([1e-2])  # z=0.01: deep in the truncation regime
-    exact = particle.equilibrium_density(y_small)
-    partner = particle.equilibrium_partner.get_log_prob(y_small.unsqueeze(0)).exp().squeeze(0)
+    exact = particle._equilibrium_f(y_small)
+    partner = particle.equilibrium_partner.get_f(y_small)
     assert ((exact - partner).abs() / exact).item() > 0.1
 
     y_tail = torch.tensor([3.0])  # where the series is well converged
-    exact_tail = particle.equilibrium_density(y_tail)
-    partner_tail = particle.equilibrium_partner.get_log_prob(y_tail.unsqueeze(0)).exp().squeeze(0)
-    torch.testing.assert_close(exact_tail, partner_tail, rtol=1e-6, atol=0)
+    torch.testing.assert_close(
+        particle._equilibrium_f(y_tail),
+        particle.equilibrium_partner.get_f(y_tail),
+        rtol=1e-6,
+        atol=0,
+    )
 
 
 def test_requires_prepared_state():
-    """The target reads particle state (mass for E, partner for eta_true), so it needs prepare() first."""
+    """The target reads particle state (mass for E, partner for eta_true), so prepare() must run
+    first."""
     particle = _particle()
     with pytest.raises(AttributeError):
         particle.equilibrium_density(torch.linspace(0.1, 5.0, 8))
 
 
-def test_exact_eta_normalizes_massless_boson():
-    """exact_eta swaps the truncated partner eta for the analytic dofs*T^2/24, so the massless-boson
-    density integrates to 1 (the default truncated k<=100 series leaves it ~0.6% high)."""
+def test_massless_boson_eta_is_analytic():
+    """The massless boson takes the analytic dofs*T^2/24, not the partner's truncated series."""
     T = 1.0
     particle = _particle(temperature=T)
     particle.prepare(torch.zeros(1, 0))
-    y = torch.linspace(1e-6, 60.0, 1_000_000)
 
-    default = torch.trapezoid(particle.equilibrium_density(y), y).item()
-    exact = torch.trapezoid(particle.equilibrium_density(y, exact_eta=True), y).item()
-    assert abs(default - 1.0) > 5e-3  # truncated Bose series ~0.6% off
-    assert abs(exact - 1.0) < 1e-4  # analytic eta -> normalized to trapz precision
-    eta = particle._equilibrium_eta(exact_eta=True)
-    assert eta.item() == pytest.approx(particle.dofs * T**2 / 24)  # the analytic continuum value
+    eta = particle._equilibrium_eta()
+    assert eta.item() == pytest.approx(particle.dofs * T**2 / 24)
+    assert abs(eta.item() / particle.equilibrium_partner.eta_density.item() - 1.0) > 5e-3
 
 
 @pytest.mark.parametrize("mass,is_boson", [(2.0, True), (0.0, False), (2.0, False)])
-def test_exact_eta_is_noop_except_massless_boson(mass, is_boson):
-    """exact_eta only touches the massless boson; massive bosons (geometric series) and fermions
-    (Laguerre) keep the already-exact partner eta."""
+def test_eta_is_the_partner_except_massless_boson(mass, is_boson):
+    """Massive bosons (geometric series) and fermions (Laguerre) keep the partner's eta."""
     particle = _particle(mass=mass, is_boson=is_boson)
     particle.prepare(torch.zeros(1, 0))
     torch.testing.assert_close(
-        particle._equilibrium_eta(exact_eta=True),
-        particle._equilibrium_eta(exact_eta=False),
+        particle._equilibrium_eta(),
+        particle.equilibrium_partner.eta_density,
         rtol=0,
         atol=0,
     )

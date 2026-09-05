@@ -1,10 +1,8 @@
 """Bath.get_collision_step_term: per-outer-sample step term y_s^2*(C/H) + MC std."""
 
-import math
-
 import torch
 
-from beans.bath import Bath, _largest_remainder
+from beans.bath import _largest_remainder
 from beans.particle import EquilibriumParticle, tilt_weight
 
 from ..conftest import direct_particle
@@ -46,49 +44,9 @@ def test_sign_and_y2_factor():
     torch.testing.assert_close(out.step_term, y1.reshape(-1) ** 2 * out.c_over_h, rtol=0, atol=0)
 
 
-def _reducer(tiny=1e-300, eps=1e-30):
-    """A Bath that can only reduce: the reducer reads nothing but tiny/eps, so skip __init__."""
-    bath = Bath.__new__(Bath)
-    bath.tiny, bath.eps = tiny, eps
-    return bath
-
-
-def test_reduce_mc_stable_for_large_mean():
-    """_reduce_mc_stats' two-pass variance stays exact for a large-mean estimator; the naive
-    one-pass s2 - s1^2/n cancels catastrophically here. The accumulate>1 path reduces this way."""
-    torch.manual_seed(0)
-    delta = 1e6 + 1e-2 * torch.randn(5, 400)  # huge mean, tiny spread -> stresses cancellation
-    n = delta.shape[-1]
-
-    _, std_two = _reducer()._reduce_mc_stats(*Bath._chunk_stats(delta))
-    ref = (delta.var(-1, correction=1) / n).sqrt()  # exact two-pass reference
-    torch.testing.assert_close(std_two, ref, rtol=1e-12, atol=0)
-
-    # one-pass pooled form (s2 - s1^2/n) is badly wrong on this data -> justifies the two-pass list
-    s1, s2 = delta.sum(-1), delta.square().sum(-1)
-    var_one = (s2 - s1 * s1 / n) / (n - 1)
-    var_ref = delta.var(-1, correction=1)
-    assert (var_one < 0).any() or ((var_one - var_ref).abs() / var_ref > 0.1).any()
-
-
-def test_reduce_mc_pooled_scales_std_as_inv_sqrt_n():
-    """Standard error ~ sigma/sqrt(N): pooling K chunks of a light-tailed estimator cuts the reported
-    std by ~sqrt(K). (Synthetic Gaussian, so the sample variance is well-behaved, unlike the phase-
-    space determinant whose heavy tail makes the physics std a poor basis for this assertion.)"""
-    torch.manual_seed(0)
-    reducer = _reducer()
-    Ns, n, K = 4, 128, 25
-    small = torch.randn(Ns, n) + 2.0
-    _, std1 = reducer._reduce_mc_stats(*Bath._chunk_stats(small))
-    big = torch.randn(Ns, n * K) + 2.0  # K x more samples
-    _, stdK = reducer._reduce_mc_stats(*Bath._chunk_stats(big))
-    ratio = (stdK / std1).mean().item()
-    assert 0.7 / math.sqrt(K) < ratio < 1.4 / math.sqrt(K)
-
-
 def test_accumulate_shapes_and_consistency():
-    """accumulate=K on the physics bath: valid shapes/finite, and the accumulated mean agrees with the
-    single-chunk mean within a few combined sigma (independent draws of the same estimator)."""
+    """accumulate=K on the physics bath: valid shapes/finite, and the accumulated mean agrees with
+    the single-chunk mean within a few combined sigma (independent draws of the same estimator)."""
     torch.manual_seed(0)
     ns, nsamples, K = 8, 128, 4
 
@@ -160,7 +118,8 @@ def test_x0_noop_at_equilibrium():
 
 
 def test_breakdown_shapes_and_split():
-    """gain/loss/net (+ stds, hubble) are (Ns,), finite; net == gain - loss exactly; Lambda_mns=0 -> loss=0."""
+    """gain/loss/net (plus stds) are (Ns,) and finite, net == gain - loss exactly, and
+    Lambda_mns=0 -> loss=0."""
     torch.manual_seed(0)
     ns, nsamples = 8, 64
 
@@ -171,10 +130,10 @@ def test_breakdown_shapes_and_split():
 
     bd = bath.get_collision_breakdown(y1, nsamples)
 
-    for t in (bd.gain, bd.loss, bd.net, bd.gain_std, bd.loss_std, bd.net_std, bd.hubble):
+    for t in (bd.gain, bd.loss, bd.net, bd.gain_std, bd.loss_std, bd.net_std):
         assert t.shape == (ns,)
         assert torch.isfinite(t).all()
-    assert (bd.gain_std > 0).all() and (bd.hubble > 0).all()
+    assert (bd.gain_std > 0).all()
     torch.testing.assert_close(bd.net, bd.gain - bd.loss, rtol=1e-12, atol=1e-12)
     torch.testing.assert_close(bd.loss, torch.zeros_like(bd.loss), rtol=0, atol=0)  # Lambda_mns = 0
 
@@ -201,8 +160,8 @@ class _Amp3Collision(PosLambdaCollision):
 
 
 def test_breakdown_by_process_split_and_total_identity():
-    """by_process=True: per-process net/gain/loss means sum to the total (linearity of the mean),
-    the amp=3 process contributes ~3x the amp=1 one, and the total is byte-identical to the
+    """by_process=True: per-process net/gain/loss means sum to the total by linearity of the mean,
+    the amp=3 process contributes more than the amp=1 one, and the total is byte-identical to the
     by_process=False call under the same seed (same RNG stream, same reduction)."""
     ns, nsamples = 6, 64
 
@@ -252,13 +211,13 @@ def test_breakdown_by_process_accumulate():
 
 class _NoisyCollision(PosLambdaCollision):
     """Same mean as PosLambdaCollision, far wider per-sample spread: the process the allocator
-    should be buying samples for."""
+    should buy samples for."""
 
     spread = 30.0
 
     def get_amplitude(self, p):
         s = p[..., 0, 0]
-        return 1.0 + self.spread * (torch.rand_like(s) - 0.5), torch.zeros_like(s)
+        return 1.0 + self.spread * (torch.rand_like(s) - 0.5)
 
 
 def _two_proc_bath(particles, dynamic=True, noisy=False):
@@ -275,8 +234,8 @@ def _prepared(ns=6, seed=0):
 
 
 def test_largest_remainder_spends_the_budget_exactly():
-    """`nsamples` means TOTAL, and that rests entirely on this: whatever the shares, the counts sum
-    to it. Plain rounding would drift the budget by up to P/2 samples on every step."""
+    """nsamples is the total budget, and that rests entirely on this: whatever the shares, the
+    counts sum to it. Plain rounding would drift the budget by up to P/2 samples on every step."""
     for procs in range(2, 8):
         spreads = (
             [1.0] * procs,
@@ -306,7 +265,7 @@ def test_allocation_counts_sum_and_single_process():
 
 
 def test_allocation_follows_sigma():
-    """N_i ~ sigma_i, NOT ~ variance."""
+    """N_i scales with sigma_i, not with the variance."""
     p, _ = _prepared()
     bath = _two_proc_bath([p])
     bath._alloc_var[0] = [1.0, 100.0]  # sigma ratio 1:10
@@ -332,7 +291,7 @@ def test_allocation_never_starves_a_process():
 
 
 def test_allocation_frozen_until_commit():
-    """Every Picard iterate and every retry of a step must draw the SAME counts: only a committed
+    """Every Picard iterate and every retry of a step must draw the same counts: only a committed
     step folds new sigma in."""
     p, y1 = _prepared()
     bath = _two_proc_bath([p], noisy=True)
@@ -362,8 +321,8 @@ def test_diagnostic_draw_stays_out_of_the_allocator():
 
 
 def test_commit_replaces_the_variance_instead_of_averaging_it():
-    """The split reads the LAST committed step outright -- no running average. A second commit with
-    a reversed sigma ratio reverses the split; a smoothed one would sit near the even [500, 500]."""
+    """The split reads the last committed step outright, with no running average. A second commit
+    with a reversed sigma ratio reverses the split; a smoothed one would sit near the even split."""
     p, _ = _prepared()
     bath = _two_proc_bath([p])
 
@@ -377,8 +336,8 @@ def test_commit_replaces_the_variance_instead_of_averaging_it():
 
 
 def test_a_priced_out_process_still_reports_a_finite_std():
-    """What the min-2 clamp actually buys, end to end: at one sample torch's correction=1 variance
-    is NaN, which would propagate into the step term's std and the next step's own measurement."""
+    """What the min-2 clamp buys, end to end: at one sample torch's correction=1 variance is NaN,
+    which would propagate into the step term's std and the next step's own measurement."""
     p, y1 = _prepared()
     bath = _two_proc_bath([p], noisy=True)
     bath._alloc_var[0] = [1e-30, 1.0]  # the first process is priced out entirely
@@ -398,7 +357,7 @@ def _total_variance(var, counts):
 def test_allocation_minimizes_the_total_variance():
     """The point of the exercise: N_i ~ sigma_i minimizes sum_i v_i/n_i at a fixed total budget.
 
-    Checked against the even split AND against a brute-force scan of every integer split. Not
+    Checked against the even split and against a brute-force scan of every integer split, but not
     against a measured std: that is a sample sem of a heavy-tailed determinant, so at the starved
     process's small n_i a single tail hit swamps it and the meter reads the tail, not the split."""
     p, _ = _prepared()
@@ -414,10 +373,10 @@ def test_allocation_minimizes_the_total_variance():
 
 
 def test_uniform_split_replays_the_old_summed_grid_draw():
-    """The reduction changed: the per-sample grids of the processes used to be ADDED and reduced
-    once; now each process is reduced on its own and the variances add. Same draw (same RNG order,
-    same counts), the same MEAN to round-off, and a std that agrees to MC accuracy -- so a rescaled
-    config at allocate_dynamic=false reproduces the old run, not merely something like it."""
+    """Reducing each process on its own and adding the variances must reproduce the older reduction
+    that summed the per-sample grids first. Same draw (same RNG order, same counts), the same mean
+    to round-off, and a std that agrees to MC accuracy, so a rescaled config at
+    allocate_dynamic=false reproduces the old run rather than merely something like it."""
     per_proc = 200
     p, y1 = _prepared(seed=4)
     bath = _two_proc_bath([p], dynamic=False)
@@ -429,7 +388,7 @@ def test_uniform_split_replays_the_old_summed_grid_draw():
         torch.manual_seed(seed)
         new = bath.get_collision_step_term(y1, 2 * per_proc)
 
-        torch.manual_seed(seed)  # replay the identical draw and reduce it the OLD way
+        torch.manual_seed(seed)  # replay the identical draw and reduce it the summed-grid way
         grid = 0.0
         for proc in bath.process_list:
             proc.collision_contribution(
@@ -442,13 +401,13 @@ def test_uniform_split_replays_the_old_summed_grid_draw():
         weight = tilt_weight(y1.reshape(-1) ** 2, E1.reshape(-1), p.g_power)
         ratios.append(float(((new.std / weight).mean() / old_std.mean()).detach()))
 
-    # averaged over draws the two estimators agree; a mistake like adding the standard errors
-    # instead of the variances would sit at ~sqrt(2) or 2
+    # averaged over draws the two estimators agree; adding the standard errors instead of the
+    # variances would sit at ~sqrt(2) or 2
     assert abs(sum(ratios) / len(ratios) - 1.0) < 0.05
 
 
 def test_a_budget_too_small_to_split_is_rounded_up():
-    """`nsamples` is the TOTAL now, so a budget that used to be per-process can be too small to
+    """nsamples is the total, so a budget that would once have been per-process can be too small to
     cover the split. Round up to the 2 samples a variance needs rather than handing madspace a 0."""
     p, _ = _prepared()
     bath = _two_proc_bath([p])
@@ -457,14 +416,14 @@ def test_a_budget_too_small_to_split_is_rounded_up():
     assert bath._allocation_counts(0, 3) == [2, 2]  # rounded up, spends 4
     assert bath._allocation_counts(0, 1) == [2, 2]
 
-    # an even split that CAN seat everyone spends exactly the budget
+    # an even split that can seat everyone spends exactly the budget
     for n in range(4, 40):
         counts = bath._allocation_counts(0, n)
         assert sum(counts) == n and min(counts) >= 2
 
 
 def test_a_blown_up_step_does_not_poison_the_allocation():
-    """A non-finite variance must not reach the split: it would crash the NEXT step's
+    """A non-finite variance must not reach the split: it would crash the next step's
     integerization, a long way from the step that actually broke."""
     p, y1 = _prepared()
     bath = _two_proc_bath([p], noisy=True)

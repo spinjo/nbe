@@ -138,8 +138,8 @@ def build_stepper(
         batchsize=cfg.training.batchsize,
         nsamples=c.nsamples,
         accumulate_nsamples=c.accumulate_nsamples,
-        # `picard.pin_on_exit` is not a PicardConfig field -- it belongs to Pins.
-        picard=_checked_picard(cfg),
+        picard=_checked_picard(cfg),  # pin_on_exit is stepper exit policy, not a PicardConfig field
+        pin_on_exit=cfg.picard.pin_on_exit,
         error_norm=ErrorNorm(
             atol=en.atol,
             rtol=en.rtol,
@@ -155,7 +155,6 @@ def build_stepper(
             tol=cfg.training.pin_tol,
             cfl=cfg.training.pin_cfl,
             rcond=cfg.training.pin_rcond,
-            on_exit=cfg.picard.pin_on_exit,
         ),
         condition_prior=condition_prior,
         stratified=cfg.training.stratified,

@@ -18,22 +18,21 @@ def _compose(name, overrides=None):
         return compose(config_name=name, overrides=overrides or [])
 
 
-def test_default_config_fields_present():
-    """condition_dim/force_mlp exist in the composed detbal particle config (not just code defaults)
-    and default to the direct-parameter, non-MLP wiring."""
+def test_detbal_default_is_the_direct_parameter_head():
+    """condition_dim/force_mlp exist in the composed config (not just as code defaults) and select
+    the direct-params head: one (3*n_dist,) Gamma-mixture buffer, with corr (the eta-training dof,
+    log_norm(params) - log(n_dist)) derived from the logits rather than a separate leading channel.
+    """
+    from beans.particle import _DirectParams
+
     cfg = _compose("detbal")
     assert "condition_dim" in cfg.particle0 and cfg.particle0.condition_dim == 0
     assert "force_mlp" in cfg.particle0 and cfg.particle0.force_mlp is False
 
-
-def test_detbal_default_is_direct_parameter():
-    """Wired condition_dim=0 (force_mlp=False) -> _DirectParams wrapper (the detbal natgrad-efficient head)."""
-    from beans.particle import _DirectParams
-
-    cfg = _compose("detbal")
     particle = instantiate(cfg.particle0)
     assert particle.condition_dim == 0
     assert isinstance(particle.net, _DirectParams)
+    assert particle.net.generator_params.shape == (3 * cfg.particle0.generator_kwargs.n_dist,)
 
 
 def test_condition_dim_override_builds_mlp():
@@ -44,23 +43,9 @@ def test_condition_dim_override_builds_mlp():
     assert particle.net is not None
 
 
-def test_direct_params_trains_eta_via_corr():
-    """The detbal _DirectParams param is exactly the (3*n_dist,) Gamma-mixture buffer: corr (the
-    eta-training DOF, log_norm(params) - log(n_dist)) is derived from the logits, not a separate
-    leading channel -- the fit still targets y^2*f and trains eta through the same params."""
-    from beans.particle import _DirectParams
-
-    cfg = _compose("detbal")
-    particle = instantiate(cfg.particle0)
-    assert isinstance(particle.net, _DirectParams)
-    n_dist = cfg.particle0.generator_kwargs.n_dist
-    assert particle.net.generator_params.shape == (3 * n_dist,)
-
-
 def test_inner_mc_allocation_is_one_bool():
-    """The per-process inner-MC split is a single bool: the old `collision.allocation` section
-    (mode/floor/halflife) is gone, so a stale override of it fails to compose instead of silently
-    doing nothing."""
+    """The per-process inner-MC split is a single bool, and a stale override of the older
+    collision.allocation section must fail to compose rather than silently do nothing."""
     for name in ("best_2to3", "neff_nomix", "phi4_1"):
         cfg = _compose(name)
         assert "allocation" not in cfg.collision
@@ -84,9 +69,9 @@ def test_collision_npz_dir_off_by_default_on_for_the_paper_config():
     assert collision3.exp_type == "best_2to3"  # what makes _eval_collision skip the 2->2 analytic
     assert collision3.evaluation.collision_npz_dir == "paper"
     assert collision3.evaluation.collision_npz_prefix == "beans_collision_2to3"
-    # TOTAL budgets, and ROUND ones: the npz name carries this number and best_collision.txt quotes
-    # it as N/point, so it has to mean the same thing as the 2->2 budget. The 2->3 bath carries two
-    # processes, so 1e6 total is 500k each.
+    # total budgets, and round ones: the npz name carries this number and best_collision.txt
+    # quotes it as N/point, so it has to mean the same thing as the 2->2 budget. The 2->3 bath
+    # carries two processes, so the total is split across them.
     assert list(collision3.evaluation.nsamples_collision) == [1000, 10000, 1000000]
 
 
@@ -122,7 +107,7 @@ def test_neutrino_fd_is_declared_in_every_neff_config():
         # the richer (T, mu) ansatz is the default arm; false is the one-parameter T-only form
         assert cfg.model.neutrino_fd_mu is True, name
     assert _compose("neff_nomix_fd").model.neutrino_fd is True
-    # the ATAO twin: same ansatz, one per EIGENSTATE, and it must keep the mixing bath
+    # the ATAO twin: same ansatz, one per eigenstate, and it must keep the mixing bath
     atao_fd = _compose("neff_atao_fd", overrides=["exp_type=neff_atao"])
     assert atao_fd.model.neutrino_fd is True
     assert atao_fd.bath._target_ == "experiments.neff.bath.NeffATAO"
@@ -132,7 +117,7 @@ def test_neutrino_fd_is_declared_in_every_neff_config():
 def test_neff_iia_config_wires_the_bsm_species_to_the_em_node():
     """model.bsm is the whole config surface of scenario iia: the experiment turns it into the two
     equilibrium species on the EM node. The masses are physical (MeV), the A' mass is derived, and
-    `enabled: false` must leave a plain SM Run C behind."""
+    disabling it must leave a plain SM Run C behind."""
     cfg = _compose("neff_iia")
     b = cfg.model.bsm
     assert bool(b.enabled) and float(b.m_phi) > 0
@@ -141,8 +126,8 @@ def test_neff_iia_config_wires_the_bsm_species_to_the_em_node():
     # the paper's SM reference is the QED-inclusive 3.044, so the scan carries the QED EoS
     assert cfg.model.background.qed_order == 3
     assert not cfg.em_closure.enabled  # its rho_EM0 baseline does not know about the BSM species
-    # the first march step is committed with NO error estimate, and with BSM species x0 can already be
-    # inside the phi/A' annihilation: 0.2 costs -3.4e-3 in N_eff at m_phi=30, 0.02 costs +4e-5
+    # the first march step is committed with no error estimate, and with BSM species x0 can
+    # already be inside the phi/A' annihilation, so it has to stay small
     assert cfg.evolution.dlogx <= 0.02 < _compose("neff_nomix").evolution.dlogx
     # the neutrino sector is untouched: same species, same processes as Run C
     runc = _compose("neff_nomix")
@@ -170,7 +155,8 @@ def test_neff_iia_rho_config_carries_the_conditional_companions():
     m, w = float(cfg.model.bsm.m_phi), float(cfg.model.bsm.log_mass_width)
     assert m * 10.0**-w == pytest.approx(1.0, rel=1e-3)
     assert m * 10.0**w == pytest.approx(30.0, rel=1e-3)
-    # the blind first step stays small: under conditioning it must suit the HEAVIEST mass in the prior
+    # the blind first step stays small: under conditioning it must suit the heaviest mass in the
+    # prior
     assert cfg.evolution.dlogx <= 0.02
     emonly = _compose("neff_iia_rho_emonly")
     assert emonly.model.background.em_only and emonly.model.bsm.log_mass_width == w
@@ -205,14 +191,13 @@ def test_coupling_prior_off_by_default_and_wired_in_the_rho_configs():
     condition = _compose("best_2to2_rho", overrides=["exp_type=best_2to2"])
     assert condition.model.log_coupling_width > 0.0
     assert condition.evaluation.num_couplings > 1
-    assert (
-        condition.evaluation.num_couplings % 2 == 1
-    )  # odd -> both grids contain the reference condition=0
-    # the pretrain basin gate must stay ARMED on a multi-hour conditional run
+    # odd -> both grids contain the reference condition=0
+    assert condition.evaluation.num_couplings % 2 == 1
+    # the pretrain basin gate must stay armed on a multi-hour conditional run
     assert condition.pretrain.gate_val_tol is not None
     # Np >> Ns on an MLP head: the default `naive` solver would form an (Np, Np) matrix
     assert condition.training.natgrad.solver.name == "gram"
-    # both keep the paper's window; only the LOW end moves, so the fastest coupling -- whose whole
+    # both keep the paper's window; only the low end moves, so the fastest coupling -- whose whole
     # transient is over by t_max/10^w -- is still resolved instead of crossed in one step
     assert condition.evolution.t_max == base.evolution.t_max
     assert condition.evolution.dlogx_min < base.evolution.dlogx_min
@@ -224,9 +209,7 @@ def test_condition_prior_selects_the_head():
     init_physics_pre), so width>0 must give exactly one condition channel."""
     from beans.conditioning import ConditionPrior, LogAxis
 
-    assert (
-        ConditionPrior(coupling=None).dim == 0
-    )  # width 0 -> no axis, exactly as the experiment does
+    assert ConditionPrior(coupling=None).dim == 0  # width 0 -> no axis, as the experiment does
     assert ConditionPrior(coupling=LogAxis(1.0)).dim == 1
     cfg = _compose("best_2to2_rho", overrides=["exp_type=best_2to2"])
     width = float(cfg.model.log_coupling_width)
@@ -239,9 +222,8 @@ def test_condition_prior_selects_the_head():
 
 
 def test_force_mlp_override_builds_net_at_zero_condition_dim():
-    """force_mlp=true is config-reachable: an MLP head is built at condition_dim=0 with in_channels=0"""
-    from beans.mlp import MLP
-
+    """force_mlp=true is config-reachable: an MLP head is built at condition_dim=0 with
+    in_channels=0."""
     cfg = _compose("detbal", overrides=["particle0.force_mlp=true"])
     particle = instantiate(cfg.particle0)
     assert particle.condition_dim == 0 and particle.force_mlp is True
@@ -253,7 +235,7 @@ def test_force_mlp_override_builds_net_at_zero_condition_dim():
 def test_neff_atao_config_marches_three_eigenstates_on_the_default_scheme():
     """ATAO surface: three marched species at dofs=2 (one eigenstate each, nu + nubar), every
     oscillation, coupling-scheme and self-potential knob wired to the bath, and Run C's own physics
-    -- same window, same processes, nu->EM coupling ON -- so (this arm) - (neff_nomix) is the mixing
+    -- same window, same processes, nu->EM coupling on -- so (this arm) - (neff_nomix) is the mixing
     imprint and nothing else. The V8 closure levers are gone with the closure."""
     cfg = _compose("neff_atao", overrides=["exp_type=neff_atao"])
     runC = _compose("neff_nomix")
@@ -271,7 +253,7 @@ def test_neff_atao_config_marches_three_eigenstates_on_the_default_scheme():
         "m_W",
         "m_Z",
         "coupling_scheme",
-        "coupling_shift",
+        "sin2w_shift",
         "self_potential",
         "self_potential_num_quad",
         "self_potential_floor",
@@ -293,9 +275,9 @@ def test_neff_atao_config_marches_three_eigenstates_on_the_default_scheme():
 
 
 def test_build_stepper_refuses_a_picard_with_no_reachable_accept():
-    """config/march.yaml arms chi2_acc and eta_plateau; disarming both is reachable from the CLI and
-    was not an error before -- the march simply held every slot and saved the untouched initial state
-    with exit code 0 (hscan1's plat_off arm, 2 x 74 min of GPU for a garbage npz)."""
+    """config/march.yaml arms chi2_acc and eta_plateau; disarming both is reachable from the CLI
+    and was not an error before -- the march simply held every slot and saved the untouched initial
+    state with exit code 0, burning the whole run for a garbage npz."""
     from experiments.stepper_factory import _checked_picard
 
     cfg = _compose("neff_nomix")
@@ -310,12 +292,12 @@ def test_build_stepper_refuses_a_picard_with_no_reachable_accept():
 
 @pytest.mark.parametrize("shift", [None, 1e-9])
 def test_electron_particle_solver_diag_shift_reaches_both_targets(shift):
-    """`electron_particle.solver_diag_shift` has to construct under BOTH classes the node resolves
-    to, because `experiments/neff/experiment.py` rewrites its `_target_` at runtime.
+    """electron_particle.solver_diag_shift has to construct under both classes the node resolves
+    to, because experiments/neff/experiment.py rewrites its _target_ at runtime.
 
-    The hscan dry run cannot catch this: it composes the config and checks the key is declared, so a
-    key the constructor rejects passes the check and then dies in every array task. Putting the knob
-    on `AbstractParticle` rather than on `EMParticle` is what makes it target-independent."""
+    The dry run cannot catch this: it composes the config and checks the key is declared, so a key
+    the constructor rejects passes the check and then dies in every array task. Putting the knob on
+    AbstractParticle rather than on EMParticle is what makes it target-independent."""
     over = [] if shift is None else [f"electron_particle.solver_diag_shift={shift}"]
     cfg = _compose("neff_nomix", ["model.background.qed_order=3", *over])
     m = cfg.model
@@ -341,3 +323,19 @@ def test_electron_particle_solver_diag_shift_reaches_both_targets(shift):
     assert em.solver_diag_shift == want
     # one parameter, so this knob can only rescale the step by 1/(1+ds)
     assert sum(p.numel() for p in em.parameters()) == 1
+
+
+def test_qed_order_is_pinned_where_the_budget_says():
+    """The family default stays at O(e^3), which every archived campaign ran; only the two
+    precision configs carry O(e^4), and they carry it together so the mixing imprint stays a
+    same-EoS difference. neff_uncoupled's null test needs the ideal EM sector."""
+    for name, order in (
+        ("neff", 3),
+        ("neff_nomix", 3),
+        ("neff_atao", 3),
+        ("neff_iia", 3),
+        ("neff_precision", 4),
+        ("neff_precision_nomix", 4),
+        ("neff_uncoupled", 0),
+    ):
+        assert _compose(name).model.background.qed_order == order, name

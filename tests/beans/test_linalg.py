@@ -52,14 +52,14 @@ def test_it_solves_the_eigenproblem_it_was_given(head):
     mu, V = arrowhead_eigh(head, Z, S)
     res, orth = residual(build(head, Z, S), mu, V)
     assert res < 1e-14 and orth < 1e-14
-    assert bool((mu[..., 1:] >= mu[..., :-1]).all())  # ASCENDING, as the species labels assume
+    assert bool((mu[..., 1:] >= mu[..., :-1]).all())  # ascending, as the species labels assume
 
 
 def test_it_beats_eigh_where_the_matter_potential_dwarfs_the_splittings():
     """The whole point. At ||M||/gap ~ 1e12 the eigenvectors are still perfectly well determined
     -- the two small states are those of the 2x2 block the rank-one term never touches -- but any
-    route through the characteristic polynomial's coefficients has lost them by then. The
-    arrowhead form never mixes the two scales: it solves for the DISTANCES mu - s_i directly."""
+    route through the characteristic polynomial's coefficients has lost them by then. The arrowhead
+    form never mixes the two scales: it solves for the distances mu - s_i directly."""
     head = -torch.logspace(6, 12, 40, dtype=torch.float64)
     M = build(head, Z, S)
     mu, V = arrowhead_eigh(head, Z, S)
@@ -71,8 +71,8 @@ def test_it_beats_eigh_where_the_matter_potential_dwarfs_the_splittings():
 
 def test_a_deflated_arrowhead_returns_exactly_the_identity():
     """z = 0 (the null-mixing arm) leaves M diagonal, and the first adjugate column vanishes with
-    it. The frame must come back as EXACTLY the identity -- no signs, no permutation -- so that
-    the three eigenstates march as independent no-mixing flavours."""
+    it. The frame must come back as exactly the identity -- no signs, no permutation -- so the
+    three eigenstates march as independent no-mixing flavours."""
     head = -torch.rand(9, dtype=torch.float64) * 10.0
     mu, V = arrowhead_eigh(
         head, torch.zeros(2, dtype=torch.float64), torch.tensor([1.0, 2.0], dtype=torch.float64)

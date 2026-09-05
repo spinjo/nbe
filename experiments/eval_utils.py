@@ -47,11 +47,12 @@ def process_labels(bath, *, by_repr=None, by_class=None):
     return out
 
 
-def collision_breakdown_features(feats, breakdown, *, per_process=None, labels=None):
-    """Record the combined gain/loss/net rate features; `per_process` (dict process_key ->
-    CollisionBreakdown, from Bath.get_collision_breakdown(by_process=True)) additionally records
-    per-process copies under bracketed names like "coll_over_h[2<->3]" -- the xdependence plotter
-    matches them by prefix. `labels` maps process keys to display strings (see process_labels)."""
+def collision_breakdown_features(feats, breakdown, hubble, *, per_process=None, labels=None):
+    """Record the combined gain/loss/net rate features at Hubble rate `hubble`; `per_process`
+    (dict process_key -> CollisionBreakdown, from Bath.get_collision_breakdown(by_process=True))
+    additionally records per-process copies under bracketed names like "coll_over_h[2<->3]" -- the
+    xdependence plotter matches them by prefix. `labels` maps process keys to display strings
+    (see process_labels)."""
     record_feature(
         feats, "gain_over_h", breakdown.gain.mean().item(), _se_of_mean(breakdown.gain_std)
     )
@@ -61,7 +62,7 @@ def collision_breakdown_features(feats, breakdown, *, per_process=None, labels=N
     # |net| paired with the std of |net| (not of the signed net): near the freeze-out zero crossing
     # the signed std exceeds E[|net|], and mean-std would go negative on a log axis
     record_feature(feats, "coll_over_h", breakdown.net.abs().mean().item(), _abs_std(breakdown))
-    record_feature(feats, "hubble", breakdown.hubble.mean().item())
+    record_feature(feats, "hubble", hubble)
     for key, bd in (per_process or {}).items():
         label = (labels or {}).get(key, key)
         record_feature(
@@ -106,19 +107,19 @@ def learned_vals(particle, y):
     }
 
 
-def setpoint_vals(particle, z, *, exact_eta=True):
+def setpoint_vals(particle, z):
     """Learned-vs-equilibrium distribution + Phi fits at the particle's current x; expects B=1, z = y/T."""
     T = particle.temperature
     y = z * T
     f_learned, vals = learned_vals(particle, y)
     f_true = particle._equilibrium_f(y)
-    prob_true = particle.equilibrium_density(y, exact_eta=exact_eta)
+    prob_true = particle.equilibrium_density(y)
     energy = particle.get_energy(y)
     # gamma-mixture components (LearnedParticle only); the trainable EquilibriumParticle has no mixture,
     # so it reports empty component arrays (n_dist=0 -> the mixture plot page is skipped for it).
     gen = particle.generator
     if gen is not None:
-        log_w, conc, rate = gen.generator._unpack_params(particle._state.gen_params)
+        log_w, conc, rate = gen.mixture._unpack_params(particle._state.gen_params)
         weights, conc, rate = log_w.exp().squeeze(0), conc.squeeze(0), rate.squeeze(0)
         n_dist = int(log_w.shape[-1])
     else:

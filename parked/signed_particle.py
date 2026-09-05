@@ -28,7 +28,6 @@ from beans.particle import (
     _DirectParams,
     _pad_like,
 )
-from beans.quadrature import resolve_use_hermgauss
 
 
 def weighted_moment(
@@ -44,16 +43,14 @@ def weighted_moment(
     in them, and the cancellation then happens node-by-node instead of between two separate
     quadratures). `manager` is the RelativeKineticEnergyGenerator whose grid/quadrature is used.
     """
-    use_hermgauss = resolve_use_hermgauss(
-        manager.generator.quadrature, mass_T=mass_T, mT_crit=manager.generator.mT_crit
-    )
+    use_hermgauss = manager.mixture.use_hermgauss(mass_T)
     if mass_T.ndim:
         mass_T = mass_T.reshape(-1, 1)
 
     def g_func_kin_T(kin_T):
         return g_func_y(manager._y_from_kin_T(kin_T, mass_T))
 
-    return manager.generator._general_moment(
+    return manager.mixture._general_moment(
         g_func_kin_T, weights, conc, rate, use_hermgauss=use_hermgauss
     )
 
@@ -134,7 +131,7 @@ class SignedLearnedParticle(LearnedParticle):
         Call once, after the diagonals' pretrain and before any optimizer sees this particle.
         """
         assert not self.n_dict, "install_dictionary() is a one-shot freeze; it was already called"
-        src = donor.generator.generator
+        src = donor.generator.mixture
         raw = donor.net.generator_params.detach().reshape(-1, 3).clone()
         _, conc, rate = src._unpack_params(raw.reshape(-1))
         weights = torch.log_softmax(raw[:, 0].clamp(max=GammaMixture.MAX_RAW), dim=0).exp()
@@ -228,12 +225,12 @@ class SignedLearnedParticle(LearnedParticle):
         mass_T = self.mass.unsqueeze(-1) / self.temperature  # (B, 1)
         a = self.net(condition).detach()
         gen_params = self._mixture_params(self._envelope_weights(a))
-        _, corr = self._params_and_corr(gen_params)
+        corr = self._eta_log_corr(gen_params)
         eta_bare = self._eta_bare(self.equilibrium_partner.eta_density, corr)
         self.unit_map_scale = self._compute_unit_map_scale(gen_params)
         self._a = a
         self._eta_ref = self.equilibrium_partner.eta_density.detach()
-        self._state = ParticleState(gen_params, mass_T, eta_bare)
+        self._state = ParticleState(gen_params, mass_T, eta_bare, norm=None, use_hermgauss=False)
 
     # --- the signed model ---------------------------------------------------------------------------
 
@@ -246,7 +243,7 @@ class SignedLearnedParticle(LearnedParticle):
         # phi_k(y) = y^2 * eta_ref * exp(log p_k(y) + log C_eta(y)), the frozen g-space dictionary.
         # `params` carries zero logits, so log_prob_components returns log p_k - log n_dict and the
         # 1/n_dict exactly matches the envelope's own eta_bare = eta_ref * sum_k w_k / n_dict.
-        yc = y.clamp(min=self.y_min)
+        yc = y.clamp(min=self.eps)
         lp = self.generator.log_prob_components(params, yc, mass_T)
         log_C = self._log_C_eta(yc, self._energy(y, mass_T))
         return (y**2).unsqueeze(-1) * eta_ref * (lp + log_C.unsqueeze(-1)).clamp(max=100).exp()
@@ -270,10 +267,10 @@ class SignedLearnedParticle(LearnedParticle):
         return y**2 * self._get_f_bare(y)
 
     def get_f(self, y: torch.Tensor):
-        return self.signed_g(y) / y.clamp(min=self.y_min) ** 2
+        return self.signed_g(y) / y.clamp(min=self.eps) ** 2
 
     def get_f_components(self, y: torch.Tensor):
-        return self.basis(y) * self._aligned_a(y) / y.clamp(min=self.y_min).unsqueeze(-1) ** 2
+        return self.basis(y) * self._aligned_a(y) / y.clamp(min=self.eps).unsqueeze(-1) ** 2
 
     def weight_quantity(self, g: torch.Tensor, y: torch.Tensor):
         return self.envelope_g(y).reshape(g.shape)
@@ -296,7 +293,7 @@ class SignedLearnedParticle(LearnedParticle):
         # species is massless, so y = T*z and the four physical moments are all z-powers -- no
         # quadrature error reaches the rho_nu matrix that H_eff is rebuilt from.
         w = self._a / self.n_dict
-        return self.generator.generator._power_moment(
+        return self.generator.mixture._power_moment(
             power, w, self._dict_conc.expand_as(w), self._dict_rate.expand_as(w)
         )
 

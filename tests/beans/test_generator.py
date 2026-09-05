@@ -3,21 +3,13 @@ import torch
 
 from beans.generator import GammaMixture
 
+GEN = dict(conc_mean=2, conc_std=1, rate_mean=1, rate_std=1)
+
 
 @pytest.mark.parametrize("n_dist,num_quad", [(1, 1), (100, 64)])
-@pytest.mark.parametrize("conc_mean,conc_std,rate_mean,rate_std", [[2, 1, 1, 1]])
-def test_shapes(
-    n_dist, conc_mean, conc_std, rate_mean, rate_std, num_quad, batchsize=16, nsamples=100
-):
+def test_shapes(n_dist, num_quad, batchsize=16, nsamples=100):
     """Shapes of the basic generator functions."""
-    generator = GammaMixture(
-        n_dist=n_dist,
-        conc_mean=conc_mean,
-        conc_std=conc_std,
-        rate_mean=rate_mean,
-        rate_std=rate_std,
-        num_quad=num_quad,
-    )
+    generator = GammaMixture(n_dist=n_dist, num_quad=num_quad, **GEN)
 
     params = torch.randn(batchsize, generator.num_params)
 
@@ -38,31 +30,13 @@ def test_shapes(
 
 
 @pytest.mark.parametrize("n_dist", [1, 100])
-@pytest.mark.parametrize("conc_mean,conc_std,rate_mean,rate_std", [[2, 1, 1, 1]])
 @pytest.mark.parametrize("num_quad", [16, 186])  # 16 = borderline vs tolerance, 186 = high-quality
 @pytest.mark.parametrize("power", [1, 2, 5, 9])
-def test_moments_agreement(
-    n_dist,
-    conc_mean,
-    conc_std,
-    rate_mean,
-    rate_std,
-    num_quad,
-    power,
-    batchsize=16,
-    nsamples=100,
-):
+def test_moments_agreement(n_dist, num_quad, power, batchsize=16):
     """Analytic power_moment matches the laggauss general_moment."""
     torch.manual_seed(0)  # num_quad=16 is borderline vs the 1e-3 tolerance
 
-    generator = GammaMixture(
-        n_dist=n_dist,
-        conc_mean=conc_mean,
-        conc_std=conc_std,
-        rate_mean=rate_mean,
-        rate_std=rate_std,
-        num_quad=num_quad,
-    )
+    generator = GammaMixture(n_dist=n_dist, num_quad=num_quad, **GEN)
 
     params = torch.randn(batchsize, generator.num_params)
 
@@ -75,8 +49,8 @@ def test_moments_agreement(
 
 
 def test_rate_floor_bounds_broad_components():
-    """rate_floor>0 clamps the rate (mean=conc/rate), forbidding the far-tail components that blow up
-    moments; default rate_floor=0 leaves the rate free down to the overflow guard."""
+    """rate_floor>0 clamps the rate (mean=conc/rate), forbidding the far-tail components that blow
+    up moments; the default rate_floor=0 leaves the rate free down to the overflow guard."""
     n_dist, rate_mean = 4, 2.0
     params = torch.zeros(1, 3 * n_dist)
     params[..., 1::3] = -50.0  # rate channel: exp(-50*rate_std) -> ~0 without a floor

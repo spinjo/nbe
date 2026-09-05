@@ -176,11 +176,11 @@ def _page_conservation(file, cfg, plot_dict):
 
     tel = plot_dict["telemetry"]
     steps = []
-    held = tel.get("held")
+    held = tel.step.get("held", [])
     for i, x in enumerate(tel.clock):
         if held and i < len(held) and held[i]:
             continue
-        n, e = tel.get("n_over_n0"), tel.get("e_over_e0")
+        n, e = tel.step.get("n_over_n0", []), tel.step.get("e_over_e0", [])
         if i < len(n) and n[i] is not None:
             steps.append({"x": x, "n_over_n0": n[i], "e_over_e0": e[i]})
     if not steps:

@@ -5,7 +5,8 @@ import pytest
 import torch
 from scipy.special import gammaln
 
-from beans.generator import GammaMixture, RelativeKineticEnergyGenerator
+from beans.generator import GammaMixture, RelativeKineticEnergyGenerator, gamma_log_prob
+from beans.quadrature import resolve_use_hermgauss
 
 GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1)
 
@@ -26,7 +27,7 @@ def test_log_prob_matches_manual_unpack(n_dist):
 
     log_w, conc, rate = gm._unpack_params(params)
     z = y.unsqueeze(-1)
-    comp = log_w.unsqueeze(1) + gm._gamma_log_prob(z, conc.unsqueeze(1), rate.unsqueeze(1))
+    comp = log_w.unsqueeze(1) + gamma_log_prob(z, conc.unsqueeze(1), rate.unsqueeze(1))
     expected = torch.logsumexp(comp, dim=-1).clamp(min=math.log(gm.tiny))
     assert lp.shape == (4, 64)
     torch.testing.assert_close(lp, expected)
@@ -99,7 +100,8 @@ def test_rkeg_massless_cancellation():
 
 @pytest.mark.parametrize("mass_T_val", [0.0, 0.7])
 def test_rkeg_log_prob_batched_matches_vmap(mass_T_val):
-    """RKEG.log_prob (explicit params + mass_T): batched equals per-sample under vmap, incl. mass_T != 0."""
+    """RKEG.log_prob with explicit params and mass_T: batched equals per-sample under vmap, at
+    mass_T zero and non-zero alike."""
     gm = _gamma(8)
     rkeg = RelativeKineticEnergyGenerator(gm, temperature=1.3)
     Ns = 16
@@ -187,16 +189,16 @@ def test_rkeg_general_moment_batched_matches_vmap(mass_T_val):
     def g_func(y):
         return torch.log1p(y)
 
-    ref = rkeg.general_moment(params, g_func, mass_T)
-    out = torch.func.vmap(lambda p, m: rkeg.general_moment(p, g_func, m))(
+    ref = rkeg.general_moment(params, g_func, mass_T, use_hermgauss=False)
+    out = torch.func.vmap(lambda p, m: rkeg.general_moment(p, g_func, m, use_hermgauss=False))(
         params, mass_T.squeeze(-1)
     )
     torch.testing.assert_close(out, ref)
 
 
 def test_general_moment_use_hermgauss_tensor_selects_per_element():
-    """A per-batch-element bool mask picks Laguerre or Hermite independently per row -- the moment
-    equals each row's single-rule moment (the compute-both-then-where mechanism)."""
+    """A per-batch-element bool mask picks Laguerre or Hermite independently per row, and the
+    moment equals each row's single-rule moment (the compute-both-then-where mechanism)."""
     torch.manual_seed(0)
     gm = _gamma(6)
     params = 0.3 * torch.randn(4, gm.num_params)
@@ -214,38 +216,36 @@ def test_general_moment_use_hermgauss_tensor_selects_per_element():
     torch.testing.assert_close(mixed, expected, rtol=0, atol=0)
 
 
-def test_rkeg_adaptive_quadrature_matches_static_per_mass():
-    """RKEG quadrature='adaptive' resolves mass_T vs mT_crit into a per-element mask: a light and a
-    heavy species batched together each get the rule a static generator of that mass would."""
+def test_rkeg_general_moment_mask_is_per_batch_row():
+    """A per-row mask (what the caller resolves from mass_T vs mT_crit) routes each row through
+    RKEG to the rule a static generator of that mass would use."""
     torch.manual_seed(0)
-    adaptive = GammaMixture(n_dist=6, quadrature="adaptive", mT_crit=1.0, **GEN_KWARGS)
-    lag = GammaMixture(n_dist=6, quadrature="laggauss", **GEN_KWARGS)
-    herm = GammaMixture(n_dist=6, quadrature="hermgauss", **GEN_KWARGS)
+    gm = GammaMixture(n_dist=6, quadrature="adaptive", mT_crit=1.0, **GEN_KWARGS)
     T = 1.3
-    rk_ad = RelativeKineticEnergyGenerator(adaptive, temperature=T)
-    rk_lag = RelativeKineticEnergyGenerator(lag, temperature=T)
-    rk_herm = RelativeKineticEnergyGenerator(herm, temperature=T)
+    rkeg = RelativeKineticEnergyGenerator(gm, temperature=T)
 
-    params = 0.3 * torch.randn(2, adaptive.num_params)
+    params = 0.3 * torch.randn(2, gm.num_params)
     mass_T = torch.tensor([0.1, 5.0])  # below / above mT_crit -> laguerre / hermite
+    mask = resolve_use_hermgauss(gm.quadrature, mass_T=mass_T, mT_crit=gm.mT_crit)
 
     def g_func(y):
         return y.clamp(min=1e-30).sqrt()
 
-    out = rk_ad.general_moment(params, g_func, mass_T)
-    exp0 = rk_lag.general_moment(params[:1], g_func, mass_T[:1])
-    exp1 = rk_herm.general_moment(params[1:], g_func, mass_T[1:])
+    out = rkeg.general_moment(params, g_func, mass_T, use_hermgauss=mask)
+    exp0 = rkeg.general_moment(params[:1], g_func, mass_T[:1], use_hermgauss=False)
+    exp1 = rkeg.general_moment(params[1:], g_func, mass_T[1:], use_hermgauss=True)
     torch.testing.assert_close(out[:1], exp0, rtol=0, atol=0)
     torch.testing.assert_close(out[1:], exp1, rtol=0, atol=0)
 
     # (B, 1) is the shape production actually passes; the mask must still be per batch row, not
     # broadcast into a (B, B) moment
-    out2d = rk_ad.general_moment(params, g_func, mass_T.reshape(-1, 1))
+    out2d = rkeg.general_moment(params, g_func, mass_T.reshape(-1, 1), use_hermgauss=mask)
     assert out2d.shape == out.shape
     torch.testing.assert_close(out2d, out, rtol=0, atol=0)
 
 
-def test_rkeg_general_moment_grad_finite():
+@pytest.mark.parametrize("use_hermgauss", [False, True])
+def test_rkeg_general_moment_grad_finite(use_hermgauss):
     """vmap(grad) through the quadrature (the fermion-norm tape) is finite."""
     torch.manual_seed(0)
     gm = _gamma(4)
@@ -254,7 +254,7 @@ def test_rkeg_general_moment_grad_finite():
     mass_T = torch.tensor([0.0, 0.5, 1.0])
 
     def moment(p, m):
-        return rkeg.general_moment(p, lambda y: 1 / (1 + y**2), m)
+        return rkeg.general_moment(p, lambda y: 1 / (1 + y**2), m, use_hermgauss)
 
     grads = torch.func.vmap(torch.func.grad(moment))(params, mass_T)
     assert grads.shape == params.shape

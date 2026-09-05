@@ -385,11 +385,12 @@ def test_the_hill_tomalak_running_moves_nu_e_alone():
 
 
 def test_the_hadronic_shift_is_one_common_move_of_all_six_coefficients():
-    """HT's uncertainty is a gamma-Z hadronic input, i.e. one shift of sin^2 th_W, which enters
-    g_L = -1/2 + s^2 and g_R = s^2 identically. JL24 eq. 4.28 turn it into +0.2976 % on the nu_e
-    energy-transfer rate and ~0.03 % on nu_mu,tau -- the asymmetry this test pins."""
+    """HT's uncertainty is a gamma-Z hadronic input, i.e. one shift of sin^2 th_W(0), which enters
+    g_L = -1/2 + s^2 and g_R = s^2 identically; `shift` is that delta s^2 in absolute units. At HT's
+    own 1 sigma, JL24 eq. 4.28 turn it into +0.2976 % on the nu_e energy-transfer rate and ~0.03 %
+    on nu_mu,tau -- the asymmetry this test pins."""
     base = mx.WeakCouplings.from_scheme("ht_me")
-    up = mx.WeakCouplings.from_scheme("ht_me", shift=1.0)
+    up = mx.WeakCouplings.from_scheme("ht_me", shift=mx.HT_HADRONIC_SIGMA)
     for a in range(3):
         assert up.g_l[a] - base.g_l[a] == pytest.approx(mx.HT_HADRONIC_SIGMA, abs=1e-12)
         assert up.g_r[a] - base.g_r[a] == pytest.approx(mx.HT_HADRONIC_SIGMA, abs=1e-12)

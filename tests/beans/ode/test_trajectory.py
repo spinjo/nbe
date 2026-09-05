@@ -15,7 +15,7 @@ _particle = partial(direct_particle, n_dist=5)
 def test_trajectory_roundtrip_and_nearest():
     torch.manual_seed(0)
     p = _particle()
-    traj = ParameterTrajectory(p)
+    traj = ParameterTrajectory(p, [p])
 
     saved = {}
     for x in [1.0, 2.0, 5.0, 10.0]:
@@ -31,12 +31,12 @@ def test_trajectory_roundtrip_and_nearest():
     li = traj.restore_nearest(math.log(3.0), condition)
     assert li == math.log(2.0)
     torch.testing.assert_close(p.net.generator_params, saved[2.0], rtol=0, atol=0)
-    assert p._logx == math.log(3.0)  # the requested logx, not the snapshot's
+    assert p.logx == math.log(3.0)  # the requested logx, not the snapshot's
     assert p._state is not None
 
     sd = traj.state_dict()
-    traj2 = ParameterTrajectory(p)
-    traj2.load_state_dict(sd)
+    traj2 = ParameterTrajectory(p, [p])
+    traj2.load_state_dict(sd, p.net.generator_params.device)
     assert traj2.logxs == [math.log(x) for x in [1.0, 2.0, 5.0, 10.0]]
     torch.testing.assert_close(
         traj2._snaps[math.log(5.0)]["net.generator_params"], saved[5.0], rtol=0, atol=0

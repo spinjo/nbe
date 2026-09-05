@@ -1,4 +1,5 @@
-"""NLO thermal self-energy: Pi = coupling*eta added linearly by get_mass, with lagged learned eta source."""
+"""NLO thermal self-energy: Pi = coupling*eta, added linearly by get_mass from a lagged learned
+eta source."""
 
 import torch
 
@@ -8,7 +9,7 @@ from ..conftest import direct_particle
 
 
 def test_lagged_eta_fallback_then_learned():
-    """No state -> partner eta; after prepare -> learned eta; unmappable batch -> partner fallback."""
+    """No state -> partner eta; after prepare -> learned eta; unmappable batch -> partner."""
     p = direct_particle(1.0)
     B = 4
     condition = torch.zeros(B, 0)
@@ -28,8 +29,9 @@ def test_lagged_eta_fallback_then_learned():
 
 
 def test_lagged_eta_survives_the_march_batch_alternation():
-    """The march alternates prepare(condition0) at B=1 with prepare(condition0.expand(Ns,-1)) at B=Ns, so a plain
-    shape-equality freshness test would silently drop to the equilibrium eta on EVERY transition."""
+    """The march alternates prepare(condition0) at B=1 with prepare(condition0.expand(Ns,-1)) at
+    B=Ns, so a plain shape-equality freshness test would silently drop to the equilibrium eta on
+    every transition."""
     p = direct_particle(1.0)
     Ns = 5
 
@@ -46,7 +48,8 @@ def test_lagged_eta_survives_the_march_batch_alternation():
 
 
 def test_self_energy_added_linearly_and_self_consistent():
-    """A massive boson with Pi = coupling*eta: get_mass^2 - m_vac^2 == Pi exactly, and m_eff > m_vac."""
+    """A massive boson with Pi = coupling*eta: get_mass^2 - m_vac^2 == Pi exactly, m_eff >
+    m_vac."""
     coupling = 0.7
     p = direct_particle(1.0)
     p.set_self_energy_func(lambda: coupling * _lagged_self_energy_eta(p, p.condition))
@@ -62,7 +65,8 @@ def test_self_energy_added_linearly_and_self_consistent():
 
 
 def test_massless_thermal_mass_value():
-    """Vacuum-massless boson: Pi -> coupling*T^2/24 (loose rtol: partner Bose k-series ~0.6% low)."""
+    """Vacuum-massless boson: Pi -> coupling*T^2/24. The rtol is loose because the partner's
+    truncated Bose k-series sits slightly low."""
     coupling = 0.5
     p = direct_particle(0.0)
     p.set_self_energy_func(lambda: coupling * _lagged_self_energy_eta(p, p.condition))

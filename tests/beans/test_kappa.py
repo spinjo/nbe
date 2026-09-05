@@ -1,6 +1,6 @@
 """Semi-implicit (Patankar) solver: the collision's own-leg relaxation rate kappa.
 
-Decisive test: at fixed inner-MC samples the per-outer step term is EXACTLY affine in the observed
+Decisive test: at fixed inner-MC samples the per-outer step term is exactly affine in the observed
 leg's own g, with slope -kappa. Wrong y^2-weight bookkeeping in kappa's normalization breaks this
 identity -- the one silent-break point of the design."""
 
@@ -13,30 +13,29 @@ from .conftest import MockBath
 
 
 def _asym_bath(particles):
-    """A + B -> B + B, observing leg A (particle 0). A appears ONLY as the observed leg, so a shift of
-    A's distribution changes only f1 -- isolating the own-leg affine structure kappa describes."""
+    """A + B -> B + B, observing leg A (particle 0). A appears only as the observed leg, so a shift
+    of A's distribution changes only f1 -- isolating the own-leg affine structure kappa
+    describes."""
     return MockBath(particles, idxs_in=(0, 1), idxs_out=(1, 1))
 
 
 def test_kappa_affine_identity_boson():
     """step_term(g) = step_term(g0) - kappa*(g - g0) to fp, at fixed inner-MC samples (same seed).
 
-    Guards kappa's normalization/weighting: kappa is stamped UNWEIGHTED while g_live is the y^2-weighted
-    fit quantity, and the identity closes only if that bookkeeping is consistent."""
+    Guards kappa's normalization and weighting: kappa is stamped unweighted while g_live is the
+    y^2-weighted fit quantity, and the identity closes only if that bookkeeping is consistent."""
     ns, nsamples, seed = 6, 400, 12345
 
-    pA, pB = (
-        direct_particle(),
-        direct_particle(),
-    )  # distinct objects: perturbing A leaves B (the sampled legs) untouched
+    # distinct objects: perturbing A leaves B (the sampled legs) untouched
+    pA, pB = direct_particle(), direct_particle()
     bath = _asym_bath([pA, pB])
     condition = torch.zeros(ns, pA.condition_dim)
     for p in (pA, pB):
         p.prepare(condition)
     y1 = torch.linspace(0.3, 3.0, ns)
 
-    # Freeze the background H: it depends on A's energy density, a mild off-diagonal that Picard (not
-    # kappa) carries; the own-leg affine structure kappa describes is at FIXED H. Isolate it here.
+    # Freeze the background H: it depends on A's energy density, a mild off-diagonal that Picard
+    # rather than kappa carries, and the affine structure kappa describes holds at fixed H.
     H_fixed = bath.get_hubble().detach().clone()
     bath.get_hubble = lambda: H_fixed
 
@@ -44,10 +43,10 @@ def test_kappa_affine_identity_boson():
     live0 = bath.get_collision_step_term(y1, nsamples, ip=0)
     g0 = pA.fit_quantity(condition, y1).reshape(-1).detach()
 
-    # perturb ONLY the observed leg A (uniform logit shift = mu direction); re-prepare, re-seed so the
-    # inner-MC samples (B's momenta + madspace) are bit-identical -- the sole change is f1.
+    # perturb only the observed leg A (uniform logit shift = mu direction); re-prepare, re-seed so
+    # the inner-MC samples (B's momenta and madspace) are bit-identical -- the sole change is f1.
     gp = pA.net.generator_params
-    gp.data.copy_(pA.generator.generator.shift_log_norm(gp.data, 1e-3))
+    gp.data.copy_(pA.generator.mixture.shift_log_norm(gp.data, 1e-3))
     pA.prepare(condition)
     g1 = pA.fit_quantity(condition, y1).reshape(-1).detach()
 
@@ -77,8 +76,8 @@ def test_kappa_populated_and_nonnegative():
 
 
 def test_kappa_accumulate_is_finite_and_same_shape():
-    """The chunked reduction returns a usable kappa at any `accumulate`. Not a value claim: the two
-    draws are independent inner-MC samples and differ by ~9% at this budget."""
+    """The chunked reduction returns a usable kappa at any accumulate. Not a value claim: the two
+    draws are independent inner-MC samples and differ appreciably at this budget."""
     ns, nsamples = 4, 128
     pA, pB = direct_particle(), direct_particle()
     bath = _asym_bath([pA, pB])
@@ -90,7 +89,7 @@ def test_kappa_accumulate_is_finite_and_same_shape():
     single = bath.get_collision_step_term(y1, nsamples * 3, ip=0, accumulate=1)
     torch.manual_seed(7)
     acc = bath.get_collision_step_term(y1, nsamples, ip=0, accumulate=3)
-    # same total sample budget, different reduction grouping -> statistically consistent, both finite
+    # same total budget, different reduction grouping -> statistically consistent, both finite
     assert torch.isfinite(acc.kappa).all() and (acc.kappa >= 0).all()
     assert single.kappa.shape == acc.kappa.shape
 
@@ -121,7 +120,7 @@ def test_scheme_kappa_none_is_plain():
 
 
 def test_scheme_patankar_same_fixed_point():
-    """Evaluated at the converged g_live (= the plain target), the Patankar target EQUALS it: the
+    """Evaluated at the converged g_live (the plain target), the Patankar target equals it: the
     rearrangement is an identity, so the fixed point is unchanged."""
     N, h = 5, 0.2
     g_minus = torch.linspace(0.5, 1.5, N)
@@ -136,9 +135,9 @@ def test_scheme_patankar_same_fixed_point():
 
 
 def test_scheme_patankar_drift_and_noise_are_damped_alike():
-    """At g_live == g_minus the committed drift g_target - g_minus = h*s/(1+h*kappa) is damped by the
-    Patankar factor, and err_std carries exactly the same denominator so the stepper's chi2/fres/PI
-    gates measure the residual against the target's OWN noise."""
+    """At g_live == g_minus the committed drift g_target - g_minus = h*s/(1+h*kappa) is damped by
+    the Patankar factor, and err_std carries exactly the same denominator so the stepper's
+    chi2/fres/PI gates measure the residual against the target's own noise."""
     N, h = 3, 0.2
     g_minus = torch.linspace(0.5, 1.5, N)
     s = torch.full((N,), 0.4)

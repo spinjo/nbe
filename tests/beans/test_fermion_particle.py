@@ -6,12 +6,20 @@ import torch
 
 from beans.particle import DegenerateProposalError, EquilibriumParticle, LearnedParticle
 
-from ..conftest import GEN_KWARGS, TINY_MLP
+from ..conftest import GEN_KWARGS, TINY_MLP, direct_particle
 
 
 def _equi_moments(mass, T, mu, nlag, quadrature="adaptive"):
+    # chem_pot carries mu as well: the node escalation only arms on a particle whose own mu can
+    # exceed 0, which is how every production caller reaches _get_equi_moments
     p = EquilibriumParticle(
-        mass=mass, is_boson=False, temperature=T, dofs=1, num_quad=nlag, quadrature=quadrature
+        mass=mass,
+        is_boson=False,
+        temperature=T,
+        dofs=1,
+        chem_pot=mu,
+        num_quad=nlag,
+        quadrature=quadrature,
     )
     Tt = torch.tensor([[T]], dtype=torch.float64)
     mut = torch.tensor([[mu]], dtype=torch.float64)
@@ -20,8 +28,8 @@ def _equi_moments(mass, T, mu, nlag, quadrature="adaptive"):
 
 
 def _mlp_particle(n_dist=6, mass=0.5, is_boson=True, condition_dim=1, seed=0, **kwargs):
-    # condition_dim>0 MLP: distinct condition rows -> distinct per-row params, so a wrong batch/sample pairing
-    # cannot hide behind identical rows.
+    # condition_dim>0 MLP: distinct condition rows -> distinct per-row params, so a wrong
+    # batch/sample pairing cannot hide behind identical rows.
     torch.manual_seed(seed)
     return LearnedParticle(
         net=TINY_MLP,
@@ -33,6 +41,16 @@ def _mlp_particle(n_dist=6, mass=0.5, is_boson=True, condition_dim=1, seed=0, **
         generator_kwargs=dict(GEN_KWARGS, n_dist=n_dist),
         **kwargs,
     )
+
+
+@pytest.mark.parametrize("mass", [0.0, 1.0])
+def test_get_f_is_bounded(mass):
+    """f = f_bare/(1+f_bare) <= 1 for any generator/eta state (Pauli exclusion)."""
+    torch.manual_seed(3)
+    p = direct_particle(n_dist=8, mass=mass, is_boson=False)
+    p.prepare(torch.zeros(1, 0))
+    f = p.get_f(torch.linspace(1e-3, 12.0, 400).unsqueeze(0)).squeeze(0)
+    assert (f >= 0).all() and (f <= 1.0).all()
 
 
 # --- 1-D input pairs diagonally (each y_i at its own control point) for both statistics ------
@@ -101,9 +119,10 @@ def test_equilibrium_sample_fractional_factor(is_boson):
 
 
 def test_degenerate_fermion_escalates():
-    """Above (mu-m)/T = 6 the 16-node moment quadrature auto-escalates to 128 nodes; the escalated
-    moments match an explicit 128-node reference. (laggauss: the escalation guard exists for the
-    Laguerre branch, where the Fermi surface sits off the exp(-zeta) node support.)"""
+    """Above (mu-m)/T = 6 the 16-node moment quadrature auto-escalates to 128 nodes, and the
+    escalated moments match an explicit 128-node reference. Pinned to laggauss: the escalation guard
+    exists for the Laguerre branch, where the Fermi surface sits off the exp(-zeta) node
+    support."""
     mass, T, deg = 1.0, 1.0, 10.0
     mu = mass + deg * T
     _, m16 = _equi_moments(mass, T, mu, 16, "laggauss")  # 16 -> auto-escalates internally
@@ -119,18 +138,18 @@ def test_below_threshold_no_escalation():
     mu = mass + deg * T
     _, m16 = _equi_moments(mass, T, mu, 16, "laggauss")
     _, m128 = _equi_moments(mass, T, mu, 128, "laggauss")
-    # 16 vs 128 must actually differ here (else the escalation guard would be untested). laggauss
-    # pinned: adaptive at m/T=1 now picks hermgauss (mT_crit=0.1), where 16 nodes already ~= 128.
+    # 16 vs 128 must actually differ here, or the escalation guard would be untested. Pinned to
+    # laggauss: adaptive at m/T=1 picks hermgauss, where 16 nodes already match 128.
     assert abs(float(m16[1] / m128[1]) - 1.0) > 1e-5
 
 
 def test_degenerate_learned_fermion_sample_runs_dry():
     """LearnedParticle.sample raises DegenerateProposalError when the mean Pauli acceptance (norm)
-    collapses -- driven by a large forced eta so f -> 1."""
+    collapses, driven here by a large forced eta so f -> 1."""
     p = _mlp_particle(is_boson=False, condition_dim=0, mass=0.2, seed=7)
     p.prepare(torch.zeros(1, 0))
     gp = p.net.generator_params  # force a huge eta scale -> f_bare >> 1 -> tiny acceptance norm
-    gp.data.copy_(p.generator.generator.shift_log_norm(gp.data, 15.0))
+    gp.data.copy_(p.generator.mixture.shift_log_norm(gp.data, 15.0))
     p.prepare(torch.zeros(1, 0))
     assert float(p.norm.detach().min()) < 1.0 / (p.pauli_oversample * 200)
     with pytest.raises(DegenerateProposalError, match="acceptance probability is ~0"):

@@ -10,7 +10,7 @@ from hydra.utils import instantiate
 from beans.distributed import broadcast_
 from beans.logger import LOGGER
 from beans.ode import ParameterTrajectory
-from beans.pretrain import equilibrium_pretrain_closure, validation_grid
+from beans.pretrain import equilibrium_pretrain_batches, validation_grid
 from beans.telemetry import Telemetry
 from experiments.base_experiment import BaseExperiment
 from experiments.eval_utils import (
@@ -119,8 +119,8 @@ class MarchingExperiment(BaseExperiment):
 
     # --- pretrain -----------------------------------------------------------------------------
 
-    def make_closure(self):
-        return equilibrium_pretrain_closure(
+    def make_batch(self):
+        return equilibrium_pretrain_batches(
             self.particles, self.condition0, self.cfg.training.batchsize, self.condition_prior
         )
 
@@ -133,7 +133,7 @@ class MarchingExperiment(BaseExperiment):
             particle.set_logx(self.logx0)
         worst = None
         for i in range(self.gate_conditions.shape[0]):
-            # every marched species: make_closure fits them all, so early stopping and the scheduler
+            # every marched species: make_batch fits them all, so early stopping and the scheduler
             # must see them all
             residuals = []
             for particle, y in zip(self.particles, self.val_grids, strict=True):
@@ -386,7 +386,10 @@ class MarchingExperiment(BaseExperiment):
                     record_feature(feats[ip], key, value)
                 # per-process contribution pages only when there is something to split
                 collision_breakdown_features(
-                    feats[ip], bd, per_process=per if len(per) > 1 else None
+                    feats[ip],
+                    bd,
+                    self.bath.get_hubble().mean().item(),
+                    per_process=per if len(per) > 1 else None,
                 )
                 parts.append(
                     f"p{ip}: n/n_eq={points[ip]['n_over_n_eq']:.3f} "

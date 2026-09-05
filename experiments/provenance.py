@@ -11,7 +11,9 @@ from pathlib import Path
 import torch
 
 REPO = Path(__file__).resolve().parent.parent  # this repo, not the launcher's cwd
-SOURCE_TREES = ("beans", "experiments")
+# config/ is in the hash since 2026-09-04: nbe1 was split into two rounds by an edit to
+# config/neff_precision.yaml between two submissions that stamped the same source hash
+SOURCE_TREES = ("beans", "experiments", "config")
 
 
 @functools.cache
@@ -66,6 +68,24 @@ def source_hash():
     return h.hexdigest()[:10]
 
 
+@functools.cache
+def env_stamp():
+    """What `source_hash` does not cover but has been shown to move a run: the madspace build (its
+    own source fingerprint, 10 hex) and the node's core count next to the CPUs this process may use
+    (madspace sizes its thread pool by the former, not the latter -- the nbe1 cuBLAS burst)."""
+    try:
+        from madspace._source_hash import SOURCE_HASH
+
+        madspace = SOURCE_HASH[:10]
+    except ImportError:
+        madspace = "none"
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = -1
+    return dict(madspace=madspace, cores=os.cpu_count() or -1, cpus=cpus)
+
+
 SPECIES_KEYS = ("is_boson", "mass", "mass0", "dofs", "temperature")
 
 
@@ -87,11 +107,13 @@ def run_meta(cfg, source, *, device, wall_s):
         source=source,
         beans_git_sha=git_sha(),
         beans_source_hash=source_hash(),  # what git_sha cannot say on a dirty tree
+        **env_stamp(),
         host=socket.gethostname(),
         exp_name=cfg.exp_name,
         run_name=Path(cfg.run_dir).name,
         run_idx=cfg.run_idx,
         seed=cfg.seed,
+        jobid=cfg.jobid,  # SLURM_JOB_ID from the sbatch line; None on the laptop
         dtype=str(torch.get_default_dtype()).removeprefix("torch."),
         device=str(device),
         wall_s=round(wall_s, 1),

@@ -15,8 +15,9 @@ from beans.natgrad.solvers import (
     GradientSolver,
     GramEighSolver,
     NaiveEighSolver,
-    TruncatedSVDSolver,
 )
+
+from .conftest import DenseOp
 
 NS, NP = 32, 12
 
@@ -45,9 +46,7 @@ def _rows(w, q, E, g, ebar_t, scales, energy=True, number=True):
 
 
 def _bound(solver, J, w, rows, gnorm, rcond=1e-10):
-    from tests.beans.natgrad.conftest import DenseOp
-
-    solver.factorize(DenseOp(J), torch.zeros(NS), weights=w, chunk_size=None)
+    solver.factorize(DenseOp(J), torch.zeros(NS), weights=w)
     return PinChannel(rows, torch.as_tensor(gnorm), rcond=rcond).bind(solver)
 
 
@@ -55,11 +54,12 @@ def _bound(solver, J, w, rows, gnorm, rcond=1e-10):
     "solver_cls", [NaiveEighSolver, GramEighSolver, AssembledSVDSolver, GradientSolver]
 )
 @pytest.mark.parametrize(
-    "rcond,diag_shift", [(1e-12, None), (1e-12, 1e-8), (1e-8, None), (None, 1e-5)]
+    "rcond,diag_shift", [(1e-12, 0.0), (1e-12, 1e-8), (1e-8, 0.0), (0.0, 1e-5)]
 )
 def test_pin_channel_hits_constraint_at_any_conditioning(solver_cls, rcond, diag_shift):
-    """M @ step(r) == r exactly: the same regularized inverse builds the constraint operator and its
-    Gram, so conditioning only picks WHICH theta-move realizes the moments, never whether it does."""
+    """M @ step(r) == r exactly: the same regularized inverse builds the constraint operator and
+    its Gram, so conditioning only picks which theta-move realizes the moments, never whether it
+    does."""
     J, w, q, E, g = _case()
     n_t, e_t, ebar_t = 3.0, 5.0, 1.6
     ch = _bound(
@@ -71,7 +71,7 @@ def test_pin_channel_hits_constraint_at_any_conditioning(solver_cls, rcond, diag
     )
     r = torch.tensor([1e-3, -4e-4])
     dtheta, _ = ch.step(r)
-    torch.testing.assert_close(ch.project(dtheta), r, rtol=1e-11, atol=1e-14)
+    torch.testing.assert_close(ch._M @ dtheta, r, rtol=1e-11, atol=1e-14)
 
 
 def test_neutralize_is_exactly_moment_free():
@@ -80,21 +80,19 @@ def test_neutralize_is_exactly_moment_free():
     ch = _bound(NaiveEighSolver(diag_shift=1e-8), J, w, _rows(w, q, E, g, 1.6, (3.0, 5.0)), 4.0)
     torch.manual_seed(1)
     d_free = torch.randn(NP)
-    moved = ch.project(d_free)
+    moved = ch._M @ d_free
     assert float(moved.abs().max()) > 1e-3  # the unconstrained step really does move the moments
-    torch.testing.assert_close(
-        ch.project(ch.neutralize(d_free)), torch.zeros(2), rtol=0, atol=1e-12
-    )
+    torch.testing.assert_close(ch._M @ ch.neutralize(d_free), torch.zeros(2), rtol=0, atol=1e-12)
 
 
 def test_neutralized_step_survives_rescaling():
-    """Moment-neutrality is linear, so the line search / norm_constraint may rescale it freely."""
+    """Moment-neutrality is linear, so the line search may rescale the step freely."""
     J, w, q, E, g = _case(seed=4)
     ch = _bound(NaiveEighSolver(diag_shift=1e-8), J, w, _rows(w, q, E, g, 1.6, (3.0, 5.0)), 4.0)
     torch.manual_seed(2)
     d = ch.neutralize(torch.randn(NP))
     for alpha in (1.0, 0.5, 0.125, 0.0):
-        torch.testing.assert_close(ch.project(alpha * d), torch.zeros(2), rtol=0, atol=1e-12)
+        torch.testing.assert_close(ch._M @ (alpha * d), torch.zeros(2), rtol=0, atol=1e-12)
 
 
 def test_degenerate_energy_row_drops_to_number_only():
@@ -105,7 +103,7 @@ def test_degenerate_energy_row_drops_to_number_only():
     assert ch.rank == 1
     dtheta, length = ch.step(torch.tensor([2e-3, 9.0]))  # absurd energy ask, no leverage to spend
     assert math.isfinite(length)
-    torch.testing.assert_close(ch.project(dtheta)[0], torch.tensor(2e-3), rtol=1e-11, atol=1e-14)
+    torch.testing.assert_close((ch._M @ dtheta)[0], torch.tensor(2e-3), rtol=1e-11, atol=1e-14)
 
 
 def test_metric_length_equals_relative_scale_move():
@@ -121,7 +119,7 @@ def test_metric_length_equals_relative_scale_move():
     n_t = float((g / q).sum())
     gnorm = float((w * g * g).sum())
     ch = _bound(
-        NaiveEighSolver(rcond=1e-12, diag_shift=None),
+        NaiveEighSolver(rcond=1e-12, diag_shift=0.0),
         J,
         w,
         _rows(w, q, E, g, 1.6, (n_t, 5.0), energy=False),
@@ -143,7 +141,7 @@ def test_energy_row_is_the_intensive_mean():
         _rows(w, q, E, g, ebar_t, (n_t, e_t), number=False),
         4.0,
     )
-    assert ch.k == 1
+    assert ch.rows.shape[1] == 1
     dtheta, _ = ch.step(torch.tensor([1e-3]))
     dg = J @ dtheta
     # d(e - ebar_t*n)/e_t == the requested residual; the number moment is unconstrained
@@ -151,39 +149,10 @@ def test_energy_row_is_the_intensive_mean():
     assert abs(float((dg / q).sum())) > 1e-9
 
 
-def test_empty_channel_is_inert():
-    """Both moments off: no constraint, no move, and the shape step passes through untouched."""
-    J, w, q, E, g = _case(seed=11)
-    ch = _bound(NaiveEighSolver(diag_shift=1e-8), J, w, torch.zeros(NS, 0), 4.0)
-    assert ch.k == 0 and ch.rank == 0
-    d = torch.randn(NP)
-    assert ch.neutralize(d) is d
-    assert ch.step(torch.zeros(0)) == (None, 0.0)
-
-
-def test_truncated_solver_binds():
-    """The randomized-SVD solver reaches the same contract (it caps rank, so assert on its own k)."""
-    J, w, q, E, g = _case(seed=13)
-    ch = _bound(
-        TruncatedSVDSolver(k=NP, rtol=1e-6, diag_shift=1e-8),
-        J,
-        w,
-        _rows(w, q, E, g, 1.6, (3.0, 5.0)),
-        4.0,
-    )
-    r = torch.tensor([5e-4, 2e-4])
-    dtheta, _ = ch.step(r)
-    torch.testing.assert_close(ch.project(dtheta), r, rtol=1e-9, atol=1e-12)
-
-
 def test_the_move_is_invariant_under_a_triangular_row_rotation():
-    """The centering of the energy row is a BASIS choice, not a different constraint set.
-
-    Rotating the rows by any invertible A (M -> AM, so G -> A G A^T) and the residual by the same A
-    leaves FM^T G^-1 r unchanged. This is why {n, <E>} and {n, e} pin the same pair, and why the
-    centering only decides which row the Gram filter drops when the spectrum degenerates -- it can
-    never decide WHAT gets pinned. (The uncentered `e` row is exactly the centered one plus
-    ebar_t times the number row, i.e. A = [[1, 0], [ebar_t*s_n/s_e, 1]] up to the row scales.)"""
+    """Rotating the rows by an invertible A and the residual by the same A leaves the move and its
+    feasible set unchanged, so the centering of the energy row is a basis choice, not a different
+    constraint set."""
     J, w, q, E, g = _case(seed=17)
     ebar_t, scales = 1.6, (3.0, 5.0)
     centered = _rows(w, q, E, g, ebar_t, scales)
@@ -197,7 +166,7 @@ def test_the_move_is_invariant_under_a_triangular_row_rotation():
     d_r, len_r = _bound(NaiveEighSolver(diag_shift=1e-8), J, w, raw, 4.0).step(A @ r)
     torch.testing.assert_close(d_c, d_r, rtol=1e-9, atol=1e-12)
     assert len_c == pytest.approx(len_r, rel=1e-9)
-    # ... and so is the shape step's feasible set, which depends only on range(M)
+    # the shape step's feasible set depends only on range(M), so it rotates too
     d_free = torch.randn(NP)
     torch.testing.assert_close(
         _bound(NaiveEighSolver(diag_shift=1e-8), J, w, centered, 4.0).neutralize(d_free),

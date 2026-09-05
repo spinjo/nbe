@@ -1,5 +1,7 @@
-"""Bath._reduce_mc_stats: the data-parallel inner-MC combine (no-op at world_size==1, pooled
-across shards)."""
+"""Bath._reduce_mc_stats: the inner-MC combine (single-shard reduction and the data-parallel
+pooling across shards)."""
+
+import math
 
 import torch
 
@@ -37,10 +39,25 @@ def test_reduce_mc_world_size_one_matches_reference():
     torch.testing.assert_close(std, ref_std, rtol=0, atol=0)
 
 
-def _fake_two_pass_allreduce(monkeypatch, other, n_other):
-    """Stand in for the two collectives `_reduce_mc_stats` fires on a 2-rank job.
+def test_reduce_mc_pooled_scales_std_as_inv_sqrt_n():
+    """Standard error ~ sigma/sqrt(N): pooling K chunks of a light-tailed estimator cuts the
+    reported std by ~sqrt(K). Synthetic Gaussian, so the sample variance is well-behaved -- the
+    phase-space determinant's heavy tail makes the physics std a poor basis for this assertion."""
+    torch.manual_seed(0)
+    bath = _bath()
+    Ns, n, K = 4, 128, 25
 
-    Call 1 carries sum(x) -- add the other shard's sum. Call 2 carries the other shard's
+    _, std1 = _reduce_mc(bath, torch.randn(Ns, n) + 2.0)
+    _, stdK = _reduce_mc(bath, torch.randn(Ns, n * K) + 2.0)
+
+    ratio = (stdK / std1).mean().item()
+    assert 0.7 / math.sqrt(K) < ratio < 1.4 / math.sqrt(K)
+
+
+def _fake_two_pass_allreduce(monkeypatch, other, n_other):
+    """Stand in for the two collectives _reduce_mc_stats fires on a 2-rank job.
+
+    Call 1 carries sum(x), so add the other shard's sum. Call 2 carries the other shard's
     M2 + n*(mean_other - mean_global)^2, which needs the global mean the first call produced, so the
     fake has to be stateful."""
     state = {"n": 0, "mean": None}
@@ -64,9 +81,8 @@ def test_reduce_mc_pooled_shards_match_full(monkeypatch):
     """Two shards combined by the parallel-variance reducer equal the full single-pass result.
 
     Simulates world_size==2 in one process: shard A goes through the reducer while all_reduce_sum_
-    folds in shard B, so n_total = N and the pooled variance must match var over all N samples. This
-    is what the one-pass (S2 - S1^2/n) form the reducer used to run cannot do -- see
-    test_reduce_mc_stats_survives_a_large_mean below."""
+    folds in shard B, so n_total = N and the pooled variance must match var over all N samples. A
+    one-pass (S2 - S1^2/n) form cannot do this -- see the large-mean test below."""
     torch.manual_seed(0)
     bath = _bath()
     delta = torch.randn(7, 128)
@@ -87,8 +103,8 @@ def test_reduce_mc_pooled_shards_match_full(monkeypatch):
 
 def test_reduce_mc_stats_survives_a_large_mean(monkeypatch):
     """The multi-rank variance must not cancel catastrophically on a large-mean/small-spread
-    estimator -- the collision estimator's normal regime deep in the march, where the retired
-    one-pass form returned a negative variance and reported the step term as noise-free."""
+    estimator -- the collision estimator's normal regime deep in the march, where a one-pass form
+    returns a negative variance and reports the step term as noise-free."""
     torch.manual_seed(0)
     bath = _bath()
     delta = 1e8 + 1e-3 * torch.randn(3, 256)
@@ -106,10 +122,9 @@ def test_reduce_mc_stats_survives_a_large_mean(monkeypatch):
     torch.testing.assert_close(std, ref_std, rtol=1e-5, atol=0)
     assert (std > 10 * bath.eps).all()  # a real spread, not the clamp floor
 
-    # for contrast, the retired one-pass form on the same data: S2 and S1^2/n agree to ~1e18 while
-    # their difference is ~1e-6, so the subtraction keeps no correct digits -- it collapses to an
-    # exactly ZERO variance on most rows (the step term reported as noise-free) and is 6 orders too
-    # large on the rest.
+    # for contrast, the one-pass form on the same data: S2 and S1^2/n agree so closely that their
+    # difference keeps no correct digits -- it collapses to an exactly zero variance on most rows,
+    # reporting the step term as noise-free, and is orders too large on the rest.
     s1 = delta.sum(dim=-1)
     s2 = delta.square().sum(dim=-1)
     n = delta.shape[-1]

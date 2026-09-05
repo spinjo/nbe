@@ -1,10 +1,10 @@
-"""Unit tests for the TILT: the measure g_p(y) = y^2*E^(p-1)*f = g_0*E^p, p in {0,1,2} <-> g_measure
-in {"eta","number","energy"} (canonical statement in beans/particle.py).
+"""The tilt: the measure g_p(y) = y^2*E^(p-1)*f = g_0*E^p, p in {0,1,2} <-> g_measure in
+{"eta","number","energy"} (canonical statement in beans/particle.py).
 
-Two halves, both fast (no march / no heavy e2e): the measure itself (tilt weight, fit surface, untilt
-back to number units, GN invariance) and the tilted outer sampler (sample_outer / outer_log_prob /
-tilt_energy), whose defining property is that q_p propto g_p makes g_p/q_p constant. The stratified
-companion of the sampler lives in test_stratified.py.
+Two halves, both fast (no march / no heavy e2e): the measure itself (tilt weight, fit surface,
+untilt back to number units, GN invariance) and the tilted outer sampler (sample_outer /
+outer_log_prob / tilt_energy), whose defining property is that q_p propto g_p makes g_p/q_p
+constant. The stratified companion of the sampler lives in test_stratified.py.
 """
 
 import math
@@ -16,7 +16,7 @@ import torch.distributions as D
 from beans.generator import GammaMixture, RelativeKineticEnergyGenerator
 from beans.natgrad import PerSampleJacobian
 from beans.particle import G_MEASURE_POWERS, EquilibriumParticle, LearnedParticle
-from tests.beans.natgrad.conftest import flat_funcs
+from tests.beans.natgrad.conftest import named_theta
 
 GEN = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
 MEASURES = ("eta", "number", "energy")
@@ -86,7 +86,7 @@ def test_g_weight_matches_closed_form(mass, is_boson, measure):
         torch.testing.assert_close(
             p.equilibrium_g(y), p.g_weight(y) * p._equilibrium_f(y), rtol=1e-10, atol=1e-12
         )
-        # p=1 fast path: g_weight is IDENTICALLY y^2 (no energy factor computed at all)
+        # p=1 fast path: g_weight is identically y^2, with no energy factor computed at all
         if power == 1:
             torch.testing.assert_close(p.g_weight(y), y**2, rtol=0, atol=0)
 
@@ -143,11 +143,11 @@ def test_to_number_units_boundary_conversion():
 
 
 def test_gn_direction_oracle_native_vs_folded_weights():
-    """The Gauss-Newton normal-equations step under NATIVE power=2 (residual g_2-t_2, weight
+    """The Gauss-Newton normal-equations step under native power=2 (residual g_2-t_2, weight
     1/(q*g_2)) equals the step under power=1 (residual g_1-t_1, weight E^2/(q*g_2)) -- folding the
     Jacobian's E-factor into the weight leaves (J^T W J)^-1 J^T W r invariant. Built directly from
-    PerSampleJacobian (no stepper/Picard machinery); also pins the structural identity g_2==E*g_1,
-    J_2==E*J_1 that the lemma relies on."""
+    PerSampleJacobian, and also pins the structural identity g_2==E*g_1, J_2==E*J_1 that the lemma
+    relies on."""
     torch.manual_seed(0)
     p1 = _learned(2.0, True, g_measure="number", n_dist=4)
     p2 = _learned(2.0, True, g_measure="energy", n_dist=4)
@@ -159,16 +159,17 @@ def test_gn_direction_oracle_native_vs_folded_weights():
     E = p1.get_energy(y)
 
     def build(p):
-        theta, flatten, unflatten = flat_funcs(p)
+        theta = named_theta(p)
         args = (condition, y, *p.natgrad_constants(condition))
 
         def fn(th, *args_s):
             return torch.func.functional_call(p, th, args_s)
 
-        return PerSampleJacobian(fn, theta, args, unflatten)
+        return PerSampleJacobian(fn, theta, args)
 
-    g1, J1 = build(p1).value_and_jac()
-    g2, J2 = build(p2).value_and_jac()
+    op1, op2 = build(p1), build(p2)
+    g1, J1 = op1.values, op1.J
+    g2, J2 = op2.values, op2.J
     torch.testing.assert_close(g2, g1 * E, rtol=1e-9, atol=1e-12)
     torch.testing.assert_close(J2, J1 * E.unsqueeze(-1), rtol=1e-9, atol=1e-12)
 
@@ -186,11 +187,11 @@ def test_gn_direction_oracle_native_vs_folded_weights():
     Wp = (E**2) / (q * g2_floor)  # folded weight
     JW1 = J1 * Wp.unsqueeze(-1)
 
-    # Compare the NORMAL-EQUATIONS matrix/rhs directly (J^T W J, J^T W r), not a solved step: this
-    # Gamma-mixture parametrization is badly conditioned at n_dist=4/Ns=40 (cond(A) ~ 1e17, checked),
-    # so torch.linalg.solve amplifies the ~1e-15 floating-point noise between the two paths into an
-    # O(1) spurious mismatch -- solving is unnecessary anyway, since identical normal equations imply
-    # identical solutions for ANY solver applied identically to both.
+    # Compare the normal equations directly (J^T W J, J^T W r), not a solved step: this
+    # Gamma-mixture parametrization is badly conditioned at this n_dist and Ns, so a solve amplifies
+    # the floating-point noise between the two paths into an O(1) spurious mismatch. Solving is
+    # unnecessary anyway, since identical normal equations imply identical solutions for any solver
+    # applied identically to both.
     torch.testing.assert_close(JW2.T @ J2, JW1.T @ J1, rtol=1e-9, atol=1e-9)
     torch.testing.assert_close(JW2.T @ r2, JW1.T @ r1, rtol=1e-9, atol=1e-9)
 
@@ -224,7 +225,7 @@ def test_tilt_energy_power2_width_and_positive():
 def test_tilt_norm_boson_three_ways():
     p = _learned(2.0, True)
     s = p._state
-    inner = p.generator.generator
+    inner = p.generator.mixture
     m_eff = float(s.mass_T.reshape(-1)[0]) * p.temperature
     closed = m_eff + p.temperature * float(inner.power_moment(s.gen_params, 1))  # exact
     _, _, _, log_norm = p.generator.tilt_energy(s.gen_params, s.mass_T, power=1)
@@ -236,7 +237,7 @@ def test_tilt_norm_boson_three_ways():
     assert abs(ratio - closed) < 1e-3  # quadrature vs closed form
 
 
-# --- the tilted outer sampler: q_p propto g_p EXACTLY (zero-variance moment) -------------------
+# --- the tilted outer sampler: q_p propto g_p exactly (zero-variance moment) -------------------
 
 
 @torch.no_grad()
@@ -297,16 +298,17 @@ def test_sample_outer_runs_on_a_massive_equilibrium_boson():
     assert y0.shape == y1.shape and torch.isfinite(y1).all()
 
 
-# --- sampler-LAW guard: REAL draws reproduce the analytic moments ------------------------------
-# The zero-variance / unbiasedness tests above are formula-consistency checks (they never test that
-# the drawn law matches the claimed density). This section samples the ACTUAL rejection sampler and
-# compares E g/q against the closed-form e -- the only test that catches a k-marginal acceptance-rate
-# bias (the massive-boson EquilibriumParticle redraws its k-categorical on rejection).
+# --- sampler-law guard: real draws reproduce the analytic moments ------------------------------
+# The zero-variance / unbiasedness tests above are formula-consistency checks: they never test that
+# the drawn law matches the claimed density. This section runs the rejection sampler itself and
+# compares E g/q against the closed-form e -- the only test that catches a k-marginal
+# acceptance-rate bias, since the massive-boson EquilibriumParticle redraws its k-categorical on
+# rejection.
 
 
 @torch.no_grad()
 def _energy_moment_ratio(p, sampler, N):
-    # (mean, se) of E g/q from REAL draws, as a ratio to the analytic energy moment (int E g =
+    # (mean, se) of E g/q from real draws, as a ratio to the analytic energy moment (int E g =
     # 2pi^2 e/dofs). Single draw; se is the per-sample std / sqrt(N).
     e_ana = float(p.get_energy_density().reshape(-1)[0]) * 2 * math.pi**2 / p.dofs
     y, lq = sampler(N)
@@ -338,7 +340,7 @@ def test_equilibrium_massive_sampler_law(mass, mu, is_boson, measure):
 
 @pytest.mark.parametrize("mass,mu,T", [(0.13, 0.0, 1.3), (1.3, 0.0, 1.3), (0.13, -0.5, 1.3)])
 def test_equilibrium_kmix_accepted_marginal_matches_eta(mass, mu, T):
-    # softmax(mix.logits)_k * P(accept|k) must be propto eta_k, P(accept|k) = I_k/M_k with
+    # softmax(mix_logits[0])_k * P(accept|k) must be propto eta_k, P(accept|k) = I_k/M_k with
     # I_k = a e^a K1(a) (= e^a zk1(a)), M_k = 1 + sqrt(pi a/2), a = k m/T.
     p = _equi(mass, True, chem_pot=mu, temperature=T)
     k = p.k.reshape(-1)[:20]
@@ -347,14 +349,14 @@ def test_equilibrium_kmix_accepted_marginal_matches_eta(mass, mu, T):
     I_k = a * torch.exp(a) * K1
     M_k = 1 + (math.pi * a / 2).sqrt()
     eta_k = torch.exp(k * (mu / T)) / (2 * k**2) * (a * K1)  # propto eta per k
-    accepted = torch.softmax(p.mix.logits.reshape(-1), 0)[:20] * (I_k / M_k)
+    accepted = torch.softmax(p.mix_logits[0].reshape(-1), 0)[:20] * (I_k / M_k)
     ratio = accepted / eta_k
     assert float(ratio.std() / ratio.mean()) < 1e-9  # constant across k
 
 
-# Independent check of the TILTED k-categorical -- does NOT reuse the source's M_k/I_k/norm_env
+# Independent check of the tilted k-categorical, reusing none of the source's M_k/I_k/norm_env
 # shortcuts. The tilted-envelope acceptance P'(accept|k) = E_env[A*E]/E_env[E] is computed by direct
-# 1-D quadrature over the untilted zeta-envelope (Gamma(2)/Gamma(3/2) mix); softmax(mix_tilt.logits)_k
+# 1-D quadrature over the untilted zeta-envelope (Gamma(2)/Gamma(3/2) mix); softmax(mix_logits[1])_k
 # * P'(accept|k) must then be propto the exact k-th series term of the number-measure target,
 # number_k = e^{k mu/T}/k^3 * a^2 K2(a) (K2 via K0 + 2K1/a, a = k m/T).
 @pytest.mark.parametrize("mass,mu,T", [(0.13, 0.0, 1.3), (1.3, 0.0, 1.3), (0.13, -0.65, 1.3)])
@@ -383,7 +385,7 @@ def test_equilibrium_number_kmix_accepted_marginal_matches_number_density(mass, 
         Eeng * genv, zeta, dim=-1
     )
 
-    accepted = torch.softmax(p.mix_tilt.logits.reshape(-1), 0)[:8] * Pprime
+    accepted = torch.softmax(p.mix_logits[p.g_power].reshape(-1), 0)[:8] * Pprime
     ratio = accepted / number_k
     assert float(ratio.std() / ratio.mean()) < 1e-6  # constant across k (quadrature-grid-limited)
 
@@ -395,9 +397,12 @@ def test_equilibrium_massless_boson_kweights_unchanged(mu):
     expected = (
         k * (mu / p.temperature) - 2 * k.log()
     )  # a~0 -> log1p(0)=0, reduces to the plain eta weight
-    # D.Categorical normalizes logits (subtracts logsumexp); compare the k-probabilities (the law).
+    # compare the k-probabilities (the law), since the stored logits carry no absolute scale.
     torch.testing.assert_close(
-        p.mix.probs.reshape(-1), torch.softmax(expected, 0), rtol=1e-12, atol=1e-12
+        torch.softmax(p.mix_logits[0].reshape(-1), 0),
+        torch.softmax(expected, 0),
+        rtol=1e-12,
+        atol=1e-12,
     )
 
 

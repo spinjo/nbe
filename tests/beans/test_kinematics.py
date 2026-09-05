@@ -3,6 +3,7 @@ import torch
 from madspace import TPropagatorMapping
 
 from beans.kinematics import (
+    UNIFORM_ANGLE_DENSITY,
     get_mass,
     restframe_boost,
     sample_spherical_angles,
@@ -102,9 +103,9 @@ def test_get_mass():
 
 def test_sample_spherical_angles(N=100000):
     """Shape, range, uniform cos(theta), and correct probability density."""
-    phi, theta, prob = sample_spherical_angles((N,))
+    phi, theta = sample_spherical_angles((N,))
 
-    assert phi.shape == (N,) and theta.shape == (N,)  # prob is a scalar float
+    assert phi.shape == (N,) and theta.shape == (N,)
 
     # phi in [0, 2pi), theta in [0, pi]
     assert (phi >= 0).all() and (phi < 2 * torch.pi).all()
@@ -114,7 +115,7 @@ def test_sample_spherical_angles(N=100000):
     torch.testing.assert_close(theta.cos().mean(), torch.tensor(0.0), atol=0.02, rtol=0)
 
     # probability density in (phi, cos(theta)) space: 1/(2pi) * 1/2 = 1/(4pi)
-    assert abs(prob - 1.0 / (4 * torch.pi)) < 1e-12
+    assert abs(UNIFORM_ANGLE_DENSITY - 1.0 / (4 * torch.pi)) < 1e-12
 
 
 def test_spherical_to_cartesian(N=1000):

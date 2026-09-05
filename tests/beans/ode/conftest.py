@@ -1,6 +1,5 @@
 """Madspace-free doubles and stepper builders for the ODE-stepper tests."""
 
-import contextlib
 from collections import namedtuple
 from types import SimpleNamespace
 
@@ -19,21 +18,20 @@ Step = namedtuple("Step", ["step_term", "std", "c_over_h", "kappa"], defaults=[N
 class ConstParticle(nn.Module):
     """g_hat(condition, y) = theta, independent of y.
 
-    Not an AbstractParticle (that would drag in the mixture/madspace machinery these tests exist to
-    avoid), so it restates the plain-attribute surface the stepper reads. Keep in sync with
-    AbstractParticle's defaults.
-    """
+    Not an AbstractParticle -- that would drag in the mixture/madspace machinery these tests exist
+    to avoid -- so it restates the plain-attribute surface the stepper reads."""
 
     g_measure = "eta"
     g_power = 0
     supports_pins = False
+    solver_diag_shift = None
 
     def __init__(self, g0: float):
         super().__init__()
         self.theta = nn.Parameter(torch.tensor([float(g0)]))
         self.eps = torch.finfo(torch.get_default_dtype()).eps
         self._rho = None
-        self._logx = 0.0
+        self.logx = 0.0
 
     def forward(self, condition, y, *consts):
         return self.theta[0] + 0.0 * y  # 0*y ties the output to the vmapped input
@@ -51,7 +49,7 @@ class ConstParticle(nn.Module):
         return self.theta.detach().abs()  # stand-in abundance for the stepper's dn_iter tracker
 
     def get_energy_density(self):
-        return self.theta.detach().abs()  # stand-in; no separate energy structure
+        return self.theta.detach().abs()
 
     def get_energy(self, y):
         return torch.ones_like(y) * self.theta[0].detach().abs()
@@ -63,7 +61,7 @@ class ConstParticle(nn.Module):
         return g * E ** (1 - self.g_power)
 
     def set_logx(self, logx):
-        self._logx = float(logx)
+        self.logx = float(logx)
 
     def prepare(self, condition):
         self._rho = condition
@@ -72,11 +70,7 @@ class ConstParticle(nn.Module):
         z = torch.zeros(self._rho.shape[0], n)
         return z, z
 
-    # tilted outer sampler surface (g_measure="number"/"energy"). E is flat here, so the tilt is
-    # the identity -> exercises the stepper plumbing without changing physics.
-    def get_eta_density(self):
-        return self.theta.detach().abs() / (2 * self.theta[0].detach().abs())
-
+    # tilted outer sampler surface: E is flat here, so the tilt is the identity
     def outer_log_prob(self, y):
         return self.get_log_prob(y)
 
@@ -87,9 +81,8 @@ class ConstParticle(nn.Module):
 class BathDouble:
     """Bath surface the stepper touches beyond get_collision_step_term.
 
-    `particles` is the bath's full species list (the stepper derives its un-marched extras from it);
-    subclasses that model a coupled bath override it.
-    """
+    `particles` is the bath's full species list, from which the stepper derives its un-marched
+    extras; subclasses that model a coupled bath override it."""
 
     particles = ()
     madnis = SimpleNamespace(enabled=False, training_step=lambda: {})
@@ -103,32 +96,23 @@ class BathDouble:
     def on_iterate(self):
         pass
 
-    def commit_allocation(self):
-        pass
-
-    @contextlib.contextmanager
-    def diagnostic_eval(self):
-        yield
-
 
 class ConstBath(BathDouble):
     """Constant collision step term. `const` is a scalar or a per-ip list/dict."""
 
-    def __init__(self, const, std: float = 1.0, kappa: float = None):
+    def __init__(self, const, std: float = 1.0):
         self.const = const
         self._std = float(std)
-        self._kappa = kappa  # own-leg relaxation rate (Patankar/shape-freeze); None -> unset
 
     def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1, for_training=True):
         c = self.const[ip] if isinstance(self.const, (list, tuple, dict)) else self.const
         o = torch.ones_like(y)
-        kp = None if self._kappa is None else float(self._kappa) * o
-        return Step(step_term=float(c) * o, std=self._std * o, c_over_h=float(c) * o, kappa=kp)
+        return Step(step_term=float(c) * o, std=self._std * o, c_over_h=float(c) * o)
 
 
 class LinearBath(BathDouble):
-    """dg/dlogx = lambda*g: the step term is lambda*theta read at the live iterate (so the implicit
-    solve is the analytic recurrence for g'=lambda*g). Tiny std -> the inner solve is always tight."""
+    """dg/dlogx = lambda*g, read at the live iterate so the implicit solve is the analytic
+    recurrence. Tiny std -> the inner solve is always tight."""
 
     def __init__(self, particles, lam, std: float = 1e-9):
         self.particles = list(particles) if isinstance(particles, (list, tuple)) else [particles]
@@ -143,8 +127,8 @@ class LinearBath(BathDouble):
 
 
 class SplitBath(BathDouble):
-    """Per-sample step term alternating +a/-a across the batch: a constant model cannot fit it, so the
-    reduced chi^2 plateaus above the floor -> the Picard loop stalls (rejects)."""
+    """Per-sample step term alternating +a/-a across the batch: a constant model cannot fit it, so
+    the reduced chi^2 plateaus above the floor and the Picard loop stalls."""
 
     def __init__(self, a: float = 1.0, std: float = 1e-2):
         self.a = float(a)
@@ -158,10 +142,9 @@ class SplitBath(BathDouble):
 
 
 class RelapseBath(BathDouble):
-    """A per-iteration constant step term (last value of seq held). With large |g|, a jump between
-    iterations spikes the Fisher solve-loss (sval) past div_factor*sval0 while the fit residual
-    stays far below the noise scale (fres << 1) -- exercises the relative-vs-fres-floor divergence
-    classification."""
+    """A per-iteration constant step term (last value of seq held): with large |g| a jump between
+    iterations spikes the Fisher solve loss while the fit residual stays far below the noise
+    scale."""
 
     def __init__(self, seq, std: float = 1e-3):
         self.seq = [float(s) for s in seq]
@@ -178,10 +161,9 @@ class RelapseBath(BathDouble):
 def make_stepper(particles, bath, scheme=None, solver=None, **over):
     opt = NaturalGradientOptimizer(
         particles if isinstance(particles, (list, tuple)) else [particles],
-        # the shipped conditioning (config/training/natgrad.yaml): the Tikhonov damping is
-        # load-bearing for the moment solve's nonlinear robustness, so tests must not run without it
+        # the shipped conditioning: the Tikhonov damping is load-bearing for the moment solve's
+        # nonlinear robustness, so tests must not run without it
         solver=solver or NaiveEighSolver(rcond=1e-12, diag_shift=1e-8),
-        step_control="line_search",
     )
     kw = dict(condition0=torch.zeros(1, 0), batchsize=8, nsamples=4)
     kw.update(over)
@@ -190,9 +172,8 @@ def make_stepper(particles, bath, scheme=None, solver=None, **over):
 
 
 def eta_particle(seed=0, Ns=64, is_boson=True, mass=2.0):
-    """A prepared massive LearnedParticle with the eta/scale channel live (supports_pins=True). It keeps
-    the default g_measure="number", so the outer draw density (_gn_inputs) is outer_log_prob
-    at power=1 -- the density the pin tests reference directly as `q`."""
+    """A prepared massive LearnedParticle with the eta/scale channel live (supports_pins=True), at
+    the default g_measure="number" so the outer draw density is the `q` the pin tests reference."""
     torch.manual_seed(seed)
     p = direct_particle(mass=mass, is_boson=is_boson, n_dist=5)
     condition_s = torch.zeros(Ns, 0)
@@ -201,9 +182,8 @@ def eta_particle(seed=0, Ns=64, is_boson=True, mass=2.0):
 
 
 def sharpen_rate(p, b):
-    """Shift every mixture component's rate channel by b -- a reachable distortion of the fit, used
-    to build a target the pin solve can actually hit. b > 0 sharpens (a colder spectrum)."""
-    gen = p.generator.generator
+    """Shift every mixture component's rate channel by b, a reachable distortion of the fit."""
+    gen = p.generator.mixture
     with torch.no_grad():
         gp = p.net.generator_params
         raw = gp.reshape(*gp.shape[:-1], gen.n_dist, gen.CHANNELS).clone()

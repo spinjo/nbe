@@ -269,7 +269,7 @@ class NeutrinoElectronScattering(NeffCollisionTerm):
         u = 2.0 * me2 - s - t  # on-shell s+t+u = 2 me^2
         gLgR = (self.ge1 + 2.0 * self.delta) * self.gt1
         amplitude = 16.0 * gf2 * (self.C * ((s - me2) ** 2 + (u - me2) ** 2) + 2.0 * gLgR * me2 * t)
-        return amplitude, 0.0
+        return amplitude
 
 
 class NeutrinoElectronAnnihilation(NeffCollisionTerm):
@@ -295,7 +295,7 @@ class NeutrinoElectronAnnihilation(NeffCollisionTerm):
         amplitude = (
             8.0 * gf2 * (cL**2 * (u - me2) ** 2 + cR**2 * (t - me2) ** 2 + 2.0 * me2 * cL * cR * s)
         )
-        return amplitude, 0.0
+        return amplitude
 
 
 class NuNuInteraction(NeffCollisionTerm):
@@ -312,7 +312,7 @@ class NuNuInteraction(NeffCollisionTerm):
 
         gf2, _ = self._comoving_couplings()  # massless: only the GF rescale
         amplitude = 8.0 * gf2 * (self.a_s * s**2 + self.a_u * (s + t) ** 2)
-        return amplitude, 0.0
+        return amplitude
 
 
 class NeutrinoSelfInteraction(NuNuInteraction):
@@ -374,7 +374,7 @@ class NeffATAO(NeffBathBase):
         sin2_th13=mx.SIN2_TH13,
         sin2_th23=mx.SIN2_TH23,
         coupling_scheme="ht_me",
-        coupling_shift=0.0,
+        sin2w_shift=0.0,
         self_potential=True,
         self_potential_num_quad=48,
         self_potential_floor=1e-6,
@@ -406,7 +406,7 @@ class NeffATAO(NeffBathBase):
         self.weak = (
             mx.WeakCouplings.from_gv_ga(gV, gA)
             if coupling_scheme == "gv_ga"
-            else mx.WeakCouplings.from_scheme(coupling_scheme, shift=coupling_shift)
+            else mx.WeakCouplings.from_scheme(coupling_scheme, shift=sin2w_shift)
         )
         self.frame = atao.MatterFrame(
             self.electron,
@@ -449,7 +449,7 @@ class NeffATAO(NeffBathBase):
             f"Initialized ATAO: {len(self.process_list)} processes on {len(nu_ips)} eigenstates, "
             f"angles {self.osc.angles}, {'inverted' if inverted_ordering else 'normal'} ordering, "
             f"dm2 ({dm2_21:.3g}, {dm2_31:.3g}), "
-            f"couplings {coupling_scheme}{f'{coupling_shift:+g} sigma' if coupling_shift else ''} "
+            f"couplings {coupling_scheme}{f' (sin2w{sin2w_shift:+g})' if sin2w_shift else ''} "
             f"{self.weak}, self-potential {'on' if self_potential else 'off'}"
         )
 

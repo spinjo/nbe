@@ -20,7 +20,7 @@ NULL_ANGLES = {"sin2_th12": 0.0, "sin2_th13": 0.0, "sin2_th23": 0.0}
 
 
 class _Electron:
-    """The only thing MatterFrame asks of the electron: the clock and rho_e + P_e."""
+    """The only thing MatterFrame asks of the electron: the clock and the ideal rho_e + P_e."""
 
     mass0 = ME
 
@@ -29,11 +29,8 @@ class _Electron:
         self.logx = logx
         self.tiny = torch.finfo(torch.get_default_dtype()).tiny
 
-    def get_energy_density(self):
+    def ideal_rho_plus_P(self):
         return torch.tensor([self.rho_ep])
-
-    def get_pressure_density(self):
-        return torch.zeros(1)
 
 
 def _frame(rho_ep, logx=0.0, **angles):

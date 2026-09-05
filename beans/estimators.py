@@ -4,23 +4,20 @@ import math
 
 import torch
 
-_TINY = torch.finfo(torch.float64).tiny  # denominator floor for every ratio below
-_TAIL_FRAC = 0.2  # upper fraction of the weight vector pareto_k fits its generalized Pareto to
+_TINY = torch.finfo(torch.float64).tiny  # a denominator this small counts as null
 
 
-def _as_weights(weights):
-    # on CPU: these reductions sync on float() anyway, and it keeps the helpers usable without a
+def _abs_weights(weights):
+    # on CPU: these reductions sync on float() anyway, and it keeps the meters usable with no
     # global default device
-    w = torch.as_tensor(weights).reshape(-1).double().cpu()
+    w = torch.as_tensor(weights).reshape(-1).double().cpu().abs()
     return w[torch.isfinite(w)]
 
 
 def ess(weights):
     """Effective sample size (sum|w|)^2 / sum w^2 of an estimand's per-sample terms."""
-    w = _as_weights(weights).abs()
-    if not w.numel():
-        return float("nan")
-    peak = float(w.max())
+    w = _abs_weights(weights)
+    peak = float(w.max()) if w.numel() else 0.0
     if not peak > 0.0:
         return float("nan")
     w = w / peak  # ess is scale-invariant; rescaling stops w*w underflowing on tiny frozen weights
@@ -30,46 +27,40 @@ def ess(weights):
 
 def max_share(weights):
     """Largest single-sample weight fraction max|w| / sum|w|."""
-    w = _as_weights(weights).abs()
+    w = _abs_weights(weights)
     s = float(w.sum())
     return float(w.max()) / s if (w.numel() and s > 0) else float("nan")
 
 
 def _gpdfit(x):
     # Generalized-Pareto shape k for the positive exceedances x (ascending), Zhang & Stephens (2009)
-    # empirical-Bayes profile estimator (the PSIS `khat` fit; ~arviz._gpdfit).
+    # empirical-Bayes profile estimator (the PSIS khat fit).
     n = int(x.numel())
-    m = 30 + int(math.isqrt(n))
-    # on x's device, not the default one: _as_weights hands us a CPU tensor while a run has
-    # set_default_device(cuda), so an implicit device here mixes the two
-    j = torch.arange(1, m + 1, dtype=torch.double, device=x.device)
-    b = 1.0 - torch.sqrt(m / (j - 0.5))
-    b = b / (3.0 * x[int(n / 4 + 0.5) - 1])  # scale by the lower-quartile exceedance
-    b = b + 1.0 / x[-1]
-    k = torch.log1p(-b[:, None] * x[None, :]).mean(dim=1)  # k(b) per grid point
-    length = n * (torch.log(-(b / k)) - k - 1.0)  # profile log-likelihood (up to a constant)
-    weights = 1.0 / torch.exp(length - length[:, None]).sum(dim=1)
-    weights = weights / weights.sum()
-    b_post = float((b * weights).sum())
+    n_grid = 30 + int(math.isqrt(n))
+    # x's device, not the default one, which a run may have set to cuda
+    j = torch.arange(1, n_grid + 1, dtype=torch.double, device=x.device)
+    # candidate rates, scaled by the lower-quartile exceedance
+    b = (1.0 - torch.sqrt(n_grid / (j - 0.5))) / (3.0 * x[int(n / 4 + 0.5) - 1]) + 1.0 / x[-1]
+    k_grid = torch.log1p(-b[:, None] * x[None, :]).mean(dim=1)
+    profile_loglik = n * (torch.log(-(b / k_grid)) - k_grid - 1.0)
+    posterior = 1.0 / torch.exp(profile_loglik - profile_loglik[:, None]).sum(dim=1)
+    posterior = posterior / posterior.sum()
+    b_post = float((b * posterior).sum())
     k_post = float(torch.log1p(-b_post * x).mean())
-    prior_k = 10.0
-    return (n * k_post + prior_k * 0.5) / (n + prior_k)  # weak prior toward 0.5
+    prior_weight = 10.0
+    return (n * k_post + prior_weight * 0.5) / (n + prior_weight)  # weak prior toward 0.5
 
 
 def pareto_k(weights):
-    """PSIS Pareto-k of an IS weight vector: k <~ 0.5 reliable, > 0.7 unreliable (a fat tail ess can
-    miss). Fitted to |w|, since PSIS khat is defined for positive weights and on a sign-definite
-    flux the signed upper tail is the block nearest zero. nan when the batch is too small to fit."""
-    w = _as_weights(weights).abs()
-    n = w.numel()
-    if n < 20:
+    """PSIS Pareto-k of an IS weight vector: k <~ 0.5 reliable, > 0.7 unreliable where ess can miss
+    a fat tail. Fitted to |w|: khat is defined for positive weights, and on a sign-definite flux the
+    signed upper tail is the block nearest zero. nan when the batch is too small to fit."""
+    x, _ = torch.sort(_abs_weights(weights))
+    n = x.numel()
+    tail_n = int(min(0.2 * n, 3.0 * math.sqrt(n)))
+    if tail_n < 5:
         return float("nan")
-    x, _ = torch.sort(w)
-    m = int(min(_TAIL_FRAC * n, 3.0 * math.sqrt(n)))
-    if m < 5:
-        return float("nan")
-    threshold = x[n - m - 1]
-    exc = x[n - m :] - threshold
+    exc = x[n - tail_n :] - x[n - tail_n - 1]
     exc = exc[exc > 0]
     if exc.numel() < 5:
         return float("nan")
@@ -85,12 +76,9 @@ def ratio_flux(h, num_per, den_per):
     u = h * num_per
     v = h * den_per
     den = v.sum()
-    # one stacked fetch; the null-denominator branch is decided on the host afterwards, and the
-    # clamp only guards the value that branch discards
-    F = u.sum() / den.abs().clamp(min=_TINY).copysign(den)
-    d, f, se = torch.stack(
-        [den, F, (u - F * v).pow(2).sum().sqrt() / den.abs().clamp(min=_TINY)]
-    ).tolist()
+    F = u.sum() / den
+    # one stacked fetch; the host decides the null-denominator branch afterwards
+    d, f, se = torch.stack([den, F, (u - F * v).pow(2).sum().sqrt() / den.abs()]).tolist()
     if abs(d) < _TINY:
         return 0.0, 0.0
     return f, se

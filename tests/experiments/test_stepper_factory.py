@@ -1,4 +1,4 @@
-"""make_scheme / make_controller / build_stepper wiring from cfg (integrator, step control, pins)."""
+"""make_scheme / make_controller / build_stepper wiring from cfg: integrator, step control, pins."""
 
 import inspect
 from pathlib import Path
@@ -21,7 +21,7 @@ from beans.ode import (
 from experiments import stepper_factory
 from experiments.stepper_factory import make_controller, make_scheme
 
-CONFIG_DIR = str(Path(__file__).resolve().parents[3] / "config")
+CONFIG_DIR = str(Path(__file__).resolve().parents[2] / "config")
 
 
 def _cfg(integrator, step_control="fixed"):
@@ -62,12 +62,11 @@ def test_unknown_integrator_raises():
 
 
 def test_pi_needs_embedded_error():
-    # implicit_euler has no embedded estimate -> pi rejected; bdf2 does -> pi accepted
+    """implicit_euler has no embedded estimate -> pi rejected; bdf2 does -> pi accepted."""
     with pytest.raises(ValueError, match="embedded error"):
         make_controller(_cfg("implicit_euler", "pi"), ImplicitEuler())
     ctrl = make_controller(_cfg("bdf2", "pi"), BDF2())
-    # p is the order of the ESTIMATE (err ~ h^(p+1)), not BDF2's own order: err differences a
-    # 2nd-order corrector against a 1st-order extrapolation, so it is O(h^2)
+    # p is the order of the estimate (err ~ h^(p+1)), not BDF2's own order
     assert isinstance(ctrl, PIController) and ctrl.p == BDF2.error_order == 1
 
 
@@ -76,9 +75,9 @@ def test_fixed_controller_for_implicit():
 
 
 def test_build_stepper_wires_every_pin_knob():
-    """Every training.pin_* key must reach Pins. A knob the config declares but build_stepper drops
-    is a silent no-op -- it keeps Pins' own default, so nothing fails and the override does nothing
-    (pin_cfl was exactly that). Composes the real config so a new knob is caught on either side."""
+    """Every training.pin_* key must reach Pins: a knob build_stepper drops keeps Pins' own default,
+    so the override silently does nothing. Composes the real config to catch a new knob either
+    side."""
     GlobalHydra.instance().clear()
     with initialize_config_dir(config_dir=CONFIG_DIR, version_base=None):
         cfg = compose(config_name="phi4_1")
@@ -95,14 +94,11 @@ def test_build_stepper_wires_every_pin_knob():
         )
 
     pins = captured["pins"]
-    # on_exit is the one pin knob under picard: it is Picard-EXIT policy, not a solve knob
-    assert pins["on_exit"] == cfg.picard.pin_on_exit
-    assert set(pins) - {"on_exit"} == {
-        k[len("pin_") :] for k in cfg.training if k.startswith("pin_")
-    }
+    # pin_on_exit is Picard-exit policy, so it goes to the stepper rather than to Pins
+    assert captured["pin_on_exit"] == cfg.picard.pin_on_exit
+    assert set(pins) == {k[len("pin_") :] for k in cfg.training if k.startswith("pin_")}
     for name, value in pins.items():
-        if name != "on_exit":
-            assert value == cfg.training[f"pin_{name}"], f"pin_{name} wired to the wrong value"
+        assert value == cfg.training[f"pin_{name}"], f"pin_{name} wired to the wrong value"
     assert set(pins) <= set(inspect.signature(Pins.__init__).parameters)
 
 

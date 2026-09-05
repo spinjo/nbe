@@ -5,7 +5,7 @@ import math
 
 import torch
 
-from beans.pretrain import TARGET_REL_FLOOR, pretrain_closure, validation_grid
+from beans.pretrain import TARGET_REL_FLOOR, pretrain_batches, validation_grid
 
 
 def f0(y, p0=3.0, w=2.0):
@@ -25,7 +25,7 @@ def _shift_eta_scale(particle, delta: float):
     buffer = getattr(particle.net, "generator_params", None)
     if buffer is None:
         buffer = particle.net.output_layer.bias
-    buffer.copy_(particle.generator.generator.shift_log_norm(buffer, delta))
+    buffer.copy_(particle.generator.mixture.shift_log_norm(buffer, delta))
 
 
 @torch.no_grad()
@@ -50,6 +50,6 @@ def warm_start_eta(particle, condition0):
         _shift_eta_scale(particle, math.log(num / den))
 
 
-def sigmoid_pretrain_closure(particles, condition0, batchsize, condition_prior):
-    """pretrain_closure regressing onto BEST's non-thermal f0, not the equilibrium occupancy."""
-    return pretrain_closure(particles, condition0, batchsize, condition_prior, _sigmoid_target)
+def sigmoid_pretrain_batches(particles, condition0, batchsize, condition_prior):
+    """pretrain_batches regressing onto BEST's non-thermal f0, not the equilibrium occupancy."""
+    return pretrain_batches(particles, condition0, batchsize, condition_prior, _sigmoid_target)

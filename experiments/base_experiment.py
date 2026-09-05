@@ -11,20 +11,18 @@ from hydra.utils import instantiate
 from omegaconf import OmegaConf, errors, open_dict
 from tqdm.auto import tqdm
 
-import beans.logger as logger_module
 from beans.bath import Bath
 from beans.conditioning import ConditionPrior
 from beans.distributed import broadcast_module_
-from beans.logger import FORMATTER, LOGGER, MEMORY_HANDLER, RankFilter, rank_formatter
+from beans.logger import LOGGER, MEMORY_HANDLER, formatter, warnings_only
 from beans.natgrad import (
     AssembledSVDSolver,
     GradientSolver,
     GramEighSolver,
     NaiveEighSolver,
     NaturalGradientOptimizer,
-    TruncatedSVDSolver,
 )
-from experiments.provenance import git_sha, source_files, source_hash
+from experiments.provenance import env_stamp, git_sha, source_files, source_hash
 
 # True to debug autograd issues (slow)
 torch.autograd.set_detect_anomaly(False)
@@ -68,9 +66,11 @@ class BaseExperiment:
         try:
             run_name = self._init()
             git_hash = git_sha()
+            env = env_stamp()
             LOGGER.info(
                 f"### Starting experiment {self.cfg.exp_name}/{run_name} (git_hash={git_hash}, "
-                f"source={source_hash()}, jobid={self.cfg.jobid}) ###"
+                f"source={source_hash()}, madspace={env['madspace']}, cores={env['cores']}, "
+                f"cpus={env['cpus']}, jobid={self.cfg.jobid}) ###"
             )
             self.full_run()
         except errors.ConfigAttributeError:
@@ -81,10 +81,10 @@ class BaseExperiment:
             raise
         finally:
             # flush buffered logger messages if init never got far enough to install a handler
-            if not logger_module.LOGGING_INITIALIZED:
+            if MEMORY_HANDLER in LOGGER.handlers:
                 stream_handler = logging.StreamHandler()
                 stream_handler.setLevel(logging.DEBUG)
-                stream_handler.setFormatter(FORMATTER)
+                stream_handler.setFormatter(formatter())
                 MEMORY_HANDLER.setTarget(stream_handler)
                 MEMORY_HANDLER.close()
 
@@ -228,7 +228,8 @@ class BaseExperiment:
             if "main" not in name:
                 logging.getLogger(name).setLevel(logging.WARNING)
 
-        if logger_module.LOGGING_INITIALIZED:
+        # a second run in the same process keeps logging into the first run's file
+        if MEMORY_HANDLER not in LOGGER.handlers:
             LOGGER.info("Logger already initialized")
             return
 
@@ -236,14 +237,15 @@ class BaseExperiment:
             file_handler = logging.FileHandler(
                 Path(self.cfg.run_dir) / f"out_{self.cfg.run_idx}.log"
             )
-            file_handler.setFormatter(FORMATTER)
+            file_handler.setFormatter(formatter())
             file_handler.setLevel(logging.DEBUG)
             LOGGER.addHandler(file_handler)
 
         stream_handler = logging.StreamHandler()
         stream_handler.setLevel(LOGGER.level)
-        stream_handler.setFormatter(FORMATTER if self.is_master else rank_formatter(self.rank))
-        stream_handler.addFilter(RankFilter(self.is_master))  # the log file keeps every level
+        stream_handler.setFormatter(formatter(None if self.is_master else self.rank))
+        if not self.is_master:
+            stream_handler.addFilter(warnings_only)  # the log file keeps every level
         LOGGER.addHandler(stream_handler)
 
         LOGGER.propagate = False  # avoid duplicate log outputs
@@ -252,7 +254,6 @@ class BaseExperiment:
             LOGGER.handle(record)
         MEMORY_HANDLER.close()
 
-        logger_module.LOGGING_INITIALIZED = True
         LOGGER.debug("Logger initialized")
 
     def _init_backend(self):
@@ -283,7 +284,6 @@ class BaseExperiment:
         "gram": GramEighSolver,
         "assembled": AssembledSVDSolver,
         "naive": NaiveEighSolver,
-        "truncated": TruncatedSVDSolver,
         "gradient": GradientSolver,  # plain (unregularized) gradient direction, conditioning probe
     }
 
@@ -317,28 +317,19 @@ class BaseExperiment:
         elif mode == "natgrad":
             natgrad_cfg = self.cfg.training.natgrad
             solver_cfg = natgrad_cfg.solver
-            solver_kwargs = dict(diag_shift=solver_cfg.diag_shift)
-            if solver_cfg.name == "truncated":  # rank cap + its own sigma-space cut, not rcond
-                solver_kwargs.update(
-                    rtol=solver_cfg.rtol,
-                    k=solver_cfg.k,
-                    power_iterations=solver_cfg.power_iterations,
-                )
-            else:
-                solver_kwargs["rcond"] = solver_cfg.rcond
             if solver_cfg.name not in self._SOLVER_CLASSES:
                 raise ValueError(
                     f"training.natgrad.solver.name {solver_cfg.name!r} not implemented; expected "
                     f"one of {sorted(self._SOLVER_CLASSES)}"
                 )
-            solver = self._SOLVER_CLASSES[solver_cfg.name](**solver_kwargs)
+            solver = self._SOLVER_CLASSES[solver_cfg.name](
+                rcond=solver_cfg.rcond, diag_shift=solver_cfg.diag_shift
+            )
             self.optimizer = NaturalGradientOptimizer(
                 self.particles,
                 solver=solver,
                 lr=self.cfg.training.lr,
                 chunk_size=natgrad_cfg.chunk_size,
-                step_control=natgrad_cfg.step_control,
-                norm_constraint_C=natgrad_cfg.norm_constraint_C,
             )
         else:
             raise ValueError(f"training.mode {mode!r} not implemented; expected 'gd' or 'natgrad'")
@@ -526,7 +517,7 @@ class BaseExperiment:
             tel.set_aux("pretrain_val_grid_size", [len(self.val_grids[0])])
 
     def _step(self, step):
-        batch = self.make_closure()()
+        batch = self.make_batch()
         if self.cfg.training.mode == "natgrad":
             info = self.optimizer.step_batch(batch)
         else:
@@ -695,22 +686,19 @@ class BaseExperiment:
     def plot(self):
         raise NotImplementedError()
 
-    def make_closure(self):
-        """Zero-arg closure -> per-particle list of (condition, y, target[, weights]) for optimizer.step."""
+    def make_batch(self):
+        """Per-particle list of (condition, y, target[, weights]) for the optimizer step."""
         raise NotImplementedError()
 
     # pretraining.pdf page order: descent health, step length, solver conditioning, niche last.
     # Any key not listed falls through to the end.
     _METRIC_ORDER = (
         "step_scale",
-        "metric_norm_sq",
         "sigma_max",
         "sigma_min",
         "rank",
         "n_truncated",
         "dof",
-        "cap_scale",
-        "cap_active",
     )
 
     # experiment-specific metric curves beyond the optimizer diagnostics (detbal's val keys)

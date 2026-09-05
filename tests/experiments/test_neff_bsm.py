@@ -10,14 +10,14 @@ import torch
 
 from beans.conditioning import ConditionPrior, LinearAxis, LogAxis
 from beans.mlp import MLP
-from beans.particle import EquilibriumParticle, boson_rho_P
+from beans.particle import EquilibriumParticle
 from experiments.neff.analytic import (
     T_EM_ASYMPTOTE,
     em_asymptote,
     em_temperature_entropy,
     make_electron,
 )
-from experiments.neff.particle import BSMEMParticle, EMParticle
+from experiments.neff.particle import BSMEMParticle, EMParticle, boson_rho_P
 from tests.experiments.conftest import DOFS_E, ME, em_kwargs
 
 # the paper's chi^2 minimum: phi at 10 MeV, A' at r = 2.01
@@ -115,7 +115,7 @@ def test_boson_rho_P_underflows_cleanly_at_large_mass():
 
 
 def test_no_bsm_species_is_bit_identical_to_emparticle():
-    """The SM path must be untouched: every neff Run A/B/C number has to survive the new class."""
+    """The SM path must be untouched: every archived neff number has to survive the new class."""
     condition0, y = torch.zeros(1, 0), torch.ones(1, 3)
     for qed in (0, 3):
         em = EMParticle(**_em_kwargs(qed))

@@ -15,7 +15,7 @@ from beans.logger import LOGGER
 from experiments.base_experiment import BaseExperiment
 from experiments.best.analytic import analytic_collision_2to2
 from experiments.best.export import write_collision_npz
-from experiments.best.initial import f0, sigmoid_pretrain_closure, warm_start_eta
+from experiments.best.initial import f0, sigmoid_pretrain_batches, warm_start_eta
 from experiments.best.plots import PROC_LABELS, eval_plotter, snapshot_times, train_plotter
 from experiments.eval_utils import (
     collision_breakdown_features,
@@ -83,8 +83,8 @@ class BestThermalizationExperiment(MarchingExperiment):
             return [g] * condition.shape[0]
         return [g * float(v) ** 0.5 for v in self.condition_prior.value("coupling", condition)]
 
-    def make_closure(self):
-        return sigmoid_pretrain_closure(
+    def make_batch(self):
+        return sigmoid_pretrain_batches(
             self.particles, self.condition0, self.cfg.training.batchsize, self.condition_prior
         )
 
@@ -277,6 +277,7 @@ class BestThermalizationExperiment(MarchingExperiment):
             collision_breakdown_features(
                 feats,
                 bd,
+                self.bath.get_hubble().mean().item(),
                 per_process=per if len(per) > 1 else None,
                 labels=process_labels(self.bath, by_repr=PROC_LABELS),
             )

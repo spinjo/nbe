@@ -79,7 +79,7 @@ class FlavourSector:
         cols = [None] * mx.N_COMPONENTS
         for k, p in zip(mx.DIAG_COMPONENTS, self.diag, strict=True):
             cols[k] = p.get_f(y)
-        y2 = y.clamp(min=self.particles[0].y_min).unsqueeze(-1) ** 2
+        y2 = y.clamp(min=self.particles[0].eps).unsqueeze(-1) ** 2
         off = signed_components_g(self.offdiag, y) / y2
         for j, k in enumerate(mx.OFFDIAG_COMPONENTS):
             cols[k] = off[..., j]
@@ -91,7 +91,7 @@ class FlavourSector:
 
     def g(self, y: torch.Tensor):
         """(..., 9) the marched g = y^2 f, the stepper's fitted units."""
-        return self.occupancies(y) * y.clamp(min=self.particles[0].y_min).unsqueeze(-1) ** 2
+        return self.occupancies(y) * y.clamp(min=self.particles[0].eps).unsqueeze(-1) ** 2
 
     def psd_violation(self, y: torch.Tensor):
         """max over y of (|F_ab| / sqrt(R_aa R_bb) - 1)+ : a SOFT physics sanity check.
