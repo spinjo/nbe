@@ -1,5 +1,5 @@
-"""Doubles and helpers for the natgrad tests: a toy per-sample particle, a dense operator stand-in,
-and the torch.func plumbing the optimizer wraps."""
+"""Doubles and helpers for the natgrad tests: a toy per-sample particle and the torch.func
+plumbing the optimizer wraps."""
 
 import torch
 import torch.func
@@ -28,13 +28,6 @@ class ToyParticle(nn.Module):
 
     def density(self, condition, y):
         return torch.func.vmap(self)(condition, y)
-
-
-class DenseOp:
-    """Operator double holding a fixed dense J."""
-
-    def __init__(self, J):
-        self.J = J
 
 
 def named_theta(particle):

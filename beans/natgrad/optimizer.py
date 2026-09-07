@@ -8,11 +8,8 @@ from .solvers import NaiveEighSolver
 
 
 class NaturalGradientOptimizer(torch.optim.Optimizer):
-    """Natural-gradient (Gauss-Newton) optimizer differentiating directly through the particles.
-
-    Each particle exposes a pure per-sample forward(condition_s, y_s, *consts_s) plus
-    natgrad_constants(condition); theta is its requires_grad named_parameters().
-    """
+    """Gauss-Newton optimizer over each particle's requires_grad named_parameters, differentiating
+    its pure forward(condition_s, y_s, *natgrad_constants(condition))."""
 
     DIAGNOSTIC_KEYS = ("sigma_min", "rank", "n_truncated", "sigma_max", "dof")
     _BACKTRACKS = 30
@@ -32,14 +29,6 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
     def lr(self):
         return self.param_groups[0]["lr"]
 
-    def unflatten(self, i, vec):
-        out, off = {}, 0
-        for name, param in self._params[i].items():
-            ne = param.numel()
-            out[name] = vec[off : off + ne].reshape(param.shape)
-            off += ne
-        return out
-
     @torch.no_grad()
     def snapshot(self, i):
         return {n: p.detach().clone() for n, p in self._params[i].items()}
@@ -52,11 +41,16 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
     @torch.no_grad()
     def add_flat(self, i, delta_flat, alpha=1.0):
         """theta += alpha*delta in place; alpha is a plain scale, not lr."""
-        for name, upd in self.unflatten(i, delta_flat).items():
-            self._params[i][name].add_(upd, alpha=alpha)
+        off = 0
+        for param in self._params[i].values():
+            ne = param.numel()
+            param.add_(delta_flat[off : off + ne].reshape(param.shape), alpha=alpha)
+            off += ne
 
     @staticmethod
-    def _half_weighted_sq(r, weights):
+    def _loss(values, target, weight_fn):
+        r = values - target
+        weights = weight_fn(values)
         wr = r if weights is None else weights * r
         return 0.5 * (wr * r).sum()
 
@@ -69,10 +63,10 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
 
         return PerSampleJacobian(fn, self._params[i], args, self.chunk_size)
 
-    def _factorize(self, i, op, rhs, weights):
-        """Factorize into the shared solver, replacing its cache, at this particle's own damping
-        when it declares one; the configured damping is restored for the next particle."""
-        self.solver.factorize(op, rhs, weights=weights)
+    def _factorize(self, i, J, rhs, weights):
+        """Factorize into the shared solver at this particle's own damping, restoring the
+        configured damping for the next particle."""
+        self.solver.factorize(J, rhs, weights=weights)
         shift = self._particles[i].solver_diag_shift
         configured = self.solver.diag_shift
         if shift is not None and shift != configured:
@@ -81,50 +75,37 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         return self.solver
 
     @torch.no_grad()
-    def _direction(self, i, op, r, weights, channel=None):
-        """Flat Gauss-Newton direction, free of the moments `channel` binds against this
-        factorization."""
-        self._factorize(i, op, r, weights)
-        delta_flat = self.solver.apply_pinv(self.solver.rhs)
-        if channel is not None:
-            delta_flat = channel.bind(self.solver).neutralize(delta_flat)
-        return delta_flat
+    def _direction(self, i, op, r, weights, channel):
+        """Flat Gauss-Newton direction, with any moments channel binds projected out."""
+        solver = self._factorize(i, op.J, r, weights)
+        delta_flat = solver.apply_pinv(solver.rhs)
+        return delta_flat if channel is None else channel.bind(solver).neutralize(delta_flat)
 
     @torch.no_grad()
     def relinearize(self, i, condition, y, weights):
-        """Factorize a fresh Jacobian at the live theta and return the solver; its cache is shared,
-        so bind what you need before the next call. `weights` sets the rhs dtype and shape."""
-        return self._factorize(
-            i, self._build_op(i, condition, y), torch.zeros_like(weights), weights
-        )
+        """Factorize a fresh Jacobian at the live theta; the solver cache is shared, so bind what
+        you need before the next call."""
+        J = self._build_op(i, condition, y).J
+        return self._factorize(i, J, torch.zeros_like(weights), weights)
 
     @torch.no_grad()
     def step_batch(self, batch, apply=True):
-        """One line-searched step over all particles, keyed "loss", "step_scale", DIAGNOSTIC_KEYS.
-
-        batch: one per-particle (condition, y, target, weights[, channel, w_fn]) in self._particles
-        order. apply=False reports diagnostics without moving theta (step_scale is None) but still
-        binds each item's PinChannel, which Pins.solve then reuses."""
+        """One line-searched step per particle over items (condition, y, target, weights[, channel,
+        w_fn]); apply=False reports diagnostics and binds each channel without moving theta."""
         if len(batch) != len(self._particles):
-            raise ValueError(
-                f"step_batch got {len(batch)} items for {len(self._particles)} particles"
-            )
-        info = {k: [] for k in ("loss", "step_scale", *self.DIAGNOSTIC_KEYS)}
+            raise ValueError(f"step_batch got {len(batch)} items, {len(self._particles)} particles")
+        info = {k: [] for k in ("step_scale", *self.DIAGNOSTIC_KEYS)}
         losses = []  # kept on device; one fetch for every species at the end
         for i, item in enumerate(batch):
             condition, y, target, weights, channel, w_fn = (*item, None, None)[:6]
             weight_fn = w_fn or (lambda _values, w=weights: w)
             op = self._build_op(i, condition, y)
-            p_hat = op.values
-            r = p_hat - target
-            pre = self._half_weighted_sq(r, weight_fn(p_hat))
-            delta_flat = self._direction(i, op, r, weights, channel)
-            if not apply:
-                step_scale = None
-            elif not torch.isfinite(delta_flat).all():
-                step_scale = 0.0  # add_(nan, alpha=0) is nan, not a no-op: never write it
-            else:
-                step_scale = self._line_search(i, op, target, weight_fn, delta_flat, pre)
+            values = op.values
+            pre = self._loss(values, target, weight_fn)
+            delta_flat = self._direction(i, op, values - target, weights, channel)
+            step_scale = (
+                self._line_search(i, op, target, weight_fn, delta_flat, pre) if apply else None
+            )
             losses.append(pre)
             info["step_scale"].append(step_scale)
             for k in self.DIAGNOSTIC_KEYS:
@@ -136,14 +117,15 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
     @torch.no_grad()
     def _line_search(self, i, op, target, weight_fn, delta_flat, pre):
         """Halve the step from lr until the weighted loss does not increase; return that scale, or
-        0.0 with theta restored."""
+        0.0 leaving theta where it started."""
+        if not torch.isfinite(delta_flat).all():
+            return 0.0  # add_ writes nan even at alpha=0: never let one reach theta
         snap = self.snapshot(i)
         scale = self.lr
         for _ in range(self._BACKTRACKS):
             self.restore(i, snap)
             self.add_flat(i, delta_flat, alpha=scale)
-            values = op.evaluate()
-            post = self._half_weighted_sq(values - target, weight_fn(values))
+            post = self._loss(op.evaluate(), target, weight_fn)
             if bool(torch.isfinite(post) & (post <= pre)):  # one fused host read per backtrack
                 return scale
             scale *= 0.5

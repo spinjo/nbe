@@ -186,8 +186,8 @@ def test_flow_layout_drops_exactly_one_gauge_azimuth():
         proc = CollisionTerm(idxs_in=idxs_in, idxs_out=idxs_out, particles=[direct_particle()])
         lay = FlowLayout.of(proc)
         assert dim == lay.dim
-        assert lay.dphi[0] is None and all(c is not None for c in lay.dphi[1:])
-        used = [*lay.y, *lay.costheta, *(c for c in lay.dphi if c is not None)]
+        assert lay.legs[0][2] is None and all(leg[2] is not None for leg in lay.legs[1:])
+        used = [col for leg in lay.legs for col in leg if col is not None]
         used += list(range(lay.randoms.start, lay.randoms.stop))
         assert sorted(used) == list(range(dim))  # a partition: no column reused or skipped
 

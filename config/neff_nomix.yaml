@@ -1,9 +1,13 @@
 # Fixed-background N_eff, step 3: + neutrino, processes=all, nu->EM coupling on (PDF eq. 242),
 # neutrino mixing not modelled. The SM physics baseline of the family -- neff_atao, neff_iia and
 # both precision configs compose it.
-# Expected N_eff = 3.04341 (Bennett 2012.02726 no-osc) at the inherited qed_order=3, or
-# 3.0341 +- 2e-4 with model.background.qed_order=0 for the no-QED column.
+# Expected N_eff = 3.043455 (= Bennett 2012.02726's no-osc 3.04341 at the archived qed_order=3,
+# plus the +4.5e-5 of the O(e^4) term this file now inherits -- set model.background.qed_order=3 to
+# reproduce an archived number), or 3.0341 +- 2e-4 at qed_order=0 for the no-QED column.
 #   venv/bin/python run.py --config-name=neff_nomix
+#
+# THIS FILE IS THE PHYSICS LEG, on the debug stepping below. Compose a rung for a number:
+# `neff_fast_nomix` (+ neff_screening) or `neff_precision_nomix` (+ neff_converged).
 defaults:
  - neff
  - _self_
@@ -17,8 +21,12 @@ model:
 
 evolution:
  logx_min: -4.605          # x0 = 1e-2 (T ~ 51 MeV): before the |C/H|=1 crossing, so the full e+-
-                           # entropy transfer is captured. Starting a decade deeper is worth
-                           # +1.2e-5 +- 1.0e-5 in N_eff (Bennett 2012.02726 Fig. 4: < 2e-5)
+                           # entropy transfer is captured. THE COST OF THIS CHOICE IS UNRESOLVED
+                           # AND IS ~1.3e-5, i.e. th12-sized: the repo has measured x0 1e-2 vs 1e-3
+                           # TWICE, with OPPOSITE SIGNS -- scan41 (matched pair, only this key
+                           # differs) reads deeper = +12.3 +- 5.3e-6, hscan1 (legacy config) reads
+                           # deeper = -14.0 +- 8.1e-6. Do not quote either. nbe5's xin_m56 /
+                           # xin_m69_s0/s1 settle it at 5-7 sigma; NEFF_BUDGET.md 2.8, 3.13 (D)
  logx_max: 5.0             # x ~ 148; T_EM/T0 asymptotic by logx ~ 4.4
  dlogx_max: 1.5            # ceiling; shrinks toward dlogx_min in the stiff start + annihilation
  error_norm:

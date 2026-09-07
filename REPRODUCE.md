@@ -124,7 +124,9 @@ under study, and both carry the seed ensemble into the npz, which is where the f
 from.
 
 A reduced-budget no-mixing march reproduces page 1's shape in ~8 min on a laptop GPU. It is a check
-rather than the shipped file, since it has neither the mixing sector nor the QED order:
+rather than the shipped file, since it has neither the mixing sector nor the MC budget (it does
+carry the QED EoS: `neff_nomix` inherits the family's qed_order=4 since 2026-09-07, so this run
+sits ~4.5e-5 above an archived one and `model.background.qed_order=3` recovers that):
 
 ```bash
 python run.py --config-name=neff_nomix seed=0 exp_name=neff_check run_name=shape \

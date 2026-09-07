@@ -5,7 +5,7 @@ from hydra import compose, initialize_config_dir
 from hydra.core.global_hydra import GlobalHydra
 from hydra.errors import ConfigCompositionException
 from hydra.utils import instantiate
-from omegaconf import open_dict
+from omegaconf import OmegaConf, open_dict
 
 from beans.mlp import MLP
 
@@ -86,6 +86,10 @@ def test_march_npz_dir_off_by_default_in_every_neff_config():
         "neff_emonly",
         "neff_atao",
         "neff_atao_fd",
+        "neff_fast",
+        "neff_fast_nomix",
+        "neff_precision",
+        "neff_precision_nomix",
         "neff_iia",
         "neff_iia_emonly",
         "neff_iia_rho",
@@ -326,16 +330,54 @@ def test_electron_particle_solver_diag_shift_reaches_both_targets(shift):
 
 
 def test_qed_order_is_pinned_where_the_budget_says():
-    """The family default stays at O(e^3), which every archived campaign ran; only the two
-    precision configs carry O(e^4), and they carry it together so the mixing imprint stays a
-    same-EoS difference. neff_uncoupled's null test needs the ideal EM sector."""
+    """O(e^4) is the family default since 2026-09-07: it is +4.5e-5 and FREE (qed.py's _high_order
+    is analytic in moments the lower orders already computed), so no leg may run different EM
+    physics from the quoted number. Two configs pin their own order and say why in the file:
+    neff_uncoupled 0 (its "exactly 3" null test needs the ideal EM sector) and neff_iia 3 (the
+    paper's order, and the one every archived BSM arm ran)."""
     for name, order in (
-        ("neff", 3),
-        ("neff_nomix", 3),
-        ("neff_atao", 3),
-        ("neff_iia", 3),
+        ("neff", 4),
+        ("neff_nomix", 4),
+        ("neff_atao", 4),
+        ("neff_fast", 4),
+        ("neff_fast_nomix", 4),
         ("neff_precision", 4),
         ("neff_precision_nomix", 4),
+        ("neff_iia", 3),
         ("neff_uncoupled", 0),
     ):
         assert _compose(name).model.background.qed_order == order, name
+
+
+def test_the_neff_family_is_a_leg_times_a_stepping_rung():
+    """The four runnable neff configs are exactly (physics leg) + (stepping rung) and carry nothing
+    of their own: a knob that creeps into one of them silently unmatches the pair it is differenced
+    against. Composing the leg with the rung by hand must reproduce each one key for key."""
+    for name, leg, rung in (
+        ("neff_precision", "neff_atao", "neff_converged"),
+        ("neff_precision_nomix", "neff_nomix", "neff_converged"),
+        ("neff_fast", "neff_atao", "neff_screening"),
+        ("neff_fast_nomix", "neff_nomix", "neff_screening"),
+    ):
+        built = OmegaConf.merge(_compose(leg), OmegaConf.load(f"config/{rung}.yaml"))
+        built.exp_name = name
+        assert OmegaConf.to_container(built, resolve=True) == OmegaConf.to_container(
+            _compose(name), resolve=True
+        ), name
+
+    # the two rungs differ in the accuracy dials and NOTHING else -- same physics, solved harder
+    fast, prec = _compose("neff_fast"), _compose("neff_precision")
+    differing = {
+        k
+        for k in ("evolution", "training", "collision", "model", "picard", "particle0")
+        if OmegaConf.to_container(fast[k], resolve=True)
+        != OmegaConf.to_container(prec[k], resolve=True)
+    }
+    assert differing == {"evolution", "training"}, differing
+    assert fast.model.background.qed_order == prec.model.background.qed_order
+    assert fast.particle0.generator_kwargs.num_quad == prec.particle0.generator_kwargs.num_quad
+    assert fast.collision.nsamples == prec.collision.nsamples  # the per-carrier budget is matched
+    # the head cap is the largest single effect measured; the cheap rung must not loosen it
+    assert fast.evolution.dlogx_max == prec.evolution.dlogx_max == 0.025
+    assert fast.evolution.error_norm.rtol > prec.evolution.error_norm.rtol
+    assert fast.training.batchsize < prec.training.batchsize

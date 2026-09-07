@@ -14,6 +14,7 @@ from .conftest import (
     ConstParticle,
     LinearBath,
     eta_particle,
+    iterate,
     make_stepper,
     moments,
     run_pin_solve,
@@ -178,7 +179,8 @@ def test_batch_carries_the_pin_channel():
 
     def item(**over):
         s = make_stepper(p, ConstBath(const=0.0), **over)
-        return s._pin_batch(condition_s, [y], [g_t], [w], [q], [torch.ones(Ns)])[0]
+        itr = iterate(ys=[y], g_targets=[g_t], weights=[w], qs=[q], gs=[torch.ones(Ns)])
+        return s._pin_batch(condition_s, itr)[0]
 
     num = item(pins=dict(number=True, energy=False))
     assert len(num) == 6 and num[4].rows.shape[1] == 1
@@ -274,7 +276,8 @@ def test_shape_direction_is_pin_free_end_to_end():
     target = p.fit_quantity(condition_s, y).reshape(-1).detach() * 1.05
 
     w, g, q = s._gn_inputs(p, condition_s, y)
-    ch = s._pin_batch(condition_s, [y], [target], [w], [q], [g.reshape(-1)])[0][4]
+    itr = iterate(ys=[y], g_targets=[target], weights=[w], qs=[q], gs=[g.reshape(-1)])
+    ch = s._pin_batch(condition_s, itr)[0][4]
 
     op = s.optimizer._build_op(0, condition_s, y)
     r = op.values - target

@@ -10,13 +10,12 @@
 # two agree. Both legs are kept on the same stepping on purpose, so the imprint stays a matched
 # difference.
 defaults:
- - neff_nomix
- - neff_converged
- - _self_
+ - neff_nomix                     # the physics LEG: no flavour mixing
+ - neff_converged                 # the same stepping RUNG as neff_precision, so the imprint stays
+ - _self_                         # a matched difference
 
 exp_name: neff_precision_nomix
 
-model:
- background:
-  qed_order: 4                    # matched to neff_precision, so the imprint stays a same-EoS
-                                  # difference; 3.043359 above was measured at order 3
+# Nothing else. qed_order 4 comes from neff.yaml and is therefore automatically matched to
+# neff_precision -- which is what keeps the mixing imprint a same-EoS difference. The 3.043359
+# quoted above was measured at order 3, i.e. 4.5e-5 below what this file now produces.

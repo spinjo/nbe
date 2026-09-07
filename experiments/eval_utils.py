@@ -49,7 +49,7 @@ def process_labels(bath, *, by_repr=None, by_class=None):
 
 def collision_breakdown_features(feats, breakdown, hubble, *, per_process=None, labels=None):
     """Record the combined gain/loss/net rate features at Hubble rate `hubble`; `per_process`
-    (dict process_key -> CollisionBreakdown, from Bath.get_collision_breakdown(by_process=True))
+    (dict process_key -> CollisionBreakdown, the second half of Bath.get_collision_breakdown)
     additionally records per-process copies under bracketed names like "coll_over_h[2<->3]" -- the
     xdependence plotter matches them by prefix. `labels` maps process keys to display strings
     (see process_labels)."""

@@ -128,7 +128,7 @@ def test_breakdown_shapes_and_split():
     p.prepare(torch.zeros(ns, p.condition_dim))  # B = Ns
     y1, _ = p.sample(1)
 
-    bd = bath.get_collision_breakdown(y1, nsamples)
+    bd, _ = bath.get_collision_breakdown(y1, nsamples)
 
     for t in (bd.gain, bd.loss, bd.net, bd.gain_std, bd.loss_std, bd.net_std):
         assert t.shape == (ns,)
@@ -148,7 +148,7 @@ def test_breakdown_detailed_balance():
     p.prepare(torch.zeros(ns, 0))  # B = Ns
     y1, _ = p.sample(1)
 
-    bd = bath.get_collision_breakdown(y1, nsamples)
+    bd, _ = bath.get_collision_breakdown(y1, nsamples)
 
     assert (bd.gain > 0).all() and (bd.loss > 0).all()
     torch.testing.assert_close(bd.gain, bd.loss, rtol=1e-3, atol=0)  # detailed balance
@@ -159,10 +159,9 @@ class _Amp3Collision(PosLambdaCollision):
     amp = 3.0
 
 
-def test_breakdown_by_process_split_and_total_identity():
-    """by_process=True: per-process net/gain/loss means sum to the total by linearity of the mean,
-    the amp=3 process contributes more than the amp=1 one, and the total is byte-identical to the
-    by_process=False call under the same seed (same RNG stream, same reduction)."""
+def test_breakdown_per_process_split_sums_to_the_total():
+    """Per-process net/gain/loss means sum to the total by linearity of the mean, and the amp=3
+    process contributes more than the amp=1 one."""
     ns, nsamples = 6, 64
 
     p = direct_particle()
@@ -172,13 +171,9 @@ def test_breakdown_by_process_split_and_total_identity():
     y1, _ = p.sample(1)
 
     torch.manual_seed(11)
-    total_plain = bath.get_collision_breakdown(y1, nsamples)
-    torch.manual_seed(11)
-    total, per = bath.get_collision_breakdown(y1, nsamples, by_process=True)
+    total, per = bath.get_collision_breakdown(y1, nsamples)
 
     assert len(per) == 2  # identical index patterns must still yield two distinct keys
-    for t_ref, t in ((total_plain.net, total.net), (total_plain.net_std, total.net_std)):
-        torch.testing.assert_close(t_ref, t, rtol=0, atol=0)
     parts = list(per.values())
     for field in ("net", "gain", "loss"):
         summed = sum(getattr(b, field) for b in parts)
@@ -187,7 +182,7 @@ def test_breakdown_by_process_split_and_total_identity():
     assert parts[1].gain.sum() > parts[0].gain.sum()
 
 
-def test_breakdown_by_process_accumulate():
+def test_breakdown_per_process_accumulate():
     """The accumulate>1 path carries the per-process split too and keeps shapes/finiteness."""
     ns, nsamples, K = 6, 32, 4
 
@@ -197,7 +192,7 @@ def test_breakdown_by_process_accumulate():
     torch.manual_seed(5)
     y1, _ = p.sample(1)
 
-    total, per = bath.get_collision_breakdown(y1, nsamples, accumulate=K, by_process=True)
+    total, per = bath.get_collision_breakdown(y1, nsamples, accumulate=K)
     assert len(per) == 2
     for bd in (total, *per.values()):
         for t in (bd.gain, bd.loss, bd.net, bd.gain_std, bd.loss_std, bd.net_std):
@@ -316,7 +311,7 @@ def test_diagnostic_draw_stays_out_of_the_allocator():
     bath = _two_proc_bath([p], noisy=True)
 
     bath.get_collision_step_term(y1, 400, for_training=False)
-    bath.get_collision_breakdown(y1, 400, by_process=True)
+    bath.get_collision_breakdown(y1, 400)
     assert not bath._alloc_pending
 
 

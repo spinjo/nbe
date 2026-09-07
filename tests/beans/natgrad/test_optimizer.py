@@ -139,4 +139,4 @@ def test_per_particle_diag_shift_survives_a_relinearize():
     got = solver.apply_pinv(rhs)
     solver.refilter(0.0)  # what the particle asked for, applied by hand
     torch.testing.assert_close(got, solver.apply_pinv(rhs))
-    assert opt.solver.diag_shift == 0.0  # refilter wrote it; _damp_for restores, refilter does not
+    assert opt.solver.diag_shift == 0.0  # refilter wrote it; _factorize restores, refilter does not

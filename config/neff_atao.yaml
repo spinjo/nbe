@@ -5,6 +5,12 @@
 #   venv/bin/python run.py --config-name=neff_atao
 # Variants: null = sin2_th12/13/23 all 0 (H_eff diagonal, V = 1, three independent no-mixing
 # species); inverted ordering = model.mixing.inverted_ordering=true.
+#
+# THIS FILE IS THE PHYSICS LEG, on the inherited DEBUG stepping (rtol 1e-4, dlogx_max 1.5). That
+# rung is not a cheap one -- it takes huge steps and Picard cost climbs steeply with dt, so it
+# measured 222 steps at 68 s/step where the screening rung runs 600 at 17. For anything you intend
+# to read, compose a stepping rung: `neff_fast` (= this + neff_screening, ~1.6 h) or
+# `neff_precision` (= this + neff_converged, ~5.5 h, the quoted number).
 defaults:
  - neff_nomix
  - learnedparticle@particle2       # the third eigenstate; neff.yaml declares particle0/1

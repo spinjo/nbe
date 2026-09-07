@@ -12,6 +12,7 @@ from beans.bessel import bessel_z2k2, bessel_zk1
 from beans.generator import (
     GammaMixture,
     RelativeKineticEnergyGenerator,
+    align_mass_T,
     standard_gamma,
     z_from_unit,
     z_to_unit,
@@ -388,10 +389,8 @@ class LearnedParticle(AbstractParticle):
         mass_T: torch.Tensor,
         eta_equi: torch.Tensor,
     ):
-        """Pure per-sample y^2*f for natgrad: condition (condition_dim,), y/mass_T/eta_equi scalars.
-
-        theta enters only via module params, so net must be per-sample-safe (no dim-0 reductions).
-        """
+        """Pure per-sample y^2*f for natgrad, with theta only in module params: condition is
+        (condition_dim,), y/mass_T/eta_equi scalars, and net must not reduce over dim 0."""
         gen_params = self.net(condition.unsqueeze(0)).squeeze(0)
         eta_bare = self._eta_bare(eta_equi, self._eta_log_corr(gen_params))
         f_bare = self._f_bare(gen_params, mass_T, eta_bare, y)
@@ -439,13 +438,7 @@ class LearnedParticle(AbstractParticle):
         # in-place, so the optimizer's registered Parameter identity survives a mid-experiment retry
         gp = getattr(self.net, "generator_params", None)
         if gp is None:
-            reinit = getattr(self.net, "reinit", None)  # MLP head: redraw every layer
-            if reinit is None:
-                raise NotImplementedError(
-                    f"reinit needs net.generator_params or net.reinit; "
-                    f"{type(self.net).__name__} has neither"
-                )
-            reinit(sub_seed)
+            self.net.reinit(sub_seed)  # MLP head: redraw every layer
             return
         gen = None
         if sub_seed is not None:  # a dedicated generator, so the run's global stream is untouched
@@ -619,7 +612,7 @@ class LearnedParticle(AbstractParticle):
 
         def draw(n):
             z = self.generator.mixture._sample(lw, conc, rate, n)
-            return self.generator._y_from_kin_T(z, self.generator._align_mass_T(s.mass_T, z.ndim))
+            return self.generator._y_from_kin_T(z, align_mass_T(s.mass_T, z.ndim))
 
         samples = self._pauli_draw(nsamples, draw)
         return samples, self.outer_log_prob(samples)
@@ -641,15 +634,14 @@ class LearnedParticle(AbstractParticle):
             gen_params, mass_T, eta_bare = gen_params[:1], mass_T[:1], eta_bare[:1]
         temperature = mass_T.new_full(mass_T.shape, float(self.temperature))
         log_weights, conc, rate = self._law_mixture(gen_params, mass_T, self.g_power)
-        if self.is_boson:
-            return StratifiedLaw(
-                log_weights, conc, rate, temperature, mass_T, y_min=self.eps, n_rows=n_rows
-            )
 
-        def weight_fn(z):
-            y = self.generator._y_from_kin_T(z, self.generator._align_mass_T(mass_T, z.ndim))
-            f_bare = self._f_bare(gen_params, mass_T, _pad_like(eta_bare, y), y)
-            return 1.0 / (1.0 + f_bare)
+        weight_fn = None
+        if not self.is_boson:
+
+            def weight_fn(z):
+                y = self.generator._y_from_kin_T(z, align_mass_T(mass_T, z.ndim))
+                f_bare = self._f_bare(gen_params, mass_T, _pad_like(eta_bare, y), y)
+                return 1.0 / (1.0 + f_bare)
 
         return StratifiedLaw(
             log_weights,
@@ -696,10 +688,8 @@ class LearnedParticle(AbstractParticle):
 
 
 def boson_moments(temperature, chemical_potential, mass, dofs, k):
-    """(eta, number, energy, pressure) densities of an ideal boson gas from the Bessel k-series.
-
-    k is a (K,) index buffer; the inputs broadcast to any batch shape, the k axis is appended and
-    summed out. The series carries exp(k*(mu-m)/T), so it converges only for mu < mass."""
+    """(eta, number, energy, pressure) densities of an ideal boson gas, summed over the (K,) index
+    buffer k; the summand carries exp(k*(mu-m)/T), so the series converges only for mu < mass."""
     T, mu, m = temperature.unsqueeze(-1), chemical_potential.unsqueeze(-1), mass.unsqueeze(-1)
     arg = k * (m / T)
     common = dofs * torch.exp(k * (mu / T)) / (2 * math.pi**2)
@@ -801,9 +791,8 @@ class EquilibriumParticle(AbstractParticle):
 
     @staticmethod
     def _energy_tilt_terms(mass: torch.Tensor, Tk: torch.Tensor, sigma: torch.Tensor, power: int):
-        """Exact E^power tilt of the Gamma(2,1)/Gamma(3/2,1) zeta-envelope mixture at
-        E = mass+Tk*zeta, binomially expanded into 2*(power+1) Gamma components. comp_w stacks the
-        unnormalized per-component proposals; their sum is the exact E[E^power]_env normalizer."""
+        """Exact E^power tilt of the Gamma(2,1)/Gamma(3/2,1) zeta-envelope at E = mass+Tk*zeta,
+        binomially expanded into 2*(power+1) components; the weights sum to E[E^power]_env."""
         terms_w, terms_c = [], []
         for pi_b, c_b in ((1 - sigma, 2.0), (sigma, 1.5)):
             rising = 1.0
@@ -836,20 +825,17 @@ class EquilibriumParticle(AbstractParticle):
         # costs one host sync, so only the moment path (where the node count branches) calls it
         return bool((mu_T - mass_T).max() > self._DEGENERATE_DEG)
 
-    def _eta_eq_at_mass(self, mass: torch.Tensor):
-        # eta_density of the equilibrium at a trial effective mass (T, mu fixed)
-        m = mass.unsqueeze(-1)
+    def _solve_thermal_mass(self):
+        # self-consistent m^2 = m_vac^2 + Pi(eta_eq(m)) by damped fixed-point on the exact eta_eq(m)
+        omega, tol = 0.5, 1e-12
         temperature = self.get_temperature().unsqueeze(-1)
         chem_pot = self.get_chemical_potential().unsqueeze(-1)
-        return self._get_equi_moments(temperature=temperature, chemical_potential=chem_pot, mass=m)[
-            0
-        ]
-
-    def _solve_thermal_mass(self, max_iters: int = 50, omega: float = 0.5, tol: float = 1e-12):
-        # self-consistent m^2 = m_vac^2 + Pi(eta_eq(m)) by damped fixed-point on the exact eta_eq(m)
         mass = self.get_mass(neglect_thermal=True)
-        for _ in range(max_iters):
-            self.eta_density = self._eta_eq_at_mass(mass)  # scratch eta read by _self_energy_func
+        for _ in range(50):
+            # eta_eq at the trial mass, scratch state read back by _self_energy_func
+            self.eta_density = self._get_equi_moments(
+                temperature=temperature, chemical_potential=chem_pot, mass=mass.unsqueeze(-1)
+            )[0]
             update = (1 - omega) * mass + omega * self.get_mass()
             converged = (update - mass).abs().max() <= tol * mass.abs().clamp(min=tol).max()
             mass = update
@@ -893,13 +879,10 @@ class EquilibriumParticle(AbstractParticle):
         temperature = self.get_temperature().unsqueeze(-1)
         chem_pot = self.get_chemical_potential().unsqueeze(-1)
 
-        eta_density, number_density, energy_density, pressure_density = self._get_equi_moments(
+        moments = self._get_equi_moments(
             temperature=temperature, chemical_potential=chem_pot, mass=mass
         )
-        self.eta_density = eta_density
-        self.number_density = number_density
-        self.energy_density = energy_density
-        self.pressure_density = pressure_density
+        self.eta_density, self.number_density, self.energy_density, self.pressure_density = moments
 
         if self.is_boson:
             mu_T = chem_pot / temperature
@@ -990,10 +973,8 @@ class EquilibriumParticle(AbstractParticle):
         return self.pressure_density
 
     def _law(self, power: int, collapse: bool) -> StratifiedLaw:
-        """The E^power-tilted equilibrium law in z = kin/T: a per-k Gamma envelope mixture times
-        the acceptance A(z) and the fermion Pauli block (a massless boson has A==1, so no weight
-        function). collapse slices provably identical rows to one table; the draw needs one row
-        per batch row, so it passes False."""
+        """The E^power-tilted equilibrium law in z = kin/T: a per-k Gamma envelope mixture weighted
+        by A(z) and the fermion Pauli block; collapse folds identical rows into one table."""
         mass = self.mass.unsqueeze(-1)
         temperature = self.get_temperature().unsqueeze(-1)
         mass_T = mass / temperature

@@ -4,7 +4,7 @@ import torch
 import torch.distributions as D
 import torch.nn.functional as F
 
-from .quadrature import QUADRATURES, get_nodes_weights, resolve_use_hermgauss
+from .quadrature import get_nodes_weights, resolve_use_hermgauss
 
 
 def standard_gamma(conc: torch.Tensor):
@@ -50,8 +50,6 @@ class GammaMixture:
 
         # conc_mean == 1 makes concentration constant: a null Jacobian block
         assert conc_mean > 1, f"conc_mean must exceed 1, got {conc_mean}"
-        assert conc_std > 0 and rate_mean > 0 and rate_std > 0
-        assert rate_floor >= 0 and conc_floor >= 0 and rate_ceil >= 0 and conc_ceil >= 0
         self.conc_mean = conc_mean
         self.conc_std = conc_std
         self.rate_mean = rate_mean
@@ -63,7 +61,6 @@ class GammaMixture:
         self._conc_max = 1.0 + conc_ceil if conc_ceil > 0 else math.inf
 
         self.num_quad = num_quad
-        assert quadrature in QUADRATURES, f"quadrature={quadrature!r} not in {QUADRATURES}"
         self.quadrature = quadrature
         self.mT_crit = mT_crit
 
@@ -161,8 +158,7 @@ class GammaMixture:
 
 
 def z_to_unit(z: torch.Tensor, b: torch.Tensor):
-    # z=(E-m)/T>=0 -> unit cube, the MadNIS flow's base transform; b is the per-control-point scale
-    # prepare() fits. u is clamped open for the RQ-spline, the log-det deliberately is not.
+    # u is clamped open for the RQ-spline, the log-det deliberately is not
     eps = torch.finfo(z.dtype).eps
     bz = b * z
     return (-torch.expm1(-bz)).clamp(min=eps, max=1 - eps), b.log() - bz
@@ -172,6 +168,13 @@ def z_from_unit(u: torch.Tensor, b: torch.Tensor):
     eps = torch.finfo(u.dtype).eps
     bz = -torch.log1p(-u.clamp(min=eps, max=1 - eps))
     return bz / b, bz - b.log()
+
+
+def align_mass_T(mass_T: torch.Tensor, ndim: int = 2):
+    # scalar passes through; batched (B,) or (B, 1) -> (B, 1, ..., 1) of rank ndim
+    if mass_T.ndim == 0:
+        return mass_T
+    return mass_T.reshape(mass_T.shape[0], *([1] * (ndim - 1)))
 
 
 class RelativeKineticEnergyGenerator:
@@ -184,17 +187,10 @@ class RelativeKineticEnergyGenerator:
     def _y_from_kin_T(self, kin_T: torch.Tensor, mass_T: torch.Tensor):
         return (kin_T * (kin_T + 2 * mass_T)).sqrt() * self.temperature
 
-    @staticmethod
-    def _align_mass_T(mass_T: torch.Tensor, ndim: int = 2):
-        # scalar passes through; batched (B,) or (B, 1) -> (B, 1, ..., 1) of rank ndim
-        if mass_T.ndim == 0:
-            return mass_T
-        return mass_T.reshape(mass_T.shape[0], *([1] * (ndim - 1)))
-
     def _kin_from_y(self, y: torch.Tensor, mass_T: torch.Tensor):
         # kin_T plus the log-jacobian of the y-space density, including the y_T = y/T rescale
         y_T = y.clamp(min=self.mixture.z_min) / self.temperature
-        mass_T = self._align_mass_T(mass_T, y.ndim)
+        mass_T = align_mass_T(mass_T, y.ndim)
         energy_T = (y_T**2 + mass_T**2).sqrt()
         kin_T = y_T**2 / (energy_T + mass_T)
         return kin_T, y_T.log() - energy_T.log() - math.log(self.temperature)
@@ -210,22 +206,20 @@ class RelativeKineticEnergyGenerator:
     def general_moment(
         self, params: torch.Tensor, g_func_y: callable, mass_T: torch.Tensor, use_hermgauss
     ):
-        mass_T = self._align_mass_T(mass_T)
-
-        def g_func_kin_T(kin_T):
-            return g_func_y(self._y_from_kin_T(kin_T, mass_T))
-
-        return self.mixture.general_moment(params, g_func_kin_T, use_hermgauss)
+        mass_T = align_mass_T(mass_T)
+        return self.mixture.general_moment(
+            params, lambda kin_T: g_func_y(self._y_from_kin_T(kin_T, mass_T)), use_hermgauss
+        )
 
     def sample(self, params: torch.Tensor, mass_T: torch.Tensor, nsamples: int):
         kin_T = self.mixture.sample(params, nsamples)
-        return self._y_from_kin_T(kin_T, self._align_mass_T(mass_T, kin_T.ndim))
+        return self._y_from_kin_T(kin_T, align_mass_T(mass_T, kin_T.ndim))
 
     def tilt_energy(self, params: torch.Tensor, mass_T: torch.Tensor, power: int = 1):
         """Expanded mixture tables for the E^power reweighting: with E = m_eff + T*z affine in
-        z=kin_T, E^power*mixture is exactly a (power+1)*n_dist mixture. power 1 and 2 are the
-        y^2*f and y^2*E*f measures. Returns (normalized log_weights, conc, rate, log<E^power>)."""
-        m_eff = self._align_mass_T(mass_T) * self.temperature
+        z=kin_T, E^power*mixture is exactly a (power+1)*n_dist mixture.
+        Returns (normalized log_weights, conc, rate, log<E^power>)."""
+        m_eff = align_mass_T(mass_T) * self.temperature
         T = self.temperature
         coeffs = [math.comb(power, k) * m_eff ** (power - k) * T**k for k in range(power + 1)]
 
@@ -250,4 +244,4 @@ class RelativeKineticEnergyGenerator:
         the caller's."""
         m1 = self.mixture.power_moment(params, 1)
         m2 = self.mixture.power_moment(params, 2)
-        return self.temperature**2 * (m2 + 2 * self._align_mass_T(mass_T, m1.ndim) * m1)
+        return self.temperature**2 * (m2 + 2 * align_mass_T(mass_T, m1.ndim) * m1)

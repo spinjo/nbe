@@ -271,7 +271,7 @@ class BestThermalizationExperiment(MarchingExperiment):
             # re-prepare at B=Ns for the collision (phi4 pattern); y sampled from the particle
             particle.prepare(self.condition0.expand(Ns, -1))
             y_s = broadcast_(particle.sample(1)[0].reshape(-1).detach())  # shared across ranks
-            bd, per = self.bath.get_collision_breakdown(y_s, nsamples, ip=0, by_process=True)
+            bd, per = self.bath.get_collision_breakdown(y_s, nsamples, ip=0)
             for k, v in point.items():
                 record_feature(feats, k, v)
             collision_breakdown_features(
@@ -340,7 +340,7 @@ class BestThermalizationExperiment(MarchingExperiment):
                     f"Collision budget {requested} is not a multiple of the {per_chunk}-sample "
                     f"chunk; drawing (and reporting) {drawn}"
                 )
-            bd = self.bath.get_collision_breakdown(y, per_chunk, ip=0, accumulate=accumulate)
+            bd, _ = self.bath.get_collision_breakdown(y, per_chunk, ip=0, accumulate=accumulate)
             # keyed by the REQUESTED budget: two entries can round up to the same drawn count, and
             # keying by that would silently drop one curve's MC work and one npz
             out[requested] = {

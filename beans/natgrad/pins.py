@@ -15,8 +15,8 @@ from .solvers import filtered_inverse, robust_eigh
 
 @dataclass
 class PinDiag:
-    """One species' pin motion over one Picard iteration, as fractions of the same-batch pre-GN IS
-    baseline: solve_mot = post-GN - pre-GN, pin = post-pin - post-GN."""
+    """One species' pin motion over one Picard iteration, as fractions of the pre-GN IS baseline:
+    solve_mot = post-GN - pre-GN, pin = post-pin - post-GN."""
 
     solve_mot_n: float = 0.0
     solve_mot_E: float = 0.0
@@ -39,7 +39,6 @@ class PinTargets:
 
 
 def _fraction(delta, base, eps):
-    """delta relative to base, or 0.0 when base is too small to divide by."""
     return delta / base if abs(base) > eps else 0.0
 
 
@@ -53,21 +52,18 @@ class PinChannel:
     """The rank-k moment constraint bound to one cached factorization. Operator and Gram both come
     from the solver's own regularized inverse, so M @ step(r) == r at any solver conditioning."""
 
-    def __init__(self, rows, gnorm, rcond=1e-6):
+    def __init__(self, rows, gnorm, rcond):
         self.rows = rows  # (Ns, k), whitened and normalized by their own target moments
         self.gnorm = gnorm.clamp_min(torch.finfo(rows.dtype).tiny)  # <g,g>_W
         self.rcond = rcond
-        self.rank = 0
-        self._M = None  # (k, Np) grad_theta m_k
-        self._FM = None  # (k, Np) F^-1 grad_theta m_k
-        self._Ginv = None  # (k, k) filtered inverse of G_kl = grad m_k . F^-1 grad m_l
+        self.rank = 0  # no leverage until bind
 
     @torch.no_grad()
     def bind(self, solver):
         """Attach to the shared solver's cached factorization, which must be this species'."""
-        self._M = solver.vjp(self.rows).T  # (k, Np), all rows in one matmul
-        self._FM = solver.apply_pinv(self.rows).T
-        G = self._M @ self._FM.T
+        self._M = solver.vjp(self.rows).T  # (k, Np) grad_theta m_k, all rows in one matmul
+        self._FM = solver.apply_pinv(self.rows).T  # (k, Np) F^-1 grad_theta m_k
+        G = self._M @ self._FM.T  # (k, k) Gram G_kl = grad m_k . F^-1 grad m_l
         G = 0.5 * (G + G.T)  # symmetrize away the fp asymmetry of two separate matmuls
         evals, evecs = robust_eigh(G)
         inv, keep = filtered_inverse(evals.clamp_min(0), self.rcond, 0.0)
@@ -84,16 +80,15 @@ class PinChannel:
 
     @torch.no_grad()
     def step(self, residual):
-        """Minimum-F-norm move achieving M @ dtheta = residual, and its relative Fisher-Rao length
-        sqrt(r^T G^-1 r / <g,g>_W) -- 1 for a move that doubles the fit."""
+        """Minimum-F-norm move achieving M @ dtheta = residual, with its Fisher-Rao length relative
+        to <g,g>_W -- 1 is a move that doubles the fit."""
         lam = self._Ginv @ residual
         length = float((residual @ lam / self.gnorm).clamp_min(0).sqrt())
         return self._FM.T @ lam, length
 
 
 class Pins:
-    """The march's pin channel: per-species rows, targets and channels, the Newton solve and its
-    diagnostics. `fisher_fn(q, g) -> w` is the shape GN's own Fisher weight, so the two agree."""
+    """The march's pin channel; `fisher_fn(q, g) -> w` is the shape GN's own Fisher weight."""
 
     _BACKTRACKS = 12  # halvings of one pin move before it is refused whole
     _MIN_DROP = 0.5  # an accepted alpha must cut max|r| by at least this factor
@@ -124,11 +119,12 @@ class Pins:
         self.tol = tol  # relative pin residual for early exit
         self.cfl = cfl  # Fisher-Rao cap on one pin move
         self.rcond = rcond  # eigenfilter on the k x k pin Gram, not on F
-        self.diag = [PinDiag() for _ in particles]  # this Picard iteration
-        self.total = [PinDiag() for _ in particles]  # summed over the step's iterations
         self._channels, self._targets, self._pre_gn = [], [], []
+        self.clear()
+        self.begin_step()
 
     def begin_step(self):
+        """Reset the totals `record` reports, accumulated over the step's Picard iterations."""
         self.total = [PinDiag() for _ in self.particles]
 
     def clear(self):
@@ -136,8 +132,7 @@ class Pins:
         self.diag = [PinDiag() for _ in self.particles]
 
     def sync(self, accumulate):
-        """Broadcast the master-only diagnostics in one packed call, then fold them into the step
-        totals. Called on every rank, so `skipped` and its warning agree across ranks."""
+        """Called on every rank, so `skipped` and its warning agree across ranks."""
         names = [f.name for f in fields(PinDiag)]
         flat = broadcast_list([getattr(d, n) for d in self.diag for n in names], self._device)
         k = len(names)
@@ -159,9 +154,6 @@ class Pins:
                 setattr(tot, f, max(getattr(tot, f), getattr(d, f)))
 
     def record(self, tel, n_old, e_old):
-        """This step's pin telemetry: per-species solve/pin motion, their abundance-weighted joint
-        totals, and the worst length/iters/residual over species and iterations."""
-
         def worst(attr):
             return max((getattr(d, attr) for d in self.total), default=0.0)
 
@@ -190,9 +182,8 @@ class Pins:
         return PinTargets(n_t, e_t, e_t / n_t, abs(e_tot) > self.eps)
 
     def _columns(self, p, y, q, tg):
-        """The base rows, each normalized by the target moment it pins so a residual always means
-        the same relative thing. Centering the energy row makes a degenerate spectrum vanish rather
-        than turn collinear with the number row, so the Gram filter drops it alone."""
+        """Rows normalized by the moment each pins, so a residual is always relative; the energy
+        row is centered so a degenerate spectrum vanishes instead of aliasing the number row."""
         inv_q = 1.0 / q
         cols = []
         if self.number:
@@ -204,9 +195,8 @@ class Pins:
 
     @torch.no_grad()
     def rows(self, p, y, q, w, tg):
-        """Whitened pin rows c_k = d_k/sqrt(w), (Ns, k) or None. They act on the natively fitted g,
-        so the tilt folds in as `to_number_units`' E^(1-p) and the pinned functionals stay the
-        physical n and <E> at any g_power."""
+        """Whitened pin rows (Ns, k), or None. They act on the fitted g, so the tilt folds in
+        as E^(1-g_power), keeping the pinned functionals the physical n and <E>."""
         cols = self._columns(p, y, q, tg)
         if not cols:
             return None
@@ -234,14 +224,12 @@ class Pins:
         return residual, n, e, worst
 
     def _channel(self, p, y, q, w, g, tg):
-        """The species' bindable PinChannel, or None with nothing to pin."""
         rows = None if tg is None else self.rows(p, y, q, w, tg)
         return None if rows is None else PinChannel(rows, (w * g * g).sum(), rcond=self.rcond)
 
     @torch.no_grad()
     def build(self, condition_s, ys, g_targets, weights_list, qs_list, gs_list):
-        """Per-species PinChannels for this Picard iteration, kept with their targets and the
-        pre-GN (n, e) checkpoint PinDiag's fractions are relative to, for the matching `solve`."""
+        """Per-species PinChannels, with the pre-GN (n, e) checkpoint `solve`'s fractions use."""
         self._channels, self._targets, moments = [], [], []
         for j, p in enumerate(self.particles):
             y, q, w, g = ys[j].reshape(-1), qs_list[j], weights_list[j], gs_list[j]
@@ -264,10 +252,10 @@ class Pins:
 
     @torch.no_grad()
     def solve(self, condition_s, ys, qs_list):
-        """Match each species' (n, <E>) to `build`'s targets by a Newton iteration on its channel,
-        the first reusing the factorization the shape GN already paid for. `cfl` and the backtrack
-        are both needed: the length is blind to a saturating dtheta that barely moves g, while the
-        drop alone lets such a move walk theta miles before the refusal fires."""
+        """Match each species' (n, <E>) to `build`'s targets by a Newton iteration whose first step
+        reuses the shape GN's factorization. `cfl` and the backtrack are both needed: the length is
+        blind to a saturating dtheta that barely moves g, and the drop alone lets such a move walk
+        theta miles before the refusal fires."""
         for j, p in enumerate(self.particles):
             d = self.diag[j] = PinDiag()
             ch, tg = self._channels[j], self._targets[j]
@@ -280,9 +268,6 @@ class Pins:
             pre_n, pre_E = self._pre_gn[j]
             d.solve_mot_n = _fraction(n - pre_n, pre_n, self.eps)
             d.solve_mot_E = _fraction(e - pre_E, pre_E, self.eps)
-            # without a checkpoint the pin fractions normalize by the post-GN moment instead
-            base_n = pre_n if abs(pre_n) > self.eps else gn_n
-            base_E = pre_E if abs(pre_E) > self.eps else gn_E
             if ch is None:  # nothing pinned: the solve_mot checkpoint is all this species wanted
                 continue
             if not ch.rank:  # no leverage on any row (e.g. a flat spectrum with energy alone)
@@ -315,5 +300,5 @@ class Pins:
                 d.length = max(d.length, length * scale)
                 d.iters = it + 1.0
             d.res = worst
-            d.pin_n = _fraction(n - gn_n, base_n, self.eps)
-            d.pin_E = _fraction(e - gn_E, base_E, self.eps)
+            d.pin_n = _fraction(n - gn_n, pre_n, self.eps)
+            d.pin_E = _fraction(e - gn_E, pre_E, self.eps)

@@ -8,12 +8,10 @@ from beans.natgrad import (
     NaiveEighSolver,
 )
 
-from .conftest import DenseOp
-
 
 def _solve(solver, J, r, weights=None):
     """factorize + apply_pinv in one call; production spells the two steps out itself."""
-    solver.factorize(DenseOp(J), r, weights=weights)
+    solver.factorize(J, r, weights=weights)
     return solver.apply_pinv(solver.rhs)
 
 
@@ -150,7 +148,7 @@ def test_diag_shift_finite_on_ill_conditioned(solver):
 def test_factorize_caches_negated_rhs(solver):
     """The factored interface: factorize caches rhs=-r for apply_pinv to consume."""
     torch.manual_seed(2)
-    solver.factorize(DenseOp(torch.randn(9, 4)), (r := torch.randn(9)))
+    solver.factorize(torch.randn(9, 4), (r := torch.randn(9)))
     torch.testing.assert_close(solver.rhs, -r)
 
 
@@ -159,7 +157,7 @@ def test_apply_pinv_columnwise_on_a_block_rhs(solver):
     """apply_pinv((Ns, m)) == the same inverse applied column by column, for every solver: the
     pin channel binds all its rows in one call, including the m == rank case."""
     torch.manual_seed(4)
-    solver.factorize(DenseOp(torch.randn(10, 6)), torch.randn(10))
+    solver.factorize(torch.randn(10, 6), torch.randn(10))
     for m in (3, 6, 10):  # 6 = min(Ns,Np) (the spectrum length that used to broadcast silently)
         rhs = torch.randn(10, m)
         block = solver.apply_pinv(rhs)
@@ -186,19 +184,19 @@ def test_refilter_matches_fresh_factorize():
     """refilter(s1) == a fresh factorize at diag_shift=s1 (same applied inverse, same rank) for
     every spectral solver; GradientSolver has no spectrum and raises."""
     torch.manual_seed(12)
-    op = DenseOp(torch.randn(6, 9))
+    J = torch.randn(6, 9)
     r = torch.rand(6)
     s0, s1 = 1e-5, 1e-3
     for cls in (GramEighSolver, NaiveEighSolver, AssembledSVDSolver):
         a = cls(rcond=0.0, diag_shift=s0)
-        a.factorize(op, r)
+        a.factorize(J, r)
         a.refilter(s1)
         b = cls(rcond=0.0, diag_shift=s1)
-        b.factorize(op, r)
+        b.factorize(J, r)
         torch.testing.assert_close(a.apply_pinv(a.rhs), b.apply_pinv(b.rhs), rtol=1e-9, atol=1e-12)
         assert a.rank == b.rank and a.diag_shift == s1
     g = GradientSolver()
-    g.factorize(op, r)
+    g.factorize(J, r)
     with pytest.raises(NotImplementedError):
         g.refilter(s1)
 

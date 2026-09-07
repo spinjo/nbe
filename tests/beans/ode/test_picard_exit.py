@@ -25,7 +25,7 @@ def test_plateau_accepts_at_expressivity_floor():
 
 
 def test_inner_tol_stops_the_solve_at_a_fraction_of_the_embedded_error():
-    """inner_tol accepts once sqrt(fres) <= inner_tol*err, both through the same _conv_scale band.
+    """inner_tol accepts once sqrt(fres) <= inner_tol*err, both through the same error-norm band.
     Off by default; a ratio the solve cannot reach never fires, and a self-start rung has no err."""
 
     def run(**kw):

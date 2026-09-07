@@ -39,8 +39,8 @@ def pi_dlogx_floor(ev):
 
 
 def make_controller(cfg, scheme):
-    """Step-size controller from cfg.evolution.step_control (fixed | pi). pi needs an embedded error
-    estimate (scheme.has_embedded_error) and controls on the scheme's order p."""
+    """Step-size controller from cfg.evolution.step_control (fixed | pi). pi needs a scheme
+    that carries solution history for its embedded error estimate, and controls on its order p."""
     ev = cfg.evolution
     ctrl = _make_controller(ev, scheme)
     if ev.logx_tail is not None:
@@ -53,21 +53,20 @@ def _make_controller(ev, scheme):
     if ev.step_control == "fixed":
         return FixedStep(ev.dlogx)
     if ev.step_control == "pi":
-        if not scheme.has_embedded_error:
+        if not scheme.n_prev_solutions:
             raise ValueError(
                 "step_control='pi' needs an embedded error estimate "
                 "(integrator=crank_nicolson or bdf2)"
             )
         pi = ev.pi
-        if scheme.n_prev_solutions:
-            # variable-step zero-stability bound: BDF2 (1 history snapshot) needs w < 1+sqrt(2);
-            # the solution-history CrankNicolson (2 snapshots) is tighter, exactly bounded at 1.5.
-            bound = 1.5 if scheme.n_prev_solutions >= 2 else 1.0 + math.sqrt(2.0)
-            if pi.rho_grow > bound:
-                raise ValueError(
-                    f"{type(scheme).__name__}+pi needs evolution.pi.rho_grow <= {bound:.4g} for "
-                    f"zero-stability (got {pi.rho_grow})"
-                )
+        # variable-step zero-stability bound: BDF2 (1 history snapshot) needs w < 1+sqrt(2);
+        # the solution-history CrankNicolson (2 snapshots) is tighter, exactly bounded at 1.5.
+        bound = 1.5 if scheme.n_prev_solutions >= 2 else 1.0 + math.sqrt(2.0)
+        if pi.rho_grow > bound:
+            raise ValueError(
+                f"{type(scheme).__name__}+pi needs evolution.pi.rho_grow <= {bound:.4g} for "
+                f"zero-stability (got {pi.rho_grow})"
+            )
         return PIController(
             ev.dlogx,
             tol=pi.tol,

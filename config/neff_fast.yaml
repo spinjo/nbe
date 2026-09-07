@@ -1,0 +1,14 @@
+# The quick look WITH mixing: neff_atao physics on the screening rung. Same physics as
+# neff_precision -- same inputs, same quadratures, same QED order -- solved less hard.
+#   venv/bin/python run.py --config-name=neff_fast
+#
+# Expect neff_precision's value to within ~1e-5, at sigma ~5-6e-6 per seed and a one-sided low
+# tail: run >= 3 seeds and take the median (neff_screening.yaml says why). Pairs with
+# neff_fast_nomix for a cheap mixing imprint; the two legs keep the 1000-per-carrier collision
+# budget that makes the MC-noise bias cancel in their difference.
+defaults:
+ - neff_atao                      # the physics LEG
+ - neff_screening                 # the stepping RUNG
+ - _self_
+
+exp_name: neff_fast

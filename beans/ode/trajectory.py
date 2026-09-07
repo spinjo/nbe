@@ -1,10 +1,10 @@
-"""Detached state_dict snapshots keyed by committed logx, restored for post-march inference."""
+"""Detached state_dict snapshots keyed by committed logx, restored for march rollback and eval."""
 
 
 class ParameterTrajectory:
     def __init__(self, module, particles):
         self.module = module
-        self.particles = list(particles)
+        self.particles = particles
         self._snaps = {}
 
     def snapshot(self, logx):
@@ -12,7 +12,6 @@ class ParameterTrajectory:
             k: v.detach().clone() for k, v in self.module.state_dict().items()
         }
 
-    # exact restores only: the gamma mixture's label-swap redundancy defeats a per-tensor lerp
     def restore_nearest(self, logx, condition):
         nearest = min(self._snaps, key=lambda snap_logx: abs(snap_logx - logx))
         self.module.load_state_dict(self._snaps[nearest])
@@ -26,7 +25,7 @@ class ParameterTrajectory:
         return sorted(self._snaps)
 
     def state_dict(self):
-        return {"snaps": dict(self._snaps)}
+        return {"snaps": self._snaps}
 
     def load_state_dict(self, sd, device):
         self._snaps = {

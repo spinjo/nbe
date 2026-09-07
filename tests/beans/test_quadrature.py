@@ -4,8 +4,8 @@ import pytest
 import torch
 
 from beans.quadrature import (
-    _LAGUERRE_CACHE,
     NUM_MAX,
+    _nodes_weights,
     get_legendre_nodes_weights,
     get_nodes_weights,
     resolve_use_hermgauss,
@@ -16,10 +16,7 @@ from beans.quadrature import (
 def _fresh_node_cache():
     # the node cache is process-global, so a test that counts entries in it is otherwise
     # order-dependent (and fails under -k / --lf / xdist)
-    saved = dict(_LAGUERRE_CACHE)
-    yield
-    _LAGUERRE_CACHE.clear()
-    _LAGUERRE_CACHE.update(saved)
+    _nodes_weights.cache_clear()
 
 
 @pytest.mark.parametrize("num", [1, 5, 16, 100, 186])
@@ -90,8 +87,7 @@ def test_cap_is_keyed_not_just_applied():
     assert n200.shape == (cap,) and n500.shape == (cap,)
     torch.testing.assert_close(n200, n500)
     torch.testing.assert_close(w200, w500)
-    keys = [k for k in _LAGUERRE_CACHE if not k[0] and k[1] >= cap]
-    assert len(keys) == 1  # keyed on the capped count, so both requests share one entry
+    assert _nodes_weights.cache_info().currsize == 1  # keyed on the capped count, so one entry
 
 
 @pytest.mark.parametrize("dtype", [None, torch.float32, torch.float16])
@@ -108,8 +104,8 @@ def test_default_device_is_resolved_in_the_cache_key():
     """device=None must key on the device the tensors actually land on, not on the literal None."""
     nodes, _ = get_nodes_weights(12, device=None)
     assert nodes.device == torch.empty(0).device
-    assert (True, 12, torch.float64, nodes.device) not in _LAGUERRE_CACHE
-    assert (False, 12, torch.float64, nodes.device) in _LAGUERRE_CACHE
+    get_nodes_weights(12, device=nodes.device)  # the same rule under the resolved device
+    assert _nodes_weights.cache_info().currsize == 1
 
 
 @pytest.mark.parametrize("num", [4, 16, 64])

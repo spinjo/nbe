@@ -44,8 +44,8 @@ def test_species_and_picard():
     tel.rec_iter("step_scale", 1.0)
     tel.rec_iter("step_scale", 0.5)
     tel.end_step(0.0)
-    assert tel.get_species_line("ess", 1) == [2.0]
-    assert tel.get_species_line("ess", 2) == [None]
+    assert tel.species_line("ess", 1) == [2.0]
+    assert tel.species_line("ess", 2) == [None]
     assert tel.picard.get("step_scale", []) == [[1.0, 0.5]]
 
 

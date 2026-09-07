@@ -33,7 +33,7 @@ def _madnis_collision_std(bath, stepper, ys, nsamples):
             # no own-leg collision processes (e.g. neff's EM species): nothing to meter
             out.append(float("nan"))
             continue
-        bd = bath.get_collision_breakdown(y, nsamples, ip=stepper.ips[j])
+        bd, _ = bath.get_collision_breakdown(y, nsamples, ip=stepper.ips[j])
         out.append(float(bd.net_std.mean()))
     return out
 

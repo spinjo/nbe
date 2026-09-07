@@ -9,10 +9,16 @@ from torch import nn
 
 from beans.natgrad import NaiveEighSolver, NaturalGradientOptimizer
 from beans.ode import ImplicitEuler, ODEStepper, PicardConfig
+from beans.ode.stepper import _Iterate
 
 from ...conftest import direct_particle
 
 Step = namedtuple("Step", ["step_term", "std", "c_over_h", "kappa"], defaults=[None])
+
+
+def iterate(**fields):
+    """An _Iterate carrying only the fields the method under test reads."""
+    return _Iterate(*(fields.get(name) for name in _Iterate.__dataclass_fields__))
 
 
 class ConstParticle(nn.Module):
@@ -159,8 +165,9 @@ class RelapseBath(BathDouble):
 
 
 def make_stepper(particles, bath, scheme=None, solver=None, **over):
+    particles = list(particles) if isinstance(particles, (list, tuple)) else [particles]
     opt = NaturalGradientOptimizer(
-        particles if isinstance(particles, (list, tuple)) else [particles],
+        particles,
         # the shipped conditioning: the Tikhonov damping is load-bearing for the moment solve's
         # nonlinear robustness, so tests must not run without it
         solver=solver or NaiveEighSolver(rcond=1e-12, diag_shift=1e-8),
@@ -200,7 +207,7 @@ def run_pin_solve(s, condition_s, ys, targets):
         ws.append(w_j)
         qs.append(q_j)
         gs.append(g_j.reshape(-1))
-    batch = s._pin_batch(condition_s, ys, targets, ws, qs, gs)
+    batch = s._pin_batch(condition_s, iterate(ys=ys, g_targets=targets, weights=ws, qs=qs, gs=gs))
     s.optimizer.step_batch(batch, apply=False)
     s.pins.solve(condition_s, ys, qs)
     return [item[4] for item in batch]

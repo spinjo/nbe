@@ -46,7 +46,7 @@ def _run(scheme, lam=0.5, dlogx=0.1, old_solutions=None, dlogx_prevs=None, **pic
 
 @pytest.mark.parametrize("scheme", [ImplicitEuler(), BDF2(), CrankNicolson()])
 def test_history_weights_reproduce_the_target_the_scheme_builds(scheme):
-    """history_weights must name the same rung build() takes, on every self-start step too."""
+    """The weights must reconstruct build()'s target on every rung, self-starts included."""
     torch.manual_seed(0)
     n = 6
     g_minus, g_prev, g_prev2 = (torch.randn(n) for _ in range(3))
@@ -62,7 +62,7 @@ def test_history_weights_reproduce_the_target_the_scheme_builds(scheme):
             g_prev2=prev2,
             dlogx_prev2=None if prev2 is None else 0.07,
         )
-        w_m, w_p, w_p2, coef = scheme.history_weights(inp)
+        w_m, w_p, w_p2, coef = scheme.history_weights(inp.dlogx, inp.dlogx_prev, inp.dlogx_prev2)
         history = w_m * g_minus
         if prev is not None:
             history = history + w_p * g_prev

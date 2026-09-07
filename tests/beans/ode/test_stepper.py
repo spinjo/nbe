@@ -16,7 +16,18 @@ from beans.ode import (
 )
 from beans.particle import G_MEASURE_POWERS
 
-from .conftest import ConstBath, ConstParticle, LinearBath, make_stepper
+from .conftest import ConstBath, ConstParticle, LinearBath, iterate, make_stepper
+
+
+def _residuals(g_targets, g_minuses, err_stds, weights, gs, errs=None):
+    return iterate(
+        g_targets=g_targets,
+        g_minuses=g_minuses,
+        errs=errs if errs is not None else [None] * len(gs),
+        err_stds=err_stds,
+        weights=weights,
+        gs=gs,
+    )
 
 
 def test_stepper_integrates_constant_ode():
@@ -327,7 +338,7 @@ def test_embedded_error_combines_species_by_max_not_pooled():
     g_small = torch.ones(N_small)
     gs = [g_big, g_small]  # residual 0: only the embedded-error term is under test
     _chi, _sval, _fres, norm = stepper._residual_metrics(
-        gs, gs, [std_big, std_small], gs, gs, errs=[err_big, err_small]
+        _residuals(gs, gs, [std_big, std_small], gs, gs, errs=[err_big, err_small])
     )
     assert norm == pytest.approx(10.0, rel=1e-9)  # max(1.0, 10.0), the least-converged species
     pooled = math.sqrt((N_big * 1.0 + N_small * 100.0) / (N_big + N_small))
@@ -354,15 +365,19 @@ def test_reduced_chi2_worst_species_and_noisefree_residual():
     # noise-free species whose fit already matches the target -> residual 0 -> does not block
     g_matched = [0.7 + 3.0 * torch.ones(Ns), 0.7 + torch.zeros(Ns)]
     stds = [torch.ones(Ns), torch.zeros(Ns)]
-    chi, _sval, _fres, _err = stepper._residual_metrics(g_matched, g_minus, stds, w, p_hats)
+    chi, _sval, _fres, _err = stepper._residual_metrics(
+        _residuals(g_matched, g_minus, stds, w, p_hats)
+    )
     assert chi == pytest.approx(9.0 / stepper._CHI2_1_MEDIAN, rel=1e-9)  # the noisy species alone
     both_matched = [0.7 * torch.ones(Ns), 0.7 * torch.ones(Ns)]
-    assert stepper._residual_metrics(both_matched, g_minus, stds, w, p_hats)[0] == 0.0
+    assert stepper._residual_metrics(_residuals(both_matched, g_minus, stds, w, p_hats))[0] == 0.0
 
     # the same noise-free species with an unsolved target must read >> chi2_acc, so the step keeps
     # solving to the solver floor instead of accepting a frozen moment at the rtol scale
     g_unsolved = [0.7 * torch.ones(Ns), (0.7 + 0.35) * torch.ones(Ns)]
-    chi2, _sval2, fres2, _err2 = stepper._residual_metrics(g_unsolved, g_minus, stds, w, p_hats)
+    chi2, _sval2, fres2, _err2 = stepper._residual_metrics(
+        _residuals(g_unsolved, g_minus, stds, w, p_hats)
+    )
     sc = stepper.error_norm.noisefree_atol + stepper.error_norm.noisefree_rtol * (0.7 + 0.35)
     assert chi2 == pytest.approx((0.35 / sc) ** 2, rel=1e-9)
     assert chi2 > stepper.picard.chi2_acc

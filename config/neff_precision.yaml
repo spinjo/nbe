@@ -21,13 +21,11 @@
 # four and five carriers. Do not "match" the totals -- that would unmatch the per-carrier budgets,
 # and with them the MC-noise bias that cancels in the difference.
 defaults:
- - neff_atao
- - neff_converged                 # the overlay; every value justified there
+ - neff_atao                      # the physics LEG: ATAO-(V,0) mixing
+ - neff_converged                 # the stepping RUNG; every value justified there
  - _self_
 
 exp_name: neff_precision
 
-model:
- background:
-  qed_order: 4                    # O(e^4) on for the headline (+44.8e-6, nbe1); the family default
-                                  # stays 3. O(e^5) measured null, left out. NEFF_BUDGET.md §2.7
+# Nothing else. qed_order 4 is the family default (neff.yaml, moved there 2026-09-07 because it is
+# free), so this file is leg + rung and nothing may be added to it without moving the quoted number.

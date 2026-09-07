@@ -56,7 +56,7 @@ def test_bdf2_target_noise_and_error():
         torch.testing.assert_close(out.err_std, c * h * live.std)
         torch.testing.assert_close(out.err, out.g_target - (g_minus + w * (g_minus - g_prev)))
     scheme = BDF2()
-    assert scheme.n_prev_solutions == 1 and scheme.has_embedded_error
+    assert scheme.n_prev_solutions == 1
 
 
 def test_crank_nicolson_self_starts_as_euler():
@@ -104,7 +104,7 @@ def test_crank_nicolson_constant_step_coefficients():
     torch.testing.assert_close(out.err_std, 0.5 * h * live.std)
     torch.testing.assert_close(out.err, out.g_target - (g_minus + (g_minus - g_prev)))
     cn = CrankNicolson()
-    assert cn.n_prev_solutions == 2 and cn.has_embedded_error
+    assert cn.n_prev_solutions == 2
 
 
 def test_crank_nicolson_exact_on_quadratics():

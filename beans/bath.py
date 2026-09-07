@@ -97,9 +97,8 @@ class Bath:
 
     @torch.no_grad()
     def _observe_allocation(self, ip, per_process, counts, accumulate, y1, weight):
-        """Stash each process's per-sample variance for the next commit, weighted like the
-        stepper's sigma_rel: undoing the 1/N in the standard error leaves what one more sample of
-        that process buys."""
+        """Stash each process's per-sample variance for the next commit: undoing the 1/N in the
+        standard error leaves what one more sample of that process buys."""
         if not self.allocate_dynamic or len(counts) <= 1:
             return
         q = self.particles[ip].outer_log_prob(y1.reshape(-1)).reshape(-1).exp()
@@ -127,7 +126,7 @@ class Bath:
 
     @staticmethod
     def _combine_stats(a, b):
-        # Chan et al.: merge two (mean, M2, count) summaries without materializing the pooled data
+        # merge two (mean, M2, count) summaries without materializing the pooled data
         mean_a, m2_a, n_a = a
         mean_b, m2_b, n_b = b
         n = n_a + n_b
@@ -150,9 +149,7 @@ class Bath:
         return mean, std
 
     def process_keys(self):
-        """One identity key per process, for the madnis state dict and the diagnostics: repr(proc)
-        is only idxs_in<->idxs_out, so keys are class-qualified and a still-duplicate one gets its
-        position appended."""
+        """Identity key per process: class-qualified and deduped, as repr is only the leg idxs."""
         keys, seen = [], set()
         for i, p in enumerate(self.process_list):
             k = f"{type(p).__name__}:{p!r}"
@@ -189,13 +186,9 @@ class Bath:
         with_kappa=False,
         uniform=False,
     ):
-        """Inner-MC draw for every process of species ip at its own share of nsamples. The shares
-        differ, so each process is reduced separately and the independent estimators combined as
-        mean = sum_i mean_i, var = sum_i var_i. scale divides a raw integrand grid by 2*E1*H, as a
-        callable so each caller keeps its own operation order.
-
-        Returns (totals, per_process, kappa, counts), where totals[k] and per_process[i][k] are
-        (mean, standard error) over keys and kappa is the summed per-process mean."""
+        """Inner-MC draw for every process of species ip at its own share of nsamples; the shares
+        differ, so the independent per-process reductions combine as mean = sum_i mean_i,
+        var = sum_i var_i. scale is a callable so each caller keeps its own operation order."""
         procs = self.process_list_by_particle[ip]
         counts = self._allocation_counts(ip, nsamples, uniform=uniform)
         stats = [None] * len(procs)  # per process: one (mean, M2, count) per key
@@ -230,7 +223,7 @@ class Bath:
                 totals.append((mean, sems.square().sum(dim=0).sqrt()))
         kappa = None
         if with_kappa:
-            pooled = kappa_chunks[0] if accumulate == 1 else torch.stack(kappa_chunks).mean(dim=0)
+            pooled = torch.stack(kappa_chunks).mean(dim=0)
             # equal local counts, so sum/world_size is the pooled mean; kappa carries no variance
             world = get_world_size()
             kappa = pooled if world == 1 else all_reduce_sum_(pooled.clone()) / world
@@ -238,12 +231,10 @@ class Bath:
 
     @torch.no_grad()
     def get_collision_step_term(self, y1, nsamples, ip=0, accumulate=1, for_training=True):
-        """Per-outer-sample step term y^2*(C/H) and its MC std, for particle ip.
-
-        y1 is the fixed outer momentum, so particles must be prepared at batch B=Ns; multi-GPU
-        splits each process's share across ranks and needs a matching y1. accumulate pools that
-        many independent chunks. for_training=False keeps a diagnostic draw out of the flow-trainer
-        stash and the allocator, which must only ever see the solve path."""
+        """Per-outer-sample step term y^2*(C/H) and its MC std for particle ip, at the fixed outer
+        momentum y1, so the particles must be prepared at batch B=Ns on every rank.
+        for_training=False keeps a diagnostic draw out of the flow-trainer stash and the allocator,
+        which must only ever see the solve path."""
         y1 = y1.reshape(-1, 1)  # (Ns, 1)
         self.madnis.build(y1.device)
         E1 = self.particles[ip].get_energy(y1)
@@ -268,8 +259,7 @@ class Bath:
         )
         if for_training:
             self._observe_allocation(ip, per_proc, counts, accumulate, y1, weight)
-        # kappa carries no g_p weight: it cancels in d(step_term)/d(g). Clamped >=0 so a growth
-        # direction falls back to explicit-in-f.
+        # kappa carries no g_p weight (it cancels in d(step_term)/dg); clamped >=0 for explicit-in-f
         return CollisionStepTerm(
             step_term=weight * c_over_h,
             std=weight * std,
@@ -278,13 +268,11 @@ class Bath:
         )
 
     @torch.no_grad()
-    def get_collision_breakdown(self, y1, nsamples, ip=0, accumulate=1, by_process=False):
-        """Per-outer-sample gain/loss/net collision rates normalized by H, with MC std.
-
-        Same machinery and B=Ns requirement as get_collision_step_term, but nsamples splits evenly
-        so every process comes back at comparable precision, and gain/loss/net are drawn jointly so
-        net = gain - loss exactly. by_process also returns the per-process breakdowns, which sum to
-        the total, keyed by process_keys()."""
+    def get_collision_breakdown(self, y1, nsamples, ip=0, accumulate=1):
+        """Per-outer-sample gain/loss/net collision rates normalized by H, with MC std, and the
+        per-process breakdowns keyed by process_keys() that sum to it. Same B=Ns requirement as
+        get_collision_step_term, but nsamples splits evenly so every process comes back at
+        comparable precision, and gain/loss/net are drawn jointly so net = gain - loss exactly."""
         y1 = y1.reshape(-1, 1)  # (Ns, 1)
         self.madnis.build(y1.device)
         E1 = self.particles[ip].get_energy(y1)
@@ -313,12 +301,10 @@ class Bath:
                 net_std=net_std,
             )
 
-        total = to_breakdown(totals)
-        if not by_process:
-            return total
         keys = dict(zip(self.process_list, self.process_keys(), strict=True))
         procs = self.process_list_by_particle[ip]
-        return total, {keys[p]: to_breakdown(r) for p, r in zip(procs, per_proc, strict=True)}
+        per_process = {keys[p]: to_breakdown(r) for p, r in zip(procs, per_proc, strict=True)}
+        return to_breakdown(totals), per_process
 
 
 class CollisionTerm:
@@ -331,8 +317,7 @@ class CollisionTerm:
         self.multiplicity = multiplicity  # identical-particle decomposition, e.g. 2C2+3C3
 
         self.tiny = self.particles[0].tiny
-        # momentum floor for _leg_momenta, so get_f reads f flat instead of the g=y^2*f spike at
-        # |p|->0; subclasses raise it where a soft final leg can reach |p|=0
+        # momentum floor for _leg_momenta: get_f reads f flat instead of the g=y^2*f spike at |p|->0
         self.f_eval_floor = particles[0].eps if f_eval_floor is None else f_eval_floor
 
         self.mapping = phasespace.t_propagator_mapping(len(idxs_out))
@@ -345,8 +330,7 @@ class CollisionTerm:
         return f"{string_in}<->{string_out}"
 
     def _init_madnis(self, device, cfg, state=None, seed_index=0):
-        """Build this term's MadNIS sampler once; a term without a scalar training weight
-        overrides this to refuse."""
+        """Build this term's MadNIS sampler once; a term with no scalar training weight refuses."""
         if self.madnis is None:
             self.madnis = MadnisSampler(self, cfg, device, state=state, seed_index=seed_index)
 
@@ -370,13 +354,12 @@ class CollisionTerm:
 
     def sample_phase_space(self, nsamples, y1, for_training=True):
         # y1 is the outer momentum (B, 1) broadcast over inner N; p_lab is (B, N, n_in+n_out, 4).
-        # i1 is the observed leg and the other incoming legs are free samples; only the outgoing
-        # side is a phase-space-constrained (n_out-body, madspace) mapping.
+        # i1 is the observed leg, the other incoming legs are free draws, and only the outgoing
+        # side is a madspace n_out-body mapping.
         i1, *i_rest = self.idxs_in
         n_out = len(self.idxs_out)
 
-        # the observed leg needs no angles: it is pinned to +z below (legal, the integrand is
-        # rotation-invariant), which makes each free leg's polar angle its relative angle to it
+        # leg i1 is pinned to +z below (rotation-invariant), so free polar angles are relative to it
         ys_rest, log_prob_rest = [], []
         for idx in i_rest:
             y_k, log_prob_k = self.particles[idx].sample_partner(nsamples=nsamples)
@@ -386,8 +369,8 @@ class CollisionTerm:
         base_shape = ys_rest[0].shape  # (Ns, N); len(idxs_in)>=2 guarantees >=1 free leg
         randoms = torch.rand((*base_shape, 3 * n_out - 4), device=y1.device, dtype=y1.dtype)
 
-        # optional MadNIS flow: the drawn free legs and final randoms are replaced by their flowed
-        # counterparts, and its Jacobians extend the determinant below
+        # optional MadNIS flow: free legs and randoms are swapped for flowed ones, its Jacobians
+        # extend the determinant below
         flow = None
         if self.madnis is not None:
             flow = self.madnis.transform(
@@ -395,9 +378,8 @@ class CollisionTerm:
             )
             ys_rest, angles_rest, randoms = flow.ys, flow.angles, flow.randoms
 
-        # initial state, lab frame. phis[0] is the residual gauge rotation about the observed leg's
-        # +z axis and the others are relative to it; the shear onto lab azimuths preserves the
-        # measure on the torus, so each stays uniform at 1/(2 pi).
+        # initial state, lab frame. phis[0] is the gauge rotation about +z and the rest are
+        # relative to it; the shear onto lab azimuths keeps each uniform at 1/(2 pi).
         E1 = self.particles[i1].get_energy(y1)
         zero = torch.zeros_like(y1)
         p1 = torch.stack([E1, zero, zero, y1], dim=-1)
@@ -431,8 +413,7 @@ class CollisionTerm:
         p_lab = torch.cat([torch.stack([p1_bcast, *p_rest], dim=-2), p_final], dim=-2)
         p_lab.masked_fill_(~(det_out >= self.tiny).unsqueeze(-1).unsqueeze(-1), 0.0)
 
-        # one determinant factor per freely-sampled incoming leg; the fixed outer leg i1 is not
-        # integrated. The flow's own Jacobians extend it when madnis is on.
+        # one determinant factor per freely-sampled incoming leg; the fixed leg i1 is not integrated
         flow_factors = [None] * len(ys_rest) if flow is None else flow.factors
         factors = []
         for y_k, E_k, log_prob_k, flow_k in zip(
@@ -458,16 +439,13 @@ class CollisionTerm:
         f_in, f_out = fs[:n_in], fs[n_in:]
         blocked_in, blocked_out = blocked[:n_in], blocked[n_in:]
 
-        # df1/dt = gain - loss for the observed incoming leg 1:
-        #   gain = f_out * (1 +- f_in)  = f3 f4 (1+f1)(1+f2)
-        #   loss = f_in  * (1 +- f_out) = f1 f2 (1+f3)(1+f4)
+        # df1/dt = gain - loss for the observed leg: gain = f_out*(1+-f_in), loss = f_in*(1+-f_out)
         Lambda_pls = math.prod(f_out + blocked_in)
         Lambda_mns = math.prod(f_in + blocked_out)
 
         kappa_Lambda = None
         if with_kappa:
-            # net is affine in f1, so kappa = -d(net)/df1 = loss/f1 - sign1*gain/(1+sign1*f1),
-            # folded without leg-1's own factor (no division -> tail-safe)
+            # net is affine in f1: kappa = -d(net)/df1, folded without leg-1's factor so no division
             sign1 = self.particles[idxs[0]].sign
             loss_ex1 = math.prod(f_in[1:] + blocked_out)
             gain_ex1 = math.prod(f_out + blocked_in[1:])

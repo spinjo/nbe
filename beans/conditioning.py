@@ -6,8 +6,7 @@ import torch
 
 
 def latent_grid(n, interior, *, device=None, dtype=None):
-    """(n,) evenly spaced latent grid, strictly inside (-1, 1) if `interior`; odd n hits 0."""
-    n = int(n)
+    """(n,) evenly spaced latent grid, strictly inside (-1, 1) if interior; odd n hits 0."""
     if n < 2:
         return torch.zeros(1, device=device, dtype=dtype)
     edge = 2.0 / (n + 1) if interior else 0.0
@@ -15,15 +14,13 @@ def latent_grid(n, interior, *, device=None, dtype=None):
 
 
 class LogAxis:
-    """Log-uniform prior on the factor 10**(width*c); `width` is a half-width in decades."""
+    """Log-uniform prior on the factor 10**(width*c); width is a half-width in decades."""
 
     interior = True
 
     def __init__(self, width: float):
         self.width = float(width)
-        assert self.width > 0.0, (
-            "log-prior width is a half-width in decades; pass no axis to disable"
-        )
+        assert self.width > 0.0, "width is a half-width in decades; pass no axis to disable"
 
     def value(self, c):
         return 10.0 ** (self.width * c)
@@ -48,14 +45,10 @@ class ConditionPrior:
 
     def __init__(self, **axes):
         self.axes = {k: a for k, a in axes.items() if a is not None}
-        self._col = {k: i for i, k in enumerate(self.axes)}
+        self.dim = len(self.axes)
 
     def __contains__(self, name) -> bool:
         return name in self.axes
-
-    @property
-    def dim(self) -> int:
-        return len(self.axes)
 
     def zeros(self, *, device=None, dtype=None):
         """(1, dim) reference control point: the centre of every axis."""
@@ -68,16 +61,16 @@ class ConditionPrior:
         return torch.cat(cols, dim=-1) if cols else torch.zeros(n, 0, device=device, dtype=dtype)
 
     def value(self, name, condition):
-        """Axis `name`'s physical value at each row of the (..., dim) latent `condition`."""
+        """Axis name's physical value at each row of the (..., dim) latent condition."""
         assert name in self.axes, f"no condition axis {name!r} (have {list(self.axes)})"
-        return self.axes[name].value(condition[..., self._col[name]])
+        return self.axes[name].value(condition[..., list(self.axes).index(name)])
 
     def eval_grid(self, counts, *, device=None, dtype=None):
-        """(prod(counts), dim) report grid, axis 0 slowest; `counts` int or a dict by axis name."""
+        """(prod(counts), dim) report grid, axis 0 slowest; counts is an int or a dict by axis."""
         return self._grid(counts, None, False, device, dtype)
 
     def gate_grid(self, counts, gate_points=None, *, device=None, dtype=None):
-        """Gate grid: every axis spans its bounds at `gate_points` (or the eval count)."""
+        """Gate grid: every axis spans its bounds at gate_points (or the eval count)."""
         return self._grid(counts, gate_points, True, device, dtype)
 
     def _grid(self, counts, gate_points, gate, device, dtype):

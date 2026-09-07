@@ -5,11 +5,12 @@ frame meters.
 
 import pytest
 import torch
+from omegaconf import OmegaConf
 
-from beans.madnis import ArmedStash
+from beans.madnis import TrainStash
 from beans.particle import tilt_weight
 from experiments.neff import atao
-from tests.beans.conftest import MADNIS_CFG
+from tests.beans.conftest import MADNIS_CFG, TRAIN_CFG
 from tests.experiments.neff_atao_fixtures import NS, NULL_ANGLES
 from tests.experiments.neff_atao_fixtures import build as _build
 from tests.experiments.neff_atao_fixtures import degenerate as _degenerate
@@ -78,22 +79,16 @@ def test_the_bath_adds_no_source_beyond_the_collision_term():
 
 
 def test_the_madnis_training_stash_is_left_consumable():
-    # FlowTrainer.step consumes a TrainStash; the sampler arms an ArmedStash that every
-    # collision_contribution override has to finish.
+    # The draw arms a full-grid stash and every collision_contribution override has to finish it
+    # into the TrainStash that FlowTrainer.step consumes.
     bath, _, _, y = _build()
     proc = bath.process_list_by_particle[1][0]
-    proc._init_madnis(torch.device("cpu"), MADNIS_CFG)
+    proc._init_madnis(torch.device("cpu"), OmegaConf.merge(MADNIS_CFG, {"training": TRAIN_CFG}))
     y1 = y.reshape(-1, 1)
-    proc.madnis.stash = ArmedStash(  # full-grid stash: finish_stash resamples from it
-        torch.zeros(NS * 8, proc.madnis.dim),
-        torch.zeros(NS * 8),
-        torch.zeros(NS * 8, proc.madnis.condition.dim),
-        (NS, 8),
-        torch.ones(NS),
-    )
+    proc.madnis.train_denom = torch.ones(NS, 1)  # the bath's 2*E1*H, which this call bypasses
     torch.manual_seed(31)
     proc.collision_contribution(8, y1=y1, breakdown=False, for_training=True)
-    assert not isinstance(proc.madnis.stash, ArmedStash)
+    assert isinstance(proc.madnis.stash, TrainStash)
 
 
 # --- the state and its meters ------------------------------------------------------------------------

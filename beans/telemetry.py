@@ -3,8 +3,8 @@ stepping.pdf, and telemetry.npz."""
 
 import math
 
-# Picard exit reasons, healthiest first: ODEStepper's broadcast codes and telemetry_plots' row order
-# both follow this order. The last two are post-loop gates and overwrite the inner-loop reason.
+# Picard exit reasons, healthiest first; the last two are post-loop gates and overwrite the
+# inner-loop reason.
 REASONS = (
     "fixed-iters",
     "tol-conv",
@@ -72,35 +72,29 @@ class Telemetry:
         self.clock.append(clock)
         self.begin_step()
 
-    def get_species_line(self, name, j):
+    def species_line(self, name, j):
         """Column j of a per-species curve, None where the slot or the species is absent."""
         return [
             (v[j] if v is not None and j < len(v) else None) for v in self.species.get(name, [])
         ]
 
     def step_line(self, clock_str, extra=""):
-        """The per-step info line from the open slot. Absent fields are omitted, extra is a
-        caller-built physics suffix, and the trailing [flag/reason] is the Picard exit, so the
-        caller's held and floor-commit tags must not repeat it."""
+        """The per-step info line from the open slot; extra is a caller-built physics suffix. The
+        trailing [flag/reason] is the Picard exit, so the caller's tags must not repeat it."""
         s, sp = self._open_step, self._open_species
+        first = {name: vals[0] for name, vals in sp.items() if vals}
 
-        def scalars(*spec):
+        def fields(source, *spec):
             # a missing key and a recorded None are both absent
             return [
-                f"{label}={float(s[name]):{fmt}}"
+                f"{label}={float(source[name]):{fmt}}"
                 for label, name, fmt in spec
-                if s.get(name) is not None
-            ]
-
-        def species0(*spec):
-            return [
-                f"{label}={sp[name][0]:{fmt}}"
-                for label, name, fmt in spec
-                if sp.get(name) and sp[name][0] is not None
+                if source.get(name) is not None
             ]
 
         parts = [clock_str]
-        parts += scalars(
+        parts += fields(
+            s,
             ("dt", "dt", ".3g"),
             ("it", "iters", ".0f"),
             ("n/n0", "n_over_n0", ".5f"),
@@ -108,16 +102,16 @@ class Telemetry:
         )
         if extra:
             parts.append(extra)
-        parts += species0(("dn", "drift_n", "+.1e"), ("dE", "drift_E", "+.1e"))
+        parts += fields(first, ("dn", "drift_n", "+.1e"), ("dE", "drift_E", "+.1e"))
         # coupled species only; dE is a prior average over the control points, these two are not
-        parts += scalars(("dEmax", "drift_E_max", ".1e"), ("dEspr", "drift_E_spread", ".1e"))
+        parts += fields(s, ("dEmax", "drift_E_max", ".1e"), ("dEspr", "drift_E_spread", ".1e"))
         ess_vals = [e for e in (sp.get("ess") or []) if e is not None]
         if ess_vals:
             worst = min(ess_vals)
             parts.append(
                 f"ess={100 * worst / self.batchsize:.0f}%" if self.batchsize else f"ess={worst:.0f}"
             )
-        parts += scalars(("err", "err", ".2g"), ("fres", "fres", ".3g"))
+        parts += fields(s, ("err", "err", ".2g"), ("fres", "fres", ".3g"))
         if s.get("flag") is not None:
             parts.append(f"[{s['flag']}/{s.get('reason')}]")
         return " ".join(parts)
@@ -161,8 +155,7 @@ class Telemetry:
         np.savez_compressed(path, **out)
 
     def plot(self, pdf, *, refs=None):
-        """Render stepping.pdf into the caller-owned PdfPages; refs supplies guide-line values, so
-        telemetry never reads cfg itself."""
+        """Render stepping.pdf into the caller-owned PdfPages; refs supplies guide-line values."""
         from .telemetry_plots import plot_stepping
 
         plot_stepping(self, pdf, refs or {})

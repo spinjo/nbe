@@ -1,9 +1,9 @@
 # Scenario iia of arXiv:2603.22391 (thermal electrophilic relic): a complex scalar phi (dofs=2, mass
 # m_phi) and a kinetically mixed dark photon A' (dofs=3, mass r*m_phi) as extra equilibrium dofs of
 # the EM bath. neff_nomix physics otherwise -- the neutrino sector is untouched, so the only change
-# is the EM equation of state. The inherited qed_order=3 is wanted here: the paper carries the QED
-# EoS too (p_int in its eq. 6b). Paper Fig. 2: N_eff rises from ~1.5 at m_phi = 1 MeV to ~3.03 at
-# 30 MeV.
+# is the EM equation of state. qed_order=3 is PINNED below: the paper carries the QED EoS too
+# (p_int in its eq. 6b) at that order, and the archived BSM campaign (scan38/39, paper/neff_iia)
+# ran it. Paper Fig. 2: N_eff rises from ~1.5 at m_phi = 1 MeV to ~3.03 at 30 MeV.
 #   venv/bin/python run.py --config-name=neff_iia model.bsm.m_phi=10 model.bsm.r=2.01
 defaults:
  - neff_nomix
@@ -13,6 +13,10 @@ exp_type: neff_iia   # not inherited: neff.yaml's `neff` would run a plain SM ne
 exp_name: neff_iia
 
 model:
+ background:
+  qed_order: 3         # pinned against the family's 4: the paper's own order, and the order every
+                       # archived BSM arm ran. The plane is a BSM - SM difference, so the order
+                       # cancels in it -- this is provenance, not physics
  bsm:
   enabled: true        # false -> bit-identical to neff_nomix (the SM anchor arm of the mass scan)
   m_phi: 10.0          # MeV, the paper's chi^2 minimum

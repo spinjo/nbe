@@ -1,0 +1,10 @@
+# The quick look WITHOUT mixing: the no-mixing partner of neff_fast, same rung.
+# (neff_fast - neff_fast_nomix) is the mixing imprint at screening accuracy; neff_precision minus
+# neff_precision_nomix is the same difference at the quoted accuracy (+5.574e-4).
+#   venv/bin/python run.py --config-name=neff_fast_nomix
+defaults:
+ - neff_nomix                     # the physics LEG
+ - neff_screening                 # the stepping RUNG
+ - _self_
+
+exp_name: neff_fast_nomix

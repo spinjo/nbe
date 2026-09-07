@@ -381,7 +381,7 @@ class MarchingExperiment(BaseExperiment):
             parts = []
             for ip, particle in enumerate(self.particles):
                 y_s = broadcast_(particle.sample(1)[0].reshape(-1).detach())  # shared across ranks
-                bd, per = self.bath.get_collision_breakdown(y_s, nsamples, ip=ip, by_process=True)
+                bd, per = self.bath.get_collision_breakdown(y_s, nsamples, ip=ip)
                 for key, value in points[ip].items():
                     record_feature(feats[ip], key, value)
                 # per-process contribution pages only when there is something to split

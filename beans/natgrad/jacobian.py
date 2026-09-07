@@ -3,11 +3,10 @@ import torch.func
 
 
 class PerSampleJacobian:
-    """Per-sample Jacobian of a pure scalar function, J[s, :] = d fn / dtheta.
+    """Per-sample Jacobian J[s, :] = d fn / dtheta of a vmap-pure scalar fn(theta, *args_s).
 
-    fn(theta, *args_s) -> scalar must be torch.func-pure: no BatchNorm, no dim-0 reductions, no
-    data-dependent control flow. args are (Ns, ...) tensors vmapped over dim 0, theta is shared.
-    values (Ns,) and J (Ns, Np) are taken at the theta of construction; evaluate() re-reads it.
+    args are (Ns, ...) tensors vmapped over dim 0; theta is shared and read live, so values (Ns,)
+    and J (Ns, Np) are frozen at construction while evaluate() re-reads theta.
     """
 
     def __init__(self, fn, theta, args, chunk_size=None):

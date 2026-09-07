@@ -134,7 +134,7 @@ class _Pages:
 
     def species(self, name, **kw):
         lines = [
-            (rf"$p_{j}$" if self.ns > 1 else None, self.tel.get_species_line(name, j))
+            (rf"$p_{j}$" if self.ns > 1 else None, self.tel.species_line(name, j))
             for j in range(self.ns)
         ]
         return self.multi(lines, **kw)
@@ -190,7 +190,7 @@ def _outcome_pages(pg):
         held = pg.tel.step.get("held", [])
 
         def draw(ax):
-            xs, ys = _cumsum(pg.clock, pg.tel.get_species_line(name, 0), skip=held)
+            xs, ys = _cumsum(pg.clock, pg.tel.species_line(name, 0), skip=held)
             drew = _draw(ax, xs, ys)
             ax.axhline(0.0, color="k", ls="--", lw=0.5)
             ax.set_ylabel(ylabel)
@@ -220,11 +220,6 @@ def _mc_variance_pages(pg):
     )
     pg.page(
         "MC variance",
-        "PSIS k̂ tail reliability of the same s/q weights; k>0.7 ⇒ variance untrustworthy",
-        pg.species("tail_k", ylabel="pareto-k", hlines=(0.7,)),
-    )
-    pg.page(
-        "MC variance",
         "median per-draw z-score of the collision term, median(|C/H| / std) over the outer samples "
         "(~0.67 at detailed balance; the integral's SNR is ~sqrt(B) larger)",
         pg.species("snr", ylabel="median |C/H| / std (per draw)", scale="log"),
@@ -234,11 +229,6 @@ def _mc_variance_pages(pg):
         "IS-integrated MC std over integrated |C/H| (per-sample sampling quality; compare across "
         "runs at equal collision.nsamples — the madnis variance-reduction meter)",
         pg.species("sigma_rel", ylabel="sigma_rel", scale="log"),
-    )
-    pg.page(
-        "MC variance",
-        "largest single draw's share of the flux, max|s/q| / Σ|s/q|",
-        pg.species("max_share", ylabel="max weight share"),
     )
     pg.page(
         "MC variance",
@@ -360,7 +350,7 @@ def _pin_tracking_pages(pg):
         def draw(ax):
             drew = motion(ax)
             for j in range(ns):
-                xs, ys = _xy(clock, tel.get_species_line(f"pin_{c}", j))
+                xs, ys = _xy(clock, tel.species_line(f"pin_{c}", j))
                 pts = [(x, abs(y)) for x, y in zip(xs, ys, strict=True) if y]
                 if pts:
                     ax.plot(*_unzip(pts), ":", lw=1, color=cmap(j), alpha=0.6)

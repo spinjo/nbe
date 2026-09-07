@@ -551,9 +551,7 @@ class NeffNoMixingExperiment(MarchingExperiment):
                 # recomputed AFTER the broadcast: the draw's own logp is the density of the
                 # pre-broadcast local sample, which every non-master rank has just discarded
                 q_s = neutrino.get_log_prob(y_s).reshape(-1).exp().detach()
-                bd, per = self.bath.get_collision_breakdown(
-                    y_s, nsamples, ip=nu_ip, by_process=True
-                )
+                bd, per = self.bath.get_collision_breakdown(y_s, nsamples, ip=nu_ip)
                 collision_breakdown_features(
                     feats,
                     bd,
@@ -599,9 +597,7 @@ class NeffNoMixingExperiment(MarchingExperiment):
         w = y_s**2 * y_s / (2.0 * math.pi**2) / q_s.clamp(min=self.bath.tiny)  # measure * E * 1/q
         # SAME budget as the nu_e leg above: the two are differenced, so a cheaper partner draw would
         # let the noisier leg dominate the reported ratio
-        _, per_x = self.bath.get_collision_breakdown(
-            y_s, nsamples, ip=self.neutrino_ips[1], by_process=True
-        )
+        _, per_x = self.bath.get_collision_breakdown(y_s, nsamples, ip=self.neutrino_ips[1])
         tr = {}
         for ip, per, keys in (
             (self.neutrino_ips[0], per_e, keys_e),

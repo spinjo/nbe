@@ -19,34 +19,23 @@ from beans.logger import LOGGER
 _flow_counter = itertools.count()
 
 
-def _param_key(name):
-    # drop the build-order-dependent flowN_: prefix so saved params reload under any index
-    return name.split(":", 1)[1]
-
-
 @dataclass(frozen=True)
 class FlowLayout:
     """Which flow column carries which integration variable. The first free leg's azimuth is the
     gauge angle about the pinned observed leg: drawn, never flowed."""
 
-    y: tuple  # per free leg: column of its momentum
-    costheta: tuple  # per free leg: column of its polar angle
-    dphi: tuple  # per free leg: column of its relative azimuth; None for the gauge leg
+    legs: tuple  # per free leg: its (momentum, polar, azimuth) columns; gauge azimuth is None
     randoms: slice  # trailing final-state randoms
     dim: int
 
     @classmethod
     def of(cls, term):
-        n_random = 3 * len(term.idxs_out) - 4
-        y, costheta, dphi, col = [], [], [], 0
+        legs, col = [], 0
         for j in range(len(term.idxs_in) - 1):
-            y.append(col)
-            costheta.append(col + 1)
-            dphi.append(None if j == 0 else col + 2)
+            legs.append((col, col + 1, None if j == 0 else col + 2))
             col += 2 if j == 0 else 3  # 3 columns per free leg, minus the gauge leg's dphi
-        return cls(
-            tuple(y), tuple(costheta), tuple(dphi), slice(col, col + n_random), col + n_random
-        )
+        n_random = 3 * len(term.idxs_out) - 4
+        return cls(tuple(legs), slice(col, col + n_random), col + n_random)
 
 
 class FlowCondition:
@@ -257,11 +246,14 @@ class MadnisSampler:
         return self.flow_inv.parameters()
 
     def state_dict(self):
-        """The flow parameters, keyed without the build-order prefix (fwd and inv share storage)."""
-        return {_param_key(k): v.detach().clone() for k, v in self.flow_fwd.global_params.items()}
+        """The flow parameters, keyed without the build-order flowN_ prefix so they reload under
+        any index (fwd and inv share storage)."""
+        return {
+            k.split(":", 1)[1]: v.detach().clone() for k, v in self.flow_fwd.global_params.items()
+        }
 
     def _load(self, state):
-        params = {_param_key(k): v for k, v in self.flow_fwd.global_params.items()}
+        params = {k.split(":", 1)[1]: v for k, v in self.flow_fwd.global_params.items()}
         if {k: v.shape for k, v in state.items()} != {k: v.shape for k, v in params.items()}:
             raise ValueError(
                 f"madnis flow state for {self.term!r} does not match this flow at "
@@ -279,17 +271,19 @@ class MadnisSampler:
         base_shape = ys[0].shape  # (Ns, N)
 
         u_cols, ld_to = [], []
-        for j, (idx, y_k, (phi_k, theta_k)) in enumerate(zip(i_rest, ys, angles, strict=True)):
+        for (_, _, col_dphi), idx, y_k, (phi_k, theta_k) in zip(
+            lay.legs, i_rest, ys, angles, strict=True
+        ):
             u_yk, ld_to_k = term.particles[idx].map_to_unit(y_k)
             ld_to.append(ld_to_k)
             u_cols += [u_yk, (theta_k.cos() + 1) / 2]
-            if lay.dphi[j] is not None:
+            if col_dphi is not None:
                 u_cols.append(phi_k / (2 * math.pi))
         u = torch.cat([torch.stack(u_cols, dim=-1), randoms], dim=-1)  # (Ns, N, D)
 
         # the flow sees one condition per row of the (Ns*N, D) grid, so repeat over the inner axis
         cond = self.condition.columns(y1)
-        cond_grid = cond.unsqueeze(1).expand(*base_shape, -1).reshape(-1, cond.shape[-1])
+        cond_grid = cond.unsqueeze(1).expand(*base_shape, -1).reshape(-1, self.condition.dim)
         v_flat, det_flat = phasespace.apply_function(
             self.flow_fwd, u.reshape(-1, self.dim), cond_grid
         )
@@ -299,14 +293,16 @@ class MadnisSampler:
         det = torch.where(torch.isfinite(det) & (det > term.tiny), det, torch.zeros_like(det))
 
         ys_out, angles_out, factors = [], [], []
-        for j, idx in enumerate(i_rest):
-            y_kp, ld_from_k = term.particles[idx].map_from_unit(v[..., lay.y[j]])
-            theta_k = torch.arccos((2 * v[..., lay.costheta[j]] - 1).clamp(-1.0, 1.0))
-            phi_k = angles[j][0] if lay.dphi[j] is None else 2 * math.pi * v[..., lay.dphi[j]]
+        for (col_y, col_cos, col_dphi), idx, ld_to_k, (phi_drawn, _) in zip(
+            lay.legs, i_rest, ld_to, angles, strict=True
+        ):
+            y_kp, ld_from_k = term.particles[idx].map_from_unit(v[..., col_y])
+            theta_k = torch.arccos((2 * v[..., col_cos] - 1).clamp(-1.0, 1.0))
+            phi_k = phi_drawn if col_dphi is None else 2 * math.pi * v[..., col_dphi]
             ys_out.append(y_kp)
             # the flow's reshaping of the angles rides in det, so their density stays uniform
             angles_out.append((phi_k, theta_k))
-            factors.append((ld_to[j] + ld_from_k).exp())
+            factors.append((ld_to_k + ld_from_k).exp())
 
         if self.trainer is not None and for_training:
             self._arm(y1, base_shape, v, det, log_probs, ld_to, cond_grid)
@@ -363,8 +359,8 @@ class MadnisSampler:
         log_q = det_flat.log().view(v.shape[:-1])  # |du/dv| = 1/det_fwd
         term = self.term
         with self.i_rest_prepared(row):  # angle and final dims are uniform-base and contribute 0
-            for j, idx in enumerate(term.idxs_in[1:]):
-                y_base, ld_from_k = term.particles[idx].map_from_unit(u[..., self.layout.y[j]])
+            for (col_y, _, _), idx in zip(self.layout.legs, term.idxs_in[1:], strict=True):
+                y_base, ld_from_k = term.particles[idx].map_from_unit(u[..., col_y])
                 log_q = log_q + term.particles[idx].partner_log_prob(y_base) + ld_from_k
         return log_q
 
@@ -374,8 +370,6 @@ class MadnisSampler:
             return
         s, trainer = self.stash, self.trainer
         self.stash = None  # a degenerate draw (no c mass) leaves no stash to train on
-        if trainer is None:  # armed without a trainer: nothing to resample for
-            return
         with torch.no_grad():
             weighted = (s.row_weight.reshape(-1, 1) * integrand.detach()).reshape(-1)
             ok = torch.isfinite(weighted) & torch.isfinite(s.log_q) & torch.isfinite(s.v).all(-1)
@@ -459,10 +453,7 @@ class MadnisFlows:
             if m is None or m.trainer is None or m.stash is None:
                 continue
             if isinstance(m.stash, ArmedStash):
-                raise RuntimeError(
-                    f"{key}: collision_contribution left an armed stash -- its override must call "
-                    "madnis.finish_stash(integrand) before returning"
-                )
+                raise RuntimeError(f"{key}: collision_contribution must finish_stash(integrand)")
             diagnostics[key] = m.trainer.step(m.stash)
             m.stash = None
         return diagnostics

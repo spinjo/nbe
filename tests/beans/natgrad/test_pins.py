@@ -17,8 +17,6 @@ from beans.natgrad.solvers import (
     NaiveEighSolver,
 )
 
-from .conftest import DenseOp
-
 NS, NP = 32, 12
 
 
@@ -46,7 +44,7 @@ def _rows(w, q, E, g, ebar_t, scales, energy=True, number=True):
 
 
 def _bound(solver, J, w, rows, gnorm, rcond=1e-10):
-    solver.factorize(DenseOp(J), torch.zeros(NS), weights=w)
+    solver.factorize(J, torch.zeros(NS), weights=w)
     return PinChannel(rows, torch.as_tensor(gnorm), rcond=rcond).bind(solver)
 
 

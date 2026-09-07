@@ -86,7 +86,7 @@ class FakeStepper:
 class FakeFixedController(StepController):  # the base supplies ceiling()
     def __init__(self, dlogx):
         self.dlogx = dlogx
-        self.dlogx_floor = dlogx  # as FixedStep: on_reject is then a well-defined no-op
+        self.dlogx_floor = dlogx  # so this fake's own on_reject is a well-defined no-op
         self.on_reject_calls = 0
 
     # `logx` says which ceiling the control state may sit at; the march passes it so the state
