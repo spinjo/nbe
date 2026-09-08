@@ -1,7 +1,9 @@
-"""The pretrain-gate verdict/retry, particle reinit, and the MadNIS flow pretrain.
-Fakes and small real-flow fixtures only, per the standing no-heavy-e2e preference."""
+"""The pretrain-gate verdict/retry, particle reinit, and the MadNIS flow pretrain, on fakes."""
+
+import types
 
 import pytest
+from omegaconf import OmegaConf
 
 from beans.telemetry import Telemetry
 from experiments.pretrain import (
@@ -12,20 +14,17 @@ from experiments.pretrain import (
 )
 
 
-class _Cfg(dict):
-    """Minimal stand-in for an OmegaConf node: attribute access + .get(...)."""
-
-    def __getattr__(self, key):
-        try:
-            return self[key]
-        except KeyError:
-            raise AttributeError(key) from None
-
-
 class _GateExp:
     def __init__(self, gate_tol=0.1, gate_strict=True, gate_retries=2):
-        self.cfg = _Cfg(
-            pretrain=_Cfg(gate_tol=gate_tol, gate_strict=gate_strict, gate_retries=gate_retries)
+        self.cfg = OmegaConf.create(
+            {
+                "pretrain": {
+                    "gate_tol": gate_tol,
+                    "gate_strict": gate_strict,
+                    "gate_retries": gate_retries,
+                    "reinit_on_retry": False,
+                }
+            }
         )
         self.scheduler_resets = 0
 
@@ -44,6 +43,7 @@ def _gate_evaluate(rels):
 
 
 def test_pretrain_gate_retry_melts_a_convergence_miss():
+    """A retry that passes the gate leaves the run marching, with a fresh lr schedule."""
     exp = _GateExp()
     retrains = []
     enforce_pretrain_gate(
@@ -56,6 +56,7 @@ def test_pretrain_gate_retry_melts_a_convergence_miss():
 
 
 def test_pretrain_gate_strict_raises_after_exhausted_retries():
+    """A strict gate that never passes raises once the retries are spent."""
     exp = _GateExp(gate_retries=2)
     retrains = []
     with pytest.raises(RuntimeError, match="bad IC"):
@@ -67,6 +68,7 @@ def test_pretrain_gate_strict_raises_after_exhausted_retries():
 
 
 def test_pretrain_gate_non_strict_warns_and_returns():
+    """A non-strict gate records the failed verdict and marches on."""
     exp = _GateExp(gate_strict=False, gate_retries=0)
     enforce_pretrain_gate(exp, _gate_evaluate([0.5]), lambda: None, fail_hint="bad IC")
     assert exp.pretrain_gate_passed is False
@@ -85,62 +87,55 @@ class _FakeParticle:
 
 
 def test_reinit_pretrain_particles_seeds_each_particle_distinctly():
-    exp = _Cfg(rank=0, cfg=_Cfg(seed=7), particles=[_FakeParticle(), _FakeParticle()])
+    """Each particle is redrawn from its own sub-seed, the same one on every call for an attempt."""
+    exp = types.SimpleNamespace(
+        cfg=OmegaConf.create({"seed": 7}), particles=[_FakeParticle(), _FakeParticle()]
+    )
     reinit_pretrain_particles(exp, attempt=1)
-    assert exp.particles[0].seeds == [7 + 10_000]
-    assert exp.particles[1].seeds == [7 + 10_000 + 97]
+    reinit_pretrain_particles(exp, attempt=1)
+    first, second = (p.seeds for p in exp.particles)
+    assert first[0] != second[0]
+    assert first == [first[0]] * 2 and second == [second[0]] * 2
 
 
 def test_reinit_pretrain_particles_skips_unsupported_particles():
-    # AbstractParticle.reinit_generator_params raises NotImplementedError; the retry treats that as
-    # "nothing to redraw" rather than a failure
-    class _NoReinit:
-        def reinit_generator_params(self, sub_seed=None):
-            raise NotImplementedError
-
-    exp = _Cfg(rank=0, cfg=_Cfg(seed=7), particles=[_NoReinit(), _FakeParticle(unsupported=True)])
-    reinit_pretrain_particles(exp, attempt=1)  # neither particle raises out of this call
+    """A particle with no reinit-able generator is skipped, not treated as a failure."""
+    exp = types.SimpleNamespace(
+        cfg=OmegaConf.create({"seed": 7}), particles=[_FakeParticle(unsupported=True)]
+    )
+    reinit_pretrain_particles(exp, attempt=1)  # does not raise
+    assert exp.particles[0].seeds == []
 
 
-def test_pretrain_gate_default_retrain_reinits_particles_when_flagged(monkeypatch):
+@pytest.mark.parametrize("reinit", [True, False])
+def test_pretrain_gate_default_retrain_reinits_particles_only_when_flagged(monkeypatch, reinit):
+    """The default retrain re-runs train(), redrawing the particles only under reinit_on_retry."""
     import experiments.pretrain as pretrain_module
 
     calls = []
     monkeypatch.setattr(pretrain_module.BaseExperiment, "train", lambda self: calls.append(self))
 
-    exp = _Cfg(
-        rank=0,
-        cfg=_Cfg(
-            seed=7,
-            pretrain=_Cfg(gate_tol=0.1, gate_strict=True, gate_retries=1, reinit_on_retry=True),
+    exp = types.SimpleNamespace(
+        cfg=OmegaConf.create(
+            {
+                "seed": 7,
+                "pretrain": {
+                    "gate_tol": 0.1,
+                    "gate_strict": True,
+                    "gate_retries": 1,
+                    "reinit_on_retry": reinit,
+                },
+            }
         ),
         particles=[_FakeParticle()],
         _init_scheduler=lambda reset=False: None,  # the retry re-creates the lr schedule
     )
     enforce_pretrain_gate(exp, _gate_evaluate([0.5, 0.05]), fail_hint="bad IC")
     assert calls == [exp]
-    assert exp.particles[0].seeds == [7 + 10_000]  # attempt=1, particle index 0
+    assert (exp.particles[0].seeds != []) is reinit
 
 
-def test_pretrain_gate_default_retrain_skips_reinit_when_off(monkeypatch):
-    import experiments.pretrain as pretrain_module
-
-    monkeypatch.setattr(pretrain_module.BaseExperiment, "train", lambda self: None)
-
-    exp = _Cfg(
-        rank=0,
-        cfg=_Cfg(
-            seed=7,
-            pretrain=_Cfg(gate_tol=0.1, gate_strict=True, gate_retries=1, reinit_on_retry=False),
-        ),
-        particles=[_FakeParticle()],
-        _init_scheduler=lambda reset=False: None,
-    )
-    enforce_pretrain_gate(exp, _gate_evaluate([0.5, 0.05]), fail_hint="bad IC")
-    assert exp.particles[0].seeds == []
-
-
-# --------------------------------------------------------------------------- madnis_pretrain (B1)
+# ------------------------------------------------------------------------- madnis_pretrain
 
 
 class _StepperStub:
@@ -151,7 +146,7 @@ class _StepperStub:
         self.particles = particles
         self._extra_particles = []
         self.ips = list(range(len(particles)))
-        self.tel = Telemetry(len(particles))
+        self.tel = Telemetry(len(particles), 100)
         self.condition_dim = condition_dim
 
     @staticmethod
@@ -179,7 +174,6 @@ def _madnis_cfg(**pretrain):
         train_nsamples=2,
         plateau_patience=50,
         plateau_tol=0.02,
-        warn_ratio=0.9,
     )
     base.update(pretrain)
     madnis = OmegaConf.merge(MADNIS_CFG, {"training": TRAIN_CFG, "pretrain": base})
@@ -198,26 +192,32 @@ def _pretrain_fixture(cfg):
 
 
 def test_madnis_pretrain_trains_and_records_curves():
+    """The pretrain publishes its curves and meters as telemetry aux, one entry per iteration."""
     from tests.beans.conftest import TRAIN_CFG
 
     cfg = _madnis_cfg()
     stepper, bath, condition0 = _pretrain_fixture(cfg)
-    out = madnis_pretrain(stepper, bath, cfg, logx0=0.0, condition0=condition0)
-    assert out["iterations"] == 3
-    assert len(stepper.tel.aux["madnis_pretrain_loss_pre"]) == 3
-    assert len(out["std_ratio"]) == 1
+    madnis_pretrain(stepper, bath, cfg, logx0=0.0, condition0=condition0)
+    aux = stepper.tel.aux
+    assert len(aux["madnis_pretrain_loss_pre"]) == 3
+    assert len(aux["madnis_pretrain_ess"]) == 3
+    assert len(aux["madnis_pretrain_std_ratio"]) == 1  # one per species
+    assert len(aux["madnis_pretrain_wall"]) == 1
     # the pretrain's train_nsamples override is restored for the march that follows
     assert bath.process_list[0].madnis.trainer.train_nsamples == TRAIN_CFG["train_nsamples"]
 
 
 def test_madnis_pretrain_is_a_noop_when_disabled():
+    """With the flow disabled the pretrain returns without building anything."""
     cfg = _madnis_cfg(enabled=False)
     stepper, bath, condition0 = _pretrain_fixture(cfg)
-    assert madnis_pretrain(stepper, bath, cfg, logx0=0.0, condition0=condition0) is None
+    madnis_pretrain(stepper, bath, cfg, logx0=0.0, condition0=condition0)
     assert bath.process_list[0].madnis is None  # not even built
+    assert stepper.tel.aux == {}
 
 
 def test_plateaued_predicate():
+    """The plateau test fires on a flat curve only, and never before it has the history."""
     flat = [1.0] * 80
     assert _plateaued(flat, patience=50, tol=0.02)
     assert not _plateaued(list(range(80, 0, -1)), patience=50, tol=0.02)

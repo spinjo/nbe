@@ -1,4 +1,4 @@
-"""NLO amplitude (experiments/phi4/amplitude.py): shape/finiteness gates and the eta scaling."""
+"""The phi4 NLO amplitude: shape and finiteness gates, and the eta scaling of the matter cut."""
 
 import math
 
@@ -39,6 +39,7 @@ PROCESSES = [
 
 @pytest.mark.parametrize("process_type,n,idxa,idxb", PROCESSES)
 def test_get_amp_NLO_shape_and_finite(process_type, n, idxa, idxb, Ns=3, N=5):
+    """Every process type returns a real, finite (Ns, N) amplitude."""
     torch.manual_seed(0)
     particles = _prepared([1.0] * n, Ns)
     couplings = _couplings(n)
@@ -54,8 +55,8 @@ def test_get_amp_NLO_shape_and_finite(process_type, n, idxa, idxb, Ns=3, N=5):
 
 
 def test_loop_integral_scales_with_the_occupation():
-    """The matter cut is INT dk f(k)..., so it must track the particle's own eta; the normalized
-    E_q[.] the loop integral returns carries none of that scale on its own."""
+    """The matter cut integrates over the occupation, so it must track the particle's own eta,
+    which the normalized expectation the loop integral returns does not carry on its own."""
     torch.manual_seed(0)
     particle = direct_particle(1.0)
     particle.prepare(torch.zeros(1, 0))

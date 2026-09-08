@@ -5,7 +5,12 @@ import pytest
 import torch
 from scipy.special import gammaln
 
-from beans.generator import GammaMixture, RelativeKineticEnergyGenerator, gamma_log_prob
+from beans.generator import (
+    GammaMixture,
+    RelativeKineticEnergyGenerator,
+    align_row_params,
+    gamma_log_prob,
+)
 from beans.quadrature import resolve_use_hermgauss
 
 GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1)
@@ -28,7 +33,7 @@ def test_log_prob_matches_manual_unpack(n_dist):
     log_w, conc, rate = gm._unpack_params(params)
     z = y.unsqueeze(-1)
     comp = log_w.unsqueeze(1) + gamma_log_prob(z, conc.unsqueeze(1), rate.unsqueeze(1))
-    expected = torch.logsumexp(comp, dim=-1).clamp(min=math.log(gm.tiny))
+    expected = torch.logsumexp(comp, dim=-1).clamp(min=gm._log_tiny)
     assert lp.shape == (4, 64)
     torch.testing.assert_close(lp, expected)
 
@@ -172,8 +177,8 @@ def test_general_moment_batched_matches_per_sample_vmap():
     def g_func(y):
         return y**2 + torch.exp(-y)
 
-    ref = gm.general_moment(params, g_func)
-    out = torch.func.vmap(lambda p: gm.general_moment(p, g_func))(params)
+    ref = gm.general_moment(params, g_func, use_hermgauss=False)
+    out = torch.func.vmap(lambda p: gm.general_moment(p, g_func, use_hermgauss=False))(params)
     torch.testing.assert_close(out, ref)
 
 
@@ -260,3 +265,32 @@ def test_rkeg_general_moment_grad_finite(use_hermgauss):
     assert grads.shape == params.shape
     assert grads.isfinite().all()
     assert grads.abs().sum() > 0
+
+
+def test_align_row_params_padding_preserves_the_mixture_sum():
+    """align_row_params only pads axes that broadcast away, so the mixture sum is unchanged."""
+    torch.manual_seed(30)
+    n_dist = 6
+    lw = torch.log_softmax(torch.randn(n_dist, dtype=torch.float64), -1)
+    conc = torch.rand(n_dist, dtype=torch.float64) + 1
+    rate = torch.rand(n_dist, dtype=torch.float64) + 0.5
+    z1 = torch.rand(20, dtype=torch.float64)
+    lw2, c2, r2 = align_row_params(lw, conc, rate, z1)
+    ref_direct = (lw.exp() * torch.special.gammainc(conc, rate * z1.unsqueeze(-1))).sum(-1)
+    ref_padded = (lw2.exp() * torch.special.gammainc(c2, r2 * z1.unsqueeze(-1))).sum(-1)
+    torch.testing.assert_close(ref_padded, ref_direct, rtol=0, atol=0)
+
+    R = 4
+    lwr = torch.log_softmax(torch.randn(R, n_dist, dtype=torch.float64), -1)
+    concr = torch.rand(R, n_dist, dtype=torch.float64) + 1
+    rater = torch.rand(R, n_dist, dtype=torch.float64) + 0.5
+    zr1 = torch.rand(R, dtype=torch.float64)
+    lwr2, _, _ = align_row_params(lwr, concr, rater, zr1)
+    assert torch.equal(lwr2, lwr)  # no-op: n_extras=0 (batch_rank=1, ref.ndim=1)
+
+    zr3 = torch.rand(R, 9, 16, dtype=torch.float64)
+    lwr3, cr3, rr3 = align_row_params(lwr, concr, rater, zr3)
+    assert lwr3.shape == (R, 1, 1, n_dist)
+    # broadcasts correctly against zr3.unsqueeze(-1)
+    out = (lwr3.exp() * torch.special.gammainc(cr3, rr3 * zr3.unsqueeze(-1))).sum(-1)
+    assert out.shape == zr3.shape

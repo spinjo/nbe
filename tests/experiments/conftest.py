@@ -1,8 +1,4 @@
-"""Shared doubles for the experiments tests: the EM electron surface every neff test builds on.
-
-fp64 is the default throughout -- the entropy references and the Gauss-Newton solve's conditioning
-depend on it, and `tests/conftest.py` restores the caller's dtype afterwards.
-"""
+"""Shared doubles for the experiments tests: the EM electron surface every neff test builds on."""
 
 import pytest
 import torch

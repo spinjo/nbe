@@ -1,18 +1,15 @@
-"""The coupling source: the committed energy flux a bath reads off the fit change by quadrature,
-Q = [rho(fit) - rho(history)]/coef, instead of an MC ratio at a repeated control point."""
+"""The coupling source: the committed energy flux a bath reads off the fit change by quadrature."""
 
 import pytest
 import torch
 
-from beans.ode import BDF2, CrankNicolson, FrozenSolution, ImplicitEuler
-from beans.ode.schemes import SchemeInputs
+from beans.ode import BDF2, FrozenSolution, ImplicitEuler
 
 from .conftest import ConstParticle, LinearBath, make_stepper
 
 
 class MomentParticle(ConstParticle):
-    """rho == the fitted g itself, so the moment is linear and the source is (g_live - history)/coef
-    in closed form."""
+    """rho == the fitted g itself, so the moment is linear and the source is in closed form."""
 
     def get_energy_density(self):
         return self.theta[0].detach().expand(self._rho.shape[0]).clone()
@@ -44,40 +41,8 @@ def _run(scheme, lam=0.5, dlogx=0.1, old_solutions=None, dlogx_prevs=None, **pic
     return toy, bath, stepper, g_minus, res
 
 
-@pytest.mark.parametrize("scheme", [ImplicitEuler(), BDF2(), CrankNicolson()])
-def test_history_weights_reproduce_the_target_the_scheme_builds(scheme):
-    """The weights must reconstruct build()'s target on every rung, self-starts included."""
-    torch.manual_seed(0)
-    n = 6
-    g_minus, g_prev, g_prev2 = (torch.randn(n) for _ in range(3))
-    step = torch.randn(n)
-    live = type("L", (), {"step_term": step, "std": torch.zeros(n), "kappa": None})()
-    for prev, prev2 in ((None, None), (g_prev, None), (g_prev, g_prev2)):
-        inp = SchemeInputs(
-            g_minus,
-            live,
-            0.1,
-            g_prev=prev,
-            dlogx_prev=None if prev is None else 0.08,
-            g_prev2=prev2,
-            dlogx_prev2=None if prev2 is None else 0.07,
-        )
-        w_m, w_p, w_p2, coef = scheme.history_weights(inp.dlogx, inp.dlogx_prev, inp.dlogx_prev2)
-        history = w_m * g_minus
-        if prev is not None:
-            history = history + w_p * g_prev
-        if prev2 is not None:
-            history = history + w_p2 * g_prev2
-        assert torch.allclose(scheme.build(inp).g_target, history + coef * step, atol=1e-12)
-        # a consistent scheme reproduces a constant solution exactly
-        assert w_m + (w_p if prev is not None else 0.0) + (
-            w_p2 if prev2 is not None else 0.0
-        ) == pytest.approx(1.0, abs=1e-12)
-
-
 def test_replay_returns_the_live_moment_and_leaves_theta_untouched():
-    """The replay swaps params in place, so it must restore the optimizer's own tensors bit for
-    bit."""
+    """The replay reads a snapshot's moment and restores the optimizer's own tensors bit for bit."""
     toy = MomentParticle(1.3)
     bath = RecordingBath(toy, lam=0.5)
     stepper = make_stepper(toy, bath)
@@ -95,8 +60,7 @@ def test_replay_returns_the_live_moment_and_leaves_theta_untouched():
 
 
 def test_iterate_zero_is_seeded_with_the_old_slope_not_its_negative():
-    """At iterate 0 rho(fit) == rho(g_minus), where the general formula would return minus the
-    scheme's old slope."""
+    """At iterate 0 the source is the scheme's own old slope, not its negative."""
     h, h_prev = 0.1, 0.08
     prev = MomentParticle(0.6)  # g_{n-1}
     carry = [FrozenSolution({n: t.detach().clone() for n, t in prev.named_parameters()}, ())]
@@ -116,8 +80,7 @@ def test_the_self_start_rung_seeds_a_zero_flux():
 
 
 def test_the_committed_source_is_the_moment_of_the_step_the_scheme_commits():
-    """g_target = history + coef*s_eff, so [rho(fit) - rho(history)]/coef is s_eff's moment up to
-    the solve residual."""
+    """The pushed source is the committed step term's moment, up to the solve residual."""
     h = 0.05
     toy, bath, stepper, g_minus, res = _run(ImplicitEuler(), lam=0.5, dlogx=h)
     assert res["flag"] in ("healthy", "noop")
@@ -129,8 +92,7 @@ def test_the_committed_source_is_the_moment_of_the_step_the_scheme_commits():
 
 
 def test_the_row_spread_separates_a_uniform_transfer_from_a_conditional_one():
-    """drift_E_spread is what the prior-averaged meters cannot see: a uniform fit change spreads
-    exactly 0 and a per-row one reads its own width."""
+    """drift_E_spread reads 0 for a uniform fit change and the row width for a per-row one."""
     toy, _, stepper, g_minus, _ = _run(ImplicitEuler())
     rho_minus = torch.full((8,), g_minus)
     worst, spread = stepper._row_drift({0: (rho_minus, None, None)})

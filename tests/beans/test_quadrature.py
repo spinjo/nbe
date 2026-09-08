@@ -14,24 +14,17 @@ from beans.quadrature import (
 
 @pytest.fixture(autouse=True)
 def _fresh_node_cache():
-    # the node cache is process-global, so a test that counts entries in it is otherwise
-    # order-dependent (and fails under -k / --lf / xdist)
+    # the node cache is process-global, so tests that count entries in it are otherwise
+    # order-dependent
     _nodes_weights.cache_clear()
 
 
-@pytest.mark.parametrize("num", [1, 5, 16, 100, 186])
-def test_nodes_weights(num):
-    """Nodes and weights have the correct shape and are strictly positive."""
-    nodes, weights = get_nodes_weights(num)
-    assert nodes.shape == (num,) and weights.shape == (num,)
-    assert (nodes > 0).all()
-    assert (weights > 0).all()
-
-
-@pytest.mark.parametrize("num", [5, 16, 64])
+@pytest.mark.parametrize("num", [1, 5, 16, 64, 186])
 def test_quadrature_exactness(num):
     """Gauss-Laguerre with n points integrates x^k * e^{-x} exactly for k <= 2n-1."""
     nodes, weights = get_nodes_weights(num)
+    assert nodes.shape == (num,) and weights.shape == (num,)
+    assert (nodes > 0).all() and (weights > 0).all()
     # sum_i w_i x_i^k = int_0^inf x^k e^{-x} dx = k!
     max_degree = min(2 * num - 1, 8)
     for k in range(max_degree + 1):
@@ -45,10 +38,8 @@ def test_quadrature_exactness(num):
 
 
 def test_caching_returns_equal_but_independent_tensors():
-    """Repeated calls hit the cache but each gets its own copy: EMParticle registers these as
-    module buffers, and load_state_dict does buf.copy_(input) in place, so handing out the cached
-    tensor would let one restore -- and every march rollback does one -- rewrite the rule for every
-    later caller in the process."""
+    """Each call gets its own copy: callers register these as buffers that load_state_dict
+    overwrites in place, and a shared tensor would let one restore rewrite the rule for everyone."""
     nodes1, weights1 = get_nodes_weights(10)
     nodes2, weights2 = get_nodes_weights(10)
     assert nodes1 is not nodes2 and weights1 is not weights2
@@ -63,6 +54,7 @@ def test_caching_returns_equal_but_independent_tensors():
 
 
 def test_legendre_caching_returns_equal_but_independent_tensors():
+    """The Legendre rule is cached the same way: equal values, but a fresh tensor per caller."""
     nodes1, weights1 = get_legendre_nodes_weights(8)
     nodes2, weights2 = get_legendre_nodes_weights(8)
     assert nodes1 is not nodes2 and weights1 is not weights2
@@ -110,10 +102,8 @@ def test_default_device_is_resolved_in_the_cache_key():
 
 @pytest.mark.parametrize("num", [4, 16, 64])
 def test_hermite_same_convention_exact_on_sqrt_integrands(num):
-    """The zeta=u^2 folded Hermite rule shares Laguerre's convention, sum w g ~ int_0^inf e^{-zeta}
-    g dzeta with positive nodes and weights, and is exact for g = zeta^{k+1/2} =
-    sqrt(zeta)*polynomial (int e^{-zeta} zeta^{k+1/2} = Gamma(k+3/2)) -- the massive-phase-space
-    integrand class it targets."""
+    """The folded Hermite rule shares Laguerre's convention and is exact on sqrt(zeta)*polynomial,
+    the massive-phase-space integrand class it targets."""
     nodes, weights = get_nodes_weights(num, use_hermgauss=True)
     assert nodes.shape == (num,) and weights.shape == (num,)
     assert (nodes > 0).all() and (weights > 0).all()
@@ -124,9 +114,8 @@ def test_hermite_same_convention_exact_on_sqrt_integrands(num):
 
 
 def test_hermite_beats_laguerre_on_sqrt_branch():
-    """The neff EM source moment int_0^inf e^{-zeta} sqrt(zeta) dzeta = sqrt(pi)/2 has a sqrt(zeta)
-    endpoint branch: folded Hermite is spectral, Laguerre only algebraic, so Hermite at 32 nodes
-    must beat the whole fp64 Laguerre node ceiling by orders."""
+    """On a sqrt(zeta) endpoint branch folded Hermite is spectral and Laguerre only algebraic, so 32
+    Hermite nodes beat the whole fp64 Laguerre ceiling."""
     exact = math.sqrt(math.pi) / 2.0
 
     def err(use_hermgauss, n):

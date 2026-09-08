@@ -25,7 +25,7 @@ def test_shapes(n_dist, num_quad, batchsize=16, nsamples=100):
     def g_func(y):
         return generator.log_prob(params, y) ** 3
 
-    moment = generator.general_moment(params, g_func)
+    moment = generator.general_moment(params, g_func, use_hermgauss=False)
     assert moment.shape == (batchsize,)
 
 
@@ -34,7 +34,7 @@ def test_shapes(n_dist, num_quad, batchsize=16, nsamples=100):
 @pytest.mark.parametrize("power", [1, 2, 5, 9])
 def test_moments_agreement(n_dist, num_quad, power, batchsize=16):
     """Analytic power_moment matches the laggauss general_moment."""
-    torch.manual_seed(0)  # num_quad=16 is borderline vs the 1e-3 tolerance
+    torch.manual_seed(0)
 
     generator = GammaMixture(n_dist=n_dist, num_quad=num_quad, **GEN)
 
@@ -44,13 +44,12 @@ def test_moments_agreement(n_dist, num_quad, power, batchsize=16):
         return y**power
 
     moment_analytical = generator.power_moment(params, power)
-    moment_laggauss = generator.general_moment(params, g_func)
+    moment_laggauss = generator.general_moment(params, g_func, use_hermgauss=False)
     torch.testing.assert_close(moment_analytical, moment_laggauss, atol=1e-3, rtol=1e-5)
 
 
 def test_rate_floor_bounds_broad_components():
-    """rate_floor>0 clamps the rate (mean=conc/rate), forbidding the far-tail components that blow
-    up moments; the default rate_floor=0 leaves the rate free down to the overflow guard."""
+    """rate_floor>0 clamps the rate away from the far-tail components that blow up moments."""
     n_dist, rate_mean = 4, 2.0
     params = torch.zeros(1, 3 * n_dist)
     params[..., 1::3] = -50.0  # rate channel: exp(-50*rate_std) -> ~0 without a floor

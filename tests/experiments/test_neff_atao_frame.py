@@ -1,16 +1,10 @@
-"""The ATAO frame V(x, y) -- the ONE place oscillations and matter effects enter the march.
-
-No Monte Carlo here: V is a closed-form function of H_eff, so every claim about it (limits,
-continuity, no level crossings, the transfer function) is a cheap exact check.
-The vacuum transfer asymptote is also the sign/normalisation test on `mx.h_eff`.
-"""
+"""MatterFrame: the closed-form eigenframe V(x, y) that carries oscillations into the march."""
 
 import math
 
 import pytest
 import torch
 
-from experiments.neff import atao
 from experiments.neff import mixing as mx
 from experiments.neff.atao import MatterFrame
 
@@ -25,12 +19,9 @@ class _Electron:
     mass0 = ME
 
     def __init__(self, rho_ep, logx=0.0):
-        self.rho_ep = rho_ep
+        self.ideal_rho_plus_P = torch.tensor([rho_ep])
         self.logx = logx
         self.tiny = torch.finfo(torch.get_default_dtype()).tiny
-
-    def ideal_rho_plus_P(self):
-        return torch.tensor([self.rho_ep])
 
 
 def _frame(rho_ep, logx=0.0, **angles):
@@ -43,6 +34,7 @@ def _align(V, ref):
 
 
 def test_frame_is_orthogonal_with_ascending_eigenvalues():
+    """V is orthonormal and its columns are labelled by ascending eigenvalue."""
     y = torch.linspace(0.1, 20.0, 9)
     lam, V = _frame(1e-3).frame(y)
     eye = torch.eye(3).expand_as(V)
@@ -51,8 +43,7 @@ def test_frame_is_orthogonal_with_ascending_eigenvalues():
 
 
 def test_the_eigenproblem_is_solved_in_float64_under_a_float32_default():
-    """Eigenvector error is eps_mach*||H||/gap and the spectrum spans ~1e6 gaps at decoupling, so
-    fp32 would be O(1) wrong. The frame promotes internally and casts back."""
+    """Eigenvector error goes as eps_mach*||H||/gap, so the frame promotes and casts back."""
     y64 = torch.linspace(0.5, 10.0, 5, dtype=torch.float64)
     want = _frame(1e-3).frame(y64)[1]
     try:
@@ -68,14 +59,13 @@ def test_the_eigenproblem_is_solved_in_float64_under_a_float32_default():
 
 
 def test_the_vacuum_limit_is_the_pmns_matrix():
-    # kappa -> 0 (late times, low y): H_eff = U dM^2 U^T / 2y, so V = U up to column signs
+    """At kappa -> 0 the frame is the PMNS matrix, up to column signs."""
     lam, V = _frame(0.0).frame(torch.linspace(0.1, 20.0, 7))
     assert torch.allclose(V.abs(), mx.pmns_matrix().abs().expand_as(V), atol=1e-12)
 
 
 def test_the_matter_limit_pins_the_lowest_state_on_the_electron_flavour():
-    # kappa -> infinity (early, high y): the matter term drags the e-like state DOWN, so it is the
-    # LOWEST eigenvalue. This is the sign test on h_eff's Pi_e term (eq. 19 has it negative).
+    """The sign of h_eff's Pi_e term: matter drags the e-like state to the lowest eigenvalue."""
     lam, V = _frame(1e12).frame(torch.tensor([5.0]))
     assert float(V[0, :, 0].abs()[0]) > 1 - 1e-12  # |V_e1| -> 1
     assert float(lam[0, 0]) < 0.0
@@ -83,9 +73,7 @@ def test_the_matter_limit_pins_the_lowest_state_on_the_electron_flavour():
 
 
 def test_sorted_labels_never_cross_over_the_whole_matter_to_vacuum_sweep():
-    """No level crossings: the minimum sorted gap over the whole sweep is the vacuum 1-2 splitting
-    dm2_21, i.e. 0.0296 * omega_31 -- so an ascending-eigenvalue labelling is continuous and needs
-    no tracking."""
+    """No level crossings: the smallest sorted gap over the sweep is the vacuum 1-2 splitting."""
     y = torch.tensor([5.0])
     a = math.exp(0.0) / ME
     w31_vac = float(mx.DM2_31 * a**2 / (2 * y))
@@ -100,8 +88,7 @@ def test_sorted_labels_never_cross_over_the_whole_matter_to_vacuum_sweep():
 
 
 def test_the_frame_turns_continuously_in_both_x_and_y():
-    """V is a one-parameter family in kappa ~ (rho_e + P_e) y^2 / dm2 -- smooth in x through the
-    matter potential and in y through the momentum. A fine sweep of either must not jump."""
+    """A fine sweep of either the matter potential or the momentum must not make V jump."""
     y = torch.tensor([5.0])
     Vs = [_frame(float(r)).frame(y)[1][0] for r in torch.logspace(-12, 12, 600)]
     steps = [float((_align(b, a) - a).abs().max()) for a, b in zip(Vs[:-1], Vs[1:], strict=True)]
@@ -114,17 +101,15 @@ def test_the_frame_turns_continuously_in_both_x_and_y():
 
 
 def test_hellmann_feynman_every_eigenvalue_falls_with_the_matter_potential():
-    # dlam_i/d(rho_e + P_e) = -y |V_ei|^2 <= 0, so the whole spectrum is monotone in the potential
+    """Hellmann-Feynman gives dlam_i/d(rho_e + P_e) = -y |V_ei|^2 <= 0: the spectrum falls."""
     y = torch.tensor([5.0])
     lams = torch.stack([_frame(float(r)).frame(y)[0][0] for r in torch.logspace(-12, 12, 300)])
     assert bool((lams[1:] <= lams[:-1] + 1e-30).all())
 
 
 def test_the_transfer_function_reaches_the_pmns_asymptote():
-    """T(a->b) = sum_i |V_ai|^2 |U_bi|^2 (FPV eq. 4.12): produce flavour a at (x, y), evolve
-    adiabatically, measure flavour b once the frame has relaxed to vacuum. Matter-dominated the
-    e-like state IS eigenstate 1, so T(e->b) = |U_b1|^2; at vacuum V = U and
-    T(e->e) = sum_i |U_ei|^4 = 0.55 -- the two ends of FPV Fig. 5."""
+    """T(a->b) = sum_i |V_ai|^2 |U_bi|^2 runs from |U_b1|^2 in matter to a symmetric stochastic
+    matrix at vacuum."""
     y = torch.tensor([5.0])
     U2 = mx.pmns_matrix().square()
     assert torch.allclose(_frame(1e12).transfer(y)[0, 0], U2[:, 0], atol=1e-10)
@@ -134,12 +119,9 @@ def test_the_transfer_function_reaches_the_pmns_asymptote():
     assert torch.allclose(T, T.mT, atol=1e-12)  # ... symmetric, since V = U at vacuum
 
 
-def test_the_transfer_function_follows_the_SORTED_vacuum_states_under_inverted_ordering():
-    """Eigenstate labels are the ascending eigenvalue, so the vacuum end point has to be sorted the
-    same way: for IO the lightest state is nu_3, and the matter-dominated (e-like, lowest) eigenstate
-    ends on it -- T(e->e) -> |U_e3|^2 = s13^2, i.e. e -> mu, tau almost completely (FPV Fig. 5,
-    right). Pairing the sorted frame with the mass-ordered PMNS columns instead would return 0.68
-    there and break the vacuum asymptote, which is ordering-INDEPENDENT."""
+def test_the_transfer_function_uses_sorted_vacuum_states_under_inverted_ordering():
+    """Under inverted ordering the lowest eigenstate ends on nu_3, so T(e->e) -> |U_e3|^2 in matter
+    while the vacuum asymptote stays ordering-independent."""
     y = torch.tensor([5.0])
     io = dict(dm2_31=-mx.DM2_31 + mx.DM2_21)
     U2 = mx.pmns_matrix().square()
@@ -151,23 +133,9 @@ def test_the_transfer_function_follows_the_SORTED_vacuum_states_under_inverted_o
     assert torch.allclose(T.sum(dim=-1), torch.ones(3), atol=1e-12)
 
 
-def test_the_eigenproblem_is_split_into_workspace_sized_chunks(monkeypatch):
-    """The batched solver's workspace is ~8.5 KB per 3x3 matrix, and one leg of a production step
-    carries ~2e6 momenta -- that OOMed scan40_quick's two production arms. Splitting the batch must
-    change nothing: each matrix is solved independently either way."""
-    H = torch.randn(37, 5, 3, 3, dtype=torch.float64)
-    H = 0.5 * (H + H.mT)
-    want = torch.linalg.eigh(H)
-    monkeypatch.setattr(atao, "EIGH_CHUNK", 16)
-    lam, V = atao.chunked_eigh(H)
-    assert lam.shape == (37, 5, 3) and V.shape == H.shape
-    assert torch.equal(lam, want[0]) and torch.equal(V, want[1])
-
-
 def test_zero_mixing_angles_leave_the_frame_at_the_identity():
-    """The null arm: U = 1 makes H_eff diagonal, and lam_e < lam_2 < lam_3 holds at every (x, y)
-    because the matter term only ever pushes the e entry DOWN. So V = 1 exactly, with no
-    permutation, and the three species march as independent no-mixing flavours."""
+    """With U = 1 the matter term only pushes the e entry down, so V is the identity with no
+    permutation and the three species march as independent flavours."""
     y = torch.linspace(0.1, 20.0, 9)
     for rho in (0.0, 1e-3, 1e6):
         lam, V = _frame(rho, **NULL_ANGLES).frame(y)
@@ -175,11 +143,8 @@ def test_zero_mixing_angles_leave_the_frame_at_the_identity():
 
 
 def test_the_closed_form_frame_reproduces_eigh_over_the_whole_matter_sweep():
-    """The frame no longer builds or diagonalises H_eff: it solves the arrowhead the rank-one
-    matter term collapses onto. That is an EXACT rewrite, so it has to agree with `eigh` on
-    `h_eff` everywhere -- and it stays accurate where eigh's own dynamic range bites, out in the
-    y-tail at the march start where ||H||/gap reaches ~1e9. Compared projector by projector,
-    since column signs are conventional."""
+    """The arrowhead solve is an exact rewrite of eigh(h_eff), compared projector by projector
+    because column signs are conventional."""
     f = _frame(1.53)  # rho_e + P_e at T ~ 50 MeV, in the comoving units MatterFrame reads
     for logx in (-4.605, -3.0, -2.0, 0.0, 2.0):
         f.electron.logx = logx
@@ -195,19 +160,13 @@ def test_the_closed_form_frame_reproduces_eigh_over_the_whole_matter_sweep():
 
 @pytest.mark.parametrize("scale", [1e-3, 1.0])
 def test_the_self_potential_keeps_the_arrowhead_path(scale):
-    """rho_nu is not proportional to Pi_e, so it breaks the rank-one structure `arrowhead_reduction`
-    rests on -- but not the one-parameter pencil, because rho_nu is momentum-integrated. One per-y
-    mu-tau rotation (`mx.matter_arrowhead`) restores the shape, and it has to agree with `eigh` on
-    BOTH the spectrum and the projectors, at a self-term worth 1e-3 of the matter term and at one
-    worth all of it.
-
-    `scale` is relative to rho_e + P_e: physically it is <= 1e-3, and the large arm is there to show
-    the rotation, not a small perturbation, is what makes this exact."""
+    """rho_nu breaks the rank-one structure, and the per-y mu-tau rotation restores it exactly --
+    at a self-term worth a thousandth of the matter term and at one worth all of it."""
     torch.manual_seed(3)
     y = torch.logspace(-1.0, 1.0, 32, dtype=torch.float64)
     m = torch.randn(3, 3, dtype=torch.float64)
     rho_nu = scale * 1e-3 * (m + m.T) / (m + m.T).norm()
-    f = MatterFrame(_Electron(1e-3, 0.0), mx.Couplings(GF), rho_nu_fn=lambda: rho_nu)
+    f = MatterFrame(_Electron(1e-3, 0.0), mx.Couplings(GF), rho_nu_fn=lambda: rho_nu[None])
     f.refresh_rho_nu()
     lam, V = f.frame(y)
     ref_lam, ref_V = torch.linalg.eigh(f.h_eff(y))
@@ -221,10 +180,10 @@ def test_the_self_potential_keeps_the_arrowhead_path(scale):
     assert float((plain - lam).abs().max()) > 0.0
 
 
-@pytest.mark.parametrize("n", [1, 5, 64])
+@pytest.mark.parametrize("n", [1, 64])
 def test_the_self_potential_broadcasts_over_any_momentum_grid(n):
-    """One control point, any number of momenta: the cached rho_nu is a single matrix and the
-    per-y rotation is what carries the y-dependence, so no grid length is special."""
+    """The cached rho_nu is one matrix and the per-y rotation carries the y-dependence, so no
+    momentum-grid length is special."""
     rho_nu = 1e-4 * torch.tensor([[2.0, 1.0, -0.5], [1.0, -1.0, 0.3], [-0.5, 0.3, -1.0]])
     f = MatterFrame(_Electron(1e-3, 0.0), mx.Couplings(GF), rho_nu_fn=lambda: rho_nu[None])
     f.refresh_rho_nu()
@@ -235,26 +194,46 @@ def test_the_self_potential_broadcasts_over_any_momentum_grid(n):
 
 
 def test_the_self_potential_is_traceless_and_gated_below_the_floor():
-    """Only the traceless part acts, and below `rho_nu_floor` even that is dropped: at x_0 the
-    three eigen-occupations are equal up to fit noise, so the traceless rho_nu there is noise."""
+    """Only the traceless part of rho_nu acts, and below rho_nu_floor even that is dropped."""
     y = torch.logspace(-1.0, 1.0, 16, dtype=torch.float64)
     pure_trace = 3.7 * torch.eye(3, dtype=torch.float64)
-    f = MatterFrame(_Electron(1e-3, 0.0), mx.Couplings(GF), rho_nu_fn=lambda: pure_trace)
+    f = MatterFrame(_Electron(1e-3, 0.0), mx.Couplings(GF), rho_nu_fn=lambda: pure_trace[None])
     f.refresh_rho_nu()
     assert f.rho_nu_split == pytest.approx(0.0, abs=1e-15)
     plain, _ = MatterFrame(_Electron(1e-3, 0.0), mx.Couplings(GF)).frame(y)
     assert torch.allclose(f.frame(y)[0], plain, rtol=1e-14)
     tilt = pure_trace + 1e-8 * torch.diag(torch.tensor([1.0, -1.0, 0.0], dtype=torch.float64))
     gated = MatterFrame(
-        _Electron(1e-3, 0.0), mx.Couplings(GF), rho_nu_fn=lambda: tilt, rho_nu_floor=1e-6
+        _Electron(1e-3, 0.0), mx.Couplings(GF), rho_nu_fn=lambda: tilt[None], rho_nu_floor=1e-6
     )
     gated.refresh_rho_nu()
     assert gated._rho_nu is None  # 1.3e-9 of the trace: below the floor
     live = MatterFrame(
-        _Electron(1e-3, 0.0), mx.Couplings(GF), rho_nu_fn=lambda: tilt, rho_nu_floor=1e-12
+        _Electron(1e-3, 0.0), mx.Couplings(GF), rho_nu_fn=lambda: tilt[None], rho_nu_floor=1e-12
     )
     live.refresh_rho_nu()
     assert live._rho_nu is not None
     # the trace is gone: what is left is roundoff on the 3.7 that went in
-    assert float(live._rho_nu.diagonal().sum().abs()) < 1e-14
+    assert float(live._rho_nu.diagonal(dim1=-2, dim2=-1).sum().abs()) < 1e-14
     assert float((live.frame(y)[0] - gated.frame(y)[0]).abs().max()) > 0.0
+
+
+def test_the_arrowhead_reduction_is_a_similarity_that_fixes_the_matter_axis():
+    """The reduction is an orthogonal similarity that leaves Pi_e alone and sorts the poles."""
+    # that is what lets the frame skip eigh: the matter potential still only moves the head
+    for angles, dm in (
+        ({}, {}),
+        (dict(sin2_th12=0.0, sin2_th13=0.0, sin2_th23=0.0), {}),
+        ({}, dict(dm2_31=-2.49e-15)),
+    ):
+        vac = mx.vacuum_matrix(angles=angles or None, **dm, dtype=torch.float64)
+        R, head, z, s = mx.arrowhead_reduction(vac)
+        arrow = R.mT @ vac @ R
+        assert torch.allclose(R.mT @ R, torch.eye(3, dtype=torch.float64), atol=1e-15)
+        assert torch.allclose(R[0], torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64), atol=0)
+        assert torch.allclose(R[:, 0], torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64), atol=0)
+        scale = float(vac.abs().max())
+        assert abs(float(arrow[1, 2])) < 1e-15 * scale  # the mu-tau block is diagonal
+        assert float(s[0]) <= float(s[1])
+        assert abs(float(head) - float(arrow[0, 0])) == 0.0
+        assert torch.allclose(z, torch.stack([arrow[0, 1], arrow[0, 2]]), atol=0)

@@ -1,0 +1,177 @@
+"""The EM species (experiments/neff/particle.py): its fit surface, QED EoS and sampling surfaces."""
+
+import math
+from functools import partial
+
+import pytest
+import torch
+
+from beans.conditioning import ConditionPrior, LogAxis
+from beans.mlp import MLP
+from beans.particle import EquilibriumParticle
+from experiments.neff.analytic import make_electron
+from experiments.neff.particle import EMParticle
+from tests.experiments.conftest import DOFS_E, ME, em_kwargs, em_particle
+
+MASS0 = ME  # the comoving reference mass; the fixed background sets it to the electron's
+
+_MLP_HEAD = partial(MLP, hidden_channels=8, hidden_layers=2, activation="tanh")
+_MASS_PRIOR = ConditionPrior(mass=LogAxis(0.3))
+
+
+def _em_kwargs(qed_order=0, num_quad=64):
+    return em_kwargs(quadrature="hermgauss", qed_order=qed_order, num_quad=num_quad)
+
+
+def _prepare(parts, logx, condition=None):
+    condition = torch.zeros(1, 0) if condition is None else condition
+    for p in parts:
+        p.set_logx(logx)
+        p.prepare(condition)
+
+
+def _em_fit_value(em):
+    y, _ = em.sample(1)
+    return float(em.fit_quantity(em.condition, y).reshape(-1)[0])
+
+
+def test_em_quadrature_buffers_are_not_in_state_dict():
+    """The quadrature buffers are run constants, so they stay out of state_dict()."""
+    em = em_particle(num_quad=16)
+    assert not {"_em_nodes", "_em_weights"} & set(em.state_dict())
+
+
+def test_emparticle_fit_quantity_matches_reference():
+    """The natgrad fit quantity is rho_e(T) + rho_gamma(T), on an independent moment path."""
+    nl = 128
+    em = em_particle(num_quad=nl)
+    logx = -0.3
+    _prepare([em], logx)
+    m = math.exp(logx) / MASS0 * ME  # comoving electron mass at this logx
+    ref_el = make_electron(ME, MASS0, DOFS_E, num_quad=nl, quadrature="hermgauss")
+    Tt = torch.tensor([[1.0]])
+    mt = torch.tensor([[m]])
+    _, _, rho_e, _ = ref_el._get_equi_moments(
+        temperature=Tt, chemical_potential=torch.zeros_like(Tt), mass=mt
+    )
+    ref = float(rho_e) + math.pi**2 / 15.0  # photon pi^2/15 * T0^4, T0=1
+    y, _ = em.sample(1)
+    got = float(em.fit_quantity(em.condition, y).reshape(-1)[0])
+    assert got == pytest.approx(ref, rel=1e-4)
+
+
+def test_qed_order_zero_leaves_the_em_sector_untouched():
+    """qed_order=0 has to reproduce the pre-QED code bit for bit on every EM accessor."""
+    logx = -0.3
+    base, off = em_particle(num_quad=64), em_particle(num_quad=64, qed_order=0)
+    _prepare([base, off], logx)
+    assert _em_fit_value(off) == _em_fit_value(base)
+    assert float(off.get_energy_density()) == float(base.get_energy_density())
+    assert float(off.get_pressure_density()) == float(base.get_pressure_density())
+
+
+@pytest.mark.parametrize("qed_order", [2, 3])
+def test_qed_fit_quantity_and_moments_agree(qed_order):
+    """The correction lands in the vmapped fit quantity and in the moments alike, once each."""
+    em = em_particle(num_quad=64, qed_order=qed_order)
+    _prepare([em], -0.3)
+    ref = float(em.get_energy_density()) + math.pi**2 / 15.0
+    assert _em_fit_value(em) == pytest.approx(ref, rel=1e-6)
+
+
+def test_qed_preserves_moment_shapes():
+    """The corrected moments stay per-condition (B,), so they cannot broadcast out to (B, B)."""
+    em = em_particle(num_quad=32, qed_order=3)
+    for batch in (1, 8):
+        em.set_logx(-0.3)
+        em.prepare(torch.zeros(batch, 0))
+        assert em.get_energy_density().shape == (batch,)
+        assert em.get_pressure_density().shape == (batch,)
+
+
+@pytest.mark.parametrize("qed_order", [2, 3])
+def test_qed_lowers_the_em_energy_and_pressure(qed_order):
+    """The correction is negative and a per-mille effect on the EM sector around x ~ 1."""
+    logx = -0.3
+    off, on = em_particle(num_quad=64), em_particle(num_quad=64, qed_order=qed_order)
+    _prepare([off, on], logx)
+    d_rho = float(on.get_energy_density()) - float(off.get_energy_density())
+    d_P = float(on.get_pressure_density()) - float(off.get_pressure_density())
+    assert d_rho < 0.0 and d_P < 0.0
+    assert 1e-5 < abs(d_rho) / float(off.get_energy_density()) < 1e-2
+
+
+def test_emparticle_fit_quantity_monotone_and_differentiable():
+    """rho_EM rises with the plasma temperature, which is what makes the 1x1 GN solve well posed."""
+    em = em_particle(num_quad=64)
+    _prepare([em], -0.3)
+    theta = em.net.generator_params
+    theta.requires_grad_(True)
+    y, _ = em.sample(1)
+    g = em.fit_quantity(em.condition, y).reshape(-1)[0]
+    (grad,) = torch.autograd.grad(g, theta)
+    assert float(grad.reshape(-1)[0]) > 0.0
+    vals = []
+    for dlog in (-0.05, 0.0, 0.05):
+        with torch.no_grad():
+            theta.copy_(torch.full_like(theta, dlog))
+        vals.append(float(em.fit_quantity(em.condition, em.sample(1)[0]).reshape(-1)[0]))
+    assert vals[0] < vals[1] < vals[2]
+
+
+def test_em_particle_partner_draw_is_physical():
+    """The collision-partner surface exposes the real electron draw with its matching density."""
+    # sample()/get_log_prob are moment-level dummies for the outer fit, so they cannot serve here
+    torch.manual_seed(0)
+    em = em_particle()
+    em.set_logx(0.0)
+    em.prepare(torch.zeros(8, 0))
+    y, lp = em.sample_partner(16)
+    assert y.shape == (8, 16)
+    assert float(y.std()) > 0.1  # a real thermal spread, not a dummy grid
+    ref = EquilibriumParticle.get_log_prob(em, y)
+    assert torch.allclose(lp, ref)
+    assert float(lp.std()) > 0.0  # density varies with the drawn momentum
+
+
+def test_emparticle_outer_sampler_is_identity():
+    """The outer surface is the dummy sample(), so no g_measure can draw real momenta."""
+    em = em_particle(mass0=1.0)
+    em.set_logx(-2.0)
+    em.prepare(torch.zeros(1, 0))
+    ys, lqs = em.sample(6)
+    yo, lqo = em.sample_outer(6)
+    torch.testing.assert_close(yo, ys, rtol=0, atol=0)
+    torch.testing.assert_close(lqo, lqs, rtol=0, atol=0)
+    assert torch.all(yo == 1.0) and torch.all(lqo == 0.0)
+    torch.testing.assert_close(em.outer_log_prob(yo), torch.zeros_like(yo), rtol=0, atol=0)
+
+
+def test_conditional_em_head_is_the_config_mlp_starting_at_T0():
+    """A conditional head starts at T(condition) = T0 exactly, from its zeroed output layer."""
+    p = EMParticle(**_em_kwargs(), condition_dim=1, net=_MLP_HEAD, condition_prior=_MASS_PRIOR)
+    p.set_logx(-1.0)
+    condition = torch.tensor([[-1.0], [0.0], [0.7]])
+    p.prepare(condition)
+    assert torch.equal(p.get_temperature(), torch.full((3,), 1.0).double())
+
+
+def test_photon_can_share_a_conditional_em_head():
+    """The photon shares the electron's temperature dof by identity, conditioning included."""
+    em = EMParticle(**_em_kwargs(), condition_dim=1, net=_MLP_HEAD, condition_prior=_MASS_PRIOR)
+    photon = EquilibriumParticle(
+        mass=0.0,
+        is_boson=True,
+        temperature=1.0,
+        dofs=2,
+        mass0=ME,
+        learn_temperature=True,
+        net=em.net,
+        condition_dim=1,
+    )
+    assert photon.net is em.net
+    condition = torch.tensor([[-0.5], [0.5]])
+    for p in (em, photon):
+        p.set_logx(-1.0)
+        p.prepare(condition)
+    assert torch.equal(em.get_temperature(), photon.get_temperature())

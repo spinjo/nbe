@@ -1,5 +1,4 @@
-"""Scheme / step-size controller / ODEStepper construction from cfg, shared by the marching
-experiments."""
+"""Scheme, controller and ODEStepper construction from cfg, shared by the marching experiments."""
 
 import math
 from dataclasses import fields
@@ -18,11 +17,7 @@ from beans.ode import (
 
 
 def make_scheme(cfg):
-    """Integrator scheme from cfg.evolution.integrator (shared by the marching experiments).
-
-    implicit_euler | crank_nicolson | bdf2, each a Picard fixed point per step. crank_nicolson is
-    the solution-history variant: differences the last 2-3 committed snapshots, no old-time
-    collision evaluation or interpolation."""
+    """Integrator scheme from cfg.evolution.integrator: implicit_euler | crank_nicolson | bdf2."""
     integrator = cfg.evolution.integrator
     if integrator == "implicit_euler":
         return ImplicitEuler()
@@ -39,61 +34,48 @@ def pi_dlogx_floor(ev):
 
 
 def make_controller(cfg, scheme):
-    """Step-size controller from cfg.evolution.step_control (fixed | pi). pi needs a scheme
-    that carries solution history for its embedded error estimate, and controls on its order p."""
+    """Step-size controller from cfg.evolution.step_control (fixed | pi), with the tail ceiling."""
     ev = cfg.evolution
-    ctrl = _make_controller(ev, scheme)
+    if ev.step_control == "fixed":
+        ctrl = FixedStep(ev.dlogx)
+    elif ev.step_control == "pi":
+        ctrl = _pi_controller(ev, scheme)
+    else:
+        raise NotImplementedError(f"step_control {ev.step_control!r} not implemented")
     if ev.logx_tail is not None:
         ctrl.logx_tail = float(ev.logx_tail)
         ctrl.dlogx_max_tail = float(ev.dlogx_max_tail)
     return ctrl
 
 
-def _make_controller(ev, scheme):
-    if ev.step_control == "fixed":
-        return FixedStep(ev.dlogx)
-    if ev.step_control == "pi":
-        if not scheme.n_prev_solutions:
-            raise ValueError(
-                "step_control='pi' needs an embedded error estimate "
-                "(integrator=crank_nicolson or bdf2)"
-            )
-        pi = ev.pi
-        # variable-step zero-stability bound: BDF2 (1 history snapshot) needs w < 1+sqrt(2);
-        # the solution-history CrankNicolson (2 snapshots) is tighter, exactly bounded at 1.5.
-        bound = 1.5 if scheme.n_prev_solutions >= 2 else 1.0 + math.sqrt(2.0)
-        if pi.rho_grow > bound:
-            raise ValueError(
-                f"{type(scheme).__name__}+pi needs evolution.pi.rho_grow <= {bound:.4g} for "
-                f"zero-stability (got {pi.rho_grow})"
-            )
-        return PIController(
-            ev.dlogx,
-            tol=pi.tol,
-            dlogx_floor=pi_dlogx_floor(ev),
-            dlogx_max=ev.dlogx_max,
-            err_floor=pi.err_floor,
-            p=scheme.error_order,
-            beta=pi.beta,
-            kI=pi.kI,
-            kP=pi.kP,
-            rho_min=pi.rho_min,
-            rho_grow=pi.rho_grow,
+def _pi_controller(ev, scheme):
+    if not scheme.n_prev_solutions:
+        raise ValueError(
+            "step_control='pi' needs an embedded error estimate (integrator=crank_nicolson or bdf2)"
         )
-    raise NotImplementedError(f"step_control {ev.step_control!r} not implemented")
+    # variable-step zero-stability: 1.5 for the 2-snapshot CrankNicolson, 1+sqrt(2) for BDF2
+    bound = 1.5 if scheme.n_prev_solutions >= 2 else 1.0 + math.sqrt(2.0)
+    if ev.pi.rho_grow > bound:
+        raise ValueError(
+            f"{type(scheme).__name__}+pi needs evolution.pi.rho_grow <= {bound:.4g} for "
+            f"zero-stability (got {ev.pi.rho_grow})"
+        )
+    return PIController(
+        ev.dlogx,
+        dlogx_max=ev.dlogx_max,
+        p=scheme.error_order,
+        **{**ev.pi, "dlogx_floor": pi_dlogx_floor(ev)},
+    )
 
 
 def _checked_picard(cfg):
-    """PicardConfig from cfg, refusing one no march can advance under.
-
-    By field name, so a knob added to PicardConfig is wired the moment config/march.yaml declares it,
-    and raises here if it does not. Listing them by hand silently drops the ones nobody remembered."""
+    """PicardConfig from cfg, refusing one no march can advance under."""
+    # read by field name, so a knob added to PicardConfig is wired the moment march.yaml declares it
     picard = PicardConfig(**{f.name: cfg.picard[f.name] for f in fields(PicardConfig)})
     if not picard.has_accept:
         raise ValueError(
-            "picard has no reachable accept criterion, so no step can ever be committed and the "
-            "march would stop at logx_min having advanced nothing: arm at least one of "
-            "picard.fixed_iters, .inner_tol, .res_acc, .chi2_acc, .eta_plateau -- or set "
+            "picard has no reachable accept criterion, so no step can ever be committed: arm one "
+            "of picard.fixed_iters, .inner_tol, .res_acc, .chi2_acc, .eta_plateau, or set "
             "picard.cap_commits=true to make the max_iters exit commit"
         )
     return picard
@@ -102,32 +84,15 @@ def _checked_picard(cfg):
 def build_stepper(
     cfg, particles, bath, optimizer, scheme, *, condition0, telemetry, ip=None, condition_prior=None
 ):
-    """ODEStepper wired from cfg (shared by phi4 / phi4_n / best / neff). The embedded-error
-    acceptance gate (err, the blow-up + accuracy guard) needs the CN local-error estimate, so tol
-    is passed only when step_control=pi; other modes accept on the exit flag alone (no embedded
-    estimate available). The error-norm scale (atol/rtol/c_mc) also drives the reported fres
-    metric, so it is read for all modes.
-    `telemetry` is the experiment's per-march Telemetry collector (always on). `condition_prior`
-    gives each outer sample its own control point; None -> a single-control-point march at
-    condition0."""
+    """ODEStepper wired from cfg. tol arms the embedded-error accept gate, which only
+    step_control=pi provides; condition_prior=None marches a single control point at condition0."""
     if not isinstance(optimizer, NaturalGradientOptimizer):
-        raise ValueError(
-            f"the march needs training.mode=natgrad: ODEStepper drives the optimizer through "
-            f"step_batch(apply=...)/relinearize/snapshot/restore, which "
-            f"{type(optimizer).__name__} does not have. training.mode=gd is pretrain/detbal-only."
-        )
+        raise ValueError(f"the march needs training.mode=natgrad, not {type(optimizer).__name__}")
     c = cfg.collision
     ev = cfg.evolution
-    en = ev.error_norm
     if c.madnis.enabled and not cfg.use_float64:
-        # madspace allocates the flow's global_params in float64 whatever the torch default dtype,
-        # so a float32 v raises inside the mirror/flow on the first draw
-        raise ValueError(
-            "collision.madnis.enabled=true needs use_float64=true (madspace keeps the flow "
-            "parameters in float64 regardless of the torch default dtype)"
-        )
-    gated = ev.step_control == "pi"
-    tol = ev.pi.tol if gated else None
+        # madspace keeps the flow parameters in float64 whatever the torch default dtype
+        raise ValueError("collision.madnis.enabled=true needs use_float64=true")
     return ODEStepper(
         particles,
         bath,
@@ -139,25 +104,12 @@ def build_stepper(
         accumulate_nsamples=c.accumulate_nsamples,
         picard=_checked_picard(cfg),  # pin_on_exit is stepper exit policy, not a PicardConfig field
         pin_on_exit=cfg.picard.pin_on_exit,
-        error_norm=ErrorNorm(
-            atol=en.atol,
-            rtol=en.rtol,
-            c_mc=en.c_mc,
-            noisefree_atol=en.noisefree_atol,
-            noisefree_rtol=en.noisefree_rtol,
-        ),
+        error_norm=ErrorNorm(**{f.name: ev.error_norm[f.name] for f in fields(ErrorNorm)}),
         weight_rel_floor=c.weight_rel_floor,
-        pins=dict(  # beans.natgrad.pins.Pins' keyword-only knobs
-            number=cfg.training.pin_number,
-            energy=cfg.training.pin_energy,
-            iters=cfg.training.pin_iters,
-            tol=cfg.training.pin_tol,
-            cfl=cfg.training.pin_cfl,
-            rcond=cfg.training.pin_rcond,
-        ),
+        pins={k[len("pin_") :]: v for k, v in cfg.training.items() if k.startswith("pin_")},
         condition_prior=condition_prior,
         stratified=cfg.training.stratified,
-        tol=tol,
+        tol=ev.pi.tol if ev.step_control == "pi" else None,
         cfl_guard=ev.cfl_guard,
         telemetry=telemetry,
         ip=ip,

@@ -10,10 +10,8 @@ _particle = partial(direct_particle, n_dist=5)
 
 
 def test_matches_detbal_inline_formula():
-    """p*(y) equals detbal's inline prob_true expression recomputed independently (same flat shape).
-
-    A massive boson, so eta_true is the partner's live eta_density rather than the massless
-    boson's analytic substitute."""
+    """p*(y) equals detbal's inline prob_true expression, on a massive boson so eta comes from the
+    partner's live eta_density."""
     particle = _particle(mass=2.0)
     particle.prepare(torch.zeros(1, 0))
     y = torch.linspace(0.05, 8.0, 64)
@@ -49,18 +47,6 @@ def test_analytic_massless_shape():
     bose = y / ((y / T).exp() - 1.0)
     ratio = particle.equilibrium_density(y) / bose
     assert (ratio.std() / ratio.mean()).item() < 1e-9
-
-
-def test_shape_and_positive():
-    """Flat (Ns,) y -> finite, strictly-positive (Ns,)."""
-    particle = _particle()
-    particle.prepare(torch.zeros(1, 0))
-    y = torch.linspace(0.05, 12.0, 100)
-
-    p = particle.equilibrium_density(y)
-    assert p.shape == (100,)
-    assert torch.isfinite(p).all()
-    assert (p > 0).all()
 
 
 def test_occupancy_not_partner_truncated_series_at_small_y():

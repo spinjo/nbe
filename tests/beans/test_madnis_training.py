@@ -1,8 +1,4 @@
-"""Online MadNIS flow training: FlowTrainer (variance/kl) and the bath.py/stepper.py stash+hook
-wiring.
-
-Kept light (no march / no heavy e2e): tiny flows, small batches.
-"""
+"""Online MadNIS flow training: FlowTrainer and the bath/stepper stash-and-hook wiring."""
 
 import pytest
 import torch
@@ -16,6 +12,7 @@ from .conftest import MADNIS_CFG, TRAIN_CFG, madnis_bath
 
 
 def _flow_proc(loss="variance", device="cpu", **train_overrides):
+    """A built madnis collision term on a one-row unconditional particle."""
     if device != "cpu":  # conftest restores; the manual driver sets it per run
         torch.set_default_device(device)
     p = direct_particle(mass=1.0, is_boson=True)
@@ -34,8 +31,7 @@ def _cond_rows(proc, n):
 
 
 # --------------------------------------------------------------------------- alignment / off-path
-# The multi-step training-loss-decreases convergence check lives in
-# scripts/madnis_training_driver.py, a manual driver rather than part of the unit suite.
+# The multi-step loss-decreases convergence check lives in scripts/madnis_training_driver.py.
 
 
 def test_train_size_counts_inner_samples_per_outer_row():
@@ -51,11 +47,8 @@ def test_train_size_counts_inner_samples_per_outer_row():
 
 
 def test_train_stash_gd_resamples_the_minibatch_by_its_loss_weight():
-    """The gd stash path importance-resamples the minibatch with p ~ c (the loss's own regression
-    weight) and hands the trainer uniform rows (hat_w = +-1): the deliverable weight rides in the
-    row selection. Replays the multinomial with the same seeded generator, checks every sampled row
-    carries positive c, and that the resampled index frequencies follow c -- the law, not just the
-    draw."""
+    """The gd stash path importance-resamples the minibatch with p proportional to the loss's own
+    regression weight c and hands the trainer uniform rows, so the weight rides in the selection."""
     proc = _flow_proc(loss="variance", lr=1e-3, train_nsamples=5)
     p = proc.particles[0]
     p.prepare(torch.zeros(6, 0))
@@ -78,17 +71,16 @@ def test_train_stash_gd_resamples_the_minibatch_by_its_loss_weight():
     idx = torch.multinomial(
         c, n_train, replacement=True, generator=torch.Generator().manual_seed(123)
     )
-    torch.testing.assert_close(stash.hat_w, weighted[idx].sign(), rtol=0, atol=0)
+    torch.testing.assert_close(stash.row, idx // integrand.shape[1], rtol=0, atol=0)
     assert bool((c[idx] > 0).all())  # a zero-weight row can never be selected
-    assert bool((stash.hat_w.abs() == 1.0).all())
     # pool_ess is the pre-resampling Kish fraction of c over the whole grid
     expected_ess = float(c.sum()) ** 2 / (float(c.square().sum()) * c.numel())
     assert stash.pool_ess == pytest.approx(expected_ess, rel=1e-12)
 
 
 def test_for_training_false_leaves_no_stash():
-    """Diagnostic callers (shadow redraw) pass for_training=False through get_collision_step_term;
-    the trainer stash must stay unarmed there and armed on the default (solve-path) call."""
+    """for_training=False is the diagnostic shadow redraw, so the trainer stash must stay unarmed
+    there and armed on the default solve-path call."""
     p = direct_particle(mass=1.0, is_boson=True)
     bath = madnis_bath(
         [p], (0, 0), (0, 0, 0), madnis=OmegaConf.merge(MADNIS_CFG, {"training": TRAIN_CFG})
@@ -104,6 +96,7 @@ def test_for_training_false_leaves_no_stash():
 
 
 def test_no_stash_when_training_is_disabled():
+    """With training disabled there is no trainer and no stash to feed it."""
     p = direct_particle(mass=1.0, is_boson=True)
     bath = madnis_bath([p], (0, 0), (0, 0, 0), madnis=MADNIS_CFG)  # training.enabled=false
     p.prepare(torch.zeros(6, 0))
@@ -116,8 +109,8 @@ def test_no_stash_when_training_is_disabled():
 
 
 def test_training_enabled_does_not_change_this_calls_integrand():
-    """Enabling the trainer only records a stash for the next external step -- it must not perturb
-    the current collision_contribution call's result (same seed => byte-identical integrand)."""
+    """Enabling the trainer only records a stash for the next external step, so at the same seed
+    this call's integrand must stay byte-identical."""
     p = direct_particle(mass=1.0, is_boson=True)  # shared by both baths -> identical sampling
     p.prepare(torch.zeros(6, 0))
     torch.manual_seed(7)
@@ -160,14 +153,13 @@ def _stash(proc, n_train, seed, pool_ess=0.5):
     v = torch.rand(n_train, proc.madnis.dim)
     cond = _cond_rows(proc, n_train)
     log_q_bar = proc.madnis.score(v, cond).detach()
-    hat_w = torch.rand(n_train) + 0.1
     # row: every mock march has condition width 0, so the i_rest narrowing ignores it
-    return TrainStash(v, log_q_bar, cond, torch.zeros(n_train, dtype=torch.long), hat_w, pool_ess)
+    return TrainStash(v, log_q_bar, cond, torch.zeros(n_train, dtype=torch.long), pool_ess)
 
 
 def test_step_diagnostics_report_the_pool_ess():
-    """ess is the pool-level Kish fraction finish_stash measured -- the resampled minibatch is
-    uniform by construction -- so step reports it verbatim."""
+    """ess is the pool-level Kish fraction finish_stash measured, reported verbatim because the
+    resampled minibatch is uniform by construction."""
     proc = _flow_proc(loss="variance")
     diag = proc.madnis.trainer.step(_stash(proc, 16, seed=17, pool_ess=0.37))
     assert diag["ess"] == 0.37
@@ -176,8 +168,8 @@ def test_step_diagnostics_report_the_pool_ess():
 
 
 def test_det_fwd_inv_roundtrip_survives_a_training_update():
-    """fwd/inv share global-param storage, so an in-place update to flow_inv's params must be seen
-    by flow_fwd too: det_fwd(u)*det_inv(fwd(u)) == 1 still holds after the update."""
+    """fwd and inv share global-param storage, so det_fwd(u)*det_inv(fwd(u)) == 1 still holds
+    after a training update writes into flow_inv's params in place."""
     proc = _flow_proc(loss="variance")
     m = proc.madnis
     m.trainer.step(_stash(proc, 24, seed=10))
@@ -206,8 +198,8 @@ def _rho_march_proc(n_rows=4):
 
 
 def test_i_rest_gather_matches_each_rows_control_point():
-    """Training rows mix outer rows, so with control points the i_rest particles must be prepared at
-    the row each training row came from (a single narrowed row would be the wrong state)."""
+    """Training rows mix outer rows, so with control points each i_rest particle must be prepared
+    at the row its training row came from."""
     proc, condition = _rho_march_proc()
     row = torch.tensor([2, 0, 3, 0, 1])
     with proc.madnis.i_rest_prepared(row):
@@ -220,8 +212,8 @@ def test_i_rest_gather_matches_each_rows_control_point():
 
 
 def test_training_step_on_a_rho_conditional_march():
-    """End-to-end at unit scale: the draw stashes condition-conditioned rows and the trainer
-    consumes them. This composition used to raise at build_stepper."""
+    """End to end at unit scale: the draw stashes condition-conditioned rows and the trainer
+    consumes them, leaving the particle's own state restored."""
     proc, condition = _rho_march_proc()
     assert repr(proc.madnis.condition) == "[y1:1,condition:1]" and proc.madnis.condition.dim == 2
     torch.manual_seed(21)
@@ -243,8 +235,7 @@ def test_training_step_on_a_rho_conditional_march():
 
 def test_gd_step_leaves_the_distribution_function_gradients_alone():
     """Under a conditional march the score graph runs through the particle's own re-prepared
-    proposal, so a bare loss.backward() accumulates the flow loss into the distribution-function
-    parameters' .grad. backward(inputs=...) must confine it to the flow's own params."""
+    proposal, so the update must confine its gradients to the flow's own params."""
     proc, condition = _rho_march_proc()
     proc.madnis.trainer = FlowTrainer(proc.madnis, "kl", OmegaConf.merge(TRAIN_CFG, {"lr": 1e-3}))
     torch.manual_seed(21)
@@ -263,14 +254,15 @@ def test_gd_step_leaves_the_distribution_function_gradients_alone():
 
 
 def _flow_bath(particle):
+    """An unbuilt madnis bath with training on, for the save/load round trip."""
     return madnis_bath(
         [particle], (0, 0), (0, 0, 0), madnis=OmegaConf.merge(MADNIS_CFG, {"training": TRAIN_CFG})
     )
 
 
 def test_madnis_state_roundtrip_reproduces_scores():
-    """Save -> fresh bath -> load: the reloaded flow scores fixed v identically. Guards the
-    warm-start path, where flows are built lazily and the state is applied at construction."""
+    """Save, then load into a fresh bath: the reloaded flow scores fixed v identically, which is
+    the warm-start path where flows are built lazily and the state is applied at construction."""
     p = direct_particle(mass=1.0, is_boson=True)
     p.prepare(torch.zeros(1, 0))
     src = _flow_bath(p)
@@ -291,6 +283,7 @@ def test_madnis_state_roundtrip_reproduces_scores():
 
 
 def test_madnis_state_load_rejects_mismatched_keys():
+    """A state dict whose keys do not match the flow must fail loudly at build."""
     p = direct_particle(mass=1.0, is_boson=True)
     p.prepare(torch.zeros(1, 0))
     bath = _flow_bath(p)
@@ -300,6 +293,7 @@ def test_madnis_state_load_rejects_mismatched_keys():
 
 
 def test_madnis_trainers_builds_flows_and_lists_them():
+    """trainers() is what builds the lazily-constructed flows, and returns their trainers."""
     p = direct_particle(mass=1.0, is_boson=True)
     p.prepare(torch.zeros(1, 0))
     bath = _flow_bath(p)

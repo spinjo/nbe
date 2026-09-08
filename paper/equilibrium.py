@@ -1,11 +1,5 @@
-"""Equilibrium pretraining: NBE's fitted y^2 f against the analytic BE/FD distribution (page 1), its
-convergence against a tuned Adam over ten seeds (page 2), and the same Adam arms out to 10000
-iterations (page 3).
-
-Reads this directory's equi_<case>.mixture.npz and equi_seeds{,_long}/<case>.s<seed>.*.npz, all
-written by equilibrium_runs.sh, and writes equilibrium.pdf.
-Run: venv/bin/python paper/equilibrium.py
-"""
+"""Equilibrium pretraining figure: NBE fit vs BE/FD and Adam convergence over seeds.
+Reads equilibrium/, writes equilibrium.pdf."""
 
 import argparse
 import glob
@@ -19,98 +13,55 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
 from matplotlib.ticker import LogLocator, MaxNLocator  # noqa: E402
+from style import save, use_house_style  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-# One hue per statistics, two lightnesses as the m/T ladder: blue/orange stays separable under both
-# deuteranopia and greyscale, and the ladder reads as "same species, heavier".
 CASES = (
     ("boson_m0", r"boson, $m/T = 0$", "#6BAFD6"),
     ("boson_m1", r"boson, $m/T = 1$", "#0B4F8A"),
     ("fermion_m0", r"fermion, $m/T = 0$", "#E8820C"),
     ("fermion_m1", r"fermion, $m/T = 1$", "#7F2704"),
 )
-SEED = 0  # page 1 only: the fit lands in a seed-dependent basin, so the seed IS the result there.
-# Page 2 instead shows that basin lottery, as a band over independent seeds (SEEDS_DIR).
-SEEDS_DIR = "equi_seeds"
-# Page 3 is page 2's Adam arms alone over a 100x longer window, out of their own npz set. Same
-# optimizer settings, so each curve is the page-2 one continued: what the short window cannot show
-# is that Adam's descent then STALLS, decades above where natural gradient sat after ~40 steps.
-LONG_SEEDS_DIR = "equi_seeds_long"
+SEED = 0  # page 1's fit is seed-dependent; this is the seed shown
+SEEDS_DIR = "seeds"
+LONG_SEEDS_DIR = "seeds_long"
 GRID_RTOL = 1e-12  # the four runs share one validation_grid; a mismatch means mismatched configs
-XLIM = (0.0, 12.0)  # every case is below 1e-3 of its peak past y ~ 11
-TOP_YLIM = (0.0, 0.7)  # the tallest case peaks at 0.648; the legend clears it from above
+XLIM = (0.0, 12.0)
+TOP_YLIM = (0.0, 0.7)
 DEV_YLIM = (1e-9, 1e-3)
-DEV_YREF = (1e-4, 1e-6, 1e-8)  # gridlines, the experiments/distribution_plots.py YREF idiom
-MAE_YLIM = (1e-8, 1e1)  # the massless fermion band floors near 2e-8; the top decade is
-# legend headroom, clearing the Adam band at ~2e-2 under the legend. Page 3 reuses it unchanged,
-# empty lower half and all: that emptiness IS the statement, and a shared axis lets the reader carry
-# page 2's natural-gradient floor over by eye. Both pages run on iterations; the wall-clock
-# asymmetry (an Adam step is cheaper, see `summarize`) is quoted in the caption instead.
+DEV_YREF = (1e-4, 1e-6, 1e-8)
+MAE_YLIM = (1e-8, 1e1)
 ITER_REF = 100
-ITER_LONG = 10000  # page 3; its 2 x 10 seed runs are ~30 min on a laptop GPU
+ITER_LONG = 10000
 ADAM_STYLE = dict(ls="--")
 LOSS_CASES = ("boson_m0", "fermion_m0")
 BAND_ALPHA = 0.18
-# a seed counts as "totally failed", and is dropped from the band, if its MAE went non-finite or
-# never improved on the untrained network by this factor inside the window. Set well under the
-# weakest healthy arm -- Adam on boson_m0 only gains ~5x in 100 iterations -- so it catches a run
-# that did nothing, not a slow one. It drops none of the shipped 40 runs.
-FAIL_GAIN = 2.0
+FAIL_GAIN = 2.0  # below this multiple of the untrained network's MAE, a seed counts as failed
 XLABEL = r"$y$"
-YLABEL_X = -0.18  # shared x-offset of both y-labels, in axes coordinates
-# page 1's ratio-panel label is taller than its panel, so on the compacted page the two labels are
-# nudged apart along y (axes coordinates) instead of both sitting centred and colliding
+YLABEL_X = -0.18
 YLABEL_Y = 0.56
 YLABEL_Y_DEV = 0.42
-LEGEND_PAD = 0.6  # borderaxespad of both pages' legends, so they sit equally far into the corner
+LEGEND_PAD = 0.6
 LW = 1.9
 TARGET_STYLE = dict(color="k", lw=0.9, ls="--", zorder=4)
 
-# House style, shared with project13-guide/tagging-guide/scaling/plot.py (and best_collision.py).
-# Needs a LaTeX install with mathdesign/Charter; no fallback on purpose, since a silent font
-# substitution would produce a figure that no longer matches the rest of the paper.
-FONTSIZE = 16  # the rest of paper/ sits at 15; the ylims above assume this size
-FIGSIZE = (5.6, 3.92)  # both pages, with MARGINS below and no bbox_inches="tight"
-# fractional, so the vertical entries are the uncompacted (5.6, 4.9) page's margins scaled by
-# 4.9/3.92: the tick labels and axis titles keep the same absolute room, and only the axes
-# rectangle takes the 20%.
+# needs a LaTeX install (mathdesign/Charter); no silent font-fallback wanted
+FONTSIZE = 16
+FIGSIZE = (5.6, 3.92)
 MARGINS = dict(left=0.215, right=0.965, top=0.919, bottom=0.194)
-matplotlib.rcParams.update(
-    {
-        "font.family": "serif",
-        "font.serif": "Charter",
-        "text.usetex": True,
-        "text.latex.preamble": (r"\usepackage[bitstream-charter]{mathdesign} \usepackage{amsmath}"),
-        "font.size": FONTSIZE,
-        "axes.titlesize": FONTSIZE,
-        "axes.labelsize": FONTSIZE,
-        "xtick.labelsize": FONTSIZE,
-        "ytick.labelsize": FONTSIZE,
-        "legend.fontsize": FONTSIZE,
-        "figure.titlesize": FONTSIZE,
-        "savefig.dpi": 300,
-        "lines.markeredgewidth": 0.8,
-        "xtick.major.size": 4,
-        "ytick.major.size": 4,
-    }
-)
-
-
-# --- loading ---------------------------------------------------------------------------------
+use_house_style(FONTSIZE)
 
 
 def _history(tel):
     """One run's validation MAE per iteration, with the cumulative training seconds it cost."""
     step = tel["aux/pretrain_val_step"].astype(int)
-    # the step axis counts completed updates (base_experiment._record_validation): step 0 is the
-    # untrained network at no training cost, step s the state train_time[s-1] seconds bought
     t = np.concatenate([[0.0], tel["aux/pretrain_train_time"]])[step]
     return dict(step=step, mae=tel["aux/pretrain_val_mae"], time=t)
 
 
 def load_case(npz_dir, name, label, color):
     """One case's converged fit: the boundary distribution and its mixture split (page 1)."""
-    mix = np.load(os.path.join(npz_dir, f"equi_{name}.mixture.npz"))
+    mix = np.load(os.path.join(npz_dir, f"{name}.mixture.npz"))
     return dict(
         name=name,
         label=label,
@@ -142,9 +93,7 @@ def _load_runs(npz_dir, subdir, pattern, what):
 
 
 def load_seeds(npz_dir, name):
-    """Every seed's pair of optimizer histories for one LOSS_CASE, keyed by optimizer. Seeds are
-    whatever equilibrium_runs.sh left on disk; a run that totally failed is dropped here, with the
-    drop reported by `summarize` rather than silently swallowed."""
+    """Every seed's natgrad/adam histories for one LOSS_CASE, keyed by optimizer."""
     return {
         key: _load_runs(npz_dir, SEEDS_DIR, f"{name}.s*.{suffix}.npz", f"{name}/{key}")
         for key, suffix in (("natgrad", "telemetry"), ("adam", "adam_telemetry"))
@@ -173,9 +122,7 @@ def split_failures(seeds):
 
 
 def band(runs):
-    """Geometric mean of the per-seed MAE with a +-1 sigma band, both taken in log space: the
-    curves span decades on a log axis, where an arithmetic mean is just the worst seed and its
-    band would reach below zero."""
+    """Geometric mean of the per-seed MAE with a +-1 sigma band, both taken in log space."""
     step = runs[0]["step"]
     for r in runs[1:]:
         if r["step"].shape != step.shape or not np.array_equal(r["step"], step):
@@ -191,8 +138,7 @@ def band(runs):
 
 
 def check_consistency(cases):
-    """Every case must share the validation grid (the ratio panel compares them point by point) and
-    the g measure (g = y^2*f only at g_measure=number)."""
+    """Every case must share the validation grid and the g measure (g = y^2*f, number)."""
     ref = cases[0]
     for c in cases:
         if c["y"].shape != ref["y"].shape or not np.allclose(c["y"], ref["y"], rtol=GRID_RTOL):
@@ -225,9 +171,7 @@ def _step_time(history):
 
 
 def summarize(cases, seeds, long_seeds):
-    """Console table behind the figure. The fit columns are the seed-0 page-1 runs; the MAE columns
-    are page 2's seed ensemble, so they are geometric means over the surviving seeds. The per-step
-    times are what page 2's iteration axis hides, so the caption has to quote them."""
+    """Console table behind the figure: fit stats, MAE ensembles, and per-step wall-clock."""
     print(f"page 2 window: the first {ITER_REF} iterations of either optimizer")
     print(
         f"{'case':<12} {'seed':>5} {'med|r-1|':>10} {'max|r-1|':>10} "
@@ -262,7 +206,6 @@ def summarize(cases, seeds, long_seeds):
     for name, runs in long_seeds.items():
         kept, dropped = keep_drop(runs, ITER_LONG)
         _report_ensemble(name, "adam", kept, dropped, ITER_LONG)
-        # the payoff line: 30x the iterations buys Adam this little over page 2's window
         short = _gmean_at_step(split_failures(seeds[name])["adam"][0], ITER_REF)
         print(
             f"{name:<12} {'':<8} gain over the first {ITER_REF} iterations: "
@@ -284,7 +227,7 @@ def _report_ensemble(name, key, kept, dropped, s_max):
 
 def report_limits(cases):
     for c in cases:
-        keep = c["y"] <= XLIM[1]  # the panels only show this window
+        keep = c["y"] <= XLIM[1]
         dev = np.abs(c["g"] / c["g_target"] - 1.0)[keep]
         qs = np.quantile(dev[dev > 0], [0.5, 0.9, 0.99, 1.0])
         clipped = np.mean((dev < DEV_YLIM[0]) | (dev > DEV_YLIM[1]))
@@ -294,16 +237,6 @@ def report_limits(cases):
             + " ".join(f"{q:.2e}" for q in qs)
             + f"   outside DEV_YLIM: {clipped:.1%}   g max {g.max():.3f}"
         )
-
-
-def _save(fig, file):
-    """Fixed margins, no tight bbox -- both pages then share a page size and an axes rectangle."""
-    fig.subplots_adjust(**MARGINS)
-    fig.savefig(file, format="pdf")
-    plt.close(fig)
-
-
-# --- page 1: the distribution and its relative error -------------------------------------------
 
 
 def plot_distribution(cases, file, *, show_target=False):
@@ -320,16 +253,14 @@ def plot_distribution(cases, file, *, show_target=False):
         ax_dev.plot(
             case["y"], np.abs(case["g"] / case["g_target"] - 1.0), color=case["color"], lw=LW
         )
-    if show_target:  # off by default: at 1e-6 it sits invisibly on top of the learned curve
+    if show_target:
         for case in cases:
             ax.plot(case["y"], case["g_target"], **TARGET_STYLE)
 
     ax.set_xlim(*XLIM)
     ax.set_ylim(*TOP_YLIM)
-    ax.set_ylabel(r"$g = y^2 f(y)$")
-    # prune the 0.0: at hspace=0 it lands on the ratio panel's top tick label
+    ax.set_ylabel(r"$g(y) = y^2 f(y)$")
     ax.yaxis.set_major_locator(MaxNLocator(nbins=4, prune="lower"))
-    # every case has decayed by the right half, the only gap wide enough for these labels
     ax.legend(
         loc="upper right",
         frameon=False,
@@ -344,23 +275,18 @@ def plot_distribution(cases, file, *, show_target=False):
     ax_dev.set_ylim(*DEV_YLIM)
     ax_dev.set_xlabel(XLABEL)
     ax_dev.set_ylabel(r"$|g / g_\mathrm{target} - 1|$")
-    ax_dev.set_yticks(DEV_YREF)  # the decade gridlines double as the only ticks that fit
+    ax_dev.set_yticks(DEV_YREF)
     ax_dev.xaxis.set_major_locator(MaxNLocator(nbins=6, integer=True))
     for yv in DEV_YREF:
         ax_dev.axhline(yv, color="k", ls="--", lw=0.5, zorder=0)
     ax.yaxis.set_label_coords(YLABEL_X, YLABEL_Y)
     ax_dev.yaxis.set_label_coords(YLABEL_X, YLABEL_Y_DEV)
 
-    _save(fig, file)
-
-
-# --- page 2: the pretrain loss history ----------------------------------------------------------
+    save(fig, file, MARGINS)
 
 
 def plot_loss(cases, seeds, file):
-    """Fit error vs iterations: natural gradient (solid) against a tuned Adam (dashed), each the
-    geometric mean over independent seeds with a +-1 sigma band. The axis hides that the two steps
-    cost differently -- see `summarize` for the per-step wall-clock."""
+    """Fit error vs iterations: natural gradient (solid) vs Adam (dashed), geometric-mean band."""
     fig, ax = plt.subplots(figsize=FIGSIZE)
     for case in [c for c in cases if c["name"] in LOSS_CASES]:
         for key, style in (("adam", ADAM_STYLE), ("natgrad", {})):
@@ -378,9 +304,7 @@ def plot_loss(cases, seeds, file):
             )
             ax.plot(step[window], mean[window], color=case["color"], lw=LW, zorder=3, **style)
     for label, style in (("Adam", ADAM_STYLE), ("natural gradient", {})):
-        ax.plot(
-            [], [], color="0.35", lw=LW, label=label, **style
-        )  # page 1 already keys the colours
+        ax.plot([], [], color="0.35", lw=LW, label=label, **style)
     ax.set_yscale("log")
     ax.set_xlim(0, ITER_REF)
     ax.set_ylim(*MAE_YLIM)
@@ -393,22 +317,17 @@ def plot_loss(cases, seeds, file):
     ax.legend(
         loc="upper right",
         frameon=False,
-        handlelength=1.6,  # a dashed handle needs the extra length to read as dashed
+        handlelength=1.6,
         handletextpad=0.4,
         labelspacing=0.25,
         borderpad=0.2,
         borderaxespad=LEGEND_PAD,
     )
-    _save(fig, file)
-
-
-# --- page 3: Adam alone, over a 100x longer window ----------------------------------------------
+    save(fig, file, MARGINS)
 
 
 def plot_loss_long(cases, long_seeds, file):
-    """Page 2's Adam arms alone, run out to ITER_LONG on page 2's axes: same geometric mean over
-    seeds, same +-1 sigma band, same limits. Colours are page 1's, but with no second line style
-    to key here the legend names the cases instead of the optimizers."""
+    """Page 2's Adam arms alone, run out to ITER_LONG on page 2's axes."""
     fig, ax = plt.subplots(figsize=FIGSIZE)
     for case in [c for c in cases if c["name"] in LOSS_CASES]:
         kept, _ = keep_drop(long_seeds[case["name"]], ITER_LONG)
@@ -441,26 +360,25 @@ def plot_loss_long(cases, long_seeds, file):
     )
     ax.yaxis.set_label_coords(YLABEL_X, 0.5)
     ax.yaxis.set_major_locator(LogLocator(base=10.0, numticks=8))
-    ax.xaxis.set_major_locator(MaxNLocator(nbins=2, integer=True))  # 0 / half / ITER_LONG
-    # five digits centred on the last tick would run off the fixed right margin, so that one label
-    # ends at its tick instead of straddling it
+    ax.xaxis.set_major_locator(MaxNLocator(nbins=2, integer=True))
+    # last tick's label would run off the fixed right margin otherwise
     ax.get_xticklabels()[-1].set_horizontalalignment("right")
-    ax.set_title("Adam", pad=6)  # the whole page is one optimizer, so it goes above the axes
+    ax.set_title("Adam", pad=6)
     ax.legend(
         loc="upper right",
         frameon=False,
-        handlelength=1.6,  # a dashed handle needs the extra length to read as dashed
+        handlelength=1.6,
         handletextpad=0.4,
         labelspacing=0.25,
         borderpad=0.2,
         borderaxespad=LEGEND_PAD,
     )
-    _save(fig, file)
+    save(fig, file, MARGINS)
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--npz-dir", default=HERE)
+    ap.add_argument("--npz-dir", default=os.path.join(HERE, "equilibrium"))
     ap.add_argument("--out-dir", default=HERE)
     ap.add_argument(
         "--target", action="store_true", help="overlay the analytic target (a visual test)"

@@ -14,7 +14,9 @@ def test_plateau_accepts_at_expressivity_floor():
     """A drift a constant model cannot fit plateaus above the MC floor: accept, not reject."""
     torch.manual_seed(0)
     toy = ConstParticle(0.3)
-    stepper = make_stepper(toy, SplitBath(a=1.0, std=1e-2), picard=dict(plateau_patience=3))
+    stepper = make_stepper(
+        toy, SplitBath(a=1.0, std=1e-2), picard=dict(max_iters=10, plateau_patience=3)
+    )
     toy.set_logx(0.0)
     toy.prepare(torch.zeros(1, 0).expand(8, -1))
 
@@ -25,8 +27,7 @@ def test_plateau_accepts_at_expressivity_floor():
 
 
 def test_inner_tol_stops_the_solve_at_a_fraction_of_the_embedded_error():
-    """inner_tol accepts once sqrt(fres) <= inner_tol*err, both through the same error-norm band.
-    Off by default; a ratio the solve cannot reach never fires, and a self-start rung has no err."""
+    """inner_tol accepts once sqrt(fres) <= inner_tol*err, and is off by default."""
 
     def run(**kw):
         torch.manual_seed(0)
@@ -60,8 +61,7 @@ def test_inner_tol_stops_the_solve_at_a_fraction_of_the_embedded_error():
 
 
 def test_inner_tol_never_accepts_before_a_gn_step():
-    """A wide-open inner_tol still spends one applied GN step: at iteration 0 the residual measures
-    the warm start, so a march inside the error band would otherwise never update theta at all."""
+    """A wide-open inner_tol still spends one applied GN step before it may accept."""
 
     def run(**kw):
         torch.manual_seed(0)
@@ -81,8 +81,7 @@ def test_inner_tol_never_accepts_before_a_gn_step():
 
 
 def test_res_acc_accepts_at_an_absolute_residual_bar():
-    """res_acc is the same exit against a fixed bar in the error band, for the regime where err is
-    floored by the committed fits' own residual. Armed together with inner_tol, the looser wins."""
+    """res_acc accepts at a fixed residual bar, and beats a tighter inner_tol armed alongside it."""
 
     def run(**kw):
         torch.manual_seed(0)
@@ -152,6 +151,21 @@ def test_picard_config_rejects_knob_combinations_that_cannot_march():
     PicardConfig(min_iters=8, max_iters=8, cap_commits=True)
 
 
+def test_has_accept_sees_every_opt_in_exit():
+    """has_accept is false only when every opt-in exit is disarmed, and any one of them arms it."""
+    assert not PicardConfig(chi2_acc=None, eta_plateau=None).has_accept
+    assert PicardConfig().has_accept  # the default arms chi2_acc and eta_plateau
+    for armed in (
+        dict(cap_commits=True),
+        dict(inner_tol=0.1),
+        dict(res_acc=0.1),
+        dict(fixed_iters=5),
+        dict(chi2_acc=1.2),
+        dict(eta_plateau=0.05),
+    ):
+        assert PicardConfig(**{"chi2_acc": None, "eta_plateau": None, **armed}).has_accept
+
+
 def test_windowed_plateau_lets_steady_slow_descent_continue():
     """A descent below eta_plateau each iteration but above it cumulatively is not a plateau."""
     patience, eta = 3, 0.05
@@ -163,8 +177,7 @@ def test_windowed_plateau_lets_steady_slow_descent_continue():
 
 
 def test_diverging_step_rejected():
-    """A non-contractive implicit map (dlogx*lambda = 4) blows the solve up. _windowed_plateau's
-    test is one-sided, so without this reject the same case would exit healthy/plateau."""
+    """A non-contractive implicit map is rejected as diverged, outside the tolerance band."""
     torch.manual_seed(0)
     toy = ConstParticle(1.0)
     stepper = make_stepper(
@@ -176,12 +189,11 @@ def test_diverging_step_rejected():
     res = stepper.run_step(0.0, 0.1)
     assert res["flag"] == "stall" and not res["converged"]
     assert res["reason"] == "diverged"
-    assert res["fres"] > stepper.picard.div_fres  # outside the tolerance band -> a real divergence
+    assert res["fres"] > stepper.picard.div_fres
 
 
 def test_solve_loss_spike_at_a_warm_start_still_accepts():
-    """The counter-case for the divergence gate's fres floor: a near-fixed-point warm start plus a
-    resolved step-term jump spikes sval while the residual stays far inside the tolerance band."""
+    """A solve-loss spike inside the tolerance band is accepted, not read as a divergence."""
     torch.manual_seed(0)
     seq = [0.01, 0.05, 0.05, 0.05, 0.05, 0.05]  # the jump at iter 1 spikes sval, then settles
     toy = ConstParticle(100.0)  # large g so sc ~ rtol*|g| dominates the MC std
@@ -195,7 +207,7 @@ def test_solve_loss_spike_at_a_warm_start_still_accepts():
 
 
 def test_a_capped_step_is_usable_only_when_cap_commits():
-    """A cap exit leaves an ordinary iterate; `usable` tells run_march whether to keep it."""
+    """A cap exit leaves an ordinary iterate; usable tells run_march whether to keep it."""
     torch.manual_seed(0)
     toy = ConstParticle(1.0)
     kw = dict(chi2_acc=None, eta_plateau=None, max_iters=1)  # every step exits cap/max-iters

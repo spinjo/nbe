@@ -18,6 +18,6 @@ collision:
 evaluation:
  nsamples_collision: [1000, 10000, 1000000]  # TOTAL phase-space points over the two processes, so
                                              # the quoted N means the same thing as on 2->2
- collision_npz_dir: paper                    # paper/beans_collision_2to3_*.npz, rewritten each run
+ collision_npz_dir: paper/best_collision     # beans_collision_2to3_*.npz, rewritten each run
  collision_npz_prefix: beans_collision_2to3  # keeps the 2->2 file set in paper/ untouched
  plot_results: false                         # no march here, so results.pdf is a degenerate page

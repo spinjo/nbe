@@ -1,86 +1,75 @@
-"""H=0 thermalization-in-a-box bath: dg/dt = y^2*C_phys, C_phys = integrand/(2E) (no Hubble).
+"""H=0 thermalization-in-a-box bath: dg/dt = y^2 * integrand/(2E), no Hubble.
 
-Bath.get_collision_step_term always divides by get_hubble(), so pinning H=1 identically turns it
-into the H=0 primitive RHS. BEST's collision convention is |M|^2 = coupling^2, flat, with NO
-identical-particle symmetry divisor -- experiments/phi4 divides by one instead, so do not mix the
-two; `multiplicity` carries BEST's rate factor here.
+BEST's collision convention is |M|^2 = coupling^2, flat, with no identical-particle symmetry
+divisor -- experiments/phi4 divides by one instead, so do not mix the two; here the multiplicity
+carries BEST's rate factor.
 """
 
 import torch
 
 from beans.bath import Bath, CollisionTerm
-from beans.conditioning import ConditionPrior
+from beans.particle import LearnedParticle
+
+
+class StaticParticle(LearnedParticle):
+    """T is constant in the H=0 box, so mass_T = m/T must stay fixed across the stepper's calls."""
+
+    def set_logx(self, logx: float):
+        super().set_logx(0.0)
 
 
 class BestCollisionTerm(CollisionTerm):
     """Raises the per-leg |p| floor: f=g/y^2 diverges numerically as |p|->0 (a parametrization
     artifact -- the true f(0) is finite) and a 2->3 final state can put a leg near rest."""
 
-    def __init__(self, *args, coupling=1.0, condition_prior=None, f_eval_floor=1e-2, **kwargs):
-        super().__init__(*args, f_eval_floor=f_eval_floor, **kwargs)
+    def __init__(self, idxs_in, idxs_out, particles, multiplicity, coupling, condition_prior):
+        super().__init__(idxs_in, idxs_out, particles, multiplicity=multiplicity)
+        self.f_eval_floor = 1e-2
         self.coupling = coupling
-        self.condition_prior = condition_prior or ConditionPrior()
-
-    def coupling_sq(self):
-        """coupling^2 per outer row: a float without a coupling axis, else a (B, 1) column read off
-        the LIVE prepared particle, so a row's coupling and its f are the same physical point."""
-        if "coupling" not in self.condition_prior:
-            return self.coupling**2
-        factor = self.condition_prior.value("coupling", self.particles[0].condition)
-        return self.coupling**2 * factor.reshape(-1, 1)
+        self.condition_prior = condition_prior
 
     def get_amplitude(self, p):
-        s = p[..., 0, 0]  # (B, N) shape carrier
-        return self.coupling_sq() * torch.ones_like(s)
+        """coupling^2 per outer row, read off the live prepared particle so that a row's coupling
+        and its f are the same physical point."""
+        shape_carrier = torch.ones_like(p[..., 0, 0])  # (B, N)
+        if "coupling" not in self.condition_prior:
+            return self.coupling**2 * shape_carrier
+        factor = self.condition_prior.value("coupling", self.particles[0].condition)
+        return self.coupling**2 * factor.reshape(-1, 1) * shape_carrier
 
 
 class StaticBox(Bath):
+    """H=0 box: pinning get_hubble to 1 turns Bath's C/H into the primitive RHS. multiplicity is
+    the incoming-leg count, BEST Eq. 7's identical-particle decomposition."""
+
+    def __init__(self, coupling, condition_prior, **kwargs):
+        super().__init__(**kwargs)
+        assert len(self.particles) == 1
+        self.process_list = [
+            BestCollisionTerm(
+                idxs_in=(0,) * n_in,
+                idxs_out=(0,) * n_out,
+                particles=self.particles,
+                multiplicity=float(n_in),
+                coupling=coupling,
+                condition_prior=condition_prior,
+            )
+            for n_in, n_out in self.leg_counts
+        ]
+        self.process_list_by_particle = {0: self.process_list}
+
     def get_hubble(self):
         condition = self.particles[0].condition
         return condition.new_ones(condition.shape[0], 1, 1)
 
 
 class Elastic2to2(StaticBox):
-    """BEST Fig 3: phi phi -> phi phi, |M|^2=coupling^2 flat. multiplicity counts phi on the pinned
-    side, independent of |M|^2's symmetry convention."""
+    """BEST Fig 3: phi phi -> phi phi."""
 
-    def __init__(self, coupling, condition_prior=None, **kwargs):
-        super().__init__(**kwargs)
-        assert len(self.particles) == 1
-        proc = BestCollisionTerm(
-            idxs_in=(0, 0),
-            idxs_out=(0, 0),
-            particles=self.particles,
-            coupling=coupling,
-            condition_prior=condition_prior,
-            multiplicity=2.0,
-        )
-        self.process_list = [proc]
-        self.process_list_by_particle = {0: [proc]}
+    leg_counts = [(2, 2)]
 
 
 class Cannibal2to3(StaticBox):
-    """BEST Fig 4: phi phi <-> phi phi phi, C = 2*C2 + 3*C3 (identical-particle decomposition, BEST
-    Eq. 7): C2 observed on the 2-side, C3 on the 3-side. Both share |M|^2=coupling^2."""
+    """BEST Fig 4: phi phi <-> phi phi phi, C = 2*C2 + 3*C3, C2 observed on the 2-side."""
 
-    def __init__(self, coupling, condition_prior=None, **kwargs):
-        super().__init__(**kwargs)
-        assert len(self.particles) == 1
-        c2 = BestCollisionTerm(
-            idxs_in=(0, 0),
-            idxs_out=(0, 0, 0),
-            particles=self.particles,
-            coupling=coupling,
-            condition_prior=condition_prior,
-            multiplicity=2.0,
-        )
-        c3 = BestCollisionTerm(
-            idxs_in=(0, 0, 0),
-            idxs_out=(0, 0),
-            particles=self.particles,
-            coupling=coupling,
-            condition_prior=condition_prior,
-            multiplicity=3.0,
-        )
-        self.process_list = [c2, c3]
-        self.process_list_by_particle = {0: [c2, c3]}
+    leg_counts = [(2, 3), (3, 2)]

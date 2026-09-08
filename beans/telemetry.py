@@ -1,10 +1,6 @@
-"""Single-run stepping telemetry: the per-step and per-Picard metric curves, the per-step log line,
-stepping.pdf, and telemetry.npz."""
+"""Single-run stepping telemetry: the curves behind the per-step log line and telemetry.npz."""
 
-import math
-
-# Picard exit reasons, healthiest first; the last two are post-loop gates and overwrite the
-# inner-loop reason.
+# Picard exit reasons, healthiest first; cfl and err are post-loop gates that overwrite the rest.
 REASONS = (
     "fixed-iters",
     "tol-conv",
@@ -18,19 +14,14 @@ REASONS = (
 )
 
 
-def _to_float(v):
-    return math.nan if v is None else float(v)
-
-
 class Telemetry:
-    """Per-march curve collector: step scalars, per-species step vectors, ragged per-Picard
-    trajectories, and aux curves on their own axis."""
+    """Per-march curve collector: step scalars, per-species vectors, per-Picard trajectories."""
 
-    def __init__(self, n_species, *, clock_label="clock", log_clock=False, batchsize=None):
+    def __init__(self, n_species, batchsize, *, clock_label="clock", log_clock=False):
         self.n_species = int(n_species)
+        self.batchsize = int(batchsize)  # ess scale
         self.clock_label = clock_label
         self.log_clock = log_clock
-        self.batchsize = int(batchsize) if batchsize else None  # ess scale; None -> raw counts
         self.clock = []
         self.step = {}  # name -> [scalar|None, ...], one entry per clock slot
         self.species = {}  # name -> [ [per-species...]|None, ... ]
@@ -48,7 +39,7 @@ class Telemetry:
         self._open_step[name] = value
 
     def rec_species(self, name, seq):
-        self._open_species[name] = list(seq) if seq is not None else None
+        self._open_species[name] = None if seq is None else list(seq)
 
     def rec_iter(self, name, value):
         self._open_picard.setdefault(name, []).append(value)
@@ -64,9 +55,8 @@ class Telemetry:
             (self.species, self._open_species),
             (self.picard, self._open_picard),
         ):
-            for name in scratch:
-                if name not in store:
-                    store[name] = [None] * n  # back-pad to the current slot count
+            for name in scratch.keys() - store.keys():
+                store[name] = [None] * n  # back-pad to the current slot count
             for name, col in store.items():
                 col.append(scratch.get(name))
         self.clock.append(clock)
@@ -107,10 +97,7 @@ class Telemetry:
         parts += fields(s, ("dEmax", "drift_E_max", ".1e"), ("dEspr", "drift_E_spread", ".1e"))
         ess_vals = [e for e in (sp.get("ess") or []) if e is not None]
         if ess_vals:
-            worst = min(ess_vals)
-            parts.append(
-                f"ess={100 * worst / self.batchsize:.0f}%" if self.batchsize else f"ess={worst:.0f}"
-            )
+            parts.append(f"ess={100 * min(ess_vals) / self.batchsize:.0f}%")
         parts += fields(s, ("err", "err", ".2g"), ("fres", "fres", ".3g"))
         if s.get("flag") is not None:
             parts.append(f"[{s['flag']}/{s.get('reason')}]")
@@ -124,7 +111,7 @@ class Telemetry:
         import numpy as np
 
         def floats(values):
-            return np.asarray([_to_float(v) for v in values], dtype=np.float64)
+            return np.asarray([np.nan if v is None else float(v) for v in values], dtype=np.float64)
 
         out = {"clock": floats(self.clock)}
         n = len(self.clock)
@@ -139,10 +126,9 @@ class Telemetry:
         for name, col in self.species.items():
             arr = np.full((n, self.n_species), np.nan, dtype=np.float64)
             for i, row in enumerate(col):
-                if row is None:
-                    continue
-                for j, v in enumerate(row[: self.n_species]):
-                    arr[i, j] = _to_float(v)
+                if row is not None:
+                    row = row[: self.n_species]
+                    arr[i, : len(row)] = floats(row)
             out[f"spec/{name}"] = arr
         for name, col in self.picard.items():
             # a slot that recorded nothing for this curve holds None, not []
@@ -153,9 +139,3 @@ class Telemetry:
         for name, col in self.aux.items():
             out[f"aux/{name}"] = floats(col)
         np.savez_compressed(path, **out)
-
-    def plot(self, pdf, *, refs=None):
-        """Render stepping.pdf into the caller-owned PdfPages; refs supplies guide-line values."""
-        from .telemetry_plots import plot_stepping
-
-        plot_stepping(self, pdf, refs or {})

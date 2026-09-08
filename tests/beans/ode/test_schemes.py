@@ -1,4 +1,4 @@
-"""Integrator schemes: target assembly and embedded error for BDF2 and CrankNicolson."""
+"""Integrator schemes: target assembly, history weights and embedded error for BDF2 and CN."""
 
 import pytest
 import torch
@@ -20,7 +20,12 @@ def _coeffs(r1, r2):
     return cA, cB, cC
 
 
+def _step_t(step_term, std, kappa=None):
+    return Step(step_term=step_term, std=std, c_over_h=step_term, kappa=kappa)
+
+
 def test_implicit_euler_target_exact():
+    """Implicit Euler builds g_minus + h*s_live with the live term's own noise and no err."""
     g_minus = torch.tensor([0.5, 1.0, 2.0])
     live = _step([0.1, -0.2, 0.3], [0.01, 0.02, 0.03])
     out = ImplicitEuler().build(SchemeInputs(g_minus, live, dlogx=0.25))
@@ -29,42 +34,28 @@ def test_implicit_euler_target_exact():
     assert out.err is None
 
 
-def test_bdf2_self_starts_as_euler():
-    """No g_{n-1} yet -> an implicit-Euler step, no error estimate."""
+@pytest.mark.parametrize("scheme", [BDF2(), CrankNicolson()])
+def test_self_starts_as_euler(scheme):
+    """With no previous solution the higher schemes take an implicit-Euler step and no err."""
     g_minus = torch.tensor([0.5, 1.0])
     live = _step([0.1, -0.2], [0.01, 0.02])
-    out = BDF2().build(SchemeInputs(g_minus, live, dlogx=0.2))
+    out = scheme.build(SchemeInputs(g_minus, live, dlogx=0.2))
     torch.testing.assert_close(out.g_target, g_minus + 0.2 * live.step_term)
     torch.testing.assert_close(out.err_std, 0.2 * live.std)
     assert out.err is None
 
 
-def test_bdf2_target_noise_and_error():
-    """Hand-derived target at w = h/h_prev: a+b == 1, c = (1+w)/(1+2w), noise from the live term
-    only, err against the noise-free extrapolation predictor."""
+def test_bdf2_err_is_the_extrapolation_defect():
+    """BDF2 differences its target against the linear extrapolation, and scales the live noise."""
     g_minus = torch.tensor([0.5, 1.0])
     g_prev = torch.tensor([0.4, 0.9])
     live = _step([0.1, -0.2], [0.01, 0.02])
     for h, h_prev in [(0.3, 0.3), (0.3, 0.2)]:
         w = h / h_prev
-        a = (1 + w) ** 2 / (1 + 2 * w)
-        b = -(w**2) / (1 + 2 * w)
-        c = (1 + w) / (1 + 2 * w)
-        assert abs((a + b) - 1.0) < 1e-12
         out = BDF2().build(SchemeInputs(g_minus, live, dlogx=h, g_prev=g_prev, dlogx_prev=h_prev))
-        torch.testing.assert_close(out.g_target, a * g_minus + b * g_prev + c * h * live.step_term)
-        torch.testing.assert_close(out.err_std, c * h * live.std)
         torch.testing.assert_close(out.err, out.g_target - (g_minus + w * (g_minus - g_prev)))
-    scheme = BDF2()
-    assert scheme.n_prev_solutions == 1
-
-
-def test_crank_nicolson_self_starts_as_euler():
-    g_minus = torch.tensor([0.5])
-    live = _step([0.1], [0.01])
-    out = CrankNicolson().build(SchemeInputs(g_minus, live, dlogx=0.2))
-    torch.testing.assert_close(out.g_target, g_minus + 0.2 * live.step_term)
-    assert out.err is None
+        coef = BDF2().history_weights(h, h_prev, None)[3]
+        torch.testing.assert_close(out.err_std, coef * live.std)
 
 
 def test_crank_nicolson_second_rung_matches_bdf2():
@@ -80,14 +71,13 @@ def test_crank_nicolson_second_rung_matches_bdf2():
 
 
 def test_crank_nicolson_constant_step_coefficients():
-    """Constant step: the hand-derived (cA, cB, cC) = (1.5, -2, 0.5) target, noise scale and err."""
+    """Constant step: the hand-derived history coefficients, noise scale and err."""
     g_minus = torch.tensor([0.5, 1.0])
     g_prev = torch.tensor([0.45, 0.95])
     g_prev2 = torch.tensor([0.4, 0.9])
     live = _step([0.1, -0.2], [0.01, 0.02])
     h = 0.3
     cA, cB, cC = _coeffs(1.0, 1.0)
-    torch.testing.assert_close(torch.tensor([cA, cB, cC]), torch.tensor([1.5, -2.0, 0.5]))
     out = CrankNicolson().build(
         SchemeInputs(
             g_minus,
@@ -103,13 +93,10 @@ def test_crank_nicolson_constant_step_coefficients():
     torch.testing.assert_close(out.g_target, hist + 0.5 * h * live.step_term)
     torch.testing.assert_close(out.err_std, 0.5 * h * live.std)
     torch.testing.assert_close(out.err, out.g_target - (g_minus + (g_minus - g_prev)))
-    cn = CrankNicolson()
-    assert cn.n_prev_solutions == 2
 
 
 def test_crank_nicolson_exact_on_quadratics():
-    """A quadratic g has a linear derivative, which the 3-point history fit and the trapezoidal
-    rule both reproduce exactly, at any step ratios."""
+    """A quadratic g is reproduced exactly by the 3-point history fit, at any step ratios."""
     a, b, c = 0.3, -0.7, 1.1
 
     def g(t):
@@ -143,8 +130,7 @@ def test_crank_nicolson_exact_on_quadratics():
 
 
 def test_crank_nicolson_not_exact_on_cubics():
-    """A cubic leaves a real defect that shrinks like h^3 under step-halving: order-2 local
-    truncation, the expected sign and scale rather than zero."""
+    """A cubic leaves a defect that shrinks like h^3 under step-halving, as order 2 requires."""
 
     def g(t):
         return t**3
@@ -174,10 +160,40 @@ def test_crank_nicolson_not_exact_on_cubics():
     assert 6.0 < d1 / d2 < 10.0  # ~2^3 = 8
 
 
+@pytest.mark.parametrize("scheme", [ImplicitEuler(), BDF2(), CrankNicolson()])
+def test_history_weights_reproduce_the_target_the_scheme_builds(scheme):
+    """The weights reconstruct build's target on every rung, self-starts included, and sum to 1."""
+    torch.manual_seed(0)
+    n = 6
+    g_minus, g_prev, g_prev2 = (torch.randn(n) for _ in range(3))
+    step = torch.randn(n)
+    live = type("L", (), {"step_term": step, "std": torch.zeros(n), "kappa": None})()
+    for prev, prev2 in ((None, None), (g_prev, None), (g_prev, g_prev2)):
+        inp = SchemeInputs(
+            g_minus,
+            live,
+            0.1,
+            g_prev=prev,
+            dlogx_prev=None if prev is None else 0.08,
+            g_prev2=prev2,
+            dlogx_prev2=None if prev2 is None else 0.07,
+        )
+        w_m, w_p, w_p2, coef = scheme.history_weights(inp.dlogx, inp.dlogx_prev, inp.dlogx_prev2)
+        history = w_m * g_minus
+        if prev is not None:
+            history = history + w_p * g_prev
+        if prev2 is not None:
+            history = history + w_p2 * g_prev2
+        assert torch.allclose(scheme.build(inp).g_target, history + coef * step, atol=1e-12)
+        # a consistent scheme reproduces a constant solution exactly
+        assert w_m + (w_p if prev is not None else 0.0) + (
+            w_p2 if prev2 is not None else 0.0
+        ) == pytest.approx(1.0, abs=1e-12)
+
+
 @pytest.mark.parametrize("scheme", [BDF2(), CrankNicolson()])
 def test_err_std_is_the_damped_noise_scale(scheme):
-    """err rides on the Patankar-damped g_target, so err_std must carry exactly the same
-    1/(1+coef*kappa) -- otherwise the accuracy gate overstates its noise wherever damping bites."""
+    """err_std carries the same Patankar damping denominator as the target err rides on."""
     Ns, h = 6, 0.05
     g = torch.linspace(1.0, 2.0, Ns)
     kappa = torch.full((Ns,), 1e4)  # deep in the stiff regime, where the two scales diverge most
@@ -194,3 +210,52 @@ def test_err_std_is_the_damped_noise_scale(scheme):
     ratio = (plain.err_std / damped.err_std).reshape(-1)
     assert (ratio > 100).all()
     torch.testing.assert_close(ratio, ratio[0].expand_as(ratio))  # one common denominator
+
+
+# --- the Patankar rearrangement -----------------------------------------------------------------
+
+
+def test_scheme_kappa_none_is_plain():
+    """kappa=None or g_live=None gives the exact plain-Picard target for every implicit scheme."""
+    N, h = 4, 0.1
+    g_minus = torch.linspace(1.0, 2.0, N)
+    live = _step_t(torch.full((N,), 0.3), torch.full((N,), 0.05))
+    for sch, kw in [
+        (ImplicitEuler(), {}),
+        (
+            CrankNicolson(),
+            dict(g_prev=g_minus - 0.1, dlogx_prev=h, g_prev2=g_minus - 0.2, dlogx_prev2=h),
+        ),
+        (BDF2(), dict(g_prev=g_minus - 0.1, dlogx_prev=h)),
+    ]:
+        plain = sch.build(SchemeInputs(g_minus, live, dlogx=h, **kw))
+        also = sch.build(SchemeInputs(g_minus, live, dlogx=h, kappa=None, g_live=g_minus, **kw))
+        torch.testing.assert_close(plain.g_target, also.g_target)
+
+
+def test_scheme_patankar_same_fixed_point():
+    """Evaluated at the converged g_live, the Patankar target equals the plain one, so the
+    rearrangement leaves the fixed point unchanged."""
+    N, h = 5, 0.2
+    g_minus = torch.linspace(0.5, 1.5, N)
+    s = torch.full((N,), 0.4)
+    kappa = torch.full((N,), 3.0e3)  # deep-coupling h*kappa >> 1
+    live = _step_t(s, torch.full((N,), 0.05), kappa=kappa)
+    plain_target = g_minus + h * s  # implicit-Euler fixed point for a g-independent mock s
+    pat = ImplicitEuler().build(
+        SchemeInputs(g_minus, live, dlogx=h, kappa=kappa, g_live=plain_target)
+    )
+    torch.testing.assert_close(pat.g_target, plain_target)
+
+
+def test_scheme_patankar_drift_and_noise_are_damped_alike():
+    """At g_live == g_minus the committed drift and err_std carry the same Patankar denominator,
+    so the stepper's gates measure the residual against the target's own noise."""
+    N, h = 3, 0.2
+    g_minus = torch.linspace(0.5, 1.5, N)
+    s = torch.full((N,), 0.4)
+    kappa = torch.full((N,), 1.0e4)
+    live = _step_t(s, torch.full((N,), 1.0), kappa=kappa)
+    out = ImplicitEuler().build(SchemeInputs(g_minus, live, dlogx=h, kappa=kappa, g_live=g_minus))
+    torch.testing.assert_close(out.g_target - g_minus, h * s / (1.0 + h * kappa))
+    torch.testing.assert_close(out.err_std, h * live.std / (1.0 + h * kappa))

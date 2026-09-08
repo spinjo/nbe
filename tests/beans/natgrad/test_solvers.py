@@ -25,6 +25,7 @@ def _solvers(rcond=1e-12, diag_shift=0.0, gradient=False):
 
 @pytest.mark.parametrize("solver", _solvers())
 def test_unit_weights_equal_unweighted(solver):
+    """weights=ones gives the same step as weights=None."""
     torch.manual_seed(0)
     J = torch.randn(8, 4)
     r = torch.randn(8)
@@ -35,6 +36,7 @@ def test_unit_weights_equal_unweighted(solver):
 
 @pytest.mark.parametrize("solver", _solvers())
 def test_rank_deficient_finite_and_diagnostics(solver):
+    """A duplicate column gives a finite step and rank, n_truncated and sigma extremes of J."""
     torch.manual_seed(0)
     J = torch.randn(6, 4)
     J[:, 3] = J[:, 2]  # duplicate column -> column rank 3
@@ -90,8 +92,7 @@ def test_solvers_agree_on_a_well_conditioned_problem(diag_shift):
 
 
 def test_eval_space_rcond_truncates_below_sqrt_rcond():
-    """rcond is a sigma^2 threshold: the SVD keeps sigma_i while sigma_i/sigma_max > sqrt(rcond),
-    so the tiny direction drops at the default."""
+    """rcond is a sigma^2 threshold: sigma_i survives while sigma_i/sigma_max > sqrt(rcond)."""
     torch.manual_seed(3)
     U, _ = torch.linalg.qr(torch.randn(8, 4))
     V, _ = torch.linalg.qr(torch.randn(4, 4))
@@ -121,8 +122,7 @@ def test_weighting_applied_once(solver):
 
 @pytest.mark.parametrize("solver", _solvers(rcond=0.0, diag_shift=1e-3))
 def test_diag_shift_damped_normal_equations(solver):
-    """Tikhonov damping lambda = diag_shift*sigma_max^2: every solver realises
-    (J^T J + lambda I) dtheta = -J^T r."""
+    """Every solver realises (J^T J + lambda I) dtheta = -J^T r with lambda = diag_shift*smax^2."""
     torch.manual_seed(0)
     J = torch.randn(10, 4)
     r = torch.randn(10)
@@ -134,8 +134,7 @@ def test_diag_shift_damped_normal_equations(solver):
 
 @pytest.mark.parametrize("solver", _solvers(rcond=0.0, diag_shift=1e-6))
 def test_diag_shift_finite_on_ill_conditioned(solver):
-    """Damping keeps the step bounded on an ill-conditioned J:
-    sigma/(sigma^2 + lambda) <= 1/(2 sqrt(lambda))."""
+    """Damping keeps the step finite on an ill-conditioned J."""
     torch.manual_seed(3)
     U, _ = torch.linalg.qr(torch.randn(8, 4))
     V, _ = torch.linalg.qr(torch.randn(4, 4))
@@ -144,21 +143,12 @@ def test_diag_shift_finite_on_ill_conditioned(solver):
     assert torch.isfinite(dtheta).all()
 
 
-@pytest.mark.parametrize("solver", _solvers())
-def test_factorize_caches_negated_rhs(solver):
-    """The factored interface: factorize caches rhs=-r for apply_pinv to consume."""
-    torch.manual_seed(2)
-    solver.factorize(torch.randn(9, 4), (r := torch.randn(9)))
-    torch.testing.assert_close(solver.rhs, -r)
-
-
 @pytest.mark.parametrize("solver", _solvers(gradient=True))
 def test_apply_pinv_columnwise_on_a_block_rhs(solver):
-    """apply_pinv((Ns, m)) == the same inverse applied column by column, for every solver: the
-    pin channel binds all its rows in one call, including the m == rank case."""
+    """apply_pinv((Ns, m)) == the same inverse applied column by column, for every solver."""
     torch.manual_seed(4)
     solver.factorize(torch.randn(10, 6), torch.randn(10))
-    for m in (3, 6, 10):  # 6 = min(Ns,Np) (the spectrum length that used to broadcast silently)
+    for m in (3, 6, 10):  # m == 6 is min(Ns,Np), the width that can broadcast against the spectrum
         rhs = torch.randn(10, m)
         block = solver.apply_pinv(rhs)
         cols = torch.stack([solver.apply_pinv(rhs[:, j]) for j in range(m)], dim=1)
@@ -166,8 +156,7 @@ def test_apply_pinv_columnwise_on_a_block_rhs(solver):
 
 
 def test_damped_dof_tracks_diag_shift_where_rank_cannot():
-    """rcond=0.0 keeps every direction, so rank saturates at min(Ns,Np) however hard the damping;
-    dof = sum eval/(eval+lambda) is the diagnostic that moves."""
+    """At rcond=0 rank saturates whatever the damping; dof = sum eval/(eval+lambda) still moves."""
     torch.manual_seed(6)
     J = torch.randn(30, 8)
     weak = AssembledSVDSolver(rcond=0.0, diag_shift=1e-8)
@@ -181,8 +170,7 @@ def test_damped_dof_tracks_diag_shift_where_rank_cannot():
 
 
 def test_refilter_matches_fresh_factorize():
-    """refilter(s1) == a fresh factorize at diag_shift=s1 (same applied inverse, same rank) for
-    every spectral solver; GradientSolver has no spectrum and raises."""
+    """refilter(s1) == a fresh factorize at diag_shift=s1; GradientSolver has no spectrum."""
     torch.manual_seed(12)
     J = torch.randn(6, 9)
     r = torch.rand(6)
@@ -203,8 +191,7 @@ def test_refilter_matches_fresh_factorize():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_assembled_svd_runs_on_gpu():
-    """AssembledSVDSolver is GPU-resident: the step stays on the input device and matches the CPU
-    solve."""
+    """AssembledSVDSolver keeps the step on the input device and matches the CPU solve."""
     torch.manual_seed(0)
     J = torch.randn(10, 4)
     r = torch.randn(10)

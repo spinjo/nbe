@@ -1,9 +1,4 @@
-"""The closed-form arrowhead eigensolver and the small-matrix contraction (beans/linalg.py).
-
-The solver replaces a batched `eigh` on the neff matter Hamiltonian, so the bar is not "close to
-eigh" but "at least as good as eigh where eigh is hard": the matter-dominated corner, where the
-spectrum spans 1e9 gaps and every textbook analytic 3x3 route collapses.
-"""
+"""The closed-form arrowhead eigensolver and the small-matrix contraction in beans/linalg.py."""
 
 import pytest
 import torch
@@ -49,6 +44,7 @@ S = torch.tensor([-0.3, 1.9], dtype=torch.float64)
     ],
 )
 def test_it_solves_the_eigenproblem_it_was_given(head):
+    """Residual and orthogonality hold to round-off, with the eigenvalues in ascending order."""
     mu, V = arrowhead_eigh(head, Z, S)
     res, orth = residual(build(head, Z, S), mu, V)
     assert res < 1e-14 and orth < 1e-14
@@ -56,10 +52,8 @@ def test_it_solves_the_eigenproblem_it_was_given(head):
 
 
 def test_it_beats_eigh_where_the_matter_potential_dwarfs_the_splittings():
-    """The whole point. At ||M||/gap ~ 1e12 the eigenvectors are still perfectly well determined
-    -- the two small states are those of the 2x2 block the rank-one term never touches -- but any
-    route through the characteristic polynomial's coefficients has lost them by then. The arrowhead
-    form never mixes the two scales: it solves for the distances mu - s_i directly."""
+    """At ||M||/gap ~ 1e12 the eigenvectors are still well determined, and solving for the distances
+    mu - s_i directly recovers them where a characteristic-polynomial route cannot."""
     head = -torch.logspace(6, 12, 40, dtype=torch.float64)
     M = build(head, Z, S)
     mu, V = arrowhead_eigh(head, Z, S)
@@ -70,9 +64,8 @@ def test_it_beats_eigh_where_the_matter_potential_dwarfs_the_splittings():
 
 
 def test_a_deflated_arrowhead_returns_exactly_the_identity():
-    """z = 0 (the null-mixing arm) leaves M diagonal, and the first adjugate column vanishes with
-    it. The frame must come back as exactly the identity -- no signs, no permutation -- so the
-    three eigenstates march as independent no-mixing flavours."""
+    """z = 0 leaves M diagonal, so the frame comes back as exactly the identity, with no sign or
+    permutation."""
     head = -torch.rand(9, dtype=torch.float64) * 10.0
     mu, V = arrowhead_eigh(
         head, torch.zeros(2, dtype=torch.float64), torch.tensor([1.0, 2.0], dtype=torch.float64)
@@ -88,6 +81,7 @@ def test_a_deflated_arrowhead_returns_exactly_the_identity():
     [torch.tensor([0.0, -0.4], dtype=torch.float64), torch.tensor([0.7, 0.0], dtype=torch.float64)],
 )
 def test_a_half_deflated_arrowhead_still_solves(z):
+    """One vanishing arm component deflates a single pole; the remaining problem still solves."""
     head = torch.randn(200, generator=torch.Generator().manual_seed(3), dtype=torch.float64)
     mu, V = arrowhead_eigh(head, z, S)
     res, orth = residual(build(head, z, S), mu, V)
@@ -105,9 +99,8 @@ def test_degenerate_poles_are_fine():
 
 
 def test_the_column_signs_never_flip_as_the_matter_term_sweeps():
-    """The frame-rate meter finite-differences V between march steps, so a sign flip would read as
-    an infinitely fast frame. Interlacing pins sign(v_0) = sign(d1 d2) per eigenstate, so the
-    canonical choice is constant over the whole family -- eigh's is not."""
+    """Interlacing pins a canonical column sign that is constant over the whole family, so the
+    frame-rate finite difference never sees a flip."""
     head = -torch.logspace(-6, 12, 400, dtype=torch.float64)
     _, V = arrowhead_eigh(head, Z, S)
     signs = V[:, 0, :].sign()
@@ -129,10 +122,11 @@ def test_the_solver_matches_eigh_projector_by_projector():
     assert torch.allclose(P, Q, atol=1e-12)
 
 
-# --- matmul_small ---------------------------------------------------------------------------------
+# --- matmul_small -----------------------------------------------------------------------------
 
 
 def test_matmul_small_is_matmul():
+    """The unrolled 3x3 contraction reproduces torch's matmul."""
     gen = torch.Generator().manual_seed(5)
     A = torch.randn(4, 6, 3, 3, generator=gen, dtype=torch.float64)
     B = torch.randn(4, 6, 3, 3, generator=gen, dtype=torch.float64)
@@ -140,8 +134,8 @@ def test_matmul_small_is_matmul():
 
 
 def test_matmul_small_broadcasts_the_batch_axes():
-    """The observed leg's frame is (Ns, 1, 3, 3) against (Ns, N, 3, 3) kernels; `@` would first
-    materialise the expansion."""
+    """The observed leg's frame is (Ns, 1, 3, 3) against (Ns, N, 3, 3) kernels, and matmul would
+    first materialise the expansion."""
     gen = torch.Generator().manual_seed(6)
     A = torch.randn(4, 1, 3, 3, generator=gen, dtype=torch.float64)
     B = torch.randn(4, 6, 3, 3, generator=gen, dtype=torch.float64)

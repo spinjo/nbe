@@ -13,6 +13,7 @@ _particle = partial(direct_particle, n_dist=5)
 
 
 def test_trajectory_roundtrip_and_nearest():
+    """Snapshots restore the nearest logx below the request and survive a state_dict round trip."""
     torch.manual_seed(0)
     p = _particle()
     traj = ParameterTrajectory(p, [p])

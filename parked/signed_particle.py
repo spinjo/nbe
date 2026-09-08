@@ -22,12 +22,8 @@ import torch
 import torch.nn.functional as F
 
 from beans.generator import GammaMixture, RelativeKineticEnergyGenerator
-from beans.particle import (
-    LearnedParticle,
-    ParticleState,
-    _DirectParams,
-    _pad_like,
-)
+from beans.particle import LearnedParticle, ParticleState, _DirectParams
+from beans.stratified import pad_like
 
 
 def weighted_moment(
@@ -251,7 +247,7 @@ class SignedLearnedParticle(LearnedParticle):
     def basis(self, y: torch.Tensor):
         """(..., n_dict) frozen dictionary on the prepared batch."""
         s = self._state
-        eta = _pad_like(self._eta_ref, y).unsqueeze(-1)
+        eta = pad_like(self._eta_ref, y).unsqueeze(-1)
         params = self._unit_params.expand(s.gen_params.shape[0], -1)
         return self._basis_core(y, s.mass_T, eta, params)
 

@@ -28,6 +28,7 @@ def test_a_none_axis_is_dropped_at_construction():
 
 
 def test_log_axis_spans_the_configured_decades():
+    """A LogAxis(h) draws c in [-1, 1] and maps it onto a factor spanning h decades either way."""
     prior = ConditionPrior(mass=LogAxis(1.5))
     assert prior.dim == 1 and "mass" in prior
     c = prior.sample(20_000)
@@ -42,6 +43,7 @@ def test_log_axis_spans_the_configured_decades():
 
 
 def test_gate_grid_covers_the_endpoints():
+    """The gate grid runs from -1 to +1 inclusive and hits the reference point for odd counts."""
     prior = ConditionPrior(mass=LogAxis(1.0))
     g = prior.gate_grid(5)
     assert g.shape == (5, 1)
@@ -65,6 +67,7 @@ def test_log_eval_grid_drops_the_endpoints_but_keeps_the_reference_point():
 
 
 def test_linear_axis_maps_onto_the_bounds():
+    """A LinearAxis maps the unit interval onto [lo, hi] and rejects a degenerate range."""
     prior = ConditionPrior(r=LinearAxis(2.01, 2.7))
     c = prior.sample(10_000)
     assert c.shape == (10_000, 1)
@@ -79,9 +82,8 @@ def test_linear_axis_maps_onto_the_bounds():
 
 
 def test_axes_are_sampled_independently_and_read_by_name():
-    """Every axis is a continuous iid draw, so no batch row shares a control point with another and
-    nothing downstream may key on repeats. Reading by name is what keeps a value() call off the
-    wrong column (the em2d r-label bug)."""
+    """Axes are independent continuous draws, and reading by name keeps a value() call off the wrong
+    column."""
     torch.manual_seed(0)
     prior = ConditionPrior(mass=LogAxis(0.5), r=LinearAxis(2.01, 2.7))
     assert prior.dim == 2
@@ -97,6 +99,7 @@ def test_axes_are_sampled_independently_and_read_by_name():
 
 
 def test_grid_is_the_first_axis_major_meshgrid():
+    """A multi-axis grid is the meshgrid with the first axis varying slowest."""
     prior = ConditionPrior(mass=LogAxis(0.5), r=LinearAxis(2.0, 3.0))
     g = prior.eval_grid({"mass": 3, "r": 2})
     assert g.shape == (6, 2)

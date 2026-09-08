@@ -2,7 +2,6 @@ import logging
 import os
 import resource
 import time
-import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -22,19 +21,21 @@ from beans.natgrad import (
     NaiveEighSolver,
     NaturalGradientOptimizer,
 )
-from experiments.provenance import env_stamp, git_sha, source_files, source_hash
+from beans.particle import G_MEASURE_POWERS
+from experiments.provenance import env_stamp, git_sha, source_hash, write_source_zip
 
-# True to debug autograd issues (slow)
-torch.autograd.set_detect_anomaly(False)
+SPECIES_KEYS = ("is_boson", "mass", "mass0", "dofs", "temperature")
 
 
-def _drop_nonpersistent_buffers(state_dict):
-    # the EM quadrature buffers are non-persistent (they alias a shared module-level cache), so a
-    # checkpoint written before that change carries keys no module registers any more
-    for key in [k for k in state_dict if k.endswith(("_em_nodes", "_em_weights"))]:
-        LOGGER.info(f"Dropping non-persistent quadrature buffer {key} from the checkpoint")
-        del state_dict[key]
-    return state_dict
+def apply_species_spec(module_cfg, spec, **overrides):
+    """Copy the physical species keys a model spec declares onto a particle module node, before
+    init_particles instantiates it. `overrides` replace individual entries (phi4_n draws its own
+    per-species temperature)."""
+    values = {key: spec[key] for key in SPECIES_KEYS if key in spec}
+    values.update(overrides)
+    for key, value in values.items():
+        module_cfg[key] = value
+    return module_cfg
 
 
 class BaseExperiment:
@@ -50,8 +51,7 @@ class BaseExperiment:
         # _init_backend resolves these from cfg; declared here so every instance has them
         self.device = torch.device("cpu")
         self.dtype = torch.get_default_dtype()
-        # the network's condition input: unconditional unless init_physics_pre widens it. condition0
-        # (the reference control point every single-point path prepares at) follows from it.
+        # the network's condition input, unconditional unless init_physics_pre widens it
         self.condition_prior = ConditionPrior()
         self.condition0 = None
         # optional per-experiment state: set by init_physics_post / train where the experiment has it
@@ -138,16 +138,19 @@ class BaseExperiment:
         LOGGER.info(f"Instantiated particle list with {num_parameters} learnable parameters")
 
         self.particles.to(self.device, dtype=self.dtype)
-        # No DistributedDataParallel wrap: the natural-gradient optimizer never calls .backward(), so
-        # DDP's hook-based all-reduce is dead weight; multi-GPU syncs params via broadcast instead.
+        # no DistributedDataParallel wrap: the natural-gradient optimizer never calls .backward(),
+        # so DDP's hook-based all-reduce is dead weight -- multi-GPU syncs params by broadcast
 
     def stamp_g_measure(self, particles):
         """Give `particles` the run's g_measure (the tilt; see beans/particle.py's header). It is a
         training-metric choice, not a species property, so every MARCHED species must share the one
-        value, including species an experiment builds in Python outside self.particles (hydra
-        injection would reach only the configured ones)."""
+        value -- including species an experiment builds in Python, which hydra injection misses."""
+        g_measure = self.cfg.training.g_measure
+        assert g_measure in G_MEASURE_POWERS, (
+            f"training.g_measure must be one of {tuple(G_MEASURE_POWERS)}, got {g_measure!r}"
+        )
         for particle in particles:
-            particle.g_measure = self.cfg.training.g_measure  # setter validates; g_power derives
+            particle.g_measure = g_measure  # g_power derives from it
         return particles
 
     def _init(self):
@@ -160,13 +163,12 @@ class BaseExperiment:
         return run_name
 
     def _init_experiment(self):
-        self.warm_start = False if self.cfg.warm_start_idx is None else True
+        self.warm_start = self.cfg.warm_start_idx is not None
 
         if not self.warm_start:
             if self.cfg.run_name is None:
                 # drawn BEFORE the seeding below, so cfg.seed governs the physics only: a
-                # seed-derived name would be one fixed directory per experiment type, and the
-                # second such run would abort on the existing-directory guard
+                # seed-derived name would collide on the existing-directory guard
                 run_name = f"{self.cfg.exp_type}_{np.random.randint(low=0, high=9999):04}"
             else:
                 run_name = self.cfg.run_name
@@ -192,7 +194,7 @@ class BaseExperiment:
         if self.cfg.seed is not None:
             LOGGER.info(f"Using seed {self.cfg.seed} (+rank for the data-parallel inner-MC split)")
             # rank-offset so each rank draws independent inner collision samples; model init and
-            # outer momenta diverge too but are re-synced by broadcast (see init_particles / stepper)
+            # outer momenta diverge too, but are re-synced by broadcast
             torch.random.manual_seed(self.cfg.seed + self.rank)
             np.random.seed(self.cfg.seed + self.rank)
 
@@ -214,12 +216,8 @@ class BaseExperiment:
         os.makedirs(os.path.join(run_dir, "states"), exist_ok=True)
 
         if self.cfg.save_source and not self.warm_start:  # keep the source that produced the run
-            zip_name = os.path.join(self.cfg.run_dir, "source.zip")
-            LOGGER.debug(f"Saving source to {zip_name} ({source_hash()})")
-            # same file list as beans_source_hash, so archive and hash describe the same tree
-            with zipfile.ZipFile(zip_name, "w", zipfile.ZIP_DEFLATED) as zipf:
-                for name, file_path in source_files():
-                    zipf.write(file_path, name)
+            LOGGER.debug(f"Saving source to {run_dir}/source.zip ({source_hash()})")
+            write_source_zip(run_dir)
 
     def _init_logger(self):
         # silence third-party loggers (hydra, torch, matplotlib, fontTools, ...). PlaceHolder
@@ -275,11 +273,7 @@ class BaseExperiment:
         torch.set_float32_matmul_precision(self.cfg.float32_matmul_precision)
         LOGGER.debug(f"Using float32_matmul_precision {self.cfg.float32_matmul_precision}")
 
-    _OPTIM_CLASSES = {
-        "Adam": torch.optim.Adam,
-        "AdamW": torch.optim.AdamW,
-        "RAdam": torch.optim.RAdam,
-    }
+    _OPTIM_CLASSES = {"Adam": torch.optim.Adam, "AdamW": torch.optim.AdamW}
     _SOLVER_CLASSES = {
         "gram": GramEighSolver,
         "assembled": AssembledSVDSolver,
@@ -288,9 +282,9 @@ class BaseExperiment:
     }
 
     def _state_modules(self):
-        """The modules whose parameters a checkpoint must carry. Defaults to the configured species;
-        an experiment that marches species built in Python (neff's electron / sector) overrides it,
-        so the saved state and the marched optimizer cover the same parameters."""
+        """The modules whose parameters a checkpoint must carry. An experiment that marches species
+        built in Python (neff's electron / sector) overrides it, so the saved state and the marched
+        optimizer cover the same parameters."""
         return self.particles
 
     # keys each mode reads out of the training group; `mode` selects them but lives INSIDE the group,
@@ -337,16 +331,15 @@ class BaseExperiment:
 
         if self.warm_start:
             saved = self._warm_state().get("optimizer")
-            # natgrad keeps no per-parameter state (no moments), so its state dict is param_groups +
-            # lr only -- and it cannot be reloaded when the marched parameter set differs from the
-            # setup-time one (neff rebuilds the optimizer over the electron + sector species).
+            # natgrad keeps no per-parameter state, so its state dict is param_groups + lr only --
+            # and it cannot be reloaded when neff rebuilds the optimizer over a different set
             if saved is not None and mode != "natgrad":
                 self.optimizer.load_state_dict(saved)
 
     def _host_step_state(self):
-        """torch hosts Adam's `step` counter on CPU by design (kernel launches are costly); the
-        global set_default_device(cuda) overrides that, and Adam then reads it back per parameter
-        per step. Adam allocates the state lazily, so re-host it after the first step()."""
+        """torch hosts Adam's `step` counter on CPU by design, which the global
+        set_default_device(cuda) overrides; Adam then reads it back per parameter per step. The
+        state is allocated lazily, so re-host it after the first step()."""
         if self._step_state_hosted:
             return
         for st in self.optimizer.state.values():
@@ -356,8 +349,8 @@ class BaseExperiment:
 
     def _init_scheduler(self, reset=False):
         """Build the configured scheduler. reset=True is the gate-retry path: it restores the lr the
-        first attempt annealed away (re-creating a scheduler does NOT -- CosineAnnealingLR's
-        last_epoch=0 base case returns the group's CURRENT lr) and skips the warm-start reload."""
+        first attempt annealed away -- re-creating a scheduler does NOT, since CosineAnnealingLR's
+        last_epoch=0 base case returns the group's current lr -- and skips the warm-start reload."""
         name = self.cfg.training.scheduler
         if reset:
             for group in self.optimizer.param_groups:
@@ -401,10 +394,9 @@ class BaseExperiment:
             broadcast_module_(self.particles)
             return
 
-        # early stopping: progress (resets patience) requires improving the best by > es_min_delta
-        # RELATIVE. The best parameters are snapshotted at every improvement and restored after the
-        # loop, on BOTH exits -- otherwise the run keeps the state from up to
-        # es_patience*validate_interval iterations past the best, and the gate judges that.
+        # early stopping: progress (resets patience) requires beating the best by > es_min_delta
+        # RELATIVE. The best parameters are restored after the loop on BOTH exits -- otherwise the
+        # gate judges a state up to es_patience*validate_interval iterations past the best.
         smallest_val_loss = float("inf")  # a diverged or NaN pretrain must still reach the gate
         best_state = None
         best_step = None
@@ -418,7 +410,6 @@ class BaseExperiment:
             f"while validating every {self.cfg.training.validate_interval} iterations"
         )
         self.training_start_time = time.time()
-        self.training_start_time_corrected = time.time()  # reset at first iteration
         train_time, val_time = 0.0, 0.0
 
         if self.cfg.training.iterations > 0:
@@ -471,21 +462,6 @@ class BaseExperiment:
                             f"(val {val_loss:.4g}{best})"
                         )
                         break
-
-            if step == 0:
-                self.training_start_time_corrected = time.time()
-            dt = time.time() - self.training_start_time
-            if (
-                step in [9, 99, 999, 9999, 99999]
-                or (step + 1) % self.cfg.training.validate_interval == 0
-            ):
-                dt_corrected = time.time() - self.training_start_time_corrected
-                dt_estimate = dt_corrected * self.cfg.training.iterations / (step + 1)
-                LOGGER.info(
-                    f"Finished iteration {step + 1} after {dt:.2f}s, "
-                    f"training time estimate: {dt_estimate / 60:.2f}min "
-                    f"= {dt_estimate / 60**2:.2f}h"
-                )
 
         if best_state is not None:  # both exits, not just the early-stopping break
             self.particles.load_state_dict(best_state)
@@ -546,7 +522,7 @@ class BaseExperiment:
         self.train_loss.append(loss)
         self.train_lr.append(float(self.optimizer.param_groups[0]["lr"]))
         if info.get("grad_norm") is not None:
-            self.grad_norm_train.append(torch.as_tensor(info["grad_norm"], device=self.device))
+            self.grad_norm_train.append(float(info["grad_norm"]))
         for key in self.train_metrics:
             if key in info:
                 value = info[key]
@@ -603,25 +579,21 @@ class BaseExperiment:
 
     def _load_warm_state(self):
         """Restore particles, march reference scalars and MadNIS flows; the trajectory only when
-        cfg.train is false, so `train=false` evaluates the recorded march and a re-march starts clean.
-
-        Runs after init_physics_post, not inside init_particles: the modules a checkpoint carries are
-        _state_modules(), which for neff includes the electron / sector species built there."""
+        cfg.train is false, so `train=false` evaluates the recorded march and a re-march starts
+        clean. Runs after init_physics_post, since _state_modules() covers species built there."""
         if not self.warm_start:
             return
         state = self._warm_state()
         modules = self._state_modules()
-        particle_state = _drop_nonpersistent_buffers(state["particles"])
         # non-strict for checkpoints predating a module set change; say which keys that covers
-        incompatible = modules.load_state_dict(particle_state, strict=False)
+        incompatible = modules.load_state_dict(state["particles"], strict=False)
         if incompatible.missing_keys or incompatible.unexpected_keys:
             LOGGER.warning(
                 f"Checkpoint/module mismatch: missing {list(incompatible.missing_keys)}, "
                 f"unexpected {list(incompatible.unexpected_keys)}"
             )
-        # only when nothing will re-march: `train=true` marches from logx0 again and would interleave
-        # the previous run's snapshots with the new ones (_snaps is keyed by logx and never cleared,
-        # and restore_nearest has no provenance check), so a rollback could land on another run's state
+        # only when nothing will re-march: _snaps is keyed by logx and never cleared, and
+        # restore_nearest has no provenance check, so a rollback could land on the previous run
         trajectory, snaps = self.trajectory, state.get("trajectory")
         if trajectory is not None and snaps and not self.cfg.train:
             trajectory.load_state_dict(snaps, device=self.device)
@@ -673,7 +645,7 @@ class BaseExperiment:
         """Shared plot scaffold: resolve the run's plot dir, log, and hand off to the given plotter
         (each subclass wires `_train_plotter` / `_eval_plotter` = staticmethod(<module>.*_plotter))."""
         # abscissa of every val curve: without it a curve recorded every validate_interval steps is
-        # drawn at 1..L, i.e. compressed into the left edge of the shared axis
+        # drawn at 1..L, compressed into the left edge of the shared axis
         plot_dict.setdefault("val_step", list(self.val_metrics.get("step", [])))
         plot_path = os.path.join(self.cfg.run_dir, f"plots_{self.cfg.run_idx}")
         os.makedirs(plot_path, exist_ok=True)

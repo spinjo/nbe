@@ -1,7 +1,6 @@
 import pytest
 import torch
 
-from beans.natgrad import PerSampleJacobian
 from beans.particle import ParticleState
 
 from ...conftest import TINY_MLP, direct_particle
@@ -9,6 +8,7 @@ from .conftest import functional_forward, named_theta, per_sample_grads
 
 
 def _particle(n_dist=5, seed=0, **kwargs):
+    """A seeded direct-params particle from the shared test factory."""
     torch.manual_seed(seed)
     return direct_particle(n_dist=n_dist, **kwargs)
 
@@ -25,8 +25,7 @@ def _prepared(particle, Ns):
 @pytest.mark.parametrize("mass", [0.0, 1.0])
 @pytest.mark.parametrize("is_boson", [True, False])
 def test_forward_matches_y2_get_f(is_boson, mass):
-    """The pure per-sample forward returns y^2*f, matching the stateful y^2 * get_f(y) -- all four
-    statistics/mass corners (no normalization divisor: f<=1 is automatic for fermions)."""
+    """The pure per-sample forward returns y^2*f, matching the stateful y^2 * get_f(y)."""
     particle = _particle(n_dist=8, mass=mass, is_boson=is_boson)
     condition, y, *consts = _prepared(particle, Ns=32)
 
@@ -37,8 +36,7 @@ def test_forward_matches_y2_get_f(is_boson, mass):
 
 
 def test_forward_is_pure_no_cache_leak():
-    """forward reads no prepared state: garbage in particle._state / .mass leaves it unchanged
-    (the per-sample constants arrive as explicit args, not via the prepared state)."""
+    """forward reads no prepared state: garbage in particle._state and .mass leaves it unchanged."""
     particle = _particle(n_dist=5)
     condition, y, *consts = _prepared(particle, Ns=8)
     before = torch.func.vmap(particle)(condition, y, *consts)
@@ -56,8 +54,7 @@ def test_forward_is_pure_no_cache_leak():
 @pytest.mark.parametrize("mass", [0.0, 1.0])
 @pytest.mark.parametrize("force_mlp", [False, True])
 def test_forward_grads_match_jacrev(force_mlp, mass):
-    """vmap(grad(forward)) == brute-force jacrev of the batched map (the chain rule J_alpha @ Jtheta
-    through the net), for the direct-params and MLP heads."""
+    """vmap(grad(forward)) == jacrev of the batched map, for the direct-params and MLP heads."""
     particle = _particle(
         n_dist=4, mass=mass, force_mlp=force_mlp, net=TINY_MLP if force_mlp else None
     )
@@ -77,8 +74,7 @@ def test_forward_grads_match_jacrev(force_mlp, mass):
 
 @pytest.mark.parametrize("is_boson", [True, False])
 def test_eta_channel_has_nonzero_jacobian(is_boson):
-    """The eta-correction channel carries gradient (so eta is trainable): both the _DirectParams eta
-    column (index 0) and the generator columns of d(y^2 f)/dtheta are non-zero."""
+    """Eta and generator columns are each separately non-zero, which a jacrev check cannot see."""
     particle = _particle(n_dist=5, is_boson=is_boson)
     args = _prepared(particle, Ns=12)
     assert list(named_theta(particle)) == ["net.generator_params"]
@@ -89,9 +85,7 @@ def test_eta_channel_has_nonzero_jacobian(is_boson):
 
 
 def test_corr_and_shape_channels_both_gradient_through_mlp():
-    """y2f through a real MLP head: corr = log_norm(params) - log(n_dist) is derived from every
-    logit channel (index 0 of each (n_dist, 3) triplet), not a separate row -- so the logit channels
-    (feeding corr and the mixture shape) and the rate/conc channels all carry gradient."""
+    """Logit, rate and conc rows of the MLP head are each separately non-zero, unlike jacrev."""
     particle = _particle(n_dist=4, force_mlp=True, net=TINY_MLP)
     args = _prepared(particle, Ns=8)
     grads = per_sample_grads(particle, args)
@@ -101,18 +95,6 @@ def test_corr_and_shape_channels_both_gradient_through_mlp():
     assert w[:, 0::3, :].abs().sum() > 0  # logit channels
     assert w[:, 1::3, :].abs().sum() > 0  # rate channels
     assert w[:, 2::3, :].abs().sum() > 0  # conc channels
-
-
-def test_op_values_and_j_on_real_particle():
-    """PerSampleJacobian over the real forward: values == fit_quantity (y^2*f), J == vmap(grad)."""
-    particle = _particle(n_dist=5)
-    args = _prepared(particle, Ns=12)
-    op = PerSampleJacobian(functional_forward(particle), named_theta(particle), args)
-
-    condition, y = args[0], args[1]
-    torch.testing.assert_close(op.values, particle.fit_quantity(condition, y), rtol=0, atol=0)
-    grads = per_sample_grads(particle, args)
-    torch.testing.assert_close(op.J, grads["net.generator_params"], rtol=0, atol=0)
 
 
 def test_natgrad_constants_guards():

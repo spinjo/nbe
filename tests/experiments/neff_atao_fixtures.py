@@ -1,8 +1,4 @@
-"""Shared ATAO bath fixture: [e, nu_1, nu_2, nu_3, photon] at dofs 2/2/2, one eigenstate per species.
-
-Used by the bath-wiring tests and by the diagonal-limit A/B against the no-mixing operator. ATAO-
-specific, so it stays out of the shared conftest.
-"""
+"""Shared ATAO bath fixture: [e, nu_1, nu_2, nu_3, photon], one eigenstate per neutrino species."""
 
 import torch
 
@@ -58,7 +54,7 @@ def build(processes="all", em_coupling=False, seed=0, logx=-2.0, dofs=None, **ba
         mass0=ME,
         processes=processes,
         em_coupling=em_coupling,
-        # the scalar operator these tests A/B against carries ONE flavour-blind (gV, gA), so the
+        # the scalar operator these tests A/B against carries a single flavour-blind (gV, gA), so the
         # fixture keeps the ATAO bath on the same scalar path rather than a per-flavour scheme
         **{"coupling_scheme": "gv_ga", "self_potential": False, **bath_kwargs},
     )
@@ -88,7 +84,7 @@ def heat(p, b):
 
 def degenerate(diag):
     """Make the three eigenstates identical, as the shared pretrain leaves them at x0. Then
-    F = f*1 in EVERY frame, so the operator has to collapse onto the scalar one."""
+    F = f*1 in every frame, so the operator has to collapse onto the scalar one."""
     for p in diag[1:]:
         p.load_state_dict(diag[0].state_dict())
         p.prepare(torch.zeros(NS, 0))

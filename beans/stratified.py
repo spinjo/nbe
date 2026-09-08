@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 import torch
 
-from beans.generator import gamma_log_prob
+from beans.generator import align_row_params, gamma_log_prob
 from beans.quadrature import get_legendre_nodes_weights
 
 # CDF-residual accuracy of the inverse-CDF solve: a BIAS knob (the sampling density is displaced
@@ -77,35 +77,20 @@ def _wilson_hilferty(conc, rate, u):
     return (conc / rate) * (1.0 - t + torch.special.ndtri(u) * t.sqrt()).clamp(min=1e-4) ** 3
 
 
-def _align_row_params(log_weights, conc, rate, ref):
-    """Pad (..., n_dist) params with singleton axes so they broadcast against ref of ANY rank.
-
-    ref may carry extra trailing axes beyond the row-batch prefix (e.g. panel/tabulation axes);
-    those need a singleton inserted before n_dist so unsqueeze(-1) broadcasting lines up the row
-    axis instead of colliding with a trailing sample axis. No-op when ref has no extra axes.
-    """
-    batch_rank = log_weights.ndim - 1
-    n_extras = max(0, ref.ndim - batch_rank)
-    if n_extras == 0:
-        return log_weights, conc, rate
-    shape = (*log_weights.shape[:-1], *([1] * n_extras), log_weights.shape[-1])
-    return log_weights.reshape(shape), conc.reshape(shape), rate.reshape(shape)
-
-
 def mixture_cdf(log_weights, conc, rate, z):
     """Mixture CDF F(z) = sum_d pi_d P(c_d, r_d z), broadcasting z (..., 1) over the n_dist axis.
 
     params (n_dist,) shared across all of z, OR (R, n_dist) one row per leading R-slice of z
     (z may carry extra trailing axes beyond R, e.g. a panel-quadrature axis) -- both broadcast
-    against z.unsqueeze(-1) via _align_row_params.
+    against z.unsqueeze(-1) via align_row_params.
     """
-    log_weights, conc, rate = _align_row_params(log_weights, conc, rate, z)
+    log_weights, conc, rate = align_row_params(log_weights, conc, rate, z)
     z = z.unsqueeze(-1)
     return (log_weights.exp() * torch.special.gammainc(conc, rate * z)).sum(-1)
 
 
 def _mixture_log_pdf(log_weights, conc, rate, z):
-    log_weights, conc, rate = _align_row_params(log_weights, conc, rate, z)
+    log_weights, conc, rate = align_row_params(log_weights, conc, rate, z)
     z = z.unsqueeze(-1)
     return torch.logsumexp(log_weights + gamma_log_prob(z, conc, rate), dim=-1)
 
@@ -173,9 +158,9 @@ def _twostage_init(log_weights, conc, rate, u):
     return _wilson_hilferty(conc_d, rate_d, u_within)
 
 
-def _pad_row(x, ref):
-    """Reshape a (R,) per-row tensor to broadcast against ref: any rank, leading axis R."""
-    return x.reshape(x.shape[0], *([1] * (ref.ndim - 1)))
+def pad_like(t, ref):
+    # (R,) -> (R, 1, ..., 1) to broadcast against ref's trailing axes
+    return t.reshape(t.shape[0], *([1] * (ref.ndim - 1)))
 
 
 @dataclass
@@ -197,13 +182,12 @@ class StratifiedLaw:
     temperature: torch.Tensor
     mass_T: torch.Tensor
     weight_fn: object = None
-    y_min: float = 0.0
     n_rows: int = 0
 
 
 def _law_y_from_z(law, z):
-    T, a = _pad_row(law.temperature, z), _pad_row(law.mass_T, z)
-    return (T * (z * (z + 2 * a)).sqrt()).clamp(min=law.y_min)
+    T, a = pad_like(law.temperature, z), pad_like(law.mass_T, z)
+    return (T * (z * (z + 2 * a)).sqrt()).clamp(min=torch.finfo(T.dtype).eps)
 
 
 def _law_pdf(law, z):

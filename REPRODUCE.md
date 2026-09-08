@@ -3,6 +3,8 @@
 This file lists the commands behind every figure in the paper. Run them from the repository root
 with the venv active. Some figures fit one laptop GPU; the rest are cluster jobs, one GPU each, and
 their data is shipped in `paper/` so the figures can be rebuilt without re-running the physics.
+Each figure script reads one directory named after it (`paper/<figure>/`) and writes its pdf beside
+it, so the data a figure needs is exactly the folder next to it.
 
 ### 1) Setup
 
@@ -43,7 +45,6 @@ before submitting anything expensive.
 | `paper/best_evolution.pdf` | `paper/best_evolution.py` | 1 GPU-job, ~4 h |
 | `paper/neff_evolution.pdf` | `paper/neff_evolution.py` | 10 GPU-jobs, ~4-5 h each |
 | `paper/neff_bsm.pdf` | `paper/neff_bsm.py` | 10 GPU-jobs, ~2.4 h each |
-| `paper/neff_table.tex` | — | hand-maintained |
 
 Each script prints the numbers behind its figure and redraws it from the data shipped in `paper/`
 without any of the runs below.
@@ -82,7 +83,7 @@ from a single coupling-conditional network. This needs a full march at productio
 ```bash
 python run.py --config-name=best_2to3_rho seed=0 exp_name=best_evolution run_name=coupling \
     model.log_coupling_width=0.25 evolution.dlogx=14.1 evolution.dlogx_min=2.8
-cp runs/best_evolution/coupling/plots_0/coupling.npz paper/best_evolution.npz
+cp runs/best_evolution/coupling/plots_0/coupling.npz paper/best_evolution/
 python paper/best_evolution.py
 ```
 
@@ -161,10 +162,19 @@ python paper/neff_bsm.py --prior 0,0
 
 The evaluation grid is a read-out knob, not a march cost: the regrid reads the same saved state at
 more points, which is why the runs scan 39 x 25 and the figure draws 201 x 101. It reads
-`states/state_run<N>.pt`, so keep that when copying results off a cluster. See
-`paper/neff_iia/README.md` for the `--prior` rule and the r-fixed chords the figure checks against.
+`states/state_run<N>.pt`, so keep that when copying results off a cluster.
 
-### 8) N_eff table
+The shipped drop is `paper/neff_bsm/`: `P_plane_s0..s9_fine.npz` are the ten regridded marches, page
+1 drawing their mean and page 2 their seed spread, and `P_1d_r2p01/r2p35/r2p70.npz` are r-fixed
+per-point chords (`--fixed`, copied through as-is) that are not drawn but back the printed
+amortization-gap line. Three things to know before rebuilding it:
 
-`paper/neff_table.tex` is hand-maintained. Every cell names its source run and its literature
-reference in the file's header comment.
+* `--prior <mass_support>,<r_support>` is not optional once the directory holds more than one arm.
+  Two amortized marches can report the same (m_phi, r) and still be different estimators, so pooling
+  them would turn an estimator difference into a fake seed spread. Every current run tags `0,0`.
+* The regrid keeps only the finest grid in a group and drops the rest by name, so a directory mixing
+  resolutions silently draws one arm — a seed-spread line reading `0.0000` for more than one arm
+  means the drop is wrong.
+* The figure is clipped to `m_phi in [1.08875, 20] MeV` (`--mass-limit` to override). The floor is
+  the prior's own lowest anchored mass; the ceiling is real, above it the surface keeps an r-slope
+  the per-point chords say must have died.

@@ -64,17 +64,14 @@ class FlowCondition:
         temperature = p.get_temperature().view(-1, 1)
         z = y1**2 / (p.get_energy(y1) + mass).clamp(min=p.tiny) / temperature
         cols = torch.tanh(0.5 * z.clamp(min=torch.finfo(z.dtype).tiny).log())
-        if self.n_condition:
-            c = p.condition
-            # a (1, condition_dim) state broadcasts against an Ns-point grid (particle._pad_like)
-            cols = torch.cat([cols, c if c.shape[0] != 1 else c.expand(y1.shape[0], -1)], dim=-1)
+        if self.n_condition:  # a (1, K) state broadcasts against the grid (stratified.pad_like)
+            cols = torch.cat([cols, p.condition.expand(y1.shape[0], -1)], dim=-1)
         return cols
 
 
 @dataclass(frozen=True)
 class ArmedStash:
-    """What MadnisSampler.transform leaves behind: the full flattened draw plus each outer row's
-    deliverable weight."""
+    """What MadnisSampler.transform leaves behind, for finish_stash to resample."""
 
     v: torch.Tensor  # (Ns*N, D) post-flow points, the whole grid
     log_q: torch.Tensor  # (Ns*N,) log q of the draw
@@ -85,14 +82,12 @@ class ArmedStash:
 
 @dataclass(frozen=True)
 class TrainStash:
-    """What FlowTrainer.step consumes: rows importance-resampled from the full draw with p ~ c,
-    handed on at uniform weight."""
+    """What FlowTrainer.step consumes: rows resampled from the draw with p ~ c, uniform weight."""
 
     v: torch.Tensor
     log_q: torch.Tensor
     cond: torch.Tensor
     row: torch.Tensor  # (n_train,) outer row each training row came from
-    hat_w: torch.Tensor  # (n_train,) +-1 after resampling
     pool_ess: float  # Kish fraction of c over the whole (Ns*N) pool, reported as the ess meter
 
 
@@ -106,16 +101,10 @@ class FlowTrainer:
         self.sampler = sampler
         self.loss_name = loss
         self.train_nsamples = int(training_cfg.train_nsamples)
-        if self.train_nsamples < 1:
-            raise ValueError(f"madnis training.train_nsamples={self.train_nsamples} must be >= 1")
         self.optimizer = torch.optim.Adam(sampler.parameters(), lr=training_cfg.lr)
 
-    def regression_weight(self, w):
-        """c, the loss's own weight of a row whose deliverable weight is w."""
-        return w.abs() if self.loss_name == "kl" else w.square()
-
-    def _loss(self, log_g, c, log_q_bar):
-        rows = -(c * log_g) if self.loss_name == "kl" else c * (log_q_bar - log_g).exp()
+    def _loss(self, log_g, log_q_bar):
+        rows = -log_g if self.loss_name == "kl" else (log_q_bar - log_g).exp()
         return rows.mean()
 
     def train_size(self, base_shape):
@@ -133,10 +122,9 @@ class FlowTrainer:
     def step(self, stash):
         """One Adam update off a TrainStash; None if the batch was degenerate and skipped."""
         v, log_q_bar, cond, row = stash.v, stash.log_q, stash.cond, stash.row
-        c = self.regression_weight(stash.hat_w)
         with torch.enable_grad(), self._frozen_particles():
             # v mixes the outer batch and inner MC axes, so the score needs each row's outer row
-            loss = self._loss(self.sampler.score(v, cond, row), c, log_q_bar)
+            loss = self._loss(self.sampler.score(v, cond, row), log_q_bar)
             if not math.isfinite(float(loss.detach())):
                 return None  # Adam has no reject path: a non-finite loss must not reach it
             self.optimizer.zero_grad()
@@ -149,9 +137,9 @@ class FlowTrainer:
                 return None
             self.optimizer.step()
             self._host_step_state()
-        # loss_pre is mean(c) under the variance loss, so only the post-step re-score informs
+        # loss_pre is identically 1 under the variance loss, so only the re-score informs
         with torch.no_grad():
-            post = float(self._loss(self.sampler.score(v, cond, row), c, log_q_bar))
+            post = float(self._loss(self.sampler.score(v, cond, row), log_q_bar))
         return {
             "loss_pre": float(loss.detach()),
             "loss_post": post,
@@ -217,18 +205,19 @@ class MadnisSampler:
         self.flow_fwd = FunctionModule(flow.forward_function(), context=ctx)
         self.flow_inv = FunctionModule(flow.inverse_function(), context=ctx)
         # seeded here, not in the reinit below, so a warm-started flow gets the same stream
+        seed = cfg.training.init_seed
         self.rng = torch.Generator(device=device)
-        if cfg.training.init_seed is not None:
-            self.rng.manual_seed(cfg.training.init_seed + seed_index)
-        n_params = sum(p.numel() for p in self.flow_fwd.parameters())
+        if seed is not None:
+            self.rng.manual_seed(seed + seed_index)
         LOGGER.info(
-            f"MadNIS flow for {term!r}: D={self.dim}, cond={self.condition!r}, params={n_params}"
+            f"MadNIS flow for {term!r}: D={self.dim}, cond={self.condition!r}, "
+            f"params={sum(p.numel() for p in self.flow_fwd.parameters())}"
         )
 
         self.trainer = FlowTrainer(self, cfg.loss, cfg.training) if cfg.training.enabled else None
         if state is not None:
             self._load(state)  # replaces both the madspace init and the seeded reinit
-        elif cfg.training.init_seed is not None:
+        elif seed is not None:
             self._reinit_seeded()
 
     def _reinit_seeded(self):
@@ -245,15 +234,15 @@ class MadnisSampler:
         # score() differentiates through flow_inv; flow_fwd's Parameters share their storage
         return self.flow_inv.parameters()
 
+    def _params_by_key(self):
+        """Parameters keyed without the build-order flowN_ prefix, so a state reloads anywhere."""
+        return {k.split(":", 1)[1]: v for k, v in self.flow_fwd.global_params.items()}
+
     def state_dict(self):
-        """The flow parameters, keyed without the build-order flowN_ prefix so they reload under
-        any index (fwd and inv share storage)."""
-        return {
-            k.split(":", 1)[1]: v.detach().clone() for k, v in self.flow_fwd.global_params.items()
-        }
+        return {k: v.detach().clone() for k, v in self._params_by_key().items()}
 
     def _load(self, state):
-        params = {k.split(":", 1)[1]: v for k, v in self.flow_fwd.global_params.items()}
+        params = self._params_by_key()
         if {k: v.shape for k, v in state.items()} != {k: v.shape for k, v in params.items()}:
             raise ValueError(
                 f"madnis flow state for {self.term!r} does not match this flow at "
@@ -330,8 +319,7 @@ class MadnisSampler:
 
     @contextlib.contextmanager
     def i_rest_prepared(self, row):
-        """Re-prepare each i_rest particle so its state broadcasts against a flat training
-        subsample, which mixes outer rows. row=None leaves it alone; restores on exit."""
+        """Prepare each i_rest particle at row's state so it broadcasts against a flat subsample."""
         if row is None:
             yield
             return
@@ -376,7 +364,7 @@ class MadnisSampler:
             weighted = torch.where(ok, weighted, torch.zeros_like(weighted))
             # scale-free: c only sets a law, and the row weight carries 1/H which can be huge
             weighted = weighted / weighted.abs().amax().clamp(min=self.term.tiny)
-            c = trainer.regression_weight(weighted)
+            c = weighted.abs() if trainer.loss_name == "kl" else weighted.square()
             total = float(c.sum())
             if not math.isfinite(total) or total <= 0.0:
                 return
@@ -389,14 +377,12 @@ class MadnisSampler:
                 s.log_q[idx],
                 s.cond[idx],
                 row=idx // s.base_shape[1],
-                hat_w=weighted[idx].sign(),  # c[idx] > 0 guarantees +-1
                 pool_ess=pool_ess,
             )
 
 
 class MadnisFlows:
-    """One Bath's MadNIS control surface: config, warm-start state, and the per-process samplers.
-    Always present on a Bath; every method is inert while enabled is False."""
+    """One Bath's MadNIS control surface; always present, inert while enabled is False."""
 
     def __init__(self, bath, cfg):
         self.bath = bath
@@ -414,43 +400,36 @@ class MadnisFlows:
     def _by_key(self):
         return zip(self.bath.process_keys(), self.bath.process_list, strict=True)
 
+    def _samplers(self):
+        """(key, MadnisSampler) of every built flow; empty until build."""
+        return ((key, p.madnis) for key, p in self._by_key() if p.madnis is not None)
+
     def build(self, device):
         """Build every process's flow once, serially (two Flows may not share a Context prefix)."""
         if self.cfg is None:
             return
         for i, (key, proc) in enumerate(self._by_key()):
-            proc._init_madnis(device, self.cfg, state=self._state.get(key), seed_index=i)
+            if proc.madnis is None:
+                proc.madnis = MadnisSampler(proc, self.cfg, device, self._state.get(key), i)
 
     def trainers(self, device):
         """Active FlowTrainers, building the flows on first touch, as pretrain's call needs."""
         self.build(device)
-        return [
-            p.madnis.trainer
-            for p in self.bath.process_list
-            if p.madnis is not None and p.madnis.trainer is not None
-        ]
-
-    def set_train_denom(self, procs, denom):
-        """Hand down the step term's 2*E1*H, so a training row weight matches the deliverable."""
-        for proc in procs:
-            if proc.madnis is not None:
-                proc.madnis.train_denom = denom
+        return [m.trainer for _, m in self._samplers() if m.trainer is not None]
 
     def state_dict(self):
         """Flow parameters per process, keyed by Bath.process_keys, for _save_state."""
-        return {key: p.madnis.state_dict() for key, p in self._by_key() if p.madnis is not None}
+        return {key: m.state_dict() for key, m in self._samplers()}
 
     def load_state(self, state):
         """Stash a state_dict for the lazy flow build to apply; it then skips the seeded reinit."""
-        self._state = dict(state or {})
+        self._state = dict(state)
 
     def training_step(self):
-        """One online update per process with an active trainer, consuming the stash its last
-        collision_contribution left. Needs grad, so not @no_grad."""
+        """One update per trainer off the stash its last collision_contribution left; needs grad."""
         diagnostics = {}
-        for key, proc in self._by_key():
-            m = proc.madnis
-            if m is None or m.trainer is None or m.stash is None:
+        for key, m in self._samplers():
+            if m.trainer is None or m.stash is None:
                 continue
             if isinstance(m.stash, ArmedStash):
                 raise RuntimeError(f"{key}: collision_contribution must finish_stash(integrand)")

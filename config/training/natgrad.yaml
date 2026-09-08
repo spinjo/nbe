@@ -32,8 +32,6 @@ stratified: false            # draw the outer batch by exact stratified inverse-
 g_measure: number            # the TILT: fitted/sampled measure g_p = g_0*E^p, g_0 = y^2*f/E --
                              # eta(p=0) | number(p=1) | energy(p=2); canonical in beans/particle.py
 
-weight_decay: 0
-
 scheduler: null              # null | CosineAnnealingLR
 
 natgrad:

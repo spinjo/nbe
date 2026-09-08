@@ -12,18 +12,13 @@ from ..conftest import direct_particle
 _particle = partial(direct_particle, n_dist=5)
 
 
-def test_set_logx_default_is_zero():
+def test_set_logx_scales_mass():
+    """Effective mass scales linearly: x*mass/mass0, x=exp(logx), from the logx=0 default."""
     p = _particle(mass=2.0)  # mass0 == 1.0
     assert p.logx == 0.0
     p.prepare(torch.zeros(1, 0))
-    torch.testing.assert_close(p.get_mass(), torch.full((1,), 2.0))
-
-
-def test_set_logx_scales_mass():
-    """Effective mass scales linearly: x*mass/mass0, x=exp(logx)."""
-    p = _particle(mass=2.0)
-    p.prepare(torch.zeros(1, 0))
     m1 = p.get_mass().clone()
+    torch.testing.assert_close(m1, torch.full((1,), 2.0))
 
     p.set_logx(math.log(3.0))
     p.prepare(torch.zeros(1, 0))
@@ -44,7 +39,7 @@ def test_set_logx_propagates_to_partner():
 
 
 def test_set_logx_scales_hubble():
-    """Massless particle: energy density is x-independent, so H ∝ 1/x via mP ∝ x."""
+    """Massless particle: energy density is x-independent, so H is proportional to 1/x via mP."""
     p = _particle(mass=0.0)
     bath = Bath([p], mP=1e10, mass0=1.0)
     condition = torch.zeros(1, 0)

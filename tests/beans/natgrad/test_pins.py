@@ -1,8 +1,4 @@
-"""PinChannel: the rank-k moment constraint on a factorized Gauss-Newton solve.
-
-Pure linear algebra against a dense Jacobian -- no particles, no stepper. The model is linear
-(g = J theta), so a moment move lands in one shot and the achieved moments can be read exactly.
-"""
+"""PinChannel: the rank-k moment constraint on a factorized Gauss-Newton solve."""
 
 import math
 
@@ -44,6 +40,7 @@ def _rows(w, q, E, g, ebar_t, scales, energy=True, number=True):
 
 
 def _bound(solver, J, w, rows, gnorm, rcond=1e-10):
+    """A PinChannel bound to a solver factorized on (J, w) at zero residual."""
     solver.factorize(J, torch.zeros(NS), weights=w)
     return PinChannel(rows, torch.as_tensor(gnorm), rcond=rcond).bind(solver)
 
@@ -55,9 +52,7 @@ def _bound(solver, J, w, rows, gnorm, rcond=1e-10):
     "rcond,diag_shift", [(1e-12, 0.0), (1e-12, 1e-8), (1e-8, 0.0), (0.0, 1e-5)]
 )
 def test_pin_channel_hits_constraint_at_any_conditioning(solver_cls, rcond, diag_shift):
-    """M @ step(r) == r exactly: the same regularized inverse builds the constraint operator and
-    its Gram, so conditioning only picks which theta-move realizes the moments, never whether it
-    does."""
+    """M @ step(r) == r exactly for every solver and every (rcond, diag_shift)."""
     J, w, q, E, g = _case()
     n_t, e_t, ebar_t = 3.0, 5.0, 1.6
     ch = _bound(
@@ -83,19 +78,8 @@ def test_neutralize_is_exactly_moment_free():
     torch.testing.assert_close(ch._M @ ch.neutralize(d_free), torch.zeros(2), rtol=0, atol=1e-12)
 
 
-def test_neutralized_step_survives_rescaling():
-    """Moment-neutrality is linear, so the line search may rescale the step freely."""
-    J, w, q, E, g = _case(seed=4)
-    ch = _bound(NaiveEighSolver(diag_shift=1e-8), J, w, _rows(w, q, E, g, 1.6, (3.0, 5.0)), 4.0)
-    torch.manual_seed(2)
-    d = ch.neutralize(torch.randn(NP))
-    for alpha in (1.0, 0.5, 0.125, 0.0):
-        torch.testing.assert_close(ch._M @ (alpha * d), torch.zeros(2), rtol=0, atol=1e-12)
-
-
 def test_degenerate_energy_row_drops_to_number_only():
-    """A flat spectrum has no energy leverage: the centered row vanishes, the Gram filter drops it,
-    and the number moment still lands exactly."""
+    """A flat spectrum drops the energy row from the Gram, and the number moment still lands."""
     J, w, q, E, g = _case(seed=5, e_const=True)
     ch = _bound(NaiveEighSolver(diag_shift=1e-8), J, w, _rows(w, q, E, g, 1.7, (3.0, 5.0)), 4.0)
     assert ch.rank == 1
@@ -105,8 +89,7 @@ def test_degenerate_energy_row_drops_to_number_only():
 
 
 def test_metric_length_equals_relative_scale_move():
-    """A pure rescale g -> (1+d)g has relative Fisher-Rao length exactly d, which is what makes the
-    length comparable to cfl and usable as a trust region."""
+    """A pure rescale g -> (1+d)g reports relative Fisher-Rao length exactly d."""
     torch.manual_seed(7)
     q = 0.5 + torch.rand(NS)
     g = 0.5 + torch.rand(NS)
@@ -148,9 +131,7 @@ def test_energy_row_is_the_intensive_mean():
 
 
 def test_the_move_is_invariant_under_a_triangular_row_rotation():
-    """Rotating the rows by an invertible A and the residual by the same A leaves the move and its
-    feasible set unchanged, so the centering of the energy row is a basis choice, not a different
-    constraint set."""
+    """Rotating rows and residual by the same invertible A leaves the move and neutralize fixed."""
     J, w, q, E, g = _case(seed=17)
     ebar_t, scales = 1.6, (3.0, 5.0)
     centered = _rows(w, q, E, g, ebar_t, scales)

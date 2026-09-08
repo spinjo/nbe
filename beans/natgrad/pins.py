@@ -30,11 +30,10 @@ class PinDiag:
 
 @dataclass
 class PinTargets:
-    """Target IS moments in number units, plus the energy row's centering constant `ebar`."""
+    """Target IS moments in number units; e / n centers the energy row."""
 
     n: torch.Tensor
     e: torch.Tensor
-    ebar: torch.Tensor
     has_energy: bool  # leverage gate: a zero total energy has no row
 
 
@@ -101,12 +100,12 @@ class Pins:
         *,
         device,
         eps,
-        number=True,
-        energy=True,
-        iters=6,
-        tol=1e-8,
-        cfl=1.0,
-        rcond=1e-6,
+        number,
+        energy,
+        iters,
+        tol,
+        cfl,
+        rcond,
     ):
         self.particles = particles
         self.optimizer = optimizer
@@ -119,7 +118,6 @@ class Pins:
         self.tol = tol  # relative pin residual for early exit
         self.cfl = cfl  # Fisher-Rao cap on one pin move
         self.rcond = rcond  # eigenfilter on the k x k pin Gram, not on F
-        self._channels, self._targets, self._pre_gn = [], [], []
         self.clear()
         self.begin_step()
 
@@ -155,7 +153,7 @@ class Pins:
 
     def record(self, tel, n_old, e_old):
         def worst(attr):
-            return max((getattr(d, attr) for d in self.total), default=0.0)
+            return max(getattr(d, attr) for d in self.total)
 
         for key in ("solve_mot", "pin"):
             for c, old in (("n", n_old), ("E", e_old)):
@@ -179,7 +177,7 @@ class Pins:
         n_tot, e_tot = torch.stack([n_t, e_t]).tolist()  # one fetch for the leverage scalars
         if n_tot <= self.eps:
             return None  # no moment to pin, and the rows below would divide by ~0
-        return PinTargets(n_t, e_t, e_t / n_t, abs(e_tot) > self.eps)
+        return PinTargets(n_t, e_t, abs(e_tot) > self.eps)
 
     def _columns(self, p, y, q, tg):
         """Rows normalized by the moment each pins, so a residual is always relative; the energy
@@ -190,7 +188,7 @@ class Pins:
             cols.append(inv_q / tg.n)
         if self.energy and tg.has_energy:
             E = p.get_energy(y).reshape(-1)
-            cols.append(inv_q * (E - tg.ebar) / tg.e)
+            cols.append(inv_q * (E - tg.e / tg.n) / tg.e)
         return cols
 
     @torch.no_grad()
@@ -228,7 +226,7 @@ class Pins:
         return None if rows is None else PinChannel(rows, (w * g * g).sum(), rcond=self.rcond)
 
     @torch.no_grad()
-    def build(self, condition_s, ys, g_targets, weights_list, qs_list, gs_list):
+    def build(self, ys, g_targets, weights_list, qs_list, gs_list):
         """Per-species PinChannels, with the pre-GN (n, e) checkpoint `solve`'s fractions use."""
         self._channels, self._targets, moments = [], [], []
         for j, p in enumerate(self.particles):
@@ -268,37 +266,36 @@ class Pins:
             pre_n, pre_E = self._pre_gn[j]
             d.solve_mot_n = _fraction(n - pre_n, pre_n, self.eps)
             d.solve_mot_E = _fraction(e - pre_E, pre_E, self.eps)
-            if ch is None:  # nothing pinned: the solve_mot checkpoint is all this species wanted
-                continue
-            if not ch.rank:  # no leverage on any row (e.g. a flat spectrum with energy alone)
+            # nothing pinned (ch None): the solve_mot checkpoint is all this species wanted
+            if ch is not None and not ch.rank:  # no leverage on any row, e.g. a flat spectrum
                 d.skipped = 1.0
-                continue
-            snap = self.optimizer.snapshot(j)
-            for it in range(self.iters):
-                if worst <= self.tol:
-                    break
-                if it:  # the chord's linearization went stale: make it a true Newton
-                    ch = self._relinearize(j, p, condition_s, y, q, tg)
-                    if not ch.rank:
+            elif ch is not None:
+                snap = self.optimizer.snapshot(j)
+                for it in range(self.iters):
+                    if worst <= self.tol:
+                        break
+                    if it:  # the chord's linearization went stale: make it a true Newton
+                        ch = self._relinearize(j, p, condition_s, y, q, tg)
+                        if not ch.rank:
+                            d.skipped = 1.0
+                            break
+                    dtheta, length = ch.step(r)
+                    scale = min(1.0, self.cfl / length) if length > 0.0 else 1.0
+                    for _ in range(self._BACKTRACKS):
+                        self.optimizer.restore(j, snap)
+                        self.optimizer.add_flat(j, dtheta, alpha=scale)
+                        r_try, n_try, e_try, new = self.state(p, condition_s, y, q, tg)
+                        if math.isfinite(new) and new <= self._MIN_DROP * worst:
+                            break
+                        scale *= 0.5
+                    else:  # unreachable target: keep the last good iterate
+                        self.optimizer.restore(j, snap)
                         d.skipped = 1.0
                         break
-                dtheta, length = ch.step(r)
-                scale = min(1.0, self.cfl / length) if length > 0.0 else 1.0
-                for _ in range(self._BACKTRACKS):
-                    self.optimizer.restore(j, snap)
-                    self.optimizer.add_flat(j, dtheta, alpha=scale)
-                    r_try, n_try, e_try, new = self.state(p, condition_s, y, q, tg)
-                    if math.isfinite(new) and new <= self._MIN_DROP * worst:
-                        break
-                    scale *= 0.5
-                else:  # unreachable target: keep the last good iterate
-                    self.optimizer.restore(j, snap)
-                    d.skipped = 1.0
-                    break
-                snap = self.optimizer.snapshot(j)
-                r, n, e, worst = r_try, n_try, e_try, new
-                d.length = max(d.length, length * scale)
-                d.iters = it + 1.0
-            d.res = worst
+                    snap = self.optimizer.snapshot(j)
+                    r, n, e, worst = r_try, n_try, e_try, new
+                    d.length = max(d.length, length * scale)
+                    d.iters = it + 1.0
+            d.res = worst  # a refused species reports where it stalled, not 0
             d.pin_n = _fraction(n - gn_n, pre_n, self.eps)
             d.pin_E = _fraction(e - gn_E, pre_E, self.eps)

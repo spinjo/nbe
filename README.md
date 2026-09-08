@@ -38,8 +38,6 @@ A complete explanation of how to reproduce the results of the paper is in
 - which runs each figure needs, and whether they fit a laptop or need a cluster
 - rebuilding every figure from the data shipped in `paper/`
 
-`paper/README.md` describes what each figure claims and how it checks itself.
-
 ## 4) Run experiments
 
 We use hydra for config management. More information will follow once we have proper experiments.

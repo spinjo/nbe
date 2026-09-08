@@ -105,7 +105,6 @@ collision:
    train_nsamples: null   # override training.train_nsamples during pretrain; null -> same
    plateau_patience: 50   # iters without >plateau_tol relative improvement (25-wide MA) -> stop
    plateau_tol: 0.02
-   warn_ratio: 0.9        # WARN-only: a post/pre collision-std ratio above this means no gain
 
 # pretrain quality gate at x0: the march preserves the boundary condition, so refuse a bad IC fit
 pretrain:

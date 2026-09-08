@@ -1,8 +1,4 @@
-"""Complex-valued reference kernels for the neutrino QKE collision terms.
-
-An independent, unsplit implementation of the same equations `experiments/neff/mixing.py` evaluates
-in its real/imaginary split. Test-only: nothing in beans/ or experiments/ imports it.
-"""
+"""Complex-valued reference kernels for the neutrino QKE collision terms, used only by the tests."""
 
 import torch
 

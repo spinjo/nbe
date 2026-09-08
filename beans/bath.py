@@ -14,7 +14,7 @@ from beans.kinematics import (
     trafo_to_z_axis,
 )
 from beans.linalg import matmul_small
-from beans.madnis import MadnisFlows, MadnisSampler
+from beans.madnis import MadnisFlows
 from beans.particle import tilt_weight
 
 
@@ -71,13 +71,10 @@ class Bath:
 
     def get_hubble(self):
         condition = self.particles[0].condition
-        x = math.exp(self.particles[0].logx) * condition.new_ones(condition.shape[0]).view(-1, 1, 1)
+        x = condition.new_full((condition.shape[0], 1, 1), math.exp(self.particles[0].logx))
         grav = 1 / (self.mP * x / self.mass0).clamp(min=self.tiny) ** 2
         rho_total = sum(p.get_energy_density().view(-1, 1, 1) for p in self.particles)
         return (8 * math.pi / 3 * grav * rho_total).clamp(min=self.tiny).sqrt()
-
-    def _split_nsamples(self, nsamples):
-        return -(-nsamples // get_world_size())  # each rank draws its ceil'd share
 
     def _allocation_counts(self, ip, nsamples, uniform=False):
         """Split species ip's inner-MC budget across its processes at N_i ~ sigma_i, off the last
@@ -85,13 +82,13 @@ class Bath:
         procs = self.process_list_by_particle[ip]
         if len(procs) <= 1:
             return [nsamples] * len(procs)
+        shares = [1.0 / len(procs)] * len(procs)
         var = self._alloc_var.get(ip)
-        if uniform or not self.allocate_dynamic or var is None:
-            shares = [1.0 / len(procs)] * len(procs)
-        else:
+        if not uniform and self.allocate_dynamic and var is not None:
             sigma = [math.sqrt(max(v, 0.0)) for v in var]
             total = sum(sigma)
-            shares = [s / total for s in sigma] if total > 0 else [1.0 / len(procs)] * len(procs)
+            if total > 0:
+                shares = [s / total for s in sigma]
         # a variance (correction=1) needs 2 samples: overspend rather than hand madspace a 0
         return [max(2, n) for n in _largest_remainder(shares, nsamples)]
 
@@ -149,14 +146,9 @@ class Bath:
         return mean, std
 
     def process_keys(self):
-        """Identity key per process: class-qualified and deduped, as repr is only the leg idxs."""
-        keys, seen = [], set()
-        for i, p in enumerate(self.process_list):
-            k = f"{type(p).__name__}:{p!r}"
-            if k in seen:
-                k = f"{k}#{i}"
-            seen.add(k)
-            keys.append(k)
+        """Identity key per process, class-qualified as repr is only the leg idxs."""
+        keys = [f"{type(p).__name__}:{p!r}" for p in self.process_list]
+        assert len(set(keys)) == len(keys), keys
         return keys
 
     def coupling_source_ips(self):
@@ -167,11 +159,10 @@ class Bath:
     def set_coupling_source(self, sources):
         """{ip: (Ns,) dmoment/dlogx} at the current iterate, handed over each Picard iterate."""
 
-    @contextlib.contextmanager
     def diagnostic_eval(self):
         """Marks collision evaluations made off the solve path: per-iterate state a derived bath
         caches inside the block must not survive it."""
-        yield
+        return contextlib.nullcontext()
 
     @torch.no_grad()  # detached data; also keeps madspace off the autograd tape
     def _draw_species(
@@ -197,7 +188,7 @@ class Bath:
             kappa_chunk = 0.0
             for i, (proc, n_i) in enumerate(zip(procs, counts, strict=True)):
                 proc.collision_contribution(
-                    self._split_nsamples(n_i),
+                    -(-n_i // get_world_size()),  # each rank draws its ceil'd share
                     y1=y1,
                     breakdown=len(keys) > 1,
                     with_kappa=with_kappa,
@@ -239,7 +230,9 @@ class Bath:
         self.madnis.build(y1.device)
         E1 = self.particles[ip].get_energy(y1)
         H = self.get_hubble().reshape(-1, 1)
-        self.madnis.set_train_denom(self.process_list_by_particle[ip], 2 * E1 * H)
+        for proc in self.process_list_by_particle[ip]:
+            if proc.madnis is not None:
+                proc.madnis.train_denom = 2 * E1 * H  # matches the deliverable row weight
 
         totals, per_proc, kappa_over_h, counts = self._draw_species(
             ip,
@@ -284,7 +277,7 @@ class Bath:
             y1,
             nsamples,
             accumulate,
-            ("integrand", "integrand_pls", "integrand_mns"),  # net, gain, loss
+            ("integrand", "integrand_gain", "integrand_loss"),
             lambda raw: raw / denom,
             for_training=False,
             uniform=True,
@@ -292,14 +285,7 @@ class Bath:
 
         def to_breakdown(reduced):
             (net, net_std), (gain, gain_std), (loss, loss_std) = reduced
-            return CollisionBreakdown(
-                gain=gain,
-                loss=loss,
-                net=net,
-                gain_std=gain_std,
-                loss_std=loss_std,
-                net_std=net_std,
-            )
+            return CollisionBreakdown(gain, loss, net, gain_std, loss_std, net_std)
 
         keys = dict(zip(self.process_list, self.process_keys(), strict=True))
         procs = self.process_list_by_particle[ip]
@@ -308,7 +294,7 @@ class Bath:
 
 
 class CollisionTerm:
-    def __init__(self, idxs_in, idxs_out, particles, multiplicity=1.0, f_eval_floor=None):
+    def __init__(self, idxs_in, idxs_out, particles, multiplicity=1.0):
         self.particles = particles
 
         assert len(idxs_in) >= 2 and len(idxs_out) >= 2
@@ -318,34 +304,27 @@ class CollisionTerm:
 
         self.tiny = self.particles[0].tiny
         # momentum floor for _leg_momenta: get_f reads f flat instead of the g=y^2*f spike at |p|->0
-        self.f_eval_floor = particles[0].eps if f_eval_floor is None else f_eval_floor
+        self.f_eval_floor = particles[0].eps
 
         self.mapping = phasespace.t_propagator_mapping(len(idxs_out))
         self.madnis = None  # built lazily by MadnisFlows.build; None is the plain path
         self.results = None
 
     def __repr__(self):
-        string_in = "".join([str(idx) for idx in self.idxs_in])
-        string_out = "".join([str(idx) for idx in self.idxs_out])
-        return f"{string_in}<->{string_out}"
-
-    def _init_madnis(self, device, cfg, state=None, seed_index=0):
-        """Build this term's MadNIS sampler once; a term with no scalar training weight refuses."""
-        if self.madnis is None:
-            self.madnis = MadnisSampler(self, cfg, device, state=state, seed_index=seed_index)
+        return "".join(map(str, self.idxs_in)) + "<->" + "".join(map(str, self.idxs_out))
 
     def collision_contribution(
         self, nsamples, y1, breakdown=True, for_training=True, with_kappa=False
     ):
         # nsamples is this process's rank-local count, already allocated and split
         p, det = self.sample_phase_space(nsamples, y1=y1, for_training=for_training)
-        Lambda, Lambda_pls, Lambda_mns, kappa_Lambda = self.get_Lambda(p, with_kappa=with_kappa)
+        Lambda, Lambda_gain, Lambda_loss, kappa_Lambda = self.get_Lambda(p, with_kappa=with_kappa)
 
         prefactor = self.multiplicity * self.get_amplitude(p) * det
         self.results = {"integrand": prefactor * Lambda}
         if breakdown:
-            self.results["integrand_pls"] = prefactor * Lambda_pls
-            self.results["integrand_mns"] = prefactor * Lambda_mns
+            self.results["integrand_gain"] = prefactor * Lambda_gain
+            self.results["integrand_loss"] = prefactor * Lambda_loss
         if with_kappa:
             self.results["integrand_kappa"] = prefactor * kappa_Lambda
 
@@ -354,8 +333,7 @@ class CollisionTerm:
 
     def sample_phase_space(self, nsamples, y1, for_training=True):
         # y1 is the outer momentum (B, 1) broadcast over inner N; p_lab is (B, N, n_in+n_out, 4).
-        # i1 is the observed leg, the other incoming legs are free draws, and only the outgoing
-        # side is a madspace n_out-body mapping.
+        # i1 is the observed leg, the other incoming legs are free draws.
         i1, *i_rest = self.idxs_in
         n_out = len(self.idxs_out)
 
@@ -369,8 +347,7 @@ class CollisionTerm:
         base_shape = ys_rest[0].shape  # (Ns, N); len(idxs_in)>=2 guarantees >=1 free leg
         randoms = torch.rand((*base_shape, 3 * n_out - 4), device=y1.device, dtype=y1.dtype)
 
-        # optional MadNIS flow: free legs and randoms are swapped for flowed ones, its Jacobians
-        # extend the determinant below
+        # optional MadNIS flow: swaps the free draws for flowed ones and extends the determinant
         flow = None
         if self.madnis is not None:
             flow = self.madnis.transform(
@@ -378,13 +355,13 @@ class CollisionTerm:
             )
             ys_rest, angles_rest, randoms = flow.ys, flow.angles, flow.randoms
 
-        # initial state, lab frame. phis[0] is the gauge rotation about +z and the rest are
-        # relative to it; the shear onto lab azimuths keeps each uniform at 1/(2 pi).
+        # initial state, lab frame. The first free leg's azimuth is the gauge rotation about +z;
+        # adding it to the others' relative azimuths keeps each uniform at 1/(2 pi).
         E1 = self.particles[i1].get_energy(y1)
         zero = torch.zeros_like(y1)
         p1 = torch.stack([E1, zero, zero, y1], dim=-1)
-        phis = [angles[0] for angles in angles_rest]
-        phis_lab = [phis[0], *(phis[0] + phi for phi in phis[1:])]
+        gauge_phi = angles_rest[0][0]
+        phis_lab = [gauge_phi, *(gauge_phi + angles[0] for angles in angles_rest[1:])]
         p_rest, E_rest = [], []
         for idx, y_k, phi_k, (_, theta_k) in zip(
             i_rest, ys_rest, phis_lab, angles_rest, strict=True
@@ -396,10 +373,7 @@ class CollisionTerm:
 
         # final state, madspace z-aligned frame
         e_cm = get_mass(p1 + p_rest_sum)
-        masses = [
-            self.particles[i].mass.view(-1, *([1] * (e_cm.ndim - 1))).expand(*e_cm.shape)
-            for i in self.idxs_out
-        ]
+        masses = [self.particles[i].mass.unsqueeze(-1).expand(e_cm.shape) for i in self.idxs_out]
         inputs = [x.reshape(-1).detach() for x in (*randoms.unbind(dim=-1), e_cm, *masses)]
         p, det_out = phasespace.map_forward(self.mapping, inputs)
         p = p.view(*e_cm.shape, n_out, 4)
@@ -423,7 +397,9 @@ class CollisionTerm:
             factor_k = y_k**2 / ((2 * math.pi) ** 3 * 2 * E_k) / prob_k.clamp(min=self.tiny)
             factors.append(factor_k if flow_k is None else factor_k * flow_k)
         det = det_out * math.prod(factors)
-        return p_lab, det if flow is None else det * flow.det
+        if flow is not None:
+            det = det * flow.det
+        return p_lab, det
 
     def _leg_momenta(self, p):
         ys = p[..., 1:].square().sum(dim=-1).clamp(min=self.tiny).sqrt()  # tiny: sqrt guard
@@ -440,8 +416,8 @@ class CollisionTerm:
         blocked_in, blocked_out = blocked[:n_in], blocked[n_in:]
 
         # df1/dt = gain - loss for the observed leg: gain = f_out*(1+-f_in), loss = f_in*(1+-f_out)
-        Lambda_pls = math.prod(f_out + blocked_in)
-        Lambda_mns = math.prod(f_in + blocked_out)
+        Lambda_gain = math.prod(f_out + blocked_in)
+        Lambda_loss = math.prod(f_in + blocked_out)
 
         kappa_Lambda = None
         if with_kappa:
@@ -450,7 +426,7 @@ class CollisionTerm:
             loss_ex1 = math.prod(f_in[1:] + blocked_out)
             gain_ex1 = math.prod(f_out + blocked_in[1:])
             kappa_Lambda = loss_ex1 - sign1 * gain_ex1
-        return Lambda_pls - Lambda_mns, Lambda_pls, Lambda_mns, kappa_Lambda
+        return Lambda_gain - Lambda_loss, Lambda_gain, Lambda_loss, kappa_Lambda
 
     def get_amplitude(self, p):
         raise NotImplementedError

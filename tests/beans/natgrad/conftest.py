@@ -1,5 +1,4 @@
-"""Doubles and helpers for the natgrad tests: a toy per-sample particle and the torch.func
-plumbing the optimizer wraps."""
+"""Doubles and helpers for the natgrad tests: a toy per-sample particle and torch.func plumbing."""
 
 import torch
 import torch.func

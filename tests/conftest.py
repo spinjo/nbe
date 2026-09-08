@@ -1,6 +1,4 @@
-"""Suite-wide isolation guard: snapshots torch's default dtype/device before every test and restores
-them after. Some tests (and experiments/base_experiment.py) mutate this global state without
-restoring it, which would otherwise leak into later tests and make the suite order-dependent."""
+"""Suite-wide isolation guard: torch's default dtype and device are restored after every test."""
 
 from functools import partial
 

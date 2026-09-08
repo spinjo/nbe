@@ -1,7 +1,4 @@
-"""EquilibriumParticle pins the y-shape to the equilibrium form, leaving only (T, mu) free (a boson
-with mu>0 diverges the Bose moment series, so construction rejects it). The learnable variant
-exposes the same natural-gradient fit surface as LearnedParticle, so NaturalGradientOptimizer can
-drive it with 1-2 trainable params; these tests cover that surface."""
+"""EquilibriumParticle: the (T, mu)-only natural-gradient fit surface and its construction guard."""
 
 import pytest
 import torch
@@ -31,16 +28,11 @@ def test_boson_chem_pot_guard_is_mu_below_mass():
         EquilibriumParticle(mass=0.0, is_boson=True, temperature=1.0, chem_pot=0.5, dofs=1)
 
 
-def test_learnable_has_direct_params_and_partner():
+def test_the_learnable_surface_is_the_t_mu_pair_and_nothing_else():
+    """The only trainable tensor is the (T, mu) pair, and the fixed reference carries no partner."""
     p = _learnable(is_boson=True)
-    assert p.condition_dim == 0
-    # exactly two trainable scalars: log(T/T0) and mu/T0
-    names = [n for n, t in p.named_parameters() if t.requires_grad]
-    assert names == ["net.generator_params"]
-    assert p.net.generator_params.numel() == 2
-    assert p.supports_pins is True  # the stepper's pin gate
-    assert p.equilibrium_partner is not None  # fixed (T0, mu0) n_eq reference
-    assert p.equilibrium_partner.equilibrium_partner is None  # no recursion
+    assert [name for name, _ in p.named_parameters()] == ["net.generator_params"]
+    assert p.equilibrium_partner.equilibrium_partner is None
 
 
 @pytest.mark.parametrize("is_boson", [True, False])

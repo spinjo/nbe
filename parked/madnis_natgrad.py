@@ -13,8 +13,9 @@ WHAT IT NEEDS TO COME BACK:
     FunctionModules and `check_against` it), and `score_from_unit` split back out of `score` so the
     Jacobian can differentiate the non-flow tail with (u, log_det) leaves.
   * `MadnisSampler.finish_stash`: the uniform-subsample fork (the GN solve needs
-    g-distributed rows and the `c` variation across them; a c-resampled batch has a zero RHS) and
-    `TrainStash.n_val`.
+    g-distributed rows and the `c` variation across them; a c-resampled batch has a zero RHS),
+    `TrainStash.n_val`, and `TrainStash.hat_w` with the `c` argument of `FlowTrainer._loss` (the
+    shipped resampled batch carries c == 1 identically, so both were dropped).
   * `FlowTrainer`: the mode dispatch at the end of `step`, `_NATGRAD_MAX_TRAIN` in `train_size`,
     `_init_natgrad` and the `self.lr` attribute from `__init__`, and a `_DIAG_KEYS` tuple (the
     shipped trainer no longer carries one).
@@ -23,7 +24,7 @@ WHAT IT NEEDS TO COME BACK:
 
 The mirror also sidestepped madspace's multi-threaded CPU backward, which drops gradient
 contributions at fan-out locals (fixed upstream, unreleased as of 0.1.2); the live tree pins CPU
-madspace to one thread instead (`beans/madnis.py`, where the Context is built).
+madspace to one thread instead (`tests/conftest.py`).
 """
 
 from __future__ import annotations

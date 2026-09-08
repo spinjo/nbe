@@ -1,9 +1,4 @@
-"""Shared doubles for the beans tests: a mock-process bath (the particle builder lives in
-tests/conftest.py).
-
-fp64 is the default throughout -- the Gauss-Newton solve's conditioning depends on it, and
-tests/conftest.py restores the caller's dtype afterwards.
-"""
+"""Shared doubles for the beans tests: a mock-process bath and the collision terms it drives."""
 
 from functools import partial
 
@@ -41,6 +36,7 @@ TRAIN_CFG = dict(
 
 @pytest.fixture(autouse=True)
 def _fp64():
+    # the Gauss-Newton solve's conditioning needs it; tests/conftest.py restores the caller's dtype
     torch.set_default_dtype(torch.float64)
 
 

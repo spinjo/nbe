@@ -1,8 +1,4 @@
-"""Light unit tests for beans/stratified.py (no march / no heavy e2e).
-
-Covers the inverse-CDF primitives (round-trip), the bias-free contract and the one-point-per-
-stratum tiling, on small boson particles.
-"""
+"""beans/stratified.py: the inverse-CDF primitives, the bias-free contract and stratum tiling."""
 
 import warnings
 from functools import partial
@@ -14,7 +10,6 @@ import torch
 from beans.particle import EquilibriumParticle, LearnedParticle
 from beans.stratified import (
     DEFAULT_TOL,
-    _align_row_params,
     _gl16_panel_integrate,
     _mixture_log_pdf,
     _sample_weighted,
@@ -125,22 +120,9 @@ def _sorted_uniforms(B):
     return (j + torch.rand(B, dtype=torch.float64)) / B
 
 
-def test_mixture_icdf_roundtrip():
-    torch.manual_seed(1)
-    for _ in range(3):
-        n = 8
-        lw = torch.log_softmax(torch.randn(n), 0)
-        c = 1 + torch.rand(n) * 12
-        r = 0.2 + torch.rand(n) * 4
-        u = _sorted_uniforms(1000)
-        z = mixture_icdf(lw, c, r, u, tol=1e-9)  # matches the assertion below (cold mean init)
-        torch.testing.assert_close(mixture_cdf(lw, c, r, z), u, rtol=0, atol=1e-9)
-        assert (z[1:] >= z[:-1]).all()  # sorted u -> sorted z (monotone quantile)
-
-
 def test_mixture_icdf_per_row_roundtrip():
     """(B, n_dist) params -- one distinct mixture per element -- inverts and round-trips exactly
-    like the shared (n_dist,) case."""
+    like the shared (n_dist,) case, which must still broadcast against a (B,) u."""
     torch.manual_seed(21)
     B, n = 64, 8
     lw = torch.log_softmax(torch.randn(B, n), -1)
@@ -152,18 +134,16 @@ def test_mixture_icdf_per_row_roundtrip():
     z = mixture_icdf(lw, c, r, u, tol=1e-9)
     torch.testing.assert_close(mixture_cdf(lw, c, r, z), u, rtol=0, atol=1e-9)
 
-    # shared 1-D params must broadcast against a (B,) u just as well
     lw1, c1, r1 = lw[0], c[0], r[0]
-    u1 = torch.rand(500)
+    u1 = _sorted_uniforms(500)
     z1 = mixture_icdf(lw1, c1, r1, u1, tol=1e-9)
     torch.testing.assert_close(mixture_cdf(lw1, c1, r1, z1), u1, rtol=0, atol=1e-9)
+    assert (z1[1:] >= z1[:-1]).all()  # sorted u -> sorted z (monotone quantile)
 
 
 def test_mixture_icdf_extreme_params_and_tails():
-    """Per-row batch spanning conc/rate extremes with u out in both tails converges inside the
-    default cap with no cap warning -- Newton robustness at the parameter bounds. The tails sit at
-    1e-9, the level the weighted tabulation actually asks for; deeper than that the solve resolves
-    the CDF residual but no longer the quantile, since F(z) saturates against 1 in fp64."""
+    """Newton converges inside the default cap at the parameter bounds, with u out in both tails at
+    the 1e-9 level the weighted tabulation asks for."""
     B, n = 24, 4
     torch.manual_seed(202)
     conc = torch.tensor([1.0, 5.0, 50.0, 500.0]).repeat(B, 1)
@@ -217,38 +197,22 @@ def test_draw_follows_the_declared_law(mass):
 # --- 3. per-row Latin-hypercube (heterogeneous rows) --------------------------
 
 
-def test_hetero_slot_row_pairing_nsamples():
+@pytest.mark.parametrize("seed", range(5))
+def test_hetero_slot_row_pairing_nsamples(seed):
     """At nsamples>1, every one of the B=Ns*nsamples slots inverts its own row's mixture and lands
-    in exactly one stratum, pinning the repeat_interleave/reshape row-major alignment
-    deterministically."""
+    in exactly one stratum, pinning the repeat_interleave/reshape row-major alignment."""
     Ns, nsamples = 4, 8
     B = Ns * nsamples
     p = _hetero_particle(0.8, Ns=Ns)
-    torch.manual_seed(321)
+    torch.manual_seed(2000 + seed)
     y = sample_stratified(p, nsamples, tol=1e-9)  # (Ns, nsamples)
     z = _z_of(p, y)  # (Ns, nsamples)
     lw, conc, rate = p.generator.mixture._unpack_params(p._state.gen_params)  # (Ns, n_dist)
-    # recover u_ij with ROW i's params broadcast over the nsamples axis: a mispaired slot would land
+    # recover u_ij with row i's params broadcast over the nsamples axis: a mispaired slot would land
     # in an arbitrary stratum and break the exact one-per-stratum tiling below.
     u = mixture_cdf(lw.unsqueeze(1), conc.unsqueeze(1), rate.unsqueeze(1), z)  # (Ns, nsamples)
     strata = torch.floor(B * u.reshape(-1)).long().clamp(0, B - 1)
     assert torch.equal(strata.sort().values, torch.arange(B))
-
-
-def test_stratum_permutation_structure():
-    """Recovering u_i = F_i(z_i) from a drawn hetero batch must give exactly one point per
-    stratum, every draw -- this pins the whole LHS construction."""
-    B = 96
-    p = _hetero_particle(0.5, Ns=B)
-    for seed in range(5):
-        torch.manual_seed(2000 + seed)
-        # margin 1e-9 << stratum width, independent of DEFAULT_TOL
-        y = sample_stratified(p, 1, tol=1e-9)
-        z = _z_of(p, y).reshape(-1)
-        lw, conc, rate = p.generator.mixture._unpack_params(p._state.gen_params)
-        u = mixture_cdf(lw, conc, rate, z)
-        strata = torch.floor(B * u).long().clamp(0, B - 1)
-        assert torch.equal(strata.sort().values, torch.arange(B))
 
 
 def test_hetero_robustness_no_cap_warning():
@@ -300,10 +264,6 @@ def test_particle_without_stratified_law_falls_back_to_iid():
 
 
 # --- 5. weighted laws (fermion / equilibrium particles; q(z) = M(z)*w(z)/Z) --------------------
-#
-# Every case below is checked pointwise against the law's own get_log_prob/outer_log_prob,
-# independent of sampling noise. torch.autograd.grad on a non-leaf works here because
-# _z_of/_z_of_equi build z from a leaf y with requires_grad_.
 
 
 def _dz_dy(z_of, p, y):
@@ -312,8 +272,7 @@ def _dz_dy(z_of, p, y):
     return torch.autograd.grad(z.sum(), y)[0].detach()
 
 
-# Representative subset spanning particle class (fermion / equi-boson / equi-fermion), measure
-# (eta / number), and row regime (P = pooled direct-params, H = per-row MLP net).
+# Spans particle class, measure, and row regime (P = pooled direct-params, H = per-row MLP net).
 WEIGHTED_LAW_CASES = [
     ("fermion-number", lambda: _fermion_particle(mass=0.3, Ns=3, g_measure="number"), _z_of),
     ("equi-boson-massive-eta", lambda: _equi_particle(0.5, True, 0.0, Ns=3), _z_of_equi),
@@ -330,9 +289,8 @@ WEIGHTED_LAW_CASES = [
     "name,factory,z_of", WEIGHTED_LAW_CASES, ids=[c[0] for c in WEIGHTED_LAW_CASES]
 )
 def test_weighted_law_pointwise_density(name, factory, z_of):
-    """M(z)*w(z)/Z_quad * |dz/dy| must match get_log_prob/outer_log_prob exactly (up to a
-    row-constant log-normalizer, since the law's un-normalized weight isn't independently
-    checked here) -- catches any mixture/weight assembly error without sampling noise."""
+    """The tabulated density matches get_log_prob up to a row constant, catching a mixture or weight
+    assembly error without sampling noise."""
     p = factory()
     assert p.stratified_law().weight_fn is not None, f"{name} expected a weighted law"
     law = p.stratified_law()
@@ -353,9 +311,8 @@ def test_weighted_law_pointwise_density(name, factory, z_of):
     "name,factory,z_of", WEIGHTED_LAW_CASES, ids=[c[0] for c in WEIGHTED_LAW_CASES]
 )
 def test_weighted_law_normalization_matches_particle(name, factory, z_of):
-    """The quadrature Z_tab must equal exp(-logratio) up to the same O(quadrature) floor as the
-    particle's own reported normalizer -- ties the tabulation's absolute scale to the pointwise
-    density check's row-constant."""
+    """The quadrature normalizer matches the particle's own, which fixes the row constant the
+    pointwise density check leaves free."""
     p = factory()
     law = p.stratified_law()
     z_pts, F_tab, Z_tab = _weighted_cdf_table(law, N_tab=256)
@@ -374,9 +331,8 @@ def test_weighted_law_normalization_matches_particle(name, factory, z_of):
 
 
 def test_weighted_roundtrip_and_degenerate_fermion_no_warning():
-    """cdf_fn(z_solved) ~ u for a weighted law, including near-tail u and a degenerate equilibrium
-    fermion (mu-m)/T > 2 -- no iteration-cap warning; the generic quantile-based node grid resolves
-    the sigmoid Pauli-factor transition without special Fermi-surface handling."""
+    """The weighted inverse-CDF round trip holds into the tails and on a degenerate fermion, with no
+    special Fermi-surface handling and no iteration-cap warning."""
     p = _fermion_particle(mass=0.1, Ns=1)
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
@@ -394,8 +350,7 @@ def test_weighted_roundtrip_and_degenerate_fermion_no_warning():
     torch.testing.assert_close(pe.outer_log_prob(y2), pe.get_log_prob(y2), rtol=1e-6, atol=1e-8)
 
 
-# A pooled-fermion (P) and a heterogeneous-fermion (H) regime span the weighted stratum-recovery
-# construction (exact one-point-per-stratum tiling).
+# Pooled (P) and heterogeneous (H) fermions span the weighted stratum-recovery construction.
 STRATUM_RECOVERY_CASES = [
     ("fermion-H", lambda: _fermion_hetero_particle(spread=0.6, Ns=20), _z_of),
     ("equi-fermion-massive-P", lambda: _equi_particle(0.5, False, 0.1, Ns=20), _z_of_equi),
@@ -443,9 +398,8 @@ def test_em_particle_stratified_law_is_none():
 
 
 def test_stratified_composes_with_number_measure():
-    """Stratified draws compose with the number measure: both the exact boson path and the weighted
-    fermion path work, and both stay in the tilted measure, where the number tilt makes
-    outer_log_prob differ from get_log_prob."""
+    """Stratified draws compose with the number measure on both the exact boson and weighted fermion
+    paths, and stay in the tilted measure."""
     pb = _particle(mass=0.3, g_measure="number")
     y = sample_stratified(pb, 16)
     assert torch.isfinite(pb.outer_log_prob(y)).all()
@@ -455,37 +409,6 @@ def test_stratified_composes_with_number_measure():
     y2 = sample_stratified(pf, 16)
     assert torch.isfinite(pf.outer_log_prob(y2)).all()
     assert not torch.allclose(pf.outer_log_prob(y2), pf.get_log_prob(y2))
-
-
-def test_align_row_params_regression():
-    """_align_row_params's padding leaves mixture_cdf's output unchanged for the 1-D and
-    per-row-one-target call patterns -- the intermediate padded shape can differ, but a leading
-    size-1 axis broadcasts identically to no axis -- and pads correctly for a higher-rank z."""
-    torch.manual_seed(30)
-    n_dist = 6
-    lw = torch.log_softmax(torch.randn(n_dist, dtype=torch.float64), -1)
-    conc = torch.rand(n_dist, dtype=torch.float64) + 1
-    rate = torch.rand(n_dist, dtype=torch.float64) + 0.5
-    z1 = torch.rand(20, dtype=torch.float64)
-    lw2, c2, r2 = _align_row_params(lw, conc, rate, z1)
-    ref_direct = (lw.exp() * torch.special.gammainc(conc, rate * z1.unsqueeze(-1))).sum(-1)
-    ref_padded = (lw2.exp() * torch.special.gammainc(c2, r2 * z1.unsqueeze(-1))).sum(-1)
-    torch.testing.assert_close(ref_padded, ref_direct, rtol=0, atol=0)
-
-    R = 4
-    lwr = torch.log_softmax(torch.randn(R, n_dist, dtype=torch.float64), -1)
-    concr = torch.rand(R, n_dist, dtype=torch.float64) + 1
-    rater = torch.rand(R, n_dist, dtype=torch.float64) + 0.5
-    zr1 = torch.rand(R, dtype=torch.float64)
-    lwr2, _, _ = _align_row_params(lwr, concr, rater, zr1)
-    assert torch.equal(lwr2, lwr)  # no-op: n_extras=0 (batch_rank=1, ref.ndim=1)
-
-    zr3 = torch.rand(R, 9, 16, dtype=torch.float64)
-    lwr3, cr3, rr3 = _align_row_params(lwr, concr, rater, zr3)
-    assert lwr3.shape == (R, 1, 1, n_dist)
-    # broadcasts correctly against zr3.unsqueeze(-1)
-    out = (lwr3.exp() * torch.special.gammainc(cr3, rr3 * zr3.unsqueeze(-1))).sum(-1)
-    assert out.shape == zr3.shape
 
 
 def test_nonidentical_rows_take_the_hetero_path():
@@ -501,15 +424,6 @@ def test_nonidentical_rows_take_the_hetero_path():
 
 
 # --- 6. pooled weighted-law regime -------------------------------------------------------------
-#
-# A particle emits a pooled (R=1) weighted law when its structure guarantees every row shares one
-# law: condition_dim==0 and not force_mlp, plus a metadata stride check, for LearnedParticle;
-# condition_dim==0 for EquilibriumParticle. StratifiedLaw.n_rows carries the true row count through
-# the slicing. Row regimes: P = pooled-emitted (direct params, table R==1), I = per-row-identical
-# (MLP net, equal condition rows, R==Ns, never pools), H = genuinely heterogeneous (MLP net, spread
-# condition rows). WEIGHTED_LAW_CASES above covers pointwise density and stratum recovery for I/H;
-# this section covers the P-regime structural checks, byte-equivalence, tol/N_tab invariance, and
-# the Newton polish's iteration-budget and cap-warning guards.
 
 POOLED_LAW_CASES = [
     ("fermion", lambda: _fermion_particle(mass=0.3, Ns=5)),
@@ -521,9 +435,7 @@ POOLED_LAW_CASES = [
 
 @pytest.mark.parametrize("name,factory", POOLED_LAW_CASES, ids=[c[0] for c in POOLED_LAW_CASES])
 def test_weighted_law_pools_to_r1_on_direct_params(name, factory):
-    """P regime structural check: a direct-params particle (condition_dim==0) with identical rows
-    emits a one-row table (R==1) with n_rows==Ns. Every correctness check above is agnostic to
-    whether the table happens to be pooled, so this is the only guard on pooling itself."""
+    """A direct-params particle emits a one-row table, which is the only guard on pooling itself."""
     p = factory()
     law = p.stratified_law()
     assert law.weight_fn is not None, f"{name} expected a weighted law"
@@ -532,9 +444,8 @@ def test_weighted_law_pools_to_r1_on_direct_params(name, factory):
 
 
 def test_equi_massless_boson_stratum_recovery():
-    """Equi-boson-massless, P regime, the w==None exact path: particle-level pooling applies here
-    too (LearnedParticle/EquilibriumParticle slice regardless of weight_fn); recovering u_i from
-    the solved z_i must still give exactly one point per stratum."""
+    """On the unweighted exact path pooling still applies, and recovering u from the solved z gives
+    exactly one point per stratum."""
     B = 40
     p = _equi_particle(0.0, True, 0.0, Ns=B)
     law = p.stratified_law()
@@ -555,9 +466,8 @@ def test_equi_massless_boson_stratum_recovery():
 
 
 def test_weighted_fermion_mlp_net_never_pools():
-    """I regime structural check: an MLP-conditioned fermion (condition_dim>0) keeps R==Ns even
-    with identical rows -- pooling is gated on particle structure (condition_dim==0, not force_mlp),
-    never on whether rows happen to coincide."""
+    """Pooling is gated on condition_dim, not on whether rows coincide, so an MLP head keeps every
+    row."""
     p = _fermion_hetero_particle(spread=0.0, Ns=6)
     law = p.stratified_law()
     assert law.log_weights.shape[0] == 6
@@ -574,10 +484,8 @@ def test_weighted_fermion_mlp_net_never_pools():
     ids=["fermion", "equi-boson-massive", "equi-fermion-massive"],
 )
 def test_weighted_law_pooled_byte_equal_to_hand_expanded(name, factory):
-    """Pooled-emitted (R=1) and forced per-row (R=Ns) draws of the same law are bit-identical under
-    the same seed: the pooled table is the per-row table collapsed to one row, not an approximation.
-    The RNG stream depends only on B=Ns*nsamples, and every element's Newton solve is independent of
-    how rows are grouped, so pooling changes only cost, never the drawn points."""
+    """Pooled and forced per-row draws of the same law are bit-identical, so pooling changes only
+    cost."""
     p = factory()
     law = p.stratified_law()
     assert law.log_weights.shape[0] == 1, f"{name}: expected P regime (pooled)"
@@ -607,9 +515,8 @@ def test_weighted_law_tol_and_ntab_invariance():
 
 
 def test_weighted_newton_iteration_budget_at_production_shape():
-    """The main-polish Newton reaches global tol in a bounded number of cdf evaluations at
-    production-scale batch size, guarding against unbounded blowup on straggler strata. Counted via
-    _gl16_panel_integrate calls: one for the tabulation, then one per main-polish iteration."""
+    """The main-polish Newton reaches tol in a bounded number of cdf evaluations at production batch
+    size, so straggler strata cannot blow the budget up."""
     p = _fermion_particle(mass=0.3, Ns=256)
     law = p.stratified_law()
     torch.manual_seed(1)

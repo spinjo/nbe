@@ -1,10 +1,8 @@
-"""Detailed-balance plots. The clock is the training iteration, not x; setpoints come from
-eval_utils.setpoint_vals, so the page builders are the shared ones."""
+"""Detailed-balance plots: the clock is the training iteration, not x. Setpoints come from
+eval_utils.setpoint_vals, so every page builder is a shared one."""
 
 from experiments.distribution_plots import F_LABELS, P_LABELS, plot_setpoints
 from experiments.plots import plot_training_metric
-
-_CLOCK = "iteration"
 
 _Y2F_LABELS = (
     r"$y^2 f(y)$",
@@ -30,11 +28,11 @@ def train_plotter(cfg, plot_path, plot_dict):
         plot_dict["setpoints"],
         # p(y) and y^2 f are O(1); f(y) spans decades
         [
-            ("distribution", "f_learned", "f_true", F_LABELS, False),
-            ("density", "prob_learned", "prob_true", P_LABELS, True),
-            ("y2f", "y2f_learned", "y2f_true", _Y2F_LABELS, True),
+            ("distribution", "f", F_LABELS, False),
+            ("density", "prob", P_LABELS, True),
+            ("y2f", "y2f", _Y2F_LABELS, True),
         ],
-        clock_name=_CLOCK,
+        clock_name="iteration",
         phi_fit=True,
         mixture=True,
     )
@@ -54,7 +52,7 @@ def _plot_training(plot_path, plot_dict):
             rightlabel="Learning rate",
             logy=True,  # loss >= 0
         )
-        if plot_dict["grad_norm"] is not None:  # empty for natgrad (no grad clip step)
+        if plot_dict["grad_norm"]:
             plot_training_metric(
                 file=file,
                 metrics=[plot_dict["grad_norm"]],

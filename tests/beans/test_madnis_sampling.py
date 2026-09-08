@@ -1,9 +1,4 @@
-"""MadNIS importance-sampling flow: unit-cube transforms, unbiasedness, and the score identity.
-
-Kept light (no march / no heavy e2e): tiny flows, small batches. The plain-path byte-identity is
-covered by test_collision_step_term.py's exact-equality tests, which run the madnis=None branch, so
-here we only assert that the off path builds no flow.
-"""
+"""MadNIS importance-sampling flow: unit-cube transforms, unbiasedness, and the score identity."""
 
 import math
 
@@ -29,6 +24,7 @@ from .conftest import (
 
 
 def _check_transform(particle, ns=6):
+    """y -> u round trip, an exactly negated inverse log-det, and a finite-difference check."""
     particle.prepare(torch.zeros(ns, getattr(particle, "condition_dim", 0) or 0))
     y = torch.linspace(0.05, 8.0, 40).unsqueeze(0).expand(ns, -1).clone()
 
@@ -48,19 +44,23 @@ def _check_transform(particle, ns=6):
 
 
 def test_transform_learned_massless_boson():
+    """The unit-cube map round-trips on a learned massless boson."""
     _check_transform(direct_particle(mass=0.0, is_boson=True))
 
 
 def test_transform_learned_massive_fermion():
+    """The unit-cube map round-trips on a learned massive fermion."""
     _check_transform(direct_particle(mass=1.3, is_boson=False))
 
 
 def test_transform_equilibrium_massive():
-    # an equilibrium species has no mixture to fit the scale to, so it keeps the reference b = 1
+    """The map round-trips on an equilibrium species, which has no mixture to fit the scale to and
+    so keeps the reference b = 1."""
     _check_transform(EquilibriumParticle(mass=1.0, is_boson=False, temperature=1.0, dofs=1))
 
 
 def test_transform_clamps_extremes():
+    """y far outside the fitted scale still maps into the open unit interval and back finitely."""
     p = direct_particle(mass=0.0)
     p.prepare(torch.zeros(1, 0))
     y = torch.tensor([[1e-12, 1e3]])
@@ -72,7 +72,7 @@ def test_transform_clamps_extremes():
 
 
 def test_dynamic_map_params_track_a_mixture_shift():
-    # a rate-channel shift changes E[z] -> the map scale b = 1/E[z] must track it
+    """A rate-channel shift changes E[z], so the map scale b = 1/E[z] must track it."""
     p = direct_particle(mass=0.0, is_boson=True)
     p.prepare(torch.zeros(4, 0))
     b_before = p.unit_map_scale
@@ -87,8 +87,8 @@ def test_dynamic_map_params_track_a_mixture_shift():
 
 
 def test_equilibrium_particle_keeps_the_reference_scale():
-    # no Gamma mixture -> no moment to fit b to; prepare() must leave the reference b = 1 rather
-    # than a stale scale from another species
+    """With no Gamma mixture there is no moment to fit b to, so prepare must leave the reference
+    b = 1 rather than a stale scale from another species."""
     p = EquilibriumParticle(mass=1.0, is_boson=False, temperature=1.0, dofs=1)
     p.prepare(torch.zeros(4, 0))
     torch.testing.assert_close(p.unit_map_scale, torch.ones(1))
@@ -98,6 +98,7 @@ def test_equilibrium_particle_keeps_the_reference_scale():
 
 
 def test_off_path_builds_no_flow():
+    """madnis=None constructs no flow at all and leaves the estimator deterministic per seed."""
     torch.manual_seed(0)
     p = direct_particle()
     bath = madnis_bath([p], madnis=None)
@@ -112,16 +113,11 @@ def test_off_path_builds_no_flow():
     torch.testing.assert_close(a.step_term, b.step_term, rtol=0, atol=0)  # deterministic
 
 
-def test_disabled_flag_is_off():
-    p = direct_particle()
-    bath = madnis_bath([p], madnis=OmegaConf.merge(MADNIS_CFG, {"enabled": False}))
-    assert not bath.madnis.enabled
-
-
 # --------------------------------------------------------------------------- unbiasedness
 
 
 def _unbiased(idxs_in, idxs_out):
+    """The flow-on and flow-off step terms agree within a few combined sigma."""
     p = direct_particle(mass=1.0, is_boson=True)
     p.prepare(torch.zeros(6, 0))
     torch.manual_seed(0)
@@ -141,21 +137,21 @@ def _unbiased(idxs_in, idxs_out):
 
 
 def test_unbiased_2to2():
+    """The flow leaves the 2->2 step term unbiased."""
     _unbiased((0, 0), (0, 0))
 
 
 def test_unbiased_2to3():
-    _unbiased((0, 0), (0, 0, 0))  # number-changing channel
+    """The flow leaves the number-changing 2->3 step term unbiased."""
+    _unbiased((0, 0), (0, 0, 0))
 
 
 # --------------------------------------------------------------------------- gauge fixing
 
 
 def test_get_Lambda_is_rotation_invariant():
-    """The premise the gauge-fixed parametrization rests on (madnis.FlowLayout): the integrand is a
-    function of |p| and invariants only, so rotating the whole configuration changes nothing, which
-    is what makes pinning the observed leg to +z a free choice. If a species ever reads momentum
-    components, this is the test that catches it."""
+    """The integrand depends on |p| and invariants only, which makes pinning the observed leg to +z
+    a free choice."""
     p = direct_particle(mass=1.0)
     p.prepare(torch.zeros(4, 0))
     torch.manual_seed(0)
@@ -193,9 +189,8 @@ def test_flow_layout_drops_exactly_one_gauge_azimuth():
 
 
 def test_the_gauge_azimuth_cannot_reach_the_integrand():
-    """Freezing the gauge azimuth at two different values, everything else identical, must leave
-    the estimator bit-identical. The flow is deliberately non-identity, so this also proves the
-    column really is excluded from the flow's input; an identity flow would pass either way."""
+    """Two frozen gauge azimuths leave the estimator bit-identical, on a deliberately non-identity
+    flow so the column is really excluded from its input."""
     real_angles = bath_mod.sample_spherical_angles
     p = direct_particle(mass=1.0)
     p.prepare(torch.zeros(6, 0))
@@ -262,10 +257,8 @@ def test_score_matches_log_q_sample():
 
 
 def test_unit_map_truncates_the_far_tail_at_its_own_scale():
-    """u = 1-exp(-b*z) clamps at 1-eps, so every z past -log(eps)/b collapses onto the same u and
-    the y <-> u round trip loses the value there. A [0,1] spline cannot undo that: the base map
-    alone owns the tail exponent. The ceiling moves with the fitted scale, which is the whole
-    content of the knob, so probe it relative to b rather than at a fixed z."""
+    """The base map alone owns the tail exponent: the round trip's ceiling sits at -log(eps)/b and
+    moves with the fitted scale."""
     p = direct_particle(mass=1.0, is_boson=True)
     p.prepare(torch.zeros(1, 0))
     z_cut = -math.log(torch.finfo(torch.float64).eps) / float(p.unit_map_scale)
@@ -327,8 +320,10 @@ def test_two_flows_independent():
     p = direct_particle(mass=1.0, is_boson=True)
     p.prepare(torch.zeros(4, 0))  # the flow build reads the march's control points off the particle
 
-    # same arity (=> same D) so the two flows are directly comparable
-    bath = MockBath([p], madnis=MADNIS_CFG, cls=[PosLambdaCollision, PosLambdaCollision])
+    class _Twin(PosLambdaCollision):  # same arity (=> same D), distinct process key
+        pass
+
+    bath = MockBath([p], madnis=MADNIS_CFG, cls=[PosLambdaCollision, _Twin])
     bath.madnis.build(torch.device("cpu"))  # builds without a prefix-collision ValueError
     f0, f1 = bath.process_list[0].madnis.flow_fwd, bath.process_list[1].madnis.flow_fwd
     assert f0 is not None and f1 is not None

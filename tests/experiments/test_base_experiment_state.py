@@ -20,7 +20,7 @@ def _cfg(run_dir, **kw):
         warm_start_idx=0,
         run_idx=0,
         run_dir=str(run_dir),
-        train=False,  # the replay path; train=True re-marches and must NOT inherit the snapshots
+        train=False,  # the replay path; train=True re-marches and must not inherit the snapshots
     )
     base.update(kw)
     return OmegaConf.create(base)
@@ -50,6 +50,7 @@ def _trained(cfg, logxs=(0.0, 1.0, 2.0)):
 
 
 def test_trajectory_and_refs_survive_a_warm_start(tmp_path):
+    """A warm start restores the snapshots, the reference scalars and the replay lookup."""
     torch.manual_seed(0)
     (tmp_path / "states").mkdir()
     cfg = _cfg(tmp_path)
@@ -76,8 +77,15 @@ def test_trajectory_and_refs_survive_a_warm_start(tmp_path):
     params = loaded.particles[0].net.generator_params
     torch.testing.assert_close(params, torch.full_like(params, 1.0), rtol=0, atol=0)
 
-    # a re-marching run starts with an empty trajectory: run 0's snapshots would interleave with
-    # run 1's by logx, and restore_nearest has no provenance check
+
+def test_a_remarching_run_starts_with_an_empty_trajectory(tmp_path):
+    """train=true drops the loaded snapshots but keeps the reference scalars."""
+    # run 0's snapshots would interleave with run 1's by logx, and restore_nearest has no
+    # provenance check, so a rollback could land on another run's state
+    torch.manual_seed(0)
+    (tmp_path / "states").mkdir()
+    _trained(_cfg(tmp_path))._save_state()
+
     remarched = _built(_cfg(tmp_path, train=True), warm_start=True)
     remarched._load_warm_state()
     assert remarched.trajectory.logxs == []
@@ -85,14 +93,20 @@ def test_trajectory_and_refs_survive_a_warm_start(tmp_path):
 
 
 def test_save_trajectory_false_omits_the_snapshots(tmp_path):
+    """The saved dict omits the snapshots without save_trajectory, and holds empty ones after no
+    march."""
     torch.manual_seed(0)
     (tmp_path / "states").mkdir()
-    cfg = _cfg(tmp_path, save_trajectory=False)
 
-    _trained(cfg)._save_state()
+    _trained(_cfg(tmp_path, save_trajectory=False))._save_state()
     state = torch.load(tmp_path / "states" / "state_run0.pt", weights_only=False)
     assert state["trajectory"] is None
     assert state["march_refs"] == {"n_start": 1.25, "e_start": 3.5}
+
+    _built(_cfg(tmp_path), warm_start=False)._save_state()  # never marched
+    state = torch.load(tmp_path / "states" / "state_run0.pt", weights_only=False)
+    assert state["trajectory"] == {"snaps": {}}
+    assert state["march_refs"] == {"n_start": None, "e_start": None}
 
 
 def test_pre_trajectory_checkpoints_still_load(tmp_path):
@@ -116,14 +130,3 @@ def test_pre_trajectory_checkpoints_still_load(tmp_path):
     loaded._load_warm_state()
     assert loaded.trajectory.logxs == []
     assert getattr(loaded, "n_start", None) is None
-
-
-def test_refs_default_to_none_when_the_march_never_set_them(tmp_path):
-    torch.manual_seed(0)
-    (tmp_path / "states").mkdir()
-    cfg = _cfg(tmp_path)
-
-    _built(cfg, warm_start=False)._save_state()  # never marched
-    state = torch.load(tmp_path / "states" / "state_run0.pt", weights_only=False)
-    assert state["march_refs"] == {"n_start": None, "e_start": None}
-    assert state["trajectory"] == {"snaps": {}}

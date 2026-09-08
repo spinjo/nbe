@@ -1,22 +1,10 @@
-"""BEST's own collision-rate baseline, run through BEST's code, for two processes.
+"""BEST's own collision-rate baseline, run through BEST's code.
 
-`--process 2to2` (default) is Fig. 2's right/massive panel, phi phi -> phi phi; `--process 2to3` is
-Fig. 4's cannibal, phi phi <-> phi phi phi. Each produces C[f](p) and its Monte-Carlo error on the
-same momentum grid beans records, for overlaying beans' `best_*_collision` output on the paper's
-reference points. Setup follows Yoon, arXiv:2603.28848 Sec. V.A + App. C and
-`best/scripts/compare_rates.py`.
+Writes best_collision/best_baseline[_2to3].npz.
 
-Staying faithful to BEST takes four things. It parallelises over grid points with MPI and reuses one
-cached Vegas integrator per rank, so this script takes the one-rank limit -- a single integrator
-adapting over the whole grid in ascending order, warmed on a discarded pass so no recorded point
-sees a cold map. `_compute_rates_vegas` returns means only, so the loop below mirrors
-`besthep.BEST.compute_collision_rate` to keep the Vegas `sdev`. `SLOTS` is BEST's own
-target-placement table, which is what makes 2->2 one weighted pass and 2->3 two. And neval stays at
-1e6 for both processes, so the two baselines are quoted at the same budget.
-
-Run: venv/bin/python paper/best_baseline.py                          (~3 min)
-     venv/bin/python paper/best_baseline.py --process 2to3           (~9 min)
-     venv/bin/python paper/best_baseline.py --n-grid 20 --neval 1e4  (pipeline check, <1 min)
+Run: venv/bin/python paper/best_baseline.py
+     venv/bin/python paper/best_baseline.py --process 2to3
+     venv/bin/python paper/best_baseline.py --n-grid 20 --neval 1e4  (pipeline check)
 """
 
 import argparse
@@ -31,31 +19,25 @@ import gvar  # vegas draws from gvar.RNG; gvar.ranseed is the only way to seed i
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-# the official solver, https://github.com/best-hep/best, cloned next to this repo
 BEST_DIR = os.environ.get("BEST_DIR", os.path.normpath(os.path.join(HERE, "..", "..", "best")))
 
-# --- paper Sec. V.A / compare_rates.py --------------------------------------------------------
-# The solver grid and the recorded grid are deliberately different. q_min/q_max set BEST's Vegas
-# integration domain (setup_collision_integrator builds [q_min, q_max] per momentum) as well as
-# the log grid f is interpolated on, so shrinking them would truncate real phase space and bias
-# BEST near the upper end. They stay at the paper's own values; only the p1 points we evaluate and
-# record are restricted, which costs BEST nothing (collision_integrand_batch takes p1 as a float,
-# not a grid index).
+# q_min/q_max set BEST's own Vegas + interpolation grid; shrinking them would bias BEST itself,
+# so only the recorded p1 points below are restricted.
 Q_MIN, Q_MAX = 0.1, 50.0
-SOLVER_N_GRID = 272  # paper Sec. V.A ("all runs"); the shipped compare_rates.py has 200
-P_MAX = 20.0  # recorded range: beyond it |C| is ~1e-11 of its peak and the figure shows noise only
-N_GRID = 100  # recorded points; must equal _COLLISION_N_GRID in experiments/best/experiment.py
-COUPLING = 1.0  # lambda
-MASS = 1.0  # m_phi (right panel of Fig. 2; the left panel is m_phi = 0)
+SOLVER_N_GRID = 272
+P_MAX = 20.0
+N_GRID = 100  # must equal COLLISION_N_GRID in experiments/best/export.py
+COUPLING = 1.0
+MASS = 1.0
 NEVAL = int(1e6)
 NITN = 2
 ALPHA = 0.5
-DELTA_WIDTH = 0.01  # fractional width w of the Gaussian energy delta, Eq. (15)
+DELTA_WIDTH = 0.01
 SEED = 0
-WARMUP_NITN = 10  # discarded adaptation pass at p = q_min, at neval/WARMUP_NITN per iteration
+WARMUP_NITN = 10
 
-# (force_target_side, integrator_suffix, multiplicity n_alpha^a of Eq. 12) per pass, mirroring
-# besthep._compute_rates_vegas. None/"" is its symmetric branch, which places the target itself.
+# (force_target_side, integrator_suffix, multiplicity) per pass, mirroring besthep's own
+# _compute_rates_vegas; None/"" is its symmetric branch, which places the target itself.
 SLOTS = {
     "2to2": [(None, "", 2.0)],
     "2to3": [("input", "_in", 2.0), ("output", "_out", 3.0)],
@@ -89,7 +71,7 @@ def install_mpi_stub():
     sys.modules["mpi4py"], sys.modules["mpi4py.MPI"] = pkg, mpi
 
 
-# --- BEST's own initial condition and matrix element (compare_rates.py, verbatim) --------------
+# verbatim from compare_rates.py
 def init_nonthermal(r, r0=3.0, width=2.0, amplitude=1.0):
     return amplitude / (1 + np.exp((r - r0) / width))
 
@@ -130,9 +112,7 @@ def main():
     )
 
     def integrators_for(side, suffix):
-        """One cached forward/backward pair per slot. Both attributes are BEST's own switches:
-        `_integrator_suffix` keys the cache, `_force_target_side` is read again inside
-        `collision_integrand_batch`, so they must stay set while the integrand is built."""
+        """One cached forward/backward pair per slot; both attrs must stay set while built."""
         solver._force_target_side, solver._integrator_suffix = side, suffix
         return {m: solver.setup_collision_integrator(proc, 0, m) for m in ("forward", "backward")}
 
@@ -140,7 +120,7 @@ def main():
         (integrators_for(side, suffix), side, suffix, mult) for side, suffix, mult in slots
     ]
 
-    # our own output grid, NOT solver.r_grids["phi"] -- see the Q_MAX/P_MAX comment above
+    # our own recorded range, not solver.r_grids["phi"]: independent of the solver's grid
     p = np.logspace(np.log10(Q_MIN), np.log10(P_MAX), args.n_grid)
 
     def integrate(integs, side, suffix, p1, nitn, neval):
@@ -157,7 +137,8 @@ def main():
             for mode, integ in integs.items()
         }
 
-    for integs, side, suffix, _ in integrators:  # discarded; see the module docstring
+    # discarded warm-up pass, so no recorded point sees a cold Vegas map
+    for integs, side, suffix, _ in integrators:
         integrate(integs, side, suffix, p[0], WARMUP_NITN, neval // WARMUP_NITN)
 
     C, C_std = np.zeros(len(p)), np.zeros(len(p))
@@ -167,8 +148,7 @@ def main():
         var = 0.0
         for integs, side, suffix, mult in integrators:
             res = integrate(integs, side, suffix, p1, NITN, neval)
-            # BEST discards a slot whose Vegas error exceeds its value, leaving it out of C. With a
-            # single slot (2->2) that empties the point, exactly as before.
+            # mirrors BEST: a slot whose Vegas error exceeds its value is dropped from C
             if any(v.mean != 0 and v.sdev / abs(v.mean) > 1.0 for v in res.values()):
                 n_dropped += 1
                 continue
@@ -210,9 +190,7 @@ def main():
         alpha=ALPHA,
         delta_width=DELTA_WIDTH,
         multiplicities=[mult for _, _, mult in slots],
-        # what one recorded point actually costs: nitn iterations of neval, per mode, per slot. Not
-        # the same as `neval`, and not the same count on the two processes --
-        # paper/best_collision.py reads this for its samples-per-point column.
+        # paper/best_collision.py reads this for its samples-per-point column
         vegas_integrals_per_point=NITN * 2 * len(slots),
         seed=args.seed,
         warmup=f"nitn={WARMUP_NITN}, neval={neval // WARMUP_NITN} at p=q_min, discarded, per slot",
@@ -226,11 +204,10 @@ def main():
             "BEST's own. f is evaluated through BEST's log-grid interpolator, not the exact f0."
         ),
     )
-    # a reduced pipeline check must not overwrite the reference the collision figure is measured
-    # against; its npz is not one anyone wants to keep either
+    # a reduced pipeline check must not overwrite the reference file the figure is measured against
     reference = args.n_grid == N_GRID and neval == NEVAL
     stem = "best_baseline" if args.process == "2to2" else f"best_baseline_{args.process}"
-    out = os.path.join(HERE, f"{stem}.npz" if reference else f"{stem}_check.npz")
+    out = os.path.join(HERE, "best_collision", f"{stem}.npz" if reference else f"{stem}_check.npz")
     np.savez(out, p=p, C=C, C_std=C_std, meta=json.dumps(meta))
 
     print(f"\n{'p':>10} {'C':>13} {'C_std':>11} {'rel':>7}")

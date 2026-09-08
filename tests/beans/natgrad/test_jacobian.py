@@ -38,20 +38,8 @@ def test_constant_wrapper_j_equals_j_alpha():
     torch.testing.assert_close(J, _j_alpha(case), rtol=0, atol=0)
 
 
-def test_constant_wrapper_aliases_live_param():
-    """A fresh op sees an in-place add_ on the live param: the optimizer mutates what it reads."""
-    case = make_const_case(Na=4, Ns=6)
-    param = case["param"]
-    before = _build_op(case).J.clone()
-    with torch.no_grad():
-        param.add_(torch.ones_like(param))
-    after = _build_op(case).J
-    assert not torch.allclose(before, after)
-    torch.testing.assert_close(after, _j_alpha(case), rtol=0, atol=0)
-
-
 def test_evaluate_tracks_live_theta():
-    """evaluate() re-reads the live theta (what the line search needs); values/J stay at build."""
+    """evaluate() re-reads the live theta; values and J stay at build, a fresh op sees the add."""
     case = make_const_case(Na=4, Ns=6)
     op = _build_op(case)
     v0, J0 = op.values.clone(), op.J.clone()
@@ -61,6 +49,9 @@ def test_evaluate_tracks_live_theta():
     assert not torch.allclose(op.evaluate(), v0)
     torch.testing.assert_close(op.values, v0, rtol=0, atol=0)
     torch.testing.assert_close(op.J, J0, rtol=0, atol=0)
+    fresh = _build_op(case)  # a fresh op aliases the live param, so it picks the mutation up
+    assert not torch.allclose(fresh.J, J0)
+    torch.testing.assert_close(fresh.J, _j_alpha(case), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("make_case", [make_mlp_case, make_const_input_mlp_case])

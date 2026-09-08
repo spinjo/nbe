@@ -1,5 +1,4 @@
-"""Bath._reduce_mc_stats: the inner-MC combine (single-shard reduction and the data-parallel
-pooling across shards)."""
+"""Bath._reduce_mc_stats: the inner-MC combine, single-shard and pooled across shards."""
 
 import math
 
@@ -40,9 +39,8 @@ def test_reduce_mc_world_size_one_matches_reference():
 
 
 def test_reduce_mc_pooled_scales_std_as_inv_sqrt_n():
-    """Standard error ~ sigma/sqrt(N): pooling K chunks of a light-tailed estimator cuts the
-    reported std by ~sqrt(K). Synthetic Gaussian, so the sample variance is well-behaved -- the
-    phase-space determinant's heavy tail makes the physics std a poor basis for this assertion."""
+    """Pooling K chunks cuts the reported std by ~sqrt(K), on a synthetic Gaussian whose sample
+    variance is well-behaved."""
     torch.manual_seed(0)
     bath = _bath()
     Ns, n, K = 4, 128, 25
@@ -78,11 +76,7 @@ def _fake_two_pass_allreduce(monkeypatch, other, n_other):
 
 
 def test_reduce_mc_pooled_shards_match_full(monkeypatch):
-    """Two shards combined by the parallel-variance reducer equal the full single-pass result.
-
-    Simulates world_size==2 in one process: shard A goes through the reducer while all_reduce_sum_
-    folds in shard B, so n_total = N and the pooled variance must match var over all N samples. A
-    one-pass (S2 - S1^2/n) form cannot do this -- see the large-mean test below."""
+    """Two shards combined by the parallel-variance reducer equal the full single-pass result."""
     torch.manual_seed(0)
     bath = _bath()
     delta = torch.randn(7, 128)
@@ -102,9 +96,8 @@ def test_reduce_mc_pooled_shards_match_full(monkeypatch):
 
 
 def test_reduce_mc_stats_survives_a_large_mean(monkeypatch):
-    """The multi-rank variance must not cancel catastrophically on a large-mean/small-spread
-    estimator -- the collision estimator's normal regime deep in the march, where a one-pass form
-    returns a negative variance and reports the step term as noise-free."""
+    """The multi-rank variance must not cancel catastrophically on a large-mean, small-spread
+    estimator, which is the collision estimator's normal regime deep in the march."""
     torch.manual_seed(0)
     bath = _bath()
     delta = 1e8 + 1e-3 * torch.randn(3, 256)

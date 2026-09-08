@@ -1,13 +1,14 @@
-"""phi4_n freeze-out experiment: N coupled species marched jointly (multi-particle twin of Phi4SingleExperiment)."""
+"""phi4_n freeze-out experiment: N coupled species marched jointly, the multi-particle twin of
+Phi4SingleExperiment."""
 
 import random
 
 from omegaconf import OmegaConf
 
 from beans.logger import LOGGER
+from experiments.base_experiment import apply_species_spec
 from experiments.march_experiment import MarchingExperiment
 from experiments.phi4.plots import eval_plotter, train_plotter
-from experiments.provenance import apply_species_spec
 
 
 class Phi4NExperiment(MarchingExperiment):
@@ -15,7 +16,6 @@ class Phi4NExperiment(MarchingExperiment):
     _eval_plotter = staticmethod(eval_plotter)
     PRETRAIN_SELF_ENERGY = True
     SETPOINTS_MULTI = True
-    SPECIES_METERS = True
 
     def init_physics_pre(self):
         # clone cfg.particle0 num_particles times, each with a seeded-Gaussian temperature. The
@@ -36,5 +36,17 @@ class Phi4NExperiment(MarchingExperiment):
         self.bath = self._make_bath(self.particles)
         self._init_march()
 
-    def _training_plot_extra(self):
-        return dict(boundary=None)  # no per-species mixture export in the N-species march
+    def _relic_meters(self, state):
+        """Per-species n/n0 and n/n_eq in place of the summed relic, plus their log-line parts."""
+        cons = [n / n0 for n, n0 in zip(state["n_species"], self.n_start_species, strict=True)]
+        ratios = [
+            n / n_eq for n, n_eq in zip(state["n_species"], state["n_eq_species"], strict=True)
+        ]
+        # a conservation meter for self/elastic baths only: "all" moves number between species,
+        # where only the summed n/n0 is one
+        self.telemetry.rec_species("n_over_n0_species", cons)
+        self.telemetry.rec_species("n_over_neq_species", ratios)
+        return [
+            "n/n0=[" + " ".join(f"{c:.5f}" for c in cons) + "]",
+            "n/n_eq=[" + " ".join(f"{r:.5f}" for r in ratios) + "]",
+        ]

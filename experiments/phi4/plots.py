@@ -10,7 +10,7 @@ from experiments.xdependence_plots import plot_xdependence
 
 def train_plotter(cfg, plot_path, plot_dict):
     plot_common(cfg, plot_path, plot_dict)
-    if plot_dict["boundary"]:
+    if plot_dict.get("boundary"):
         # the data sibling of mixture.pdf; paper/equilibrium.py reads it
         np.savez_compressed(f"{plot_path}/mixture.npz", **plot_dict["boundary"])
     multi = plot_dict["multi"]
@@ -20,8 +20,8 @@ def train_plotter(cfg, plot_path, plot_dict):
             plot_dict["setpoints"],
             # p(y) is O(1); f(y) spans decades
             [
-                ("distribution", "f_learned", "f_true", F_LABELS, False),
-                ("density", "prob_learned", "prob_true", P_LABELS, True),
+                ("distribution", "f", F_LABELS, False),
+                ("density", "prob", P_LABELS, True),
             ],
             multi=multi,
             phi_fit=True,
@@ -36,5 +36,6 @@ def eval_plotter(cfg, plot_path, plot_dict):
             plot_path,
             plot_dict["eval_x"],
             plot_dict["xdependence"],
-            clock_label=r"$x$ (freeze-out clock)",
+            clock_label=plot_dict["clock_label"],
+            log_clock=plot_dict["log_clock"],
         )

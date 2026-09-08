@@ -1,10 +1,6 @@
-"""neff freeze-out plots, phi4-style file set: pretraining.pdf (pretrain loss + natgrad diagnostics),
-stepping.pdf (per-ODE-step diagnostics + closure telemetry pages), results.pdf (money pages -- N_eff(x),
-T_EM/T_EM,0(x), y^2 f spectral evolution, n/n0 + e/e0 meters), xdependence.pdf (feature-vs-x pages off
-the evaluation walk), and distribution.pdf/density.pdf (three-panel pages vs equilibrium at T_0). Each
-page is guarded on its data being present (an em_only Run A produces only the T_EM pages)."""
-
-import math
+"""neff freeze-out plots: the shared pretraining/stepping/xdependence/distribution files plus
+results.pdf (N_eff, T_EM/T_EM,0, spectral evolution, conservation meters). Every page is guarded on
+its data being present, so an em_only run renders the T_EM pages alone."""
 
 import numpy as np
 
@@ -13,8 +9,6 @@ from experiments.neff.analytic import T_EM_ASYMPTOTE
 from experiments.plots import plot_common, save_page
 from experiments.xdependence_plots import plot_xdependence
 
-# process display labels by CollisionTerm class name; eval_utils.process_labels joins them onto the
-# breakdown's process_keys()
 PROC_LABELS_BY_CLASS = {
     "NeutrinoSelfInteraction": r"$\nu\nu \leftrightarrow \nu\nu$",
     "NeutrinoCrossScattering": r"$\nu_\alpha\nu_\beta \leftrightarrow \nu_\alpha\nu_\beta$",
@@ -24,13 +18,22 @@ PROC_LABELS_BY_CLASS = {
 }
 
 
-def conservation_flags(cfg):
-    """(n_conserved, e_conserved) for the SECTOR-SUMMED neutrino moments: the nu-nu sector
-    (self, cross, fc-annihilation) conserves both totals (fc-annihilation only redistributes
-    between species); nu-e scattering ("elastic") is elastic, so it moves energy to the EM sector
-    (physics, not error) but conserves number; nu nubar <-> e+ e- annihilation moves number."""
-    processes = str(cfg.model.processes)
-    return processes in ("none", "self", "elastic"), processes in ("none", "self")
+def moments_conserved(cfg):
+    """Whether the summed neutrino n and e are conserved: the nu-nu sector keeps both, "all" adds
+    nu-e scattering and nu nubar <-> e+e-, which move energy and number to the EM sector."""
+    return str(cfg.model.processes) != "all"
+
+
+_F_LABELS = (
+    r"$f(y)$",
+    r"$|f_\mathrm{NN} - f_\mathrm{eq}(T_0)|$",
+    r"$|f_\mathrm{NN}/f_\mathrm{eq}(T_0)-1|$ (spectral distortion)",
+)
+_P_LABELS = (
+    r"$p(y)$",
+    r"$|p_\mathrm{NN} - p_\mathrm{eq}(T_0)|$",
+    r"$|p_\mathrm{NN}/p_\mathrm{eq}(T_0)-1|$",
+)
 
 
 def train_plotter(cfg, plot_path, plot_dict):
@@ -39,7 +42,15 @@ def train_plotter(cfg, plot_path, plot_dict):
         np.savez(f"{plot_path}/endpoint_spectra.npz", **plot_dict["endpoint_spectra"])
     _plot_results(cfg, plot_path, plot_dict)
     if plot_dict["setpoints"]:
-        _plot_setpoints(plot_path, plot_dict)
+        plot_setpoints(
+            plot_path,
+            plot_dict["setpoints"],
+            [
+                ("distribution", "f", _F_LABELS, False),
+                ("density", "prob", _P_LABELS, True),
+            ],
+            true_label=r"equilibrium ($T_0$)",
+        )
 
 
 def eval_plotter(cfg, plot_path, plot_dict):
@@ -61,15 +72,14 @@ def _plot_results(cfg, plot_path, plot_dict):
 
 
 def _page_neff(file, plot_dict):
-    # N_eff(x) against 3 (instant decoupling) plus this run's own expected value, which depends on
-    # the QED order and on any BSM EM sector -- so the experiment supplies it (neff_expected).
-    # march_logx is the committed-step axis (held slots are skipped), so it pairs with march_neff/T_EM.
+    # march_logx is the committed-step axis, so it pairs with march_neff; the expected value depends
+    # on the QED order and on any BSM EM sector, so the experiment supplies it
     import matplotlib.pyplot as plt
 
     neff = plot_dict["march_neff"]
     if not neff:
         return
-    x = [math.exp(lx) for lx in plot_dict["march_logx"]]
+    x = np.exp(plot_dict["march_logx"])
     expected, exp_label = plot_dict["neff_expected"]
     fig, ax = plt.subplots(figsize=(5, 3))
     ax.set_xscale("log")
@@ -84,19 +94,17 @@ def _page_neff(file, plot_dict):
 
 
 def _page_background(file, plot_dict):
-    # Fig. 2 reproduction: T_EM/T_EM,0 vs x with the (11/4)^(1/3) asymptote. When the entropy reference
-    # is present (nu-coupling OFF, Runs A/B) overlay it + a relative-deviation panel below; with
-    # coupling ON (Run C) the reference is invalid, so plot the main panel alone.
+    # Fig. 2 reproduction. The entropy reference is only recorded with the nu coupling off, where it
+    # also earns a relative-deviation panel; with coupling on it is invalid and absent.
     import matplotlib.pyplot as plt
 
     if not plot_dict["march_logx"]:
         return
-    x = [math.exp(lx) for lx in plot_dict["march_logx"]]
+    x = np.exp(plot_dict["march_logx"])
     ratio = plot_dict["march_T_EM_ratio"]
     T_ref = plot_dict["march_T_ref"]
     T0 = plot_dict["T0"]
-    has_ref = len(T_ref) == len(ratio) and len(T_ref) > 0
-    if has_ref:
+    if T_ref:
         fig, (ax1, ax2) = plt.subplots(
             2,
             1,
@@ -115,10 +123,9 @@ def _page_background(file, plot_dict):
         color="C0",
         label=rf"$T_\mathrm{{EM}}/T_\mathrm{{EM,0}}$ (marched, final = {ratio[-1]:.5f})",
     )
-    if has_ref:
+    if T_ref:
         ax1.plot(x, [t / T0 for t in T_ref], "k--", lw=1, label="entropy reference")
-    # extra equilibrium dofs (the BSM runs) move the asymptote off (11/4)^(1/3), so take the
-    # experiment's own entropy-derived value when it ships one
+    # extra equilibrium dofs (the BSM runs) move the asymptote off (11/4)^(1/3)
     asym = plot_dict["T_EM_asymptote"]
     asym_label = (
         rf"$(11/4)^{{1/3}}$ = {asym:.5f} (asymptote)"
@@ -129,7 +136,7 @@ def _page_background(file, plot_dict):
     ax1.set_ylabel(r"$T_\mathrm{EM}/T_\mathrm{EM,0}$")
     ax1.legend(frameon=False, fontsize=8, loc=2)
 
-    if has_ref:
+    if T_ref:
         ref_ratio = np.asarray([t / T0 for t in T_ref])
         reldev = np.abs((np.asarray(ratio) - ref_ratio) / ref_ratio)
         ax2.set_yscale("log")
@@ -143,13 +150,12 @@ def _page_background(file, plot_dict):
     save_page(fig, file)
 
 
-# the fitted quantity g_p = y^2*E^(p-1)*f, per training.g_measure (eta / number / energy)
+# the fitted quantity g_p = y^2*E^(p-1)*f, per training.g_measure
 _G_LABELS = {0: r"$y^2 f(y) / E$", 1: r"$y^2 f(y)$", 2: r"$y^2 E f(y)$"}
 
 
 def _page_spectral_evolution(file, plot_dict):
-    # the learned fitted quantity at a few x overlaid with the x0 equilibrium target: the qualitative
-    # spectral-distortion picture (the quantitative one is distribution.pdf's ratio panel)
+    # the qualitative spectral-distortion picture; distribution.pdf's ratio panel is quantitative
     import matplotlib.pyplot as plt
 
     snaps = plot_dict["y2f_snapshots"]
@@ -170,35 +176,31 @@ def _page_spectral_evolution(file, plot_dict):
 
 
 def _page_conservation(file, cfg, plot_dict):
-    # neutrino n/n0 and e/e0 vs x, final values in the legend; committed steps only (held slots
-    # restored the old state, plotting them would draw sawteeth at spurious x)
     import matplotlib.pyplot as plt
 
     tel = plot_dict["telemetry"]
-    steps = []
-    held = tel.step.get("held", [])
-    for i, x in enumerate(tel.clock):
-        if held and i < len(held) and held[i]:
-            continue
-        n, e = tel.step.get("n_over_n0", []), tel.step.get("e_over_e0", [])
-        if i < len(n) and n[i] is not None:
-            steps.append({"x": x, "n_over_n0": n[i], "e_over_e0": e[i]})
-    if not steps:
+    n_curve = tel.step.get("n_over_n0")  # an em_only run marches no neutrino and records neither
+    if not n_curve:
         return
-    n_conserved, e_conserved = conservation_flags(cfg)
-    x = [s["x"] for s in steps]
+    # held slots restored the old state, so drawing them would put sawteeth at spurious x
+    rows = [
+        (x, n, e)
+        for x, n, e, held in zip(
+            tel.clock, n_curve, tel.step["e_over_e0"], tel.step["held"], strict=True
+        )
+        if not held and n is not None and e is not None
+    ]
+    if not rows:
+        return
+    tag = (
+        "conserved: deviation = solver error"
+        if moments_conserved(cfg)
+        else "not conserved: physics + error"
+    )
+    x, n_vals, e_vals = (list(column) for column in zip(*rows, strict=True))
     fig, ax = plt.subplots()
     ax.set_xscale("log")
-    for key, conserved, base in (
-        ("n_over_n0", n_conserved, r"$n/n_0$"),
-        ("e_over_e0", e_conserved, r"$e/e_0$"),
-    ):
-        vals = [s.get(key) for s in steps]
-        if any(v is None for v in vals):
-            continue
-        tag = (
-            "conserved: deviation = solver error" if conserved else "not conserved: physics + error"
-        )
+    for vals, base in ((n_vals, r"$n/n_0$"), (e_vals, r"$e/e_0$")):
         ax.plot(x, vals, "-o", ms=2, label=f"{base} (final = {vals[-1]:.4f}; {tag})")
     ax.axhline(1.0, color="k", ls="--", lw=0.5)
     ax.set_xlabel(r"$x$ (freeze-out clock)")
@@ -211,9 +213,8 @@ def _page_conservation(file, cfg, plot_dict):
 
 _NEFF_LABELS = {
     "n_eff": r"$N_\mathrm{eff}$",
-    # species 0 only, against its OWN n(x0)/e(x0). e/e(x0) is not a conservation meter for a
-    # neutrino: the heating it measures is the physics of the run. The n label and its guide line
-    # are chosen per run from conservation_flags -- see _neff_labels.
+    # species 0 only, against its own n(x0)/e(x0). e/e(x0) is not a conservation meter for a
+    # neutrino: the heating it measures is the physics of the run, so it never gets a unit line.
     "e_over_e_start": r"$e_{\nu_e} / e_{\nu_e}(x_0)$ (heating)",
     "T_EM_ratio": r"$T_\mathrm{EM}/T_\mathrm{EM,0}$",
     "rho_gamma": r"$\rho_\gamma$",
@@ -240,22 +241,11 @@ _NEFF_ORDER = [
 ]
 
 
-def _neff_labels(cfg):
-    """_NEFF_LABELS plus the n/n(x0) entry, and the hlines to match: whether that ratio is a
-    conservation meter is a property of the run, and results.pdf already reads it the same way."""
-    n_conserved, _ = conservation_flags(cfg)
-    suffix = "conservation" if n_conserved else "not conserved: physics + error"
-    labels = dict(_NEFF_LABELS, n_over_n_start=rf"$n_{{\nu_e}} / n_{{\nu_e}}(x_0)$ ({suffix})")
-    # heating is the run's physics, so e/e(x0) never gets a unit line
-    hlines = {"e_over_e_start": None, "n_over_n_start": 1.0 if n_conserved else None}
-    return labels, hlines
-
-
 def _plot_xdependence(cfg, plot_path, plot_dict):
     x = plot_dict["eval_x"]
     feats = plot_dict["xdependence"][0]  # the walk records nu_e alone; the others have no curves
-    # the neutrino fitted T vs the EM temperature on one page (the decoupling picture), and the
-    # entropy-reference overlay on the T_EM ratio page (Runs A/B; empty when coupling is on)
+    # the neutrino fitted T against the EM temperature on one page (the decoupling picture), and the
+    # entropy-reference overlay on the T_EM ratio page (empty when the coupling is on)
     overlays = {}
     T_EM = (feats.get("T_EM") or {}).get("mean")
     if T_EM and "temperature" in feats:
@@ -263,32 +253,30 @@ def _plot_xdependence(cfg, plot_path, plot_dict):
     ref = plot_dict["eval_T_ref_ratio"]
     if ref and len(ref) == len(x):
         overlays["T_EM_ratio"] = [(ref, dict(color="k", ls="--", lw=1), "entropy reference")]
-    # T_EM only overlays the T_nu page
-    xd_pages = [{k: v for k, v in feats.items() if k != "T_EM"}]
-    labels, hlines = _neff_labels(cfg)
+    conserved = moments_conserved(cfg)
+    suffix = "conservation" if conserved else "not conserved: physics + error"
+    labels = dict(_NEFF_LABELS, n_over_n_start=rf"$n_{{\nu_e}} / n_{{\nu_e}}(x_0)$ ({suffix})")
     plot_xdependence(
         plot_path,
         x,
-        xd_pages,
-        clock_label=r"$x$ (freeze-out clock)",
+        [{k: v for k, v in feats.items() if k != "T_EM"}],  # T_EM only overlays the T_nu page
+        clock_label=plot_dict["clock_label"],
+        log_clock=plot_dict["log_clock"],
         feature_order=_NEFF_ORDER,
         labels=labels,
-        hlines=hlines,
+        hlines={"e_over_e_start": None, "n_over_n_start": 1.0 if conserved else None},
         overlays=overlays,
     )
 
 
 def _pages_closure(file, plot_dict):
-    # debug closure telemetry (em_closure): (a) EM-solve integration drift rho_EM - [rho_EM,0 + W - Q]
-    # (~0 to scheme order), (b) Q_fitted - Q, the trapezoid meter's own discretization of the
-    # transfer the scheme moved. Both are PRIOR AVERAGES of per-row books (the stepper's
-    # drift_E_spread carries the row structure). Committed-step x-axis only (held slots excluded).
+    # debug closure telemetry, both prior averages over the condition batch (the stepper's
+    # drift_E_spread carries the per-row structure), on the committed-step axis
     import matplotlib.pyplot as plt
 
     if not plot_dict["em_closure"]:
         return
-    x = [math.exp(lx) for lx in plot_dict["em_closure_logx"]]
-    # one standalone plot per page (matches Telemetry.plot's one-quantity-per-page layout)
+    x = np.exp(plot_dict["em_closure_logx"])
     for y, color, ylabel, subtitle in (
         (
             plot_dict["em_closure"],
@@ -317,29 +305,3 @@ def _pages_closure(file, plot_dict):
         ax.set_title(subtitle, fontsize=9)
         fig.tight_layout()
         save_page(fig, file)
-
-
-# --- distribution/density: three-panel pages vs equilibrium at T_0 ---------------------------------
-
-_F_LABELS = (
-    r"$f(y)$",
-    r"$|f_\mathrm{NN} - f_\mathrm{eq}(T_0)|$",
-    r"$|f_\mathrm{NN}/f_\mathrm{eq}(T_0)-1|$ (spectral distortion)",
-)
-_P_LABELS = (
-    r"$p(y)$",
-    r"$|p_\mathrm{NN} - p_\mathrm{eq}(T_0)|$",
-    r"$|p_\mathrm{NN}/p_\mathrm{eq}(T_0)-1|$",
-)
-
-
-def _plot_setpoints(plot_path, plot_dict):
-    plot_setpoints(
-        plot_path,
-        plot_dict["setpoints"],
-        [
-            ("distribution", "f_learned", "f_true", _F_LABELS, False),
-            ("density", "prob_learned", "prob_true", _P_LABELS, True),
-        ],
-        true_label=r"equilibrium ($T_0$)",
-    )

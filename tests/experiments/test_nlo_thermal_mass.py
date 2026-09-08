@@ -1,5 +1,4 @@
-"""NLO thermal self-energy: Pi = coupling*eta, added linearly by get_mass from a lagged learned
-eta source."""
+"""The NLO thermal self-energy Pi = coupling*eta, added linearly by get_mass from a lagged eta."""
 
 import torch
 
@@ -29,9 +28,8 @@ def test_lagged_eta_fallback_then_learned():
 
 
 def test_lagged_eta_survives_the_march_batch_alternation():
-    """The march alternates prepare(condition0) at B=1 with prepare(condition0.expand(Ns,-1)) at
-    B=Ns, so a plain shape-equality freshness test would silently drop to the equilibrium eta on
-    every transition."""
+    """The lagged eta survives the march's B=1 / B=Ns alternation, which a plain shape-equality
+    freshness check would not."""
     p = direct_particle(1.0)
     Ns = 5
 

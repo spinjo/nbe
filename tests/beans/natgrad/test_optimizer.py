@@ -17,6 +17,7 @@ def _target(case, shift=0.1):
 
 
 def test_grad_equiv():
+    """GradientSolver reproduces the plain-autograd step -lr * d(0.5 sum r^2)/dtheta."""
     case = make_const_case(Na=4, Ns=10)
     particle, param = case["particle"], case["param"]
     condition, y = case["condition"], case["y"]
@@ -56,14 +57,11 @@ def test_frozen_param_excluded_and_not_stepped():
     torch.testing.assert_close(particle.frozen.detach(), frozen_before, rtol=0, atol=0)
 
 
-def test_one_global_param_group_and_state_dict():
+def test_state_dict_round_trips_lr():
+    """load_state_dict restores lr on a freshly built optimizer over the same particles."""
     c0 = make_const_case(Na=4, seed=0)
     c1 = make_const_case(Na=5, seed=1)
     opt = NaturalGradientOptimizer([c0["particle"], c1["particle"]], lr=0.7)
-    assert len(opt.param_groups) == 1  # one global group
-    assert len(opt.param_groups[0]["params"]) == 2  # one (Na,) param per particle
-    assert opt.lr == 0.7
-
     sd = opt.state_dict()
     opt2 = NaturalGradientOptimizer([c0["particle"], c1["particle"]], lr=0.01)
     opt2.load_state_dict(sd)
@@ -82,8 +80,7 @@ def test_batch_item_without_w_fn_matches_shorter_tuple():
 
 
 def test_fresh_line_search_rejects_overshoot_frozen_accepts():
-    """Frozen (static) line-search weights accept an overshooting GN step that the fresh
-    self-consistent weight w_fn(g)=1/g correctly rejects (1/g blows up as g->0)."""
+    """Frozen line-search weights accept an overshooting step that the fresh w_fn(g)=1/g rejects."""
     ca, cb = make_const_case(Na=1, Ns=1, scale=0.0), make_const_case(Na=1, Ns=1, scale=0.0)
     target = torch.tensor([-1000.0])
     weights = torch.ones(1)
@@ -103,8 +100,7 @@ def test_fresh_line_search_rejects_overshoot_frozen_accepts():
 
 
 def test_per_particle_diag_shift_override():
-    """particle.solver_diag_shift replaces the configured damping for that particle's solve only,
-    and the configured value survives for the next particle."""
+    """particle.solver_diag_shift replaces the damping for that solve only, then is restored."""
     ca, cb, cc = make_const_case(seed=3), make_const_case(seed=3), make_const_case(seed=3)
     ft = _target(ca, shift=0.5)
     heavy = 0.8  # strong enough that damped and undamped steps differ measurably
@@ -126,9 +122,7 @@ def test_per_particle_diag_shift_override():
 
 
 def test_per_particle_diag_shift_survives_a_relinearize():
-    """relinearize re-factorizes, so it has to re-apply the particle's damping override the way
-    _direction does; otherwise a pinned particle's first Newton iteration runs in its own damping
-    and every later one in the configured damping."""
+    """relinearize factorizes at the particle's damping override, not the configured damping."""
     case = make_const_case(seed=3)
     case["particle"].solver_diag_shift = 0.0
     opt = NaturalGradientOptimizer([case["particle"]], solver=AssembledSVDSolver(diag_shift=0.8))

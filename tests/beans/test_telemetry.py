@@ -1,5 +1,4 @@
-"""Telemetry collection-class unit tests: slot lifecycle, curve alignment, step_line, the npz
-layout, and the _cumsum helper."""
+"""Telemetry: slot lifecycle, curve alignment, step_line, the npz layout and the _cumsum helper."""
 
 import numpy as np
 
@@ -15,7 +14,8 @@ def _one_slot(tel, clock, **step):
 
 
 def test_slot_alignment_and_backpad():
-    tel = Telemetry(n_species=2)
+    """A curve first recorded at a later slot is back-padded with None, keeping curves aligned."""
+    tel = Telemetry(n_species=2, batchsize=1000)
     _one_slot(tel, 0.0, fres=1.0)
     # a curve that first appears at slot 1 must be back-padded with None for slot 0
     tel.begin_step()
@@ -28,7 +28,8 @@ def test_slot_alignment_and_backpad():
 
 
 def test_rebegin_discards_scratch():
-    tel = Telemetry(n_species=1)
+    """A second begin_step drops the unfinished slot, so a rejected retry leaves no trace."""
+    tel = Telemetry(n_species=1, batchsize=1000)
     tel.begin_step()
     tel.rec("fres", 9.9)  # a rejected retry attempt
     tel.begin_step()  # re-begin drops it
@@ -38,7 +39,8 @@ def test_rebegin_discards_scratch():
 
 
 def test_species_and_picard():
-    tel = Telemetry(n_species=3)
+    """Per-species curves are read back by index and Picard iterates are grouped per step."""
+    tel = Telemetry(n_species=3, batchsize=1000)
     tel.begin_step()
     tel.rec_species("ess", [1.0, 2.0, None])
     tel.rec_iter("step_scale", 1.0)
@@ -50,7 +52,8 @@ def test_species_and_picard():
 
 
 def test_step_line_omits_absent_fields():
-    tel = Telemetry(n_species=2)
+    """The log line renders the fields present in the slot; absent or None ones are left out."""
+    tel = Telemetry(n_species=2, batchsize=1000)
     tel.begin_step()
     tel.rec("dt", 0.05)
     tel.rec("iters", 7)
@@ -66,7 +69,6 @@ def test_step_line_omits_absent_fields():
     assert "n/n0=0.99612" in line and "e/e0=0.99488" in line
     assert line.endswith("[healthy/mc-floor]")  # every line carries the exit reason, once
     assert "N_eff=3.04" in line
-    assert "ess=3" in line  # min over species; raw count when no batchsize is known
     assert "dn=-1.2e-05" in line
     assert "fres=0.31" in line
     # a field that is absent OR recorded as None is omitted
@@ -96,7 +98,7 @@ def test_step_line_renders_ess_as_a_batch_percentage():
 
 def test_npz_layout(tmp_path):
     """The saved layout is the contract the analysis scripts read with a plain np.load."""
-    tel = Telemetry(n_species=2)
+    tel = Telemetry(n_species=2, batchsize=1000)
     tel.begin_step()
     tel.rec("fres", 0.5)
     tel.rec("flag", "healthy")
@@ -131,6 +133,7 @@ def test_npz_layout(tmp_path):
 
 
 def test_cumsum_skips_held_slots():
+    """_cumsum accumulates over the recorded slots and drops the ones marked as held."""
     clock = [0.0, 1.0, 2.0, 3.0]
     vals = [1.0, 10.0, None, 2.0]
     assert _cumsum(clock, vals) == ([0.0, 1.0, 3.0], [1.0, 11.0, 13.0])

@@ -76,7 +76,7 @@ particles:
 # StaticParticle: set_logx is a no-op (no logx clock at H=0). Both floors are offsets under
 # (conc_mean, rate_mean), not clamps.
 particle0:
- _target_: experiments.best.particle.StaticParticle
+ _target_: experiments.best.bath.StaticParticle
  generator_kwargs:
   conc_floor: 0.5
   rate_floor: 0.2

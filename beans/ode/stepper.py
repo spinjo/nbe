@@ -9,14 +9,8 @@ from functools import partial
 import torch
 import torch.func
 
-from beans.distributed import (
-    broadcast_,
-    broadcast_list,
-    broadcast_module_,
-    is_master,
-)
-
 from ..conditioning import ConditionPrior
+from ..distributed import broadcast_, broadcast_list, broadcast_module_, is_master
 from ..estimators import ess, ratio_flux
 from ..natgrad.pins import Pins
 from ..stratified import sample_stratified
@@ -85,14 +79,8 @@ class PicardConfig:
     def has_accept(self):
         """Whether any exit in _exit_decision can accept; with none armed the march cannot advance,
         so build_stepper refuses it."""
-        return (
-            self.fixed_iters is not None
-            or self.inner_tol is not None
-            or self.res_acc is not None
-            or self.chi2_acc is not None
-            or self.eta_plateau is not None
-            or self.cap_commits
-        )
+        exits = (self.fixed_iters, self.inner_tol, self.res_acc, self.chi2_acc, self.eta_plateau)
+        return self.cap_commits or any(v is not None for v in exits)
 
 
 @dataclass
@@ -147,7 +135,7 @@ class ODEStepper:
         accumulate_nsamples=1,
         picard=None,
         error_norm=None,
-        pins=None,
+        pins,
         pin_on_exit=False,
         weight_rel_floor=1e-4,
         condition_prior=None,
@@ -175,7 +163,7 @@ class ODEStepper:
         self.weight_rel_floor = weight_rel_floor  # relative floor on the redchi2 std denominator
         self.tol = tol  # embedded-error accept threshold; None -> the exit flag alone decides
         self.cfl_guard = cfl_guard  # max Fisher-Rao step length (None -> off)
-        self.tel = telemetry or Telemetry(len(self.particles), batchsize=batchsize)
+        self.tel = telemetry or Telemetry(len(self.particles), batchsize)
         # exact stratified inverse-CDF outer draw instead of iid: same density, lower variance
         self._stratified = stratified
         self._mem_poll = 0
@@ -188,12 +176,13 @@ class ODEStepper:
             self._fisher_weight,
             device=condition0.device,
             eps=self.eps,
-            **(pins or {}),
+            **pins,
         )
         self.pin_on_exit = pin_on_exit  # also pin the accepted terminal iterate
         # un-marched partners: prepared each step for the collision + Hubble, but carry no params
         marched = {id(p) for p in self.particles}
         self._extra_particles = [p for p in (bath.particles or ()) if id(p) not in marched]
+        self._all_particles = [*self.particles, *self._extra_particles]
         # species another one is coupled to through their energy flux; the bath names them
         coupled = set(bath.coupling_source_ips())
         self._coupled = [j for j, ip in enumerate(self.ips) if ip in coupled]
@@ -245,7 +234,7 @@ class ODEStepper:
             v <= self.eps
             for v in torch.stack([s.reshape(-1).abs().max() for s in err_stds]).tolist()
         ]
-        rows = max(gs[0].numel(), 1)
+        rows = gs[0].numel()
         chi, sv, fr, scales = [], [], [], []
         for j in range(n):
             r = gs[j].reshape(-1) - g_targets[j].reshape(-1)
@@ -305,7 +294,7 @@ class ODEStepper:
         if c.fixed_iters is not None:
             # the only exit is the count, so no decision conditions on a noise realization
             return ("healthy", "fixed-iters") if it + 1 >= c.fixed_iters else (None, None)
-        if it >= max(1, c.min_iters) and progress.tol_conv >= c.conv_patience:
+        if it >= 1 and can_accept and progress.tol_conv >= c.conv_patience:
             # the it >= 1 floor stops a march freezing at iterate 0
             return "healthy", "tol-conv" if rel else "res-conv"
         if c.chi2_acc is not None and redchi2 <= c.chi2_acc and can_accept:  # at the MC noise floor
@@ -326,7 +315,7 @@ class ODEStepper:
     def _pin_batch(self, condition, itr):
         """Per-species GN batch items (condition, y, target, weights, PinChannel, fresh-Fisher
         closure), the closure re-evaluated at each line-search candidate."""
-        channels = self.pins.build(condition, itr.ys, itr.g_targets, itr.weights, itr.qs, itr.gs)
+        channels = self.pins.build(itr.ys, itr.g_targets, itr.weights, itr.qs, itr.gs)
         return [
             (
                 condition,
@@ -363,27 +352,23 @@ class ODEStepper:
     def _record_iteration_diagnostics(self, info, redchi2, fres, sval, madnis_diag):
         # this iteration's fit/conditioning, optimizer diagnostics folded worst-species
         tel = self.tel
-
-        def fold(key, reduce):
-            return _fold(info.get(key), reduce)
-
         tel.rec_iter("redchi2", redchi2)
         tel.rec_iter("fres", fres)
         tel.rec_iter("sval", sval)
-        tel.rec_iter("step_scale", fold("step_scale", _mean))
+        tel.rec_iter("step_scale", _fold(info.get("step_scale"), _mean))
         # per species, then folded: sigma_max and sigma_min belong to one spectrum
         conds = [
             (a / b)
             for a, b in zip(info.get("sigma_max") or [], info.get("sigma_min") or [], strict=False)
             if a and b and b > 0
         ]
-        tel.rec_iter("cond", max(conds) if conds else None)
+        tel.rec_iter("cond", _fold(conds, max))
         # smallest kept singular value, not the ratio: says whether an rcond change bit
-        tel.rec_iter("sigma_min", fold("sigma_min", min))
-        tel.rec_iter("rank_kept", fold("rank", lambda v: int(min(v))))
-        tel.rec_iter("rank_trunc", fold("n_truncated", lambda v: int(max(v))))
+        tel.rec_iter("sigma_min", _fold(info.get("sigma_min"), min))
+        tel.rec_iter("rank_kept", _fold(info.get("rank"), lambda v: int(min(v))))
+        tel.rec_iter("rank_trunc", _fold(info.get("n_truncated"), lambda v: int(max(v))))
         # the min fold reports the fewest-parameter species, so the per-species values go out too
-        tel.rec_iter("dof", fold("dof", lambda v: float(min(v))))
+        tel.rec_iter("dof", _fold(info.get("dof"), lambda v: float(min(v))))
         # the exit iterate's info is empty and rec_species overwrites, so guard on the key
         for key in ("dof", "rank", "n_truncated"):
             if info.get(key) is not None:
@@ -410,7 +395,7 @@ class ODEStepper:
     def _freeze_previous(self, logx_minus, condition):
         """Prepare every species at logx_minus and snapshot the previous solution: the frozen
         (params, consts) pair per species, and this step's dn/dE moment baseline."""
-        for p in (*self.particles, *self._extra_particles):
+        for p in self._all_particles:
             p.set_logx(logx_minus)
             p.prepare(condition)
         n_old, e_old = self._mean_densities()
@@ -502,7 +487,7 @@ class ODEStepper:
         params_minus, consts_minus = frozen
         old, dlogx_prev, old2, dlogx_prev2 = history
         # every collision reads every species' f, so prepare all before assembling any step term
-        for p in (*self.particles, *self._extra_particles):
+        for p in self._all_particles:
             p.prepare(condition)
         self.bath.on_iterate()  # state-functional bath terms, at the live iterate
         ys, g_targets, errs, err_stds, g_minuses, live_steps = [], [], [], [], [], []
@@ -622,9 +607,7 @@ class ODEStepper:
     def _record_gpu_memory(self):
         # mem_get_info sees madspace's allocations but implies a sync, so sample rather than poll
         self._mem_poll += 1
-        if self._mem_poll % self._MEM_POLL_EVERY != 1:
-            return
-        if not (torch.cuda.is_available() and torch.cuda.is_initialized()):
+        if self._mem_poll % self._MEM_POLL_EVERY != 1 or not torch.cuda.is_initialized():
             return
         free_b, total_b = torch.cuda.mem_get_info()
         self.tel.rec("gpu_used_gb", (total_b - free_b) / 1024**3)
@@ -650,7 +633,7 @@ class ODEStepper:
 
         broadcast_module_(self.particles)  # sync warm-start params before freezing
         frozen, n_old, e_old = self._freeze_previous(logx_minus, condition)
-        for p in (*self.particles, *self._extra_particles):
+        for p in self._all_particles:
             p.set_logx(logx_new)
         # at the new node's measure, so the coupled flux is a difference of like moments
         snapshots = self._snapshot_moments(condition, frozen, history)
@@ -702,12 +685,15 @@ class ODEStepper:
         solution_carry = (
             [FrozenSolution(*pair) for pair in zip(*frozen, strict=True)] if n_prev else None
         )
-        err = None
-        err_trusted = True
-        accepted = flag in committing
+        # committable even where the accuracy gate then rejects the step (floor-commit)
+        usable = accepted = flag in committing
+        # from the terminal iterate, so the accuracy gate and inner_tol read the same number
+        err = err_now if usable else None
+        # a noop absorbed nothing, so its err is a bare curvature ratio: never reject on it
+        err_trusted = flag != "noop"
         if did_pin:
             # the terminal iteration wrote theta past the state it prepared at
-            for p in (*self.particles, *self._extra_particles):
+            for p in self._all_particles:
                 p.prepare(condition)
             self.bath.on_iterate()
         # no collision MC, so computed on every usable exit even when the guard is off
@@ -721,10 +707,6 @@ class ODEStepper:
         self.tel.rec("drift_E_max", drift_max)
         self.tel.rec("drift_E_spread", drift_spread)
         if accepted:
-            # from the terminal iterate, so the accuracy gate and inner_tol read the same number
-            err = err_now
-            # a noop absorbed nothing, so its err is a bare curvature ratio: never reject on it
-            err_trusted = flag != "noop"
             if err_trusted and self.tol is not None and err is not None:
                 accepted = err <= self.tol
                 if not accepted:
@@ -755,14 +737,13 @@ class ODEStepper:
             "flag": flag,
             "reason": reason,
             "converged": accepted,
-            # committable even where the accuracy gate then rejects the step (floor-commit)
-            "usable": flag in committing,
+            "usable": usable,
             "iters": used,
             "fres": fres,
             "err": err,
             "err_trusted": err_trusted,  # False -> the accuracy gate skipped it, so must the PI
             "solution_carry": solution_carry,
-            "pin_skipped": bool(self.pins.diag[0].skipped),
+            "pin_skipped": any(d.skipped for d in self.pins.total),
             # species-0 (dn, dE) for selection-bias, by exact quadrature rather than an MC ratio
             "telemetry_inj": (dn[0], dE[0]),
         }

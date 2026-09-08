@@ -12,9 +12,8 @@ from ..conftest import GEN_KWARGS, TINY_MLP, direct_particle
 
 
 def test_zero_condition_dim_builds_direct_parameter():
-    """condition_dim=0 -> _DirectParams wrapping one (3*n_dist,) nn.Parameter holding the
-    Gamma-mixture logits, rates and concentrations. corr = log_norm(params) - log(n_dist) is derived
-    from the logits and zeroed at init (so eta_bare = eta_equi), not a separate parameter."""
+    """condition_dim=0 builds one _DirectParams tensor holding the whole mixture, with the derived
+    eta correction zeroed at init rather than carried as a separate parameter."""
     n_dist = 8
     particle = direct_particle(n_dist=n_dist)
 
@@ -29,10 +28,8 @@ def test_zero_condition_dim_builds_direct_parameter():
 
 
 def test_prepare_reads_the_live_direct_params():
-    """prepare runs through _DirectParams and reflects the current net.generator_params, so an
-    in-place mutation is seen on the next prepare. The prepared state's gen_params is the full
-    buffer (corr is derived, not a separate channel to strip), and with corr=0 the boson
-    eta_density equals the partner's."""
+    """prepare reads the live net.generator_params, so an in-place mutation shows up in the next
+    prepared state."""
     particle = direct_particle()
     condition = torch.zeros(1, 0)
 
@@ -73,9 +70,8 @@ def test_boson_sample_and_log_prob_smoke():
 
 
 def test_force_mlp_builds_net_at_zero_condition_dim():
-    """force_mlp at condition_dim=0: bias-only MLP head (in_channels=0), no direct param, live
-    params read off the net weights. The eta-correction channel is on the net output, so eta is
-    trained and no longer equals the partner's."""
+    """force_mlp at condition_dim=0 builds a bias-only MLP head whose weights are the live
+    params, with the eta correction on its output."""
     n_dist = 8
     particle = direct_particle(n_dist=n_dist, force_mlp=True, net=TINY_MLP)
 
@@ -128,9 +124,8 @@ def test_positive_condition_dim_still_builds_net():
 
 
 def test_eta_log_shift_scales_fit_quantity_exactly():
-    """A uniform logit shift of the direct params scales fit_quantity by exactly exp(delta) for
-    both statistics: it is softmax-invariant on the mixture shape, so it factors out of f_bare
-    exactly and lands entirely in corr."""
+    """A uniform logit shift is softmax-invariant on the mixture shape, so it scales fit_quantity by
+    exactly exp(delta)."""
     for is_boson in (True, False):
         torch.manual_seed(2)
         p = direct_particle(mass=1.0, is_boson=is_boson)
@@ -138,9 +133,8 @@ def test_eta_log_shift_scales_fit_quantity_exactly():
         p.set_logx(0.0)
         p.prepare(condition)
         y = torch.linspace(0.1, 8, 20).unsqueeze(0).expand(4, -1)
-        f_bare_old = (
-            p._get_f_bare(y)[0].detach().clone()
-        )  # eta_bare*mixture, pre-Pauli for fermions
+        # f_bare is eta_bare*mixture, pre-Pauli for fermions
+        f_bare_old = p._get_f_bare(y)[0].detach().clone()
 
         delta = 0.4
         gp = p.net.generator_params
@@ -181,9 +175,8 @@ def test_reinit_generator_params_zeroes_corr_and_keeps_parameter_identity():
 
 
 def test_reinit_generator_params_redraws_an_mlp_head_in_place():
-    """An MLP head has no generator_params buffer, so the redraw goes through the net's own layer
-    reinit -- the pretrain gate's bad-basin rescue (pretrain.reinit_on_retry) must work there too.
-    In place, so the optimizer's captured Parameter identity survives."""
+    """An MLP head redraws through the net's own layer reinit, in place, so the optimizer's captured
+    Parameter identity survives."""
     particle = direct_particle(force_mlp=True, net=TINY_MLP)
     live = particle.net.output_layer.weight  # the (H, 0) first-layer weight has nothing to redraw
     before = live.detach().clone()

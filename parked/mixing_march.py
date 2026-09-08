@@ -156,8 +156,8 @@ class SectorMixingCollisionTerm(mx.MixingCollisionTerm):
             kappa = mx.kappa_components(re_g, re_l)
             self.results["integrand_kappa"] = (self.multiplicity * kappa * det_c).movedim(-1, -2)
         if breakdown:  # gain/loss split of a matrix state: report the own-component diagonal only
-            self.results["integrand_pls"] = self.results["integrand"]
-            self.results["integrand_mns"] = torch.zeros_like(self.results["integrand"])
+            self.results["integrand_gain"] = self.results["integrand"]
+            self.results["integrand_loss"] = torch.zeros_like(self.results["integrand"])
 
 
 class SectorNuSelf(SectorMixingCollisionTerm, mx.MixingNuSelf):
@@ -185,10 +185,6 @@ class NeffMixingSectorMixin:
     """
 
     _SECTOR_KEY = "sector"
-
-    @property
-    def flux_keys(self):
-        return (self._SECTOR_KEY,)
 
     def coupled_sector(self):
         return self.sector
@@ -387,7 +383,7 @@ class NeffMixingSector(NeffMixingSectorMixin, NeffBathBase):
             procs.append(SectorNuAnnihilation(idxs_in=(nu, nu), idxs_out=(em, em), **kw))
         self.process_list = procs
         self.process_list_by_particle = {i: [] for i in range(len(self.particles))}
-        self._nu_ips = []  # the sector replaces the per-species flux path (see flux_keys)
+        self.nu_ips = (self._SECTOR_KEY,)  # the sector replaces the per-species flux path
 
 
 # --- the experiment-side hooks the sector needs (v5 NeffMixingExperiment, verbatim) ---------------

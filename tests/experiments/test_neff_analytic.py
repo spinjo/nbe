@@ -1,0 +1,86 @@
+"""The exact entropy reference for the EM temperature (experiments/neff/analytic.py)."""
+
+import pytest
+
+from experiments.neff.analytic import (
+    T_EM_ASYMPTOTE,
+    em_asymptote,
+    em_temperature_entropy,
+    make_electron,
+)
+from experiments.neff.particle import BSMEMParticle
+from tests.experiments.conftest import DOFS_E, ME, em_kwargs, em_particle
+
+# the paper's chi^2 minimum: phi at 10 MeV, A' at r = 2.01
+PHI_AP = [{"dofs": 2, "mass": 10.0, "is_boson": True}, {"dofs": 3, "mass": 20.1, "is_boson": True}]
+
+
+def _em_kwargs(qed_order=0, num_quad=64):
+    return em_kwargs(quadrature="hermgauss", qed_order=qed_order, num_quad=num_quad)
+
+
+def _ref_electron():
+    return make_electron(ME, ME, DOFS_E, num_quad=64, quadrature="hermgauss")
+
+
+def test_entropy_reference_asymptote():
+    """T_EM rises with logx and lands on (11/4)^(1/3) once the electrons have annihilated."""
+    el = _ref_electron()
+    kw = dict(logx0=-8.0, me=ME, mass0=ME, dofs_g=2, T0=1.0, electron=el)
+    prev = 0.0
+    for logx in [-8.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0]:
+        T = em_temperature_entropy(logx, **kw)
+        assert T >= prev - 1e-12
+        prev = T
+    assert abs(prev - T_EM_ASYMPTOTE) < 1e-7
+
+
+def test_entropy_reference_x0_limit():
+    """At x == x0 the conserved entropy is met at T0 exactly, with no rise yet."""
+    el = _ref_electron()
+    T = em_temperature_entropy(-2.0, logx0=-2.0, me=ME, mass0=ME, dofs_g=2, T0=1.0, electron=el)
+    assert T == pytest.approx(1.0, abs=1e-12)
+
+
+@pytest.mark.parametrize("qed_order, dneff", [(2, 1.057e-2), (3, 9.626e-3)])
+def test_entropy_reference_tracks_the_qed_eos(qed_order, dneff):
+    """The QED corrections belong to the plasma entropy, so the reference has to carry them too."""
+    # otherwise the solver meter max|T_EM - T_ref| reads the QED physics, not the discretization
+    el = _ref_electron()
+    kw = dict(logx0=-8.0, me=ME, mass0=ME, dofs_g=2, T0=1.0, electron=el)
+    assert em_particle(num_quad=64).qed_eos_reference() is None  # off -> pure ideal-gas root-find
+    qed = em_particle(num_quad=64, qed_order=qed_order).qed_eos_reference()
+    T_qed = em_temperature_entropy(4.0, **kw, qed=qed)
+    got = -12.0 * (T_qed - T_EM_ASYMPTOTE) / T_EM_ASYMPTOTE
+    assert got == pytest.approx(dneff, rel=1e-3)
+
+
+def test_entropy_reference_tracks_the_bsm_eos():
+    """The reference has to carry the march's own extra species, which also moves its asymptote."""
+    electron = _ref_electron()
+    bsm = BSMEMParticle(**_em_kwargs(), bsm_species=PHI_AP).bsm_reference()
+    a_sm = em_asymptote(electron, logx0=-4.6, me=ME, mass0=ME, dofs_g=2, T0=1.0)
+    a_bsm = em_asymptote(electron, logx0=-4.6, me=ME, mass0=ME, dofs_g=2, T0=1.0, bsm=bsm)
+    # the SM asymptote is (11/4)^(1/3) up to the finite-x0 electron mass, which it thereby measures
+    assert a_sm == pytest.approx(T_EM_ASYMPTOTE, rel=1e-4)
+    assert a_sm != T_EM_ASYMPTOTE
+    # A' is still semi-relativistic at x0, so the fully relativistic (21/4)^(1/3) is an upper bound
+    assert a_sm < a_bsm < (21.0 / 4.0) ** (1.0 / 3.0)
+    T_end = em_temperature_entropy(
+        12.0, logx0=-4.6, me=ME, mass0=ME, dofs_g=2, T0=1.0, electron=electron, bsm=bsm
+    )
+    assert T_end == pytest.approx(a_bsm, rel=1e-12)
+
+
+def test_entropy_bracket_widens_above_the_sm_window():
+    """Extra light bosonic dofs push the root above 1.5 T0, which the bracket has to follow."""
+    light = [
+        {"dofs": 2, "mass": 1e-3, "is_boson": True},
+        {"dofs": 3, "mass": 2e-3, "is_boson": True},
+    ]
+    bsm = BSMEMParticle(**_em_kwargs(), bsm_species=light).bsm_reference()
+    T_end = em_temperature_entropy(
+        20.0, logx0=-4.6, me=ME, mass0=ME, dofs_g=2, T0=1.0, electron=_ref_electron(), bsm=bsm
+    )
+    assert T_end > 1.5
+    assert T_end == pytest.approx((21.0 / 4.0) ** (1.0 / 3.0), rel=2e-4)

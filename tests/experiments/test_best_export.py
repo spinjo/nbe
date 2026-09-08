@@ -1,6 +1,4 @@
-"""The paper npz contract for the BEST Fig-2 collision curves: filenames, key sets and the grid.
-Pure round-trip on synthetic data -- no experiment is constructed, per the standing no-heavy-e2e
-preference."""
+"""The paper npz contract for the BEST Fig-2 collision curves: filenames, key sets and the grid."""
 
 import json
 import math
@@ -9,10 +7,17 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from experiments.best.experiment import BestThermalizationExperiment
-from experiments.best.export import write_collision_npz
+from experiments.best.export import (
+    ANALYTIC_N_F,
+    COLLISION_N_GRID,
+    COLLISION_P_MAX,
+    COLLISION_P_MIN,
+    write_collision_npz,
+)
 
-BASELINE_NPZ = Path(__file__).resolve().parents[2] / "paper" / "best_baseline.npz"
+BASELINE_NPZ = (
+    Path(__file__).resolve().parents[2] / "paper" / "best_collision" / "best_baseline.npz"
+)
 
 
 def _curve(n, scale):
@@ -24,18 +29,13 @@ def _curve(n, scale):
 
 
 def test_collision_npz_roundtrip(tmp_path):
-    """One file per curve; MC files carry C_std, the analytic file does not (deterministic
-    quadrature); per-curve meta identifies the kind and the budget, and the analytic quadrature
-    fields never leak into an MC record."""
+    """One file per curve, C_std on the MC files only, and per-curve meta naming the kind and the
+    budget without the analytic quadrature fields leaking into an MC record."""
     data = {1000: _curve(5, 1.0), 10000: _curve(5, 2.0), "analytic": _curve(5, 3.0)}
     meta_common = {"n_grid": 5, "run_name": "test_0000"}
 
     paths = write_collision_npz(
-        str(tmp_path),
-        data,
-        meta_common,
-        quadrature={"n_F": 200},
-        chunking={1000: {"accumulate": 1}},
+        str(tmp_path), data, meta_common, {1000: {"accumulate": 1}}, prefix="beans_collision"
     )
     assert {p.rsplit("/", 1)[-1] for p in paths} == {
         "beans_collision_n1000.npz",
@@ -55,37 +55,31 @@ def test_collision_npz_roundtrip(tmp_path):
     )
 
     ana = np.load(tmp_path / "beans_collision_analytic.npz")
-    assert set(ana.files) == {"p", "C", "meta"}  # no C_std by design
+    assert set(ana.files) == {"p", "C", "meta"}  # deterministic quadrature, so no C_std
     ana_meta = json.loads(str(ana["meta"]))
-    assert ana_meta["kind"] == "beans_analytic" and ana_meta["n_F"] == 200
+    assert ana_meta["kind"] == "beans_analytic" and ana_meta["n_F"] == ANALYTIC_N_F
     assert np.allclose(ana["p"], np.linspace(0.1, 50.0, 5))
 
 
 def test_collision_npz_prefix_separates_the_two_processes(tmp_path):
-    """2->2 and 2->3 export into the same paper/ directory, so the stem is what keeps them apart.
-    The 2->3 set carries no analytic curve (analytic.py is 2->2 only)."""
+    """The filename stem is what keeps 2->2 and 2->3 apart in a shared paper/ directory."""
     data = {1000: _curve(5, 1.0), 1000000: _curve(5, 2.0)}
-    paths = write_collision_npz(str(tmp_path), data, {}, prefix="beans_collision_2to3")
+    paths = write_collision_npz(str(tmp_path), data, {}, {}, prefix="beans_collision_2to3")
     assert {p.rsplit("/", 1)[-1] for p in paths} == {
         "beans_collision_2to3_n1000.npz",
         "beans_collision_2to3_n1000000.npz",
     }
-    # and the default stem is untouched, so paper/best_collision.py's 2->2 glob still matches
-    assert write_collision_npz(str(tmp_path), {1000: _curve(5, 1.0)}, {})[0].endswith(
-        "beans_collision_n1000.npz"
-    )
 
 
 def test_collision_grid_matches_best_baseline():
-    """beans' collision grid must land element-wise on BEST's, so paper/best_collision.py never
+    """beans' collision grid lands element-wise on BEST's, so paper/best_collision.py never
     interpolates. Tolerance is 1 ulp: torch's 10**linspace and numpy's logspace differ there."""
-    assert BestThermalizationExperiment._COLLISION_N_GRID == 100
     beans = (
         10
         ** torch.linspace(
-            math.log10(BestThermalizationExperiment._COLLISION_P_MIN),
-            math.log10(BestThermalizationExperiment._COLLISION_P_MAX),
-            BestThermalizationExperiment._COLLISION_N_GRID,
+            math.log10(COLLISION_P_MIN),
+            math.log10(COLLISION_P_MAX),
+            COLLISION_N_GRID,
             dtype=torch.float64,  # the experiment runs under use_float64
         )
     ).numpy()

@@ -1,3 +1,5 @@
+"""The step-size controllers: the PI law, its floors and caps, and the tail ceiling."""
+
 import pytest
 
 from beans.ode import FixedStep, PIController
@@ -8,11 +10,13 @@ def _result(converged, err, err_trusted=True):
 
 
 def test_pi_shrinks_when_error_exceeds_tol():
+    """An err above tol shrinks the step."""
     c = PIController(0.2, tol=1e-3, dlogx_floor=0.01, dlogx_max=0.5, rho_min=0.1)
     assert c.next_dlogx(_result(False, 1e-1), 0.0) < 0.2
 
 
 def test_pi_grows_capped_when_error_below_tol():
+    """An err far below tol grows the step by rho_grow, no further."""
     c = PIController(0.2, tol=1e-3, dlogx_floor=0.01, dlogx_max=0.5, rho_grow=1.5)
     assert c.next_dlogx(_result(True, 1e-9), 0.0) == pytest.approx(0.2 * 1.5)
 
@@ -33,9 +37,7 @@ def test_pi_never_grows_after_reject():
 
 
 def test_pi_err_floor_collapses_subfloor_error():
-    """err below err_floor is controlled as if it were the floor, so the law cannot chase noise.
-
-    tol == err_floor keeps the at-floor step unclamped, so the collapse is observable."""
+    """err below err_floor is controlled as if it were the floor, so the law cannot chase noise."""
     floored = PIController(0.2, tol=1e-2, dlogx_floor=0.01, dlogx_max=0.5, err_floor=1e-2)
     ref = PIController(0.2, tol=1e-2, dlogx_floor=0.01, dlogx_max=0.5, err_floor=1e-2)
     raw = PIController(0.2, tol=1e-2, dlogx_floor=0.01, dlogx_max=0.5)
@@ -45,6 +47,7 @@ def test_pi_err_floor_collapses_subfloor_error():
 
 
 def test_pi_clamps_at_floor():
+    """A shrink never takes the step below dlogx_floor."""
     c = PIController(0.05, tol=1e-3, dlogx_max=0.5, dlogx_floor=0.04, rho_min=0.1)
     assert c.next_dlogx(_result(False, 1.0), 0.0) == pytest.approx(0.04)
 
@@ -65,8 +68,7 @@ def test_on_reject_shrinks_and_floors():
 
 
 def test_tail_cap_clips_the_step_and_clamps_the_control_state():
-    """Past logx_tail both the applied step and the control state land on the tail cap, so err and a
-    rejection's shrink still bite instead of running open under a saturated dlogx_max."""
+    """Past logx_tail both the applied step and the control state land on the tail cap."""
     c = PIController(0.4, tol=1e-3, dlogx_floor=0.01, dlogx_max=0.5)
     c.logx_tail, c.dlogx_max_tail = 2.0, 0.05
     assert c.ceiling(1.0) == 0.5 and c.ceiling(2.0) == 0.05
@@ -82,8 +84,7 @@ def test_tail_cap_clips_the_step_and_clamps_the_control_state():
 
 
 def test_step_ceiling_lands_on_the_boundary_instead_of_crossing_it_uncapped():
-    """A step starting before logx_tail stops on the boundary rather than carrying the loose
-    pre-tail ceiling across it."""
+    """A step starting before logx_tail stops on the boundary instead of crossing it uncapped."""
     c = PIController(1.5, tol=1e-3, dlogx_floor=0.01, dlogx_max=1.5)
     c.logx_tail, c.dlogx_max_tail = -3.0, 0.05
     assert c.ceiling(-3.1175) == 1.5

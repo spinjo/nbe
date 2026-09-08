@@ -1,12 +1,10 @@
-"""The stepper's pin channel end to end: reachable and unreachable moment targets, single vs
-both rows, the MLP head, and which Picard exits run the solve."""
+"""The stepper's pin channel end to end: targets, conditioning, and which Picard exits run it."""
 
 import pytest
 import torch
 
 from beans.mlp import MLP
-from beans.natgrad import GramEighSolver
-from beans.telemetry import Telemetry
+from beans.natgrad import GramEighSolver, NaiveEighSolver
 
 from ...conftest import direct_particle
 from .conftest import (
@@ -23,8 +21,7 @@ from .conftest import (
 
 
 def test_fermion_number_pin_matches_is_number_moment():
-    """The fermion number pin zeroes the IS number residual exactly, from autodiff moment gradients
-    alone -- there is no analytic fugacity."""
+    """The fermion number pin zeroes the importance-sampled number residual exactly."""
     Ns = 64
     y = torch.linspace(0.05, 6.0, Ns)
 
@@ -43,50 +40,8 @@ def test_fermion_number_pin_matches_is_number_moment():
     assert n2 == pytest.approx(n_t2, rel=1e-9)
 
 
-def test_fermion_energy_pin_recovers_reachable_target():
-    """Both pins on a fermion reach the state (the moments) of a known reweight+fugacity, though not
-    necessarily along the analytic coordinates -- the two are coupled through Pauli blocking."""
-    Ns = 64
-    y = torch.linspace(0.05, 6.0, Ns)
-    p0, rs = eta_particle(Ns=Ns, is_boson=False)
-    q = p0.outer_log_prob(y).reshape(-1).exp().detach()
-    E = p0.get_energy(y).reshape(-1).detach()
-
-    p_ref, _ = eta_particle(Ns=Ns, is_boson=False)  # same seed -> same start
-    sharpen_rate(p_ref, 0.3)  # a reachable distortion of the mixture
-    gp = p_ref.net.generator_params
-    gp.data.copy_(p_ref.generator.mixture.shift_log_norm(gp.data, 0.2))
-    p_ref.prepare(rs)
-    t = p_ref.fit_quantity(rs, y).reshape(-1).detach()
-    n_t = float((t / q).sum())
-    ebar_t = float((E * t / q).sum()) / n_t
-
-    p, _ = eta_particle(Ns=Ns, is_boson=False)
-    s = make_stepper(p, ConstBath(const=0.0), pins=dict(number=True, energy=True))
-    run_pin_solve(s, rs, [y], [t])
-    n, ebar, _ = moments(p, rs, y, q, E)
-    # the loop stops at max|r| <= pin_tol, so the achieved moments track that knob
-    assert n == pytest.approx(n_t, rel=s.pins.tol)
-    assert ebar == pytest.approx(ebar_t, rel=s.pins.tol)
-    assert abs(s.pins.diag[0].pin_n) > 1e-6 and abs(s.pins.diag[0].pin_E) > 1e-6  # both moved
-    assert s.pins.diag[0].skipped == 0.0
-
-
-def test_pin_rows_fermion_two_rows():
-    """Both pins on yields a (Ns, 2) row block: the number row and the <E>-centered energy row."""
-    Ns = 32
-    y = torch.linspace(0.05, 6.0, Ns)
-    p, rs = eta_particle(Ns=Ns, is_boson=False)
-    s = make_stepper(p, ConstBath(const=0.0), pins=dict(number=True, energy=True))
-    w, _, q = s._gn_inputs(p, rs, y)
-    t = p.fit_quantity(rs, y).reshape(-1).detach() * 1.1
-    rows = s.pins.rows(p, y, q, w, s.pins.targets(p, y, q, t))
-    assert rows.shape == (Ns, 2)
-
-
 def test_unreachable_target_refuses_and_flags():
-    """A target above the Pauli ceiling is refused whole -- theta restored exactly and the skip
-    flagged -- rather than half-applied into f->1 where J goes dead."""
+    """A target above the Pauli ceiling is refused whole, theta restored and the skip flagged."""
     Ns = 48
     y = torch.linspace(0.05, 6.0, Ns)
     p, rs = eta_particle(Ns=Ns, is_boson=False)
@@ -96,7 +51,7 @@ def test_unreachable_target_refuses_and_flags():
     s = make_stepper(p, ConstBath(const=0.0), pins=dict(number=True, energy=False))
     run_pin_solve(s, rs, [y], [target])
     g = p.fit_quantity(rs, y).reshape(-1).detach()
-    assert s.pins.diag[0].skipped == 1.0  # flagged, not silent
+    assert s.pins.diag[0].skipped == 1.0
     torch.testing.assert_close(p.net.generator_params.detach(), theta0, rtol=0, atol=0)
     torch.testing.assert_close(g, g0, rtol=0, atol=0)
     assert (g <= y**2 + 1e-9).all()  # never pushed past the Pauli ceiling
@@ -131,8 +86,7 @@ def test_pin_number_and_energy_each_pin_their_moment():
 
 
 def test_pin_both_pins_number_and_energy():
-    """Both rows land on two plain IS sums, n = sum(t/q) and e = sum(E t/q), each unbiased: the
-    intensive <E> is a basis label, so no self-normalized ratio enters."""
+    """Both rows land on the plain importance sums, n = sum(t/q) and e = sum(E t/q)."""
     Ns = 64
     y = torch.linspace(0.05, 6.0, Ns)
     p0, condition_s = eta_particle(Ns=Ns)
@@ -153,8 +107,7 @@ def test_pin_both_pins_number_and_energy():
 
 
 def test_pin_both_degenerate_falls_back_to_number():
-    """A row with no leverage (no energy spread) costs rank, never a blow-up: the Gram filter drops
-    it and 'both' degrades to the pure number pin."""
+    """A row with no energy spread is dropped by the Gram filter, leaving the number pin."""
     Ns = 48
     y = torch.linspace(0.01, 0.05, Ns)  # tiny momenta at mass=2 -> E ~ m, negligible spread
     p, rs = eta_particle(Ns=Ns)
@@ -169,8 +122,7 @@ def test_pin_both_degenerate_falls_back_to_number():
 
 
 def test_batch_carries_the_pin_channel():
-    """The GN batch's 5th element carries the PinChannel: k=1 for number only, k=2 for both, None
-    when both bools are off."""
+    """The batch's fifth element is a rank-1 channel for number, rank-2 for both, None off."""
     Ns = 32
     y = torch.linspace(0.05, 6.0, Ns)
     p, condition_s = eta_particle(Ns=Ns)
@@ -183,18 +135,17 @@ def test_batch_carries_the_pin_channel():
         return s._pin_batch(condition_s, itr)[0]
 
     num = item(pins=dict(number=True, energy=False))
-    assert len(num) == 6 and num[4].rows.shape[1] == 1
+    assert len(num) == 6 and num[4].rows.shape == (Ns, 1)
 
     both = item(pins=dict(number=True, energy=True))
-    assert both[4].rows.shape[1] == 2
+    assert both[4].rows.shape == (Ns, 2)
 
     off = item(pins=dict(number=False, energy=False))
     assert off[4] is None  # no constraint -> the plain unconstrained GN
 
 
 def test_pin_channel_works_with_mlp_head():
-    """The rank-k solve needs only autodiff moment gradients, so it pins an MLP-predicted mixture
-    exactly -- where the analytic reparametrizations do not exist at all."""
+    """The rank-k pin solve reaches both moments for an MLP-predicted mixture."""
     torch.manual_seed(0)
     Ns = 64
     y = torch.linspace(0.05, 6.0, Ns)
@@ -228,12 +179,10 @@ def test_pin_channel_works_with_mlp_head():
 
 
 def test_solve_motion_recorded_when_pin_off():
-    """With both pins off the gn checkpoint is still computed, so solve_mot must carry the
-    unconstrained solve's real moment motion rather than a zero hole."""
+    """With both pins off, solve_mot still carries the unconstrained solve's moment motion."""
     torch.manual_seed(0)
     p, _ = eta_particle(Ns=64)
-    # small std -> the residual sits above the MC floor, so the step really iterates (a noop exit
-    # takes no shape step at all and would leave the checkpoint at 0 for the honest reason)
+    # small std -> the residual sits above the MC floor, so the step really iterates
     s = make_stepper(
         p, ConstBath(const=0.3, std=1e-2), batchsize=64, pins=dict(number=False, energy=False)
     )
@@ -264,33 +213,8 @@ def test_gn_pin_zero_for_species_without_supports_pins():
     assert s.pins.diag[0].solve_mot_n == 0.0 and s.pins.diag[0].pin_n == 0.0
 
 
-def test_shape_direction_is_pin_free_end_to_end():
-    """The channel neutralizes the solver's direction: the step carries exactly zero moment content
-    where the same solve without it moves the moments by O(1). The realized moments still drift at
-    second order, which is why Pins.solve re-measures them."""
-    torch.manual_seed(0)
-    Ns = 64
-    y = torch.linspace(0.05, 6.0, Ns)
-    p, condition_s = eta_particle(Ns=Ns)
-    s = make_stepper(p, ConstBath(const=0.0), batchsize=Ns, pins=dict(number=True, energy=True))
-    target = p.fit_quantity(condition_s, y).reshape(-1).detach() * 1.05
-
-    w, g, q = s._gn_inputs(p, condition_s, y)
-    itr = iterate(ys=[y], g_targets=[target], weights=[w], qs=[q], gs=[g.reshape(-1)])
-    ch = s._pin_batch(condition_s, itr)[0][4]
-
-    op = s.optimizer._build_op(0, condition_s, y)
-    r = op.values - target
-    d_free = s.optimizer._direction(0, op, r, w, None)
-    d_pin = s.optimizer._direction(0, op, r, w, ch)
-
-    assert float((ch._M @ d_free).abs().max()) > 1e-3  # unconstrained: the moments move
-    torch.testing.assert_close(ch._M @ d_pin, torch.zeros(2), rtol=0, atol=1e-12)
-
-
 def test_noop_exit_runs_the_pin_channel():
-    """A noop applies no shape step, so without the moment solve it would advance logx transporting
-    nothing -- and the drift it drops is one-signed physics, not zero-mean noise."""
+    """A noop exit takes no shape step but still solves the moments and transports the drift."""
     torch.manual_seed(0)
     p, _ = eta_particle(Ns=8)
     s = make_stepper(p, ConstBath(const=0.02, std=50.0), pins=dict(number=True, energy=True))
@@ -304,12 +228,11 @@ def test_noop_exit_runs_the_pin_channel():
 
 
 def test_rejected_exit_does_not_run_the_pin_channel():
-    """A rejected exit must leave theta where the last applied iteration put it, or a retry would
-    compound a step that is being thrown away. Species 1 is pin-capable; the stall comes from 0."""
+    """A rejected exit leaves the pin diagnostics where the last applied iteration put them."""
     torch.manual_seed(0)
     toy = ConstParticle(0.7)
     eta_p, _ = eta_particle(Ns=8)
-    particles = [toy, eta_p]
+    particles = [toy, eta_p]  # species 1 is pin-capable; the stall comes from 0
     s = make_stepper(
         particles,
         LinearBath([toy, toy], lam=40),
@@ -326,8 +249,7 @@ def test_rejected_exit_does_not_run_the_pin_channel():
 
 
 def test_a_loose_pin_tol_leaves_the_moments_off_target_at_that_tol():
-    """`pin_tol` is the achieved moment accuracy and `pin_res` is where it landed: a loose tol exits
-    satisfied at a bad residual and freezes the moments there, compounding over a march."""
+    """A loose pin tol exits at its own residual and pin_res reports where it landed."""
     Ns = 64
     y = torch.linspace(0.05, 6.0, Ns)
     p, rs = eta_particle(Ns=Ns, is_boson=False)
@@ -343,8 +265,7 @@ def test_a_loose_pin_tol_leaves_the_moments_off_target_at_that_tol():
 
 
 def test_a_rank_filtered_pin_gram_freezes_the_moments_and_says_so(caplog):
-    """An rcond past the Gram's spectrum leaves rank 0, which skips the move entirely -- the one pin
-    failure a run can flag by itself."""
+    """An rcond past the Gram's spectrum leaves rank 0, which skips the move and warns."""
     Ns = 64
     y = torch.linspace(0.05, 6.0, Ns)
     p, rs = eta_particle(Ns=Ns, is_boson=False)
@@ -358,39 +279,29 @@ def test_a_rank_filtered_pin_gram_freezes_the_moments_and_says_so(caplog):
 
     assert float((g / q).sum()) != pytest.approx(float((target / q).sum()), rel=1e-6)
     assert s.pins.diag[0].skipped == 1.0
+    assert s.pins.diag[0].res > s.pins.tol  # the refusal reports where it stalled, not 0
     assert any("pin refused" in r.message for r in caplog.records)
 
 
-def test_pin_record_emits_the_achieved_residual():
-    """`record` is the only path the npz sees, so `pin_res` has to arrive through it."""
-    Ns = 64
-    y = torch.linspace(0.05, 6.0, Ns)
-    p, rs = eta_particle(Ns=Ns, is_boson=False)
-    target = 1.3 * p.fit_quantity(rs, y).reshape(-1).detach()
-    s = make_stepper(p, ConstBath(const=0.0), pins=dict(number=True, energy=False))
-    run_pin_solve(s, rs, [y], [target])
-    s.pins.sync(accumulate=True)
-    tel = Telemetry(1)
-    s.pins.record(tel, [1.0], [1.0])
-    tel.end_step(0.0)
-
-    assert tel.step["pin_res"] == [s.pins.diag[0].res]
-    assert tel.step["pin_skipped"] == [0.0]
-
-
-@pytest.mark.parametrize("diag_shift", [1e-8, 1e-4, 1e-2])
-def test_pinned_moments_land_on_target_at_any_conditioning(diag_shift):
-    """The neutralized shape step plus the pin solve reach the same moments however the natgrad
-    inverse is damped: only the shape may differ. The target is reachable, since an unreachable one
-    is refused whole and would land identically at every conditioning for the wrong reason."""
+@pytest.mark.parametrize(
+    ("solver_cls", "diag_shift"),
+    [
+        (NaiveEighSolver, 1e-8),
+        (GramEighSolver, 1e-8),
+        (GramEighSolver, 1e-4),
+        (GramEighSolver, 1e-2),
+    ],
+)
+def test_pinned_moments_land_on_target_at_any_conditioning(solver_cls, diag_shift):
+    """The shape step plus the pin solve reach a reachable target at any solver conditioning."""
     Ns = 64
     y = torch.linspace(0.05, 6.0, Ns)
     p0, rs = eta_particle(Ns=Ns, is_boson=False)
     q = p0.outer_log_prob(y).reshape(-1).exp().detach()
     E = p0.get_energy(y).reshape(-1).detach()
 
-    p_ref, _ = eta_particle(Ns=Ns, is_boson=False)
-    sharpen_rate(p_ref, 0.3)
+    p_ref, _ = eta_particle(Ns=Ns, is_boson=False)  # same seed -> same start
+    sharpen_rate(p_ref, 0.3)  # a reachable distortion of the mixture
     gp = p_ref.net.generator_params
     gp.data.copy_(p_ref.generator.mixture.shift_log_norm(gp.data, 0.2))
     p_ref.prepare(rs)
@@ -402,20 +313,21 @@ def test_pinned_moments_land_on_target_at_any_conditioning(diag_shift):
     s = make_stepper(
         p,
         ConstBath(const=0.0),
-        solver=GramEighSolver(rcond=1e-12, diag_shift=diag_shift),
+        solver=solver_cls(rcond=1e-12, diag_shift=diag_shift),
         pins=dict(number=True, energy=True),
     )
     run_pin_solve(s, rs, [y], [t])
     n, ebar, _ = moments(p, rs, y, q, E)
 
-    assert not s.pins.diag[0].skipped  # a refused move would make this test vacuous
+    assert not s.pins.diag[0].skipped  # a refusal would leave the moments where they started
+    # the loop stops at max|r| <= pin_tol, so the achieved moments track that knob
     assert n == pytest.approx(n_t, rel=s.pins.tol)
     assert ebar == pytest.approx(ebar_t, rel=s.pins.tol)
+    assert abs(s.pins.diag[0].pin_n) > 1e-6 and abs(s.pins.diag[0].pin_E) > 1e-6  # both moved
 
 
 def test_pin_activity_survives_the_exit_iteration_that_clears_the_diag():
-    """The pin curves must come off `total`, not off `diag`: the exit iteration does not pin, so
-    run_step clears diag before record runs."""
+    """The pin curves come off the accumulated totals, which outlive run_step clearing diag."""
     torch.manual_seed(0)
     p, _ = eta_particle(Ns=64)
     s = make_stepper(

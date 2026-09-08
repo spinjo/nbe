@@ -1,5 +1,6 @@
-"""Fermion-focused coverage for LearnedParticle / EquilibriumParticle (particle.py) and the
-stepper pins. Boson corners are kept alongside so shared-code regressions surface here too."""
+"""LearnedParticle and EquilibriumParticle across both statistics, fermion corners included."""
+
+import math
 
 import pytest
 import torch
@@ -9,14 +10,14 @@ from beans.particle import DegenerateProposalError, EquilibriumParticle, Learned
 from ..conftest import GEN_KWARGS, TINY_MLP, direct_particle
 
 
-def _equi_moments(mass, T, mu, nlag, quadrature="adaptive"):
+def _equi_moments(mass, T, mu, nlag, quadrature="adaptive", dofs=1):
     # chem_pot carries mu as well: the node escalation only arms on a particle whose own mu can
     # exceed 0, which is how every production caller reaches _get_equi_moments
     p = EquilibriumParticle(
         mass=mass,
         is_boson=False,
         temperature=T,
-        dofs=1,
+        dofs=dofs,
         chem_pot=mu,
         num_quad=nlag,
         quadrature=quadrature,
@@ -53,11 +54,9 @@ def test_get_f_is_bounded(mass):
     assert (f >= 0).all() and (f <= 1.0).all()
 
 
-# --- 1-D input pairs diagonally (each y_i at its own control point) for both statistics ------
-
-
 @pytest.mark.parametrize("is_boson", [True, False])
 def test_get_f_and_log_prob_1d_are_diagonal(is_boson):
+    """A 1-D y pairs diagonally with the control points: each y_i is evaluated at its own row."""
     p = _mlp_particle(is_boson=is_boson, condition_dim=1, seed=1)
     B = 16
     condition = torch.linspace(-1.0, 1.0, B).unsqueeze(-1)  # distinct rows
@@ -78,7 +77,8 @@ def test_get_f_and_log_prob_1d_are_diagonal(is_boson):
 
 @pytest.mark.parametrize("is_boson", [True, False])
 def test_get_log_prob_b1_matches_2d(is_boson):
-    # flow-trainer contract: prepared at one control point (B=1), a 1-D (n,) query returns (n,).
+    """The flow-trainer contract: prepared at one control point, a 1-D query returns one value
+    per sample."""
     p = _mlp_particle(is_boson=is_boson, condition_dim=1, seed=2)
     p.prepare(torch.zeros(1, 1))
     y = torch.linspace(0.1, 5.0, 20)
@@ -87,11 +87,9 @@ def test_get_log_prob_b1_matches_2d(is_boson):
     torch.testing.assert_close(lp, p.get_log_prob(y.unsqueeze(0)).squeeze(0))
 
 
-# --- fractional sampling factors don't crash the sample() count math ------------------------
-
-
 @pytest.mark.parametrize("is_boson", [True, False])
 def test_learned_sample_fractional_factor(is_boson):
+    """A fractional oversample factor still yields exactly the requested number of draws."""
     p = _mlp_particle(is_boson=is_boson, condition_dim=0, pauli_oversample=2.5, seed=3)
     p.prepare(torch.zeros(1, 0))
     y, _ = p.sample(nsamples=17)
@@ -100,6 +98,7 @@ def test_learned_sample_fractional_factor(is_boson):
 
 @pytest.mark.parametrize("is_boson", [True, False])
 def test_equilibrium_sample_fractional_factor(is_boson):
+    """The same fractional-factor count math on the equilibrium sampler's two oversample stages."""
     torch.manual_seed(4)
     p = EquilibriumParticle(
         mass=0.5,
@@ -115,14 +114,9 @@ def test_equilibrium_sample_fractional_factor(is_boson):
     assert y.shape == (1, 17)
 
 
-# --- degenerate fermion (mu-m)/T -- quadrature escalation ------------------------------------
-
-
 def test_degenerate_fermion_escalates():
-    """Above (mu-m)/T = 6 the 16-node moment quadrature auto-escalates to 128 nodes, and the
-    escalated moments match an explicit 128-node reference. Pinned to laggauss: the escalation guard
-    exists for the Laguerre branch, where the Fermi surface sits off the exp(-zeta) node
-    support."""
+    """Past (mu-m)/T = 6 the moment quadrature escalates to 128 nodes and matches an explicit
+    reference, on the Laguerre branch the guard exists for."""
     mass, T, deg = 1.0, 1.0, 10.0
     mu = mass + deg * T
     _, m16 = _equi_moments(mass, T, mu, 16, "laggauss")  # 16 -> auto-escalates internally
@@ -154,3 +148,22 @@ def test_degenerate_learned_fermion_sample_runs_dry():
     assert float(p.norm.detach().min()) < 1.0 / (p.pauli_oversample * 200)
     with pytest.raises(DegenerateProposalError, match="acceptance probability is ~0"):
         p.sample(nsamples=4)
+
+
+def test_massless_boson_energy_density_is_the_analytic_constant():
+    """A massless boson with 2 dofs carries the analytic pi^2/15 T^4."""
+    ph = EquilibriumParticle(
+        mass=0.0, is_boson=True, temperature=1.0, dofs=2, mass0=1.0, n_dist=100
+    )
+    ph.prepare(torch.zeros(1, 0))
+    assert float(ph.get_energy_density()[0]) == pytest.approx(math.pi**2 / 15, rel=1e-5)
+
+
+def test_fermion_moments_match_an_independent_quadrature_reference():
+    """Equilibrium fermion moments at m = T = 1, mu = 0, plus the exact rho - 3P = 2 m^2 eta."""
+    _, (eta, n, rho, P) = _equi_moments(1.0, 1.0, 0.0, 128, quadrature="hermgauss", dofs=4)
+    assert float(n) == pytest.approx(0.3069937319, rel=1e-4)
+    assert float(rho) == pytest.approx(1.0628256989, rel=1e-4)
+    assert float(P) == pytest.approx(0.3176054867, rel=1e-4)
+    assert float(eta) == pytest.approx(0.0550046194, rel=1e-4)
+    assert float(rho - 3 * P) == pytest.approx(2 * float(eta), rel=1e-10)

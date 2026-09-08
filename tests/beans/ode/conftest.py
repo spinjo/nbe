@@ -22,10 +22,7 @@ def iterate(**fields):
 
 
 class ConstParticle(nn.Module):
-    """g_hat(condition, y) = theta, independent of y.
-
-    Not an AbstractParticle -- that would drag in the mixture/madspace machinery these tests exist
-    to avoid -- so it restates the plain-attribute surface the stepper reads."""
+    """g_hat(condition, y) = theta, restating the plain-attribute surface the stepper reads."""
 
     g_measure = "eta"
     g_power = 0
@@ -85,10 +82,7 @@ class ConstParticle(nn.Module):
 
 
 class BathDouble:
-    """Bath surface the stepper touches beyond get_collision_step_term.
-
-    `particles` is the bath's full species list, from which the stepper derives its un-marched
-    extras; subclasses that model a coupled bath override it."""
+    """The bath surface the stepper touches beyond get_collision_step_term."""
 
     particles = ()
     madnis = SimpleNamespace(enabled=False, training_step=lambda: {})
@@ -104,7 +98,7 @@ class BathDouble:
 
 
 class ConstBath(BathDouble):
-    """Constant collision step term. `const` is a scalar or a per-ip list/dict."""
+    """Constant collision step term, given as a scalar or a per-ip list/dict."""
 
     def __init__(self, const, std: float = 1.0):
         self.const = const
@@ -117,8 +111,7 @@ class ConstBath(BathDouble):
 
 
 class LinearBath(BathDouble):
-    """dg/dlogx = lambda*g, read at the live iterate so the implicit solve is the analytic
-    recurrence. Tiny std -> the inner solve is always tight."""
+    """dg/dlogx = lambda*g read at the live iterate, so the implicit solve is the recurrence."""
 
     def __init__(self, particles, lam, std: float = 1e-9):
         self.particles = list(particles) if isinstance(particles, (list, tuple)) else [particles]
@@ -133,8 +126,7 @@ class LinearBath(BathDouble):
 
 
 class SplitBath(BathDouble):
-    """Per-sample step term alternating +a/-a across the batch: a constant model cannot fit it, so
-    the reduced chi^2 plateaus above the floor and the Picard loop stalls."""
+    """Step term alternating +a/-a across the batch, which a constant model cannot fit."""
 
     def __init__(self, a: float = 1.0, std: float = 1e-2):
         self.a = float(a)
@@ -148,9 +140,7 @@ class SplitBath(BathDouble):
 
 
 class RelapseBath(BathDouble):
-    """A per-iteration constant step term (last value of seq held): with large |g| a jump between
-    iterations spikes the Fisher solve loss while the fit residual stays far below the noise
-    scale."""
+    """A per-iteration constant step term, the last value of seq held once it runs out."""
 
     def __init__(self, seq, std: float = 1e-3):
         self.seq = [float(s) for s in seq]
@@ -164,7 +154,11 @@ class RelapseBath(BathDouble):
         return Step(step_term=c * o, std=self._std * o, c_over_h=c * o)
 
 
+PIN_KNOBS = dict(number=True, energy=True, iters=6, tol=1e-8, cfl=1.0, rcond=1e-6)
+
+
 def make_stepper(particles, bath, scheme=None, solver=None, **over):
+    """An ODEStepper over the given particles and bath, with the shipped solver conditioning."""
     particles = list(particles) if isinstance(particles, (list, tuple)) else [particles]
     opt = NaturalGradientOptimizer(
         particles,
@@ -175,12 +169,12 @@ def make_stepper(particles, bath, scheme=None, solver=None, **over):
     kw = dict(condition0=torch.zeros(1, 0), batchsize=8, nsamples=4)
     kw.update(over)
     kw["picard"] = PicardConfig(**{"max_iters": 50, **kw.pop("picard", {})})
+    kw["pins"] = {**PIN_KNOBS, **kw.pop("pins", {})}
     return ODEStepper(particles, bath, opt, scheme or ImplicitEuler(), **kw)
 
 
 def eta_particle(seed=0, Ns=64, is_boson=True, mass=2.0):
-    """A prepared massive LearnedParticle with the eta/scale channel live (supports_pins=True), at
-    the default g_measure="number" so the outer draw density is the `q` the pin tests reference."""
+    """A prepared massive LearnedParticle with the eta/scale channel live and pins supported."""
     torch.manual_seed(seed)
     p = direct_particle(mass=mass, is_boson=is_boson, n_dist=5)
     condition_s = torch.zeros(Ns, 0)
@@ -199,8 +193,7 @@ def sharpen_rate(p, b):
 
 
 def run_pin_solve(s, condition_s, ys, targets):
-    """The production sequence minus the shape step: build the batch (which carries each species'
-    PinChannel), let the optimizer factorize and bind it, then run the pin solve."""
+    """The production sequence minus the shape step: build the batch, bind it, run the pin solve."""
     ws, qs, gs = [], [], []
     for j, p in enumerate(s.particles):
         w_j, g_j, q_j = s._gn_inputs(p, condition_s, ys[j])
@@ -214,6 +207,7 @@ def run_pin_solve(s, condition_s, ys, targets):
 
 
 def moments(p, condition_s, y, q, E):
+    """The importance-sampled number, mean energy and fitted g at the particle's current theta."""
     g = p.fit_quantity(condition_s, y).reshape(-1).detach()
     n = float((g / q).sum())
     return n, float((E * g / q).sum()) / n, g
