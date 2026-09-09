@@ -36,7 +36,7 @@ class Phi4NExperiment(MarchingExperiment):
         self.bath = self._make_bath(self.particles)
         self._init_march()
 
-    def _relic_meters(self, state):
+    def _step_line_extra(self, state, held):
         """Per-species n/n0 and n/n_eq in place of the summed relic, plus their log-line parts."""
         cons = [n / n0 for n, n0 in zip(state["n_species"], self.n_start_species, strict=True)]
         ratios = [

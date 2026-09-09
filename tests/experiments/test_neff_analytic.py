@@ -66,14 +66,16 @@ def test_entropy_reference_tracks_the_bsm_eos():
     assert a_sm != T_EM_ASYMPTOTE
     # A' is still semi-relativistic at x0, so the fully relativistic (21/4)^(1/3) is an upper bound
     assert a_sm < a_bsm < (21.0 / 4.0) ** (1.0 / 3.0)
+    # by logx = 4 the root-find has converged onto that asymptote from below
     T_end = em_temperature_entropy(
-        12.0, logx0=-4.6, me=ME, mass0=ME, dofs_g=2, T0=1.0, electron=electron, bsm=bsm
+        4.0, logx0=-4.6, me=ME, mass0=ME, dofs_g=2, T0=1.0, electron=electron, bsm=bsm
     )
-    assert T_end == pytest.approx(a_bsm, rel=1e-12)
+    assert T_end < a_bsm
+    assert T_end == pytest.approx(a_bsm, rel=1e-10)
 
 
-def test_entropy_bracket_widens_above_the_sm_window():
-    """Extra light bosonic dofs push the root above 1.5 T0, which the bracket has to follow."""
+def test_entropy_reference_with_light_bsm_dofs():
+    """Bosonic dofs that never decouple push T_EM far above the SM window, to (21/4)^(1/3)."""
     light = [
         {"dofs": 2, "mass": 1e-3, "is_boson": True},
         {"dofs": 3, "mass": 2e-3, "is_boson": True},
@@ -82,5 +84,4 @@ def test_entropy_bracket_widens_above_the_sm_window():
     T_end = em_temperature_entropy(
         20.0, logx0=-4.6, me=ME, mass0=ME, dofs_g=2, T0=1.0, electron=_ref_electron(), bsm=bsm
     )
-    assert T_end > 1.5
     assert T_end == pytest.approx((21.0 / 4.0) ** (1.0 / 3.0), rel=2e-4)

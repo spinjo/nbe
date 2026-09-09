@@ -3,8 +3,8 @@
 import torch
 
 from beans.particle import EquilibriumParticle, LearnedParticle
-from experiments.neff.atao import N_FLAVOURS
 from experiments.neff.bath import NeffATAO
+from experiments.neff.mixing import N_FLAVOURS
 from tests.experiments.conftest import ME, em_particle
 
 T, NDIST, NS = 1.0, 6, 4

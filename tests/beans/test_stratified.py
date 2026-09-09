@@ -10,8 +10,8 @@ import torch
 from beans.particle import EquilibriumParticle, LearnedParticle
 from beans.stratified import (
     DEFAULT_TOL,
-    _gl16_panel_integrate,
     _mixture_log_pdf,
+    _panel_integrate,
     _sample_weighted,
     _twostage_init,
     _weighted_cdf_table,
@@ -159,8 +159,8 @@ def test_mixture_icdf_extreme_params_and_tails():
 
 
 def test_twostage_init_converges_within_default_budget():
-    """_twostage_init: the raw within-component WH point is a good enough start that the default
-    iteration cap converges to tight tol without tripping the bias-guarantee warning."""
+    """The raw within-component Wilson-Hilferty point mixture_icdf starts from is good enough that
+    the default iteration cap converges to tight tol without tripping the bias-guarantee warning."""
     torch.manual_seed(22)
     B, n = 32, 6
     lw = torch.log_softmax(torch.randn(B, n), -1)
@@ -171,7 +171,7 @@ def test_twostage_init_converges_within_default_budget():
     assert torch.isfinite(z0).all() and (z0 > 0).all()
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
-        z = mixture_icdf(lw, c, r, u, init=z0, tol=1e-9)
+        z = mixture_icdf(lw, c, r, u, tol=1e-9)
     torch.testing.assert_close(mixture_cdf(lw, c, r, z), u, rtol=0, atol=1e-9)
 
 
@@ -294,7 +294,7 @@ def test_weighted_law_pointwise_density(name, factory, z_of):
     p = factory()
     assert p.stratified_law().weight_fn is not None, f"{name} expected a weighted law"
     law = p.stratified_law()
-    n_rows = law.n_rows or law.log_weights.shape[0]
+    n_rows = law.n_rows
     y = torch.linspace(0.05, 6.0, 150).unsqueeze(0).expand(n_rows, -1).clone()
     z = z_of(p, y)
     dz_dy = _dz_dy(z_of, p, y)
@@ -316,7 +316,7 @@ def test_weighted_law_normalization_matches_particle(name, factory, z_of):
     p = factory()
     law = p.stratified_law()
     z_pts, F_tab, Z_tab = _weighted_cdf_table(law, N_tab=256)
-    n_rows = law.n_rows or law.log_weights.shape[0]
+    n_rows = law.n_rows
     y = torch.linspace(0.05, 6.0, 5).unsqueeze(0).expand(n_rows, -1).clone()
     z = z_of(p, y)
     dz_dy = _dz_dy(z_of, p, y)
@@ -454,7 +454,7 @@ def test_equi_massless_boson_stratum_recovery():
     torch.manual_seed(11)
     y = sample_stratified(p, 1, tol=1e-9)
     z = _z_of_equi(p, y).reshape(-1)
-    n_rows = law.n_rows or law.log_weights.shape[0]
+    n_rows = law.n_rows
     lw, conc, rate = (
         law.log_weights.expand(n_rows, -1),
         law.conc.expand(n_rows, -1),
@@ -524,11 +524,11 @@ def test_weighted_newton_iteration_budget_at_production_shape():
 
     calls = {"n": 0}
 
-    def counting(zl, zh, fn):
+    def counting(law_, zl, zh):
         calls["n"] += 1
-        return _gl16_panel_integrate(zl, zh, fn)
+        return _panel_integrate(law_, zl, zh)
 
-    with patch("beans.stratified._gl16_panel_integrate", counting):
+    with patch("beans.stratified._panel_integrate", counting):
         _sample_weighted(law, u, N_tab=64, tol=DEFAULT_TOL)
     assert calls["n"] - 1 <= 15, calls["n"] - 1  # -1 for the one-time tabulation call
 

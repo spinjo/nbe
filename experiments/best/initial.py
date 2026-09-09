@@ -16,14 +16,6 @@ def sigmoid_target(particle):
     return lambda y: particle.g_weight(y) * f0(y)
 
 
-def _shift_eta_scale(particle, delta: float):
-    # a uniform logit shift is softmax-invariant: scaling eta by exp(delta) lands wholly in corr
-    buffer = getattr(particle.net, "generator_params", None)
-    if buffer is None:
-        buffer = particle.net.output_layer.bias
-    buffer.copy_(particle.generator.mixture.shift_log_norm(buffer, delta))
-
-
 @torch.no_grad()
 def warm_start_eta(particle, condition0):
     """Rescale eta onto the sigmoid IC: a* = int g dy / int g^2/t dy, the exact single-scalar
@@ -35,4 +27,8 @@ def warm_start_eta(particle, condition0):
     g = particle.live_g(y)
     num, den = float(torch.trapezoid(g, y)), float(torch.trapezoid(g * g / t, y))
     if num > 0.0 and den > 0.0:
-        _shift_eta_scale(particle, math.log(num / den))
+        # a uniform logit shift is softmax-invariant: scaling eta by exp(delta) lands wholly in corr
+        head = getattr(particle.net, "generator_params", None)
+        if head is None:
+            head = particle.net.output_layer.bias
+        head.copy_(particle.generator.mixture.shift_log_norm(head, math.log(num / den)))

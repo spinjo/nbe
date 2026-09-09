@@ -18,6 +18,12 @@ def _random_state(batch=7, seed=0):
     return F
 
 
+def _collision(*kernels_and_state):
+    """Re/Im of the collision integrand: the gain/loss split differenced (eqs. 116/117)."""
+    re_g, im_g, re_l, im_l = mx.collision_gain_loss(*kernels_and_state)
+    return re_g - re_l, None if im_g is None else im_g - im_l
+
+
 def _split(F):
     F = F if F.is_complex() else F.to(torch.complex128)
     return F.real.clone(), F.imag.clone()
@@ -96,7 +102,7 @@ def test_collision_split_matches_the_complex_assembly_and_is_hermitian():
     F1, F2, F3, F4 = (_random_state(B, seed=s) for s in (12, 13, 14, 15))
     pref = torch.rand(B, dtype=torch.float64) + 0.5
     re_g, im_g, re_l, im_l = mx.kernels_nu_self(*_split(F2), *_split(F3), *_split(F4), pref)
-    re, im = mx.collision_re_im(re_g, im_g, re_l, im_l, *_split(F1))
+    re, im = _collision(re_g, im_g, re_l, im_l, *_split(F1))
     k_g, k_l = oracle.kernels_nu_self_complex(F2, F3, F4, pref)
     ref = oracle.collision_complex(k_g, k_l, F1)
     scale = ref.abs().max()
@@ -132,7 +138,7 @@ def test_detailed_balance_kills_every_kernel_at_a_common_temperature(process):
         ks = mx.kernels_nu_self(*_split(F[1]), *_split(F[2]), *_split(F[3]), pref)
     else:
         ks = mx.kernels_nu_pair(*_split(F[1]), *_split(F[2]), *_split(F[3]), pref)
-    re, im = mx.collision_re_im(*ks, *_split(F[0]))
+    re, im = _collision(*ks, *_split(F[0]))
     # the cancellation is between the gain and loss kernels, so measure it against their scale
     scale = max(float(k.abs().max()) for k in ks)
     assert float(re.abs().max()) < 1e-14 * scale
@@ -174,8 +180,8 @@ def test_none_imaginary_part_matches_an_explicit_zero(process):
     for got, ref in zip(fast[::2], want[::2], strict=True):
         assert torch.allclose(got, ref, rtol=0, atol=1e-15 * float(ref.abs().max()))
 
-    re, im = mx.collision_re_im(*fast, F[0], None)
-    re_ref, _ = mx.collision_re_im(*want, F[0], zero[0])
+    re, im = _collision(*fast, F[0], None)
+    re_ref, _ = _collision(*want, F[0], zero[0])
     assert im is None
     assert torch.allclose(re, re_ref, rtol=0, atol=1e-15 * float(re_ref.abs().max()))
 

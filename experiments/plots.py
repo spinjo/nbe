@@ -3,7 +3,21 @@
 import numpy as np
 
 from beans.telemetry_plots import plot_stepping
-from experiments.march import stepping_refs
+
+
+def _stepping_refs(cfg):
+    """Guide-line reference values for stepping.pdf (dt floor/ceiling, pi tol, cfl guard) pulled
+    from cfg -- telemetry itself never reads cfg."""
+    ev = cfg.evolution
+    # "all" moves number between species, so a per-species unit line would assert a law it lacks
+    procs = cfg.model.processes if "processes" in cfg.model else None
+    return {
+        "dlogx_min": ev.dlogx_min,
+        "dlogx_max": ev.dlogx_max,
+        "pi_tol": float(ev.pi.tol) if ev.step_control == "pi" else None,
+        "cfl_guard": ev.cfl_guard,
+        "n_species_unit": None if procs == "all" else 1.0,
+    }
 
 
 def save_page(fig, file):
@@ -39,7 +53,7 @@ def plot_common(cfg, plot_path, plot_dict, *, metric_label="Pretrain loss", extr
     tel = plot_dict["telemetry"]
     tel.save_npz(f"{plot_path}/telemetry.npz")
     with PdfPages(f"{plot_path}/stepping.pdf") as file:
-        plot_stepping(tel, file, stepping_refs(cfg))
+        plot_stepping(tel, file, _stepping_refs(cfg))
         if extra_pages is not None:
             extra_pages(file, plot_dict)
 

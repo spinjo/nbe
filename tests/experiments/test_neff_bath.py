@@ -279,7 +279,7 @@ def test_em_step_term_coupling_subtracts_the_quadrature_flux():
     term = bath.get_collision_step_term(em.sample(Ns)[0], nsamples=Ns, ip=bath.em_ip)
     assert float(term.step_term.reshape(-1)[0]) == pytest.approx(src - 0.05, rel=1e-10)
     assert float(term.std.abs().max()) == 0.0
-    ch = bath.em_source_channels()
+    ch = bath.em_last
     assert ch["coupling_source"] == pytest.approx(0.05, rel=1e-12)
 
 
@@ -295,7 +295,7 @@ def test_the_em_sink_resolves_every_control_point_of_the_flux():
     bath.set_coupling_source({1: q})
     term = bath.get_collision_step_term(em.sample(1)[0].reshape(-1), nsamples=Ns, ip=bath.em_ip)
     assert torch.allclose(term.step_term.reshape(-1), src - q, rtol=1e-10)
-    assert bath.em_source_channels()["coupling_source"] == pytest.approx(float(q.mean()), rel=1e-12)
+    assert bath.em_last["coupling_source"] == pytest.approx(float(q.mean()), rel=1e-12)
 
 
 def test_processes_mode_ladder():

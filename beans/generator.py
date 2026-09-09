@@ -15,6 +15,11 @@ def gamma_log_prob(z: torch.Tensor, conc: torch.Tensor, rate: torch.Tensor):
     return conc * rate.log() - torch.lgamma(conc) + (conc - 1) * z.log() - rate * z
 
 
+def pad_like(t, ref):
+    # (R,) -> (R, 1, ..., 1) to broadcast against ref's trailing axes
+    return t.reshape(t.shape[0], *([1] * (ref.ndim - 1)))
+
+
 def align_row_params(log_weights, conc, rate, ref):
     """Pad (..., n_dist) params with singletons for ref's trailing axes beyond the param batch, so
     the row axis lines up under ref.unsqueeze(-1) instead of colliding with a sample axis."""

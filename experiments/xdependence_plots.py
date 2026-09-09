@@ -1,9 +1,5 @@
 """Shared xdependence.pdf builder: one feature-vs-clock page per feature, a mean line per species
-with a deferred +/- std band, and optional hline and overlay references.
-
-Feature dicts have the eval_utils.record_feature shape, {name: {"mean": [...], "std": [...]?}};
-a per-process feature "coll_over_h[2<->3]" inherits its base feature's label and sorts right
-after it."""
+with a deferred +/- std band, and optional hline and overlay references."""
 
 import numpy as np
 
@@ -38,7 +34,6 @@ _LOGY_FEATURES = {
     "pressure_density",
     "hubble",
 }
-_HLINE_FEATURES = {"n_over_n_eq": 1.0, "n_over_n_start": 1.0, "e_over_e_start": 1.0}
 
 
 def _base_name(name):
@@ -70,7 +65,7 @@ def plot_xdependence(
     series,
     *,
     clock_label,
-    log_clock=True,
+    log_clock,
     feature_order=None,
     labels=None,
     hlines=None,
@@ -78,18 +73,16 @@ def plot_xdependence(
 ):
     """Write xdependence.pdf under `plot_path`, one page per feature.
 
-    x: the shared clock values. series: list of per-species feature dicts (single species ->
-    [feats]). overlays: {feature: [(y_values, style_dict, label)]} extra same-x reference lines,
-    drawn after the data and excluded from the autoscale like the std bands."""
+    x: the shared clock values; series: per-species feature dicts; overlays: {feature: (y_values,
+    style, label)} a same-x reference line, excluded from the autoscale like the std bands."""
     import matplotlib.pyplot as plt
     from matplotlib.backends.backend_pdf import PdfPages
 
     if not x or not any(series):
         return
     labels = {**_FEATURE_LABELS, **(labels or {})}
-    hlines = {**_HLINE_FEATURES, **(hlines or {})}
     order = _expand_order(feature_order or list(_FEATURE_LABELS), series)
-    multi = sum(1 for feats in series if feats) > 1
+    multi = len(series) > 1
     xa = np.asarray(x)
     with PdfPages(f"{plot_path}/xdependence.pdf") as file:
         for name in order:
@@ -106,7 +99,7 @@ def plot_xdependence(
                 feat = feats.get(name)
                 if not feat:
                     continue
-                color = f"C{ip}" if multi else "C0"
+                color = f"C{ip}"
                 mean = np.asarray(feat["mean"], dtype=float)
                 ax.plot(xa, mean, "-", color=color, label=rf"$p_{ip}$" if multi else None)
                 std = feat.get("std")
@@ -119,14 +112,16 @@ def plot_xdependence(
             ylim = ax.get_ylim()  # lock the autoscale to the mean lines, not the bands or overlays
             for lower, upper, color in bands:
                 ax.fill_between(xa, lower, upper, color=color, alpha=0.2, lw=0)
-            for y_vals, style, olabel in (overlays or {}).get(name, []):
-                ax.plot(xa, y_vals, label=olabel, **style)
+            overlay = (overlays or {}).get(name)
+            if overlay:
+                y_vals, style, overlay_label = overlay
+                ax.plot(xa, y_vals, label=overlay_label, **style)
             ax.set_ylim(ylim)
-            hline = hlines.get(_base_name(name))
+            hline = (hlines or {}).get(_base_name(name))
             if hline is not None:
                 ax.axhline(hline, color="k", ls="--", lw=0.5)
             ax.set_xlabel(clock_label)
             ax.set_ylabel(_feature_label(name, labels))
-            if multi or (overlays or {}).get(name):
+            if multi or overlay:
                 ax.legend(frameon=False, fontsize=7)
             save_page(fig, file)

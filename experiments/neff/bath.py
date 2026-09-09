@@ -15,11 +15,6 @@ from experiments.neff import atao
 from experiments.neff import mixing as mx
 
 
-def _mean(v):
-    """Scalar view of a float, or of a per-control-point tensor under a conditional march."""
-    return float(v.mean()) if torch.is_tensor(v) else float(v)
-
-
 class NeffBathBase(Bath):
     """Shared Neff machinery: the weak-coupling constants, the EM energy-balance source (eq. 243)
     and the neutrino -> EM energy-flux cache. Subclasses build the collision operator itself."""
@@ -37,14 +32,13 @@ class NeffBathBase(Bath):
     ):
         super().__init__(*args, **kwargs)
         self.me = me
-        # (gV, gA) are the electron's effective low-energy NC couplings, gL = (gV+gA)/2 = -0.273,
-        # gR = (gV-gA)/2 = 0.233 (Bennett 2012.02726 Table 1, radiatively corrected). Do not replace
-        # them by the tree-level -1/2 + sin2w / sin2w, which overstates the nu_e-e rate.
+        # effective low-energy NC couplings (Bennett 2012.02726 Table 1, radiatively corrected);
+        # the tree-level -1/2 + sin2w / sin2w overstates the nu_e-e rate
         self.couplings = {"me": me, "GF": GF, "gV": gV, "gA": gA}
         self.em_coupling = bool(em_coupling)  # nu->EM energy flux Q in the T_EM source
         self.em_marched = bool(em_marched)  # step the EM species by the energy-balance source
         self.em_ip = 0  # the electron / EM species' bath index
-        self.em_last = None  # last _em_step_term's source channels; see em_source_channels()
+        self.em_last = None  # last _em_step_term's source channels, on a committed step only
         # each neutrino's per-control-point drho_nu/dlogx, handed over once per Picard iterate
         self._nu_flux = {}
         self.electron = self.particles[0]  # electron is always bath particle 0
@@ -53,13 +47,9 @@ class NeffBathBase(Bath):
         self.process_list_by_particle = {i: [] for i in range(len(self.particles))}
         self.nu_ips = []  # bath indices of the neutrino species, the keys of _nu_flux
 
-    # --- EM sector source = eq. 243 energy balance ---------------------------------------------------
-    # d(rho_EM)/dlogx = (rho_e - 3 P_e) - Q, rho_EM = rho_e + rho_gamma, rho_e - 3 P_e = 2 m_e(x)^2 eta_e
-    # (exact); Q = sum_j drho_nu_j/dlogx, zero unless em_coupling.
     def em_moments(self, T, m):
-        # (rho_e, P_e, rho_gamma) as floats at scalar comoving T and electron mass m, for the
-        # closure telemetry. Ideal part only: _get_equi_moments excludes the finite-T QED EoS
-        # correction the marched electron carries at qed_order > 0.
+        """Ideal (rho_e, P_e, rho_gamma) at scalar comoving T and electron mass m, for the closure
+        telemetry; the finite-T QED EoS correction is excluded."""
         gp = next(self.electron.net.parameters())
         Tt = torch.tensor([[T]], device=gp.device, dtype=gp.dtype)
         mt = torch.tensor([[m]], device=gp.device, dtype=gp.dtype)
@@ -67,8 +57,7 @@ class NeffBathBase(Bath):
         _, _, rho_e, P_e = self.electron._get_equi_moments(
             temperature=Tt, chemical_potential=zero, mass=mt
         )
-        # massless boson: dofs * pi^2/30 * T^4, read off the photon so a non-standard photon_dofs
-        # (a massless BSM species folded in) carries through; 0 without a photon in the budget
+        # read off the photon so a non-standard photon_dofs (folded-in BSM dofs) carries through
         dofs_g = float(self.photon.dofs) if self.photon is not None else 0.0
         return float(rho_e), float(P_e), dofs_g * math.pi**2 / 30 * T**4
 
@@ -78,14 +67,12 @@ class NeffBathBase(Bath):
 
     @torch.no_grad()
     def set_coupling_source(self, sources):
-        # drho_nu_j/dlogx per control point, from the stepper's exact quadrature of the committed
-        # fit change: no MC ratio, so every row keeps its own m_phi and r for the sink to resolve
+        # drho_nu_j/dlogx per control point, exact quadrature of the committed fit change
         self._nu_flux = {ip: q.detach().reshape(-1) for ip, q in sources.items()}
 
     @contextlib.contextmanager
     def diagnostic_eval(self):
-        # the EM source channels are per-Picard-iterate solve state; a telemetry redraw must leave
-        # them alone
+        # em_last is per-Picard-iterate solve state; a telemetry redraw must leave it alone
         saved = self.em_last
         try:
             yield
@@ -101,11 +88,9 @@ class NeffBathBase(Bath):
         )
 
     def _em_step_term(self, y1):
-        # source = (rho_e - 3 P_e) - Q, one value per outer slot and noise-free on both parts:
-        # exact quadrature of the electron moments and of the neutrinos' committed fit change.
-        # Kept per row rather than row-averaged -- under a conditional march each control point
-        # carries its own T_EM, and a mean-then-broadcast source is a Jensen error quadratic in
-        # the prior width.
+        # the eq. 243 source (rho_e - 3 P_e) - Q, Q = sum_j drho_nu_j/dlogx, per outer slot and
+        # noise-free on both parts. Kept per row rather than row-averaged: a broadcast mean is a
+        # Jensen error quadratic in the prior width.
         e = self.electron
         src = (e.get_energy_density() - 3.0 * e.get_pressure_density()).detach().reshape(-1)
         Q = 0.0
@@ -113,18 +98,12 @@ class NeffBathBase(Bath):
             Q = Q + q
         ones = torch.ones_like(y1.reshape(-1))
         step_t = (src if src.shape[0] > 1 else src[0]) * ones - Q * ones
-        # the closure telemetry is one scalar per step, so a per-row channel enters it as its prior
-        # average; the books are linear, so a leak antisymmetric across control points cancels there
+        # the closure books are one scalar per step, so a per-row channel enters as its average
         self.em_last = {
             "src_new": float(src.mean()),
-            "coupling_source": _mean(Q),
+            "coupling_source": float(Q.mean()) if torch.is_tensor(Q) else float(Q),
         }
         return CollisionStepTerm(step_term=step_t, std=torch.zeros_like(ones), c_over_h=step_t)
-
-    def em_source_channels(self):
-        """The last _em_step_term's source channels, or None before the EM species has been stepped.
-        Valid on a committed step only: on a held slot it is the rejected attempt's state."""
-        return self.em_last
 
 
 class NeffNoMixing(NeffBathBase):
@@ -132,62 +111,45 @@ class NeffNoMixing(NeffBathBase):
         super().__init__(*args, **kwargs)
         assert processes in ("none", "self", "all"), f"processes={processes} not supported"
         if processes != "none":  # "none" is the EM-only bath: the base's empty lists stand
-            # Two flavour species (PDF Table 1/B.8-B.11): nu_e (idx 1, CC+NC), nu_x=mu+tau (idx 2, NC
-            # only); bath layout [e=0, nu_e=1, nu_x=2, photon=3]. Cross-flavour nu_e<->nu_x scattering
-            # (B.10/B.11) transfers energy between species; a collision term only evolves its first
-            # incoming leg, so it needs a mirrored (1,2)/(2,1) pair.
+            # bath layout [e=0, nu_e=1, nu_x=mu+tau=2, photon=3] (PDF Table 1 / B.8-B.11). A
+            # collision term evolves only its first incoming leg, so the cross-flavour channels
+            # need the mirrored (1,2)/(2,1) pair to transfer energy both ways.
             kw = {"particles": self.particles, **self.couplings}
-            # Convention: get_amplitude returns |M|^2 summed over every partner/final mode the merged
-            # species bundles (e = {e^-, e^+}; nu_e = {nu_e, nubar_e}; nu_x = {nu_mu, nu_tau + bars}).
-            # The framework applies no symmetry factors (ordered final legs), so the identical-pair
-            # 1/2 rides inside the amplitude and multiplicity stays 1 -- NeffATAO carries that 1/2
-            # the other way, in ATAONuSelf's multiplicity, since its kernels are unsummed.
-            # nu-nu sector (density-matrix eqs. 206-208 / 225-226, diagonal limit): every channel is
-            # 8 G_F^2 (a_s s^2 + a_u u^2), with per-mode weights nu nu -> nu nu = 2 same flavour
-            # (= 1/2 |M|^2, identical final pair) / 1 distinct, nu nubar -> nu nubar = 4 same (incl.
-            # s/t interference) / 1 distinct, and 1 per final flavour for the flavour-changing
-            # annihilation. Summed over each species' bundle:
-            #   self (nf flavours):  a_s = 2+(nf-1), a_u = 4+(nf-1)+(nf-1)  ->  (2,4) nu_e, (3,6) nu_x
-            #   cross scattering:    (w, w),  w = partner flavours seen (nu_e: {mu,tau}=2; nu_x: {e}=1)
-            #   fc-annihilation:     (0, w),  w = final flavours (nu_e -> {mu,tau}: 2; nu_x -> {e}: 1)
-            nue_self = NeutrinoSelfInteraction(idxs_in=(1, 1), idxs_out=(1, 1), n_flavours=1, **kw)
-            nux_self = NeutrinoSelfInteraction(idxs_in=(2, 2), idxs_out=(2, 2), n_flavours=2, **kw)
-            nue_cross = NeutrinoCrossScattering(
-                idxs_in=(1, 2), idxs_out=(1, 2), flavour_weight=2.0, **kw
-            )
-            nux_cross = NeutrinoCrossScattering(
-                idxs_in=(2, 1), idxs_out=(2, 1), flavour_weight=1.0, **kw
-            )
-            nue_fcann = NeutrinoFlavourAnnihilation(
-                idxs_in=(1, 1), idxs_out=(2, 2), flavour_weight=2.0, **kw
-            )
-            nux_fcann = NeutrinoFlavourAnnihilation(
-                idxs_in=(2, 2), idxs_out=(1, 1), flavour_weight=1.0, **kw
-            )
-            # "self" = the nu-nu sector alone; "all" adds nu-e scattering and annihilation
-            procs_e = [nue_self, nue_cross, nue_fcann]
-            procs_x = [nux_self, nux_cross, nux_fcann]
-            if processes == "all":
-                gV, gA = self.couplings["gV"], self.couplings["gA"]
-                ge2 = gV**2 + gA**2  # g_{e,2}
-                C_e = ge2 + 2.0 * (1.0 + gV + gA)  # C_alpha with delta_{alpha,e}=1  (nu_e)
-                C_x = ge2  # C_alpha with delta=0  (nu_mu, nu_tau)
-                procs_e += [
-                    NeutrinoElectronScattering(
-                        idxs_in=(1, 0), idxs_out=(1, 0), C_alpha=C_e, delta=1.0, **kw
+            # get_amplitude is summed over every partner and final mode the merged species bundles
+            # (e = {e^-, e^+}, nu_e = {nu_e, nubar_e}, nu_x = {nu_mu, nu_tau} + bars), so the
+            # identical-pair 1/2 rides inside the amplitude and multiplicity stays 1 -- the
+            # opposite of NeffATAO, whose unsummed kernels carry it in ATAONuSelf's multiplicity.
+            gV, gA = self.couplings["gV"], self.couplings["gA"]
+            ge2 = gV**2 + gA**2  # g_{e,2}
+            for nu, other, n_flavours, w, delta in ((1, 2, 1, 2.0, 1.0), (2, 1, 2, 1.0, 0.0)):
+                procs = [
+                    NeutrinoSelfInteraction(
+                        idxs_in=(nu, nu), idxs_out=(nu, nu), n_flavours=n_flavours, **kw
                     ),
-                    NeutrinoElectronAnnihilation(idxs_in=(1, 1), idxs_out=(0, 0), delta=1.0, **kw),
-                ]
-                procs_x += [
-                    NeutrinoElectronScattering(
-                        idxs_in=(2, 0), idxs_out=(2, 0), C_alpha=C_x, delta=0.0, **kw
+                    NeutrinoCrossScattering(
+                        idxs_in=(nu, other), idxs_out=(nu, other), flavour_weight=w, **kw
                     ),
-                    NeutrinoElectronAnnihilation(idxs_in=(2, 2), idxs_out=(0, 0), delta=0.0, **kw),
+                    NeutrinoFlavourAnnihilation(
+                        idxs_in=(nu, nu), idxs_out=(other, other), flavour_weight=w, **kw
+                    ),
                 ]
-            self.process_list = procs_e + procs_x
-            self.process_list_by_particle.update({1: procs_e, 2: procs_x})
+                if processes == "all":  # "self" is the nu-nu sector alone
+                    procs += [
+                        NeutrinoElectronScattering(
+                            idxs_in=(nu, 0),
+                            idxs_out=(nu, 0),
+                            C_alpha=ge2 + 2.0 * delta * (1.0 + gV + gA),
+                            delta=delta,
+                            **kw,
+                        ),
+                        NeutrinoElectronAnnihilation(
+                            idxs_in=(nu, nu), idxs_out=(0, 0), delta=delta, **kw
+                        ),
+                    ]
+                self.process_list += procs
+                self.process_list_by_particle[nu] = procs
 
-        # neutrino species = bath indices with a nonempty process list (the EM sink sums their fluxes)
+        # neutrino species = bath indices with a nonempty process list (the EM sink sums them)
         self.nu_ips = [i for i, v in self.process_list_by_particle.items() if v]
         LOGGER.info(f"Initialized {len(self.process_list)} processes: {self.process_list}")
 
@@ -197,26 +159,23 @@ class NeffCollisionTerm(CollisionTerm):
         super().__init__(*args, **kwargs)
         self.me = me
         self.GF = GF
-        # electron weak couplings to the Z (PDF B.8/B.9); flavour-independent, effective values
+        # electron couplings to the Z (PDF B.8/B.9), flavour-independent
         self.ge1 = gV + gA  # g_{e,1}
         self.gt1 = gV - gA  # \tilde g_{e,1}
 
     def _comoving_couplings(self):
-        # the collision integral runs in comoving momenta (y = a*p_phys, a = x/mass0), so every
-        # dimensionful coupling must be comoving too -- GF_com = GF (mass0/x)^2, me_com = x*me/mass0
-        # -- else |M|^2 picks up a spurious power of a
+        # the integral runs in comoving momenta y = a p_phys, so the dimensionful couplings must be
+        # comoving too or |M|^2 picks up a spurious power of a
         e = self.particles[0]  # the bath puts the electron first (NeffBathBase.electron)
         a = math.exp(e.logx) / e.mass0
         return self.GF**2 / a**4, (a * self.me) ** 2  # (GF_com^2, me_com^2)
 
 
 class NeutrinoElectronScattering(NeffCollisionTerm):
-    # nu_alpha e^- -> nu_alpha e^- and nu_alpha e^+ -> nu_alpha e^+ (the electron species bundles
-    # e^-, e^+ into one f). Legs: p1=nu_in, p2=e_in, p3=nu_out, p4=e_out (nu massless, e mass m_e).
-    # Per target: |M|^2 = 8 G_F^2 [gL^2 (s-m^2)^2 + gR^2 (u-m^2)^2 + 2 gL gR m^2 t] with
-    # gL = g_{e,1}+2 delta_{a,e}, gR = gt_{e,1}; the e^+ amplitude is the L<->R swap. The target sum
-    # symmetrizes gL^2, gR^2 -> (gL^2+gR^2)/2 = C_alpha = g_{e,2} + 2 delta_{a,e}(1+g_{e,1}) on both
-    # square terms; the m^2 t cross term is swap-invariant.
+    """nu_alpha e^-/e^+ -> nu_alpha e^-/e^+ (PDF B.9); legs p1=nu_in, p2=e_in, p3=nu_out, p4=e_out.
+    Summing the two targets (the electron species bundles both) symmetrizes gL^2, gR^2 into
+    C_alpha = g_{e,2} + 2 delta_{a,e} (1 + g_{e,1}); the m^2 t cross term is swap-invariant."""
+
     def __init__(self, *, C_alpha, delta, **kwargs):
         super().__init__(**kwargs)
         self.C = C_alpha
@@ -237,9 +196,9 @@ class NeutrinoElectronScattering(NeffCollisionTerm):
 
 
 class NeutrinoElectronAnnihilation(NeffCollisionTerm):
-    # nu nu <-> e^+ e^-  (PDF B.8). Legs as coded: p1,p2=nu (massless), p3,p4=e (mass m_e). CC-split
-    # like B.9: c_L = g_{e,1} + 2 delta so nu_e (delta=1) is CC-enhanced, nu_x (delta=0) NC-only;
-    # c_R = gt_{e,1} = gV - gA is delta-invariant.
+    """nu nubar <-> e^+ e^- (PDF B.8), the s/u crossing of the scattering form; legs p1,p2=nu,
+    p3,p4=e. c_L = g_{e,1} + 2 delta CC-enhances nu_e; c_R = gt_{e,1} is delta-invariant."""
+
     def __init__(self, *, delta, **kwargs):
         super().__init__(**kwargs)
         self.delta = delta
@@ -255,7 +214,6 @@ class NeutrinoElectronAnnihilation(NeffCollisionTerm):
         u = 2.0 * me2 - s - t  # on-shell s+t+u = 2 me^2
         cL = self.ge1 + 2.0 * self.delta
         cR = self.gt1
-        # crossed B.9 master: the s/u swap of the scattering form
         amplitude = (
             8.0 * gf2 * (cL**2 * (u - me2) ** 2 + cR**2 * (t - me2) ** 2 + 2.0 * me2 * cL * cR * s)
         )
@@ -263,9 +221,9 @@ class NeutrinoElectronAnnihilation(NeffCollisionTerm):
 
 
 class NuNuInteraction(NeffCollisionTerm):
-    # Common nu-nu sector kinematics (all legs massless): weight = 8 G_F^2 (a_s s^2 + a_u u^2) with
-    # s = (p1+p2)^2, u = (p1-p4)^2 = -(s+t). Subclasses set the mode-summed (a_s, a_u); see the
-    # weight table at the wiring site (NeffNoMixing.__init__).
+    """Common nu-nu kinematics, all legs massless: 8 G_F^2 (a_s s^2 + a_u u^2) with u = -(s+t).
+    Subclasses set (a_s, a_u), summed over the modes their merged species bundles."""
+
     a_s = 0.0
     a_u = 0.0
 
@@ -280,26 +238,29 @@ class NuNuInteraction(NeffCollisionTerm):
 
 
 class NeutrinoSelfInteraction(NuNuInteraction):
-    # every channel internal to one merged nf-flavour species. Energy-conserving within the species;
-    # sets the re-thermalization rate (spectral distortion / Pauli-blocking).
+    """Every channel internal to one merged nf-flavour species; sets the re-thermalization rate."""
+
     def __init__(self, *, n_flavours, **kwargs):
         super().__init__(**kwargs)
+        # a_s = 2 same-flavour + (nf-1) distinct nu nu -> nu nu; a_u = 4 + (nf-1) for nu nubar ->
+        # nu nubar (s/t interference on the same flavour) plus (nf-1) flavour-changing pairs
         self.a_s = float(n_flavours + 1)
         self.a_u = 2.0 * float(n_flavours + 1)
 
 
 class NeutrinoCrossScattering(NuNuInteraction):
-    # elastic nu_alpha nu_beta / nu_alpha nubar_beta scattering across the species split; the mirrored
-    # (1,2)/(2,1) pair balances the e<->x energy transfer.
+    """Elastic nu_alpha nu_beta scattering across the species split, at one weight per partner
+    flavour seen."""
+
     def __init__(self, *, flavour_weight, **kwargs):
         super().__init__(**kwargs)
         self.a_s = self.a_u = float(flavour_weight)
 
 
 class NeutrinoFlavourAnnihilation(NuNuInteraction):
-    # flavour-changing nu_alpha nubar_alpha -> nu_beta nubar_beta across the species split; the
-    # mirrored (1,1)->(2,2)/(2,2)->(1,1) pair moves number+energy between the nu species (sector
-    # totals conserved).
+    """Flavour-changing nu_alpha nubar_alpha -> nu_beta nubar_beta: moves number and energy between
+    the nu species, at one weight per final flavour."""
+
     def __init__(self, *, flavour_weight, **kwargs):
         super().__init__(**kwargs)
         self.a_u = float(flavour_weight)
@@ -309,11 +270,9 @@ class NeffATAO(NeffBathBase):
     """ATAO-(V,0) bath: the three eigen-occupations of H_eff as ordinary marched species.
 
     Layout [e=0, nu_1=1, nu_2=2, nu_3=3, photon=4] at dofs=2 each, species i = the i-th eigenvalue
-    of H_eff in ascending order (see experiments/neff/atao.py). Each species runs the standard
-    per-species entry point on its own outer draw; the matrix kernels evaluate the full
-    F = V diag(f) V^H at every leg and the observed species' rate is the projection onto its own
-    eigenvector. The net term and the Patankar rate stay scalars, so nothing below NeffBathBase
-    needs an override and em_coupling and conditional marches work here unchanged.
+    of H_eff in ascending order. The matrix kernels evaluate the full F = V diag(f) V^H at every leg
+    and project the rate onto the observed species' own eigenvector, so the net term and the
+    Patankar rate stay scalars and nothing below NeffBathBase needs an override.
     """
 
     def __init__(
@@ -339,12 +298,8 @@ class NeffATAO(NeffBathBase):
         super().__init__(*args, **kwargs)
         assert processes in ("self", "all"), f"processes={processes} not supported"
         me, GF = self.couplings["me"], self.couplings["GF"]
-        # the neutrinos are the particles between the electron and the photon
-        nu_ips = list(range(1, len(self.particles) - 1))
-        assert len(nu_ips) == atao.N_FLAVOURS, (
-            f"ATAO marches {atao.N_FLAVOURS} eigenstates, so bath indices {nu_ips} must be "
-            f"{atao.N_FLAVOURS} neutrino species"
-        )
+        nu_ips = list(range(1, len(self.particles) - 1))  # between the electron and the photon
+        assert len(nu_ips) == mx.N_FLAVOURS, f"ATAO marches {mx.N_FLAVOURS} eigenstates: {nu_ips}"
         dm2_31 = mx.dm2_31(
             inverted_ordering, dm2_21=dm2_21, dm2_3l_no=dm2_3l_no, dm2_3l_io=dm2_3l_io
         )
@@ -358,8 +313,7 @@ class NeffATAO(NeffBathBase):
             sin2_th13=sin2_th13,
             sin2_th23=sin2_th23,
         )
-        # `gv_ga` is the flavour-blind scalar pair; every other key is a row of
-        # mx.COUPLING_SCHEMES, flavour-diagonal
+        # "gv_ga" is the flavour-blind scalar pair; every other scheme is flavour-diagonal
         self.weak = (
             mx.WeakCouplings.from_gv_ga(self.couplings["gV"], self.couplings["gA"])
             if coupling_scheme == "gv_ga"
@@ -372,13 +326,18 @@ class NeffATAO(NeffBathBase):
             rho_nu_floor=self_potential_floor,
         )
         self.state = atao.ATAOState([self.particles[i] for i in nu_ips], self.frame)
-        # Gauss-Laguerre in y for the self-potential's f y^3 average; the rule only has to weight
-        # the projector (see ATAOState.energy_matrix), so it is nowhere near the moment quadrature
+        # Gauss-Laguerre in y for the self-potential's f y^3 average; it only weights the
+        # projector, so it is nowhere near the moment quadrature
         self._sp_num_quad = int(self_potential_num_quad)
         self._sp_rule = None  # (nodes, weights), built on the first call at the live device
 
-        kw = {"particles": self.particles, "state": self.state, "me": me, "GF": GF}
-        kw["weak"] = self.weak
+        kw = {
+            "particles": self.particles,
+            "state": self.state,
+            "me": me,
+            "GF": GF,
+            "weak": self.weak,
+        }
         em = self.em_ip
         for i, nu in enumerate(nu_ips):  # every free nu leg samples the observed species' law
             procs = [
@@ -396,7 +355,6 @@ class NeffATAO(NeffBathBase):
             self.process_list_by_particle[nu] = procs
         self.nu_ips = nu_ips
         self._prev_frame = None  # (logx, V) of the last diagnostics call: the frame-rate meter
-        self._risk_alarmed = False
         LOGGER.info(
             f"Initialized ATAO: {len(self.process_list)} processes on {len(nu_ips)} eigenstates, "
             f"angles {self.osc.angles}, {'inverted' if inverted_ordering else 'normal'} ordering, "
@@ -405,7 +363,7 @@ class NeffATAO(NeffBathBase):
             f"{self.weak}, self-potential {'on' if self_potential else 'off'}"
         )
 
-    # --- the nu self-potential (B21 eq. 2.4) -------------------------------------------------------
+    # --- the nu self-potential (B21 eq. 2.4) ---------------------------------------------------
 
     @torch.no_grad()
     def _rho_nu(self):
@@ -421,9 +379,8 @@ class NeffATAO(NeffBathBase):
             )
         nodes, weights = self._sp_rule
         cond = nu.condition
-        # the neutrinos' prepared batch is the outer sample count, not a control-point grid, so the
-        # quadrature lays out over it and then collapses: with no condition axes every row is the
-        # same control point, and one row broadcasts against the grids the frame is evaluated on
+        # the prepared batch is the outer sample count, not a control-point grid: with no condition
+        # axes every row is the same control point, and one row broadcasts against the frame's grids
         y = nodes.to(dtype=cond.dtype).unsqueeze(0).expand(cond.shape[0], -1)
         m = self.state.energy_matrix(y, weights.to(dtype=y.dtype))
         return m[:1] if cond.shape[1] == 0 else m
@@ -431,7 +388,7 @@ class NeffATAO(NeffBathBase):
     def on_iterate(self):
         self.frame.refresh_rho_nu()
 
-    # --- telemetry: the two ratios ATAO rests on, measured on the solution --------------------------
+    # --- telemetry: the two ratios ATAO rests on, measured on the solution ----------------------
 
     @torch.no_grad()
     def atao_diagnostics(self, y: torch.Tensor):
@@ -439,65 +396,48 @@ class NeffATAO(NeffBathBase):
         follows the ordinary particle broadcasting rule (the prepared batch must be 1 or len(y))."""
         y = y.reshape(-1)
         lam, V = self.frame.frame(y)
-        # row 0's Hubble stands for the batch: these are scalar meters, not the physics path
+        # these are scalar meters, not the physics path, so row 0's Hubble stands for the batch
         hubble = float(self.get_hubble().reshape(-1)[0])
         omega = (lam.unsqueeze(-1) - lam.unsqueeze(-2)).abs() / hubble  # omega_ij in dlnx units
         gap = (lam[..., 1:] - lam[..., :-1]).abs().amin(dim=-1) / hubble
-        # both terms ATAO drops -- [U_m^H dU_m, rho_m] (FPV 3.5) and the off-diagonal rho_m (3.6) --
-        # vanish identically on a degenerate state, for any frame at all, so a slow frame threatens
-        # the scheme only once the occupations have separated. That is what the alarm below gates
-        # on, and it is why the split is taken per pair and weighted by number: a raw max of
-        # (f_max - f_min)/f_mean reads pretrain noise in the exponential tail, where there are no
-        # neutrinos to mistreat.
+        # both terms ATAO drops (FPV 3.5, 3.6) vanish on a degenerate state whatever the frame, so
+        # the split is per pair and number-weighted: a raw max of (f_max - f_min)/f_mean would read
+        # pretrain noise in the exponential tail, where there are no neutrinos to mistreat
         f = self.state.occupancies(y)
         w = y**3
         norm = (w * f.mean(dim=-1)).sum().clamp(min=self.tiny)
         split = w[:, None, None] * (f.unsqueeze(-1) - f.unsqueeze(-2)).abs()  # (N, 3, 3)
-        off = 1.0 - torch.eye(atao.N_FLAVOURS, dtype=f.dtype, device=f.device)
-        # the share of the neutrino number carried by pair (i, j), over how many e-folds that pair
-        # takes to oscillate: small either because the pair is degenerate or because its frame is
-        # fast. The threshold is provisional, not calibrated against the measured imprint.
+        off = 1.0 - torch.eye(mx.N_FLAVOURS, dtype=f.dtype, device=f.device)
+        # share of the neutrino number on pair (i, j) over the e-folds that pair takes to oscillate
         risk = (split / omega.clamp(min=self.tiny)).sum(dim=0) / norm * off
         out = {
             "gap_over_H": float(gap.min()),
             "f_split": float((split.sum(dim=0) / norm * off).max()),
             "atao_risk": float(risk.max()),
-            # ||traceless rho_nu||_F / Tr rho_nu: the share of the self-potential that acts at
-            # all. Below `self_potential_floor` the frame reads it as zero.
+            # ||traceless rho_nu||_F / Tr rho_nu, the share of the self-potential that acts at all
             "rho_nu_split": self.frame.rho_nu_split,
         }
-        if out["atao_risk"] > 1e-2 and not self._risk_alarmed:
-            self._risk_alarmed = True  # fires on a regime, so it would otherwise repeat every step
-            LOGGER.warning(
-                f"ATAO: {out['atao_risk']:.2g} of the neutrino number sits on an eigenstate pair "
-                f"that needs more than an e-fold to oscillate (min gap/H = "
-                f"{out['gap_over_H']:.3g}, split {out['f_split']:.2g}): the averaged-oscillation "
-                f"premise is thin"
-            )
-        # |Omega_ij|/|omega_ij| -- the adiabaticity condition, by finite difference of the frame
-        # between telemetry calls. eigh fixes column signs only up to a flip, so align first.
+        # |Omega_ij|/|omega_ij|, the adiabaticity condition, by finite difference of the frame
+        # between telemetry calls; eigh fixes column signs only up to a flip, so align first
         logx = float(self.electron.logx)
         prev = self._prev_frame
         if prev is not None and prev[1].shape == V.shape and logx > prev[0]:
             sign = (prev[1] * V).sum(dim=-2, keepdim=True).sign()
             dV = (torch.where(sign == 0, V, sign * V) - prev[1]) / (logx - prev[0])
             frame_rate = (V.mH @ dV).abs()
-            eye = torch.eye(atao.N_FLAVOURS, dtype=V.dtype, device=V.device)
+            eye = torch.eye(mx.N_FLAVOURS, dtype=V.dtype, device=V.device)
             out["frame_rate_over_gap"] = float(
                 (frame_rate / omega.clamp(min=self.tiny) * (1.0 - eye)).max()
             )
         self._prev_frame = (logx, V)
-        # flavour read-outs: F_aa = sum_i |V_ai|^2 f_i, in comoving energy-density units. Basis
-        # artefacts once collisions die (FPV §4.4) -- the marched f_i are the physics.
-        # sort for the trapezoid only: y may be an unsorted draw, and under the B == len(y)
-        # broadcast rule its row order is what the occupancies were evaluated at
+        # flavour read-outs F_aa = sum_i |V_ai|^2 f_i in comoving energy-density units; basis
+        # artefacts once collisions die (FPV 4.4), the marched f_i are the physics. Sorted for the
+        # trapezoid only: y may be an unsorted draw
         ys, order = y.sort()
         fl = self.state.flavour_occupancies(y)[order]
         rho = torch.trapezoid(ys[:, None] ** 3 * fl, ys, dim=0)
         out.update({f"rho_nu_{a}": float(v) for a, v in zip(mx.FLAVOURS, rho, strict=True)})
-        # T(e->e) at y = 5, the FPV Fig. 5 curve: |U_e1|^2 = 0.677 while matter dominates (the
-        # e-like state is an eigenstate then), and sum_i |U_ei|^4 = 0.55 once the frame is the
-        # vacuum one
+        # T(e->e) at y = 5 (FPV Fig. 5): 0.677 while matter dominates, 0.55 in the vacuum frame
         U = self.frame.vacuum_frame(V.dtype, V.device)
         T = atao.transfer_matrix(V, U)
         out["transfer_ee"] = float(T[(y - 5.0).abs().argmin(), 0, 0])

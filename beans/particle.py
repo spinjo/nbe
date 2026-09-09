@@ -13,12 +13,13 @@ from beans.generator import (
     GammaMixture,
     RelativeKineticEnergyGenerator,
     align_mass_T,
+    pad_like,
     standard_gamma,
     z_from_unit,
     z_to_unit,
 )
 from beans.quadrature import get_nodes_weights, resolve_use_hermgauss
-from beans.stratified import StratifiedLaw, pad_like
+from beans.stratified import StratifiedLaw
 
 # g_p(y) = y^2*E(y)^(p-1)*f(y) = g_0(y)*E(y)^p; g_power is p.
 G_MEASURE_POWERS = {"eta": 0, "number": 1, "energy": 2}

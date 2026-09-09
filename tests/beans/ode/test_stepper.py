@@ -24,7 +24,7 @@ def test_stepper_integrates_constant_ode():
 
     toy = ConstParticle(g0)
     stepper = make_stepper(toy, ConstBath(const=c), batchsize=Ns)
-    traj = ParameterTrajectory(toy, [toy])
+    traj = ParameterTrajectory(toy, [toy], torch.zeros(1, 0))
     ctrl = FixedStep(dlogx)
 
     logx = 0.0

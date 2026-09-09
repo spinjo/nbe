@@ -226,8 +226,10 @@ def test_kappa_is_the_derivative_of_the_rate_it_damps():
 
     def rate(f):
         R1 = V @ torch.diag_embed(f) @ V.mT
-        re, _ = mx.collision_re_im(re_g, im_g, re_l, im_l, R1, torch.zeros_like(R1))
-        return _rotated_diag(re, V)
+        gain, _, loss, _ = mx.collision_gain_loss(
+            re_g, im_g, re_l, im_l, R1, torch.zeros_like(R1)
+        )
+        return _rotated_diag(gain - loss, V)
 
     jac = torch.autograd.functional.jacobian(rate, f1)  # (B, 3, B, 3)
     own = torch.stack([torch.stack([jac[b, i, b, i] for i in range(3)]) for b in range(B)])

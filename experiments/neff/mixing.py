@@ -15,6 +15,7 @@ import torch
 from beans.linalg import matmul_small
 
 FLAVOURS = ("e", "mu", "tau")
+N_FLAVOURS = len(FLAVOURS)
 
 # NuFIT 6.1 normal ordering at delta_CP = 0, in MeV (www.nu-fit.org node/309: the 6.0 fit,
 # JHEP 12 (2024) 216, updated with JUNO arXiv:2511.14593). Only theta12 and theta13 matter at
@@ -61,7 +62,7 @@ def tilde(real: torch.Tensor, imag: torch.Tensor):
     imag = None means identically zero, the delta_CP = 0 state where F is real; every kernel below
     carries that None through instead of running its Im half against zeros.
     """
-    eye = torch.eye(3, dtype=real.dtype, device=real.device).expand_as(real)
+    eye = torch.eye(N_FLAVOURS, dtype=real.dtype, device=real.device).expand_as(real)
     return eye - real, None if imag is None else -imag
 
 
@@ -140,16 +141,14 @@ def arrowhead_reduction(vac: torch.Tensor):
     plane commutes with Pi_e and the whole (x, y) dependence sits in sigma = 2 y^2 c_w (rho_e+P_e).
     """
     c, sn, _ = _jacobi(vac[1, 1], vac[1, 2], vac[2, 2])
-    R = torch.eye(3, dtype=vac.dtype, device=vac.device)
+    R = torch.eye(N_FLAVOURS, dtype=vac.dtype, device=vac.device)
     R[1, 1], R[1, 2], R[2, 1], R[2, 2] = c, sn, -sn, c
     arrow = R.mT @ vac @ R
     s = torch.stack([arrow[1, 1], arrow[2, 2]])
     z = torch.stack([arrow[0, 1], arrow[0, 2]])
-    swap = s[0] > s[1]  # the poles must ascend for the secular interlacing to hold
-    kept = vac.new_tensor([0, 1, 2], dtype=torch.long)
-    order = torch.where(swap, vac.new_tensor([0, 2, 1], dtype=torch.long), kept)
-    z, s = torch.where(swap, z.flip(0), z), torch.where(swap, s.flip(0), s)
-    return R[:, order], arrow[0, 0], z, s
+    if s[0] > s[1]:  # the poles must ascend for the secular interlacing to hold
+        return R[:, [0, 2, 1]], arrow[0, 0], z.flip(0), s.flip(0)
+    return R, arrow[0, 0], z, s
 
 
 def matter_arrowhead(head, z, poles, b, s):
@@ -210,7 +209,7 @@ class WeakCouplings:
     def __init__(self, g_l, g_r):
         self.g_l = tuple(float(v) for v in g_l)
         self.g_r = tuple(float(v) for v in g_r)
-        assert len(self.g_l) == len(self.g_r) == len(FLAVOURS)
+        assert len(self.g_l) == len(self.g_r) == N_FLAVOURS
         self._cache = {}
 
     @classmethod
@@ -226,7 +225,7 @@ class WeakCouplings:
         """One effective NC pair for every flavour, g_L = (gV + gA)/2, g_R = (gV - gA)/2, plus
         the CC +1 on nu_e. Reproduces `b21` exactly at (-0.040, -0.506)."""
         g_l, g_r = 0.5 * (gV + gA), 0.5 * (gV - gA)
-        return cls([g_l + 1.0, g_l, g_l], [g_r] * len(FLAVOURS))
+        return cls([g_l + 1.0, g_l, g_l], [g_r] * N_FLAVOURS)
 
     def matrices(self, dtype=None, device=None):
         """(L_a L_b, R_a R_b, L_a R_b + R_a L_b), each (3, 3): all the W maps need of the vertex.
@@ -280,7 +279,7 @@ def w_nu_annihilation(s, t, u, me2, gf2, couplings: WeakCouplings):
 
 def _trace_map(Y):
     """T[Y] = Y + Tr[Y]*1 (eqs. 145/152)."""
-    eye = torch.eye(3, dtype=Y.dtype, device=Y.device)
+    eye = torch.eye(N_FLAVOURS, dtype=Y.dtype, device=Y.device)
     tr = Y.diagonal(dim1=-2, dim2=-1).sum(-1)[..., None, None]
     return Y + tr * eye
 
@@ -358,7 +357,8 @@ def collision_gain_loss(re_kg, im_kg, re_kl, im_kl, R1, I1):
     """Re/Im of 1/2 {K_G, Ftilde_1} and of 1/2 {K_L, F_1}, as (re_g, im_g, re_l, im_l).
 
     A matrix state has no scalar gain and loss, but these two anticommutators are the gain and loss
-    rates of the observed diagonal, and their difference is the collision integrand.
+    rates of the observed diagonal, and their difference is the collision integrand
+    (eqs. 116/117), without the 1/(2E1) and S^(p).
     """
     R1t, I1t = tilde(R1, I1)
     if im_kg is None:  # real state: nothing to subtract, and the Im half vanishes
@@ -369,9 +369,3 @@ def collision_gain_loss(re_kg, im_kg, re_kl, im_kl, R1, I1):
         0.5 * (anticommutator(re_kl, R1) - anticommutator(im_kl, I1)),
         0.5 * (anticommutator(re_kl, I1) + anticommutator(im_kl, R1)),
     )
-
-
-def collision_re_im(re_kg, im_kg, re_kl, im_kl, R1, I1):
-    """Re/Im of the collision integrand (eqs. 116/117), without 1/(2E1) and S^(p)."""
-    re_g, im_g, re_l, im_l = collision_gain_loss(re_kg, im_kg, re_kl, im_kl, R1, I1)
-    return re_g - re_l, None if im_g is None else im_g - im_l

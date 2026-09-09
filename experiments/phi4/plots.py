@@ -38,4 +38,5 @@ def eval_plotter(cfg, plot_path, plot_dict):
             plot_dict["xdependence"],
             clock_label=plot_dict["clock_label"],
             log_clock=plot_dict["log_clock"],
+            hlines={"n_over_n_eq": 1.0, "n_over_n_start": 1.0, "e_over_e_start": 1.0},
         )

@@ -33,15 +33,13 @@ def _term(prior, particle, coupling=2.0):
 
 
 def test_amplitude_is_the_plain_scalar_without_a_coupling_axis():
-    """With an empty prior, or with its coupling axis switched off, the amplitude is the constant
-    coupling^2 rather than a per-row tensor."""
+    """With an empty prior, or with its coupling axis switched off, the amplitude is the bare
+    constant coupling^2 that beans/bath.py multiplies straight into the integrand."""
     p = _particle(0)
     p.prepare(torch.zeros(3, 0))
     for prior in (ConditionPrior(), ConditionPrior(coupling=None)):
         term = _term(prior, p)
-        amp = term.get_amplitude(torch.ones(3, 5, 2, 4))
-        assert amp.shape == (3, 5)
-        assert torch.allclose(amp, torch.full((3, 5), 4.0))
+        assert term.get_amplitude(torch.ones(3, 5, 2, 4)) == 4.0
 
 
 def test_amplitude_follows_the_live_rho_row_by_row():
@@ -52,11 +50,11 @@ def test_amplitude_follows_the_live_rho_row_by_row():
     term = _term(prior, p)
     condition = torch.tensor([[-1.0], [0.0], [0.5], [1.0]])
     p.prepare(condition)
+    integrand = torch.ones(4, 6)  # the (B, N) integrand the amplitude broadcasts against
     amp = term.get_amplitude(torch.ones(4, 6, 2, 4))
-    assert amp.shape == (4, 6)
     expect = 4.0 * 10.0 ** (1.0 * condition.reshape(-1))
-    assert torch.allclose(amp, expect.unsqueeze(-1).expand(4, 6))
+    assert torch.allclose(amp * integrand, expect.unsqueeze(-1).expand(4, 6))
 
     p.prepare(torch.zeros(4, 1))  # the amplitude follows, no restaging needed
     amp2 = term.get_amplitude(torch.ones(4, 6, 2, 4))
-    assert torch.allclose(amp2, torch.full((4, 6), 4.0))
+    assert torch.allclose(amp2 * integrand, torch.full((4, 6), 4.0))

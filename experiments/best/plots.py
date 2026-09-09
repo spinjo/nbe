@@ -1,9 +1,5 @@
-"""BEST Fig 3 / Fig 4 reproduction plots in the phi4 output layout: pretraining, stepping, results,
-distribution/density and xdependence. The Bose-Einstein endpoint fit is a diagnostic overlay only --
-beans never trains toward it; the number-changing Fig 4 pins it to mu=0 (chemical equilibrium)."""
-
-import json
-from pathlib import Path
+"""BEST Fig 3 / Fig 4 reproduction plots in the phi4 output layout. The Bose-Einstein endpoint fit
+is a diagnostic overlay only -- beans never trains toward it, and Fig 4's 2<->3 pins it to mu=0."""
 
 import numpy as np
 import torch
@@ -11,14 +7,14 @@ from scipy.optimize import brentq, fsolve
 
 from beans.logger import LOGGER
 from beans.particle import boson_moments
-from experiments.best.export import is_analytic
+from experiments.best.export import is_analytic, save_coupling_npz
 from experiments.distribution_plots import plot_setpoints
 from experiments.plots import plot_common, save_page
-from experiments.provenance import git_sha
 from experiments.xdependence_plots import plot_xdependence
 
 _N_DIST = 100  # Bose k-series terms (matches beans.particle.EquilibriumParticle default)
 _EXACT_2TO3_N_RATIO = 0.900272  # BEST Fig 4's exact N/N0 endpoint (at T = 2.74663)
+_BE_FIT_TOL = 1e-6  # max |relative residual| of an accepted (T, mu) solution
 
 
 def _be_moments(T, mu, mass, dofs):
@@ -30,13 +26,10 @@ def _be_moments(T, mu, mass, dofs):
     return number_density.item(), energy_density.item()
 
 
-_BE_FIT_TOL = 1e-6  # max |relative residual| of an accepted (T, mu) solution
-
-
-def fit_be_two_param(n_target, e_target, mass, dofs):
+def _fit_be_two_param(n_target, e_target, mass, dofs):
     """Solve (T, mu) so a boson-gas BE reproduces the conserved (n_target, e_target) -- Fig 3's
-    endpoint fit. Returns (T, mu) or None if every start fails. fsolve is sensitive to the initial
-    guess (a poor T0 lands in a no-convergence pocket), so try a few relativistic-ish starts."""
+    endpoint fit, or None if every start fails. fsolve lands in a no-convergence pocket from a poor
+    T0, so try a few relativistic-ish starts."""
     mu_max = 0.999 * mass
 
     def clip(x):
@@ -52,8 +45,7 @@ def fit_be_two_param(n_target, e_target, mass, dofs):
             sol, _, ier, _ = fsolve(resid, x0=[T0, mu0], full_output=True)
             if ier != 1:
                 continue
-            # resid clips mu at the Bose limit, so it is flat past it and fsolve can converge to a
-            # point that does not reproduce the targets; re-check the clipped point itself
+            # resid is flat past the Bose limit, so fsolve can converge off-target: re-check
             T, mu = clip(sol)
             if max(abs(r) for r in resid([T, mu])) > _BE_FIT_TOL:
                 continue
@@ -61,7 +53,7 @@ def fit_be_two_param(n_target, e_target, mass, dofs):
     return None
 
 
-def fit_be_temperature(e_target, mass, dofs):
+def _fit_be_temperature(e_target, mass, dofs):
     """Solve T at mu=0 so a boson-gas BE reproduces the conserved e_target -- Fig 4's endpoint fit
     (mu=0 is forced by chemical equilibrium of phi phi <-> phi phi phi)."""
 
@@ -99,43 +91,25 @@ def eval_plotter(cfg, plot_path, plot_dict):
         _plot_collision(plot_path, plot_dict)
 
 
-# --- results: the paper's Fig 3/4 pages over the paper's [0, t_max] window ------------------------
-
-
-def snapshot_times(t_max):
-    """5 evenly spaced snapshot t's; at t_max=2e4 the paper's (0, 5e3, 1e4, 1.5e4, 2e4)."""
-    return [i * float(t_max) / 4 for i in range(5)]
-
-
-def _nearest_keys(available, targets):
-    # map each target t to the closest recorded setpoint key (dedup, order preserved)
-    out = []
-    for tgt in targets:
-        key = min(available, key=lambda t: abs(t - tgt))
-        if key not in out:
-            out.append(key)
-    return out
-
-
 def _be_fit(cfg, plot_dict):
     """((T, mu), label) of the BE endpoint fixed by the conserved boundary (N, E) at t=0. Fig 4
     (2<->3, number-changing) pins mu=0 (chemical equilibrium). (None, None) if the fit fails."""
     mass, dofs = float(cfg.model.mass), int(cfg.model.dofs)
     n_end, e_end = plot_dict["n_start"], plot_dict["e_start"]
     if plot_dict["number_changing"]:
-        fit_T = fit_be_temperature(e_end, mass=mass, dofs=dofs)
+        fit_T = _fit_be_temperature(e_end, mass=mass, dofs=dofs)
         if fit_T is None:
             return None, None
         return (fit_T, 0.0), rf"BE($T$={fit_T:.2f}, $\mu$=0)"
-    fit = fit_be_two_param(n_end, e_end, mass=mass, dofs=dofs)
+    fit = _fit_be_two_param(n_end, e_end, mass=mass, dofs=dofs)
     if fit is None:
         return None, None
     return fit, rf"BE($T$={fit[0]:.2f}, $\mu$={fit[1]:.2f})"
 
 
 def _be_f(be_fit, y, mass):
-    """The BE endpoint distribution on an arbitrary |p| grid. numpy, not torch: under a CUDA
-    default-device context a torch factory call would put the result on the device."""
+    """The BE endpoint distribution on a |p| grid, in numpy: a torch factory here would land on
+    the CUDA default device."""
     T, mu = be_fit
     y = np.asarray(y, dtype=float)
     return 1.0 / np.maximum(np.expm1((np.sqrt(y**2 + mass**2) - mu) / T), np.finfo(np.float64).tiny)
@@ -155,7 +129,7 @@ def _plot_results(cfg, plot_path, plot_dict, be_fit, be_label):
         )
         if n is not None
     ]
-    ts = _nearest_keys(sorted(setpoints), snapshot_times(cfg.evolution.t_max))
+    ts = sorted(setpoints)  # experiment.snapshot_times, snapped to the committed steps
     mass = float(cfg.model.mass)
     cmap = plt.get_cmap("viridis")
 
@@ -202,15 +176,12 @@ def _plot_results(cfg, plot_path, plot_dict, be_fit, be_label):
         save_page(fig, file)
 
     with PdfPages(f"{plot_path}/results.pdf") as file:
-        # f(p) is the occupation number the paper plots; p^2 f(p) is the fitted moment g_1 and the
-        # measure the Boltzmann moments integrate, linear then log (BEST Fig 4's bottom-left panel)
+        # f(p) is what the paper plots; p^2 f(p) is the number measure, linear then log (Fig 4)
         _distribution_page(file, use_y2f=False, ylabel=r"$f(p)$", logy=True)
         _distribution_page(file, use_y2f=True, ylabel=r"$p^2 f(p)$  (number measure)", logy=False)
         _distribution_page(file, use_y2f=True, ylabel=r"$p^2 f(p)$", logy=True)
         _conservation_page(file)
 
-
-# --- distribution/density: phi4's three-panel pages vs the BE endpoint ----------------------------
 
 _FD_LABELS = (
     r"$f(p)$",
@@ -225,8 +196,8 @@ _PD_LABELS = (
 
 
 def _plot_distributions(cfg, plot_path, plot_dict, be_fit, be_label):
-    # The reference is the BE endpoint, not a same-t truth: early on the deviation panels measure
-    # distance from equilibrium (physics), by the last setpoint they measure endpoint accuracy.
+    # The reference is the BE endpoint, not a same-t truth: early pages show the distance from
+    # equilibrium, late ones the endpoint accuracy.
     if be_fit is None:
         return
     mass = float(cfg.model.mass)
@@ -257,8 +228,6 @@ def _plot_distributions(cfg, plot_path, plot_dict, be_fit, be_label):
         true_label=be_label + r" ($t\to\infty$ target)",
     )
 
-
-# --- xdependence: feature-vs-t pages (phi4 style, linear clock; H=0 so rates are absolute) --------
 
 # raw process reprs -> display labels, joined onto the breakdown keys by eval_utils.process_labels
 PROC_LABELS = {
@@ -310,11 +279,8 @@ def _plot_xdependence(cfg, plot_path, plot_dict):
         feature_order=_XDEP_ORDER,
         labels=labels,
         # 2<->3 moves N by physics, so the unit line would assert a law this run does not have
-        hlines={"n_over_n_start": None} if number_changing else None,
+        hlines={"e_over_e_start": 1.0} | ({} if number_changing else {"n_over_n_start": 1.0}),
     )
-
-
-# --- coupling: the per-lambda march curves, and their collapse under the exact time rescaling -----
 
 
 def _plot_coupling(cfg, plot_path, plot_dict):
@@ -371,8 +337,8 @@ def _plot_coupling(cfg, plot_path, plot_dict):
             color = cmap(k / max(len(lams) - 1, 1))
             ax.plot(x, curves[:n, k], color=color, lw=1, label=rf"$\lambda$ = {lam:.3g}")
             if ax_r is not None:
-                # only the shared window: outside it the reference has no data and np.interp clamps
-                # flat, so the residual would measure the clamp, and on the fast arms it dominates
+                # only the shared window: outside it np.interp clamps flat and the residual
+                # would measure the clamp
                 m = (x >= t[0]) & (x <= t[n - 1])
                 resid = np.abs(curves[:n, k][m] - np.interp(x[m], t[:n], ref))
                 ax_r.plot(x[m], resid, color=color, lw=1)
@@ -403,41 +369,20 @@ def _plot_coupling(cfg, plot_path, plot_dict):
             _page(file, curves, ylabel, rescaled=False)
             if collapses:
                 _page(file, curves, ylabel, rescaled=True, name=name)
-    # the curves themselves, so the figure can be rebuilt without re-running the march
-    meta = dict(
-        # a cluster march that cannot be re-made cheaply, so of all the paper artefacts this is
-        # the one that most needs to name its tree
-        beans_git_sha=git_sha(),
-        exp_type=str(cfg.exp_type),
-        exp_name=str(cfg.exp_name),
-        run_name=Path(cfg.run_dir).name,
-        seed=int(cfg.seed),
-        mass=float(cfg.model.mass),
-        coupling=float(cfg.model.coupling),
-        log_coupling_width=float(cfg.model.log_coupling_width),
-        t_max=float(cfg.evolution.t_max),
-        # the MC budget behind the curves: the shipped values are not the only ones it is run at
-        batchsize=int(cfg.training.batchsize),
-        nsamples=int(cfg.collision.nsamples),
-        accumulate_nsamples=int(cfg.collision.accumulate_nsamples),
-    )
     starts = {
         f"{k}0": np.asarray(plot_dict[f"{k}_start_lam"], dtype=float)
         for k in ("n", "e")
         if plot_dict[f"{k}_start_lam"] is not None
     }
-    np.savez(
-        f"{plot_path}/coupling.npz",
+    save_coupling_npz(
+        cfg,
+        plot_path,
         couplings=np.asarray(lams, dtype=float),
         lam2=lam2,
         t=t,
-        meta=json.dumps(meta),
         **starts,
         **{name: curves for curves, name, _, _ in meters},
     )
-
-
-# --- pretrain boundary condition across the coupling grid (f0 is coupling-independent) ------------
 
 
 def _plot_boundary_by_coupling(cfg, plot_path, plot_dict):
@@ -447,7 +392,7 @@ def _plot_boundary_by_coupling(cfg, plot_path, plot_dict):
     import matplotlib.pyplot as plt
     from matplotlib.backends.backend_pdf import PdfPages
 
-    lams = plot_dict["gate_couplings"] or plot_dict["couplings"]
+    lams = plot_dict["gate_couplings"]
     rel = plot_dict["gate_rel_by_coupling"]
     val = plot_dict["gate_val_by_coupling"]
     if len(lams) < 2 or len(rel) != len(lams):
@@ -474,14 +419,9 @@ def _plot_boundary_by_coupling(cfg, plot_path, plot_dict):
         save_page(fig, file)
 
 
-# --- collision: BEST Fig 2's |C[f](p)| MC benchmark at t=0, swept over nsamples_collision --------
-
-
 def _plot_collision(plot_path, plot_dict):
-    # The in-run view; the publication figure, which adds BEST's own points, is
-    # paper/best_collision.py. Page 1: |C[f](p)| per MC budget (log-log) against the
-    # semi-analytical curve, with the MC/analytical ratio panels (dropped if there is no analytic
-    # curve). Page 2: the signed net rate, whose direction the log panel above hides.
+    # The in-run view; paper/best_collision.py is the publication figure. Page 1 is |C[f](p)| per
+    # MC budget against the semi-analytical curve, page 2 the signed rate the log page hides.
     import matplotlib.pyplot as plt
     from matplotlib.backends.backend_pdf import PdfPages
 
@@ -526,15 +466,13 @@ def _plot_collision(plot_path, plot_dict):
         if analytic is not None:
             ax.plot(line["y"], line["net"].abs(), "r-", lw=1, label="semi-analytical")
             ax_ratio.axhline(1.0, color="k", lw=0.5, ls="--")
-            # besthep's Vegas/Analytical panel range; near C[f]'s zero crossings the ratio
-            # scatters widely, both MC and analytic passing through ~0 there
+            # besthep's Vegas/Analytical range; the ratio scatters near C[f]'s zero crossings
             ax_ratio.set_ylim(0.5, 1.5)
             ax_ratio.set_ylabel("MC / analytical")
             ax_logratio.set_yscale("log")
             ax_logratio.set_xlabel(r"$|p|$")
-            # not a pure MC-convergence meter: analytic is evaluated on the closed-form f0 while
-            # the MC integrates the learned fit, so this floors at the pretrain fit error
-            # (data["analytic_fit"], exported in the npz, is the same quadrature on that fit)
+            # not a pure MC-convergence meter: analytic uses the closed-form f0 while the MC
+            # integrates the learned fit, so this floors at the pretrain fit error (analytic_fit)
             ax_logratio.set_ylabel("|MC / analytical - 1|")
         else:
             ax.set_xlabel(r"$|p|$")

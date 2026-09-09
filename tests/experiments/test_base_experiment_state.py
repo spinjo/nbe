@@ -33,7 +33,9 @@ def _built(cfg, warm_start):
     exp.particles = torch.nn.ModuleList([direct_particle(n_dist=5)])
     exp.optimizer = torch.optim.SGD(exp.particles.parameters(), lr=0.1)
     exp.scheduler = None
-    exp.trajectory = ParameterTrajectory(exp.particles, particles=list(exp.particles))
+    exp.trajectory = ParameterTrajectory(
+        exp.particles, particles=list(exp.particles), condition=torch.zeros(1, 0)
+    )
     return exp
 
 
@@ -72,8 +74,7 @@ def test_trajectory_and_refs_survive_a_warm_start(tmp_path):
     assert (loaded.n_start, loaded.e_start) == (1.25, 3.5)
 
     # the replay path evaluate() uses
-    condition = torch.zeros(1, 0)
-    assert loaded.trajectory.restore_nearest(0.9, condition) == 1.0
+    assert loaded.trajectory.restore_nearest(0.9) == 1.0
     params = loaded.particles[0].net.generator_params
     torch.testing.assert_close(params, torch.full_like(params, 1.0), rtol=0, atol=0)
 

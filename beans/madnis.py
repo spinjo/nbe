@@ -64,7 +64,7 @@ class FlowCondition:
         temperature = p.get_temperature().view(-1, 1)
         z = y1**2 / (p.get_energy(y1) + mass).clamp(min=p.tiny) / temperature
         cols = torch.tanh(0.5 * z.clamp(min=torch.finfo(z.dtype).tiny).log())
-        if self.n_condition:  # a (1, K) state broadcasts against the grid (stratified.pad_like)
+        if self.n_condition:  # a (1, K) state broadcasts against the grid (generator.pad_like)
             cols = torch.cat([cols, p.condition.expand(y1.shape[0], -1)], dim=-1)
         return cols
 

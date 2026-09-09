@@ -5,14 +5,14 @@ import torch
 from omegaconf import OmegaConf
 
 from beans.madnis import MadnisSampler, TrainStash
-from experiments.neff import atao
+from experiments.neff import mixing as mx
 from tests.beans.conftest import MADNIS_CFG, TRAIN_CFG
 from tests.experiments.neff_atao_fixtures import NS
 from tests.experiments.neff_atao_fixtures import build as _build
 from tests.experiments.neff_atao_fixtures import degenerate as _degenerate
 from tests.experiments.neff_atao_fixtures import heat as _heat
 
-N = atao.N_FLAVOURS
+N = mx.N_FLAVOURS
 
 
 def test_every_eigenstate_gets_its_own_process_list():
@@ -106,26 +106,22 @@ def test_the_diagnostics_report_both_atao_conditions():
     assert 0.0 <= out["frame_rate_over_gap"] < 1e-2
 
 
-def test_the_gap_alarm_is_gated_on_the_state_being_split():
-    """Both dropped terms commute with a degenerate rho, so only a split state under a slow frame
-    is a real warning."""
+def test_the_risk_meter_is_gated_on_the_state_being_split():
+    """Both dropped terms commute with a degenerate rho, so a slow frame only counts as risk once
+    the occupations have separated."""
     bath, _, diag, y = _build(logx=-6.0)  # deep enough that min omega/H is tiny
     _degenerate(diag)
     out = bath.atao_diagnostics(y)
     assert out["gap_over_H"] < 30.0 and out["atao_risk"] == 0.0
-    assert not bath._risk_alarmed
 
     _heat(diag[0], 0.5)
     out = bath.atao_diagnostics(y)
     assert out["f_split"] > 0.1  # split now, but not where the frame is slow
     assert out["atao_risk"] < 1e-2
-    assert not bath._risk_alarmed
 
     hubble = bath.get_hubble
     bath.get_hubble = lambda *a, **k: hubble(*a, **k) * 1e12  # no pair adiabatic anywhere
-    out = bath.atao_diagnostics(y)
-    assert out["atao_risk"] > 1e-2
-    assert bath._risk_alarmed
+    assert bath.atao_diagnostics(y)["atao_risk"] > 1e-2
 
 
 def test_the_split_meter_is_number_weighted_not_a_raw_max():

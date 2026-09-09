@@ -1,11 +1,8 @@
 """H=0 thermalization-in-a-box bath: dg/dt = y^2 * integrand/(2E), no Hubble.
 
-BEST's collision convention is |M|^2 = coupling^2, flat, with no identical-particle symmetry
-divisor -- experiments/phi4 divides by one instead, so do not mix the two; here the multiplicity
-carries BEST's rate factor.
+BEST's |M|^2 = coupling^2 is flat, with no identical-particle symmetry divisor -- experiments/phi4
+divides by one instead, so do not mix the two; here the multiplicity carries BEST's rate factor.
 """
-
-import torch
 
 from beans.bath import Bath, CollisionTerm
 from beans.particle import LearnedParticle
@@ -29,13 +26,12 @@ class BestCollisionTerm(CollisionTerm):
         self.condition_prior = condition_prior
 
     def get_amplitude(self, p):
-        """coupling^2 per outer row, read off the live prepared particle so that a row's coupling
-        and its f are the same physical point."""
-        shape_carrier = torch.ones_like(p[..., 0, 0])  # (B, N)
+        """coupling^2, read off the live prepared particle so that a row's coupling and its f are
+        the same physical point. Broadcasts against the (B, N) integrand."""
         if "coupling" not in self.condition_prior:
-            return self.coupling**2 * shape_carrier
+            return self.coupling**2
         factor = self.condition_prior.value("coupling", self.particles[0].condition)
-        return self.coupling**2 * factor.reshape(-1, 1) * shape_carrier
+        return self.coupling**2 * factor.reshape(-1, 1)
 
 
 class StaticBox(Bath):

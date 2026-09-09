@@ -1,12 +1,6 @@
 """Semi-analytical 2->2 collision rate C(p1) for a constant |M|^2 and equal masses m1=m2=m3=m4 --
-the benchmark the BEST Fig 2 Monte-Carlo curves are read against.
-
-Each of the three axes is handled according to its own singularity, so C(p1) comes out smooth in
-p1: the angle between p1 and p3 is integrated in closed form, the p3 axis absorbs its sqrt kink at
-p3=p1 into t = sign(p3-p1)*sqrt(|p3-p1|), and the partner axis (p4 backward, p2 forward) starts at
-its moving kinematic threshold and clusters as (p - threshold) ~ u^2. Both grid axes put that
-moving boundary on an endpoint; masked on a fixed grid it would snap to whichever cell it lands
-in, costing O(1/n) with an erratic sign in p1."""
+the benchmark the BEST Fig 2 Monte-Carlo curves are read against. Each axis is discretized against
+its own singularity, so C(p1) comes out smooth in p1."""
 
 import math
 
@@ -68,9 +62,10 @@ def _partner_grid(E_needed, mass, p_min, p_max, n):
 
     Starting at the threshold puts the integrand's jump on an endpoint, where the trapezoidal rule
     is exact, and clustering as (p - lo) ~ u^2 matches the square-root opening of phase space above
-    it. Both are needed. Rows with no allowed region collapse to lo == p_max, a zero-width grid
-    integrating to 0, which is the right answer for them."""
-    lo = (E_needed.clamp(min=mass) ** 2 - mass**2).clamp(min=0.0).sqrt()
+    it. Both are needed: masked on a fixed grid the moving boundary would snap to whichever cell it
+    lands in, costing O(1/n) with an erratic sign in p1. Rows with no allowed region collapse to
+    lo == p_max, a zero-width grid integrating to 0, which is the right answer for them."""
+    lo = (E_needed.clamp(min=mass) ** 2 - mass**2).sqrt()
     lo = lo.clamp(min=p_min).clamp(max=p_max).unsqueeze(-1)
     frac = torch.linspace(0.0, 1.0, n, device=lo.device, dtype=lo.dtype)
     return lo + (p_max - lo) * frac**2
@@ -119,71 +114,65 @@ def analytic_collision_2to2(
         p1v = p1_c.reshape(c, 1, 1)
         E1 = (p1_c**2 + mass2).sqrt()  # (c,)
         E1v = E1.reshape(c, 1, 1)
+        prefactor = (2.0 / (2 * math.pi) ** 4) / (2 * E1)
         f1 = get_f(p1_c.reshape(c, 1)).reshape(c, 1, 1)
 
-        # p3, the singular axis of both branches: one t-substitution grid shared between them
+        # p3, the singular axis of both branches, is dim=1 in both with the partner leg on dim=2
         p3, t3, jac3 = _substitution_grid(p1_c, p_min, p_max, n_sub)  # each (c, n_sub)
-        f3 = get_f(p3)  # (c, n_sub)
+        p3v = p3.reshape(c, n_sub, 1)
+        E3v = (p3v**2 + mass2).sqrt()
+        f3v = get_f(p3).reshape(c, n_sub, 1)
 
-        # --- backward/gain: outer axes p3 (substitution, dim=1) x p4 (threshold, dim=2) ---------
+        # --- backward/gain: p3 (substitution) x p4 (threshold) ---------------------------------
         # E2 = E3+E4-E1 (derived), p2 = sqrt(E2^2-m^2). E2 >= m bounds p4 from below, per (p1,p3).
-        p3_bw = p3.reshape(c, n_sub, 1)
-        E3_bw = (p3_bw**2 + mass2).sqrt()
-        p4_bw = _partner_grid((mass + E1v - E3_bw).squeeze(-1), mass, p_min, p_max, n_F)
+        p4_bw = _partner_grid((mass + E1v - E3v).squeeze(-1), mass, p_min, p_max, n_F)
         E4_bw = (p4_bw**2 + mass2).sqrt()
-        E2_bw = E3_bw + E4_bw - E1v
+        E2_bw = E3v + E4_bw - E1v
         p2_bw = (E2_bw**2 - mass2).clamp(min=0.0).sqrt()
-        gamma_bw = E3_bw * E4_bw - E1v * E3_bw - E1v * E4_bw
+        gamma_bw = E3v * E4_bw - E1v * E3v - E1v * E4_bw
 
-        F_bw = _kinematic_F(p1v, p3_bw, p4_bw, gamma_bw, Q, tiny)  # (c, n_sub, n_F)
+        F_bw = _kinematic_F(p1v, p3v, p4_bw, gamma_bw, Q, tiny)  # (c, n_sub, n_F)
 
-        f3_bw = f3.reshape(c, n_sub, 1)
         # get_f only takes (B, N), its mass_T being a rigid (B, 1): flatten the grid, then restore
         f4_bw = get_f(p4_bw.reshape(c, n_sub * n_F)).reshape(c, n_sub, n_F)
         f2_bw = get_f(p2_bw.reshape(c, n_sub * n_F)).reshape(c, n_sub, n_F)
         integrand_bw = (
-            (p3_bw**2 / (2 * E3_bw))
+            (p3v**2 / (2 * E3v))
             * (p4_bw**2 / (2 * E4_bw))
             * F_bw
-            * f3_bw
+            * f3v
             * f4_bw
             * (1 + f1)
             * (1 + f2_bw)
         )
         inner_bw = torch.trapezoid(integrand_bw, p4_bw, dim=2)  # (c, n_sub): partner axis first
-        result_bw = torch.trapezoid(inner_bw * jac3, t3, dim=1)  # (c,): substitution axis
-        C_BW = (2.0 / (2 * math.pi) ** 4) / (2 * E1) * result_bw
+        C_BW = prefactor * torch.trapezoid(inner_bw * jac3, t3, dim=1)  # substitution axis
 
-        # --- forward/loss: outer axes p2 (threshold, dim=1) x p3 (substitution, dim=2) ----------
+        # --- forward/loss: p3 (substitution) x p2 (threshold) -----------------------------------
         # the backward integral with (1,2) <-> (3,4) swapped: the incoming pair is now (1,2), so p3
         # is an outgoing leg and it is p2 that carries the threshold.
         # E4 = E1+E2-E3 (derived), p4 = sqrt(E4^2-m^2). E4 >= m bounds p2 from below, per (p1,p3).
-        p3_fw = p3.reshape(c, 1, n_sub)
-        E3_fw = (p3_fw**2 + mass2).sqrt()
-        p2_thresh = _partner_grid((mass + E3_fw - E1v).squeeze(1), mass, p_min, p_max, n_F)
-        p2_fw = p2_thresh.transpose(1, 2)  # (c, n_F, n_sub)
+        p2_fw = _partner_grid((mass + E3v - E1v).squeeze(-1), mass, p_min, p_max, n_F)
         E2_fw = (p2_fw**2 + mass2).sqrt()
-        E4_fw = E1v + E2_fw - E3_fw
+        E4_fw = E1v + E2_fw - E3v
         p4_fw = (E4_fw**2 - mass2).clamp(min=0.0).sqrt()
-        gamma_fw = E1v * E2_fw - E1v * E3_fw - E2_fw * E3_fw
+        gamma_fw = E1v * E2_fw - E1v * E3v - E2_fw * E3v
 
-        F_fw = _kinematic_F(p1v, p3_fw, p2_fw, gamma_fw, Q, tiny)  # (c, n_F, n_sub)
+        F_fw = _kinematic_F(p1v, p3v, p2_fw, gamma_fw, Q, tiny)  # (c, n_sub, n_F)
 
-        f3_fw = f3.reshape(c, 1, n_sub)
-        f2_fw = get_f(p2_fw.reshape(c, n_F * n_sub)).reshape(c, n_F, n_sub)
-        f4_fw = get_f(p4_fw.reshape(c, n_F * n_sub)).reshape(c, n_F, n_sub)
+        f2_fw = get_f(p2_fw.reshape(c, n_sub * n_F)).reshape(c, n_sub, n_F)
+        f4_fw = get_f(p4_fw.reshape(c, n_sub * n_F)).reshape(c, n_sub, n_F)
         integrand_fw = (
             (p2_fw**2 / (2 * E2_fw))
-            * (p3_fw**2 / (2 * E3_fw))
+            * (p3v**2 / (2 * E3v))
             * F_fw
             * f1
             * f2_fw
-            * (1 + f3_fw)
+            * (1 + f3v)
             * (1 + f4_fw)
         )
-        inner_fw = torch.trapezoid(integrand_fw, p2_fw, dim=1)  # (c, n_sub): partner axis first
-        result_fw = torch.trapezoid(inner_fw * jac3, t3, dim=1)  # (c,): substitution axis
-        C_FW = (2.0 / (2 * math.pi) ** 4) / (2 * E1) * result_fw
+        inner_fw = torch.trapezoid(integrand_fw, p2_fw, dim=2)  # (c, n_sub): partner axis first
+        C_FW = prefactor * torch.trapezoid(inner_fw * jac3, t3, dim=1)  # substitution axis
 
         nets.append(multiplicity * coupling**2 * (C_BW - C_FW))
 

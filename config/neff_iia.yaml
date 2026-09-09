@@ -38,6 +38,5 @@ evolution:
  dlogx: 0.02
 
 em_closure:
- enabled: false      # its rho_EM0 baseline (bath._em_moments) is ideal e+-/photon only,
-                     # so under BSM the closure curves are offset by rho_BSM; the
-                     # experiment warns if re-enabled
+ enabled: false      # its rho_EM0 baseline (bath.em_moments) is ideal e+-/photon only, so
+                     # under BSM the closure curves are offset by rho_BSM

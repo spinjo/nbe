@@ -2,9 +2,10 @@
 
 
 class ParameterTrajectory:
-    def __init__(self, module, particles):
+    def __init__(self, module, particles, condition):
         self.module = module
         self.particles = particles
+        self.condition = condition
         self._snaps = {}
 
     def snapshot(self, logx):
@@ -12,12 +13,12 @@ class ParameterTrajectory:
             k: v.detach().clone() for k, v in self.module.state_dict().items()
         }
 
-    def restore_nearest(self, logx, condition):
+    def restore_nearest(self, logx):
         nearest = min(self._snaps, key=lambda snap_logx: abs(snap_logx - logx))
         self.module.load_state_dict(self._snaps[nearest])
         for particle in self.particles:
             particle.set_logx(logx)
-            particle.prepare(condition)
+            particle.prepare(self.condition)
         return nearest
 
     @property

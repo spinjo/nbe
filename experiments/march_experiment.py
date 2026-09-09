@@ -9,7 +9,7 @@ from hydra.utils import instantiate
 from beans.distributed import broadcast_
 from beans.logger import LOGGER
 from beans.ode import ParameterTrajectory
-from beans.pretrain import equilibrium_pretrain_batches, validation_grid
+from beans.pretrain import equilibrium_pretrain_batches, fisher_rao_weights, validation_grid
 from beans.telemetry import Telemetry
 from experiments.base_experiment import BaseExperiment
 from experiments.eval_utils import (
@@ -18,9 +18,42 @@ from experiments.eval_utils import (
     setpoint_vals,
     xdependence_point,
 )
-from experiments.march import log_step, report_floor_commits, run_march
+from experiments.march import run_march
 from experiments.pretrain import enforce_pretrain_gate, madnis_pretrain
-from experiments.stepper_factory import build_stepper, make_controller, make_scheme
+from experiments.stepper_factory import build_stepper, make_controller, make_scheme, pi_dlogx_floor
+
+
+def log_step(logger, telemetry, clock_str, last, *, extra="", tol=None):
+    """Emit one committed/held step's log line from the open telemetry slot, plus the pin-skip
+    event. `clock_str` and `extra` (the physics suffix inserted after e/e0) are caller-formatted."""
+    line = telemetry.step_line(clock_str, extra=extra)
+    if last["converged"]:
+        logger.info(line)
+    elif last.get("rolled_back"):
+        logger.warning(f"{line} -- HELD")
+    else:
+        err = last.get("err")
+        suffix = f" err={err:.2g}>tol={tol:.2g}" if (err is not None and tol is not None) else ""
+        logger.info(f"{line} -- FLOOR-COMMIT{suffix}")
+    if last.get("pin_skipped"):
+        logger.warning("[event] pin-skip (no leverage)")
+
+
+def report_floor_commits(cfg, committed, floor_commits):
+    """Closing verdict on the accuracy gate (shared by best / neff): a march made mostly of
+    floor-commits finished by relaxing the tolerance rather than by converging -- except where the
+    nominal dlogx already sits at the pi floor and the controller has no shrink room at all."""
+    if not committed or floor_commits / committed <= 0.5:
+        return
+    ev = cfg.evolution
+    floor = pi_dlogx_floor(ev) if ev.step_control == "pi" else None
+    head = (
+        f"{floor_commits}/{committed} committed steps were FLOOR-COMMITs (accepted despite err>tol)"
+    )
+    if floor is not None and float(ev.dlogx) <= floor * (1 + 1e-9):
+        LOGGER.info(f"{head}: dlogx starts at the {floor:g} step floor, so this is expected here.")
+    else:
+        LOGGER.warning(f"{head}: the march completed by tolerance relaxation, not convergence.")
 
 
 class MarchingExperiment(BaseExperiment):
@@ -53,6 +86,7 @@ class MarchingExperiment(BaseExperiment):
         self.trajectory = ParameterTrajectory(
             torch.nn.ModuleList(self._trajectory_modules()),
             particles=self._trajectory_particles(),
+            condition=self.condition0,
         )
         self.scheme = make_scheme(self.cfg)
         self.controller = make_controller(self.cfg, self.scheme)
@@ -101,7 +135,7 @@ class MarchingExperiment(BaseExperiment):
     def _trajectory_modules(self):
         """The modules a march snapshot carries; neff adds an EM species that is not one of
         self.particles."""
-        return list(self._marched())
+        return self._marched()
 
     def _trajectory_particles(self):
         """The species a restore must set_logx and prepare; neff adds the photon, which shares the
@@ -126,11 +160,15 @@ class MarchingExperiment(BaseExperiment):
             particle.set_logx(self.logx0)
         worst = None
         for i in range(self.gate_conditions.shape[0]):
-            residuals = []
+            residuals, weights = [], []
             for particle, y in zip(self.particles, self.val_grids, strict=True):
                 particle.prepare(self.gate_conditions[i : i + 1])
-                residuals.append(particle.live_g(y) - particle.equilibrium_g(y))
-            metrics = self._residual_metrics(*residuals)
+                target = particle.equilibrium_g(y)
+                residuals.append(particle.live_g(y) - target)
+                # the fit's own Fisher-Rao weight, minus the 1/q importance correction: the
+                # validation grid is deterministic, so there is no sampling density to divide out
+                weights.append(fisher_rao_weights(torch.zeros_like(target), target))
+            metrics = self._residual_metrics(*residuals, weights=weights)
             if worst is None or metrics[0] > worst[0]:
                 worst = metrics
         for particle in self.particles:
@@ -244,14 +282,12 @@ class MarchingExperiment(BaseExperiment):
             ev,
             logx0=self.logx0,
             logx_max=self.logx_max,
-            condition0=self.condition0,
             telemetry=self.telemetry,
         )
         held = committed = floor_commits = 0
         for logx_new, dlogx, last in march:
             held_slot = last["rolled_back"]
             extra = self._record_step(logx_new, dlogx, held_slot)
-            self.telemetry.rec("dt", dlogx)
             clock = f"{self.CLOCK}={logx_new:{self.CLOCK_FMT}}"
             log_step(LOGGER, self.telemetry, clock, last, extra=extra or "", tol=tol)
             # a held slot did not advance, so its attempted endpoint is a spurious clock
@@ -300,22 +336,19 @@ class MarchingExperiment(BaseExperiment):
             self._append_march_curves(logx, dlogx, state)
         self.telemetry.rec("n_over_n0", state["n"] / self.n_start)
         self.telemetry.rec("e_over_e0", state["e"] / self.e_start)
-        return " ".join(self._relic_meters(state) + self._step_line_extra(state, held))
-
-    def _relic_meters(self, state):
-        """Record the n/n_eq freeze-out relic; returns its log-line part."""
-        if not self.RELIC_METER:
-            return []
-        self.telemetry.rec("n_over_neq", state["n"] / state["n_eq"])
-        return [f"n/n_eq={state['n'] / state['n_eq']:.3f}"]
+        return " ".join(self._step_line_extra(state, held))
 
     def _append_march_curves(self, logx, dlogx, state):
         """Hook: the experiment's own committed-step curves. dlogx is None at the x0 boundary
         point, which _record_start records outside the step loop."""
 
     def _step_line_extra(self, state, held):
-        """Hook: further log-line parts for this slot (neff's T_EM / N_eff)."""
-        return []
+        """This slot's physics log-line parts; records the n/n_eq freeze-out relic. Subclasses
+        extend it (neff's T_EM / N_eff) or replace it (phi4_n's per-species meters)."""
+        if not self.RELIC_METER:
+            return []
+        self.telemetry.rec("n_over_neq", state["n"] / state["n_eq"])
+        return [f"n/n_eq={state['n'] / state['n_eq']:.3f}"]
 
     def _report_march(self, committed, held, floor_commits):
         LOGGER.info(f"Finished marching {committed} committed steps ({held} held)")
@@ -340,7 +373,7 @@ class MarchingExperiment(BaseExperiment):
         anchored = len(self.n_start_species) == len(self.particles)
         LOGGER.info("Evaluation walk (clock; per-species n/n_eq, |C/H|):")
         for logx in self._eval_logxs():
-            self.trajectory.restore_nearest(logx, self.condition0)
+            self.trajectory.restore_nearest(logx)
             points = [
                 xdependence_point(
                     particle,
@@ -389,13 +422,13 @@ class MarchingExperiment(BaseExperiment):
         logxs = self.trajectory.logxs
         idx = torch.linspace(0, len(logxs) - 1, min(5, len(logxs))).round().long().tolist()
         for logx in (logxs[i] for i in dict.fromkeys(idx)):
-            self.trajectory.restore_nearest(logx, self.condition0)
+            self.trajectory.restore_nearest(logx)
             out[self._clock_value(logx)] = (
                 {ip: setpoint_vals(p, z) for ip, p in enumerate(self.particles)}
                 if self.SETPOINTS_MULTI
                 else setpoint_vals(self.particles[0], z)
             )
-        self.trajectory.restore_nearest(self.logx0, self.condition0)  # leave it at the boundary
+        self.trajectory.restore_nearest(self.logx0)  # leave it at the boundary
         return out
 
     # --- plots --------------------------------------------------------------------------------

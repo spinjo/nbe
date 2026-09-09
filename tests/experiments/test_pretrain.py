@@ -142,9 +142,9 @@ class _StepperStub:
     """The attributes madnis_pretrain reads off ODEStepper (it deliberately mirrors run_step's
     per-iteration preparation instead of importing the stepper)."""
 
-    def __init__(self, particles, bath, condition_dim=0):
+    def __init__(self, particles, condition_dim=0):
         self.particles = particles
-        self._extra_particles = []
+        self._all_particles = list(particles)
         self.ips = list(range(len(particles)))
         self.tel = Telemetry(len(particles), 100)
         self.condition_dim = condition_dim
@@ -171,7 +171,6 @@ def _madnis_cfg(**pretrain):
         iterations=3,
         batchsize=4,
         nsamples=8,
-        train_nsamples=2,
         plateau_patience=50,
         plateau_tol=0.02,
     )
@@ -188,23 +187,18 @@ def _pretrain_fixture(cfg):
 
     particle = direct_particle(mass=1.0, is_boson=True)
     bath = madnis_bath([particle], (0, 0), (0, 0, 0), madnis=cfg.collision.madnis)
-    return _StepperStub([particle], bath), bath, torch.zeros(1, 0)
+    return _StepperStub([particle]), bath, torch.zeros(1, 0)
 
 
 def test_madnis_pretrain_trains_and_records_curves():
-    """The pretrain publishes its curves and meters as telemetry aux, one entry per iteration."""
-    from tests.beans.conftest import TRAIN_CFG
-
+    """The pretrain publishes its curves as telemetry aux, one entry per iteration."""
     cfg = _madnis_cfg()
     stepper, bath, condition0 = _pretrain_fixture(cfg)
     madnis_pretrain(stepper, bath, cfg, logx0=0.0, condition0=condition0)
     aux = stepper.tel.aux
     assert len(aux["madnis_pretrain_loss_pre"]) == 3
     assert len(aux["madnis_pretrain_ess"]) == 3
-    assert len(aux["madnis_pretrain_std_ratio"]) == 1  # one per species
     assert len(aux["madnis_pretrain_wall"]) == 1
-    # the pretrain's train_nsamples override is restored for the march that follows
-    assert bath.process_list[0].madnis.trainer.train_nsamples == TRAIN_CFG["train_nsamples"]
 
 
 def test_madnis_pretrain_is_a_noop_when_disabled():

@@ -536,13 +536,18 @@ class BaseExperiment:
         raise NotImplementedError()
 
     @staticmethod
-    def _residual_metrics(*residuals):
-        """(0.5*sum r^2, mean|r|) pooled over every residual tensor -- one validation point's pair."""
+    def _residual_metrics(*residuals, weights=None):
+        """(0.5*sum w r^2, mean w|r|) pooled over every residual tensor -- one validation point's
+        pair. `weights` is one mean-1 normalized tensor per residual, or None for the plain
+        reduction."""
         n = sum(r.numel() for r in residuals)
-        return (
-            0.5 * sum(float((r**2).sum()) for r in residuals),
-            sum(float(r.abs().sum()) for r in residuals) / max(n, 1),
-        )
+        ws = [None] * len(residuals) if weights is None else weights
+        loss = abs_sum = 0.0
+        for r, w in zip(residuals, ws, strict=True):
+            wr = r if w is None else w.reshape(r.shape) * r
+            loss += 0.5 * float((wr * r).sum())
+            abs_sum += float(wr.abs().sum())
+        return loss, abs_sum / max(n, 1)
 
     def _record_validation(self, val_loss, val_mae):
         """Commit one validation point and return the loss (early stopping reads it).

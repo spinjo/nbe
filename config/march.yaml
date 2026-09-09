@@ -102,7 +102,6 @@ collision:
    iterations: 300        # cap; the plateau rule usually exits earlier
    batchsize: 128         # outer y1 rows per term per iteration
    nsamples: 250          # inner MC per outer row
-   train_nsamples: null   # override training.train_nsamples during pretrain; null -> same
    plateau_patience: 50   # iters without >plateau_tol relative improvement (25-wide MA) -> stop
    plateau_tol: 0.02
 

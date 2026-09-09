@@ -21,9 +21,8 @@ import math
 import torch
 import torch.nn.functional as F
 
-from beans.generator import GammaMixture, RelativeKineticEnergyGenerator
+from beans.generator import GammaMixture, RelativeKineticEnergyGenerator, pad_like
 from beans.particle import LearnedParticle, ParticleState, _DirectParams
-from beans.stratified import pad_like
 
 
 def weighted_moment(

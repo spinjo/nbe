@@ -249,10 +249,10 @@ def _plot_xdependence(cfg, plot_path, plot_dict):
     overlays = {}
     T_EM = (feats.get("T_EM") or {}).get("mean")
     if T_EM and "temperature" in feats:
-        overlays["temperature"] = [(T_EM, dict(color="C1", ls="-", lw=1), r"$T_\mathrm{EM}$")]
+        overlays["temperature"] = (T_EM, dict(color="C1", ls="-", lw=1), r"$T_\mathrm{EM}$")
     ref = plot_dict["eval_T_ref_ratio"]
     if ref and len(ref) == len(x):
-        overlays["T_EM_ratio"] = [(ref, dict(color="k", ls="--", lw=1), "entropy reference")]
+        overlays["T_EM_ratio"] = (ref, dict(color="k", ls="--", lw=1), "entropy reference")
     conserved = moments_conserved(cfg)
     suffix = "conservation" if conserved else "not conserved: physics + error"
     labels = dict(_NEFF_LABELS, n_over_n_start=rf"$n_{{\nu_e}} / n_{{\nu_e}}(x_0)$ ({suffix})")
@@ -264,7 +264,7 @@ def _plot_xdependence(cfg, plot_path, plot_dict):
         log_clock=plot_dict["log_clock"],
         feature_order=_NEFF_ORDER,
         labels=labels,
-        hlines={"e_over_e_start": None, "n_over_n_start": 1.0 if conserved else None},
+        hlines={"n_over_n_eq": 1.0} | ({"n_over_n_start": 1.0} if conserved else {}),
         overlays=overlays,
     )
 

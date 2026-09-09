@@ -14,12 +14,10 @@ import math
 import torch
 
 from beans.bath import CollisionTerm
+from beans.generator import pad_like
 from beans.kinematics import minkowski_inner
 from beans.linalg import arrowhead_eigh, matmul_small
-from beans.stratified import pad_like
 from experiments.neff import mixing as mx
-
-N_FLAVOURS = len(mx.FLAVOURS)
 
 
 def scale_factor(electron):
@@ -39,14 +37,14 @@ def transfer_matrix(V, U):
 
 def _pad_matrix_like(m, ref):
     """(B, 3, 3) -> (B, 1, ..., 1, 3, 3), the per-control-point pad rule for a matrix."""
-    return m.reshape(m.shape[0], *([1] * (ref.ndim - 1)), N_FLAVOURS, N_FLAVOURS)
+    return m.reshape(m.shape[0], *([1] * (ref.ndim - 1)), mx.N_FLAVOURS, mx.N_FLAVOURS)
 
 
 def _traceless(m):
     """m - Tr[m]/3 * 1, per matrix. The identity commutes with H_eff, so only this part acts."""
     tr = m.diagonal(dim1=-2, dim2=-1).sum(-1)
-    eye = torch.eye(N_FLAVOURS, dtype=m.dtype, device=m.device)
-    return m - (tr / N_FLAVOURS)[..., None, None] * eye
+    eye = torch.eye(mx.N_FLAVOURS, dtype=m.dtype, device=m.device)
+    return m - (tr / mx.N_FLAVOURS)[..., None, None] * eye
 
 
 class MatterFrame:
@@ -102,7 +100,7 @@ class MatterFrame:
         y64 = y.double()
         rho_ep = e.ideal_rho_plus_P.double()
         rho_nu = (
-            torch.zeros(N_FLAVOURS, N_FLAVOURS, dtype=torch.float64, device=y.device)
+            torch.zeros(mx.N_FLAVOURS, mx.N_FLAVOURS, dtype=torch.float64, device=y.device)
             if self._rho_nu is None
             else _pad_matrix_like(self._rho_nu, y64)
         )
@@ -227,12 +225,7 @@ class ATAOState:
 
 
 class ATAOCollisionTerm(CollisionTerm):
-    """A QKE process for one marched eigenstate, on that species' own outer draw.
-
-    The matrix kernels are evaluated on the full F at every leg and the observed species' rate is
-    the projection (V^H . V)_ii there. Both the net term and the Patankar rate come back on the
-    standard scalar (Ns, N) contract, so the ordinary `Bath` step-term path applies.
-    """
+    """A QKE process for one marched eigenstate, on that species' own outer draw."""
 
     def __init__(
         self,
@@ -273,15 +266,15 @@ class ATAOCollisionTerm(CollisionTerm):
         # the gain and loss anticommutators are this eigenstate's rates and their difference is the
         # net term, so one evaluation serves both whether or not the breakdown is asked for
         gain, _, loss, _ = mx.collision_gain_loss(re_g, im_g, re_l, im_l, R1, I1)
-        self.results = {"integrand": self.multiplicity * project(gain - loss, v1) * det}
+        prefactor = self.multiplicity * det
+        self.results = {"integrand": prefactor * project(gain - loss, v1)}
         if with_kappa:
             # kappa_i = Ghat_i + Lhat_i, affine in f_i because G is diagonal in this basis -- which
             # is exactly the structure get_Lambda's Patankar rate has
-            kappa = project(re_g + re_l, v1)
-            self.results["integrand_kappa"] = self.multiplicity * kappa * det
+            self.results["integrand_kappa"] = prefactor * project(re_g + re_l, v1)
         if breakdown:
-            self.results["integrand_gain"] = self.multiplicity * project(gain, v1) * det
-            self.results["integrand_loss"] = self.multiplicity * project(loss, v1) * det
+            self.results["integrand_gain"] = prefactor * project(gain, v1)
+            self.results["integrand_loss"] = prefactor * project(loss, v1)
         if for_training and self.madnis is not None:  # same contract as the base term
             self.madnis.finish_stash(self.results["integrand"])
 
