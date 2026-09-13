@@ -19,23 +19,22 @@ def _compose(name, overrides=None):
 
 
 def test_detbal_default_is_the_direct_parameter_head():
-    """condition_dim and force_mlp exist in the composed config, not just as code defaults, and
-    select the direct-params head."""
+    """condition_dim exists in the composed config, not just as a code default, and selects the
+    direct-params head."""
     cfg = _compose("detbal")
     assert "condition_dim" in cfg.particle0 and cfg.particle0.condition_dim == 0
-    assert "force_mlp" in cfg.particle0 and cfg.particle0.force_mlp is False
 
 
-def test_inner_mc_allocation_is_one_bool():
-    """The per-process inner-MC split is a single bool, and a stale override of the older
-    collision.allocation section must fail to compose rather than silently do nothing."""
+def test_inner_mc_allocation_has_no_config_surface():
+    """The per-process inner-MC split is always dynamic, and a stale override of a retired
+    allocation key must fail to compose rather than silently do nothing."""
     for name in ("best_2to3", "neff_nomix", "phi4_1"):
         cfg = _compose(name)
-        assert "allocation" not in cfg.collision
-        assert cfg.collision.allocate_dynamic is True
+        assert "allocation" not in cfg.collision and "allocate_dynamic" not in cfg.collision
 
-    with pytest.raises(ConfigCompositionException):
-        _compose("best_2to3", ["collision.allocation.mode=uniform"])
+    for stale in ("collision.allocation.mode=uniform", "collision.allocate_dynamic=false"):
+        with pytest.raises(ConfigCompositionException):
+            _compose("best_2to3", [stale])
 
 
 def test_collision_npz_dir_off_by_default_on_for_the_paper_config():
@@ -217,8 +216,6 @@ def test_neff_atao_config_marches_three_eigenstates_on_the_default_scheme():
         "dm2_21",
         "dm2_3l_no",
         "dm2_3l_io",
-        "m_W",
-        "m_Z",
         "coupling_scheme",
         "sin2w_shift",
         "self_potential",
@@ -242,21 +239,17 @@ def test_neff_atao_config_marches_three_eigenstates_on_the_default_scheme():
 
 
 @pytest.mark.parametrize("shift", [None, 1e-9])
-def test_electron_particle_solver_diag_shift_reaches_both_targets(shift):
-    """electron_particle.solver_diag_shift has to construct under both classes the node resolves
-    to, because experiments/neff/experiment.py rewrites its _target_ at runtime."""
+def test_electron_particle_solver_diag_shift_reaches_the_em_particle(shift):
+    """electron_particle.solver_diag_shift constructs under EMParticle, the class
+    experiments/neff/experiment.py retargets the node to at runtime."""
     over = [] if shift is None else [f"electron_particle.solver_diag_shift={shift}"]
     cfg = _compose("neff_nomix", ["model.background.qed_order=3", *over])
     m = cfg.model
     want = 1e-12 if shift is None else shift
 
-    plain = instantiate(cfg.electron_particle, _convert_="all")
-    assert plain.solver_diag_shift == want
-
     e = cfg.electron_particle.copy()
     with open_dict(e):  # what init_physics does to the node before instantiate
         e._target_ = "experiments.neff.particle.EMParticle"
-        e.learn_temperature = True
         e.is_boson, e.mass, e.mass0, e.dofs = (
             False,
             m.electron.mass,

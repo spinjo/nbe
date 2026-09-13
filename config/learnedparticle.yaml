@@ -5,7 +5,6 @@ defaults:
 _target_: beans.particle.LearnedParticle
 
 condition_dim: 0        # 0 -> direct nn.Parameter (no MLP); >0 -> condition-dependent MLP head
-force_mlp: false        # at condition_dim=0, use an MLP on a fixed input instead of direct params
 pauli_oversample: 2
 
 generator_kwargs:

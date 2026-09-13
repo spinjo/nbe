@@ -8,7 +8,6 @@ import torch
 from beans.natgrad.pins import PinChannel
 from beans.natgrad.solvers import (
     AssembledSVDSolver,
-    GradientSolver,
     GramEighSolver,
     NaiveEighSolver,
 )
@@ -45,9 +44,7 @@ def _bound(solver, J, w, rows, gnorm, rcond=1e-10):
     return PinChannel(rows, torch.as_tensor(gnorm), rcond=rcond).bind(solver)
 
 
-@pytest.mark.parametrize(
-    "solver_cls", [NaiveEighSolver, GramEighSolver, AssembledSVDSolver, GradientSolver]
-)
+@pytest.mark.parametrize("solver_cls", [NaiveEighSolver, GramEighSolver, AssembledSVDSolver])
 @pytest.mark.parametrize(
     "rcond,diag_shift", [(1e-12, 0.0), (1e-12, 1e-8), (1e-8, 0.0), (0.0, 1e-5)]
 )

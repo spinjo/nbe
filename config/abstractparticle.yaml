@@ -12,4 +12,3 @@ net:
  activation: tanh
  hidden_channels: 64
  hidden_layers: 3
- dropout_prob: null

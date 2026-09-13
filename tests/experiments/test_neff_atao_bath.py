@@ -2,11 +2,8 @@
 
 import pytest
 import torch
-from omegaconf import OmegaConf
 
-from beans.madnis import MadnisSampler, TrainStash
 from experiments.neff import mixing as mx
-from tests.beans.conftest import MADNIS_CFG, TRAIN_CFG
 from tests.experiments.neff_atao_fixtures import NS
 from tests.experiments.neff_atao_fixtures import build as _build
 from tests.experiments.neff_atao_fixtures import degenerate as _degenerate
@@ -44,19 +41,6 @@ def test_the_atao_step_term_is_a_scalar_patankar_term():
         assert bool(torch.isfinite(term.step_term).all())
 
 
-def test_the_madnis_training_stash_is_left_consumable():
-    """The overridden contribution still finishes the stash FlowTrainer.step consumes."""
-    bath, _, _, y = _build()
-    proc = bath.process_list_by_particle[1][0]
-    cfg = OmegaConf.merge(MADNIS_CFG, {"training": TRAIN_CFG})
-    proc.madnis = MadnisSampler(proc, cfg, torch.device("cpu"))
-    y1 = y.reshape(-1, 1)
-    proc.madnis.train_denom = torch.ones(NS, 1)  # the bath's 2*E1*H, which this call bypasses
-    torch.manual_seed(31)
-    proc.collision_contribution(8, y1=y1, breakdown=False, for_training=True)
-    assert isinstance(proc.madnis.stash, TrainStash)
-
-
 def test_the_flavour_matrix_is_frame_independent_only_when_the_eigenstates_agree():
     """F = f*1 in every frame for a degenerate state, and carries a coherence otherwise."""
     bath, _, diag, y = _build()
@@ -87,7 +71,6 @@ def test_the_diagnostics_report_both_atao_conditions():
     out = bath.atao_diagnostics(y)
     assert set(out) == {
         "gap_over_H",
-        "f_split",
         "atao_risk",
         "rho_nu_split",
         "rho_nu_e",
@@ -116,23 +99,11 @@ def test_the_risk_meter_is_gated_on_the_state_being_split():
 
     _heat(diag[0], 0.5)
     out = bath.atao_diagnostics(y)
-    assert out["f_split"] > 0.1  # split now, but not where the frame is slow
     assert out["atao_risk"] < 1e-2
 
     hubble = bath.get_hubble
     bath.get_hubble = lambda *a, **k: hubble(*a, **k) * 1e12  # no pair adiabatic anywhere
     assert bath.atao_diagnostics(y)["atao_risk"] > 1e-2
-
-
-def test_the_split_meter_is_number_weighted_not_a_raw_max():
-    """A factor-3 split on the emptiest mode must not dominate the meter the way a raw max does."""
-    bath, _, _, y = _build()
-    f = (1.0 / (torch.exp(y) + 1.0))[:, None].repeat(1, N)
-    f[y.argmax(), 0] *= 3.0
-    bath.state.occupancies = lambda _y: f
-    out = bath.atao_diagnostics(y)
-    raw_max = float(((f.amax(dim=-1) - f.amin(dim=-1)) / f.mean(dim=-1)).max())
-    assert out["f_split"] < 0.5 * raw_max
 
 
 def test_the_frame_is_solved_per_row_of_the_conditional_batch():

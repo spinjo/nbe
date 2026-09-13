@@ -12,7 +12,7 @@ from experiments.neff.particle import BSMEMParticle
 from tests.experiments.conftest import DOFS_E, ME, em_kwargs, em_particle
 
 # the paper's chi^2 minimum: phi at 10 MeV, A' at r = 2.01
-PHI_AP = [{"dofs": 2, "mass": 10.0, "is_boson": True}, {"dofs": 3, "mass": 20.1, "is_boson": True}]
+PHI_AP = [{"dofs": 2, "mass": 10.0}, {"dofs": 3, "mass": 20.1}]
 
 
 def _em_kwargs(qed_order=0, num_quad=64):
@@ -76,10 +76,7 @@ def test_entropy_reference_tracks_the_bsm_eos():
 
 def test_entropy_reference_with_light_bsm_dofs():
     """Bosonic dofs that never decouple push T_EM far above the SM window, to (21/4)^(1/3)."""
-    light = [
-        {"dofs": 2, "mass": 1e-3, "is_boson": True},
-        {"dofs": 3, "mass": 2e-3, "is_boson": True},
-    ]
+    light = [{"dofs": 2, "mass": 1e-3}, {"dofs": 3, "mass": 2e-3}]
     bsm = BSMEMParticle(**_em_kwargs(), bsm_species=light).bsm_reference()
     T_end = em_temperature_entropy(
         20.0, logx0=-4.6, me=ME, mass0=ME, dofs_g=2, T0=1.0, electron=_ref_electron(), bsm=bsm

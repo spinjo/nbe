@@ -4,17 +4,17 @@ import torch
 import torch.func
 
 from .jacobian import PerSampleJacobian
-from .solvers import NaiveEighSolver
+from .solvers import NaiveEighSolver, spectrum_diagnostics
 
 
 class NaturalGradientOptimizer(torch.optim.Optimizer):
     """Gauss-Newton optimizer over each particle's requires_grad named_parameters, differentiating
     its pure forward(condition_s, y_s, *natgrad_constants(condition))."""
 
-    DIAGNOSTIC_KEYS = ("sigma_min", "rank", "n_truncated", "sigma_max", "dof")
+    DIAGNOSTIC_KEYS = ("sigma_max", "sigma_min", "rank", "n_truncated", "dof")
     _BACKTRACKS = 30
 
-    def __init__(self, particles, *, solver=None, lr=1.0, chunk_size=None):
+    def __init__(self, particles, *, solver=None, lr=1.0, chunk_size=None, diag_shifts=None):
         self._particles = list(particles)
         # live theta views; requires_grad filtering is the freezing mechanism
         self._params = [
@@ -24,6 +24,8 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         super().__init__([p for d in self._params for p in d.values()], defaults=dict(lr=lr))
         self.chunk_size = chunk_size
         self.solver = solver or NaiveEighSolver()
+        # per-particle damping in place of solver.diag_shift; a None entry keeps solver.diag_shift
+        self._diag_shifts = list(diag_shifts or [None] * len(self._particles))
 
     @property
     def lr(self):
@@ -67,7 +69,7 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         """Factorize into the shared solver at this particle's own damping, restoring the
         configured damping for the next particle."""
         self.solver.factorize(J, rhs, weights=weights)
-        shift = self._particles[i].solver_diag_shift
+        shift = self._diag_shifts[i]
         configured = self.solver.diag_shift
         if shift is not None and shift != configured:
             self.solver.refilter(shift)
@@ -95,7 +97,8 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         if len(batch) != len(self._particles):
             raise ValueError(f"step_batch got {len(batch)} items, {len(self._particles)} particles")
         info = {k: [] for k in ("step_scale", *self.DIAGNOSTIC_KEYS)}
-        losses = []  # kept on device; one fetch for every species at the end
+        # kept on device; every species' loss and solver spectrum come back in one fetch at the end
+        losses, spectra, min_dims = [], [], []
         for i, item in enumerate(batch):
             condition, y, target, weights, channel, w_fn = (*item, None, None)[:6]
             weight_fn = w_fn or (lambda _values, w=weights: w)
@@ -107,10 +110,16 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
                 self._line_search(i, op, target, weight_fn, delta_flat, pre) if apply else None
             )
             losses.append(pre)
+            spectra.append(self.solver.spectrum)
+            min_dims.append(self.solver.min_dim)
             info["step_scale"].append(step_scale)
+        n = len(losses)
+        fetched = torch.cat([torch.stack(losses), *spectra]).tolist()
+        info["loss"] = fetched[:n]
+        for i, min_dim in enumerate(min_dims):
+            diagnostics = spectrum_diagnostics(fetched[n + 4 * i : n + 4 * i + 4], min_dim)
             for k in self.DIAGNOSTIC_KEYS:
-                info[k].append(getattr(self.solver, k))
-        info["loss"] = torch.stack(losses).tolist()
+                info[k].append(diagnostics[k])
         self._opt_called = True  # what step() would set; a scheduler warns without it
         return info
 

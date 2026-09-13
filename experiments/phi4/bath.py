@@ -3,7 +3,7 @@
 import random
 
 from beans.bath import Bath, CollisionTerm
-from beans.logger import LOGGER
+from experiments.logger import LOGGER
 from experiments.phi4.amplitude import get_amp_NLO
 
 
@@ -17,11 +17,12 @@ def _align_lagged(eta, batchsize):
     return None
 
 
-def _lagged_self_energy_eta(particle, condition):
+def _lagged_self_energy_eta(particle, condition, self_energy_from_partner=False):
     """Detached source eta for the NLO thermal self-energy Pi = coupling * eta: the learned
-    in-medium eta lagged by one prepare, falling back to the equilibrium partner during pretrain,
-    before the first prepare, and whenever the lagged rows cannot be aligned."""
-    if not particle.use_equilibrium_self_energy and particle._state is not None:
+    in-medium eta lagged by one prepare, falling back to the equilibrium partner under
+    self_energy_from_partner (the pretrain), before the first prepare, and whenever the lagged rows
+    cannot be aligned."""
+    if not self_energy_from_partner and particle._state is not None:
         eta = _align_lagged(particle.get_eta_density().detach(), condition.shape[0])
         if eta is not None:
             return eta
@@ -31,11 +32,31 @@ def _lagged_self_energy_eta(particle, condition):
     return partner.get_eta_density().detach()
 
 
+def _solve_thermal_mass(particle):
+    """Self-consistent m^2 = m_vac^2 + Pi(eta_eq(m)), by damped fixed-point on the exact eta_eq."""
+    omega, tol = 0.5, 1e-12
+    temperature = particle.get_temperature().unsqueeze(-1)
+    chem_pot = particle.get_chemical_potential().unsqueeze(-1)
+    mass = particle.get_mass(vacuum=True)
+    for _ in range(50):
+        # eta_eq at the trial mass, scratch state read back by the mass_shift closure
+        particle.eta_density = particle._get_equi_moments(
+            temperature=temperature, chemical_potential=chem_pot, mass=mass.unsqueeze(-1)
+        )[0]
+        update = (1 - omega) * mass + omega * particle.get_mass()
+        converged = (update - mass).abs().max() <= tol * mass.abs().clamp(min=tol).max()
+        mass = update
+        if converged:
+            break
+    return mass
+
+
 def _bind_partner_self_energy(particle, coupling):
     """The equilibrium partner solves its own self-consistent thermal mass, so its n_eq/eta_equi
     references sit at m_eff* and the pretrain self-energy source is exact."""
     partner = particle.equilibrium_partner
-    partner.set_self_energy_func(lambda: coupling * partner.get_eta_density())
+    partner.mass_shift = lambda: coupling * partner.get_eta_density()
+    partner.mass_solver = _solve_thermal_mass
 
 
 class SingleParticle(Bath):
@@ -49,10 +70,13 @@ class SingleParticle(Bath):
     ):
         super().__init__(*args, **kwargs)
         assert len(self.particles) == 1
+        self.self_energy_from_partner = False  # the pretrain sets it, read live by mass_shift
 
         if include_NLO:
             p0 = self.particles[0]
-            p0.set_self_energy_func(lambda: coupling * _lagged_self_energy_eta(p0, p0.condition))
+            p0.mass_shift = lambda: coupling * _lagged_self_energy_eta(
+                p0, p0.condition, self.self_energy_from_partner
+            )
             _bind_partner_self_energy(p0, coupling)
 
         self.process_list = [
@@ -82,6 +106,7 @@ class NParticles(Bath):
     ):
         super().__init__(*args, **kwargs)
         assert processes in ["self", "elastic", "all"], f"processes={processes} not supported"
+        self.self_energy_from_partner = False  # the pretrain sets it, read live by mass_shift
 
         self.couplings = {}
         rng = random.Random(coupling_seed)
@@ -98,11 +123,12 @@ class NParticles(Bath):
                 def self_energy(ip=ip):
                     condition = self.particles[ip].condition
                     return sum(
-                        self.couplings[(ip, j)] * _lagged_self_energy_eta(pj, condition)
+                        self.couplings[(ip, j)]
+                        * _lagged_self_energy_eta(pj, condition, self.self_energy_from_partner)
                         for j, pj in enumerate(self.particles)
                     )
 
-                self.particles[ip].set_self_energy_func(self_energy)
+                self.particles[ip].mass_shift = self_energy
                 # only the self term: an O(coupling) approximation that avoids a coupled solve
                 _bind_partner_self_energy(self.particles[ip], self.couplings[(ip, ip)])
 

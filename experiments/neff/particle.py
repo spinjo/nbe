@@ -14,7 +14,7 @@ from experiments.neff.qed import make_qed_nodes, qed_correction
 def boson_rho_P(temperature, mass, dofs, k):
     """(rho, P) of an ideal boson gas at mu=0; k is a (K,) index buffer."""
     arg = k * (mass / temperature).unsqueeze(-1)
-    common = dofs / (2 * math.pi**2)  # mu=0, so the exp(k*mu/T) fugacity is out of the sum
+    common = dofs / (2 * math.pi**2)
     eta = common * temperature**2 * (bessel_zk1(arg) / (2 * k**2)).sum(-1)
     pressure = common * temperature**4 * (bessel_z2k2(arg) / k**4).sum(-1)
     return 3 * pressure + 2 * mass**2 * eta, pressure
@@ -29,25 +29,18 @@ class EMParticle(EquilibriumParticle):
         qed_num_quad_2d: int = 32,
         qed_profile_power: int = 1,
         condition_prior=None,
+        solver_diag_shift: float | None = None,
         **kwargs,
     ):
-        kwargs.setdefault("learn_temperature", True)
-        # the EM fit is noise-free, so the neutrino MLPs' diag_shift must not damp it
-        kwargs.setdefault("solver_diag_shift", 1e-12)
+        kwargs["learn_temperature"] = True  # the yaml base says false; T_EM is the whole fit
         super().__init__(*args, **kwargs)
-        # the experiment's prior, so every amortized axis is read through it rather than re-derived
+        # march damping for this species; None keeps training.natgrad.solver.diag_shift
+        self.solver_diag_shift = None if solver_diag_shift is None else float(solver_diag_shift)
         self.condition_prior = condition_prior or ConditionPrior()
-        assert self.condition_prior.dim == self.condition_dim, (
-            f"the EM head has {self.condition_dim} condition channel(s) but the prior carries "
-            f"{self.condition_prior.dim}: {list(self.condition_prior.axes)}"
-        )
-        if self.condition_dim:  # zeroed output layer -> the conditional head starts at T(c) = T0
-            with torch.no_grad():
-                self.net.output_layer.weight.zero_()
-                self.net.output_layer.bias.zero_()
-        self.photon_dofs = float(photon_dofs)
-        self.qed_order = int(qed_order)
-        self.qed_profile_power = int(qed_profile_power)
+        assert self.condition_prior.dim == self.condition_dim, "EM condition channels != prior axes"
+        self.photon_dofs = photon_dofs
+        self.qed_order = qed_order
+        self.qed_profile_power = qed_profile_power
         assert not self.qed_order or self.dofs == 4, "qed.py bakes in the e+- dofs=4 prefactor"
         # frozen at construction: m/T crosses the laguerre/hermgauss threshold as x evolves
         nodes, weights = get_nodes_weights(self.num_quad, use_hermgauss=self._use_hermgauss)
@@ -83,14 +76,13 @@ class EMParticle(EquilibriumParticle):
         )
 
     def qed_eos_reference(self):
-        """`qed_eos` as a standalone (T, mass) callable for the entropy reference, or None when the
-        corrections are off; the reference builds its scalars on the default device, so hop them."""
+        """qed_eos as a (T, mass) callable that moves its inputs to this device, or None if off."""
         if not self.qed_order:
             return None
         dev = self._em_nodes.device
         return lambda T, mass: self.qed_eos(T.to(dev), mass.to(dev))
 
-    def _rho_em(self, T, mass, control=None):
+    def _rho_em(self, T, mass, control):
         # control is threaded for the BSM subclass, whose species masses need it
         rho_photon = self.photon_dofs * math.pi**2 / 30.0 * T**4
         return self._electron_energy(T, mass) + rho_photon + self.qed_eos(T, mass)[0]
@@ -110,38 +102,20 @@ class EMParticle(EquilibriumParticle):
         T, _ = self._T_mu_from_params(params, mass)
         return self._rho_em(T, mass, condition)
 
-    # rho_EM is y-independent: every outer slot is the same scalar equation, on an identity surface
-    def sample(self, nsamples: int):
+    # rho_EM ignores y, so the outer draw is an identity; sample() stays the real electron's
+    def sample_outer(self, nsamples: int):
         y = self.condition.new_ones(self.condition.shape[0], nsamples)
         return y, torch.zeros_like(y)
 
-    def get_log_prob(self, y: torch.Tensor):
-        return torch.zeros_like(y)
-
-    def sample_outer(self, nsamples: int):
-        return self.sample(nsamples)
-
     def outer_log_prob(self, y: torch.Tensor):
-        return self.get_log_prob(y)
+        return torch.zeros_like(y)
 
     def stratified_law(self):
         return None
 
-    # free incoming legs need real electron momenta, so route the partner surface past the dummies
-    def sample_partner(self, nsamples: int):
-        y, _ = EquilibriumParticle.sample(self, nsamples)
-        return y, EquilibriumParticle.get_log_prob(self, y)
-
-    def partner_log_prob(self, y: torch.Tensor):
-        return EquilibriumParticle.get_log_prob(self, y)
-
 
 class BSMEMParticle(EMParticle):
-    """EMParticle plus extra massive equilibrium bosons in the EM bath, arXiv:2603.22391 iia.
-
-    `bsm_species` is a list of {dofs, mass, is_boson[, r_scaled]} at mu=0 and T_EM, `mass` in the
-    electron's mass units and r_scaled species additionally carrying r(c)/r_mid; they carry no
-    collision processes."""
+    """EMParticle plus massive mu=0 bosons {dofs, mass[, r_scaled]}, arXiv:2603.22391 iia."""
 
     def __init__(self, *args, bsm_species=(), bsm_n_dist: int = 100, **kwargs):
         super().__init__(*args, **kwargs)
@@ -150,7 +124,6 @@ class BSMEMParticle(EMParticle):
         me = float(self._mass)  # the comoving BSM mass is the comoving electron mass times m_i/m_e
         species = []
         for spec in bsm_species:
-            assert bool(spec["is_boson"]), "only bosonic BSM species are implemented"
             assert float(spec["mass"]) > 0.0, "a massless BSM species belongs in photon_dofs"
             r_scaled = bool(spec["r_scaled"]) if "r_scaled" in spec else False
             species.append((float(spec["dofs"]), float(spec["mass"]) / me, r_scaled))
@@ -162,19 +135,14 @@ class BSMEMParticle(EMParticle):
         self.register_buffer("_bsm_k", torch.arange(1, bsm_n_dist + 1).double(), persistent=False)
 
     def bsm_mass_factors(self, control):
-        """(mass-prior factor, r(c)/r_mid) per control point, a plain 1.0 where that axis is off.
-        `control` is (condition_dim,) under vmap and (Ns, condition_dim) batched."""
-        if control is None:
-            return 1.0, 1.0
+        """(mass-prior factor, r(c)/r_mid) per control row, a plain 1.0 where that axis is off."""
         prior = self.condition_prior
         scale = prior.value("mass", control) if "mass" in prior else 1.0
         r_factor = 1.0 if self._r_mid is None else prior.value("r", control) / self._r_mid
         return scale, r_factor
 
     def bsm_rho_P(self, T, mass, scale=1.0, r_factor=1.0):
-        """(rho, P) summed over the BSM species at the electron's comoving mass `mass`, every
-        species mass scaled by `scale` and the r_scaled ones additionally by `r_factor`; zeros
-        shaped like T when there are none, so the callers' shapes never change."""
+        """(rho, P) summed over the BSM species; zeros shaped like T when there are none."""
         rho_tot = P_tot = torch.zeros_like(T)
         for dofs, ratio, r_scaled in self._bsm_species:
             m_i = mass * ratio * scale
@@ -185,9 +153,7 @@ class BSMEMParticle(EMParticle):
         return rho_tot, P_tot
 
     def bsm_reference(self, scale: float = 1.0, r: float | None = None):
-        """`bsm_rho_P` as a standalone (T, mass) callable at one mass-prior `scale` and (optionally)
-        one physical ratio `r`, or None with no BSM species. Mirrors qed_eos_reference(), and shares
-        the march's own k-truncation."""
+        """bsm_rho_P as a (T, mass) callable at one scale and r, or None with no BSM species."""
         if not self._bsm_species:
             return None
         r_factor = 1.0
@@ -199,7 +165,7 @@ class BSMEMParticle(EMParticle):
             T.to(dev), mass.to(dev), scale=scale, r_factor=r_factor
         )
 
-    def _rho_em(self, T, mass, control=None):
+    def _rho_em(self, T, mass, control):
         scale, r_factor = self.bsm_mass_factors(control)
         return super()._rho_em(T, mass, control) + self.bsm_rho_P(T, mass, scale, r_factor)[0]
 
@@ -211,3 +177,13 @@ class BSMEMParticle(EMParticle):
         )
         self.energy_density = self.energy_density + rho_bsm
         self.pressure_density = self.pressure_density + P_bsm
+
+
+class PhotonParticle(EquilibriumParticle):
+    """The photon in thermal contact with the electron: its temperature is read off the electron's
+    own log(T_EM/T0) parameter, so the EM bath carries one temperature dof."""
+
+    def __init__(self, electron, **kwargs):
+        super().__init__(condition_dim=electron.condition_dim, **kwargs)
+        self.learn_temperature = True
+        self.net = electron.net

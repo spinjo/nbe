@@ -1,8 +1,13 @@
+"""The exact equilibrium sampling density that the distribution plots overlay, and the validation
+grid."""
+
 import math
 from functools import partial
 
 import pytest
 import torch
+
+from experiments.eval_utils import Z_DECADES, equilibrium_density, equilibrium_eta, validation_grid
 
 from ..conftest import direct_particle
 
@@ -21,7 +26,7 @@ def test_matches_detbal_inline_formula():
     eta_true = particle.equilibrium_partner.eta_density.squeeze()
     expected = particle.dofs * y**2 / (4 * math.pi**2 * energy * eta_true) * f_true
 
-    p = particle.equilibrium_density(y)
+    p = equilibrium_density(particle, y)
     assert p.shape == (64,)
     torch.testing.assert_close(p, expected, rtol=0, atol=0)
 
@@ -32,7 +37,7 @@ def test_is_normalized_density():
     particle.prepare(torch.zeros(1, 0))
     y = torch.linspace(1e-6, 50.0, 200_000)
 
-    integral = torch.trapezoid(particle.equilibrium_density(y), y)
+    integral = torch.trapezoid(equilibrium_density(particle, y), y)
     assert abs(integral.item() - 1.0) < 1e-4
 
 
@@ -45,7 +50,7 @@ def test_analytic_massless_shape():
     y = 10 ** torch.linspace(-2, 2, 5000) * T
 
     bose = y / ((y / T).exp() - 1.0)
-    ratio = particle.equilibrium_density(y) / bose
+    ratio = equilibrium_density(particle, y) / bose
     assert (ratio.std() / ratio.mean()).item() < 1e-9
 
 
@@ -74,7 +79,7 @@ def test_requires_prepared_state():
     first."""
     particle = _particle()
     with pytest.raises(AttributeError):
-        particle.equilibrium_density(torch.linspace(0.1, 5.0, 8))
+        equilibrium_density(particle, torch.linspace(0.1, 5.0, 8))
 
 
 def test_massless_boson_eta_is_analytic():
@@ -83,7 +88,7 @@ def test_massless_boson_eta_is_analytic():
     particle = _particle(temperature=T)
     particle.prepare(torch.zeros(1, 0))
 
-    eta = particle._equilibrium_eta()
+    eta = equilibrium_eta(particle)
     assert eta.item() == pytest.approx(particle.dofs * T**2 / 24)
     assert abs(eta.item() / particle.equilibrium_partner.eta_density.item() - 1.0) > 5e-3
 
@@ -94,35 +99,42 @@ def test_eta_is_the_partner_except_massless_boson(mass, is_boson):
     particle = _particle(mass=mass, is_boson=is_boson)
     particle.prepare(torch.zeros(1, 0))
     torch.testing.assert_close(
-        particle._equilibrium_eta(),
+        equilibrium_eta(particle),
         particle.equilibrium_partner.eta_density,
         rtol=0,
         atol=0,
     )
 
 
-# (is_boson, chem_pot): bosons need mu<mass (mu<=0 here); fermions are unrestricted.
-@pytest.mark.parametrize(
-    "is_boson,chem_pot", [(True, 0.0), (True, -0.5), (False, 0.0), (False, 0.7)]
-)
-def test_massive_is_normalized_density(is_boson, chem_pot):
-    """For mass>0 the occupancy must be f(E), not f(y), and must carry chem_pot: p*(y) integrates
-    to ~1 (the partner eta that normalizes it also carries chem_pot)."""
-    particle = _particle(mass=1.5, is_boson=is_boson, chem_pot=chem_pot)
+@pytest.mark.parametrize("is_boson", [True, False])
+def test_massive_is_normalized_density(is_boson):
+    """For mass>0 the occupancy must be f(E), not f(y): p*(y) integrates to ~1."""
+    particle = _particle(mass=1.5, is_boson=is_boson)
     particle.prepare(torch.zeros(1, 0))
     y = torch.linspace(1e-6, 60.0, 200_000)
 
-    integral = torch.trapezoid(particle.equilibrium_density(y), y)
+    integral = torch.trapezoid(equilibrium_density(particle, y), y)
     assert abs(integral.item() - 1.0) < 0.01
 
 
-@pytest.mark.parametrize("is_boson,chem_pot", [(True, -0.5), (False, 0.7)])
-def test_equilibrium_f_matches_partner_get_f(is_boson, chem_pot):
-    """The closed-form _equilibrium_f target equals the partner EquilibriumParticle's get_f at
-    (T0, mu) -- so pretrain fits the same occupancy the partner reports."""
-    particle = _particle(mass=1.2, is_boson=is_boson, chem_pot=chem_pot)
+@pytest.mark.parametrize("is_boson", [True, False])
+def test_equilibrium_f_matches_partner_get_f(is_boson):
+    """The closed-form _equilibrium_f target equals the partner EquilibriumParticle's get_f at T0,
+    so pretrain fits the same occupancy the partner reports."""
+    particle = _particle(mass=1.2, is_boson=is_boson)
     particle.prepare(torch.zeros(1, 0))
     y = torch.linspace(0.05, 8.0, 64)
     f_target = particle._equilibrium_f(y)
     f_partner = particle.equilibrium_partner.get_f(y.unsqueeze(0)).squeeze(0)
     torch.testing.assert_close(f_target, f_partner)
+
+
+def test_validation_grid_spans_the_fit_window():
+    """validation_grid is the deterministic log-spaced z=y/T grid over Z_DECADES."""
+    g = validation_grid(257)
+    lo, hi = Z_DECADES
+    assert g.shape == (257,)
+    torch.testing.assert_close(g[0], torch.tensor(10.0**lo))
+    torch.testing.assert_close(g[-1], torch.tensor(10.0**hi))
+    dlog = g.log10().diff()
+    torch.testing.assert_close(dlog, dlog[0].expand_as(dlog))

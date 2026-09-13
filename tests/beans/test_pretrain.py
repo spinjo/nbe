@@ -3,37 +3,20 @@ from functools import partial
 import torch
 
 from beans.conditioning import ConditionPrior
-from beans.pretrain import (
-    Z_DECADES,
-    equilibrium_pretrain_batches,
-    fisher_rao_weights,
-    pretrain_batch,
-    validation_grid,
-)
+from beans.pretrain import fisher_rao_weights, pretrain_batches
 
 from ..conftest import direct_particle
 
 _particle = partial(direct_particle, num_quad=16)
 
 
-def test_validation_grid_spans_the_fit_window():
-    """validation_grid is the deterministic log-spaced z=y/T grid over Z_DECADES."""
-    g = validation_grid(257)
-    lo, hi = Z_DECADES
-    assert g.shape == (257,)
-    torch.testing.assert_close(g[0], torch.tensor(10.0**lo))
-    torch.testing.assert_close(g[-1], torch.tensor(10.0**hi))
-    dlog = g.log10().diff()
-    torch.testing.assert_close(dlog, dlog[0].expand_as(dlog))
-
-
-def test_pretrain_batch_draws_from_the_particles_own_law():
+def test_pretrain_batches_draw_from_the_particles_own_law():
     """The draw is the particle's own outer law, weighted by the log density it was drawn from and
     never exponentiated, so a tail sample with q below the dtype's tiny stays exact."""
     torch.manual_seed(0)
     p = _particle()
     condition0 = torch.zeros(1, p.condition_dim)
-    _, y, target, w = pretrain_batch(p, condition0, 2000, p.equilibrium_g, ConditionPrior())
+    _, y, target, w = pretrain_batches([p], condition0, 2000, ConditionPrior())[0]
     assert y.shape == (2000,) and w.shape == (2000,)
     torch.testing.assert_close(w, fisher_rao_weights(p.outer_log_prob(y), target))
 
@@ -45,11 +28,11 @@ def test_pretrain_support_follows_the_model():
     condition0 = torch.zeros(1, p.condition_dim)
 
     torch.manual_seed(0)
-    y_before = pretrain_batch(p, condition0, 4000, p.equilibrium_g, ConditionPrior())[1]
+    y_before = pretrain_batches([p], condition0, 4000, ConditionPrior())[0][1]
     with torch.no_grad():  # a large move of the fitted parameters
         p.net.generator_params.add_(torch.randn_like(p.net.generator_params))
     torch.manual_seed(0)
-    y_after = pretrain_batch(p, condition0, 4000, p.equilibrium_g, ConditionPrior())[1]
+    y_after = pretrain_batches([p], condition0, 4000, ConditionPrior())[0][1]
     assert abs(float(y_after.median() / y_before.median()) - 1.0) > 0.05
 
 
@@ -82,10 +65,8 @@ def test_fisher_rao_weights_survive_an_underflowing_product():
     """q and t both decay exponentially, so q*t underflows in the tail; the log-space build keeps
     the ratios exact where a direct 1/(q*t) would divide by zero."""
     log_q = torch.tensor([1e-30, 1e-200, 1e-300]).log()
-    t = torch.tensor([1e-30, 1e-200, 1e-300])
-    w = fisher_rao_weights(
-        log_q, t, rel_floor=0.0
-    )  # q*t spans 1e-60..1e-600, past fp64's min normal
+    t = torch.tensor([1e-30, 1e-200, 1e-300])  # q*t spans 1e-60..1e-600, past fp64's min normal
+    w = fisher_rao_weights(log_q, t, rel_floor=0.0)
     assert torch.isfinite(w).all() and (w[1:] > 0).all()
     torch.testing.assert_close(w[2] / w[1], torch.tensor(1e200))
 
@@ -104,7 +85,7 @@ def test_equilibrium_batches_target_equilibrium_g_on_their_own_support():
     torch.manual_seed(0)
     particles = [_particle(), _particle(mass=1.0)]
     condition0 = torch.zeros(1, particles[0].condition_dim)
-    batch = equilibrium_pretrain_batches(particles, condition0, 64, ConditionPrior())
+    batch = pretrain_batches(particles, condition0, 64, ConditionPrior())
 
     assert len(batch) == 2
     for p, (condition, y, target, weights) in zip(particles, batch, strict=True):

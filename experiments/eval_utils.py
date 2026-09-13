@@ -1,20 +1,23 @@
-"""Per-setpoint and x-dependence plot data, shared by the marching experiments.
-
-Every scalar the plotter needs is carried in the returned vals dict, so the plotter never reads the
-config: cfg.particle0 is wrong for phi4_n's per-species temperatures."""
+"""Plot data for the setpoints and the x-dependence walk; the plotter never reads the config."""
 
 import math
 
 import torch
 
+from beans.generator import pad_like
+
+Z_DECADES = (-2.0, 2.0)  # log10(y/T) window the validation grid spans
+
+
+def validation_grid(n=1000):
+    """Deterministic log-spaced z = y/T grid over the validation window."""
+    return torch.logspace(*Z_DECADES, n)
+
 
 def trapezoidal_weights(x):
     """Trapezoidal quadrature weights for a possibly non-uniform grid x, same shape as x."""
-    dx = torch.zeros_like(x)
-    dx[..., 1:-1] = (x[..., 2:] - x[..., :-2]) / 2
-    dx[..., 0] = (x[..., 1] - x[..., 0]) / 2
-    dx[..., -1] = (x[..., -1] - x[..., -2]) / 2
-    return dx
+    padded = torch.cat([x[..., :1], x, x[..., -1:]], dim=-1)
+    return (padded[..., 2:] - padded[..., :-2]) / 2
 
 
 def least_squares_linear_fit(x, y, w):
@@ -26,14 +29,13 @@ def least_squares_linear_fit(x, y, w):
     Sxy = (w * x * y).sum(dim=-1)
     slope = (W * Sxy - Sx * Sy) / (W * Sxx - Sx**2)
     intercept = (Sy - slope * Sx) / W
-
     yhat = slope.unsqueeze(-1) * x + intercept.unsqueeze(-1)
     wrmse = (torch.sum(w * (y - yhat) ** 2, dim=-1) / W).sqrt()
     return slope, intercept, wrmse
 
 
 def record_feature(feats, name, value, std=None):
-    # append one x-point; std=None -> a deterministic line, a std -> errorbars
+    """Append one x-point; with a std the feature is plotted with errorbars."""
     f = feats.setdefault(name, {"mean": []})
     f["mean"].append(value)
     if std is not None:
@@ -41,14 +43,11 @@ def record_feature(feats, name, value, std=None):
 
 
 def _se_of_mean(std):
-    # error bar on the plotted mean over the Ns outer samples: the per-sample MC errors add in
-    # quadrature and divide by Ns
-    return float(std.reshape(-1).square().sum().sqrt() / std.numel())
+    return float(std.square().sum().sqrt() / std.numel())
 
 
 def _abs_std(bd):
-    # std of |C/H| from the signed per-sample mean/std by the folded normal Var|X| = Var X
-    # + (E X)^2 - (E|X|)^2; substituting E|X| ~ |E X| cancels the correction identically
+    # folded normal: near a zero crossing the signed std exceeds E|net|, which a log axis can't show
     m, s = bd.net, bd.net_std.clamp(min=torch.finfo(bd.net_std.dtype).tiny)
     z = m / s
     e_abs = s * math.sqrt(2 / math.pi) * torch.exp(-0.5 * z**2) + m * torch.erf(z / math.sqrt(2))
@@ -56,50 +55,30 @@ def _abs_std(bd):
     return _se_of_mean(var.sqrt())
 
 
-def process_labels(bath, *, by_repr=None, by_class=None):
-    """Display label per bath.process_keys() entry, for collision_breakdown_features' labels.
+def _record_rates(feats, bd, suffix=""):
+    record_feature(feats, f"gain_over_h{suffix}", bd.gain.mean().item(), _se_of_mean(bd.gain_std))
+    record_feature(feats, f"loss_over_h{suffix}", bd.loss.mean().item(), _se_of_mean(bd.loss_std))
+    record_feature(feats, f"coll_over_h{suffix}", bd.net.abs().mean().item(), _abs_std(bd))
 
-    The breakdown is keyed by process_keys() (class-qualified), so a table keyed by bare repr or by
-    class name has to be joined through process_list rather than looked up directly."""
-    out = {}
-    for proc, key in zip(bath.process_list, bath.process_keys(), strict=True):
-        label = (by_repr or {}).get(repr(proc)) or (by_class or {}).get(type(proc).__name__)
-        out[key] = label or key
-    return out
+
+def process_labels(bath, table):
+    """Display label per bath.process_keys() entry, from a table keyed by process repr or class."""
+    return {
+        key: table.get(repr(proc)) or table.get(type(proc).__name__) or key
+        for proc, key in zip(bath.process_list, bath.process_keys(), strict=True)
+    }
 
 
 def collision_breakdown_features(feats, breakdown, hubble, *, per_process=None, labels=None):
-    """Record the combined gain/loss/net rate features at Hubble rate hubble.
-
-    per_process (process_key -> CollisionBreakdown) additionally records per-process copies under
-    bracketed names like coll_over_h[2<->3], which the xdependence plotter matches by prefix;
-    labels maps process keys to display strings (see process_labels)."""
-    record_feature(
-        feats, "gain_over_h", breakdown.gain.mean().item(), _se_of_mean(breakdown.gain_std)
-    )
-    record_feature(
-        feats, "loss_over_h", breakdown.loss.mean().item(), _se_of_mean(breakdown.loss_std)
-    )
-    # |net| paired with the std of |net| (not of the signed net): near the freeze-out zero crossing
-    # the signed std exceeds E[|net|], and mean-std would go negative on a log axis
-    record_feature(feats, "coll_over_h", breakdown.net.abs().mean().item(), _abs_std(breakdown))
+    """Record gain/loss/|net| rates, plus per-process copies named like coll_over_h[label]."""
+    _record_rates(feats, breakdown)
     record_feature(feats, "hubble", hubble)
     for key, bd in (per_process or {}).items():
-        label = (labels or {}).get(key, key)
-        record_feature(
-            feats, f"gain_over_h[{label}]", bd.gain.mean().item(), _se_of_mean(bd.gain_std)
-        )
-        record_feature(
-            feats, f"loss_over_h[{label}]", bd.loss.mean().item(), _se_of_mean(bd.loss_std)
-        )
-        record_feature(feats, f"coll_over_h[{label}]", bd.net.abs().mean().item(), _abs_std(bd))
+        _record_rates(feats, bd, f"[{(labels or {}).get(key, key)}]")
 
 
 def phi_fit(f_learned, energy, temperature, sign):
-    """Fit Phi(E) = (E - mu)/T to a line weighted by f*dE; returns the arrays and (T, mu, wrmse).
-
-    f = 1/(exp((E - mu)/T) - sign), so Phi = log((1 + sign*f)/f) = (E - mu)/T: slope = 1/T and
-    intercept = -mu/T. Same sign convention as particle.chem_pot."""
+    """Fit Phi = log((1 + sign*f)/f) = (E - mu)/T to a line weighted by f*dE."""
     Phi = torch.log((1 + sign * f_learned) / f_learned)
     w = f_learned * trapezoidal_weights(energy)
     slope, intercept, wrmse = least_squares_linear_fit(energy, Phi, w)
@@ -115,62 +94,67 @@ def phi_fit(f_learned, energy, temperature, sign):
 
 
 def learned_vals(particle, y):
-    """Learned f, y^2 f and sampling density on a momentum grid at the particle's current x (B=1).
-
-    Returns (f, vals): the plot arrays are on the host, f stays on the device for the callers that
-    go on to fit Phi(E) to it."""
+    """Host copies of the learned f, y^2 f and sampling density on a momentum grid (B=1)."""
     yb = y.unsqueeze(0)
     f_learned = particle.get_f(yb).squeeze(0)
-    return f_learned, {
+    return {
         "f_learned": f_learned.detach().cpu(),
         "y2f_learned": (y**2 * f_learned).detach().cpu(),
         "prob_learned": particle.get_log_prob(yb).exp().squeeze(0).detach().cpu(),
     }
 
 
+def equilibrium_eta(particle):
+    """The eta normalizing equilibrium_density: the partner's, except for the massless boson, whose
+    truncated k-series sits low and which takes the analytic dofs*T^2/24."""
+    eta = (particle.equilibrium_partner or particle).eta_density
+    if not particle.is_boson or particle._mass != 0:
+        return eta
+    return eta.new_full(eta.shape, particle.dofs * particle.temperature**2 / 24)
+
+
+def equilibrium_density(particle, y):
+    """Exact closed-form equilibrium sampling density at T0; the Bose k-series is too inaccurate at
+    small y/T."""
+    energy = particle.get_energy(y)
+    eta = pad_like(equilibrium_eta(particle), y)
+    return particle.dofs * y**2 / (4 * math.pi**2 * energy * eta) * particle._equilibrium_f(y)
+
+
 def setpoint_vals(particle, z):
-    """Learned-vs-equilibrium distribution + Phi fits at the particle's current x; B=1, z = y/T."""
+    """Learned-vs-equilibrium distribution + Phi fit at the particle's current x; B=1, z = y/T."""
     T = particle.temperature
     y = z * T
-    f_learned, vals = learned_vals(particle, y)
+    vals = learned_vals(particle, y)
     f_true = particle._equilibrium_f(y)
-    mixture = {"n_dist": 0}  # the trainable EquilibriumParticle carries no gamma mixture
+    host = {
+        "z": z,
+        "f_true": f_true,
+        "prob_true": equilibrium_density(particle, y),
+        "y2f_true": y**2 * f_true,
+    }
+    mixture = {"n_dist": 0}  # EquilibriumParticle has no gamma mixture
     if particle.generator is not None:
         weights, conc, rate = particle.mixture_params()
-        mixture = {
-            "weights": weights.squeeze(0).detach().cpu(),
-            "conc": conc.squeeze(0).detach().cpu(),
-            "rate": rate.squeeze(0).detach().cpu(),
-            "n_dist": int(weights.shape[-1]),
-        }
+        host |= {"weights": weights.squeeze(0), "conc": conc.squeeze(0), "rate": rate.squeeze(0)}
+        mixture = {"n_dist": int(weights.shape[-1])}
+    f_learned = vals["f_learned"].to(y.device)
     return {
         **vals,
-        "z": z.detach().cpu(),
-        "f_true": f_true.detach().cpu(),
-        "prob_true": particle.equilibrium_density(y).detach().cpu(),
-        "y2f_true": (y**2 * f_true).detach().cpu(),
+        **{k: v.detach().cpu() for k, v in host.items()},
         **mixture,
         "phi_fit": phi_fit(f_learned, particle.get_energy(y), T, particle.sign),
     }
 
 
 def xdependence_point(particle, y_grid, n_start=None, e_start=None):
-    """Scalar moments and (T, mu) from a Phi fit at the particle's current x (B=1).
-
-    The caller adds the |C/H| features; n_start/e_start are the boundary abundance/energy density
-    at x0. Whether n(x)/n(x0) and e(x)/e(x0) are conservation meters is the caller's physics: they
-    are for an elastic 2<->2 collision at fixed mass, and are not for neff, best's 2<->3, or a
-    species whose comoving mass grows."""
+    """Scalar moments and the Phi-fit (T, mu) at the particle's current x (B=1)."""
     T = particle.temperature
     n = particle.get_number_density().mean().item()
     n_eq = particle.equilibrium_partner.get_number_density().mean().item()
     e = particle.get_energy_density().mean().item()
-    fit = phi_fit(
-        particle.get_f(y_grid.unsqueeze(0)).squeeze(0),
-        particle.get_energy(y_grid),
-        T,
-        particle.sign,
-    )
+    f = particle.get_f(y_grid.unsqueeze(0)).squeeze(0)
+    fit = phi_fit(f, particle.get_energy(y_grid), T, particle.sign)
     return {
         "n": n,
         "n_eq": n_eq,

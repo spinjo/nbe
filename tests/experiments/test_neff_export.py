@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from experiments.neff.export import march_npz_arrays
-from experiments.npz import save_npz
+from experiments.provenance import save_npz
 
 META = {"exp_name": "neff_nomix", "coupling": True, "species": ["nu_e", "nu_x"]}
 
@@ -45,14 +45,6 @@ def test_em_only_key_set():
     rather than a silently flat curve."""
     assert "rho_nu" not in march_npz_arrays([0.01, 1.0], [1.0, 1.3], META, neff=[3.0, 3.0])
     assert set(march_npz_arrays([0.01, 1.0], [1.0, 1.3], META)) == {"x", "T_EM_over_T0", "meta"}
-
-
-def test_extra_arrays_bypass_the_step_length_check():
-    """A conditional march's endpoint curves live on the control-point axis, not the step axis."""
-    arrays = march_npz_arrays(
-        [0.01, 1.0], [1.0, 1.3], META, extra={"m_phi": [1.0, 2.0, 3.0], "neff_by_mass": [3.0] * 3}
-    )
-    assert len(arrays["m_phi"]) == 3 and len(arrays["x"]) == 2
 
 
 def test_length_mismatch_raises():

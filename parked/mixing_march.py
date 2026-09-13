@@ -262,7 +262,7 @@ class NeffMixingSectorMixin:
         return terms, K
 
     def get_collision_step_term(self, y1, nsamples, ip=0, accumulate=1, for_training=True):
-        if self.em_marched and ip == self.em_ip:
+        if ip == self.em_ip:
             return self._em_step_term(y1)
         if ip in self.sector.bath_ips:  # single-species entry (telemetry redraws); slice the sector
             terms, _ = self.get_sector_step_terms(y1, nsamples, accumulate=accumulate)

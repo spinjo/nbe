@@ -108,13 +108,3 @@ def test_reduced_chi2_worst_species_and_noisefree_residual():
     # fres scores the same residual against the local-error band, which is decades looser
     sc_f = stepper.error_norm.atol + stepper.error_norm.rtol * 0.7  # std == 0 here
     assert fres2 == pytest.approx((0.35 / sc_f) ** 2, rel=1e-9)
-
-    # the per-species vectors reach telemetry before the maxima collapse them
-    tel = stepper.tel
-    assert tel._open_species["res_redchi2"] == pytest.approx([0.0, (0.35 / sc) ** 2], rel=1e-9)
-    assert tel._open_species["res_fres"][1] == pytest.approx((0.35 / sc_f) ** 2, rel=1e-9)
-    assert tel._open_species["res_err"] is None  # no embedded estimate was supplied
-    # sval is unnormalised and in each species' own units, so record whose it is
-    assert tel._open_step["sval_owner"] == max(
-        range(2), key=tel._open_species["res_sval"].__getitem__
-    )

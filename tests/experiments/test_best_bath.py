@@ -28,7 +28,6 @@ def _term(prior, particle, coupling=2.0):
         particles=[particle],
         coupling=coupling,
         condition_prior=prior,
-        multiplicity=2.0,
     )
 
 

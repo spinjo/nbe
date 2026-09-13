@@ -4,13 +4,18 @@ near-degenerate Fisher directions to a naive joint fit."""
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 
 import torch
 
-from ..distributed import broadcast_list
-from ..logger import LOGGER
 from .solvers import filtered_inverse, robust_eigh
+
+
+@torch.no_grad()
+def fisher_weight(q, g, eps):
+    """The shape GN's Fisher-Rao weight 1/(q*g); its scale stationarity sum_i w_i g_i r_i = 0 is the
+    unbiased IS-moment match."""
+    return 1.0 / (q * g).clamp(min=eps)
 
 
 @dataclass
@@ -24,7 +29,7 @@ class PinDiag:
     pin_E: float = 0.0
     length: float = 0.0  # largest Fisher-Rao move length taken
     iters: float = 0.0
-    skipped: float = 0.0  # float, not bool: it rides the one broadcast with everything else
+    skipped: bool = False
     res: float = 0.0  # max|r| the solve exited on, in the same units as `tol`
 
 
@@ -87,31 +92,15 @@ class PinChannel:
 
 
 class Pins:
-    """The march's pin channel; `fisher_fn(q, g) -> w` is the shape GN's own Fisher weight."""
+    """The march's pin channel, relinearized on the shape GN's own Fisher weight."""
 
     _BACKTRACKS = 12  # halvings of one pin move before it is refused whole
     _MIN_DROP = 0.5  # an accepted alpha must cut max|r| by at least this factor
 
-    def __init__(
-        self,
-        particles,
-        optimizer,
-        fisher_fn,
-        *,
-        device,
-        eps,
-        number,
-        energy,
-        iters,
-        tol,
-        cfl,
-        rcond,
-    ):
+    def __init__(self, particles, optimizer, *, number, energy, iters, tol, cfl, rcond):
         self.particles = particles
         self.optimizer = optimizer
-        self._fisher = fisher_fn
-        self._device = device
-        self.eps = eps
+        self.eps = particles[0].eps
         self.number = number
         self.energy = energy
         self.iters = iters  # chord-Newton residual refreshes (one forward each)
@@ -122,62 +111,33 @@ class Pins:
         self.begin_step()
 
     def begin_step(self):
-        """Reset the totals `record` reports, accumulated over the step's Picard iterations."""
+        """Reset the totals `stats` reports, accumulated over the step's Picard iterations."""
         self.total = [PinDiag() for _ in self.particles]
 
     def clear(self):
         """No solve this iteration: drop the diagnostics rather than re-report the last one's."""
         self.diag = [PinDiag() for _ in self.particles]
 
-    def sync(self, accumulate):
-        """Called on every rank, so `skipped` and its warning agree across ranks."""
-        names = [f.name for f in fields(PinDiag)]
-        flat = broadcast_list([getattr(d, n) for d in self.diag for n in names], self._device)
-        k = len(names)
-        self.diag = [PinDiag(*flat[i * k : (i + 1) * k]) for i in range(len(self.diag))]
-        refused = next((j for j, d in enumerate(self.diag) if d.skipped), None)
-        if refused is not None:
-            # `neutralize` left this solve as the only thing carrying (n, <E>) to the target
-            LOGGER.warning(
-                f"[event] pin refused species={refused}"
-                f" max|r|={self.diag[refused].res:.2e} vs tol={self.tol:.1e}"
-            )
+    def end_iteration(self, accumulate):
+        """With accumulate, fold the iteration into the step totals."""
         if not accumulate:
             return
         for tot, d in zip(self.total, self.diag, strict=True):
             for f in ("solve_mot_n", "solve_mot_E", "pin_n", "pin_E"):
                 setattr(tot, f, getattr(tot, f) + getattr(d, f))
             # worst over the iterations, and on `total`: the exit iteration clear()s `diag`
-            for f in ("length", "iters", "res", "skipped"):
+            for f in ("length", "iters", "skipped"):
                 setattr(tot, f, max(getattr(tot, f), getattr(d, f)))
+            if d.skipped:  # neutralize left this solve as the only carrier of (n, <E>)
+                tot.res = max(tot.res, d.res)
 
-    def record(self, tel, n_old, e_old):
-        def worst(attr):
-            return max(getattr(d, attr) for d in self.total)
-
-        for key in ("solve_mot", "pin"):
-            for c, old in (("n", n_old), ("E", e_old)):
-                vals = [getattr(d, f"{key}_{c}") for d in self.total]
-                tel.rec_species(f"{key}_{c}", vals)
-                if len(self.particles) > 1:  # abundance-weighted cross-species total
-                    share = [abs(v) for v in old]
-                    joint = sum(a * b for a, b in zip(share, vals, strict=True)) / (
-                        sum(share) or self.eps
-                    )
-                    tel.rec(f"joint_{key}_{c}", joint)
-        tel.rec("pin_len", worst("length"))
-        tel.rec("pin_iters", worst("iters"))
-        tel.rec("pin_res", worst("res"))
-        tel.rec("pin_skipped", worst("skipped"))
-
-    @torch.no_grad()
-    def targets(self, p, y, q, t):
-        """The species' PinTargets from the step's target g, or None without leverage."""
-        n_t, e_t = _moments(p, y, q, p.to_number_units(y, t.reshape(-1)))
-        n_tot, e_tot = torch.stack([n_t, e_t]).tolist()  # one fetch for the leverage scalars
-        if n_tot <= self.eps:
-            return None  # no moment to pin, and the rows below would divide by ~0
-        return PinTargets(n_t, e_t, abs(e_tot) > self.eps)
+    def stats(self):
+        """The step's pin motion: per-species lists, then the worst move length and iterations."""
+        keys = ("solve_mot_n", "solve_mot_E", "pin_n", "pin_E")
+        out = {key: [getattr(d, key) for d in self.total] for key in keys}
+        out["pin_len"] = max(d.length for d in self.total)
+        out["pin_iters"] = max(d.iters for d in self.total)
+        return out
 
     def _columns(self, p, y, q, tg):
         """Rows normalized by the moment each pins, so a residual is always relative; the energy
@@ -227,24 +187,35 @@ class Pins:
 
     @torch.no_grad()
     def build(self, ys, g_targets, weights_list, qs_list, gs_list):
-        """Per-species PinChannels, with the pre-GN (n, e) checkpoint `solve`'s fractions use."""
-        self._channels, self._targets, moments = [], [], []
+        """Per-species PinChannels, with the pre-GN (n, e) checkpoint `solve`'s fractions use. The
+        target moments gate each species' leverage; they and the checkpoint share one fetch."""
+        pinned = [j for j, p in enumerate(self.particles) if p.supports_pins]
+        moments = []  # per pinned species: the target's (n, e), then the pre-GN fit's (n, e)
+        for j in pinned:
+            p, y, q = self.particles[j], ys[j].reshape(-1), qs_list[j]
+            moments += _moments(p, y, q, p.to_number_units(y, g_targets[j].reshape(-1)))
+            moments += _moments(p, y, q, p.to_number_units(y, gs_list[j]))
+        fetched = torch.stack(moments).tolist() if moments else []
+        self._channels, self._targets, self._pre_gn = [], [], []
         for j, p in enumerate(self.particles):
+            tg = pre_gn = None
+            if j in pinned:
+                k = 4 * pinned.index(j)
+                n_tot, e_tot, pre_n, pre_E = fetched[k : k + 4]
+                if n_tot > self.eps:  # else no moment to pin, and the rows would divide by ~0
+                    tg = PinTargets(moments[k], moments[k + 1], abs(e_tot) > self.eps)
+                    pre_gn = (pre_n, pre_E)
             y, q, w, g = ys[j].reshape(-1), qs_list[j], weights_list[j], gs_list[j]
-            tg = self.targets(p, y, q, g_targets[j]) if p.supports_pins else None
             self._targets.append(tg)
+            self._pre_gn.append(pre_gn)
             self._channels.append(self._channel(p, y, q, w, g, tg))
-            if tg is not None:
-                moments += _moments(p, y, q, p.to_number_units(y, g))
-        vals = iter(torch.stack(moments).tolist() if moments else [])  # one fetch
-        self._pre_gn = [None if tg is None else (next(vals), next(vals)) for tg in self._targets]
         return self._channels
 
     @torch.no_grad()
     def _relinearize(self, j, p, condition_s, y, q, tg):
         """Re-bind on a fresh Jacobian and Fisher weight at the live theta (q is fixed here)."""
         g = p.fit_quantity(condition_s, y).reshape(-1).detach()
-        w = self._fisher(q, g)
+        w = fisher_weight(q, g, self.eps)
         ch = self._channel(p, y, q, w, g, tg)
         return ch.bind(self.optimizer.relinearize(j, condition_s, y, w))
 
@@ -268,7 +239,7 @@ class Pins:
             d.solve_mot_E = _fraction(e - pre_E, pre_E, self.eps)
             # nothing pinned (ch None): the solve_mot checkpoint is all this species wanted
             if ch is not None and not ch.rank:  # no leverage on any row, e.g. a flat spectrum
-                d.skipped = 1.0
+                d.skipped = True
             elif ch is not None:
                 snap = self.optimizer.snapshot(j)
                 for it in range(self.iters):
@@ -277,7 +248,7 @@ class Pins:
                     if it:  # the chord's linearization went stale: make it a true Newton
                         ch = self._relinearize(j, p, condition_s, y, q, tg)
                         if not ch.rank:
-                            d.skipped = 1.0
+                            d.skipped = True
                             break
                     dtheta, length = ch.step(r)
                     scale = min(1.0, self.cfl / length) if length > 0.0 else 1.0
@@ -290,7 +261,7 @@ class Pins:
                         scale *= 0.5
                     else:  # unreachable target: keep the last good iterate
                         self.optimizer.restore(j, snap)
-                        d.skipped = 1.0
+                        d.skipped = True
                         break
                     snap = self.optimizer.snapshot(j)
                     r, n, e, worst = r_try, n_try, e_try, new

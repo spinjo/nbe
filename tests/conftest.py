@@ -1,15 +1,18 @@
 """Suite-wide isolation guard: torch's default dtype and device are restored after every test."""
 
+import math
 from functools import partial
 
 import pytest
 import torch
 
 from beans.mlp import MLP
-from beans.particle import LearnedParticle
+from beans.particle import EquilibriumParticle, LearnedParticle
 
 # Test tensors are small enough that the thread pool costs an order of magnitude more than the math.
 torch.set_num_threads(1)
+# as experiments/base_experiment.py: past the default limit the compiled kernels silently run eager
+torch._dynamo.config.recompile_limit = 32
 
 GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
 TINY_MLP = partial(MLP, hidden_channels=8, hidden_layers=2, activation="tanh")
@@ -26,6 +29,31 @@ def direct_particle(mass=0.0, is_boson=True, temperature=1.0, n_dist=8, num_quad
         generator_kwargs=dict(GEN_KWARGS, n_dist=n_dist, num_quad=num_quad),
         **kwargs,
     )
+
+
+def mlp_particle(mass=0.0, is_boson=True, n_dist=8, net=TINY_MLP, **kwargs):
+    """A LearnedParticle on a one-channel MLP head, prepared on (B, 1) conditions."""
+    return LearnedParticle(
+        net=net,
+        condition_dim=1,
+        mass=mass,
+        is_boson=is_boson,
+        temperature=1.0,
+        dofs=1,
+        generator_kwargs=dict(GEN_KWARGS, n_dist=n_dist),
+        **kwargs,
+    )
+
+
+def equilibrium_at_mu(mu, mass=0.0, mass0=1.0, **kwargs):
+    """An EquilibriumParticle held at chemical potential mu by its learned (T, mu) head at logx=0; a
+    boson's raw mu is inverted through the mu < mass softplus guard."""
+    p = EquilibriumParticle(mass=mass, mass0=mass0, learn_chemical_potential=True, **kwargs)
+    m = mass / mass0
+    mu_raw = m - math.log(math.expm1(m - mu)) if p.is_boson else mu
+    with torch.no_grad():
+        p.net.generator_params[1] = mu_raw / p.temperature
+    return p
 
 
 @pytest.fixture(autouse=True)

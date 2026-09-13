@@ -11,14 +11,13 @@ from ..conftest import GEN_KWARGS, TINY_MLP, direct_particle
 
 
 def _equi_moments(mass, T, mu, nlag, quadrature="adaptive", dofs=1):
-    # chem_pot carries mu as well: the node escalation only arms on a particle whose own mu can
-    # exceed 0, which is how every production caller reaches _get_equi_moments
+    # the node escalation only arms on a particle that learns mu
     p = EquilibriumParticle(
         mass=mass,
         is_boson=False,
         temperature=T,
         dofs=dofs,
-        chem_pot=mu,
+        learn_chemical_potential=True,
         num_quad=nlag,
         quadrature=quadrature,
     )
@@ -98,7 +97,7 @@ def test_learned_sample_fractional_factor(is_boson):
 
 @pytest.mark.parametrize("is_boson", [True, False])
 def test_equilibrium_sample_fractional_factor(is_boson):
-    """The same fractional-factor count math on the equilibrium sampler's two oversample stages."""
+    """The same fractional-factor count math on the equilibrium sampler's Pauli oversample stage."""
     torch.manual_seed(4)
     p = EquilibriumParticle(
         mass=0.5,
@@ -106,7 +105,6 @@ def test_equilibrium_sample_fractional_factor(is_boson):
         temperature=1.0,
         dofs=1,
         n_dist=20,
-        envelope_oversample=2.5,
         pauli_oversample=1.5,
     )
     p.prepare(torch.zeros(1, 0))

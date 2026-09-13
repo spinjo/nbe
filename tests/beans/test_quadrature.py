@@ -139,15 +139,11 @@ def test_resolve_use_hermgauss_adaptive_collapses_uniform_but_keeps_mixed():
     """adaptive collapses a uniform concrete mask to a scalar bool (the fixed-mass path) and keeps
     a genuinely mixed mask as a per-element bool tensor (batch-varying mass)."""
     # uniform -> scalar python bool (not a tensor)
-    assert resolve_use_hermgauss("adaptive", mass_T=torch.tensor(0.5), mT_crit=1.0) is False
-    assert resolve_use_hermgauss("adaptive", mass_T=torch.tensor([2.0, 5.0]), mT_crit=1.0) is True
-    assert (
-        resolve_use_hermgauss("adaptive", mass_T=0.0, mT_crit=1.0) is False
-    )  # massless -> laguerre
-    # mixed -> bool tensor mass_T.abs() > mT_crit (per-element)
-    mask = resolve_use_hermgauss(
-        "adaptive", mass_T=torch.tensor([0.05, 0.5, 2.0, 5.0]), mT_crit=1.0
-    )
+    assert resolve_use_hermgauss("adaptive", mass_T=torch.tensor(0.05)) is False
+    assert resolve_use_hermgauss("adaptive", mass_T=torch.tensor([2.0, 5.0])) is True
+    assert resolve_use_hermgauss("adaptive", mass_T=0.0) is False  # massless -> laguerre
+    # mixed -> bool tensor mass_T.abs() > MT_CRIT (per-element)
+    mask = resolve_use_hermgauss("adaptive", mass_T=torch.tensor([0.01, 0.05, 2.0, 5.0]))
     assert torch.is_tensor(mask) and mask.dtype == torch.bool
     torch.testing.assert_close(mask, torch.tensor([False, False, True, True]))
     with pytest.raises(AssertionError):
@@ -157,10 +153,10 @@ def test_resolve_use_hermgauss_adaptive_collapses_uniform_but_keeps_mixed():
 def test_resolve_use_hermgauss_adaptive_vmap_safe_keeps_tensor():
     """Under vmap the mask is traced -> bool() would raise; resolve keeps the tensor so the moment
     routine computes both rules + where (never a python-branch that breaks the trace)."""
-    mT = torch.tensor([0.1, 5.0])
+    mT = torch.tensor([0.05, 5.0])
 
     def f(m):
-        out = resolve_use_hermgauss("adaptive", mass_T=m, mT_crit=1.0)
+        out = resolve_use_hermgauss("adaptive", mass_T=m)
         return out.to(m.dtype)  # a per-element tensor, differently-valued -> never collapsed
 
     got = torch.func.vmap(f)(mT)

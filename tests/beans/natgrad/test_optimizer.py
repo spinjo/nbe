@@ -3,7 +3,6 @@ from torch.nn import Parameter
 
 from beans.natgrad import (
     AssembledSVDSolver,
-    GradientSolver,
     NaturalGradientOptimizer,
 )
 
@@ -14,28 +13,6 @@ def _target(case, shift=0.1):
     """A fixed (detached) target slightly off the current particle output."""
     with torch.no_grad():
         return case["particle"].density(case["condition"], case["y"]) + shift
-
-
-def test_grad_equiv():
-    """GradientSolver reproduces the plain-autograd step -lr * d(0.5 sum r^2)/dtheta."""
-    case = make_const_case(Na=4, Ns=10)
-    particle, param = case["particle"], case["param"]
-    condition, y = case["condition"], case["y"]
-    target = torch.rand(case["Ns"]) + 0.5
-
-    particle.zero_grad(set_to_none=True)  # reference: plain-autograd grad of 0.5*sum r^2
-    r = particle.density(condition, y) - target  # backward through vmap guards the GD baseline too
-    (0.5 * (r**2).sum()).backward()
-    grad = param.grad.detach().clone()
-
-    lr = 0.05
-    opt = NaturalGradientOptimizer([particle], solver=GradientSolver(), lr=lr)
-    before = param.detach().clone()
-    info = opt.step_batch([(condition, y, target, None)])
-    delta = param.detach() - before
-    torch.testing.assert_close(delta, -lr * grad)
-    # GradientSolver: J^T rhs, no spectrum -> None spectral diagnostics
-    assert info["sigma_min"][0] is None and info["rank"][0] is None
 
 
 def test_frozen_param_excluded_and_not_stepped():
@@ -100,15 +77,15 @@ def test_fresh_line_search_rejects_overshoot_frozen_accepts():
 
 
 def test_per_particle_diag_shift_override():
-    """particle.solver_diag_shift replaces the damping for that solve only, then is restored."""
+    """A diag_shifts entry replaces the damping for that particle's solve only, then is restored."""
     ca, cb, cc = make_const_case(seed=3), make_const_case(seed=3), make_const_case(seed=3)
     ft = _target(ca, shift=0.5)
     heavy = 0.8  # strong enough that damped and undamped steps differ measurably
 
     def step(case, solver, override=None):
-        if override is not None:
-            case["particle"].solver_diag_shift = override
-        opt = NaturalGradientOptimizer([case["particle"]], solver=solver, lr=1.0)
+        opt = NaturalGradientOptimizer(
+            [case["particle"]], solver=solver, lr=1.0, diag_shifts=[override]
+        )
         before = case["param"].detach().clone()
         opt.step_batch([(case["condition"], case["y"], ft, None)])
         return case["param"].detach() - before, opt.solver
@@ -124,8 +101,9 @@ def test_per_particle_diag_shift_override():
 def test_per_particle_diag_shift_survives_a_relinearize():
     """relinearize factorizes at the particle's damping override, not the configured damping."""
     case = make_const_case(seed=3)
-    case["particle"].solver_diag_shift = 0.0
-    opt = NaturalGradientOptimizer([case["particle"]], solver=AssembledSVDSolver(diag_shift=0.8))
+    opt = NaturalGradientOptimizer(
+        [case["particle"]], solver=AssembledSVDSolver(diag_shift=0.8), diag_shifts=[0.0]
+    )
     weights = torch.ones_like(case["y"].reshape(-1))
     solver = opt.relinearize(0, case["condition"], case["y"], weights)
 

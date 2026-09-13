@@ -8,7 +8,6 @@ learn_temperature: false
 learn_chemical_potential: false
 
 pauli_oversample: 2
-envelope_oversample: 2
 n_dist: 100
 num_quad: 16            # moment quadrature nodes (Ns*n_dist^2*num_quad is the memory wall, not the
                         # collision MC grid); bump to 32 only for a tight eta null-meter

@@ -1,19 +1,6 @@
-"""Load config, set up (optional) data-parallel multi-GPU, and launch the experiment.
-
-Single GPU / CPU:   python run.py --config-name=phi4_1 exp_type=phi4_1 ...
-Data-parallel:      torchrun --nproc_per_node=N run.py --config-name=phi4_1 exp_type=phi4_1 ...
-
-torchrun provides RANK/LOCAL_RANK/WORLD_SIZE. The collision integral is split data-parallel over
-ranks (inner MC samples), while the natural-gradient solve runs on the master rank only (see
-beans/ode/stepper.py). `cfg.gpus` only selects the device type now (0 -> CPU/gloo, else CUDA/nccl);
-the number of ranks comes from --nproc_per_node. detbal is not data-parallel -- run it single-process."""
-
-import datetime
-import os
+"""Load config and launch the experiment: python run.py --config-name=phi4_1 exp_type=phi4_1 ..."""
 
 import hydra
-import torch
-import torch.distributed as dist
 
 from experiments.best.experiment import BestThermalizationExperiment
 from experiments.detbal.experiment import DetailedBalanceExperiment
@@ -41,35 +28,7 @@ EXPERIMENTS = {
 def main(cfg):
     if cfg.exp_type not in EXPERIMENTS:
         raise ValueError(f"exp_type {cfg.exp_type} not implemented")
-
-    if "LOCAL_RANK" in os.environ:  # launched under torchrun
-        rank = int(os.environ["RANK"])
-        local_rank = int(os.environ["LOCAL_RANK"])
-        world_size = int(os.environ["WORLD_SIZE"])
-    else:
-        rank, local_rank, world_size = 0, 0, 1
-
-    use_cuda = cfg.gpus != 0 and torch.cuda.is_available()
-    distributed = world_size > 1
-
-    if distributed:
-        os.environ.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
-        os.environ.setdefault("NCCL_DEBUG", "WARN")
-        dist.init_process_group(
-            backend="nccl" if use_cuda else "gloo",
-            init_method="env://",
-            timeout=datetime.timedelta(minutes=30),
-        )
-
-    if use_cuda:
-        torch.cuda.set_device(local_rank)
-
-    try:
-        exp = EXPERIMENTS[cfg.exp_type](cfg, rank, world_size, local_rank)
-        exp()
-    finally:
-        if distributed:
-            dist.destroy_process_group()
+    EXPERIMENTS[cfg.exp_type](cfg)()
 
 
 if __name__ == "__main__":

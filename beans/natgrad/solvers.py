@@ -16,7 +16,7 @@ def robust_eigh(M):
 def filtered_inverse(evals, rcond, diag_shift):
     """Truncated, Tikhonov-damped 1/eval. Both thresholds are relative to eval_max, so they live in
     eigenvalue (= sigma^2) space."""
-    emax = evals.max().clamp_min(torch.finfo(evals.dtype).tiny)  # an all-zero spectrum gives 0/0
+    emax = evals.max().clamp_min(torch.finfo(evals.dtype).tiny)
     keep = evals > rcond * emax
     return torch.where(keep, 1.0 / (evals + diag_shift * emax), torch.zeros_like(evals)), keep
 
@@ -26,13 +26,26 @@ def _scale_rows(vec, mat):
     return (vec.unsqueeze(-1) if mat.ndim > 1 else vec) * mat
 
 
+def spectrum_diagnostics(values, min_dim):
+    """The optimizer diagnostics from fetched (rank, dof, eval_max, kept eval_min) values."""
+    rank, dof, eval_max, eval_min = values
+    rank = int(rank)
+    return {
+        "sigma_max": eval_max**0.5,
+        "sigma_min": eval_min**0.5 if rank else 0.0,
+        "rank": rank,
+        "n_truncated": min_dim - rank,
+        "dof": dof,
+    }
+
+
 class _Solver:
     """rhs (R^Ns) -> dtheta (R^Np) through the regularized pseudo-inverse of J."""
 
     def __init__(self, rcond=1e-12, diag_shift=0.0):
         self.rcond = rcond
         self.diag_shift = diag_shift
-        self.rank = self.dof = self.sigma_max = self.sigma_min = self.n_truncated = None
+        self.spectrum = self.min_dim = None
         self.rhs = self._evals = self._inv = self._J = None
 
     def _weighted_J_rhs(self, J, r, weights):
@@ -51,17 +64,17 @@ class _Solver:
         evals = self._evals
         inv, keep = filtered_inverse(evals, self.rcond, self.diag_shift)
         kept = torch.where(keep, evals, torch.full_like(evals, torch.inf))
-        # dof = sum eval/(eval+lambda) tracks diag_shift where rank, a hard cut, cannot
-        rank, self.dof, emax, emin = (
-            torch.stack([keep.sum().to(evals.dtype), (evals * inv).sum(), evals.max(), kept.min()])
-            .detach()
-            .tolist()
-        )
-        self.rank = int(rank)
-        self.sigma_max = emax**0.5
-        self.sigma_min = emin**0.5 if self.rank else 0.0
-        self.n_truncated = min(self._J.shape) - self.rank
+        # left on the device for the caller's own fetch; dof = sum eval/(eval+lambda) tracks
+        # diag_shift where rank, a hard cut, cannot
+        self.spectrum = torch.stack(
+            [keep.sum().to(evals.dtype), (evals * inv).sum(), evals.max(), kept.min()]
+        ).detach()
+        self.min_dim = min(self._J.shape)
         return inv
+
+    def diagnostics(self):
+        """This factorization's spectrum_diagnostics, at the cost of one fetch."""
+        return spectrum_diagnostics(self.spectrum.tolist(), self.min_dim)
 
     def vjp(self, vec):
         return self._J.T @ vec
@@ -119,17 +132,3 @@ class NaiveEighSolver(_EighSolver):
 
     def apply_pinv(self, rhs):
         return self._eig_pinv(self._J.T @ rhs)
-
-
-class GradientSolver(_Solver):
-    """dtheta = J^T rhs, unregularized: a conditioning probe with no natural step scale, so its
-    line search starts from a tuned lr (training=natgrad_gradient). Its diagnostics stay None."""
-
-    def factorize(self, J, r, weights=None):
-        self._J, self.rhs = self._weighted_J_rhs(J, r, weights)
-
-    def apply_pinv(self, rhs):
-        return self._J.T @ rhs
-
-    def refilter(self, diag_shift):
-        raise NotImplementedError("GradientSolver has no spectrum to refilter")

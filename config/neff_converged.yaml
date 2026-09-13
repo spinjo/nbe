@@ -6,7 +6,7 @@
 # particles the base has already declared, so a `particle0/1` line here misses neff_atao's third
 # eigenstate.
 #
-#   dlogx_max 0.025    the loose 1.5 costs +3.6e-6. Halving again is null and buys 1.15x steps
+#   dlogx_max 0.025    the leg's 0.05 costs ~+3e-6. Halving again is null and buys 1.15x steps
 #   rtol 1.56e-6       the loose 1e-4 is ~15e-6 off; converged against 1.95e-7
 #   dlogx_min 0.0025   must fall with rtol or the dip floor-locks
 #   atol 1e-8          the march's g = y^2 f is O(1e-2); 1e-6 lets atol own the band
@@ -16,7 +16,7 @@
 # buy wall back on the head cap -- dlogx_max 0.025 -> 0.05 is +7e-6, the largest effect measured.
 
 evolution:
- dlogx_max: 0.025               # global: tighter than the inherited tail cap, so it wins the min()
+ dlogx_max: 0.025
  dlogx_min: 0.0025
  error_norm:
   rtol: 1.56e-6

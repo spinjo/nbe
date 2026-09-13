@@ -58,7 +58,7 @@ def _substitution_grid(p1_c, p_min, p_max, n_sub):
 
 
 def _partner_grid(E_needed, mass, p_min, p_max, n):
-    """Partner-momentum grid, from the threshold that E_needed puts on it up to p_max, as (..., n).
+    """Partner-momentum grid (..., n) from the threshold E_needed (..., 1) puts on it up to p_max.
 
     Starting at the threshold puts the integrand's jump on an endpoint, where the trapezoidal rule
     is exact, and clustering as (p - lo) ~ u^2 matches the square-root opening of phase space above
@@ -66,12 +66,11 @@ def _partner_grid(E_needed, mass, p_min, p_max, n):
     lands in, costing O(1/n) with an erratic sign in p1. Rows with no allowed region collapse to
     lo == p_max, a zero-width grid integrating to 0, which is the right answer for them."""
     lo = (E_needed.clamp(min=mass) ** 2 - mass**2).sqrt()
-    lo = lo.clamp(min=p_min).clamp(max=p_max).unsqueeze(-1)
+    lo = lo.clamp(min=p_min).clamp(max=p_max)
     frac = torch.linspace(0.0, 1.0, n, device=lo.device, dtype=lo.dtype)
     return lo + (p_max - lo) * frac**2
 
 
-@torch.no_grad()
 def analytic_collision_2to2(
     p1_grid,
     particle,
@@ -86,22 +85,20 @@ def analytic_collision_2to2(
     p1_chunk,
     f_fn,
 ):
-    """BEST Fig 2 semi-analytical net rate C(p1) = multiplicity*(gain - loss) for the constant
-    |M|^2 = coupling^2, equal-mass (m1=m2=m3=m4=mass) 2->2 process, in the sign convention of
-    beans.bath.CollisionBreakdown.net so it is directly comparable to the MC estimate.
+    """BEST Fig 2 semi-analytical C(p1) = multiplicity*(gain - loss) for constant
+    |M|^2 = coupling^2 and all four masses equal, signed like beans.bath.CollisionBreakdown.net.
 
-    f_fn(p) -> f(p) supplies the occupancy elementwise for any shape; pass the closed-form boundary
-    condition (initial.f0) for a reference curve free of the pretrain fit error, or None to use the
-    particle's own get_f. With f_fn None the particle is re-prepared per p1-chunk at batch size
-    len(chunk) from condition0, the (1, condition_dim) control point, and any prior prepared state
-    is overwritten and not restored.
-
-    p1_chunk bounds memory (largest tensor per chunk is (chunk, n_sub, n_F)). n_F resolves the
-    partner axis (p4 backward, p2 forward) and n_sub the t-substitution axis (p3); the angular
-    integral is closed-form and has no resolution parameter."""
+    f_fn is elementwise f(p): experiment.f0 gives a reference free of pretrain fit error; None uses
+    particle.get_f, re-preparing it per chunk from condition0 and clobbering prior prepared state.
+    n_F resolves the partner leg, n_sub the p3 substitution axis; the largest tensor per chunk is
+    (p1_chunk, n_sub, n_F)."""
     tiny = particle.tiny
     mass2 = mass**2
     Q = 2.0 * mass2
+    get_f = particle.get_f if f_fn is None else f_fn
+
+    def occupancy(p):  # get_f takes (B, N) only
+        return get_f(p.reshape(p.shape[0], -1)).reshape(p.shape)
 
     nets = []
     for start in range(0, p1_grid.shape[0], p1_chunk):
@@ -109,23 +106,23 @@ def analytic_collision_2to2(
         c = p1_c.shape[0]
         if f_fn is None:
             particle.prepare(condition0.expand(c, -1))
-        get_f = particle.get_f if f_fn is None else f_fn
 
         p1v = p1_c.reshape(c, 1, 1)
         E1 = (p1_c**2 + mass2).sqrt()  # (c,)
         E1v = E1.reshape(c, 1, 1)
         prefactor = (2.0 / (2 * math.pi) ** 4) / (2 * E1)
-        f1 = get_f(p1_c.reshape(c, 1)).reshape(c, 1, 1)
+        f1 = occupancy(p1v)
 
         # p3, the singular axis of both branches, is dim=1 in both with the partner leg on dim=2
         p3, t3, jac3 = _substitution_grid(p1_c, p_min, p_max, n_sub)  # each (c, n_sub)
         p3v = p3.reshape(c, n_sub, 1)
         E3v = (p3v**2 + mass2).sqrt()
-        f3v = get_f(p3).reshape(c, n_sub, 1)
+        f3v = occupancy(p3v)
+        weight3 = p3v**2 / (2 * E3v)
 
         # --- backward/gain: p3 (substitution) x p4 (threshold) ---------------------------------
         # E2 = E3+E4-E1 (derived), p2 = sqrt(E2^2-m^2). E2 >= m bounds p4 from below, per (p1,p3).
-        p4_bw = _partner_grid((mass + E1v - E3v).squeeze(-1), mass, p_min, p_max, n_F)
+        p4_bw = _partner_grid(mass + E1v - E3v, mass, p_min, p_max, n_F)
         E4_bw = (p4_bw**2 + mass2).sqrt()
         E2_bw = E3v + E4_bw - E1v
         p2_bw = (E2_bw**2 - mass2).clamp(min=0.0).sqrt()
@@ -133,17 +130,10 @@ def analytic_collision_2to2(
 
         F_bw = _kinematic_F(p1v, p3v, p4_bw, gamma_bw, Q, tiny)  # (c, n_sub, n_F)
 
-        # get_f only takes (B, N), its mass_T being a rigid (B, 1): flatten the grid, then restore
-        f4_bw = get_f(p4_bw.reshape(c, n_sub * n_F)).reshape(c, n_sub, n_F)
-        f2_bw = get_f(p2_bw.reshape(c, n_sub * n_F)).reshape(c, n_sub, n_F)
+        f4_bw = occupancy(p4_bw)
+        f2_bw = occupancy(p2_bw)
         integrand_bw = (
-            (p3v**2 / (2 * E3v))
-            * (p4_bw**2 / (2 * E4_bw))
-            * F_bw
-            * f3v
-            * f4_bw
-            * (1 + f1)
-            * (1 + f2_bw)
+            weight3 * (p4_bw**2 / (2 * E4_bw)) * F_bw * f3v * f4_bw * (1 + f1) * (1 + f2_bw)
         )
         inner_bw = torch.trapezoid(integrand_bw, p4_bw, dim=2)  # (c, n_sub): partner axis first
         C_BW = prefactor * torch.trapezoid(inner_bw * jac3, t3, dim=1)  # substitution axis
@@ -152,7 +142,7 @@ def analytic_collision_2to2(
         # the backward integral with (1,2) <-> (3,4) swapped: the incoming pair is now (1,2), so p3
         # is an outgoing leg and it is p2 that carries the threshold.
         # E4 = E1+E2-E3 (derived), p4 = sqrt(E4^2-m^2). E4 >= m bounds p2 from below, per (p1,p3).
-        p2_fw = _partner_grid((mass + E3v - E1v).squeeze(-1), mass, p_min, p_max, n_F)
+        p2_fw = _partner_grid(mass + E3v - E1v, mass, p_min, p_max, n_F)
         E2_fw = (p2_fw**2 + mass2).sqrt()
         E4_fw = E1v + E2_fw - E3v
         p4_fw = (E4_fw**2 - mass2).clamp(min=0.0).sqrt()
@@ -160,16 +150,10 @@ def analytic_collision_2to2(
 
         F_fw = _kinematic_F(p1v, p3v, p2_fw, gamma_fw, Q, tiny)  # (c, n_sub, n_F)
 
-        f2_fw = get_f(p2_fw.reshape(c, n_sub * n_F)).reshape(c, n_sub, n_F)
-        f4_fw = get_f(p4_fw.reshape(c, n_sub * n_F)).reshape(c, n_sub, n_F)
+        f2_fw = occupancy(p2_fw)
+        f4_fw = occupancy(p4_fw)
         integrand_fw = (
-            (p2_fw**2 / (2 * E2_fw))
-            * (p3v**2 / (2 * E3v))
-            * F_fw
-            * f1
-            * f2_fw
-            * (1 + f3v)
-            * (1 + f4_fw)
+            (p2_fw**2 / (2 * E2_fw)) * weight3 * F_fw * f1 * f2_fw * (1 + f3v) * (1 + f4_fw)
         )
         inner_fw = torch.trapezoid(integrand_fw, p2_fw, dim=2)  # (c, n_sub): partner axis first
         C_FW = prefactor * torch.trapezoid(inner_fw * jac3, t3, dim=1)  # substitution axis

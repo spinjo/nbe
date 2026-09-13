@@ -5,7 +5,6 @@ from .jacobian import PerSampleJacobian
 from .optimizer import NaturalGradientOptimizer
 from .solvers import (
     AssembledSVDSolver,
-    GradientSolver,
     GramEighSolver,
     NaiveEighSolver,
 )
@@ -14,7 +13,6 @@ __all__ = [
     "PerSampleJacobian",
     "NaturalGradientOptimizer",
     "AssembledSVDSolver",
-    "GradientSolver",
     "GramEighSolver",
     "NaiveEighSolver",
 ]

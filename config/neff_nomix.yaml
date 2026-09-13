@@ -28,7 +28,6 @@ evolution:
                            # deeper = -14.0 +- 8.1e-6. Do not quote either. nbe5's xin_m56 /
                            # xin_m69_s0/s1 settle it at 5-7 sigma; NEFF_BUDGET.md 2.8, 3.13 (D)
  logx_max: 5.0             # x ~ 148; T_EM/T0 asymptotic by logx ~ 4.4
- dlogx_max: 1.5            # ceiling; shrinks toward dlogx_min in the stiff start + annihilation
  error_norm:
   rtol: 1e-4               # this is the one config whose pi controller actually binds, so rtol
                            # IS its accuracy knob and 1e-4 is where it converges

@@ -1,34 +1,15 @@
 import math
 
 
-class StepController:
-    dlogx_max = math.inf
-    # a second, tighter ceiling from logx_tail on, for a sector the error norm is blind to
-    logx_tail = None
-    dlogx_max_tail = None
-
-    def ceiling(self, logx):
-        if self.logx_tail is not None and logx >= self.logx_tail:
-            return min(self.dlogx_max, self.dlogx_max_tail)
-        return self.dlogx_max
-
-    def step_ceiling(self, logx):
-        """The largest step from logx, landing on logx_tail rather than crossing it uncapped."""
-        ceil = self.ceiling(logx)
-        if self.logx_tail is not None and logx < self.logx_tail:
-            return min(ceil, max(self.logx_tail - logx, self.ceiling(self.logx_tail)))
-        return ceil
-
-
-class FixedStep(StepController):
+class FixedStep:
     def __init__(self, dlogx: float):
-        self.dlogx = self.dlogx_max = float(dlogx)
+        self.dlogx = float(dlogx)
 
-    def next_dlogx(self, last_result, logx):
+    def next_dlogx(self, last_result):
         return self.dlogx
 
 
-class PIController(StepController):
+class PIController:
     def __init__(
         self,
         dlogx,
@@ -57,15 +38,15 @@ class PIController(StepController):
         self.rho_grow = rho_grow
         self._err_prev = None
 
-    def next_dlogx(self, last_result, logx):
+    def next_dlogx(self, last_result):
         # the accept gate refused to judge this exit on err, so neither may the control law
         if last_result is None or not last_result["err_trusted"]:
-            return self._commit_dlogx(self.dlogx, logx)
+            return self.dlogx
         converged = last_result["converged"]
         err = last_result["err"]
         if err is None or not math.isfinite(err) or err <= 0.0:
             # a non-committing exit never reached the accuracy gate: fall back to a coarse shrink
-            return self._commit_dlogx(self.dlogx * (1.0 if converged else self.rho_min), logx)
+            return self._commit_dlogx(self.dlogx * (1.0 if converged else self.rho_min))
         err = max(err, self.err_floor)
         rho = self.beta * (self.tol / err) ** (self.kI / (self.p + 1))
         if self._err_prev is not None:
@@ -74,11 +55,11 @@ class PIController(StepController):
         if not converged:
             rho = min(rho, 1.0)  # a rejected step never earns a larger dt
         self._err_prev = err
-        return self._commit_dlogx(self.dlogx * rho, logx)
+        return self._commit_dlogx(self.dlogx * rho)
 
-    def on_reject(self, *, shrink, logx):
-        return self._commit_dlogx(self.dlogx * shrink, logx)
+    def on_reject(self, *, shrink):
+        return self._commit_dlogx(self.dlogx * shrink)
 
-    def _commit_dlogx(self, dlogx, logx):
-        self.dlogx = min(max(dlogx, self.dlogx_floor), self.ceiling(logx))
+    def _commit_dlogx(self, dlogx):
+        self.dlogx = min(max(dlogx, self.dlogx_floor), self.dlogx_max)
         return self.dlogx

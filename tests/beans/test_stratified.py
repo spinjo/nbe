@@ -20,7 +20,7 @@ from beans.stratified import (
     sample_stratified,
 )
 
-from ..conftest import GEN_KWARGS, TINY_MLP, direct_particle
+from ..conftest import GEN_KWARGS, TINY_MLP, direct_particle, equilibrium_at_mu
 
 
 def _particle(
@@ -50,17 +50,17 @@ def _z_of(p, y):
     return (y**2 / (E + m)) / p.temperature
 
 
-def _equi_particle(mass, is_boson, chem_pot, Ns=1, n_dist=8, temperature=1.3, g_measure="eta"):
-    p = EquilibriumParticle(
+def _equi_particle(mass, is_boson, mu, Ns=1, n_dist=8, temperature=1.3, g_measure="eta"):
+    kw = dict(
         mass=mass,
         is_boson=is_boson,
         temperature=temperature,
         dofs=2,
-        chem_pot=chem_pot,
         g_measure=g_measure,
         n_dist=n_dist,
         num_quad=64,
     )
+    p = equilibrium_at_mu(mu, **kw) if mu else EquilibriumParticle(**kw)
     p.set_logx(0.0)
     p.prepare(torch.zeros(Ns, 0))
     return p
@@ -394,7 +394,7 @@ def test_em_particle_stratified_law_is_none():
     p.prepare(torch.zeros(3, 0))
     assert p.stratified_law() is None
     y = sample_stratified(p, 2)
-    torch.testing.assert_close(y, p.sample(2)[0])
+    torch.testing.assert_close(y, p.sample_outer(2)[0])
 
 
 def test_stratified_composes_with_number_measure():

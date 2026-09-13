@@ -1,10 +1,13 @@
 """Single-run stepping telemetry: the curves behind the per-step log line and telemetry.npz."""
 
+import time
+
+import torch
+
 # Picard exit reasons, healthiest first; cfl and err are post-loop gates that overwrite the rest.
 REASONS = (
     "fixed-iters",
     "tol-conv",
-    "res-conv",
     "mc-floor",
     "plateau",
     "diverged",
@@ -17,11 +20,9 @@ REASONS = (
 class Telemetry:
     """Per-march curve collector: step scalars, per-species vectors, per-Picard trajectories."""
 
-    def __init__(self, n_species, batchsize, *, clock_label="clock", log_clock=False):
+    def __init__(self, n_species, batchsize):
         self.n_species = int(n_species)
         self.batchsize = int(batchsize)  # ess scale
-        self.clock_label = clock_label
-        self.log_clock = log_clock
         self.clock = []
         self.step = {}  # name -> [scalar|None, ...], one entry per clock slot
         self.species = {}  # name -> [ [per-species...]|None, ... ]
@@ -139,3 +140,134 @@ class Telemetry:
         for name, col in self.aux.items():
             out[f"aux/{name}"] = floats(col)
         np.savez_compressed(path, **out)
+
+
+def _fold(values, reduce):
+    values = [v for v in (values or []) if v is not None]
+    return reduce(values) if values else None
+
+
+def _mean(values):
+    return float(sum(values) / len(values))
+
+
+def _ess(weights):
+    # rescaled by the peak so the squares cannot underflow; all-zero weights give nan
+    w = weights.abs()
+    w = w / w.amax()
+    return float(w.sum() ** 2 / w.square().sum())
+
+
+def _record(tel, stats):
+    # a list is one value per species
+    for name, value in stats.items():
+        (tel.rec_species if isinstance(value, list) else tel.rec)(name, value)
+
+
+def _mean_densities(particles):
+    # per-species mean (number, energy) densities in one fetch
+    vals = [p.get_number_density() for p in particles] + [p.get_energy_density() for p in particles]
+    out = torch.stack([v.mean() for v in vals]).tolist()
+    return out[: len(particles)], out[len(particles) :]
+
+
+class StepRecorder:
+    """ODEStepper observer filling the open Telemetry slot; the collision and flow-training walls
+    are timed around the bath's own calls, so build one recorder per bath. meters are extra
+    callables(stepper) -> stats dict."""
+
+    def __init__(self, telemetry, bath, meters=()):
+        self.tel = telemetry
+        self.meters = tuple(meters)
+        self.walls = {}
+        self.returns = {}  # the wrapped calls' latest results, by method name
+        self._timed(bath, "get_collision_step_term", "wall_coll")
+        if bath.madnis.enabled:
+            self._timed(bath.madnis, "training_step", "wall_train")
+        self._densities_old = None
+
+    def _timed(self, owner, name, key):
+        call = getattr(owner, name)
+        self.walls[key] = 0.0
+
+        def timed(*args, **kwargs):
+            t0 = time.monotonic()
+            try:
+                self.returns[name] = call(*args, **kwargs)
+                return self.returns[name]
+            finally:
+                self.walls[key] += time.monotonic() - t0
+
+        setattr(owner, name, timed)
+
+    @torch.no_grad()
+    def on_step_begin(self, stepper):
+        self.tel.begin_step()  # a retry re-opens, so only the committed attempt records
+        self.walls = dict.fromkeys(self.walls, 0.0)
+        self._densities_old = _mean_densities(stepper.particles)
+
+    def on_iterate(self, stepper, info, redchi2, fres, sval):
+        # this iteration's fit/conditioning, optimizer diagnostics folded worst-species
+        tel = self.tel
+        tel.rec_iter("redchi2", redchi2)
+        tel.rec_iter("fres", fres)
+        tel.rec_iter("sval", sval)
+        tel.rec_iter("step_scale", _fold(info.get("step_scale"), _mean))
+        # per species, then folded: sigma_max and sigma_min belong to one spectrum
+        conds = [
+            (a / b)
+            for a, b in zip(info.get("sigma_max") or [], info.get("sigma_min") or [], strict=False)
+            if a and b and b > 0
+        ]
+        tel.rec_iter("cond", _fold(conds, max))
+        if not stepper.bath.madnis.enabled:
+            return
+        # a process whose batch was skipped contributes None
+        mad = [d for d in self.returns["training_step"].values() if d is not None]
+        for key in ("gnorm", "ess"):
+            tel.rec_iter(f"madnis_{key}", _fold([d[key] for d in mad], _mean))
+
+    @torch.no_grad()
+    def on_step_end(self, stepper, condition, itr, cfl, result):
+        tel, eps = self.tel, stepper.eps
+        _record(tel, stepper.pins.stats())
+        for meter in self.meters:
+            _record(tel, meter(stepper))
+        # this step's per-species relative moment deltas (exact quadrature, no MC)
+        pairs = zip(self._densities_old, _mean_densities(stepper.particles), strict=True)
+        for name, (old, new) in zip(("drift_n", "drift_E"), pairs, strict=True):
+            tel.rec_species(
+                name, [(a - b) / max(abs(b), eps) for a, b in zip(new, old, strict=True)]
+            )
+        if torch.cuda.is_initialized():
+            # mem_get_info sees madspace's own allocations, which the torch allocator peak misses
+            free_b, total_b = torch.cuda.mem_get_info()
+            tel.rec("gpu_used_gb", (total_b - free_b) / 1024**3)
+            tel.rec("gpu_peak_gb", torch.cuda.max_memory_allocated() / 1024**3)
+        # reliability of the flux weights s/q, clamped since outer_log_prob underflows in the tail
+        qs = [q.reshape(-1).clamp(min=eps) for q in itr.qs]
+        tel.rec_species(
+            "ess", [_ess(s.step_term.reshape(-1) / q) for s, q in zip(itr.live, qs, strict=True)]
+        )
+        # the in-march analogue of the paper sigma_bar, comparable at equal collision.nsamples; a
+        # noise-free species has none, it would read as the clamp
+        sigma_rel = []
+        for s, q in zip(itr.live, qs, strict=True):
+            if s.std.abs().max() <= eps:
+                sigma_rel.append(None)
+                continue
+            sigma_rel.append(
+                float(
+                    (s.std.reshape(-1) / q).sum()
+                    / (s.step_term.reshape(-1).abs() / q).sum().clamp(min=eps)
+                )
+            )
+        tel.rec_species("sigma_rel", sigma_rel)
+        for key, wall in self.walls.items():
+            tel.rec(key, wall)
+        tel.rec("fres", result["fres"])
+        tel.rec("err", result["err"])
+        # no collision MC, so it is read on every exit even with the guard off
+        tel.rec("cfl", stepper.cfl_step(condition, itr) if cfl is None else cfl)
+        for key in ("iters", "flag", "reason", "converged"):
+            tel.rec(key, result[key])

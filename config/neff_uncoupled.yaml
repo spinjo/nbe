@@ -29,7 +29,7 @@ evolution:
  step_control: fixed
  dlogx: 0.01               # fixed grid
  dlogx_min: 0.01           # inert under fixed; kept for the pi override, whose floor would else
- dlogx_max: 1.5            # be the shared 0.02 and silently double the step
+                           # be the shared 0.02 and silently double the step
 
 collision:
  nsamples: 750             # 250 per carrier x 3: the neutrino is frozen for the whole march, so

@@ -5,8 +5,8 @@ import random
 
 from omegaconf import OmegaConf
 
-from beans.logger import LOGGER
 from experiments.base_experiment import apply_species_spec
+from experiments.logger import LOGGER
 from experiments.march_experiment import MarchingExperiment
 from experiments.phi4.plots import eval_plotter, train_plotter
 

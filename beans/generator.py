@@ -6,8 +6,6 @@ import torch.nn.functional as F
 
 from .quadrature import get_nodes_weights, resolve_use_hermgauss
 
-torch._dynamo.config.recompile_limit = 32
-
 
 def standard_gamma(conc: torch.Tensor):
     return torch._standard_gamma(conc)
@@ -60,7 +58,6 @@ class GammaMixture:
         rate_std: float = 1,
         num_quad: int = 16,
         quadrature: str = "adaptive",
-        mT_crit: float = 0.1,
         rate_floor: float = 0.0,
         conc_floor: float = 0.0,
         rate_ceil: float = 0.0,
@@ -89,10 +86,9 @@ class GammaMixture:
 
         self.num_quad = num_quad
         self.quadrature = quadrature
-        self.mT_crit = mT_crit
 
     def use_hermgauss(self, mass_T):
-        return resolve_use_hermgauss(self.quadrature, mass_T=mass_T, mT_crit=self.mT_crit)
+        return resolve_use_hermgauss(self.quadrature, mass_T=mass_T)
 
     def _channels(self, params: torch.Tensor):
         # reshape, not view, for vmap-safety
@@ -131,13 +127,6 @@ class GammaMixture:
         log_weights, conc, rate = align_row_params(*self._unpack_params(params), z)
         log_norm = log_weights + gamma_log_norm(conc, rate)
         return _mixture_log_prob(z, log_norm, conc, rate, self.z_min, self._log_tiny)
-
-    def log_prob_components(self, params: torch.Tensor, z: torch.Tensor):
-        """Additive terms of log_prob: (..., n_dist), logsumexp over the last axis == log_prob."""
-        comp = self._log_prob_comp(params, z)
-        # lift the whole set so log_prob's floor is reproduced additively, not by clipping a term
-        total = torch.logsumexp(comp, dim=-1, keepdim=True)
-        return comp + (total.clamp(min=self._log_tiny) - total)
 
     def _sample(self, log_weights, conc, rate, nsamples: int):
         mix = D.Categorical(logits=log_weights, validate_args=False)
@@ -179,19 +168,6 @@ class GammaMixture:
         return _quad(bool(use_hermgauss))
 
 
-def z_to_unit(z: torch.Tensor, b: torch.Tensor):
-    # u is clamped open for the RQ-spline, the log-det deliberately is not
-    eps = torch.finfo(z.dtype).eps
-    bz = b * z
-    return (-torch.expm1(-bz)).clamp(min=eps, max=1 - eps), b.log() - bz
-
-
-def z_from_unit(u: torch.Tensor, b: torch.Tensor):
-    eps = torch.finfo(u.dtype).eps
-    bz = -torch.log1p(-u.clamp(min=eps, max=1 - eps))
-    return bz / b, bz - b.log()
-
-
 def align_mass_T(mass_T: torch.Tensor, ndim: int = 2):
     # scalar passes through; batched (B,) or (B, 1) -> (B, 1, ..., 1) of rank ndim
     if mass_T.ndim == 0:
@@ -221,10 +197,6 @@ class RelativeKineticEnergyGenerator:
     def log_prob(self, params: torch.Tensor, y: torch.Tensor, mass_T: torch.Tensor):
         kin_T, log_jac = self._kin_from_y(y, mass_T)
         return self.mixture.log_prob(params, kin_T) + log_jac
-
-    def log_prob_components(self, params: torch.Tensor, y: torch.Tensor, mass_T: torch.Tensor):
-        kin_T, log_jac = self._kin_from_y(y, mass_T)
-        return self.mixture.log_prob_components(params, kin_T) + log_jac.unsqueeze(-1)
 
     def general_moment(
         self, params: torch.Tensor, g_func_y: callable, mass_T: torch.Tensor, use_hermgauss

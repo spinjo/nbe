@@ -222,16 +222,16 @@ def test_general_moment_use_hermgauss_tensor_selects_per_element():
 
 
 def test_rkeg_general_moment_mask_is_per_batch_row():
-    """A per-row mask (what the caller resolves from mass_T vs mT_crit) routes each row through
+    """A per-row mask (what the caller resolves from mass_T vs MT_CRIT) routes each row through
     RKEG to the rule a static generator of that mass would use."""
     torch.manual_seed(0)
-    gm = GammaMixture(n_dist=6, quadrature="adaptive", mT_crit=1.0, **GEN_KWARGS)
+    gm = GammaMixture(n_dist=6, quadrature="adaptive", **GEN_KWARGS)
     T = 1.3
     rkeg = RelativeKineticEnergyGenerator(gm, temperature=T)
 
     params = 0.3 * torch.randn(2, gm.num_params)
-    mass_T = torch.tensor([0.1, 5.0])  # below / above mT_crit -> laguerre / hermite
-    mask = resolve_use_hermgauss(gm.quadrature, mass_T=mass_T, mT_crit=gm.mT_crit)
+    mass_T = torch.tensor([0.05, 5.0])  # below / above MT_CRIT -> laguerre / hermite
+    mask = resolve_use_hermgauss(gm.quadrature, mass_T=mass_T)
 
     def g_func(y):
         return y.clamp(min=1e-30).sqrt()

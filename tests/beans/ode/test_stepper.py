@@ -6,10 +6,8 @@ import pytest
 import torch
 
 from beans.ode import (
-    BDF2,
-    CrankNicolson,
     FixedStep,
-    ImplicitEuler,
+    IntegratorScheme,
     ParameterTrajectory,
 )
 from beans.particle import G_MEASURE_POWERS
@@ -33,13 +31,12 @@ def test_stepper_integrates_constant_ode():
     traj.snapshot(logx)
 
     for _ in range(N):
-        logx_new = logx + ctrl.next_dlogx(None, logx)
+        logx_new = logx + ctrl.next_dlogx(None)
         res = stepper.run_step(logx, logx_new)
         assert res["converged"] and res["flag"] == "healthy"
 
         # one record per Picard iteration; val == min redchi2 (monotone descent)
-        redchi2 = stepper.tel._open_picard.get("redchi2", [])
-        fres = stepper.tel._open_picard.get("fres", [])
+        redchi2, fres = stepper.observer.redchi2, stepper.observer.fres
         assert len(redchi2) == res["iters"] and len(fres) == res["iters"]
         assert all(math.isfinite(v) for v in redchi2)
         assert all(math.isfinite(v) for v in fres)
@@ -52,21 +49,6 @@ def test_stepper_integrates_constant_ode():
     assert toy.theta.item() == pytest.approx(g0 + N * dlogx * c, abs=1e-6)
     for k, lxi in enumerate(traj.logxs):
         assert traj._snaps[lxi]["theta"].item() == pytest.approx(g0 + k * dlogx * c, abs=1e-6)
-
-
-def test_sigma_rel_and_wall_meters_recorded():
-    """Per-species sigma_rel and the wall split land in the committed telemetry slot."""
-    torch.manual_seed(0)
-    toy = ConstParticle(0.5)
-    stepper = make_stepper(toy, ConstBath(const=2.0, std=1.0), batchsize=8)
-    toy.set_logx(0.0)
-    toy.prepare(torch.zeros(1, 0).expand(8, -1))
-    res = stepper.run_step(0.0, 0.1)
-    assert res["converged"]
-    sig = stepper.tel._open_species.get("sigma_rel")
-    assert len(sig) == 1 and sig[0] == pytest.approx(0.5, rel=1e-9)
-    assert stepper.tel._open_step.get("wall_coll") >= 0.0
-    assert stepper.tel._open_step.get("wall_train") is None  # wall_train only under a madnis bath
 
 
 def test_stepper_g_measure_dispatch():
@@ -99,7 +81,7 @@ def test_stepper_g_measure_dispatch():
     cases = [("eta", 2.0, 3.0), ("number", 6.0, 9.0), ("energy", 7.0, 10.0)]
     for measure, draw_val, dens_logval in cases:
         spy.g_power = G_MEASURE_POWERS[measure]  # the particle's own measure selects the surface
-        assert torch.all(stepper._draw_outer(spy, 4) == draw_val)
+        assert torch.all(stepper.draw_outer(spy, 4) == draw_val)
         q = stepper._gn_inputs(spy, None, y)[2]
         torch.testing.assert_close(q, torch.full((4,), math.exp(dens_logval)))
 
@@ -119,7 +101,7 @@ def test_stepper_two_species_independent():
         p.prepare(torch.zeros(1, 0).expand(Ns, -1))
     ctrl = FixedStep(dlogx)
     for _ in range(N):
-        logx_new = logx + ctrl.next_dlogx(None, logx)
+        logx_new = logx + ctrl.next_dlogx(None)
         res = stepper.run_step(logx, logx_new)
         assert res["converged"]
         logx = logx_new
@@ -187,7 +169,7 @@ def _integrate_linear(scheme, lam, h, n_steps, g0=1.0, Ns=8):
     )
     toy.set_logx(0.0)
     toy.prepare(torch.zeros(1, 0).expand(Ns, -1))
-    # 2-deep solution-history carry: inert for ImplicitEuler, first slot only for BDF2, both for CN
+    # 2-deep solution-history carry: inert for implicit_euler, first slot only for bdf2, both for CN
     old_solution, old_solution2 = None, None
     dlogx_prev, dlogx_prev2 = None, None
     logx = 0.0
@@ -217,8 +199,14 @@ def test_crank_nicolson_is_second_order():
     def err(scheme, h):
         return abs(_integrate_linear(scheme, lam, h, round(T / h)) - exact)
 
-    eE1, eE2 = err(ImplicitEuler(), 0.1), err(ImplicitEuler(), 0.05)
-    eC1, eC2 = err(CrankNicolson(), 0.1), err(CrankNicolson(), 0.05)
+    eE1, eE2 = (
+        err(IntegratorScheme("implicit_euler"), 0.1),
+        err(IntegratorScheme("implicit_euler"), 0.05),
+    )
+    eC1, eC2 = (
+        err(IntegratorScheme("crank_nicolson"), 0.1),
+        err(IntegratorScheme("crank_nicolson"), 0.05),
+    )
 
     assert 1.7 < eE1 / eE2 < 2.4  # 1st order: error halves
     assert 3.3 < eC1 / eC2 < 4.7  # 2nd order: error quarters
@@ -234,16 +222,16 @@ def test_bdf2_is_second_order():
     def err(scheme, h):
         return abs(_integrate_linear(scheme, lam, h, round(T / h)) - exact)
 
-    eB1, eB2 = err(BDF2(), 0.1), err(BDF2(), 0.05)
+    eB1, eB2 = err(IntegratorScheme("bdf2"), 0.1), err(IntegratorScheme("bdf2"), 0.05)
     assert 3.3 < eB1 / eB2 < 4.7  # 2nd order: error quarters
-    assert eB1 < err(ImplicitEuler(), 0.1)
+    assert eB1 < err(IntegratorScheme("implicit_euler"), 0.1)
 
 
 def test_bdf2_solution_carry_and_embedded_error():
     """BDF2 carries a solution every step, self-starts as Euler, then exposes a finite err."""
     torch.manual_seed(0)
     toy = ConstParticle(1.0)
-    stepper = make_stepper(toy, LinearBath(toy, lam=0.5), scheme=BDF2())
+    stepper = make_stepper(toy, LinearBath(toy, lam=0.5), scheme=IntegratorScheme("bdf2"))
     toy.set_logx(0.0)
     toy.prepare(torch.zeros(1, 0).expand(8, -1))
 
@@ -258,7 +246,7 @@ def test_crank_nicolson_self_start_chain_reaches_full_history():
     """CN's three rungs (Euler -> BDF2 -> full 3-snapshot CN) all converge in sequence."""
     torch.manual_seed(0)
     toy = ConstParticle(1.0)
-    stepper = make_stepper(toy, LinearBath(toy, lam=0.5), scheme=CrankNicolson())
+    stepper = make_stepper(toy, LinearBath(toy, lam=0.5), scheme=IntegratorScheme("crank_nicolson"))
     toy.set_logx(0.0)
     toy.prepare(torch.zeros(1, 0).expand(8, -1))
 
@@ -273,21 +261,3 @@ def test_crank_nicolson_self_start_chain_reaches_full_history():
         dlogx_prevs=[0.1, 0.1],
     )
     assert r3["converged"] and r3["err"] is not None and math.isfinite(r3["err"])
-
-
-def test_solver_conditioning_is_recorded_per_species_not_only_folded():
-    """Solver dof and rank reach telemetry per species, and the folded value is their minimum."""
-    torch.manual_seed(0)
-    particles = [ConstParticle(0.5), ConstParticle(1.5)]
-    stepper = make_stepper(particles, ConstBath(const=[2.0, -1.5]), batchsize=8)
-    for p in particles:
-        p.set_logx(0.0)
-        p.prepare(torch.zeros(1, 0).expand(8, -1))
-    stepper.run_step(0.0, 0.1)
-
-    per_species = stepper.tel._open_species["solver_dof"]
-    assert len(per_species) == len(particles)
-    assert all(v is not None for v in per_species)
-    solved = [v for v in stepper.tel._open_picard["dof"] if v is not None]  # the exit has no solve
-    assert solved[-1] == pytest.approx(min(per_species))  # the fold is exactly the worst of them
-    assert len(stepper.tel._open_species["solver_rank"]) == len(particles)

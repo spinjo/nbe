@@ -21,7 +21,7 @@
 #   neff_precision  = neff_atao  + neff_converged      THE QUOTED NUMBER
 #   neff_precision_nomix = neff_nomix + neff_converged its no-mixing partner
 #
-# A LEG'S OWN STEPPING IS THE DEBUG RUNG, NOT A CHEAP ONE. neff_nomix's rtol 1e-4 / dlogx_max 1.5
+# A LEG'S OWN STEPPING IS THE DEBUG RUNG, NOT A CHEAP ONE. neff_nomix's rtol 1e-4 / dlogx_max 0.05
 # takes BIGGER steps, and the Picard cost per step climbs steeply with dt (5 -> 25 iterates across
 # the head), so bare neff_atao measured 222 steps at 68 s/step where neff_screening's rung runs 600
 # steps at 17 s/step -- looser stepping is both less accurate AND slower per unit march. Compose a
@@ -121,7 +121,7 @@ particle1: {generator_kwargs: {num_quad: 32}}
 
 training:
  pin_tol: 1.0e-10          # relative pin residual for early exit; the solve is capped at
-                           # picard.pin_iters either way, so tightening it is nearly free
+                           # training.pin_iters either way, so tightening it is nearly free
 
 bath:
  _target_: experiments.neff.bath.NeffNoMixing
@@ -140,15 +140,8 @@ evolution:
  dlogx: 0.2                # initial step only, clamped into [dlogx_min, dlogx_max], so it is
                            # inert wherever dlogx_max is tighter. neff_iia lowers it because the
                            # first step commits with no error estimate
- dlogx_max: 0.5            # the head ceiling (logx < logx_tail). Live only for neff_emonly, which
-                           # starts at -4.6; this file's own -2.0 window is entirely past logx_tail,
-                           # so its ceiling is the 0.05 below
- logx_tail: -3.0           # from m_e/T = 0.05 on: the controller reads the neutrino error, and
- dlogx_max_tail: 0.05      # at dlogx > 0.05 the e+- entropy handover leaks from T_EM, +2e-4 in
-                           # N_eff. The split is load-bearing: collapsing it means 0.05 globally,
-                           # which costs ~4x the iterates over the head for nothing. An overlay
-                           # setting a dlogx_max tighter than this wins the min() and is already
-                           # global, so it need not repeat the tail cap
+ dlogx_max: 0.05           # the error norm reads only the neutrinos and is blind to the late e+-
+                           # entropy handover into T_EM, so a looser ceiling leaks it into N_eff
  max_holds: 25
  pi:
   err_floor: 1e-3          # floor the control signal: kills frozen-tail dt whiplash on MC noise
@@ -159,8 +152,8 @@ collision:
                            # scales with the carrier count: a leg with five carriers sets 5000 to
                            # buy the same 1000 each. Keep that invariant -- matched per-carrier
                            # budgets are what makes the MC-noise bias cancel in a difference of two
-                           # legs. allocate_dynamic re-splits at N_i ~ sigma_i, so the total need
-                           # not divide evenly
+                           # legs. The split follows N_i ~ sigma_i, so the total need not divide
+                           # evenly
 
 em_closure:
  enabled: false            # debug: accumulate the W/Q energy-balance closure integrals

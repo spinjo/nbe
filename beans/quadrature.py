@@ -53,9 +53,10 @@ def get_legendre_nodes_weights(num: int, dtype=torch.float64, device=None):
 
 
 QUADRATURES = ("laggauss", "hermgauss", "adaptive")
+MT_CRIT = 0.1  # adaptive switches to hermgauss above this m/T, well above the accuracy crossover
 
 
-def resolve_use_hermgauss(quadrature, mass_T=None, mT_crit: float = 0.1):
+def resolve_use_hermgauss(quadrature, mass_T=None):
     """A QUADRATURES policy -> use_hermgauss: bool, or a per-element bool mask under "adaptive"."""
     if quadrature == "laggauss":
         return False
@@ -63,8 +64,7 @@ def resolve_use_hermgauss(quadrature, mass_T=None, mT_crit: float = 0.1):
         return True
     assert quadrature == "adaptive", f"quadrature={quadrature!r} not in {QUADRATURES}"
     assert mass_T is not None, "adaptive quadrature needs mass_T"
-    # mT_crit=0.1 sits well above the measured accuracy crossover
-    mask = torch.as_tensor(mass_T).abs() > mT_crit
+    mask = torch.as_tensor(mass_T).abs() > MT_CRIT
     try:  # collapse a uniform, concrete mask -> scalar; a vmap-traced mask raises instead
         if bool(mask.all()):
             return True

@@ -1,9 +1,8 @@
-"""run_march's retry/hold loop and select-bias accounting."""
+"""run_march's retry/hold loop."""
 
 import pytest
 from omegaconf import OmegaConf
 
-from beans.ode.controllers import StepController
 from experiments.march import run_march
 
 
@@ -14,7 +13,7 @@ def _ev(**kw):
     return OmegaConf.create(base)
 
 
-def _rec(converged, flag, reason=None, inj=None, solution_carry=None):
+def _rec(converged, flag, reason=None, solution_carry=None):
     return {
         "converged": converged,
         "flag": flag,
@@ -22,7 +21,6 @@ def _rec(converged, flag, reason=None, inj=None, solution_carry=None):
         "usable": flag not in ("stall", "cap"),
         "reason": reason,
         "solution_carry": solution_carry,
-        "telemetry_inj": inj,  # (dn, dE) species-0 moment increments, or None
         "err": None,
     }
 
@@ -60,25 +58,23 @@ class FakeStepper:
         self.telemetry = FakeTelemetry()
 
     def run_step(self, logx, logx_new, **kw):
-        self.telemetry.begin_step()  # as ODEStepper: every attempt re-opens the slot
+        self.telemetry.begin_step()  # as StepRecorder.on_step_begin: each attempt re-opens
         self.call_kwargs.append(kw)
         r = self.results[self.calls]
         self.calls += 1
         return r
 
 
-class FakeFixedController(StepController):  # the base supplies ceiling()
+class FakeFixedController:
     def __init__(self, dlogx):
         self.dlogx = dlogx
         self.dlogx_floor = dlogx  # so this fake's own on_reject is a well-defined no-op
         self.on_reject_calls = 0
 
-    # logx says which ceiling the control state may sit at; the march passes it so the state cannot
-    # stay parked above dlogx_max_tail for the whole tail (controllers.py _commit_dlogx)
-    def next_dlogx(self, last_result, logx):
+    def next_dlogx(self, last_result):
         return self.dlogx
 
-    def on_reject(self, *, shrink, logx):
+    def on_reject(self, *, shrink):
         self.on_reject_calls += 1
         self.dlogx = max(self.dlogx * shrink, self.dlogx_floor)
         return self.dlogx
@@ -130,7 +126,7 @@ def test_fixed_control_resamples_without_on_reject():
     logx_new, dlogx, last = _run_one_slot(stepper, controller, _ev())
     assert controller.on_reject_calls == 0
     assert stepper.calls == 3  # 2 resampled attempts, then the commit
-    assert last["rolled_back"] is False
+    assert last["held"] is False
 
 
 def test_stall_resample_budget_capped_at_one():
@@ -140,7 +136,7 @@ def test_stall_resample_budget_capped_at_one():
     controller = FakeFixedController(dlogx=1.0)
     logx_new, dlogx, last = _run_one_slot(stepper, controller, _ev(max_retries=4))
     assert stepper.calls == 2  # the attempt plus its single resample
-    assert last["rolled_back"] is True
+    assert last["held"] is True
 
 
 def test_held_slot_does_not_advance_and_retries_in_place():
@@ -165,9 +161,9 @@ def test_held_slot_does_not_advance_and_retries_in_place():
     )
     yields = list(march)
     assert len(yields) == 2  # one held yield + one committed yield, both for the same slot
-    assert yields[0][2]["rolled_back"] is True
+    assert yields[0][2]["held"] is True
     assert yields[0][0] == pytest.approx(1.0)  # attempted target
-    assert yields[1][2]["rolled_back"] is False
+    assert yields[1][2]["held"] is False
     assert yields[1][0] == pytest.approx(1.0)
     assert trajectory.snapshots == [1.0]  # held slot never snapshots
     # ... and never folds its variances into the inner-MC allocation either: the split follows the
@@ -191,7 +187,7 @@ def test_consecutive_holds_exhaust_max_holds_and_stop_gracefully():
     )
     held = 0
     for _logx_new, _dlogx, last in march:  # exhausts cleanly, no raise
-        assert last["rolled_back"] is True
+        assert last["held"] is True
         held += 1
     assert held == 3  # max_holds+1 held yields, then the generator returns
 
@@ -231,7 +227,7 @@ def test_fixed_control_exhausts_retries_and_holds():
     controller = FakeFixedController(dlogx=1.0)
     logx_new, dlogx, last = _run_one_slot(stepper, controller, _ev(max_retries=4))
     assert stepper.calls == 5  # the attempt plus max_retries resamples
-    assert last["rolled_back"] is True
+    assert last["held"] is True
     assert last["flag"] == "cap"
     assert stepper.telemetry.slot["n_retry_resample"] == 4
     assert stepper.telemetry.slot["held"] is True
@@ -269,41 +265,8 @@ def test_accuracy_gate_at_the_floor_commits_without_retrying():
     _logx_new, _dlogx, last = _run_one_slot(stepper, controller, _ev(step_control="pi"))
     assert stepper.calls == 1  # no second attempt
     assert controller.on_reject_calls == 0
-    assert not last["rolled_back"] and not last["converged"]  # committed, missing the tolerance
+    assert not last["held"] and not last["converged"]  # committed, missing the tolerance
     assert last["reason"] == "err"
-
-
-def test_select_bias_commit_case():
-    """On a commit the select bias is the rejected attempts' injection against the committed one,
-    and zero when no attempt carried an injection."""
-    rejected = (1.0, 2.0)
-    final = (0.5, 1.0)
-    stepper = FakeStepper(
-        [
-            _rec(False, "stall", reason="diverged", inj=rejected),
-            _rec(True, "healthy", inj=final),
-        ]
-    )
-    _run_one_slot(stepper, FakeFixedController(dlogx=1.0), _ev())
-    assert stepper.telemetry.slot["select_bias_n"] == pytest.approx(0.5)  # 1.0 - 0.5
-    assert stepper.telemetry.slot["select_bias_E"] == pytest.approx(1.0)  # 2.0 - 1.0
-
-    bare = FakeStepper([_rec(False, "cap", reason="max-iters"), _rec(True, "healthy")])
-    _run_one_slot(bare, FakeFixedController(dlogx=1.0), _ev())
-    assert bare.telemetry.slot["select_bias_n"] == 0.0
-    assert bare.telemetry.slot["select_bias_E"] == 0.0
-
-
-def test_select_bias_hold_case():
-    """On a hold every rejected attempt contributes in full, the replacement being a null move."""
-    rejected = (1.0, 2.0)
-    stepper = FakeStepper([_rec(False, "cap", reason="max-iters", inj=rejected) for _ in range(2)])
-    controller = FakeFixedController(dlogx=1.0)
-    _run_one_slot(stepper, controller, _ev(max_retries=1))
-    tel = stepper.telemetry
-    # the mid-loop retried attempt and the terminal held attempt both contribute
-    assert tel.slot["select_bias_n"] == pytest.approx(2.0)  # 1.0 + 1.0
-    assert tel.slot["select_bias_E"] == pytest.approx(4.0)  # 2.0 + 2.0
 
 
 def test_slot_reports_a_floor_commit():
@@ -312,7 +275,7 @@ def test_slot_reports_a_floor_commit():
     stepper = FakeStepper([_rec(False, "healthy")])
     controller = FakeFixedController(dlogx=1.0)
     logx_new, dlogx, last = _run_one_slot(stepper, controller, _ev(max_retries=0))
-    assert last["rolled_back"] is False
+    assert last["held"] is False
     assert last["converged"] is False
 
 
@@ -355,36 +318,3 @@ def test_solution_history_carry_pairs_correctly_through_commit_hold_commit():
         4, ["SB", "SA"], [0.3, 0.3]
     )  # slot C in-place retry that finally commits: still unchanged
     _check(5, ["SC", "SB"], [0.3, 0.3])  # slot D: shifted only by the commit that ended slot C
-
-
-def test_march_clips_the_step_to_step_ceiling():
-    """The march clips with step_ceiling, so no step crosses logx_tail carrying the loose cap."""
-    ctrl = FakeFixedController(0.5)
-    ctrl.dlogx_max, ctrl.logx_tail, ctrl.dlogx_max_tail = 0.5, 0.6, 0.05
-    stepper = FakeStepper([_rec(True, "healthy") for _ in range(40)])
-    trajectory = FakeTrajectory()
-    steps = []
-    orig = stepper.run_step
-
-    def spy(logx, logx_new, **kw):
-        steps.append((logx, logx_new))
-        return orig(logx, logx_new, **kw)
-
-    stepper.run_step = spy
-    march = run_march(
-        stepper,
-        ctrl,
-        trajectory,
-        _ev(),
-        logx0=0.0,
-        logx_max=1.0,
-        telemetry=stepper.telemetry,
-    )
-    for _ in march:  # run_march yields one commit per slot
-        pass
-    assert steps, "the march took no step"
-    # the boundary is a grid point: some step ends exactly on it, and none straddles it
-    assert any(hi == pytest.approx(0.6) for _, hi in steps)
-    assert not any(lo < 0.6 - 1e-12 < hi - 1e-12 for lo, hi in steps)
-    # ... and every step inside the tail respects the tighter cap
-    assert all(hi - lo <= 0.05 + 1e-12 for lo, hi in steps if lo >= 0.6 - 1e-12)

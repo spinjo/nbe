@@ -13,7 +13,7 @@ from experiments.neff.particle import BSMEMParticle, EMParticle, boson_rho_P
 from tests.experiments.conftest import ME, em_kwargs
 
 # the paper's chi^2 minimum: phi at 10 MeV, A' at r = 2.01
-PHI_AP = [{"dofs": 2, "mass": 10.0, "is_boson": True}, {"dofs": 3, "mass": 20.1, "is_boson": True}]
+PHI_AP = [{"dofs": 2, "mass": 10.0}, {"dofs": 3, "mass": 20.1}]
 
 _MLP_HEAD = partial(MLP, hidden_channels=8, hidden_layers=2, activation="tanh")
 
@@ -122,7 +122,7 @@ def test_bsm_terms_land_in_the_fit_quantity_and_the_moments_exactly_once():
 def test_bsm_mass_is_comoving_relative_to_the_electron():
     """The BSM comoving mass is mass * (m_i/m_e), mass being the x-clock of the vmapped surface."""
     logx = -1.3
-    p = BSMEMParticle(**_em_kwargs(), bsm_species=[{"dofs": 2, "mass": 7.0, "is_boson": True}])
+    p = BSMEMParticle(**_em_kwargs(), bsm_species=[{"dofs": 2, "mass": 7.0}])
     p.set_logx(logx)
     p.prepare(torch.zeros(1, 0))
     assert float(p.mass) == pytest.approx(math.exp(logx), rel=1e-14)
@@ -131,12 +131,10 @@ def test_bsm_mass_is_comoving_relative_to_the_electron():
     assert float(got[0]) == float(expect[0]) and float(got[1]) == float(expect[1])
 
 
-def test_only_massive_bosons_are_accepted():
-    """A fermionic or massless entry in bsm_species is refused at construction."""
-    with pytest.raises(AssertionError, match="bosonic"):
-        BSMEMParticle(**_em_kwargs(), bsm_species=[{"dofs": 2, "mass": 1.0, "is_boson": False}])
+def test_massless_bsm_species_is_refused():
+    """A massless entry in bsm_species is refused at construction."""
     with pytest.raises(AssertionError, match="massless"):
-        BSMEMParticle(**_em_kwargs(), bsm_species=[{"dofs": 2, "mass": 0.0, "is_boson": True}])
+        BSMEMParticle(**_em_kwargs(), bsm_species=[{"dofs": 2, "mass": 0.0}])
 
 
 # --- conditioning over m_phi -------------------------------------------------------------------
@@ -198,8 +196,8 @@ def test_mass_conditioning_reaches_the_fit_quantity_per_row():
 R_BOUNDS = (2.01, 2.7)
 R_MID = 0.5 * sum(R_BOUNDS)
 PHI_AP_R = [
-    {"dofs": 2, "mass": 10.0, "is_boson": True, "r_scaled": False},
-    {"dofs": 3, "mass": R_MID * 10.0, "is_boson": True, "r_scaled": True},
+    {"dofs": 2, "mass": 10.0, "r_scaled": False},
+    {"dofs": 3, "mass": R_MID * 10.0, "r_scaled": True},
 ]
 
 

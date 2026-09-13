@@ -1,11 +1,13 @@
-"""The coupling source: the committed energy flux a bath reads off the fit change by quadrature."""
+"""The energy-flux coupling: the committed flux a bath reads off the fit change by quadrature."""
 
 import pytest
 import torch
 
-from beans.ode import BDF2, FrozenSolution, ImplicitEuler
-
-from .conftest import ConstParticle, LinearBath, make_stepper
+from beans.ode import FrozenSolution, IntegratorScheme
+from experiments.neff.coupling import EnergyFluxCoupling, replay_moment
+from experiments.telemetry import StepRecorder
+from tests.beans.ode.conftest import ConstParticle, LinearBath, make_stepper
+from tests.experiments.conftest import RecordingTelemetry
 
 
 class MomentParticle(ConstParticle):
@@ -15,25 +17,28 @@ class MomentParticle(ConstParticle):
         return self.theta[0].detach().expand(self._rho.shape[0]).clone()
 
 
-class RecordingBath(LinearBath):
-    """LinearBath that declares species 0 as coupled and keeps every pushed source."""
+class RecordingBath(EnergyFluxCoupling, LinearBath):
+    """LinearBath that declares its coupled species and keeps every pushed source."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, coupled=(0,), **kwargs):
         super().__init__(*args, **kwargs)
+        self.coupled = coupled
         self.pushed = []
 
     def coupling_source_ips(self):
-        return (0,)
+        return self.coupled
 
     def set_coupling_source(self, sources):
         self.pushed.append({ip: q.clone() for ip, q in sources.items()})
 
 
-def _run(scheme, lam=0.5, dlogx=0.1, old_solutions=None, dlogx_prevs=None, **picard):
+def _run(scheme, lam=0.5, dlogx=0.1, old_solutions=None, dlogx_prevs=None, record=False, **picard):
     torch.manual_seed(0)
     toy = MomentParticle(1.0)
     bath = RecordingBath(toy, lam=lam)
-    stepper = make_stepper(toy, bath, scheme=scheme, picard=picard)
+    recorder = StepRecorder(RecordingTelemetry(), bath, meters=(bath.attempt_stats,))
+    over = {"observer": recorder} if record else {}
+    stepper = make_stepper(toy, bath, scheme=scheme, picard=picard, **over)
     toy.set_logx(0.0)
     toy.prepare(torch.zeros(1, 0).expand(8, -1))
     g_minus = float(toy.theta[0])
@@ -44,18 +49,16 @@ def _run(scheme, lam=0.5, dlogx=0.1, old_solutions=None, dlogx_prevs=None, **pic
 def test_replay_returns_the_live_moment_and_leaves_theta_untouched():
     """The replay reads a snapshot's moment and restores the optimizer's own tensors bit for bit."""
     toy = MomentParticle(1.3)
-    bath = RecordingBath(toy, lam=0.5)
-    stepper = make_stepper(toy, bath)
     condition = torch.zeros(1, 0).expand(5, -1)
     toy.set_logx(0.0)
     toy.prepare(condition)
     params = {n: t.detach().clone() for n, t in toy.named_parameters()}
     live = toy.get_energy_density().clone()
-    rho = stepper._replay_moment(toy, condition, params, ())
+    rho = replay_moment(toy, condition, params, ())
     assert torch.equal(rho, live)
     assert torch.equal(toy.theta.detach(), params["theta"])
     other = {"theta": params["theta"] * 2.0}  # a different snapshot reads its own value
-    assert torch.allclose(stepper._replay_moment(toy, condition, other, ()), 2.0 * live)
+    assert torch.allclose(replay_moment(toy, condition, other, ()), 2.0 * live)
     assert torch.equal(toy.theta.detach(), params["theta"])
 
 
@@ -65,7 +68,12 @@ def test_iterate_zero_is_seeded_with_the_old_slope_not_its_negative():
     prev = MomentParticle(0.6)  # g_{n-1}
     carry = [FrozenSolution({n: t.detach().clone() for n, t in prev.named_parameters()}, ())]
     _, bath, _, g_minus, _ = _run(
-        BDF2(), dlogx=h, old_solutions=[carry], dlogx_prevs=[h_prev], max_iters=1, cap_commits=True
+        IntegratorScheme("bdf2"),
+        dlogx=h,
+        old_solutions=[carry],
+        dlogx_prevs=[h_prev],
+        max_iters=1,
+        cap_commits=True,
     )
     w = h / h_prev
     a, b, c = (1 + w) ** 2 / (1 + 2 * w), -(w**2) / (1 + 2 * w), (1 + w) / (1 + 2 * w)
@@ -75,14 +83,14 @@ def test_iterate_zero_is_seeded_with_the_old_slope_not_its_negative():
 
 def test_the_self_start_rung_seeds_a_zero_flux():
     """With no history the predictor is g_minus itself, so the step opens debiting nothing."""
-    _, bath, _, _, _ = _run(ImplicitEuler(), max_iters=1, cap_commits=True)
+    _, bath, _, _, _ = _run(IntegratorScheme("implicit_euler"), max_iters=1, cap_commits=True)
     assert float(bath.pushed[0][0].abs().max()) == 0.0
 
 
 def test_the_committed_source_is_the_moment_of_the_step_the_scheme_commits():
     """The pushed source is the committed step term's moment, up to the solve residual."""
     h = 0.05
-    toy, bath, stepper, g_minus, res = _run(ImplicitEuler(), lam=0.5, dlogx=h)
+    toy, bath, stepper, g_minus, res = _run(IntegratorScheme("implicit_euler"), lam=0.5, dlogx=h)
     assert res["flag"] in ("healthy", "noop")
     g_live = float(toy.theta[0])
     q = bath.pushed[-1][0]
@@ -93,16 +101,18 @@ def test_the_committed_source_is_the_moment_of_the_step_the_scheme_commits():
 
 def test_the_row_spread_separates_a_uniform_transfer_from_a_conditional_one():
     """drift_E_spread reads 0 for a uniform fit change and the row width for a per-row one."""
-    toy, _, stepper, g_minus, _ = _run(ImplicitEuler())
+    toy, bath, stepper, g_minus, _ = _run(IntegratorScheme("implicit_euler"), record=True)
+    assert stepper.observer.tel.step["drift_E_spread"] is not None  # the recorder reads the bath
     rho_minus = torch.full((8,), g_minus)
-    worst, spread = stepper._row_drift({0: (rho_minus, None, None)})
+    bath._snapshots = {0: (rho_minus, None, None)}
+    stats = bath.attempt_stats(stepper)
     live = float(toy.theta[0])
-    assert worst == pytest.approx(abs(live - g_minus) / abs(g_minus), rel=1e-10)
-    assert spread == 0.0
+    assert stats["drift_E_max"] == pytest.approx(abs(live - g_minus) / abs(g_minus), rel=1e-10)
+    assert stats["drift_E_spread"] == 0.0
     varied = rho_minus + torch.linspace(-0.1, 0.1, 8)
     drho = live - varied
-    _, spread = stepper._row_drift({0: (varied, None, None)})
-    assert spread == pytest.approx(
+    bath._snapshots = {0: (varied, None, None)}
+    assert bath.attempt_stats(stepper)["drift_E_spread"] == pytest.approx(
         float((drho - drho.mean()).abs().max() / drho.mean().abs()), rel=1e-10
     )
 
@@ -111,8 +121,9 @@ def test_an_uncoupled_bath_is_never_pushed_a_source():
     """A bath that declares no coupled species pays for no moments at all."""
     torch.manual_seed(0)
     toy = MomentParticle(1.0)
-    stepper = make_stepper(toy, LinearBath(toy, lam=0.5))
-    assert stepper._coupled == []
+    bath = RecordingBath(toy, lam=0.5, coupled=())
+    stepper = make_stepper(toy, bath)
     toy.set_logx(0.0)
     toy.prepare(torch.zeros(1, 0).expand(8, -1))
     assert stepper.run_step(0.0, 0.1)["usable"]
+    assert bath.pushed == [] and bath._snapshots == {}

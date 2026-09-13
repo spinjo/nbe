@@ -2,9 +2,10 @@
 
 import torch
 
-from beans.particle import EquilibriumParticle, LearnedParticle
+from beans.particle import LearnedParticle
 from experiments.neff.bath import NeffATAO
 from experiments.neff.mixing import N_FLAVOURS
+from experiments.neff.particle import PhotonParticle
 from tests.experiments.conftest import ME, em_particle
 
 T, NDIST, NS = 1.0, 6, 4
@@ -21,16 +22,8 @@ def build(processes="all", em_coupling=False, seed=0, logx=-2.0, dofs=None, **ba
     dofs = [2] * N_FLAVOURS if dofs is None else list(dofs)
     torch.manual_seed(seed)
     electron = em_particle(temperature=T, n_dist=12, num_quad=16, quadrature="hermgauss")
-    photon = EquilibriumParticle(
-        mass=0.0,
-        is_boson=True,
-        temperature=T,
-        dofs=2,
-        mass0=ME,
-        learn_temperature=True,
-        net=electron.net,
-        n_dist=12,
-        num_quad=16,
+    photon = PhotonParticle(
+        electron, mass=0.0, is_boson=True, temperature=T, dofs=2, mass0=ME, n_dist=12, num_quad=16
     )
     diag = [
         LearnedParticle(

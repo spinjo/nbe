@@ -4,11 +4,10 @@ import math
 
 import pytest
 import torch
-from omegaconf import OmegaConf
 
 import beans.bath as bath_mod
 from beans.bath import CollisionTerm
-from beans.madnis import FlowCondition, FlowLayout
+from beans.madnis import flow_layout, map_from_unit, map_to_unit, unit_map_scale
 from beans.particle import EquilibriumParticle
 
 from ..conftest import direct_particle
@@ -28,18 +27,18 @@ def _check_transform(particle, ns=6):
     particle.prepare(torch.zeros(ns, getattr(particle, "condition_dim", 0) or 0))
     y = torch.linspace(0.05, 8.0, 40).unsqueeze(0).expand(ns, -1).clone()
 
-    u, ld_to = particle.map_to_unit(y)
+    u, ld_to = map_to_unit(particle, y)
     assert (u > 0).all() and (u < 1).all()
 
     # round trip y -> u -> y
-    y_back, ld_from = particle.map_from_unit(u)
+    y_back, ld_from = map_from_unit(particle, u)
     torch.testing.assert_close(y_back, y, rtol=1e-8, atol=1e-8)
     # inverse log-det is the exact negative at the same point
     torch.testing.assert_close(ld_from, -ld_to, rtol=1e-8, atol=1e-8)
 
     # forward log-det vs central finite difference of u(y)
     h = 1e-6
-    du = (particle.map_to_unit(y + h)[0] - particle.map_to_unit(y - h)[0]) / (2 * h)
+    du = (map_to_unit(particle, y + h)[0] - map_to_unit(particle, y - h)[0]) / (2 * h)
     torch.testing.assert_close(ld_to, du.abs().log(), rtol=1e-4, atol=1e-4)
 
 
@@ -64,10 +63,10 @@ def test_transform_clamps_extremes():
     p = direct_particle(mass=0.0)
     p.prepare(torch.zeros(1, 0))
     y = torch.tensor([[1e-12, 1e3]])
-    u, ld_to = p.map_to_unit(y)
+    u, ld_to = map_to_unit(p, y)
     assert torch.isfinite(u).all() and torch.isfinite(ld_to).all()
     assert (u > 0).all() and (u < 1).all()
-    y_back, ld_from = p.map_from_unit(u.clamp(1e-12, 1 - 1e-12))
+    y_back, ld_from = map_from_unit(p, u.clamp(1e-12, 1 - 1e-12))
     assert torch.isfinite(y_back).all() and torch.isfinite(ld_from).all()
 
 
@@ -75,7 +74,7 @@ def test_dynamic_map_params_track_a_mixture_shift():
     """A rate-channel shift changes E[z], so the map scale b = 1/E[z] must track it."""
     p = direct_particle(mass=0.0, is_boson=True)
     p.prepare(torch.zeros(4, 0))
-    b_before = p.unit_map_scale
+    b_before = unit_map_scale(p)
     gen = p.generator.mixture
     with torch.no_grad():  # raise every rate -> shrinks E[z] -> raises b=1/E[z]
         gp = p.net.generator_params
@@ -83,15 +82,14 @@ def test_dynamic_map_params_track_a_mixture_shift():
         raw[..., 1] += 0.5
         gp.copy_(raw.reshape(gp.shape))
     p.prepare(torch.zeros(4, 0))
-    assert (p.unit_map_scale > b_before).all()
+    assert (unit_map_scale(p) > b_before).all()
 
 
-def test_equilibrium_particle_keeps_the_reference_scale():
-    """With no Gamma mixture there is no moment to fit b to, so prepare must leave the reference
-    b = 1 rather than a stale scale from another species."""
+def test_unit_map_scale_is_one_without_a_mixture():
+    """A species with no Gamma mixture has no moment to fit b to, so the map keeps b = 1."""
     p = EquilibriumParticle(mass=1.0, is_boson=False, temperature=1.0, dofs=1)
     p.prepare(torch.zeros(4, 0))
-    torch.testing.assert_close(p.unit_map_scale, torch.ones(1))
+    torch.testing.assert_close(unit_map_scale(p), torch.ones(1))
 
 
 # --------------------------------------------------------------------------- wiring / off-path
@@ -102,6 +100,7 @@ def test_off_path_builds_no_flow():
     torch.manual_seed(0)
     p = direct_particle()
     bath = madnis_bath([p], madnis=None)
+    assert not bath.madnis.enabled
     p.prepare(torch.zeros(6, 0))
     y1, _ = p.sample(1)
 
@@ -158,7 +157,7 @@ def test_get_Lambda_is_rotation_invariant():
     y1, _ = p.sample(1)
     proc = madnis_bath([p], (0, 0), (0, 0), cls=ConstAmpCollision).process_list[0]
     torch.manual_seed(3)
-    p_lab, _ = proc.sample_phase_space(16, y1=y1, for_training=False)
+    p_lab, _ = proc.sample_phase_space(16, y1=y1)
 
     g = torch.Generator().manual_seed(7)
     rot, _ = torch.linalg.qr(torch.randn(3, 3, generator=g, dtype=p_lab.dtype))
@@ -167,8 +166,7 @@ def test_get_Lambda_is_rotation_invariant():
     turned[..., 1:] = p_lab[..., 1:] @ rot.T
 
     for before, after in zip(proc.get_Lambda(p_lab), proc.get_Lambda(turned), strict=True):
-        if before is not None:
-            torch.testing.assert_close(before, after, rtol=1e-11, atol=1e-11)
+        torch.testing.assert_close(before, after, rtol=1e-11, atol=1e-11)
 
 
 def test_flow_layout_drops_exactly_one_gauge_azimuth():
@@ -180,11 +178,11 @@ def test_flow_layout_drops_exactly_one_gauge_azimuth():
         ((0, 0, 0), (0, 0, 0), 10),  # 3->3
     ):
         proc = CollisionTerm(idxs_in=idxs_in, idxs_out=idxs_out, particles=[direct_particle()])
-        lay = FlowLayout.of(proc)
-        assert dim == lay.dim
-        assert lay.legs[0][2] is None and all(leg[2] is not None for leg in lay.legs[1:])
-        used = [col for leg in lay.legs for col in leg if col is not None]
-        used += list(range(lay.randoms.start, lay.randoms.stop))
+        legs, randoms, flow_dim = flow_layout(proc)
+        assert dim == flow_dim
+        assert legs[0][2] is None and all(leg[2] is not None for leg in legs[1:])
+        used = [col for leg in legs for col in leg if col is not None]
+        used += list(range(randoms.start, randoms.stop))
         assert sorted(used) == list(range(dim))  # a partition: no column reused or skipped
 
 
@@ -235,24 +233,20 @@ def test_equilibrium_stationary_with_flow():
 
 
 def test_score_matches_log_q_sample():
-    """The stashed log_q equals MadnisSampler.score at the stashed v (the score identity)."""
+    """The recorded draw's log_q equals MadnisSampler.score at its v (the score identity)."""
     torch.manual_seed(0)
     p = direct_particle(mass=1.0, is_boson=True)
-    train = OmegaConf.merge(MADNIS_CFG.training, {"enabled": True})
-    bath = madnis_bath(
-        [p], (0, 0), (0, 0, 0), madnis=OmegaConf.merge(MADNIS_CFG, {"training": train})
-    )
-    p.prepare(torch.zeros(1, 0))  # shape[0]=1 broadcasts against the flat stash rows
+    bath = madnis_bath([p], (0, 0), (0, 0, 0), madnis=MADNIS_CFG)
+    p.prepare(torch.zeros(1, 0))  # shape[0]=1 broadcasts against the flat draw rows
     y1, _ = p.sample(1)
     proc = bath.process_list[0]
     bath.madnis.build(y1.device)
-    proc.madnis.train_denom = torch.ones(1, 1)  # arming needs the bath's 2*E1*H; only log_q matters
     with torch.no_grad():
         proc.sample_phase_space(128, y1)
-        stash = proc.madnis.stash
-        score = proc.madnis.score(stash.v, stash.cond)
-    assert stash.cond.shape == (stash.v.shape[0], 1)  # y1-conditioned by default
-    torch.testing.assert_close(score, stash.log_q, rtol=1e-9, atol=1e-9)
+        v, log_q, cond = proc.madnis._draw
+        score = proc.madnis.score(v.reshape(-1, proc.madnis.dim), cond)
+    assert cond.shape == (score.shape[0], 1)  # y1-conditioned by default
+    torch.testing.assert_close(score, log_q.reshape(-1), rtol=1e-9, atol=1e-9)
     assert torch.isfinite(score.exp()).all() and (score.exp() > 0).all()
 
 
@@ -261,11 +255,11 @@ def test_unit_map_truncates_the_far_tail_at_its_own_scale():
     moves with the fitted scale."""
     p = direct_particle(mass=1.0, is_boson=True)
     p.prepare(torch.zeros(1, 0))
-    z_cut = -math.log(torch.finfo(torch.float64).eps) / float(p.unit_map_scale)
+    z_cut = -math.log(torch.finfo(torch.float64).eps) / float(unit_map_scale(p))
     for z, lossy in ((0.3 * z_cut, False), (1.2 * z_cut, True)):  # z = kinetic energy / T
         y = torch.tensor([[z * (z + 2.0)]]).sqrt()
-        u, _ = p.map_to_unit(y)
-        y_back, _ = p.map_from_unit(u)
+        u, _ = map_to_unit(p, y)
+        y_back, _ = map_from_unit(p, u)
         rel = float(((y_back - y) / y).abs().max())
         assert (rel > 1e-3) if lossy else (rel < 1e-12), f"z={z}: rel={rel:.3e}"
 
@@ -285,12 +279,10 @@ def _cond_proc(condition):
 def test_condition_set_follows_the_march():
     """y1 always; condition only when the march carries control points, with no config knob."""
     proc = _cond_proc(torch.zeros(4, 0))
-    assert proc.madnis is not None and proc.madnis.condition.dim == 1
-    assert repr(proc.madnis.condition) == "[y1:1,condition:0]"
+    assert proc.madnis is not None and proc.madnis.condition_dim == 1
 
     condition_proc = _cond_proc(torch.zeros(4, 2))  # a 2-wide condition-conditional march
-    assert condition_proc.madnis.condition.dim == 3
-    assert repr(condition_proc.madnis.condition) == "[y1:1,condition:2]"
+    assert condition_proc.madnis.condition_dim == 3
 
 
 def test_y1_condition_columns_are_bounded_and_monotone():
@@ -298,7 +290,7 @@ def test_y1_condition_columns_are_bounded_and_monotone():
     see it raw."""
     proc = _cond_proc(torch.zeros(6, 0))
     y1 = torch.logspace(-2, 1.5, 6).reshape(-1, 1)
-    cols = FlowCondition(proc).columns(y1).reshape(-1)
+    cols = proc.madnis.condition_columns(y1).reshape(-1)
     assert cols.shape == (6,) and (cols > -1).all() and (cols < 1).all()
     assert (cols.diff() > 0).all()
 

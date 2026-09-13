@@ -1,9 +1,17 @@
-"""Telemetry: slot lifecycle, curve alignment, step_line, the npz layout and the _cumsum helper."""
+"""Telemetry: slot lifecycle, curve alignment, step_line, the npz layout, the _cumsum helper, and
+the stepper recorder."""
+
+import math
+import types
 
 import numpy as np
+import pytest
+import torch
 
-from beans.telemetry import Telemetry
-from beans.telemetry_plots import _cumsum
+from experiments.telemetry import StepRecorder, Telemetry, _ess
+from experiments.telemetry_plots import _cumsum
+from tests.beans.ode.conftest import ConstBath, ConstParticle, make_stepper
+from tests.experiments.conftest import RecordingTelemetry
 
 
 def _one_slot(tel, clock, **step):
@@ -140,3 +148,61 @@ def test_cumsum_skips_held_slots():
     # a held slot was rolled back, so it contributes nothing to the running sum
     assert _cumsum(clock, vals, skip=[False, True, False, False]) == ([0.0, 3.0], [1.0, 3.0])
     assert _cumsum(clock, [], skip=[False] * 4) == ([], [])
+
+
+def _recorded_step(record):
+    torch.manual_seed(0)
+    toy = ConstParticle(0.5)
+    bath = ConstBath(const=2.0, std=1.0)
+    tel = RecordingTelemetry()
+    observer = StepRecorder(tel, bath) if record else None
+    stepper = make_stepper(toy, bath, batchsize=8, observer=observer)
+    toy.set_logx(0.0)
+    toy.prepare(torch.zeros(1, 0).expand(8, -1))
+    return stepper.run_step(0.0, 0.1), toy, tel
+
+
+def test_sigma_rel_and_wall_meters_recorded():
+    """Per-species sigma_rel and the wall split land in the open telemetry slot."""
+    res, _, tel = _recorded_step(record=True)
+    assert res["converged"]
+    sig = tel.species.get("sigma_rel")
+    assert len(sig) == 1 and sig[0] == pytest.approx(0.5, rel=1e-9)
+    assert tel.step.get("wall_coll") >= 0.0
+    assert tel.step.get("wall_train") is None  # wall_train only under a madnis bath
+    assert len(tel.picard["redchi2"]) == res["iters"]
+
+
+def test_a_recorded_step_commits_exactly_as_an_unobserved_one():
+    """The recorder only reads: a step commits bit for bit as it does without an observer."""
+    results = []
+    for record in (False, True):
+        res, toy, _ = _recorded_step(record)
+        results.append((res["converged"], res["iters"], float(toy.theta.detach()[0])))
+    assert results[0] == results[1] and results[0][0]
+
+
+def test_ess():
+    """Effective sample size at the uniform, single-dominant and zero-weight limits."""
+    t = torch.tensor
+    assert _ess(t([1.0] * 100)) == pytest.approx(100.0)  # uniform -> every draw counts
+    assert _ess(t([1e6] + [1.0] * 99)) == pytest.approx(1.0, abs=1e-3)  # one draw carries it all
+    assert _ess(t([2.0, -2.0, 0.0, 0.0])) == pytest.approx(2.0)  # signs and zeros don't count
+    assert math.isnan(_ess(t([0.0, 0.0])))
+
+
+def test_madnis_meters_fold_what_the_wrapped_training_step_returned():
+    """With a flow on, every iterate's madnis_* meters come from that iterate's training_step."""
+    torch.manual_seed(0)
+    toy = ConstParticle(0.5)
+    bath = ConstBath(const=2.0, std=1.0)
+    diag = {"a": {"gnorm": 2.0, "ess": 0.5}, "b": None}  # a skipped process reports None
+    bath.madnis = types.SimpleNamespace(enabled=True, training_step=lambda: diag)
+    tel = RecordingTelemetry()
+    stepper = make_stepper(toy, bath, batchsize=8, observer=StepRecorder(tel, bath))
+    toy.set_logx(0.0)
+    toy.prepare(torch.zeros(1, 0).expand(8, -1))
+    res = stepper.run_step(0.0, 0.1)
+    assert tel.picard["madnis_gnorm"] == [2.0] * res["iters"]
+    assert tel.picard["madnis_ess"] == [0.5] * res["iters"]
+    assert tel.step["wall_train"] >= 0.0

@@ -1,8 +1,6 @@
-"""Detailed-balance plots: the clock is the training iteration, not x. Setpoints come from
-eval_utils.setpoint_vals, so every page builder is a shared one."""
+"""Detailed-balance plots, clocked by training iteration."""
 
-from experiments.distribution_plots import F_LABELS, P_LABELS, plot_setpoints
-from experiments.plots import plot_training_metric
+from experiments.plots import F_LABELS, P_LABELS, plot_setpoints, plot_training_metric
 
 _Y2F_LABELS = (
     r"$y^2 f(y)$",
@@ -16,7 +14,7 @@ _LOGY_METRICS = {
     "absdev_pressure_density",
     "absdev_number_density",
     "collision_std",
-    "sigma_min",  # natgrad singular values
+    "sigma_min",
     "sigma_max",
 }
 
@@ -48,33 +46,22 @@ def _plot_training(plot_path, plot_dict):
             metric_label="Loss",
             labels=["train", "val"],
             xs=[None, plot_dict["val_step"]],
-            rightmetric=plot_dict["train_lr"],
-            rightlabel="Learning rate",
-            logy=True,  # loss >= 0
+            lr=plot_dict["train_lr"],
+            logy=True,
         )
-        if plot_dict["grad_norm"]:
-            plot_training_metric(
-                file=file,
-                metrics=[plot_dict["grad_norm"]],
-                metric_label="Gradient norm",
-                logy=True,
-            )
         train_metrics, val_metrics = plot_dict["train_metrics"], plot_dict["val_metrics"]
-        keys = list(train_metrics) + [
-            k for k in val_metrics if k != "step" and k not in train_metrics
-        ]
-        for key in keys:
-            metrics, labels, xs = [], [], []
-            if train_metrics.get(key):
-                metrics.append(train_metrics[key])
-                labels.append("train")
-                xs.append(None)
-            if val_metrics.get(key):
-                metrics.append(val_metrics[key])
-                labels.append("val")
-                xs.append(plot_dict["val_step"])
-            if not metrics:
+        for key in train_metrics:
+            curves = [
+                (curve, label, x)
+                for curve, label, x in (
+                    (train_metrics[key], "train", None),
+                    (val_metrics[key], "val", plot_dict["val_step"]),
+                )
+                if curve
+            ]
+            if not curves:
                 continue
+            metrics, labels, xs = map(list, zip(*curves, strict=True))
             plot_training_metric(
                 file=file,
                 metrics=metrics,

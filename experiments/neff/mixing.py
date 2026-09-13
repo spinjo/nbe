@@ -136,7 +136,7 @@ def arrowhead_reduction(vac: torch.Tensor):
 
         R^T (2y H_eff) R = [[head - sigma, z1, z2], [z1, s1, 0], [z2, 0, s2]] ,   s1 <= s2
 
-    all four constant over the batch, for `beans.linalg.arrowhead_eigh` to solve in closed form --
+    all four constant over the batch, for `arrowhead.arrowhead_eigh` to solve in closed form --
     no `eigh`, no per-matrix workspace. One Jacobi rotation of the mu-tau block does it, since that
     plane commutes with Pi_e and the whole (x, y) dependence sits in sigma = 2 y^2 c_w (rho_e+P_e).
     """
@@ -157,7 +157,7 @@ def matter_arrowhead(head, z, poles, b, s):
     `head`, `z`, `poles` are `arrowhead_reduction`'s constants and `b` is R^T B R, broadcasting
     against `s`. Returns (head, z, poles, ja, jb): the arrowhead pieces at each y, plus the two
     mu-tau columns of the extra rotation J in sorted-pole order, so the full frame is R J W with W
-    from `beans.linalg.arrowhead_eigh(head, z, poles)`. One rotation suffices because B's only
+    from `arrowhead.arrowhead_eigh(head, z, poles)`. One rotation suffices because B's only
     shape-breaking entry is its mu-tau off-diagonal, killed by an angle depending on y through s.
     """
     b00, b01, b02 = b[..., 0, 0], b[..., 0, 1], b[..., 0, 2]

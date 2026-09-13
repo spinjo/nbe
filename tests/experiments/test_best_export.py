@@ -21,12 +21,11 @@ BASELINE_NPZ = (
 )
 
 
-def _curve(n, scale):
-    return {
-        "y": torch.linspace(0.1, 50.0, n),
-        "net": scale * torch.ones(n),
-        "net_std": 0.1 * scale * torch.ones(n),
-    }
+def _curve(n, scale, mc=True):
+    curve = {"y": torch.linspace(0.1, 50.0, n), "net": scale * torch.ones(n)}
+    if mc:
+        curve["net_std"] = 0.1 * scale * torch.ones(n)
+    return curve
 
 
 def _experiment(tmp_path, collision_data, prefix="beans_collision"):
@@ -45,7 +44,6 @@ def _experiment(tmp_path, collision_data, prefix="beans_collision"):
     )
     return SimpleNamespace(
         cfg=cfg,
-        is_master=True,
         device=torch.device("cpu"),
         collision_data=collision_data,
         particles=[SimpleNamespace(get_mass=lambda: torch.ones(1))],
@@ -60,7 +58,7 @@ def _written(tmp_path):
 def test_collision_npz_roundtrip(tmp_path):
     """One file per curve, C_std on the MC files only, and per-curve meta naming the budget and
     the run without the MC fields leaking into the analytic record."""
-    data = {1000: _curve(5, 1.0), 10000: _curve(5, 2.0), "analytic": _curve(5, 3.0)}
+    data = {1000: _curve(5, 1.0), 10000: _curve(5, 2.0), "analytic": _curve(5, 3.0, mc=False)}
     save_collision_npz(_experiment(tmp_path, data), {1000: 1000, 10000: 12000}, wall_s=1.0)
     assert _written(tmp_path) == {
         "beans_collision_n1000.npz",

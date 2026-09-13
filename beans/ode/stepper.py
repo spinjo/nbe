@@ -1,20 +1,16 @@
 """Implicit x-step solved by a Picard loop of natural-gradient iterations."""
 
 import math
-import time
 from collections import namedtuple
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import partial
 
 import torch
 import torch.func
 
 from ..conditioning import ConditionPrior
-from ..distributed import broadcast_, broadcast_list, broadcast_module_, is_master
-from ..estimators import ess, ratio_flux
-from ..natgrad.pins import Pins
+from ..natgrad.pins import fisher_weight
 from ..stratified import sample_stratified
-from ..telemetry import REASONS, Telemetry
 from .schemes import SchemeInputs
 
 # One species' frozen previous solution, the multistep history carry.
@@ -26,19 +22,10 @@ def _at(items, k):
     return items[k] if items is not None and len(items) > k else None
 
 
-def _fold(values, reduce):
-    values = [v for v in (values or []) if v is not None]
-    return reduce(values) if values else None
-
-
-def _mean(values):
-    return float(sum(values) / len(values))
-
-
 @dataclass
 class PicardConfig:
-    """The inner loop's budget, exit criteria and semi-implicit switch; knobs documented at config
-    `picard` (config/march.yaml)."""
+    """The inner loop's budget and exit criteria; knobs documented at config `picard`
+    (config/march.yaml)."""
 
     max_iters: int = 30
     min_iters: int = 0
@@ -48,13 +35,11 @@ class PicardConfig:
     plateau_patience: int = 3
     # on a conditional march sqrt(fres) and err are argmaxed independently, so this accepts early
     inner_tol: float | None = None
-    res_acc: float | None = None
-    conv_patience: int = 1
     # catches a growing solve loss, which the one-sided _windowed_plateau reads as a plateau
     div_factor: float = 5.0
     div_fres: float = 1.0
     cap_commits: bool = False
-    use_patankar: bool = True
+    pin_on_exit: bool = False
 
     def __post_init__(self):
         if self.max_iters < 1:
@@ -69,18 +54,13 @@ class PicardConfig:
             raise ValueError(
                 f"picard.fixed_iters={self.fixed_iters} exceeds max_iters={self.max_iters}"
             )
-        if self.conv_patience != 1 and self.inner_tol is None and self.res_acc is None:
+        exits = (self.fixed_iters, self.inner_tol, self.chi2_acc, self.eta_plateau)
+        if not self.cap_commits and all(v is None for v in exits):
             raise ValueError(
-                f"picard.conv_patience={self.conv_patience} is inert: it gates the tol-conv exit, "
-                f"which needs picard.inner_tol or picard.res_acc armed"
+                "picard has no reachable accept criterion, so no step can ever be committed: arm "
+                "one of picard.fixed_iters, .inner_tol, .chi2_acc, .eta_plateau, or set "
+                "picard.cap_commits"
             )
-
-    @property
-    def has_accept(self):
-        """Whether any exit in _exit_decision can accept; with none armed the march cannot advance,
-        so build_stepper refuses it."""
-        exits = (self.fixed_iters, self.inner_tol, self.res_acc, self.chi2_acc, self.eta_plateau)
-        return self.cap_commits or any(v is not None for v in exits)
 
 
 @dataclass
@@ -110,16 +90,7 @@ class _Iterate:
     gs: list  # fit_quantity at this theta and this draw
 
 
-@dataclass
-class _Progress:
-    """The Picard loop's per-iterate history, read by _exit_decision."""
-
-    sval_hist: list = field(default_factory=list)
-    tol_conv: int = 0  # consecutive iterates inside the inner_tol / res_acc residual bar
-
-
 class ODEStepper:
-    _MEM_POLL_EVERY = 10  # committed steps between GPU-memory samples (mem_get_info syncs)
     _CHI2_1_MEDIAN = 0.454936  # normalizes the robust reduced chi^2 to ~1 at the MC noise floor
 
     def __init__(
@@ -136,12 +107,11 @@ class ODEStepper:
         picard=None,
         error_norm=None,
         pins,
-        pin_on_exit=False,
         weight_rel_floor=1e-4,
         condition_prior=None,
         tol=None,
         cfl_guard=None,
-        telemetry=None,
+        observer=None,
         stratified=False,
         ip=None,
     ):
@@ -163,38 +133,25 @@ class ODEStepper:
         self.weight_rel_floor = weight_rel_floor  # relative floor on the redchi2 std denominator
         self.tol = tol  # embedded-error accept threshold; None -> the exit flag alone decides
         self.cfl_guard = cfl_guard  # max Fisher-Rao step length (None -> off)
-        self.tel = telemetry or Telemetry(len(self.particles), batchsize)
+        # on_step_begin/on_iterate/on_step_end hooks; None records nothing
+        self.observer = observer
         # exact stratified inverse-CDF outer draw instead of iid: same density, lower variance
         self._stratified = stratified
-        self._mem_poll = 0
         self.eps = self.particles[0].eps
 
-        # beans/natgrad/pins.py owns the mechanism; the stepper only decides when it runs
-        self.pins = Pins(
-            self.particles,
-            optimizer,
-            self._fisher_weight,
-            device=condition0.device,
-            eps=self.eps,
-            **pins,
-        )
-        self.pin_on_exit = pin_on_exit  # also pin the accepted terminal iterate
+        # a natgrad.pins.Pins over these particles; the stepper only decides when it runs
+        self.pins = pins
         # un-marched partners: prepared each step for the collision + Hubble, but carry no params
         marched = {id(p) for p in self.particles}
-        self._extra_particles = [p for p in (bath.particles or ()) if id(p) not in marched]
-        self._all_particles = [*self.particles, *self._extra_particles]
-        # species another one is coupled to through their energy flux; the bath names them
-        coupled = set(bath.coupling_source_ips())
-        self._coupled = [j for j, ip in enumerate(self.ips) if ip in coupled]
+        extra_particles = [p for p in (bath.particles or ()) if id(p) not in marched]
+        self.all_particles = [*self.particles, *extra_particles]
 
-    def _condition(self, n):
+    def sample_condition(self, n):
         if not self.condition_prior.dim:
-            return self.condition0.expand(n, -1)  # no axes: no draw, no collective, no sync
-        condition = self.condition_prior.sample(
+            return self.condition0.expand(n, -1)  # no axes: no draw, no sync
+        return self.condition_prior.sample(
             n, device=self.condition0.device, dtype=self.condition0.dtype
         )
-        broadcast_(condition)  # multi-GPU: every rank must condition on the same control points
-        return condition
 
     @torch.compiler.set_stance("force_eager")
     def _g_minus(self, particle, condition, y, params_minus, consts_minus):
@@ -205,23 +162,18 @@ class ODEStepper:
         return torch.func.vmap(f)(condition, y).detach()
 
     @torch.no_grad()
-    def _draw_outer(self, particle, n_per_row):
+    def draw_outer(self, particle, n_per_row):
         # a pure function of the live state, so _gn_inputs can recompute the matching density
         if self._stratified:
             return sample_stratified(particle, n_per_row)
         return particle.sample_outer(n_per_row)[0]
 
     @torch.no_grad()
-    def _fisher_weight(self, q, g):
-        # with w = 1/(q*g), scale stationarity sum_i w_i g_i r_i = 0 is the unbiased IS-moment match
-        return 1.0 / (q * g).clamp(min=self.eps)
-
-    @torch.no_grad()
     def _gn_inputs(self, particle, condition, y):
         # one forward pass, so the pre-GN IS-moment checkpoint costs no extra fit_quantity call
         q = particle.outer_log_prob(y).reshape(-1).exp().detach()
         g = particle.fit_quantity(condition, y).reshape(-1).detach()
-        return self._fisher_weight(q, g), g, q
+        return fisher_weight(q, g, self.eps), g, q
 
     @torch.no_grad()
     def _residual_metrics(self, itr):
@@ -260,13 +212,6 @@ class ODEStepper:
         fres_by = [v / rows for v in got[2 * n : 3 * n]]
         sval_by = [v / rows for v in got[n : 2 * n]]
         err_by = None if err_terms is None else [math.sqrt(v) for v in got[3 * n :]]
-        tel = self.tel
-        tel.rec_species("res_redchi2", chi_by)
-        tel.rec_species("res_sval", sval_by)
-        tel.rec_species("res_fres", fres_by)
-        tel.rec_species("res_err", err_by)
-        # sval is unnormalised and in each species' own units, so its argmax is not a ranking
-        tel.rec("sval_owner", max(range(len(sval_by)), key=sval_by.__getitem__))
         err = None if err_by is None else self._worst(err_by)
         return self._worst(chi_by), max(sval_by), self._worst(fres_by), err
 
@@ -283,28 +228,26 @@ class ODEStepper:
         ref = sval_hist[-1 - patience]
         return (ref - sval_hist[-1]) <= eta_plateau * ref
 
-    def _exit_decision(self, it, redchi2, fres, sval, err, progress):
+    def _exit_decision(self, it, redchi2, fres, sval, err, sval_hist):
         """(flag, reason) for this iterate, or (None, None) to keep solving; every accept is gated
         on applied GN steps (`it`, not it+1), the divergence reject is not."""
         c = self.picard
-        progress.sval_hist.append(sval)
+        sval_hist.append(sval)
         rel = c.inner_tol is not None and err is not None and math.sqrt(fres) <= c.inner_tol * err
-        absolute = c.res_acc is not None and math.sqrt(fres) <= c.res_acc
-        progress.tol_conv = progress.tol_conv + 1 if (rel or absolute) else 0
         can_accept = it >= c.min_iters
         if c.fixed_iters is not None:
             # the only exit is the count, so no decision conditions on a noise realization
             return ("healthy", "fixed-iters") if it + 1 >= c.fixed_iters else (None, None)
-        if it >= 1 and can_accept and progress.tol_conv >= c.conv_patience:
+        if it >= 1 and can_accept and rel:
             # the it >= 1 floor stops a march freezing at iterate 0
-            return "healthy", "tol-conv" if rel else "res-conv"
+            return "healthy", "tol-conv"
         if c.chi2_acc is not None and redchi2 <= c.chi2_acc and can_accept:  # at the MC noise floor
             return ("noop" if it == 0 else "healthy"), "mc-floor"
-        if it >= 1 and fres > c.div_fres and sval > c.div_factor * progress.sval_hist[0]:
+        if it >= 1 and fres > c.div_fres and sval > c.div_factor * sval_hist[0]:
             # must precede the plateau branch, which reads a growing sval as "stopped improving"
             return "stall", "diverged"
         plateaued = c.eta_plateau is not None and self._windowed_plateau(
-            progress.sval_hist, c.plateau_patience, c.eta_plateau
+            sval_hist, c.plateau_patience, c.eta_plateau
         )
         if plateaued and can_accept:
             return "healthy", "plateau"  # the expressivity floor
@@ -324,21 +267,13 @@ class ODEStepper:
                 itr.g_targets[j].detach(),
                 itr.weights[j],
                 channels[j],
-                partial(self._fisher_weight, itr.qs[j]),
+                partial(fisher_weight, itr.qs[j], eps=self.eps),
             )
             for j in range(len(self.particles))
         ]
 
     @torch.no_grad()
-    def _mean_densities(self):
-        # per-species mean (number, energy) densities in one fetch
-        ps = self.particles
-        vals = [p.get_number_density() for p in ps] + [p.get_energy_density() for p in ps]
-        out = torch.stack([v.mean() for v in vals]).tolist()
-        return out[: len(ps)], out[len(ps) :]
-
-    @torch.no_grad()
-    def _cfl_step(self, condition, itr):
+    def cfl_step(self, condition, itr):
         # sqrt(<dg,dg>_W / <g,g>_W) in the solver's own metric, max over species
         worst = 0.0
         for j, p in enumerate(self.particles):
@@ -350,56 +285,13 @@ class ODEStepper:
                 worst = max(worst, math.sqrt(float((w * dg * dg).sum()) / den))
         return worst
 
-    def _record_iteration_diagnostics(self, info, redchi2, fres, sval, madnis_diag):
-        # this iteration's fit/conditioning, optimizer diagnostics folded worst-species
-        tel = self.tel
-        tel.rec_iter("redchi2", redchi2)
-        tel.rec_iter("fres", fres)
-        tel.rec_iter("sval", sval)
-        tel.rec_iter("step_scale", _fold(info.get("step_scale"), _mean))
-        # per species, then folded: sigma_max and sigma_min belong to one spectrum
-        conds = [
-            (a / b)
-            for a, b in zip(info.get("sigma_max") or [], info.get("sigma_min") or [], strict=False)
-            if a and b and b > 0
-        ]
-        tel.rec_iter("cond", _fold(conds, max))
-        # smallest kept singular value, not the ratio: says whether an rcond change bit
-        tel.rec_iter("sigma_min", _fold(info.get("sigma_min"), min))
-        tel.rec_iter("rank_kept", _fold(info.get("rank"), lambda v: int(min(v))))
-        tel.rec_iter("rank_trunc", _fold(info.get("n_truncated"), lambda v: int(max(v))))
-        # the min fold reports the fewest-parameter species, so the per-species values go out too
-        tel.rec_iter("dof", _fold(info.get("dof"), lambda v: float(min(v))))
-        # the exit iterate's info is empty and rec_species overwrites, so guard on the key
-        for key in ("dof", "rank", "n_truncated"):
-            if info.get(key) is not None:
-                tel.rec_species(f"solver_{key}", info[key])
-        # a process with no trainer, or whose batch was skipped, contributes None
-        mad = [d for d in (madnis_diag or {}).values() if d is not None]
-        for key in ("loss_pre", "loss_post", "gnorm", "ess"):
-            tel.rec_iter(f"madnis_{key}", _fold([d[key] for d in mad], _mean))
-
-    # position is the int code the exit flag/reason travels as in the cross-rank broadcast
-    _FLAGS = (None, "noop", "healthy", "stall", "cap")
-    _REASONS = (None, *REASONS)
-
-    def _sync_flag(self, flag, reason=None):
-        # all ranks adopt the master's decision so the loop breaks in lockstep
-        codes = broadcast_list(
-            [self._FLAGS.index(flag), self._REASONS.index(reason)],
-            self.condition0.device,
-            torch.long,
-        )
-        return self._FLAGS[codes[0]], self._REASONS[codes[1]]
-
     @torch.no_grad()
     def _freeze_previous(self, logx_minus, condition):
-        """Prepare every species at logx_minus and snapshot the previous solution: the frozen
-        (params, consts) pair per species, and this step's dn/dE moment baseline."""
-        for p in self._all_particles:
+        """Prepare every species at logx_minus and snapshot the previous solution as the frozen
+        (params, consts) pair per species."""
+        for p in self.all_particles:
             p.set_logx(logx_minus)
             p.prepare(condition)
-        n_old, e_old = self._mean_densities()
         params_minus = [
             {n: t.detach().clone() for n, t in p.named_parameters()} for p in self.particles
         ]
@@ -410,98 +302,24 @@ class ODEStepper:
                 "natgrad_constants vary across control points; _g_minus cannot collapse them"
             )
         consts_minus = [tuple(c.reshape(-1)[0].detach() for c in cs) for cs in consts_all]
-        return (params_minus, consts_minus), n_old, e_old
+        return params_minus, consts_minus
 
-    @torch.no_grad()
-    def _row_drift(self, snapshots):
-        """(max|drho|/rho, max|drho - <drho>|/|<drho>|) of the coupled species over this step's
-        control points, the per-row companion to the prior-averaged drift_E; (None, None) when
-        nothing is coupled."""
-        if not snapshots:
-            return None, None
-        worst, spread = [], []
-        for j, (rho_minus, _, _) in snapshots.items():
-            drho = self.particles[j].get_energy_density().reshape(-1) - rho_minus
-            mean = drho.mean()
-            worst.append((drho.abs() / rho_minus.abs().clamp(min=self.eps)).max())
-            spread.append((drho - mean).abs().max() / mean.abs().clamp(min=self.eps))
-        return max(torch.stack(worst).tolist()), max(torch.stack(spread).tolist())
-
-    @torch.no_grad()
-    def _replay_moment(self, particle, condition, params, consts):
-        """Per-row energy moment of a frozen theta snapshot, by the species' own exact quadrature,
-        read under this node's measure."""
-        live = {n: t.detach().clone() for n, t in particle.named_parameters()}
-        for name, t in particle.named_parameters():
-            t.copy_(params[name])
-        particle.prepare(condition)
-        now = particle.natgrad_constants(condition)
-        assert all(bool((c == c0).all()) for c, c0 in zip(now, consts, strict=True)), (
-            "a coupled species' natgrad_constants moved with logx, so its committed flux cannot be "
-            "read off the fit change; only a logx-independent species may carry the coupling"
-        )
-        rho = particle.get_energy_density().reshape(-1).clone()
-        for name, t in particle.named_parameters():
-            t.copy_(live[name])
-        particle.prepare(condition)
-        return rho
-
-    @torch.no_grad()
-    def _snapshot_moments(self, condition, frozen, history):
-        """{species index: [rho(g_minus), rho(g_prev), rho(g_prev2)]} for the species another one
-        is coupled to, at this node's measure; a missing history rung is None. Hoisted for the whole
-        attempt, since only the scheme weights that combine the snapshots depend on dlogx."""
-        params_minus, consts_minus = frozen
-        old, _, old2, _ = history
-        out = {}
-        for j in self._coupled:
-            p = self.particles[j]
-            rungs = [(params_minus[j], consts_minus[j]), _at(old, j), _at(old2, j)]
-            out[j] = [None if r is None else self._replay_moment(p, condition, *r) for r in rungs]
-        return out
-
-    @torch.no_grad()
-    def _push_coupling_source(self, dlogx, history, snapshots, it):
-        """Hand the bath each coupled species' committed energy flux at the live iterate,
-        Q = [rho(fit) - rho(history)]/coef, per control point."""
-        if not self._coupled:
-            return
-        _, dlogx_prev, _, dlogx_prev2 = history
-        w_minus, w_prev, w_prev2, coef = self.scheme.history_weights(dlogx, dlogx_prev, dlogx_prev2)
-        sources = {}
-        for j, (rho_minus, rho_prev, rho_prev2) in snapshots.items():
-            rho_hist = w_minus * rho_minus
-            for w, rho in ((w_prev, rho_prev), (w_prev2, rho_prev2)):
-                if rho is not None:
-                    rho_hist = rho_hist + w * rho
-            if it == 0:
-                # theta is still the warm start, where rho(fit) == rho(g_minus): seed the predictor
-                q = (rho_hist - rho_minus) / coef
-            else:
-                q = (self.particles[j].get_energy_density().reshape(-1) - rho_hist) / coef
-            sources[self.ips[j]] = q
-        self.bath.set_coupling_source(sources)
-
-    def _assemble(self, condition, dlogx, frozen, history, snapshots, it):
+    def _assemble(self, condition, dlogx, frozen, history, it):
         """One Picard iterate: draw the outer batch, evaluate the collision at the live state,
-        build each species' target and GN fit weights. Returns (_Iterate, collision seconds)."""
+        build each species' target and GN fit weights."""
         params_minus, consts_minus = frozen
         old, dlogx_prev, old2, dlogx_prev2 = history
         # every collision reads every species' f, so prepare all before assembling any step term
-        for p in self._all_particles:
+        for p in self.all_particles:
             p.prepare(condition)
         self.bath.on_iterate()  # state-functional bath terms, at the live iterate
         ys, g_targets, errs, err_stds, g_minuses, live_steps = [], [], [], [], [], []
-        wall = 0.0
-        self._push_coupling_source(dlogx, history, snapshots, it)
+        self.bath.before_assemble(self, dlogx, history, it)
         for j, p in enumerate(self.particles):
-            y = self._draw_outer(p, 1).reshape(-1).detach()  # (Ns,) outer momenta
-            broadcast_(y)  # multi-GPU: all ranks integrate the same outer points
-            t_coll = time.monotonic()
+            y = self.draw_outer(p, 1).reshape(-1).detach()  # (Ns,) outer momenta
             live = self.bath.get_collision_step_term(
                 y, self.nsamples, ip=self.ips[j], accumulate=self.accumulate_nsamples
             )
-            wall += time.monotonic() - t_coll
             g_minus = self._g_minus(p, condition, y, params_minus[j], consts_minus[j])
             # history at the resampled y, replayed from the frozen snapshots: no interpolation
             g_prev, g_prev2 = [
@@ -509,9 +327,8 @@ class ODEStepper:
                 for rung in (old, old2)
             ]
             # kappa + the fit the live collision saw let the scheme reach the contractive point
-            kappa = g_live = None
-            if self.picard.use_patankar:
-                kappa = live.kappa
+            g_live = None
+            if live.kappa is not None:
                 g_live = p.fit_quantity(condition, y).reshape(-1).detach()
             target = self.scheme.build(
                 SchemeInputs(
@@ -522,7 +339,7 @@ class ODEStepper:
                     dlogx_prev=dlogx_prev,
                     g_prev2=g_prev2,
                     dlogx_prev2=dlogx_prev2,
-                    kappa=kappa,
+                    kappa=live.kappa,
                     g_live=g_live,
                 )
             )
@@ -540,86 +357,13 @@ class ODEStepper:
             qs.append(q_j)
             gs.append(g_j.reshape(-1))
         itr = _Iterate(ys, g_targets, g_minuses, errs, err_stds, live_steps, weights, qs, gs)
-        return itr, wall
-
-    @torch.no_grad()
-    def _record_step_telemetry(self, itr, dn, dE, n_old, e_old, dlogx):
-        """Per-species step telemetry into the open slot; costs no collision evaluations."""
-        tel = self.tel
-        self.pins.record(tel, n_old, e_old)
-        tel.rec_species("drift_n", dn)
-        tel.rec_species("drift_E", dE)
-        # reliability of the flux weights s/q, clamped since outer_log_prob underflows in the tail
-        qs = [q.reshape(-1).clamp(min=self.eps) for q in itr.qs]
-        u_list = [s.step_term.reshape(-1) / q for s, q in zip(itr.live, qs, strict=True)]
-        tel.rec_species("ess", [ess(u) for u in u_list])
-        # how many draws set the fit: the per-sample terms of the solve loss
-        tel.rec_species(
-            "fit_ess",
-            [
-                ess(w * (g - t.reshape(-1)) ** 2)
-                for w, g, t in zip(itr.weights, itr.gs, itr.g_targets, strict=True)
-            ],
-        )
-        # snr is the median z-score of C/H vs 0 (~0.67 under detailed balance, >> 1 under real
-        # drift); sigma_rel is the in-march analogue of the paper sigma_bar, comparable at equal
-        # collision.nsamples. A noise-free species has neither: both would read as the clamp.
-        snr, sigma_rel = [], []
-        for s, q in zip(itr.live, qs, strict=True):
-            if s.std.abs().max() <= self.eps:
-                snr.append(None)
-                sigma_rel.append(None)
-                continue
-            snr.append(float((s.step_term.abs() / s.std.clamp(min=self.eps)).median()))
-            sigma_rel.append(
-                float(
-                    (s.std.reshape(-1) / q).sum()
-                    / (s.step_term.reshape(-1).abs() / q).sum().clamp(min=self.eps)
-                )
-            )
-        tel.rec_species("snr", snr)
-        tel.rec_species("sigma_rel", sigma_rel)
-        tel.rec_species(
-            "hkappa",
-            [float((dlogx * s.kappa).median()) if s.kappa is not None else None for s in itr.live],
-        )
-
-        # MC-flux telemetry untilted to number units: at g_power != 1 g_p is not the flux
-        Es, sn, gmn = [], [], []
-        for j, p in enumerate(self.particles):
-            y = itr.ys[j].reshape(-1)
-            Es.append(p.get_energy(y).reshape(-1))
-            sn.append(p.to_number_units(y, itr.live[j].step_term.reshape(-1)))
-            gmn.append(p.to_number_units(y, itr.g_minuses[j].reshape(-1)))
-        # joint concatenates num/den before the ratio: the only cross-species transfer channel
-        arms = [("rate", [0])]
-        if len(self.particles) > 1:
-            arms.append(("joint_rate", range(len(self.particles))))
-        for prefix, species in arms:
-            s_over_q = torch.cat([sn[j] / qs[j] for j in species])
-            g_over_q = torch.cat([gmn[j] / qs[j] for j in species])
-            E_all = torch.cat([Es[j] for j in species])
-            for c, h in (("n", torch.ones_like(E_all)), ("E", E_all)):
-                F, se = ratio_flux(h, s_over_q, g_over_q)
-                tel.rec(f"{prefix}_{c}", F)
-                tel.rec(f"{prefix}_{c}_se", se)
-
-    @torch.no_grad()
-    def _record_gpu_memory(self):
-        # mem_get_info sees madspace's allocations but implies a sync, so sample rather than poll
-        self._mem_poll += 1
-        if self._mem_poll % self._MEM_POLL_EVERY != 1 or not torch.cuda.is_initialized():
-            return
-        free_b, total_b = torch.cuda.mem_get_info()
-        self.tel.rec("gpu_used_gb", (total_b - free_b) / 1024**3)
-        self.tel.rec("gpu_peak_gb", torch.cuda.max_memory_allocated() / 1024**3)
+        return itr
 
     def run_step(self, logx_minus, logx_new, old_solutions=None, dlogx_prevs=None):
         """One logx-step, warm-started from the live (logx_minus) params and leaving them at the
         logx_new solution. `old_solutions` is [FrozenSolution list at g_{n-1}, at g_{n-2}] (newest
         first; missing or short self-starts a rung lower) and `dlogx_prevs` the parallel
-        [h_n, h_{n-1}]. Returns a control-flow dict; every metric curve goes to self.tel."""
-        self.tel.begin_step()  # a retry re-opens: only the committed attempt reaches the curves
+        [h_n, h_{n-1}]. Returns a control-flow dict; an observer sees every iterate and the step."""
         # truncated to the rungs this scheme consumes, so every consumer only tests for None
         n_prev = self.scheme.n_prev_solutions
         history = (
@@ -629,52 +373,47 @@ class ODEStepper:
             _at(dlogx_prevs, 1) if n_prev >= 2 else None,
         )
         # one outer batch for everything: the collision requires B=Ns
-        condition = self._condition(self.batchsize)
+        condition = self.sample_condition(self.batchsize)
         dlogx = logx_new - logx_minus
 
-        broadcast_module_(self.particles)  # sync warm-start params before freezing
-        frozen, n_old, e_old = self._freeze_previous(logx_minus, condition)
-        for p in self._all_particles:
+        frozen = self._freeze_previous(logx_minus, condition)
+        observer = self.observer
+        if observer is not None:
+            observer.on_step_begin(self)
+        for p in self.all_particles:
             p.set_logx(logx_new)
-        # at the new node's measure, so the coupled flux is a difference of like moments
-        snapshots = self._snapshot_moments(condition, frozen, history)
-        progress = _Progress()
-        wall_coll = wall_train = 0.0  # collision assembly vs madnis training, this attempt only
+        self.bath.begin_attempt(self, condition, frozen, history)
+        sval_hist = []
         self.pins.begin_step()
         # a capped iterate is an ordinary one that ran out of budget, not a failed solve
         committing = ("healthy", "noop", "cap") if self.picard.cap_commits else ("healthy", "noop")
         # cap_commits buys one extra pass, so _exit_decision's cap describes the theta that commits
         for it in range(self.picard.max_iters + (1 if self.picard.cap_commits else 0)):
-            itr, dt_coll = self._assemble(condition, dlogx, frozen, history, snapshots, it)
-            wall_coll += dt_coll
-
-            t_train = time.monotonic()
+            itr = self._assemble(condition, dlogx, frozen, history, it)
             # score-fit at the same state the samples were drawn under
-            madnis_diag = self.bath.madnis.training_step()
-            wall_train += time.monotonic() - t_train
+            self.bath.madnis.training_step()
 
             # itr.gs is fit_quantity at this theta and this draw; nothing wrote theta since
             redchi2, sval, fres, err_now = self._residual_metrics(itr)
-            flag, reason = self._exit_decision(it, redchi2, fres, sval, err_now, progress)
-            flag, reason = self._sync_flag(flag, reason)  # multi-GPU: every rank agrees
+            flag, reason = self._exit_decision(it, redchi2, fres, sval, err_now, sval_hist)
 
-            # the natural-gradient solve runs on the master rank only; workers receive the theta
             apply_now = flag is None
             # a noop advances logx, so its moment drift resolves here; stall/cap must not move theta
-            did_pin = apply_now or flag == "noop" or (self.pin_on_exit and flag in committing)
-            # neither applying nor pinning would pay a full GN factorization for one telemetry point
+            did_pin = (
+                apply_now or flag == "noop" or (self.picard.pin_on_exit and flag in committing)
+            )
+            # neither applying nor pinning would pay a full GN factorization for one diagnostic
             info = {}
             if did_pin:
                 batch = self._pin_batch(condition, itr)
-                if is_master():
-                    info = self.optimizer.step_batch(batch, apply=apply_now) or {}
-                    # after the shape GN; runs with both pins off too, to keep the checkpoint fresh
-                    self.pins.solve(condition, itr.ys, itr.qs)
+                info = self.optimizer.step_batch(batch, apply=apply_now) or {}
+                # after the shape GN; runs with both pins off too, to keep the checkpoint fresh
+                self.pins.solve(condition, itr.ys, itr.qs)
             else:
                 self.pins.clear()
-            broadcast_module_(self.particles)  # propagate the master update + pin solve to workers
-            self.pins.sync(accumulate=did_pin)  # to the workers, then into this step's totals
-            self._record_iteration_diagnostics(info, redchi2, fres, sval, madnis_diag)
+            self.pins.end_iteration(accumulate=did_pin)
+            if observer is not None:
+                observer.on_iterate(self, info, redchi2, fres, sval)
             if flag is not None:  # accepted (noop/healthy) or rejected (stall): theta left in place
                 break
         else:
@@ -694,47 +433,20 @@ class ODEStepper:
         err_trusted = flag != "noop"
         if did_pin:
             # the terminal iteration wrote theta past the state it prepared at
-            for p in self._all_particles:
+            for p in self.all_particles:
                 p.prepare(condition)
             self.bath.on_iterate()
-        # no collision MC, so computed on every usable exit even when the guard is off
-        cfl = self._cfl_step(condition, itr)
-        n_new, e_new = self._mean_densities()
-        # this step's per-species relative moment deltas (exact quadrature, no MC)
-        dn = [(a - b) / max(abs(b), self.eps) for a, b in zip(n_new, n_old, strict=True)]
-        dE = [(a - b) / max(abs(b), self.eps) for a, b in zip(e_new, e_old, strict=True)]
-        # dE is a prior average; the coupled species' worst control point is readable for free
-        drift_max, drift_spread = self._row_drift(snapshots)
-        self.tel.rec("drift_E_max", drift_max)
-        self.tel.rec("drift_E_spread", drift_spread)
+        cfl = None if self.cfl_guard is None else self.cfl_step(condition, itr)
         if accepted:
             if err_trusted and self.tol is not None and err is not None:
                 accepted = err <= self.tol
                 if not accepted:
                     # post-loop gates are the last writer: the histogram cannot see the inner exit
                     reason = "err"
-            # unconditional collective: a rank-dependent cfl deciding this would deadlock the ranks
-            runaway = self.cfl_guard is not None and cfl > self.cfl_guard
-            flag, reason = self._sync_flag(flag, "cfl" if runaway else reason)
-            if runaway:
-                accepted = False
+            if self.cfl_guard is not None and cfl > self.cfl_guard:
+                accepted, reason = False, "cfl"
 
-        tel = self.tel
-        self._record_step_telemetry(itr, dn, dE, n_old, e_old, dlogx)
-        tel.rec("wall_coll", wall_coll)
-        if self.bath.madnis.enabled:
-            tel.rec("wall_train", wall_train)
-        self._record_gpu_memory()
-        tel.rec("fres", fres)
-        tel.rec("sval", sval)
-        tel.rec("err", err)
-        tel.rec("cfl", cfl)
-        tel.rec("iters", used)
-        tel.rec("flag", flag)
-        tel.rec("reason", reason)
-        tel.rec("converged", accepted)
-
-        return {
+        result = {
             "flag": flag,
             "reason": reason,
             "converged": accepted,
@@ -744,7 +456,7 @@ class ODEStepper:
             "err": err,
             "err_trusted": err_trusted,  # False -> the accuracy gate skipped it, so must the PI
             "solution_carry": solution_carry,
-            "pin_skipped": any(d.skipped for d in self.pins.total),
-            # species-0 (dn, dE) for selection-bias, by exact quadrature rather than an MC ratio
-            "telemetry_inj": (dn[0], dE[0]),
         }
+        if observer is not None:
+            observer.on_step_end(self, condition, itr, cfl, result)
+        return result

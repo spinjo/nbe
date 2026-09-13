@@ -1,11 +1,11 @@
-"""The Picard exit: the plateau/expressivity floor, inner_tol, res_acc, and the divergence gates."""
+"""The Picard exit: the plateau/expressivity floor, inner_tol, and the divergence gates."""
 
 import math
 
 import pytest
 import torch
 
-from beans.ode import BDF2, ODEStepper, PicardConfig
+from beans.ode import IntegratorScheme, ODEStepper, PicardConfig
 
 from .conftest import ConstParticle, LinearBath, RelapseBath, SplitBath, make_stepper
 
@@ -22,7 +22,7 @@ def test_plateau_accepts_at_expressivity_floor():
 
     res = stepper.run_step(0.0, 0.1)
     assert res["flag"] == "healthy" and res["converged"]
-    assert stepper.tel._open_picard.get("redchi2", [])[-1] > stepper.picard.chi2_acc
+    assert stepper.observer.redchi2[-1] > stepper.picard.chi2_acc
     assert res["iters"] >= 2  # descended, then plateaued for `patience` iters
 
 
@@ -35,7 +35,7 @@ def test_inner_tol_stops_the_solve_at_a_fraction_of_the_embedded_error():
         stepper = make_stepper(
             toy,
             LinearBath(toy, lam=0.5),
-            scheme=BDF2(),
+            scheme=IntegratorScheme("bdf2"),
             picard=dict(max_iters=20, plateau_patience=3, **kw),
         )
         toy.set_logx(0.0)
@@ -67,7 +67,10 @@ def test_inner_tol_never_accepts_before_a_gn_step():
         torch.manual_seed(0)
         toy = ConstParticle(1.0)
         stepper = make_stepper(
-            toy, LinearBath(toy, lam=0.5), scheme=BDF2(), picard=dict(inner_tol=1e6, **kw)
+            toy,
+            LinearBath(toy, lam=0.5),
+            scheme=IntegratorScheme("bdf2"),
+            picard=dict(inner_tol=1e6, **kw),
         )
         toy.set_logx(0.0)
         toy.prepare(torch.zeros(1, 0).expand(8, -1))
@@ -80,69 +83,13 @@ def test_inner_tol_never_accepts_before_a_gn_step():
     assert run(min_iters=3)["iters"] >= 4  # min_iters raises the floor but never lowers it
 
 
-def test_res_acc_accepts_at_an_absolute_residual_bar():
-    """res_acc accepts at a fixed residual bar, and beats a tighter inner_tol armed alongside it."""
-
-    def run(**kw):
-        torch.manual_seed(0)
-        toy = ConstParticle(1.0)
-        stepper = make_stepper(
-            toy,
-            LinearBath(toy, lam=0.5),
-            scheme=BDF2(),
-            picard=dict(max_iters=20, plateau_patience=3, **kw),
-        )
-        toy.set_logx(0.0)
-        toy.prepare(torch.zeros(1, 0).expand(8, -1))
-        r1 = stepper.run_step(0.0, 0.1)
-        return r1, stepper.run_step(
-            0.1, 0.2, old_solutions=[r1["solution_carry"]], dlogx_prevs=[0.1]
-        )
-
-    base = run()[1]
-    for res_acc in (1e-2, 1e-4):
-        r1, r2 = run(res_acc=res_acc)
-        assert r2["flag"] == "healthy" and r2["converged"] and r2["reason"] == "res-conv"
-        assert math.sqrt(r2["fres"]) <= res_acc and r2["iters"] < base["iters"]
-    assert run(res_acc=1e-2)[1]["iters"] <= run(res_acc=1e-4)[1]["iters"]
-    assert run(res_acc=1e-2)[0]["reason"] == "res-conv"  # fires on the self-start rung too
-    assert run(res_acc=1e9)[1]["iters"] == 2  # never before an applied GN step
-    assert run(res_acc=1e-2, inner_tol=1e-12)[1]["reason"] == "res-conv"
-
-
-def test_the_noise_conditioned_accepts_disarm_leaving_the_residual_bar():
-    """chi2_acc/eta_plateau = None leaves a pure residual-bar policy governing the loop."""
-
-    def run(**kw):
-        torch.manual_seed(0)
-        toy = ConstParticle(1.0)
-        stepper = make_stepper(
-            toy, LinearBath(toy, lam=0.5), scheme=BDF2(), picard=dict(max_iters=12, **kw)
-        )
-        toy.set_logx(0.0)
-        toy.prepare(torch.zeros(1, 0).expand(8, -1))
-        return stepper.run_step(0.0, 0.1)
-
-    disarmed = dict(chi2_acc=None, eta_plateau=None)
-    assert run(**disarmed)["reason"] == "max-iters"  # nothing left to accept on
-    pure = run(res_acc=1e-3, **disarmed)
-    assert pure["converged"] and pure["reason"] == "res-conv"
-    assert math.sqrt(pure["fres"]) <= 1e-3
-
-
 def test_picard_config_rejects_knob_combinations_that_cannot_march():
-    """An iterate floor at or above the cap, and a conv_patience with no bar to count against."""
+    """An iterate floor at or above the cap, and a loop with every accept disarmed."""
     with pytest.raises(ValueError, match="collides with max_iters"):
         PicardConfig(max_iters=30, min_iters=30)
     with pytest.raises(ValueError, match="exceeds max_iters"):
         PicardConfig(max_iters=30, fixed_iters=31)
     PicardConfig(max_iters=30, min_iters=29, fixed_iters=30)
-
-    with pytest.raises(ValueError, match="conv_patience=3 is inert"):
-        PicardConfig(conv_patience=3)
-    PicardConfig(conv_patience=3, inner_tol=0.1)
-    PicardConfig(conv_patience=3, res_acc=1e-3)
-    PicardConfig(conv_patience=1)  # the default is inert too, but asks for nothing
 
     # min_iters == max_iters is a deadlock while a cap rolls back, and exactly "iterate to the cap"
     # once it commits
@@ -150,20 +97,16 @@ def test_picard_config_rejects_knob_combinations_that_cannot_march():
         PicardConfig(min_iters=8, max_iters=8)
     PicardConfig(min_iters=8, max_iters=8, cap_commits=True)
 
-
-def test_has_accept_sees_every_opt_in_exit():
-    """has_accept is false only when every opt-in exit is disarmed, and any one of them arms it."""
-    assert not PicardConfig(chi2_acc=None, eta_plateau=None).has_accept
-    assert PicardConfig().has_accept  # the default arms chi2_acc and eta_plateau
+    with pytest.raises(ValueError, match="no reachable accept criterion"):
+        PicardConfig(chi2_acc=None, eta_plateau=None)
     for armed in (
         dict(cap_commits=True),
         dict(inner_tol=0.1),
-        dict(res_acc=0.1),
         dict(fixed_iters=5),
         dict(chi2_acc=1.2),
         dict(eta_plateau=0.05),
     ):
-        assert PicardConfig(**{"chi2_acc": None, "eta_plateau": None, **armed}).has_accept
+        PicardConfig(**{"chi2_acc": None, "eta_plateau": None, **armed})
 
 
 def test_windowed_plateau_lets_steady_slow_descent_continue():
@@ -210,7 +153,8 @@ def test_a_capped_step_is_usable_only_when_cap_commits():
     """A cap exit leaves an ordinary iterate; usable tells run_march whether to keep it."""
     torch.manual_seed(0)
     toy = ConstParticle(1.0)
-    kw = dict(chi2_acc=None, eta_plateau=None, max_iters=1)  # every step exits cap/max-iters
+    # inner_tol without an embedded error keeps an accept armed but unreachable: every step caps
+    kw = dict(chi2_acc=None, eta_plateau=None, inner_tol=0.0, max_iters=1)
     held = make_stepper(toy, LinearBath(toy, lam=0.5), picard=kw)
     toy.set_logx(0.0)
     toy.prepare(torch.zeros(1, 0).expand(8, -1))

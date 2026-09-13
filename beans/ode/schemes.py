@@ -6,6 +6,7 @@ resampled y -- no old-time collision evaluation, no interpolation -- carried alo
 sizes dlogx_prev, dlogx_prev2 that produced them.
 """
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -23,7 +24,7 @@ class SchemeInputs:
     g_prev2: torch.Tensor | None = None
     dlogx_prev2: float | None = None
     kappa: torch.Tensor | None = None
-    g_live: torch.Tensor | None = None
+    g_live: torch.Tensor | None = None  # required with kappa
 
 
 @dataclass(frozen=True)
@@ -40,11 +41,14 @@ class SchemeTarget:
 # g_target = w_minus*g_minus + w_prev*g_prev + w_prev2*g_prev2 + coef*s_live; the weights sum to 1.
 
 
-def _euler(dlogx):
+def _implicit_euler(dlogx):
+    """g_{n+1} = g_n + h*s_{n+1}; first-order, L-stable."""
     return 1.0, 0.0, 0.0, dlogx
 
 
 def _bdf2(dlogx, dlogx_prev):
+    """2nd-order backward differentiation formula over the two previous solutions; A- and
+    L-stable."""
     # g_{n+1} = a*g_n + b*g_{n-1} + c*h*s_{n+1} at w = h_{n+1}/h_n, with a + b == 1 exactly
     w = dlogx / dlogx_prev
     a = (1.0 + w) ** 2 / (1.0 + 2.0 * w)
@@ -54,6 +58,9 @@ def _bdf2(dlogx, dlogx_prev):
 
 
 def _crank_nicolson(dlogx, dlogx_prev, dlogx_prev2):
+    """Solution-history Crank-Nicolson: g_{n+1} = g_n + (h/2)*(s_{n+1} + stilde_n), where stilde_n
+    is the derivative at t_n of the quadratic through the three snapshots. Order 2, A(79deg)-stable
+    with damping -> 0 at stiff infinity."""
     # h*stilde_n = cA*g_n + cB*g_{n-1} + cC*g_{n-2} at r1 = h_{n+1}/h_n, r2 = h_n/h_{n-1}. The
     # coefficients are dimensionless and cA+cB+cC == 0 exactly.
     r1 = dlogx / dlogx_prev
@@ -64,29 +71,42 @@ def _crank_nicolson(dlogx, dlogx_prev, dlogx_prev2):
     return 1.0 + 0.5 * cA, 0.5 * cB, 0.5 * cC, 0.5 * dlogx
 
 
-class IntegratorScheme:
-    """The rung ladder is shared; a scheme is its n_prev_solutions. The base is implicit Euler."""
+# name -> (committed snapshots consumed, variable-step zero-stability bound on the step growth)
+_SCHEMES = {
+    "implicit_euler": (0, None),
+    "bdf2": (1, 1.0 + math.sqrt(2.0)),
+    "crank_nicolson": (2, 1.5),
+}
 
-    # committed snapshots (g_{n-1}, g_{n-2}, ...) the scheme consumes; until that many have
-    # accumulated it self-starts a rung lower and build returns err = None
-    n_prev_solutions = 0
+
+class IntegratorScheme:
+    """implicit_euler | bdf2 | crank_nicolson, climbing the shared rung ladder up to its own rung.
+    Until n_prev_solutions committed snapshots have accumulated it self-starts a rung lower and
+    build returns err = None."""
+
     # order of the embedded error (err ~ h^(error_order+1)), the PI controller's exponent, not the
     # advancing scheme's own order
     error_order = 1
+
+    def __init__(self, name):
+        if name not in _SCHEMES:
+            raise NotImplementedError(f"integrator {name!r} not implemented")
+        self.name = name
+        self.n_prev_solutions, self.rho_grow_bound = _SCHEMES[name]
 
     def history_weights(self, dlogx, dlogx_prev, dlogx_prev2):
         """Weights of the highest rung this step's history supports, self-starting downward. Every
         moment is linear in g, so a bath coupled through this species reads the committed flux off
         the fit change, [moment(fit) - moment(history)]/coef."""
         if self.n_prev_solutions < 1 or dlogx_prev is None:
-            return _euler(dlogx)
+            return _implicit_euler(dlogx)
         if self.n_prev_solutions < 2 or dlogx_prev2 is None:
             return _bdf2(dlogx, dlogx_prev)
         return _crank_nicolson(dlogx, dlogx_prev, dlogx_prev2)
 
     def build(self, inp: SchemeInputs) -> SchemeTarget:
-        """g_target = history + coef*s_live, rearranged if the Patankar inputs are armed: with kappa
-        (relaxation rate -d(s)/d(g) >= 0) and g_live it becomes
+        """g_target = history + coef*s_live, rearranged where the live term carries kappa
+        (relaxation rate -d(s)/d(g) >= 0): with g_live it becomes
         [history + coef*(s_live + kappa*g_live)] / (1 + coef*kappa), the same fixed point. Only the
         live collision term is noisy, so err_std is coef*live.std through that same denominator. err
         differences the target against the linear extrapolation of the two newest snapshots."""
@@ -101,7 +121,7 @@ class IntegratorScheme:
             history = history + w_prev2 * inp.g_prev2
 
         std = coef * inp.live.std
-        if inp.kappa is None or inp.g_live is None:
+        if inp.kappa is None:
             g_target, err_std = history + coef * inp.live.step_term, std
         else:
             denom = 1.0 + coef * inp.kappa
@@ -113,22 +133,3 @@ class IntegratorScheme:
             predictor = inp.g_minus + (inp.dlogx / inp.dlogx_prev) * (inp.g_minus - inp.g_prev)
             err = g_target - predictor
         return SchemeTarget(g_target, err, err_std)
-
-
-class ImplicitEuler(IntegratorScheme):
-    """g_{n+1} = g_n + h*s_{n+1}; first-order, L-stable."""
-
-
-class CrankNicolson(IntegratorScheme):
-    """Solution-history Crank-Nicolson: g_{n+1} = g_n + (h/2)*(s_{n+1} + stilde_n), where stilde_n
-    is the derivative at t_n of the quadratic through the three snapshots. Order 2, A(79deg)-stable
-    with damping -> 0 at stiff infinity."""
-
-    n_prev_solutions = 2
-
-
-class BDF2(IntegratorScheme):
-    """2nd-order backward differentiation formula over the two previous solutions; A- and
-    L-stable."""
-
-    n_prev_solutions = 1

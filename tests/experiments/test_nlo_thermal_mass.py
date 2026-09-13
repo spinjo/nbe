@@ -2,9 +2,32 @@
 
 import torch
 
-from experiments.phi4.bath import _lagged_self_energy_eta
+from experiments.phi4.bath import (
+    SingleParticle,
+    _bind_partner_self_energy,
+    _lagged_self_energy_eta,
+)
 
 from ..conftest import direct_particle
+
+
+def test_the_bath_flag_switches_the_self_energy_source_live():
+    """SingleParticle's mass_shift reads bath.self_energy_from_partner when called, not at build."""
+    coupling = 0.5
+    p = direct_particle(1.0)
+    with torch.no_grad():  # move the learned eta off the partner's, so the two sources differ
+        p.net.generator_params.add_(0.3)
+    bath = SingleParticle(coupling, [p], mP=1e10, mass0=1.0, include_NLO=True)
+    partner = p.equilibrium_partner
+    condition = torch.zeros(2, 0)
+
+    bath.self_energy_from_partner = True
+    p.prepare(condition)
+    torch.testing.assert_close(p.mass, partner.mass)
+
+    bath.self_energy_from_partner = False
+    p.prepare(condition)  # now sourced from the learned eta of the previous prepare
+    assert not torch.allclose(p.mass, partner.mass)
 
 
 def test_lagged_eta_fallback_then_learned():
@@ -50,11 +73,11 @@ def test_self_energy_added_linearly_and_self_consistent():
     m_vac."""
     coupling = 0.7
     p = direct_particle(1.0)
-    p.set_self_energy_func(lambda: coupling * _lagged_self_energy_eta(p, p.condition))
+    p.mass_shift = lambda: coupling * _lagged_self_energy_eta(p, p.condition)
     condition = torch.zeros(3, 0)
     p.prepare(condition)
 
-    m_vac = p.get_mass(neglect_thermal=True)
+    m_vac = p.get_mass(vacuum=True)
     m_eff = p.get_mass()
     assert (m_eff > m_vac).all()
 
@@ -67,7 +90,7 @@ def test_massless_thermal_mass_value():
     truncated Bose k-series sits slightly low."""
     coupling = 0.5
     p = direct_particle(0.0)
-    p.set_self_energy_func(lambda: coupling * _lagged_self_energy_eta(p, p.condition))
+    p.mass_shift = lambda: coupling * _lagged_self_energy_eta(p, p.condition)
     p.prepare(torch.zeros(2, 0))
 
     m_eff = p.get_mass()
@@ -76,43 +99,44 @@ def test_massless_thermal_mass_value():
 
 
 def test_partner_solves_self_consistent_thermal_mass():
-    """The equilibrium partner with a self-energy func solves m^2 = m_vac^2 + coupling*eta_eq(m)
-    analytically: decoupled from the network, exact at convergence."""
+    """The bound equilibrium partner solves m^2 = m_vac^2 + coupling*eta_eq(m) analytically:
+    decoupled from the network, exact at convergence."""
     coupling = 0.7
     p = direct_particle(1.0)
+    _bind_partner_self_energy(p, coupling)
     partner = p.equilibrium_partner
-    partner.set_self_energy_func(lambda: coupling * partner.get_eta_density())
     condition = torch.zeros(3, 0)
     partner.prepare(condition)
 
-    m_vac = partner.get_mass(neglect_thermal=True)
+    m_vac = partner.get_mass(vacuum=True)
     assert (partner.mass > m_vac).all()
     # self-consistency residual: m^2 - m_vac^2 == coupling * eta_eq(m), eta_eq at the converged mass
     Pi = coupling * partner.eta_density
     torch.testing.assert_close(partner.mass**2 - m_vac**2, Pi, rtol=1e-9, atol=1e-12)
 
 
-def test_pretrain_flag_uses_self_consistent_partner_mass():
-    """use_equilibrium_self_energy: the learned particle's mass tracks the partner's m_eff* (the
+def test_pretrain_source_uses_self_consistent_partner_mass():
+    """self_energy_from_partner: the learned particle's mass tracks the partner's m_eff* (the
     decoupled equilibrium thermal mass), not the lagged learned eta."""
     coupling = 0.5
     p = direct_particle(1.0)
+    _bind_partner_self_energy(p, coupling)
     partner = p.equilibrium_partner
-    partner.set_self_energy_func(lambda: coupling * partner.get_eta_density())
-    p.set_self_energy_func(lambda: coupling * _lagged_self_energy_eta(p, p.condition))
-    p.use_equilibrium_self_energy = True
+    p.mass_shift = lambda: coupling * _lagged_self_energy_eta(
+        p, p.condition, self_energy_from_partner=True
+    )
 
     condition = torch.zeros(2, 0)
     p.prepare(condition)
     torch.testing.assert_close(p.mass, partner.mass)
     # n_eq reference is now at m_eff* (not the vacuum mass), so it includes the thermal shift
-    assert (partner.mass > partner.get_mass(neglect_thermal=True)).all()
+    assert (partner.mass > partner.get_mass(vacuum=True)).all()
 
 
-def test_no_self_energy_partner_neglects_thermal():
-    """Without a partner self-energy func, prepare keeps the vacuum mass (LO unchanged)."""
+def test_no_self_energy_partner_keeps_the_vacuum_mass():
+    """Without a bound partner, prepare keeps the vacuum mass (LO unchanged)."""
     p = direct_particle(1.0)
     p.equilibrium_partner.prepare(torch.zeros(2, 0))
     torch.testing.assert_close(
-        p.equilibrium_partner.mass, p.equilibrium_partner.get_mass(neglect_thermal=True)
+        p.equilibrium_partner.mass, p.equilibrium_partner.get_mass(vacuum=True)
     )

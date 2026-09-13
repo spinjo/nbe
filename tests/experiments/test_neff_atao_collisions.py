@@ -47,17 +47,17 @@ WEAK = mx.WeakCouplings.from_gv_ga(GV, GA)  # the ATAO form of the scalar refere
 def _fixed_draw(proc, y1, nsamples=8, seed=17):
     """One phase-space draw, frozen, so both operators integrate the same points."""
     torch.manual_seed(seed)
-    p, det = proc.sample_phase_space(nsamples, y1=y1, for_training=False)
+    p, det = proc.sample_phase_space(nsamples, y1=y1)
     return lambda *a, **kw: (p, det)
 
 
-def _integrand(proc, y1, draw, key="integrand"):
+def _integrand(proc, y1, draw, key="net"):
     proc.sample_phase_space = draw
-    proc.collision_contribution(0, y1=y1, breakdown=False, for_training=False, with_kappa=True)
-    return proc.results[key]
+    results = proc.collision_contribution(0, y1=y1)
+    return results[key]
 
 
-def _assert_matches(atao_procs, scalar_proc, y1, seed, key="integrand"):
+def _assert_matches(atao_procs, scalar_proc, y1, seed, key="net"):
     draw = _fixed_draw(atao_procs[0], y1, seed=seed)
     got = sum(_integrand(proc, y1, draw, key) for proc in atao_procs)
     want = _integrand(scalar_proc, y1, draw, key)
@@ -78,7 +78,7 @@ def _atao_procs(bath, parts, nu, cls, **kwargs):
 # --- the wiring: one species at a time, at V = 1 -------------------------------------------------
 
 
-@pytest.mark.parametrize("key", ["integrand", "integrand_kappa"])
+@pytest.mark.parametrize("key", ["net", "kappa"])
 @pytest.mark.parametrize("nu", [1, 2])
 def test_nu_electron_scattering_reproduces_the_scalar_operator(null_bath, nu, key):
     """The scattering term matches its scalar twin, in both the net rate and the Patankar rate."""
@@ -98,7 +98,7 @@ def test_nu_electron_scattering_reproduces_the_scalar_operator(null_bath, nu, ke
     )
 
 
-@pytest.mark.parametrize("key", ["integrand", "integrand_kappa"])
+@pytest.mark.parametrize("key", ["net", "kappa"])
 @pytest.mark.parametrize("nu", [1, 2])
 def test_nu_annihilation_reproduces_the_scalar_operator(null_bath, nu, key):
     """The annihilation term matches its scalar twin, in both the net rate and the Patankar rate."""
@@ -118,7 +118,7 @@ def test_nu_annihilation_reproduces_the_scalar_operator(null_bath, nu, key):
     )
 
 
-@pytest.mark.parametrize("key", ["integrand", "integrand_kappa"])
+@pytest.mark.parametrize("key", ["net", "kappa"])
 def test_the_whole_bath_step_term_collapses_onto_the_scalar_operator(null_bath, key):
     """Each family of the species' full process list reproduces the scalar operator it maps onto."""
     bath, parts, y1 = null_bath
@@ -226,9 +226,7 @@ def test_kappa_is_the_derivative_of_the_rate_it_damps():
 
     def rate(f):
         R1 = V @ torch.diag_embed(f) @ V.mT
-        gain, _, loss, _ = mx.collision_gain_loss(
-            re_g, im_g, re_l, im_l, R1, torch.zeros_like(R1)
-        )
+        gain, _, loss, _ = mx.collision_gain_loss(re_g, im_g, re_l, im_l, R1, torch.zeros_like(R1))
         return _rotated_diag(gain - loss, V)
 
     jac = torch.autograd.functional.jacobian(rate, f1)  # (B, 3, B, 3)
@@ -263,7 +261,7 @@ def test_the_observed_leg_momentum_is_exactly_the_outer_draw(mixed_bath):
     bath, _, y1 = mixed_bath
     for proc in bath.process_list_by_particle[1]:
         torch.manual_seed(23)
-        p, det = proc.sample_phase_space(64, y1=y1, for_training=False)
+        p, det = proc.sample_phase_space(64, y1=y1)
         ys0 = proc._leg_momenta(p)[0]
         live = det.abs() > 0.0
         assert bool(live.any())

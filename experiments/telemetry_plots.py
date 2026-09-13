@@ -1,8 +1,8 @@
-"""stepping.pdf rendering for beans.telemetry; matplotlib is imported lazily to stay headless."""
+"""stepping.pdf rendering for experiments.telemetry; matplotlib is imported lazily to stay headless."""
 
 import math
 
-from .telemetry import REASONS
+from experiments.telemetry import REASONS
 
 _FIGSIZE = (7.0, 4.0)
 
@@ -70,7 +70,7 @@ def _hlines(ax, values):
             ax.axhline(float(h), color="k", ls="--", lw=0.5)
 
 
-class _Pages:
+class Pages:
     """Page factory for one stepping.pdf: `page` renders, `multi` and its delegates build the
     `draw(ax)` callables it takes, and `refs` holds the guide-line values."""
 
@@ -80,8 +80,8 @@ class _Pages:
         self.plt = plt
         self.refs = refs
         self.clock = tel.clock
-        self.xlabel = tel.clock_label
-        self.logx = tel.log_clock
+        self.xlabel = refs["clock_label"]
+        self.logx = refs["log_clock"]
         self.ns = tel.n_species
         self.cmap = plt.get_cmap("tab10")
 
@@ -145,10 +145,9 @@ def plot_stepping(tel, pdf, refs):
 
     if not tel.clock:
         return
-    pg = _Pages(tel, pdf, plt, refs)
+    pg = Pages(tel, pdf, plt, refs)
     _outcome_pages(pg)
     _mc_variance_pages(pg)
-    _flux_pages(pg)
     _time_pages(pg)
     _fit_quality_pages(pg)
     _picard_pages(pg)
@@ -159,55 +158,31 @@ def plot_stepping(tel, pdf, refs):
 
 
 def _outcome_pages(pg):
-    pg.page(
-        "Outcome",
-        "number density relative to its initial value (conservation meter)",
-        pg.scalar("n_over_n0", ylabel=r"$n/n_0$", hlines=(1.0,)),
-    )
-    pg.page(
-        "Outcome",
-        "energy density relative to its initial value",
-        pg.scalar("e_over_e0", ylabel=r"$e/e_0$", hlines=(1.0,)),
-    )
-    pg.page(
-        "Outcome",
-        "number density relative to equilibrium (the freeze-out relic)",
-        pg.scalar("n_over_neq", ylabel=r"$n/n_{eq}$", scale="log", hlines=(1.0,)),
-    )
-    pg.page(
-        "Outcome",
-        "per-species number density relative to its initial value",
-        pg.species("n_over_n0_species", ylabel=r"$n/n_0$", hlines=(pg.refs.get("n_species_unit"),)),
-    )
-    pg.page(
-        "Outcome",
-        "per-species number density relative to equilibrium (per-species relic)",
-        pg.species("n_over_neq_species", ylabel=r"$n/n_{eq}$", scale="log", hlines=(1.0,)),
-    )
+    for name, phys, ylabel in (
+        ("n_over_n0", "number", r"$n/n_0$"),
+        ("e_over_e0", "energy", r"$e/e_0$"),
+    ):
+        pg.page(
+            "Outcome",
+            f"{phys} density relative to its initial value",
+            pg.scalar(name, ylabel=ylabel, hlines=(1.0,)),
+        )
+    # a held slot's Picard motion was rolled back, so it must not enter the running sum
+    held = pg.tel.step.get("held", [])
+    for c, phys in (("n", "number"), ("E", "energy")):
 
-    def cumdrift(name, ylabel):
-        # a held slot's Picard motion was rolled back, so it must not enter the running sum
-        held = pg.tel.step.get("held", [])
-
-        def draw(ax):
-            xs, ys = _cumsum(pg.clock, pg.tel.species_line(name, 0), skip=held)
+        def cumdrift(ax, c=c):
+            xs, ys = _cumsum(pg.clock, pg.tel.species_line(f"drift_{c}", 0), skip=held)
             drew = _draw(ax, xs, ys)
             ax.axhline(0.0, color="k", ls="--", lw=0.5)
-            ax.set_ylabel(ylabel)
+            ax.set_ylabel(rf"$\Sigma\,\mathrm{{drift}}_{c}$")
             return drew
 
-        return draw
-
-    pg.page(
-        "Outcome",
-        "cumulative per-step number drift (running sum over committed slots only, species 0)",
-        cumdrift("drift_n", r"$\Sigma\,\mathrm{drift}_n$"),
-    )
-    pg.page(
-        "Outcome",
-        "cumulative per-step energy drift (running sum over committed slots only, species 0)",
-        cumdrift("drift_E", r"$\Sigma\,\mathrm{drift}_E$"),
-    )
+        pg.page(
+            "Outcome",
+            f"cumulative per-step {phys} drift (running sum over committed slots only, species 0)",
+            cumdrift,
+        )
 
 
 def _mc_variance_pages(pg):
@@ -220,49 +195,10 @@ def _mc_variance_pages(pg):
     )
     pg.page(
         "MC variance",
-        "median per-draw z-score of the collision term, median(|C/H| / std) over the outer samples "
-        "(~0.67 at detailed balance; the integral's SNR is ~sqrt(B) larger)",
-        pg.species("snr", ylabel="median |C/H| / std (per draw)", scale="log"),
-    )
-    pg.page(
-        "MC variance",
         "IS-integrated MC std over integrated |C/H| (per-sample sampling quality; compare across "
         "runs at equal collision.nsamples — the madnis variance-reduction meter)",
         pg.species("sigma_rel", ylabel="sigma_rel", scale="log"),
     )
-    pg.page(
-        "MC variance",
-        "ess of the per-sample solve loss w·r²",
-        pg.species("fit_ess", ylabel="fit_ess", scale="log", hlines=ess_guides),
-    )
-
-
-def _flux_pages(pg):
-    tel = pg.tel
-
-    def rel_se(channel):
-        rate, se = tel.step.get(f"rate_{channel}", []), tel.step.get(f"rate_{channel}_se", [])
-        if not rate or not se:
-            return []
-        return [
-            (s / abs(f) if s is not None and f else None) for f, s in zip(rate, se, strict=True)
-        ]
-
-    pg.page(
-        "Flux",
-        "relative MC precision of the collision flux, se/|rate| (the meter that responds to batchsize)",
-        pg.multi(
-            [(f"rel_se_{c}", rel_se(c)) for c in ("n", "E")],
-            ylabel="se / |rate|",
-            scale="log",
-        ),
-    )
-    for c, phys in (("n", "number"), ("E", "energy")):
-        pg.page(
-            "Flux",
-            f"fitted {phys}-flux estimate (rate); solid: >0, dashed: <0",
-            pg.scalar(f"rate_{c}", ylabel=f"rate_{c}", signed=True),
-        )
 
 
 def _time_pages(pg):
@@ -310,35 +246,20 @@ def _fit_quality_pages(pg):
 
 
 def _invariant_drift_pages(pg):
-    pg.page(
-        "Invariant drift",
-        "per-step per-species fractional number drift (solid: >0, dashed: <0)",
-        pg.species("drift_n", ylabel="drift_n (dn)", signed=True),
-    )
-    pg.page(
-        "Invariant drift",
-        "per-step per-species fractional energy drift (solid: >0, dashed: <0)",
-        pg.species("drift_E", ylabel="drift_E (dE)", signed=True),
-    )
-    pg.page(
-        "Invariant drift",
-        "worst control point's fractional energy drift over the coupled species -- the per-row "
-        "companion to drift_E, which is a prior average and hides a drift that cancels across rows",
-        pg.scalar("drift_E_max", ylabel="drift_E_max", scale="log"),
-    )
-    pg.page(
-        "Invariant drift",
-        "row spread of the committed energy transfer, max|Δρ-⟨Δρ⟩|/|⟨Δρ⟩| over the coupled species "
-        "-- what any meter that averages over the control points first cannot see",
-        pg.scalar("drift_E_spread", ylabel="drift_E_spread", scale="log"),
-    )
     for c, phys in (("n", "number"), ("E", "energy")):
         pg.page(
             "Invariant drift",
-            f"{phys}-moment shift from reject-and-resample, the bias of discarding draws "
-            "(solid: >0, dashed: <0)",
-            pg.scalar(f"select_bias_{c}", ylabel=f"select_bias_{c}", signed=True),
+            f"per-step per-species fractional {phys} drift (solid: >0, dashed: <0)",
+            pg.species(f"drift_{c}", ylabel=f"drift_{c} (d{c})", signed=True),
         )
+    pg.page(
+        "Invariant drift",
+        "coupled species: the worst control point's fractional energy drift and the row spread of "
+        "the committed energy transfer, both hidden by drift_E's average over the control points",
+        pg.multi(
+            ["drift_E_max", "drift_E_spread"], ylabel="drift_E_max / drift_E_spread", scale="log"
+        ),
+    )
 
 
 def _pin_tracking_pages(pg):
@@ -370,23 +291,10 @@ def _pin_tracking_pages(pg):
         )
     pg.page(
         "Pin tracking",
-        "Fisher-Rao length of the pin move and the solve iterations it took, species 0 "
+        "Fisher-Rao length of the pin move and the solve iterations it took, worst species "
         "(physics-scale correction vs runaway)",
         pg.multi(["pin_len", "pin_iters"], ylabel="pin_len / pin_iters"),
     )
-    if ns <= 1:
-        return
-
-    for c, phys in (("n", "number"), ("E", "energy")):
-        pg.page(
-            "Pin tracking",
-            f"cross-species joint {phys} flux / pin / rate (solid: >0, dashed: <0)",
-            pg.multi(
-                [f"joint_solve_mot_{c}", f"joint_pin_{c}", f"joint_rate_{c}"],
-                ylabel=f"joint {c} (cross-species)",
-                signed=True,
-            ),
-        )
 
 
 def _stepper_health_pages(pg):
@@ -415,24 +323,14 @@ def _stepper_health_pages(pg):
         "GPU memory: device-wide used (incl. madspace's own allocations) and torch allocator peak",
         pg.multi(["gpu_used_gb", "gpu_peak_gb"], ylabel="GB"),
     )
-    pg.page(
-        "Stepper health",
-        "h·κ Patankar stiffness product (damping 1/(1+c·h·κ)), median over draws",
-        pg.species("hkappa", ylabel="h·kappa", scale="log"),
-    )
 
 
 _PICARD_METRICS = [
     ("fres", "fres (fit residual)", True),
     ("cond", "worst cross-species sigma_max / sigma_min", True),
-    ("rank_kept", "retained rank of the Fisher design", False),
-    ("rank_trunc", "truncated directions of the Fisher design", False),
-    ("dof", "damped dof tr(F(F+lambda)^-1); tracks diag_shift where rank cannot", True),
     ("step_scale", "line-search step scale", False),
     ("redchi2", "robust reduced chi^2", True),
     ("sval", "Fisher solve loss", True),
-    ("madnis_loss_pre", "madnis flow loss before the step", True),
-    ("madnis_loss_post", "madnis flow loss after the step", True),
     # gd reports the raw gradient norm, natgrad the applied update norm -- not comparable
     ("madnis_gnorm", "madnis flow gradient norm", True),
     ("madnis_ess", "madnis regression-weight ESS", False),

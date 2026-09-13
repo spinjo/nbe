@@ -1,11 +1,9 @@
-import contextlib
 import math
 from dataclasses import dataclass
 
 import torch
+from madspace import TPropagatorMapping
 
-from beans import phasespace
-from beans.distributed import all_reduce_sum_, get_world_size
 from beans.kinematics import (
     UNIFORM_ANGLE_DENSITY,
     get_mass,
@@ -28,6 +26,15 @@ def _largest_remainder(shares, total):
     return counts
 
 
+def _map_forward(mapping, inputs):
+    """(p (..., n_out, 4), det) for the final state in madspace's z-aligned frame."""
+    out = mapping.map_forward(inputs)
+    p = torch.stack(out[2:-1], dim=-2)  # stack copies out of madspace's recycled pool
+    det = out.det.clone()
+    # extreme e_cm yields non-finite dets; zero them
+    return p, torch.where(torch.isfinite(det), det, 0.0)
+
+
 @dataclass(frozen=True)
 class CollisionStepTerm:
     """Per-outer-sample Euler step term g_p*(C/H) in the particle's tilted measure, all (Ns,)."""
@@ -40,29 +47,28 @@ class CollisionStepTerm:
 
 @dataclass(frozen=True)
 class CollisionBreakdown:
-    """Per-outer-sample gain/loss/net collision rates normalized by H, all (Ns,). Diagnostic."""
+    """Per-outer-sample net/gain/loss collision rates normalized by H, all (Ns,). Diagnostic."""
 
+    net: torch.Tensor
     gain: torch.Tensor
     loss: torch.Tensor
-    net: torch.Tensor
+    net_std: torch.Tensor
     gain_std: torch.Tensor
     loss_std: torch.Tensor
-    net_std: torch.Tensor
 
 
 class Bath:
-    def __init__(self, particles, mP, mass0, madnis=None, allocate_dynamic=True):
+    def __init__(self, particles, mP, mass0, madnis=None):
         self.particles = particles
         self.mP = mP
         self.mass0 = mass0
         self.process_list = []  # derived classes fill these
         self.process_list_by_particle = {}
 
-        self.allocate_dynamic = allocate_dynamic
-        self._alloc_var = {}  # ip -> last committed per-sample variance, one per process
-        self._alloc_pending = {}  # ip -> (P,) device tensor, the latest solve-path measurement
+        self._shares = {}  # ip -> per-process share of the inner-MC budget, from the last commit
+        self._pending_var = {}  # ip -> (P,) per-sample variances from the latest solve-path draw
 
-        self.madnis = MadnisFlows(self, madnis)  # inert unless collision.madnis.enabled
+        self.madnis = MadnisFlows(self, madnis)
         self.tiny = self.particles[0].tiny
         self.eps = self.particles[0].eps
 
@@ -77,44 +83,25 @@ class Bath:
         return (8 * math.pi / 3 * grav * rho_total).clamp(min=self.tiny).sqrt()
 
     def _allocation_counts(self, ip, nsamples, uniform=False):
-        """Split species ip's inner-MC budget across its processes at N_i ~ sigma_i, off the last
-        committed sigma so the counts never depend on the draw they decide for."""
-        procs = self.process_list_by_particle[ip]
-        if len(procs) <= 1:
-            return [nsamples] * len(procs)
-        shares = [1.0 / len(procs)] * len(procs)
-        var = self._alloc_var.get(ip)
-        if not uniform and self.allocate_dynamic and var is not None:
-            sigma = [math.sqrt(max(v, 0.0)) for v in var]
-            total = sum(sigma)
-            if total > 0:
-                shares = [s / total for s in sigma]
+        """Split species ip's inner-MC budget across its processes by the last committed shares
+        (even before the first), so the counts never depend on the draw they decide for."""
+        n_procs = len(self.process_list_by_particle[ip])
+        if n_procs <= 1:
+            return [nsamples] * n_procs
+        shares = None if uniform else self._shares.get(ip)
+        counts = _largest_remainder(shares or [1.0 / n_procs] * n_procs, nsamples)
         # a variance (correction=1) needs 2 samples: overspend rather than hand madspace a 0
-        return [max(2, n) for n in _largest_remainder(shares, nsamples)]
-
-    @torch.no_grad()
-    def _observe_allocation(self, ip, per_process, counts, accumulate, y1, weight):
-        """Stash each process's per-sample variance for the next commit: undoing the 1/N in the
-        standard error leaves what one more sample of that process buys."""
-        if not self.allocate_dynamic or len(counts) <= 1:
-            return
-        q = self.particles[ip].outer_log_prob(y1.reshape(-1)).reshape(-1).exp()
-        w = weight / q.clamp(min=self.tiny)
-        self._alloc_pending[ip] = torch.stack(
-            [
-                (w * reduced[0][1]).square().sum() * (n_i * accumulate)
-                for reduced, n_i in zip(per_process, counts, strict=True)
-            ]
-        )
+        return [max(2, n) for n in counts]
 
     @torch.no_grad()
     def commit_allocation(self):
-        """Adopt the last committed step's per-process variances as the ones the split reads."""
-        for ip, pending in self._alloc_pending.items():
-            var = pending.tolist()
-            if all(math.isfinite(v) for v in var):  # else keep the previous split rather than crash
-                self._alloc_var[ip] = var
-        self._alloc_pending = {}
+        """Adopt the last committed step's split, N_i ~ sigma_i."""
+        for ip, var in self._pending_var.items():
+            sigma = [math.sqrt(v) for v in var.tolist()]
+            total = sum(sigma)
+            if math.isfinite(total) and total > 0:  # else keep the previous split rather than crash
+                self._shares[ip] = [s / total for s in sigma]
+        self._pending_var = {}
 
     @staticmethod
     def _chunk_stats(raw):
@@ -130,20 +117,10 @@ class Bath:
         delta = mean_b - mean_a
         return mean_a + delta * n_b / n, m2_a + m2_b + delta**2 * n_a * n_b / n, n
 
-    def _reduce_mc_stats(self, mean, m2, n_local):
-        """Per-outer-sample mean and standard error of a (mean, M2, count) summary, folding ranks
-        the same way a caller folds chunks."""
-        world = get_world_size()
-        n_total = n_local * world
-        if world == 1:
-            var = m2 / (n_local - 1)
-        else:
-            mean_local = mean
-            mean = all_reduce_sum_(mean_local * n_local) / n_total
-            m2_global = all_reduce_sum_(m2 + n_local * (mean_local - mean).square())
-            var = m2_global / (n_total - 1)
-        std = (var.clamp(min=self.tiny) / n_total).sqrt().clamp(min=self.eps)
-        return mean, std
+    def _reduce_mc_stats(self, mean, m2, n):
+        """Per-outer-sample mean and standard error of a (mean, M2, count) summary."""
+        var = m2 / (n - 1)
+        return mean, (var.clamp(min=self.tiny) / n).sqrt().clamp(min=self.eps)
 
     def process_keys(self):
         """Identity key per process, class-qualified as repr is only the leg idxs."""
@@ -151,108 +128,71 @@ class Bath:
         assert len(set(keys)) == len(keys), keys
         return keys
 
-    def coupling_source_ips(self):
-        """Particle indices whose energy flux another species is coupled to; empty means none."""
-        return ()
+    def begin_attempt(self, stepper, condition, frozen, history):
+        """Once per step attempt, every species already at the new node: frozen is the stepper's
+        (params, consts) snapshot of the previous solution, history its multistep carry."""
 
-    @torch.no_grad()
-    def set_coupling_source(self, sources):
-        """{ip: (Ns,) dmoment/dlogx} at the current iterate, handed over each Picard iterate."""
-
-    def diagnostic_eval(self):
-        """Marks collision evaluations made off the solve path: per-iterate state a derived bath
-        caches inside the block must not survive it."""
-        return contextlib.nullcontext()
+    def before_assemble(self, stepper, dlogx, history, it):
+        """At each Picard iterate, after on_iterate and before the outer draws."""
 
     @torch.no_grad()  # detached data; also keeps madspace off the autograd tape
-    def _draw_species(
-        self,
-        ip,
-        y1,
-        nsamples,
-        accumulate,
-        keys,
-        scale,
-        for_training=True,
-        with_kappa=False,
-        uniform=False,
-    ):
-        """Inner-MC draw for every process of species ip at its own share of nsamples; the shares
-        differ, so the independent per-process reductions combine as mean = sum_i mean_i,
-        var = sum_i var_i. scale is a callable so each caller keeps its own operation order."""
+    def _draw_species(self, ip, y1, counts, accumulate, keys, for_training):
+        """Inner-MC draw of the integrand keys over 2*E1*H, for every process of species ip at its
+        own count. Returns the totals and one entry per process, each as ([mean], [std]) per key;
+        the process draws are independent, so their means add and so do their variances. Only a
+        for_training draw hands its flow a training stash."""
         procs = self.process_list_by_particle[ip]
-        counts = self._allocation_counts(ip, nsamples, uniform=uniform)
+        self.madnis.build(y1.device)
+        E1 = self.particles[ip].get_energy(y1)
+        H = self.get_hubble().reshape(-1, 1)
+
         stats = [None] * len(procs)  # per process: one (mean, M2, count) per key
-        kappa_chunks = []
         for _ in range(accumulate):
-            kappa_chunk = 0.0
             for i, (proc, n_i) in enumerate(zip(procs, counts, strict=True)):
-                proc.collision_contribution(
-                    -(-n_i // get_world_size()),  # each rank draws its ceil'd share
-                    y1=y1,
-                    breakdown=len(keys) > 1,
-                    with_kappa=with_kappa,
-                    for_training=for_training,
-                )
-                chunk = [self._chunk_stats(scale(proc.results[k])) for k in keys]
+                results = proc.collision_contribution(n_i, y1=y1)
+                if for_training and proc.madnis is not None:
+                    proc.madnis.finish_stash(results["net"], y1, 2 * E1 * H)
+                chunk = [self._chunk_stats(results[k] / (2 * E1) / H) for k in keys]
                 stats[i] = (
-                    chunk
-                    if stats[i] is None
-                    else [self._combine_stats(a, b) for a, b in zip(stats[i], chunk, strict=True)]
+                    chunk if stats[i] is None else list(map(self._combine_stats, stats[i], chunk))
                 )
-                if with_kappa:
-                    kappa_chunk = kappa_chunk + scale(proc.results["integrand_kappa"]).mean(dim=-1)
-                proc.results = None
-            kappa_chunks.append(kappa_chunk)
-        per_process = [[self._reduce_mc_stats(*s) for s in per_proc] for per_proc in stats]
+        reduced = [[self._reduce_mc_stats(*s) for s in chunks] for chunks in stats]
+        per_process = [([mean for mean, _ in r], [std for _, std in r]) for r in reduced]
         if len(procs) == 1:  # bit-exact: hand back its own reduction, untouched
-            totals = per_process[0]
-        else:  # independent draws: the means add and so do the variances
-            totals = []
-            for k in range(len(keys)):
-                mean = sum(reduced[k][0] for reduced in per_process)
-                sems = torch.stack([reduced[k][1] for reduced in per_process])
-                totals.append((mean, sems.square().sum(dim=0).sqrt()))
-        kappa = None
-        if with_kappa:
-            pooled = torch.stack(kappa_chunks).mean(dim=0)
-            # equal local counts, so sum/world_size is the pooled mean; kappa carries no variance
-            world = get_world_size()
-            kappa = pooled if world == 1 else all_reduce_sum_(pooled.clone()) / world
-        return totals, per_process, kappa, counts
+            return per_process[0], per_process
+        means = [sum(m[k] for m, _ in per_process) for k in range(len(keys))]
+        stds = [
+            torch.stack([s[k] for _, s in per_process]).square().sum(dim=0).sqrt()
+            for k in range(len(keys))
+        ]
+        return (means, stds), per_process
 
     @torch.no_grad()
     def get_collision_step_term(self, y1, nsamples, ip=0, accumulate=1, for_training=True):
         """Per-outer-sample step term y^2*(C/H) and its MC std for particle ip, at the fixed outer
-        momentum y1, so the particles must be prepared at batch B=Ns on every rank.
+        momentum y1, so the particles must be prepared at batch B=Ns.
         for_training=False keeps a diagnostic draw out of the flow-trainer stash and the allocator,
         which must only ever see the solve path."""
         y1 = y1.reshape(-1, 1)  # (Ns, 1)
-        self.madnis.build(y1.device)
-        E1 = self.particles[ip].get_energy(y1)
-        H = self.get_hubble().reshape(-1, 1)
-        for proc in self.process_list_by_particle[ip]:
-            if proc.madnis is not None:
-                proc.madnis.train_denom = 2 * E1 * H  # matches the deliverable row weight
-
-        totals, per_proc, kappa_over_h, counts = self._draw_species(
-            ip,
-            y1,
-            nsamples,
-            accumulate,
-            ("integrand",),
-            lambda raw: raw / (2 * E1) / H,
-            for_training=for_training,
-            with_kappa=True,
+        particle = self.particles[ip]
+        counts = self._allocation_counts(ip, nsamples)
+        ((c_over_h, kappa_over_h), (std, _)), per_process = self._draw_species(
+            ip, y1, counts, accumulate, ("net", "kappa"), for_training
         )
-        c_over_h, std = totals[0]
 
-        # the particle's tilt weight, on the E this draw already carries (g_weight would rebuild it)
-        weight = tilt_weight(
-            y1.squeeze(-1) ** 2, E1.reshape(-1).clamp(min=self.tiny), self.particles[ip].g_power
-        )
-        if for_training:
-            self._observe_allocation(ip, per_proc, counts, accumulate, y1, weight)
+        # tilt_weight on the energy directly: g_weight would rebuild it
+        E1 = particle.get_energy(y1).reshape(-1)
+        weight = tilt_weight(y1.squeeze(-1) ** 2, E1.clamp(min=self.tiny), particle.g_power)
+        if for_training and len(counts) > 1:
+            # undoing the 1/N in the standard error leaves what one more sample of each process buys
+            q = particle.outer_log_prob(y1.reshape(-1)).reshape(-1).exp()
+            w = weight / q.clamp(min=self.tiny)
+            self._pending_var[ip] = torch.stack(
+                [
+                    (w * s[0]).square().sum() * (n_i * accumulate)
+                    for (_, s), n_i in zip(per_process, counts, strict=True)
+                ]
+            )
         # kappa carries no g_p weight (it cancels in d(step_term)/dg); clamped >=0 for explicit-in-f
         return CollisionStepTerm(
             step_term=weight * c_over_h,
@@ -267,31 +207,16 @@ class Bath:
         per-process breakdowns keyed by process_keys() that sum to it. Same B=Ns requirement as
         get_collision_step_term, but nsamples splits evenly so every process comes back at
         comparable precision, and gain/loss/net are drawn jointly so net = gain - loss exactly."""
-        y1 = y1.reshape(-1, 1)  # (Ns, 1)
-        self.madnis.build(y1.device)
-        E1 = self.particles[ip].get_energy(y1)
-        H = self.get_hubble().reshape(-1, 1)
-        denom = 2 * E1 * H
-
-        totals, per_proc, _, _ = self._draw_species(
-            ip,
-            y1,
-            nsamples,
-            accumulate,
-            ("integrand", "integrand_gain", "integrand_loss"),
-            lambda raw: raw / denom,
-            for_training=False,
-            uniform=True,
+        counts = self._allocation_counts(ip, nsamples, uniform=True)
+        (means, stds), per_process = self._draw_species(
+            ip, y1.reshape(-1, 1), counts, accumulate, ("net", "gain", "loss"), for_training=False
         )
-
-        def to_breakdown(reduced):
-            (net, net_std), (gain, gain_std), (loss, loss_std) = reduced
-            return CollisionBreakdown(gain, loss, net, gain_std, loss_std, net_std)
-
-        keys = dict(zip(self.process_list, self.process_keys(), strict=True))
+        names = dict(zip(self.process_list, self.process_keys(), strict=True))
         procs = self.process_list_by_particle[ip]
-        per_process = {keys[p]: to_breakdown(r) for p, r in zip(procs, per_proc, strict=True)}
-        return to_breakdown(totals), per_process
+        return CollisionBreakdown(*means, *stds), {
+            names[p]: CollisionBreakdown(*m, *s)
+            for p, (m, s) in zip(procs, per_process, strict=True)
+        }
 
 
 class CollisionTerm:
@@ -307,32 +232,28 @@ class CollisionTerm:
         # momentum floor for _leg_momenta: get_f reads f flat instead of the g=y^2*f spike at |p|->0
         self.f_eval_floor = particles[0].eps
 
-        self.mapping = phasespace.t_propagator_mapping(len(idxs_out))
+        # the n_out-body final-state mapping; [0..n_out-2] is always a valid t-propagator chain
+        self.mapping = TPropagatorMapping(
+            integration_order=list(range(len(idxs_out) - 1)), invariant_power=0.7
+        )
         self.madnis = None  # built lazily by MadnisFlows.build; None is the plain path
-        self.results = None
 
     def __repr__(self):
         return "".join(map(str, self.idxs_in)) + "<->" + "".join(map(str, self.idxs_out))
 
-    def collision_contribution(
-        self, nsamples, y1, breakdown=True, for_training=True, with_kappa=False
-    ):
-        # nsamples is this process's rank-local count, already allocated and split
-        p, det = self.sample_phase_space(nsamples, y1=y1, for_training=for_training)
-        Lambda, Lambda_gain, Lambda_loss, kappa_Lambda = self.get_Lambda(p, with_kappa=with_kappa)
-
+    def collision_contribution(self, nsamples, y1):
+        """The net, gain, loss and kappa integrands of nsamples inner draws per outer row."""
+        p, det = self.sample_phase_space(nsamples, y1=y1)
+        Lambda, Lambda_gain, Lambda_loss, kappa_Lambda = self.get_Lambda(p)
         prefactor = self.multiplicity * self.get_amplitude(p) * det
-        self.results = {"integrand": prefactor * Lambda}
-        if breakdown:
-            self.results["integrand_gain"] = prefactor * Lambda_gain
-            self.results["integrand_loss"] = prefactor * Lambda_loss
-        if with_kappa:
-            self.results["integrand_kappa"] = prefactor * kappa_Lambda
+        return {
+            "net": prefactor * Lambda,
+            "gain": prefactor * Lambda_gain,
+            "loss": prefactor * Lambda_loss,
+            "kappa": prefactor * kappa_Lambda,
+        }
 
-        if for_training and self.madnis is not None:
-            self.madnis.finish_stash(self.results["integrand"])
-
-    def sample_phase_space(self, nsamples, y1, for_training=True):
+    def sample_phase_space(self, nsamples, y1):
         # y1 is the outer momentum (B, 1) broadcast over inner N; p_lab is (B, N, n_in+n_out, 4).
         # i1 is the observed leg, the other incoming legs are free draws.
         i1, *i_rest = self.idxs_in
@@ -341,7 +262,7 @@ class CollisionTerm:
         # leg i1 is pinned to +z below (rotation-invariant), so free polar angles are relative to it
         ys_rest, log_prob_rest = [], []
         for idx in i_rest:
-            y_k, log_prob_k = self.particles[idx].sample_partner(nsamples=nsamples)
+            y_k, log_prob_k = self.particles[idx].sample(nsamples)
             ys_rest.append(y_k)
             log_prob_rest.append(log_prob_k)
         angles_rest = [sample_spherical_angles(y_k.shape, y_k.device, y_k.dtype) for y_k in ys_rest]
@@ -351,9 +272,7 @@ class CollisionTerm:
         # optional MadNIS flow: swaps the free draws for flowed ones and extends the determinant
         flow = None
         if self.madnis is not None:
-            flow = self.madnis.transform(
-                y1, ys_rest, angles_rest, log_prob_rest, randoms, for_training
-            )
+            flow = self.madnis.transform(y1, ys_rest, angles_rest, log_prob_rest, randoms)
             ys_rest, angles_rest, randoms = flow.ys, flow.angles, flow.randoms
 
         # initial state, lab frame. The first free leg's azimuth is the gauge rotation about +z;
@@ -376,7 +295,7 @@ class CollisionTerm:
         e_cm = get_mass(p1 + p_rest_sum)
         masses = [self.particles[i].mass.unsqueeze(-1).expand(e_cm.shape) for i in self.idxs_out]
         inputs = [x.reshape(-1).detach() for x in (*randoms.unbind(dim=-1), e_cm, *masses)]
-        p, det_out = phasespace.map_forward(self.mapping, inputs)
+        p, det_out = _map_forward(self.mapping, inputs)
         p = p.view(*e_cm.shape, n_out, 4)
         det_out = det_out.view(*e_cm.shape)
         det_out *= (2 * math.pi) ** (4 - 3 * n_out)  # madspace convention
@@ -403,10 +322,10 @@ class CollisionTerm:
         return p_lab, det
 
     def _leg_momenta(self, p):
-        ys = p[..., 1:].square().sum(dim=-1).clamp(min=self.tiny).sqrt()  # tiny: sqrt guard
+        ys = p[..., 1:].square().sum(dim=-1).clamp(min=self.tiny).sqrt()
         return ys.clamp(min=self.f_eval_floor).unbind(dim=-1)
 
-    def get_Lambda(self, p, with_kappa=False):
+    def get_Lambda(self, p):
         idxs = self.idxs_in + self.idxs_out
         n_in = len(self.idxs_in)
 
@@ -420,14 +339,11 @@ class CollisionTerm:
         Lambda_gain = math.prod(f_out + blocked_in)
         Lambda_loss = math.prod(f_in + blocked_out)
 
-        kappa_Lambda = None
-        if with_kappa:
-            # net is affine in f1: kappa = -d(net)/df1, folded without leg-1's factor so no division
-            sign1 = self.particles[idxs[0]].sign
-            loss_ex1 = math.prod(f_in[1:] + blocked_out)
-            gain_ex1 = math.prod(f_out + blocked_in[1:])
-            kappa_Lambda = loss_ex1 - sign1 * gain_ex1
-        return Lambda_gain - Lambda_loss, Lambda_gain, Lambda_loss, kappa_Lambda
+        # net is affine in f1: kappa = -d(net)/df1, folded without leg-1's factor so no division
+        sign1 = self.particles[idxs[0]].sign
+        loss_ex1 = math.prod(f_in[1:] + blocked_out)
+        gain_ex1 = math.prod(f_out + blocked_in[1:])
+        return Lambda_gain - Lambda_loss, Lambda_gain, Lambda_loss, loss_ex1 - sign1 * gain_ex1
 
     def get_amplitude(self, p):
         raise NotImplementedError

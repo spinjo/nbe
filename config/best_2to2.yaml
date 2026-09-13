@@ -27,8 +27,6 @@ model:
 bath:
  _target_: experiments.best.bath.Elastic2to2
  coupling: ${model.coupling}   # condition_prior is passed in init_physics_post, not from config
- mP: 1.0                  # mP/mass0 are Bath ctor requirements, unused here (StaticBox pins H to 1)
- mass0: ${model.mass0}
 
 training:
  batchsize: 2000          # Ns outer samples; cuts the per-step variance of the 2->2 flux (unbiased)
@@ -73,7 +71,7 @@ particles:
  modules:
   - ${particle0}
 
-# StaticParticle: set_logx is a no-op (no logx clock at H=0). Both floors are offsets under
+# StaticParticle pins logx=0 (no logx clock at H=0). Both floors are offsets under
 # (conc_mean, rate_mean), not clamps.
 particle0:
  _target_: experiments.best.bath.StaticParticle
@@ -90,4 +88,3 @@ evaluation:
  nsamples_collision: null # MC sample-budget list for the Fig 2 |C[f](p)| benchmark; null = skip
  collision_npz_dir: null  # dir (relative to base_dir) for the paper npz export; null = skip
  collision_npz_prefix: beans_collision  # npz basename stem; one stem per process
- plot_results: true       # false skips results/distribution/density.pdf (collision-only configs)

@@ -1,4 +1,4 @@
-"""EquilibriumParticle: the (T, mu)-only natural-gradient fit surface and its construction guard."""
+"""EquilibriumParticle: the (T, mu)-only natural-gradient fit surface."""
 
 import pytest
 import torch
@@ -16,16 +16,6 @@ def _learnable(is_boson, mass=0.0, dofs=1):
         learn_temperature=True,
         learn_chemical_potential=True,
     )
-
-
-def test_boson_chem_pot_guard_is_mu_below_mass():
-    """The Bose k-series summand carries exp(k*(mu-m)/T), so it converges iff mu < mass -- not iff
-    mu <= 0. A massive boson with 0 < mu < m is physical and must construct."""
-    EquilibriumParticle(mass=1.0, is_boson=True, temperature=1.0, chem_pot=0.5, dofs=1)
-    with pytest.raises(AssertionError):
-        EquilibriumParticle(mass=1.0, is_boson=True, temperature=1.0, chem_pot=1.5, dofs=1)
-    with pytest.raises(AssertionError):  # massless: mu must be <= 0
-        EquilibriumParticle(mass=0.0, is_boson=True, temperature=1.0, chem_pot=0.5, dofs=1)
 
 
 def test_the_learnable_surface_is_the_t_mu_pair_and_nothing_else():

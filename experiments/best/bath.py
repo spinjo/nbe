@@ -19,15 +19,14 @@ class BestCollisionTerm(CollisionTerm):
     """Raises the per-leg |p| floor: f=g/y^2 diverges numerically as |p|->0 (a parametrization
     artifact -- the true f(0) is finite) and a 2->3 final state can put a leg near rest."""
 
-    def __init__(self, idxs_in, idxs_out, particles, multiplicity, coupling, condition_prior):
-        super().__init__(idxs_in, idxs_out, particles, multiplicity=multiplicity)
+    def __init__(self, idxs_in, idxs_out, particles, coupling, condition_prior):
+        super().__init__(idxs_in, idxs_out, particles, multiplicity=len(idxs_in))  # BEST Eq. 7
         self.f_eval_floor = 1e-2
         self.coupling = coupling
         self.condition_prior = condition_prior
 
     def get_amplitude(self, p):
-        """coupling^2, read off the live prepared particle so that a row's coupling and its f are
-        the same physical point. Broadcasts against the (B, N) integrand."""
+        """coupling^2 at the live particle's condition rows, so a row's coupling and f agree."""
         if "coupling" not in self.condition_prior:
             return self.coupling**2
         factor = self.condition_prior.value("coupling", self.particles[0].condition)
@@ -35,18 +34,16 @@ class BestCollisionTerm(CollisionTerm):
 
 
 class StaticBox(Bath):
-    """H=0 box: pinning get_hubble to 1 turns Bath's C/H into the primitive RHS. multiplicity is
-    the incoming-leg count, BEST Eq. 7's identical-particle decomposition."""
+    """H=0 box: pinning get_hubble to 1 turns Bath's C/H into the primitive RHS."""
 
     def __init__(self, coupling, condition_prior, **kwargs):
-        super().__init__(**kwargs)
+        super().__init__(mP=None, mass0=None, **kwargs)
         assert len(self.particles) == 1
         self.process_list = [
             BestCollisionTerm(
                 idxs_in=(0,) * n_in,
                 idxs_out=(0,) * n_out,
                 particles=self.particles,
-                multiplicity=float(n_in),
                 coupling=coupling,
                 condition_prior=condition_prior,
             )

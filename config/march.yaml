@@ -10,9 +10,6 @@ evolution:
  step_control: pi         # pi (embedded-error adaptive; needs crank_nicolson or bdf2) | fixed
  dlogx_min: 0.02          # floor, and the reject-and-retry floor
  dlogx_max: 0.075         # ceiling
- logx_tail: null          # from this logx on, the ceiling is dlogx_max_tail instead (null -> off).
- dlogx_max_tail: null     # For a sector the error norm is blind to: neff's EM e+- tail loses
-                          # 2e-4 of N_eff at dlogx > 0.05
  shrink: 0.5              # shrink dlogx on a rejected step (pi only; inert under fixed)
  max_retries: 4           # reject-and-retry attempts per step
  max_holds: 5             # consecutive held (rolled-back) slots before the march stops gracefully
@@ -44,21 +41,15 @@ picard:
  chi2_acc: 1.2            # accept at the MC noise floor when robust (median) reduced chi^2 <= this;
                           # null -> disarmed
  eta_plateau: 0.05        # min relative solve-loss improvement that counts as progress; null ->
-                          # disarmed, leaving res_acc/inner_tol as the only accept
+                          # disarmed, leaving inner_tol as the only residual accept
  plateau_patience: 3      # iters without progress -> accept at the expressivity-floor plateau; also
                           # a floor on the iteration count, since the windowed test needs samples
- conv_patience: 1         # consecutive iterates inner_tol must hold for; separate from
-                          # plateau_patience, whose window is noise-conditioned and this is not.
-                          # Inert unless inner_tol or res_acc is armed, and refused if raised there
  div_factor: 5.0          # reject (stall) when the solve loss grows past this x its start
  div_fres: 1.0            # ...and only once fres exceeds this. fres is already normalized by the
                           # error band, so >1 means the fit is worse than the step's own tolerance
- inner_tol: null          # accept once sqrt(fres) <= inner_tol*err for conv_patience iterates: the
-                          # SUNDIALS/DASSL kappa*tol rule, scale-free because both sides share the
-                          # error band. null -> off, driving the residual to chi2_acc/eta_plateau
- res_acc: null            # the same accept against an ABSOLUTE bar, sqrt(fres) <= res_acc. Use where
-                          # err is floored by the committed fits' residual (err/sqrt(fres) ~ 1), which
-                          # leaves inner_tol with no fixed point; armed together, the looser one wins
+ inner_tol: null          # accept once sqrt(fres) <= inner_tol*err: the SUNDIALS/DASSL kappa*tol
+                          # rule, scale-free because both sides share the error band. null -> off,
+                          # driving the residual to chi2_acc/eta_plateau
  fixed_iters: null        # run EXACTLY this many iterates and accept unconditionally: no exit
                           # decision conditions on a noise realization (err/cfl guards still apply)
  min_iters: 0             # applied GN steps before any accept may fire, so 1 kills it=0 noops
@@ -68,17 +59,15 @@ picard:
                           # reachable adaptively rather than only through fixed_iters
  pin_on_exit: false       # also pin the accepted terminal iterate, so the committed flux and the
                           # species moments come from the same iterate
- use_patankar: true       # false -> plain Picard instead of the semi-implicit (Patankar) solve
 
 # collision step term y^2*(C/H)
 collision:
  nsamples: 250            # TOTAL inner MC samples per outer point, split across the species'
-                          # processes; a COST knob, not an n-conservation lever (that's batchsize)
+                          # processes at N_i ~ sigma_i (MadNIS Reloaded eq. 25) measured on the
+                          # last committed step; a COST knob, not an n-conservation lever (that's
+                          # batchsize)
  accumulate_nsamples: 1   # independent inner-MC chunks averaged per eval: effective nsamples*this,
                           # std down by sqrt, at one chunk's peak memory
- allocate_dynamic: true   # re-split nsamples at N_i ~ sigma_i (MadNIS Reloaded eq.
-                          # 25) measured on the last committed step; false -> a static
-                          # even split. Inert at 1 process
  weight_rel_floor: 1e-4   # relative floor on the per-sample redchi2 std denominator
  madnis:                  # optional MadNIS importance-sampling flow for the collision integral,
                           # conditioned automatically on y1 + the march's condition (no knob)
@@ -86,9 +75,7 @@ collision:
   bin_count: 10
   subnet_hidden_dim: 32
   subnet_layers: 3
-  loss: variance          # variance | kl
   training:
-   enabled: true          # false -> sampling only, the flow never trains
    lr: 1e-3               # Adam learning rate
    train_nsamples: 1      # inner-MC samples PER OUTER ROW each update trains on, so one
                           # update sees train_nsamples*batchsize rows out of the

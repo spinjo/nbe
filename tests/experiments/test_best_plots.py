@@ -33,7 +33,6 @@ def test_coupling_page_collapses_an_exactly_rescaled_family(
         {
             "exp_type": exp_type,
             "exp_name": exp_type,
-            "run_dir": f"runs/{exp_type}/rho_s0",  # coupling.npz's meta names the run it came from
             "seed": 0,
             "model": {"mass": 1.0, "coupling": 1.0, "log_coupling_width": 1.0},
             "evolution": {"t_max": 2.0e4},

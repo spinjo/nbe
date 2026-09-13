@@ -3,7 +3,6 @@ import torch
 
 from beans.natgrad import (
     AssembledSVDSolver,
-    GradientSolver,
     GramEighSolver,
     NaiveEighSolver,
 )
@@ -15,11 +14,9 @@ def _solve(solver, J, r, weights=None):
     return solver.apply_pinv(solver.rhs)
 
 
-def _solvers(rcond=1e-12, diag_shift=0.0, gradient=False):
+def _solvers(rcond=1e-12, diag_shift=0.0):
     """One fresh instance of every solver at the same (rcond, diag_shift)."""
     classes = [AssembledSVDSolver, GramEighSolver, NaiveEighSolver]
-    if gradient:
-        classes.append(GradientSolver)
     return [cls(rcond=rcond, diag_shift=diag_shift) for cls in classes]
 
 
@@ -42,12 +39,12 @@ def test_rank_deficient_finite_and_diagnostics(solver):
     J[:, 3] = J[:, 2]  # duplicate column -> column rank 3
     dtheta = _solve(solver, J, torch.randn(6))
     assert torch.isfinite(dtheta).all()
-    assert solver.rank == 3
-    assert solver.n_truncated == 1  # min(Ns,Np)-rank, not the structural nullspace
+    assert solver.diagnostics()["rank"] == 3
+    assert solver.diagnostics()["n_truncated"] == 1  # min(Ns,Np)-rank, not the structural nullspace
     # retained extremes, not the Gram route's near-zero structural-nullspace sigma
-    retained = torch.linalg.svdvals(J)[: solver.rank]
-    assert solver.sigma_max == pytest.approx(float(retained[0]), rel=1e-6)
-    assert solver.sigma_min == pytest.approx(float(retained[-1]), rel=1e-6)
+    retained = torch.linalg.svdvals(J)[: solver.diagnostics()["rank"]]
+    assert solver.diagnostics()["sigma_max"] == pytest.approx(float(retained[0]), rel=1e-6)
+    assert solver.diagnostics()["sigma_min"] == pytest.approx(float(retained[-1]), rel=1e-6)
 
 
 @pytest.mark.parametrize("solver", _solvers())
@@ -56,7 +53,7 @@ def test_zero_spectrum_stays_finite(solver):
     dtheta = _solve(solver, torch.zeros(5, 3), torch.randn(5))
     assert torch.isfinite(dtheta).all()
     torch.testing.assert_close(dtheta, torch.zeros(3))
-    assert solver.rank == 0
+    assert solver.diagnostics()["rank"] == 0
 
 
 @pytest.mark.parametrize("cls,shape", [(GramEighSolver, (6, 4)), (NaiveEighSolver, (4, 8))])
@@ -66,8 +63,8 @@ def test_rank_capped_at_structural_ceiling(cls, shape):
     J = torch.randn(*shape)
     solver = cls(rcond=1e-18)
     _solve(solver, J, torch.randn(shape[0]))
-    assert solver.rank <= min(shape)
-    assert solver.n_truncated >= 0
+    assert solver.diagnostics()["rank"] <= min(shape)
+    assert solver.diagnostics()["n_truncated"] >= 0
 
 
 @pytest.mark.parametrize("solver", _solvers())
@@ -101,10 +98,10 @@ def test_eval_space_rcond_truncates_below_sqrt_rcond():
     keep_all = AssembledSVDSolver(rcond=1e-30)  # below (1e-11)^2 -> keep all 4
     dtheta = _solve(keep_all, J, r)
     assert torch.isfinite(dtheta).all()
-    assert keep_all.rank == 4
+    assert keep_all.diagnostics()["rank"] == 4
     drop_tiny = AssembledSVDSolver(rcond=1e-12)  # (1e-11)^2=1e-22 < 1e-12 -> tiny drops
     _solve(drop_tiny, J, r)
-    assert drop_tiny.rank == 3
+    assert drop_tiny.diagnostics()["rank"] == 3
 
 
 @pytest.mark.parametrize("solver", _solvers())
@@ -143,7 +140,7 @@ def test_diag_shift_finite_on_ill_conditioned(solver):
     assert torch.isfinite(dtheta).all()
 
 
-@pytest.mark.parametrize("solver", _solvers(gradient=True))
+@pytest.mark.parametrize("solver", _solvers())
 def test_apply_pinv_columnwise_on_a_block_rhs(solver):
     """apply_pinv((Ns, m)) == the same inverse applied column by column, for every solver."""
     torch.manual_seed(4)
@@ -163,14 +160,15 @@ def test_damped_dof_tracks_diag_shift_where_rank_cannot():
     strong = AssembledSVDSolver(rcond=0.0, diag_shift=1e-1)
     _solve(weak, J, torch.randn(30))
     _solve(strong, J, torch.randn(30))
-    assert weak.rank == strong.rank == 8 and weak.n_truncated == strong.n_truncated == 0
-    assert strong.dof < weak.dof <= 8
+    w, s = weak.diagnostics(), strong.diagnostics()
+    assert w["rank"] == s["rank"] == 8 and w["n_truncated"] == s["n_truncated"] == 0
+    assert s["dof"] < w["dof"] <= 8
     strong.refilter(1e-8)  # refilter refreshes it too
-    assert strong.dof == pytest.approx(weak.dof, rel=1e-9)
+    assert strong.diagnostics()["dof"] == pytest.approx(w["dof"], rel=1e-9)
 
 
 def test_refilter_matches_fresh_factorize():
-    """refilter(s1) == a fresh factorize at diag_shift=s1; GradientSolver has no spectrum."""
+    """refilter(s1) == a fresh factorize at diag_shift=s1."""
     torch.manual_seed(12)
     J = torch.randn(6, 9)
     r = torch.rand(6)
@@ -182,11 +180,7 @@ def test_refilter_matches_fresh_factorize():
         b = cls(rcond=0.0, diag_shift=s1)
         b.factorize(J, r)
         torch.testing.assert_close(a.apply_pinv(a.rhs), b.apply_pinv(b.rhs), rtol=1e-9, atol=1e-12)
-        assert a.rank == b.rank and a.diag_shift == s1
-    g = GradientSolver()
-    g.factorize(J, r)
-    with pytest.raises(NotImplementedError):
-        g.refilter(s1)
+        assert a.diagnostics()["rank"] == b.diagnostics()["rank"] and a.diag_shift == s1
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

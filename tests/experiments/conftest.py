@@ -32,3 +32,22 @@ def em_kwargs(**overrides):
 
 def em_particle(**overrides):
     return EMParticle(**em_kwargs(**overrides))
+
+
+class RecordingTelemetry:
+    """The Telemetry recorder surface, keeping only the open slot."""
+
+    def __init__(self):
+        self.begin_step()
+
+    def begin_step(self):
+        self.step, self.species, self.picard = {}, {}, {}
+
+    def rec(self, name, value):
+        self.step[name] = value
+
+    def rec_species(self, name, seq):
+        self.species[name] = None if seq is None else list(seq)
+
+    def rec_iter(self, name, value):
+        self.picard.setdefault(name, []).append(value)

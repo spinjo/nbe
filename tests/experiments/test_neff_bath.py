@@ -14,6 +14,7 @@ from experiments.neff.bath import (
     NeutrinoFlavourAnnihilation,
     NeutrinoSelfInteraction,
 )
+from experiments.neff.particle import PhotonParticle
 from tests.experiments.conftest import DOFS_E, ME, em_particle
 
 MASS0 = ME  # the comoving reference mass; the fixed background sets it to the electron's
@@ -57,7 +58,16 @@ def _boosted_massless_2to2(E, thetas, beta_x):
 def _build_em_bath(num_quad=64, em_coupling=False):
     # EM species (electron) + photon bath particle (Hubble), no collisions (source-only machinery)
     em = em_particle(num_quad=num_quad)
-    ph = _equi(0.0, 2, is_boson=True, learn_temperature=True, net=em.net, num_quad=num_quad)
+    ph = PhotonParticle(
+        em,
+        mass=0.0,
+        is_boson=True,
+        temperature=1.0,
+        dofs=2,
+        mass0=MASS0,
+        n_dist=100,
+        num_quad=num_quad,
+    )
     bath = NeffNoMixing(
         me=ME,
         GF=GF,
@@ -66,7 +76,6 @@ def _build_em_bath(num_quad=64, em_coupling=False):
         mass0=MASS0,
         processes="none",
         em_coupling=em_coupling,
-        em_marched=True,
     )
     return em, ph, bath
 

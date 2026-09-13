@@ -3,14 +3,14 @@ import torch
 
 from beans.particle import ParticleState
 
-from ...conftest import TINY_MLP, direct_particle
+from ...conftest import direct_particle, mlp_particle
 from .conftest import functional_forward, named_theta, per_sample_grads
 
 
-def _particle(n_dist=5, seed=0, **kwargs):
-    """A seeded direct-params particle from the shared test factory."""
+def _particle(n_dist=5, seed=0, mlp=False, **kwargs):
+    """A seeded particle from the shared test factories, on the direct-params or an MLP head."""
     torch.manual_seed(seed)
-    return direct_particle(n_dist=n_dist, **kwargs)
+    return (mlp_particle if mlp else direct_particle)(n_dist=n_dist, **kwargs)
 
 
 def _prepared(particle, Ns):
@@ -52,12 +52,10 @@ def test_forward_is_pure_no_cache_leak():
 
 
 @pytest.mark.parametrize("mass", [0.0, 1.0])
-@pytest.mark.parametrize("force_mlp", [False, True])
-def test_forward_grads_match_jacrev(force_mlp, mass):
+@pytest.mark.parametrize("mlp", [False, True])
+def test_forward_grads_match_jacrev(mlp, mass):
     """vmap(grad(forward)) == jacrev of the batched map, for the direct-params and MLP heads."""
-    particle = _particle(
-        n_dist=4, mass=mass, force_mlp=force_mlp, net=TINY_MLP if force_mlp else None
-    )
+    particle = _particle(n_dist=4, mass=mass, mlp=mlp)
     args = _prepared(particle, Ns=9)
     theta = named_theta(particle)
     grads = per_sample_grads(particle, args)
@@ -86,7 +84,7 @@ def test_eta_channel_has_nonzero_jacobian(is_boson):
 
 def test_corr_and_shape_channels_both_gradient_through_mlp():
     """Logit, rate and conc rows of the MLP head are each separately non-zero, unlike jacrev."""
-    particle = _particle(n_dist=4, force_mlp=True, net=TINY_MLP)
+    particle = _particle(n_dist=4, mlp=True)
     args = _prepared(particle, Ns=8)
     grads = per_sample_grads(particle, args)
 

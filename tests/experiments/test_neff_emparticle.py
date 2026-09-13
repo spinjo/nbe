@@ -10,7 +10,7 @@ from beans.conditioning import ConditionPrior, LogAxis
 from beans.mlp import MLP
 from beans.particle import EquilibriumParticle
 from experiments.neff.analytic import make_electron
-from experiments.neff.particle import EMParticle
+from experiments.neff.particle import EMParticle, PhotonParticle
 from tests.experiments.conftest import DOFS_E, ME, em_kwargs, em_particle
 
 MASS0 = ME  # the comoving reference mass; the fixed background sets it to the electron's
@@ -31,7 +31,7 @@ def _prepare(parts, logx, condition=None):
 
 
 def _em_fit_value(em):
-    y, _ = em.sample(1)
+    y, _ = em.sample_outer(1)
     return float(em.fit_quantity(em.condition, y).reshape(-1)[0])
 
 
@@ -55,7 +55,7 @@ def test_emparticle_fit_quantity_matches_reference():
         temperature=Tt, chemical_potential=torch.zeros_like(Tt), mass=mt
     )
     ref = float(rho_e) + math.pi**2 / 15.0  # photon pi^2/15 * T0^4, T0=1
-    y, _ = em.sample(1)
+    y, _ = em.sample_outer(1)
     got = float(em.fit_quantity(em.condition, y).reshape(-1)[0])
     assert got == pytest.approx(ref, rel=1e-4)
 
@@ -107,7 +107,7 @@ def test_emparticle_fit_quantity_monotone_and_differentiable():
     _prepare([em], -0.3)
     theta = em.net.generator_params
     theta.requires_grad_(True)
-    y, _ = em.sample(1)
+    y, _ = em.sample_outer(1)
     g = em.fit_quantity(em.condition, y).reshape(-1)[0]
     (grad,) = torch.autograd.grad(g, theta)
     assert float(grad.reshape(-1)[0]) > 0.0
@@ -115,18 +115,17 @@ def test_emparticle_fit_quantity_monotone_and_differentiable():
     for dlog in (-0.05, 0.0, 0.05):
         with torch.no_grad():
             theta.copy_(torch.full_like(theta, dlog))
-        vals.append(float(em.fit_quantity(em.condition, em.sample(1)[0]).reshape(-1)[0]))
+        vals.append(float(em.fit_quantity(em.condition, em.sample_outer(1)[0]).reshape(-1)[0]))
     assert vals[0] < vals[1] < vals[2]
 
 
-def test_em_particle_partner_draw_is_physical():
-    """The collision-partner surface exposes the real electron draw with its matching density."""
-    # sample()/get_log_prob are moment-level dummies for the outer fit, so they cannot serve here
+def test_em_particle_sample_is_the_real_electron_draw():
+    """sample() is the real electron draw a free incoming leg needs, with its matching density."""
     torch.manual_seed(0)
     em = em_particle()
     em.set_logx(0.0)
     em.prepare(torch.zeros(8, 0))
-    y, lp = em.sample_partner(16)
+    y, lp = em.sample(16)
     assert y.shape == (8, 16)
     assert float(y.std()) > 0.1  # a real thermal spread, not a dummy grid
     ref = EquilibriumParticle.get_log_prob(em, y)
@@ -135,16 +134,14 @@ def test_em_particle_partner_draw_is_physical():
 
 
 def test_emparticle_outer_sampler_is_identity():
-    """The outer surface is the dummy sample(), so no g_measure can draw real momenta."""
+    """The outer surface is a dummy identity, so no g_measure can draw real momenta."""
     em = em_particle(mass0=1.0)
     em.set_logx(-2.0)
     em.prepare(torch.zeros(1, 0))
-    ys, lqs = em.sample(6)
-    yo, lqo = em.sample_outer(6)
-    torch.testing.assert_close(yo, ys, rtol=0, atol=0)
-    torch.testing.assert_close(lqo, lqs, rtol=0, atol=0)
-    assert torch.all(yo == 1.0) and torch.all(lqo == 0.0)
-    torch.testing.assert_close(em.outer_log_prob(yo), torch.zeros_like(yo), rtol=0, atol=0)
+    y, lq = em.sample_outer(6)
+    torch.testing.assert_close(y, torch.ones(1, 6), rtol=0, atol=0)
+    torch.testing.assert_close(lq, torch.zeros(1, 6), rtol=0, atol=0)
+    torch.testing.assert_close(em.outer_log_prob(y), lq, rtol=0, atol=0)
 
 
 def test_conditional_em_head_is_the_config_mlp_starting_at_T0():
@@ -159,17 +156,8 @@ def test_conditional_em_head_is_the_config_mlp_starting_at_T0():
 def test_photon_can_share_a_conditional_em_head():
     """The photon shares the electron's temperature dof by identity, conditioning included."""
     em = EMParticle(**_em_kwargs(), condition_dim=1, net=_MLP_HEAD, condition_prior=_MASS_PRIOR)
-    photon = EquilibriumParticle(
-        mass=0.0,
-        is_boson=True,
-        temperature=1.0,
-        dofs=2,
-        mass0=ME,
-        learn_temperature=True,
-        net=em.net,
-        condition_dim=1,
-    )
-    assert photon.net is em.net
+    photon = PhotonParticle(em, mass=0.0, is_boson=True, temperature=1.0, dofs=2, mass0=ME)
+    assert photon.net is em.net and photon.condition_dim == 1
     condition = torch.tensor([[-0.5], [0.5]])
     for p in (em, photon):
         p.set_logx(-1.0)

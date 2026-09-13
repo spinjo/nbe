@@ -6,7 +6,7 @@ import torch
 from beans.mlp import MLP
 from beans.natgrad import GramEighSolver, NaiveEighSolver
 
-from ...conftest import direct_particle
+from ...conftest import mlp_particle
 from .conftest import (
     ConstBath,
     ConstParticle,
@@ -153,8 +153,8 @@ def test_pin_channel_works_with_mlp_head():
     def net(in_channels, out_channels):
         return MLP(in_channels, out_channels, hidden_channels=16, hidden_layers=2)
 
-    p = direct_particle(mass=2.0, n_dist=5, force_mlp=True, net=net)
-    rs = torch.zeros(Ns, 0)
+    p = mlp_particle(mass=2.0, n_dist=5, net=net)
+    rs = torch.zeros(Ns, 1)
     p.prepare(rs)
     assert p.supports_pins and not hasattr(p.net, "generator_params")
 
@@ -170,6 +170,7 @@ def test_pin_channel_works_with_mlp_head():
         ConstBath(const=0.0),
         solver=GramEighSolver(rcond=1e-12, diag_shift=1e-8),  # Np >> Ns: the MLP-head regime
         pins=dict(number=True, energy=True),
+        condition0=torch.zeros(1, 1),
     )
     run_pin_solve(s, rs, [y], [target])
     n, ebar, g = moments(p, rs, y, q, E)
@@ -190,10 +191,10 @@ def test_solve_motion_recorded_when_pin_off():
     p.prepare(torch.zeros(64, 0))
 
     s.run_step(0.0, 0.05)
-    tel = s.tel
-    assert tel._open_species.get("pin_n") == [0.0] and tel._open_species.get("pin_E") == [0.0]
-    assert abs(tel._open_species.get("solve_mot_n")[0]) > 1e-6  # the shape solve did move n
-    assert abs(tel._open_species.get("solve_mot_E")[0]) > 1e-6
+    stats = s.pins.stats()
+    assert stats["pin_n"] == [0.0] and stats["pin_E"] == [0.0]
+    assert abs(stats["solve_mot_n"][0]) > 1e-6  # the shape solve did move n
+    assert abs(stats["solve_mot_E"][0]) > 1e-6
     assert s.pins.diag[0].pin_n == 0.0 and s.pins.diag[0].pin_E == 0.0
     assert s.pins.diag[0].skipped == 0.0
 
@@ -220,10 +221,11 @@ def test_noop_exit_runs_the_pin_channel():
     s = make_stepper(p, ConstBath(const=0.02, std=50.0), pins=dict(number=True, energy=True))
     p.set_logx(0.0)
     p.prepare(torch.zeros(8, 0))
+    n_old = float(p.get_number_density().mean())
 
     res = s.run_step(0.0, 0.05)
     assert res["flag"] == "noop" and res["converged"] and res["iters"] == 1
-    assert abs(s.tel._open_species.get("drift_n")[0]) > 1e-6  # transported, not dropped
+    assert abs(float(p.get_number_density().mean()) / n_old - 1.0) > 1e-6  # transported
     assert abs(s.pins.diag[0].pin_n) > 1e-6 and s.pins.diag[0].skipped == 0.0
 
 
@@ -249,7 +251,7 @@ def test_rejected_exit_does_not_run_the_pin_channel():
 
 
 def test_a_loose_pin_tol_leaves_the_moments_off_target_at_that_tol():
-    """A loose pin tol exits at its own residual and pin_res reports where it landed."""
+    """A loose pin tol exits at its own residual and the diag reports where it landed."""
     Ns = 64
     y = torch.linspace(0.05, 6.0, Ns)
     p, rs = eta_particle(Ns=Ns, is_boson=False)
@@ -264,23 +266,23 @@ def test_a_loose_pin_tol_leaves_the_moments_off_target_at_that_tol():
     assert s.pins.diag[0].res == pytest.approx(off, rel=0.5)
 
 
-def test_a_rank_filtered_pin_gram_freezes_the_moments_and_says_so(caplog):
-    """An rcond past the Gram's spectrum leaves rank 0, which skips the move and warns."""
+def test_a_rank_filtered_pin_gram_freezes_the_moments_and_reports_it():
+    """An rcond past the Gram's spectrum leaves rank 0, which skips the move and keeps the stalled
+    residual on the step totals."""
     Ns = 64
     y = torch.linspace(0.05, 6.0, Ns)
     p, rs = eta_particle(Ns=Ns, is_boson=False)
     q = p.outer_log_prob(y).reshape(-1).exp().detach()
     target = 1.3 * p.fit_quantity(rs, y).reshape(-1).detach()
     s = make_stepper(p, ConstBath(const=0.0), pins=dict(number=True, energy=False, rcond=1e100))
-    with caplog.at_level("WARNING"):
-        run_pin_solve(s, rs, [y], [target])
-        s.pins.sync(accumulate=True)  # where the march raises it, and the only rank-safe place
+    run_pin_solve(s, rs, [y], [target])
+    s.pins.end_iteration(accumulate=True)
     g = p.fit_quantity(rs, y).reshape(-1).detach()
 
     assert float((g / q).sum()) != pytest.approx(float((target / q).sum()), rel=1e-6)
     assert s.pins.diag[0].skipped == 1.0
     assert s.pins.diag[0].res > s.pins.tol  # the refusal reports where it stalled, not 0
-    assert any("pin refused" in r.message for r in caplog.records)
+    assert s.pins.total[0].skipped and s.pins.total[0].res == s.pins.diag[0].res
 
 
 @pytest.mark.parametrize(
@@ -337,11 +339,9 @@ def test_pin_activity_survives_the_exit_iteration_that_clears_the_diag():
     p.prepare(torch.zeros(64, 0))
 
     s.run_step(0.0, 0.05)
-    tel = s.tel
+    stats = s.pins.stats()
     assert all(
         d.iters == 0.0 and d.length == 0.0 for d in s.pins.diag
     )  # cleared, as the march does
-    assert tel._open_step["pin_iters"] > 0  # ... yet the step still reports the solve that ran
-    assert tel._open_step["pin_len"] > 0
-    assert 0 < tel._open_step["pin_res"] <= s.pins.tol  # landed at its own tolerance
-    assert tel._open_step["pin_skipped"] == 0.0
+    assert stats["pin_iters"] > 0  # ... yet the step still reports the solve that ran
+    assert stats["pin_len"] > 0

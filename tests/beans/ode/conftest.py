@@ -8,7 +8,8 @@ import torch.func
 from torch import nn
 
 from beans.natgrad import NaiveEighSolver, NaturalGradientOptimizer
-from beans.ode import ImplicitEuler, ODEStepper, PicardConfig
+from beans.natgrad.pins import Pins
+from beans.ode import IntegratorScheme, ODEStepper, PicardConfig
 from beans.ode.stepper import _Iterate
 
 from ...conftest import direct_particle
@@ -27,7 +28,6 @@ class ConstParticle(nn.Module):
     g_measure = "eta"
     g_power = 0
     supports_pins = False
-    solver_diag_shift = None
 
     def __init__(self, g0: float):
         super().__init__()
@@ -87,13 +87,30 @@ class BathDouble:
     particles = ()
     madnis = SimpleNamespace(enabled=False, training_step=lambda: {})
 
-    def coupling_source_ips(self):
-        return ()
-
-    def set_coupling_source(self, sources):
+    def on_iterate(self):
         pass
 
-    def on_iterate(self):
+    def begin_attempt(self, stepper, condition, frozen, history):
+        pass
+
+    def before_assemble(self, stepper, dlogx, history, it):
+        pass
+
+
+class RecordingObserver:
+    """An ODEStepper observer keeping the last step's per-iterate redchi2 and fres."""
+
+    def __init__(self):
+        self.redchi2, self.fres = [], []
+
+    def on_step_begin(self, stepper):
+        self.redchi2, self.fres = [], []
+
+    def on_iterate(self, stepper, info, redchi2, fres, sval):
+        self.redchi2.append(redchi2)
+        self.fres.append(fres)
+
+    def on_step_end(self, stepper, condition, itr, cfl, result):
         pass
 
 
@@ -166,11 +183,11 @@ def make_stepper(particles, bath, scheme=None, solver=None, **over):
         # nonlinear robustness, so tests must not run without it
         solver=solver or NaiveEighSolver(rcond=1e-12, diag_shift=1e-8),
     )
-    kw = dict(condition0=torch.zeros(1, 0), batchsize=8, nsamples=4)
+    kw = dict(condition0=torch.zeros(1, 0), batchsize=8, nsamples=4, observer=RecordingObserver())
     kw.update(over)
     kw["picard"] = PicardConfig(**{"max_iters": 50, **kw.pop("picard", {})})
-    kw["pins"] = {**PIN_KNOBS, **kw.pop("pins", {})}
-    return ODEStepper(particles, bath, opt, scheme or ImplicitEuler(), **kw)
+    kw["pins"] = Pins(particles, opt, **{**PIN_KNOBS, **kw.pop("pins", {})})
+    return ODEStepper(particles, bath, opt, scheme or IntegratorScheme("implicit_euler"), **kw)
 
 
 def eta_particle(seed=0, Ns=64, is_boson=True, mass=2.0):

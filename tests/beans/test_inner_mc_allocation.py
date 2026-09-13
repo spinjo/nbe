@@ -24,9 +24,14 @@ class _NoisyCollision(PosLambdaCollision):
         return 1.0 + self.spread * (torch.rand_like(s) - 0.5)
 
 
-def _two_proc_bath(particles, dynamic=True, noisy=False):
+def _two_proc_bath(particles, noisy=False):
     second = _NoisyCollision if noisy else _Amp3Collision
-    return MockBath(particles, cls=[PosLambdaCollision, second], allocate_dynamic=dynamic)
+    return MockBath(particles, cls=[PosLambdaCollision, second])
+
+
+def _commit(bath, var):
+    bath._pending_var[0] = torch.tensor(var, dtype=torch.float64)
+    bath.commit_allocation()
 
 
 def _prepared(ns=6, seed=0):
@@ -68,27 +73,25 @@ def test_allocation_counts_sum_and_single_process():
     assert two._allocation_counts(0, 1000) == [500, 500]  # no committed sigma yet -> even
 
 
-def test_allocation_follows_sigma():
-    """N_i scales with sigma_i, not with the variance."""
+def test_allocation_follows_the_last_committed_sigma():
+    """N_i scales with sigma_i, not with the variance, and reads the last commit outright: a
+    reversed sigma ratio reverses the split, where a smoothed one would sit near the even split."""
     p, _ = _prepared()
     bath = _two_proc_bath([p])
-    bath._alloc_var[0] = [1.0, 100.0]  # sigma ratio 1:10
 
-    counts = bath._allocation_counts(0, 1000)
-    assert sum(counts) == 1000
-    assert counts == [91, 909]  # 1/11 and 10/11
+    _commit(bath, [1.0, 100.0])  # sigma 1:10
+    assert bath._allocation_counts(0, 1000) == [91, 909]  # 1/11 and 10/11
     assert bath._allocation_counts(0, 1000, uniform=True) == [500, 500]
 
-    even = _two_proc_bath([p], dynamic=False)
-    even._alloc_var[0] = [1.0, 100.0]
-    assert even._allocation_counts(0, 1000) == [500, 500]  # off -> sigma ignored entirely
+    _commit(bath, [100.0, 1.0])  # reversed, one step later
+    assert bath._allocation_counts(0, 1000) == [909, 91]
 
 
 def test_allocation_never_starves_a_process():
     """Below 2 samples a process has no defined variance, so the split could never buy it back."""
     p, _ = _prepared()
     bath = _two_proc_bath([p])
-    bath._alloc_var[0] = [1e-12, 1.0]
+    _commit(bath, [1e-12, 1.0])
 
     counts = bath._allocation_counts(0, 400)
     assert min(counts) == 2 and sum(counts) == 402  # rounded up, overspends by the deficit
@@ -105,10 +108,10 @@ def test_allocation_frozen_until_commit():
     first = bath._allocation_counts(0, 400)
     bath.get_collision_step_term(y1, 400)  # another iterate of the same step
     assert bath._allocation_counts(0, 400) == first == [200, 200]
-    assert 0 in bath._alloc_pending
+    assert 0 in bath._pending_var
 
     bath.commit_allocation()
-    assert not bath._alloc_pending
+    assert not bath._pending_var
     after = bath._allocation_counts(0, 400)
     assert after != first and sum(after) == 400
     assert after[1] > after[0]  # the noisy process is the one worth buying
@@ -121,22 +124,7 @@ def test_diagnostic_draw_stays_out_of_the_allocator():
 
     bath.get_collision_step_term(y1, 400, for_training=False)
     bath.get_collision_breakdown(y1, 400)
-    assert not bath._alloc_pending
-
-
-def test_commit_replaces_the_variance_instead_of_averaging_it():
-    """The split reads the last committed step outright, with no running average. A second commit
-    with a reversed sigma ratio reverses the split; a smoothed one would sit near the even split."""
-    p, _ = _prepared()
-    bath = _two_proc_bath([p])
-
-    bath._alloc_pending[0] = torch.tensor([1.0, 100.0])  # sigma 1:10
-    bath.commit_allocation()
-    assert bath._allocation_counts(0, 1000) == [91, 909]
-
-    bath._alloc_pending[0] = torch.tensor([100.0, 1.0])  # reversed, one step later
-    bath.commit_allocation()
-    assert bath._allocation_counts(0, 1000) == [909, 91]
+    assert not bath._pending_var
 
 
 def test_a_priced_out_process_still_reports_a_finite_std():
@@ -144,13 +132,13 @@ def test_a_priced_out_process_still_reports_a_finite_std():
     which would propagate into the step term's std and the next step's own measurement."""
     p, y1 = _prepared()
     bath = _two_proc_bath([p], noisy=True)
-    bath._alloc_var[0] = [1e-30, 1.0]  # the first process is priced out entirely
+    _commit(bath, [1e-30, 1.0])  # the first process is priced out entirely
 
     assert bath._allocation_counts(0, 400) == [2, 400]
     torch.manual_seed(5)
     out = bath.get_collision_step_term(y1, 400)
     assert torch.isfinite(out.std).all() and (out.std > 0).all()
-    assert torch.isfinite(bath._alloc_pending[0]).all()  # ... so the split can buy it back
+    assert torch.isfinite(bath._pending_var[0]).all()  # ... so the split can buy it back
 
 
 def _total_variance(var, counts):
@@ -166,7 +154,7 @@ def test_allocation_minimizes_the_total_variance():
     total = 400
 
     for var in ([1.0, 100.0], [3.0, 7.0], [1.0, 1.0], [0.5, 900.0]):
-        bath._alloc_var[0] = var
+        _commit(bath, var)
         counts = bath._allocation_counts(0, total)
         best = min((_total_variance(var, [a, total - a]), a) for a in range(2, total - 1))[0]
         assert _total_variance(var, counts) <= _total_variance(var, [total // 2] * 2)
@@ -178,7 +166,7 @@ def test_uniform_split_replays_the_summed_grid_draw():
     grid reduction: same draw, the same mean to round-off, and a std that agrees to MC accuracy."""
     per_proc = 200
     p, y1 = _prepared(seed=4)
-    bath = _two_proc_bath([p], dynamic=False)
+    bath = _two_proc_bath([p])
     y1c = y1.reshape(-1, 1)
     E1, H = p.get_energy(y1c), bath.get_hubble().reshape(-1, 1)
 
@@ -190,10 +178,8 @@ def test_uniform_split_replays_the_summed_grid_draw():
         torch.manual_seed(seed)  # replay the identical draw and reduce it the summed-grid way
         grid = 0.0
         for proc in bath.process_list:
-            proc.collision_contribution(
-                per_proc, y1=y1c, breakdown=False, with_kappa=True, for_training=True
-            )
-            grid = grid + proc.results["integrand"]
+            results = proc.collision_contribution(per_proc, y1=y1c)
+            grid = grid + results["net"]
         old_mean, old_std = bath._reduce_mc_stats(*bath._chunk_stats(grid / (2 * E1) / H))
 
         torch.testing.assert_close(new.c_over_h, old_mean, rtol=1e-12, atol=0.0)
@@ -229,9 +215,8 @@ def test_a_blown_up_step_does_not_poison_the_allocation():
     torch.manual_seed(1)
     bath.get_collision_step_term(y1, 400)
     bath.commit_allocation()
-    good = list(bath._alloc_var[0])
+    good = list(bath._shares[0])
 
-    bath._alloc_pending[0] = torch.tensor([float("nan"), float("inf")])
-    bath.commit_allocation()
-    assert bath._alloc_var[0] == good  # untouched, and the split still integerizes
+    _commit(bath, [float("nan"), float("inf")])
+    assert bath._shares[0] == good  # untouched, and the split still integerizes
     assert sum(bath._allocation_counts(0, 400)) >= 400

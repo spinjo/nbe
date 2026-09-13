@@ -1,13 +1,4 @@
-"""ATAO-(V,0): the three-flavour QKEs marched in the eigenbasis of H_eff (FPV 2008.01074).
-
-With H_eff = V Lambda V^H the commutator drops out of the diagonal of G = V^H F V, and ATAO zeroes
-G's off-diagonal, so three occupations march on the standard CN/Picard path with a scalar Patankar
-rate and every oscillation is carried by V(x, y):
-
-    Hx df_i/dx = (1 - f_i) Ghat_i - f_i Lhat_i ,  Ghat_i = (V^H K_G V)_ii , Lhat_i = (V^H K_L V)_ii
-
-Species i is the i-th eigenvalue of H_eff in ascending order, ending on the mass eigenstates.
-"""
+"""ATAO-(V,0) (FPV 2008.01074): the flavour QKEs as three occupations in H_eff's eigenbasis."""
 
 import math
 
@@ -16,48 +7,46 @@ import torch
 from beans.bath import CollisionTerm
 from beans.generator import pad_like
 from beans.kinematics import minkowski_inner
-from beans.linalg import arrowhead_eigh
 from experiments.neff import mixing as mx
+from experiments.neff.arrowhead import arrowhead_eigh
 
 
 def scale_factor(electron):
     return math.exp(electron.logx) / electron.mass0
 
 
+def comoving_couplings(electron, GF, me):
+    """(GF^2, me^2) in comoving momenta y = a p, where |M|^2 would otherwise pick up powers of a."""
+    a = scale_factor(electron)
+    return GF**2 / a**4, (a * me) ** 2
+
+
 def project(m, v):
-    """(...,) v^H m v. `.conj()` rather than a transpose, so a complex V (delta_CP != 0) works."""
-    return torch.einsum("...ab,...a,...b->...", m, v.conj(), v)
+    """(...,) v^T m v."""
+    return torch.einsum("...ab,...a,...b->...", m, v, v)
 
 
 @torch.compile
 def _density(V, f):
-    """(..., 3, 3) V diag(f) V^H, without forming diag(f)."""
-    return ((V * f.unsqueeze(-2)).unsqueeze(-2) * V.conj().unsqueeze(-3)).sum(-1)
+    """(..., 3, 3) V diag(f) V^T, without forming diag(f)."""
+    return ((V * f.unsqueeze(-2)).unsqueeze(-2) * V.unsqueeze(-3)).sum(-1)
 
 
 @torch.compile(options={"coordinate_descent_tuning": True})
-def _rates(re_g, im_g, re_l, im_l, R1, I1, v1):
+def _rates(re_g, im_g, re_l, im_l, R1, v1):
     """(net, gain, loss, kappa) projected onto v1."""
-    gain, _, loss, _ = mx.collision_gain_loss(re_g, im_g, re_l, im_l, R1, I1)
+    gain, _, loss, _ = mx.collision_gain_loss(re_g, im_g, re_l, im_l, R1, None)
     return project(gain - loss, v1), project(gain, v1), project(loss, v1), project(re_g + re_l, v1)
 
 
 def transfer_matrix(V, U):
-    """(..., 3, 3) T[a, b] = sum_i |V_ai|^2 |U_bi|^2 (FPV eq. 4.12): the probability that a
-    flavour-a state produced in frame V is measured as flavour b once the frame has relaxed to U."""
+    """(..., 3, 3) T[a, b] = sum_i |V_ai|^2 |U_bi|^2 (FPV 4.12): flavour a in frame V to b in U."""
     return torch.einsum("...ai,bi->...ab", V.square(), U.square())
 
 
 def _pad_matrix_like(m, ref):
     """(B, 3, 3) -> (B, 1, ..., 1, 3, 3), the per-control-point pad rule for a matrix."""
     return m.reshape(m.shape[0], *([1] * (ref.ndim - 1)), mx.N_FLAVOURS, mx.N_FLAVOURS)
-
-
-def _traceless(m):
-    """m - Tr[m]/3 * 1, per matrix. The identity commutes with H_eff, so only this part acts."""
-    tr = m.diagonal(dim1=-2, dim2=-1).sum(-1)
-    eye = torch.eye(mx.N_FLAVOURS, dtype=m.dtype, device=m.device)
-    return m - (tr / mx.N_FLAVOURS)[..., None, None] * eye
 
 
 @torch.compile
@@ -69,8 +58,7 @@ def _frame_at(y64, R, head, z, s, sigma_coef, b):
     else:
         head_y, z_y, s_y, ja, jb = mx.matter_arrowhead(head, z, s, b, ss)
         mu, W = arrowhead_eigh(head_y - sigma, z_y, s_y)
-        # W <- J W for the mu-tau rotation J with columns (ja, jb): three row updates, since
-        # J's first row and column are the identity's
+        # W <- J W for the mu-tau rotation J, whose first row and column are the identity's
         W = torch.stack(
             [
                 W[..., 0, :],
@@ -85,67 +73,48 @@ def _frame_at(y64, R, head, z, s, sigma_coef, b):
 
 
 class MatterFrame:
-    """V(x, y) = the sorted eigenframe of H_eff(x, y), solved in float64 because eigenvector error
-    is eps_mach ||H|| / gap and the spectrum spans many orders of magnitude around decoupling.
-
-    Nothing here divides by the Hubble rate, so no single row of a batched quantity is read and
-    conditional marches work per control point.
-    """
+    """V(x, y), the sorted eigenframe of H_eff, in float64: eigenvector error is eps ||H|| / gap."""
 
     def __init__(self, electron, couplings: mx.Couplings, rho_nu_fn=None, rho_nu_floor=0.0):
         self.electron = electron
         self.couplings = couplings
-        # None drops the nu self-potential (FPV's choice); a callable returning the (B, 3, 3) matrix
-        # switches it on. Only `refresh_rho_nu` calls it, so the frame never triggers its integral.
-        self.rho_nu_fn = rho_nu_fn
-        # relative size below which the traceless part is treated as zero: at x_0 it is fit noise on
-        # degenerate occupations, yet still enough, times 2 y^2, to set the mu-tau frame
+        self.rho_nu_fn = rho_nu_fn  # (B, 3, 3) self-potential source; None drops it (FPV's choice)
+        # below this share of the trace, rho_nu is fit noise that would still set the mu-tau frame
         self.rho_nu_floor = float(rho_nu_floor)
         self._rho_nu = None  # cached traceless self-potential; None means identically zero
         self.rho_nu_split = 0.0  # ||traceless rho_nu||_F / Tr rho_nu
-        self._vac = None
-        self._vac_key = None
+        self._vac = None  # ((a, device), (vac, *arrowhead_reduction(vac)))
 
     @torch.no_grad()
     def refresh_rho_nu(self):
-        """Recompute the cached self-potential from the current neutrino state.
-
-        The frame depends on rho_nu, which depends on the frame; evaluating `rho_nu_fn` against the
-        previous cached value closes the loop, and the map is a contraction, so once per Picard
-        iterate is implicit at convergence."""
+        """Recache rho_nu from the state; once per Picard iterate closes the rho_nu <-> V loop."""
         if self.rho_nu_fn is None:
             return
         m = self.rho_nu_fn().double()
-        tl = _traceless(m)
-        tr = m.diagonal(dim1=-2, dim2=-1).sum(-1).abs().amax().clamp(min=self.electron.tiny)
-        self.rho_nu_split = float(tl.norm(dim=(-2, -1)).amax() / tr)
-        self._rho_nu = None if self.rho_nu_split < self.rho_nu_floor else tl
+        tr = m.diagonal(dim1=-2, dim2=-1).sum(-1)
+        # the identity commutes with H_eff, so only the traceless part acts
+        eye = torch.eye(mx.N_FLAVOURS, dtype=m.dtype, device=m.device)
+        traceless = m - (tr / mx.N_FLAVOURS)[..., None, None] * eye
+        size = tr.abs().amax().clamp(min=self.electron.tiny)
+        self.rho_nu_split = float(traceless.norm(dim=(-2, -1)).amax() / size)
+        self._rho_nu = None if self.rho_nu_split < self.rho_nu_floor else traceless
 
     def _vacuum(self, a, device):
-        key = (a, device)
-        if self._vac_key != key:
+        if self._vac is None or self._vac[0] != (a, device):
             vac = self.couplings.vacuum(a, dtype=torch.float64, device=device)
-            self._vac = (vac, *mx.arrowhead_reduction(vac))
-            self._vac_key = key
-        return self._vac
+            self._vac = ((a, device), (vac, *mx.arrowhead_reduction(vac)))
+        return self._vac[1]
 
     def h_eff(self, y: torch.Tensor):
-        """(..., 3, 3) H_eff(y) in float64, symmetrised: the vacuum matrix is only symmetric to
-        roundoff, and the eigen-decomposition's smoothness rests on h_ab == h_ba."""
+        """(..., 3, 3) H_eff(y) in float64, symmetrised: the eigh oracle for `frame`."""
         e = self.electron
         a = scale_factor(e)
         y64 = y.double()
-        rho_ep = e.ideal_rho_plus_P.double()
-        rho_nu = (
-            torch.zeros(mx.N_FLAVOURS, mx.N_FLAVOURS, dtype=torch.float64, device=y.device)
-            if self._rho_nu is None
-            else _pad_matrix_like(self._rho_nu, y64)
-        )
         H = mx.h_eff(
             y64,
             self._vacuum(a, y.device)[0],
-            pad_like(rho_ep, y64),
-            rho_nu,
+            pad_like(e.ideal_rho_plus_P.double(), y64),
+            0.0 if self._rho_nu is None else _pad_matrix_like(self._rho_nu, y64),
             self.couplings.c_w(a),
             self.couplings.c_z(a),
             y_min=e.tiny,
@@ -153,13 +122,7 @@ class MatterFrame:
         return 0.5 * (H + H.mH)
 
     def frame(self, y: torch.Tensor):
-        """(lam (..., 3), V (..., 3, 3)) at `y`, eigenvalues ascending, cast back to y's dtype. The
-        column-sign ambiguity is irrelevant: only V e_i e_i^H V^H and |V_ai|^2 appear.
-
-        H_eff is never built here: `mx.arrowhead_reduction` turns the whole family into a single
-        arrowhead that `arrowhead_eigh` diagonalises elementwise, and with the self-potential on
-        `mx.matter_arrowhead` restores that shape with one per-y mu-tau rotation.
-        """
+        """(lam (..., 3), V (..., 3, 3)) at y, ascending, in y's dtype; column signs are free."""
         e = self.electron
         a = scale_factor(e)
         _, R, head, z, s = self._vacuum(a, y.device)
@@ -167,33 +130,25 @@ class MatterFrame:
         sigma_coef = self.couplings.c_w(a) * pad_like(e.ideal_rho_plus_P.double(), y64)
         b = None
         if self._rho_nu is not None:
-            # R acts on the mu-tau plane alone, so it leaves Pi_e and hence `sigma`, which still
-            # just shifts the head; only rho_nu has to be carried into the arrowhead's frame
+            # R leaves Pi_e alone, so only rho_nu is carried into the arrowhead's frame
             rot = torch.einsum("ji,...jk,kl->...il", R, _pad_matrix_like(self._rho_nu, y64), R)
             b = self.couplings.c_z(a) * rot
         lam, V = _frame_at(y64, R, head, z, s, sigma_coef, b)
         return lam.to(y.dtype), V.to(y.dtype)
 
     def vacuum_frame(self, dtype, device):
-        """(3, 3) the vacuum eigenframe, columns ascending: where adiabatic eigenstate i ends up.
-
-        The PMNS matrix with its columns in eigenvalue order -- the identity for NO, the
-        permutation (3, 1, 2) for IO. `a` cancels: it rescales but never reorders."""
+        """(3, 3) the PMNS matrix with columns in eigenvalue order: where eigenstate i ends up."""
         _, U = torch.linalg.eigh(self.couplings.vacuum(1.0, dtype=torch.float64, device=device))
         return U.to(dtype)
 
     def transfer(self, y: torch.Tensor):
-        """(..., 3, 3) the transfer function at `y` (see `transfer_matrix`). Read-out only."""
+        """(..., 3, 3) the transfer matrix at y, a read-out."""
         _, V = self.frame(y)
         return transfer_matrix(V, self.vacuum_frame(y.dtype, y.device))
 
 
 class ATAOState:
-    """The three eigen-occupations plus the frame -- the full density matrix at any momentum.
-
-    F = V diag(f) V^H is not flavour-diagonal: it carries the coherence of a mixed state, and what
-    ATAO drops is only the rapidly oscillating part, which averages to nothing.
-    """
+    """The marched eigen-occupations plus the frame: F = V diag(f) V^T at any momentum."""
 
     def __init__(self, particles, frame: MatterFrame):
         for p in particles:
@@ -202,31 +157,21 @@ class ATAOState:
         self.frame = frame
 
     def occupancies(self, y: torch.Tensor):
-        """(..., 3) the marched f_i at `y`, in eigenstate order."""
+        """(..., 3) the marched f_i at y, in eigenstate order."""
         return torch.stack([p.get_f(y) for p in self.particles], dim=-1)
 
     def frame_and_matrices(self, y: torch.Tensor):
-        """(V, R, I) at `y`: one frame solve, for the observed leg where the projection wants V."""
+        """(V, R) at y from one frame solve."""
         _, V = self.frame.frame(y)
-        f = self.occupancies(y)
-        R = _density(V, f)
-        # delta_CP = 0 makes V real, so Im[F] vanishes identically. None says so to the kernels,
-        # which then skip the Im half outright (see mx.tilde)
-        return V, R, None
+        return V, _density(V, self.occupancies(y))
 
     def matrices(self, y: torch.Tensor):
-        """(R, I) the flavour matrix at `y`: the kernels' entry point at every leg."""
-        _, real, imag = self.frame_and_matrices(y)
-        return real, imag
+        """(R, None): delta_CP = 0 makes F real, and None lets the kernels skip the Im half."""
+        return self.frame_and_matrices(y)[1], None
 
     @torch.no_grad()
     def energy_matrix(self, y: torch.Tensor, w: torch.Tensor):
-        """(B, 3, 3) rho_nu = 2 int d^3p/(2pi)^3 p F (B21 eq. 2.4), the nu self-potential's source.
-
-        `y` is a (B, Nq) quadrature grid and `w` the matching weights for int dy y^3 (.), up to any
-        constant: each eigenstate's exact energy density times its f y^3-weighted average projector.
-        That projector has unit trace, so the rule can only tilt the flavour composition, never the
-        size -- Tr rho_nu is exactly sum_i rho_i whatever it does in the tail."""
+        """(B, 3, 3) rho_nu (B21 eq. 2.4): each eigenstate's rho times its unit-trace projector."""
         _, V = self.frame.frame(y)  # (B, Nq, 3, 3)
         g = w[..., None] * self.occupancies(y)  # (B, Nq, 3), the y^3 f measure per eigenstate
         proj = torch.einsum("...qi,...qai,...qbi->...abi", g, V, V)
@@ -235,8 +180,7 @@ class ATAOState:
         return (proj * rho[..., None, None, :]).sum(dim=-1)
 
     def flavour_occupancies(self, y: torch.Tensor):
-        """(..., 3) F_aa = sum_i |V_ai|^2 f_i, the time-averaged flavour spectra. Read-outs only:
-        per-flavour spectra are basis-dependent once collisions die (FPV §4.4)."""
+        """(..., 3) F_aa = sum_i |V_ai|^2 f_i, a basis-dependent read-out (FPV 4.4)."""
         _, V = self.frame.frame(y)
         return (V.square() * self.occupancies(y).unsqueeze(-2)).sum(dim=-1)
 
@@ -265,44 +209,26 @@ class ATAOCollisionTerm(CollisionTerm):
         self.weak = weak
 
     def _comoving_couplings(self):
-        # comoving rule (see NeffCollisionTerm): GF^2 -> GF^2/a^4, me^2 -> a^2 me^2
-        a = scale_factor(self.particles[0])
-        return self.GF**2 / a**4, (a * self.me) ** 2
+        return comoving_couplings(self.particles[0], self.GF, self.me)
 
-    def kernels(self, p, ys):
-        """(Re[K_G], Im[K_G], Re[K_L], Im[K_L]) for this process, each (..., 3, 3)."""
-        raise NotImplementedError
-
-    def collision_contribution(
-        self, nsamples, y1, breakdown=True, for_training=True, with_kappa=False
-    ):
-        p, det = self.sample_phase_space(nsamples, y1=y1, for_training=for_training)
-        ys = self._leg_momenta(p)
-        re_g, im_g, re_l, im_l = self.kernels(p, ys)
-        # `sample_phase_space` pins the observed leg p1 to +z and broadcasts it over the inner draw,
-        # so its frame is Ns eigenproblems, not Ns*N, and broadcasts back against the kernels
-        V1, R1, I1 = self.state.frame_and_matrices(y1.clamp(min=self.f_eval_floor))
-        # the gain and loss anticommutators are this eigenstate's rates and their difference is the
-        # net term, so one evaluation serves both whether or not the breakdown is asked for
-        net, gain, loss, kappa = _rates(re_g, im_g, re_l, im_l, R1, I1, V1[..., self.species])
+    def collision_contribution(self, nsamples, y1):
+        p, det = self.sample_phase_space(nsamples, y1=y1)
+        re_g, im_g, re_l, im_l = self.kernels(p, self._leg_momenta(p))
+        # p1 is pinned to +z and broadcast over the inner draw, so its frame is Ns eigenproblems
+        V1, R1 = self.state.frame_and_matrices(y1.clamp(min=self.f_eval_floor))
+        # G is diagonal here, so kappa_i = Ghat_i + Lhat_i is affine in f_i like get_Lambda's rate
+        net, gain, loss, kappa = _rates(re_g, im_g, re_l, im_l, R1, V1[..., self.species])
         prefactor = self.multiplicity * det
-        self.results = {"integrand": prefactor * net}
-        if with_kappa:
-            # kappa_i = Ghat_i + Lhat_i, affine in f_i because G is diagonal in this basis -- which
-            # is exactly the structure get_Lambda's Patankar rate has
-            self.results["integrand_kappa"] = prefactor * kappa
-        if breakdown:
-            self.results["integrand_gain"] = prefactor * gain
-            self.results["integrand_loss"] = prefactor * loss
-        if for_training and self.madnis is not None:  # same contract as the base term
-            self.madnis.finish_stash(self.results["integrand"])
+        return {
+            "net": prefactor * net,
+            "gain": prefactor * gain,
+            "loss": prefactor * loss,
+            "kappa": prefactor * kappa,
+        }
 
 
 class ATAONuElectron(ATAOCollisionTerm):
-    """nu_alpha e^- -> nu_gamma e^-  PLUS  nu_alpha e^+ -> nu_gamma e^+ (5.1.1 + 5.1.2, S = 1).
-
-    Legs: p1 = nu (observed), p2 = e in, p3 = nu out, p4 = e out. The merge is exact (see
-    `w_nu_electron`), so this is one term with the summed W map."""
+    """nu e^-/e^+ -> nu e^-/e^+ (5.1.1 + 5.1.2 merged exactly, S = 1); legs nu, e, nu, e."""
 
     def kernels(self, p, ys):
         p1, p2, p3, _ = p.unbind(dim=-2)

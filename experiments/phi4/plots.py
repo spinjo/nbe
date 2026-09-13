@@ -3,13 +3,41 @@ the shared builders in experiments/, on their default feature set and labels."""
 
 import numpy as np
 
-from experiments.distribution_plots import F_LABELS, P_LABELS, plot_setpoints
-from experiments.plots import plot_common
-from experiments.xdependence_plots import plot_xdependence
+from experiments.plots import F_LABELS, P_LABELS, plot_common, plot_setpoints, plot_xdependence
+from experiments.telemetry_plots import Pages
+
+
+def _relic_pages(cfg):
+    """stepping.pdf's relic pages: phi4_1 records n_over_neq, phi4_n the per-species curves."""
+    # "all" moves number between species, so a per-species unit line would assert a law it lacks
+    unit = None if "processes" in cfg.model and cfg.model.processes == "all" else 1.0
+
+    def pages(file, plot_dict):
+        import matplotlib.pyplot as plt
+
+        refs = {"clock_label": plot_dict["clock_label"], "log_clock": plot_dict["log_clock"]}
+        pg = Pages(plot_dict["telemetry"], file, plt, refs)
+        pg.page(
+            "Outcome",
+            "number density relative to equilibrium (the freeze-out relic)",
+            pg.scalar("n_over_neq", ylabel=r"$n/n_{eq}$", scale="log", hlines=(1.0,)),
+        )
+        pg.page(
+            "Outcome",
+            "per-species number density relative to its initial value",
+            pg.species("n_over_n0_species", ylabel=r"$n/n_0$", hlines=(unit,)),
+        )
+        pg.page(
+            "Outcome",
+            "per-species number density relative to equilibrium (per-species relic)",
+            pg.species("n_over_neq_species", ylabel=r"$n/n_{eq}$", scale="log", hlines=(1.0,)),
+        )
+
+    return pages
 
 
 def train_plotter(cfg, plot_path, plot_dict):
-    plot_common(cfg, plot_path, plot_dict)
+    plot_common(cfg, plot_path, plot_dict, extra_pages=_relic_pages(cfg))
     if plot_dict.get("boundary"):
         # the data sibling of mixture.pdf; paper/equilibrium.py reads it
         np.savez_compressed(f"{plot_path}/mixture.npz", **plot_dict["boundary"])
@@ -23,7 +51,6 @@ def train_plotter(cfg, plot_path, plot_dict):
                 ("distribution", "f", F_LABELS, False),
                 ("density", "prob", P_LABELS, True),
             ],
-            multi=multi,
             phi_fit=True,
             mixture=not multi,
         )

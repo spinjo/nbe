@@ -12,7 +12,7 @@ from beans.natgrad import PerSampleJacobian
 from beans.particle import G_MEASURE_POWERS, EquilibriumParticle, LearnedParticle
 from tests.beans.natgrad.conftest import named_theta
 
-from ..conftest import GEN_KWARGS
+from ..conftest import GEN_KWARGS, equilibrium_at_mu
 
 MEASURES = ("eta", "number", "energy")
 
@@ -34,17 +34,10 @@ def _learned(mass, is_boson, g_measure="number", temperature=1.3, n_dist=8, seed
     return p
 
 
-def _equi(mass, is_boson, g_measure="number", temperature=1.3, chem_pot=0.0, seed=0, **kw):
+def _equi(mass, is_boson, g_measure="number", temperature=1.3, mu=0.0, seed=0, **kw):
     torch.manual_seed(seed)
-    p = EquilibriumParticle(
-        mass=mass,
-        is_boson=is_boson,
-        temperature=temperature,
-        dofs=2,
-        chem_pot=chem_pot,
-        g_measure=g_measure,
-        **kw,
-    )
+    kw.update(mass=mass, is_boson=is_boson, temperature=temperature, dofs=2, g_measure=g_measure)
+    p = equilibrium_at_mu(mu, **kw) if mu else EquilibriumParticle(**kw)
     p.set_logx(0.0)
     p.prepare(torch.zeros(1, 0))
     return p
@@ -254,7 +247,7 @@ def test_learned_sample_outer_zero_variance(mass, is_boson, measure):
 @pytest.mark.parametrize("mass,is_boson,mu", [(3.0, True, 0.0), (2.0, False, 0.5)])
 def test_equilibrium_sample_outer_zero_variance(mass, is_boson, mu):
     """The same zero-variance identity on an equilibrium particle, at either statistic."""
-    p = _equi(mass, is_boson, chem_pot=mu)
+    p = _equi(mass, is_boson, mu=mu)
     r = _g_over_qprime(p, 5_000)
     assert float(r.std() / r.mean()) < 1e-9
 
@@ -312,7 +305,7 @@ def _energy_moment_ratio(p, sampler, N):
 def test_equilibrium_massive_sampler_law(mass, mu, is_boson, measure):
     """Real draws from sample and sample_outer reproduce the analytic energy moment, whose sem can
     round to zero because sample_outer is matched to it."""
-    p = _equi(mass, is_boson, chem_pot=mu, g_measure=measure, seed=1)
+    p = _equi(mass, is_boson, mu=mu, g_measure=measure, seed=1)
     re, se = _energy_moment_ratio(p, p.sample, 40_000)
     assert abs(re - 1) < 6 * se + 1e-9, f"sample() energy moment {re:.5f} +- {se:.5f}"
     reo, seo = _energy_moment_ratio(p, p.sample_outer, 40_000)
@@ -325,7 +318,7 @@ def test_equilibrium_massive_sampler_law(mass, mu, is_boson, measure):
 @pytest.mark.parametrize("mass,mu,T", [(0.13, 0.0, 1.3), (1.3, 0.0, 1.3), (0.13, -0.5, 1.3)])
 def test_equilibrium_kmix_accepted_marginal_matches_eta(mass, mu, T):
     """softmax(mix_logits[0])_k times the acceptance I_k/M_k is proportional to eta_k."""
-    p = _equi(mass, True, chem_pot=mu, temperature=T)
+    p = _equi(mass, True, mu=mu, temperature=T)
     k = p.k.reshape(-1)[:20]
     a = k * mass / T
     K1 = torch.special.modified_bessel_k1(a)
@@ -341,7 +334,7 @@ def test_equilibrium_kmix_accepted_marginal_matches_eta(mass, mu, T):
 def test_equilibrium_number_kmix_accepted_marginal_matches_number_density(mass, mu, T):
     """The accepted mixture marginal is proportional to the number target's k-th series term, with
     the acceptance recomputed by direct quadrature."""
-    p = _equi(mass, True, chem_pot=mu, temperature=T)
+    p = _equi(mass, True, mu=mu, temperature=T)
     k = p.k.reshape(-1)[:8]
     mT = mass / T
     a = k * mT
@@ -373,7 +366,7 @@ def test_equilibrium_number_kmix_accepted_marginal_matches_number_density(mass, 
 @pytest.mark.parametrize("mu", [0.0, -0.5])
 def test_equilibrium_massless_boson_kweights_unchanged(mu):
     """At zero mass the tilted k-weights reduce to the plain eta weight."""
-    p = _equi(0.0, True, chem_pot=mu)
+    p = _equi(0.0, True, mu=mu)
     k = p.k.reshape(-1)
     expected = (
         k * (mu / p.temperature) - 2 * k.log()
@@ -393,7 +386,7 @@ def test_equilibrium_massless_boson_kweights_unchanged(mu):
 def test_energy_tilt_envelope_at_power1_matches_the_closed_form():
     """The shared _energy_tilt_terms must reproduce the p=1 envelope normalizer m + (T/k)*(2 -
     sigma/2) exactly."""
-    p = _equi(0.5, True, chem_pot=0.0, g_measure="number")
+    p = _equi(0.5, True, g_measure="number")
     full_mass = p.mass.unsqueeze(-1)
     temperature = p.get_temperature().unsqueeze(-1)
     arg = p.k * full_mass / temperature
@@ -406,7 +399,7 @@ def test_energy_tilt_envelope_at_power1_matches_the_closed_form():
 
 def test_energy_tilt_envelope_power0_is_untilted_split():
     """At p=0 the envelope terms are the untilted Gamma(2)/Gamma(3/2) split by sigma."""
-    p = _equi(0.5, True, chem_pot=0.0, g_measure="eta")
+    p = _equi(0.5, True, g_measure="eta")
     full_mass = p.mass.unsqueeze(-1)
     temperature = p.get_temperature().unsqueeze(-1)
     arg = p.k * full_mass / temperature

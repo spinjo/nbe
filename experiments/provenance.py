@@ -1,4 +1,4 @@
-"""Run provenance: the git sha, the source-tree fingerprint and snapshot, every npz's run_meta."""
+"""Run provenance: git sha, source fingerprint and snapshot, every npz's run_meta and its writer."""
 
 import functools
 import hashlib
@@ -8,6 +8,7 @@ import subprocess
 import zipfile
 from pathlib import Path
 
+import numpy as np
 import torch
 
 REPO = Path(__file__).resolve().parent.parent  # this repo, not the launcher's cwd
@@ -87,3 +88,11 @@ def run_meta(cfg, source, *, device, wall_s):
         device=str(device),
         wall_s=round(wall_s, 1),
     )
+
+
+def save_npz(out_dir, name, arrays):
+    """np.savez the record as out_dir/name.npz, out_dir created if missing; returns the path."""
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, f"{name}.npz")
+    np.savez(path, **arrays)
+    return path

@@ -13,8 +13,7 @@
 # (HSCAN_PRECISION.md "Runtime: where the 5.5 h goes"; scan42_b vs `osc_L2`).
 #
 #   dlogx_max 0.025    NOT loosened: the head cap is the largest single effect measured anywhere,
-#                      0.025 -> 0.05 is +7.07 +- 1.94e-6 (R44/R66) and buys no wall. Equal to the
-#                      inherited dlogx_max_tail, so the ceiling is flat over the whole march
+#                      0.025 -> 0.05 is +7.07 +- 1.94e-6 (R44/R66) and buys no wall
 #   rtol 1.25e-5       `osc_L2`: 600 steps, 2.87 h A30, sigma 4.06e-6 per seed. The whole remaining
 #                      motion up to neff_converged's 1.56e-6 is +1.3 +- 1.1e-6 (A30, n = 12 vs 13)
 #   dlogx_min 0.005    must scale with rtol or the dip floor-locks; 33 % of converged steps sit on

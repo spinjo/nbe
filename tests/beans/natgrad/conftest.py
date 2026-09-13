@@ -11,8 +11,6 @@ from beans.particle import _DirectParams
 class ToyParticle(nn.Module):
     """p(y; theta) = exp(sum_k alpha_k exp(-k y)) with alpha = net(condition), no constants."""
 
-    solver_diag_shift = None  # the plain-attribute surface the optimizer reads
-
     def __init__(self, net):
         super().__init__()
         self.net = net
@@ -77,7 +75,7 @@ def make_mlp_case(condition_dim=2, Na=4, Ns=8, seed=0):
 
 
 def make_const_input_mlp_case(Na=4, Ns=8, seed=0):
-    """A ToyParticle over a force_mlp-style MLP: in_channels=0, bias-only first layer."""
+    """A ToyParticle over a constant-input MLP: in_channels=0, bias-only first layer."""
     torch.manual_seed(seed)
     net = MLP(in_channels=0, out_channels=Na, hidden_channels=8, hidden_layers=2, activation="tanh")
     return dict(
