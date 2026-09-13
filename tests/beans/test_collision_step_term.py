@@ -77,8 +77,8 @@ def test_step_term_is_grad_free():
     out = bath.get_collision_step_term(y1, 32, accumulate=2)
     for t in (out.step_term, out.std, out.c_over_h):
         assert not t.requires_grad and t.grad_fn is None
-    for proc in bath.process_list:  # results dict must not pin a graph either
-        assert not proc.results["integrand"].requires_grad
+    for proc in bath.process_list:
+        assert proc.results is None
 
 
 def test_x0_noop_at_equilibrium():

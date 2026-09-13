@@ -256,6 +256,7 @@ class AbstractParticle(Module):
             "identical samples, B==Ns, as the ODE stepper does)"
         )
 
+    @torch.compiler.set_stance("force_eager")
     def fit_quantity(self, condition: torch.Tensor, y: torch.Tensor):
         # batched, autograd-differentiable twin of the per-sample forward
         return torch.func.vmap(self)(condition, y, *self.natgrad_constants(condition))
@@ -384,6 +385,7 @@ class LearnedParticle(AbstractParticle):
     def _log_prob_bare(self, gen_params, y, mass_T):
         return self.generator.log_prob(gen_params, y.clamp(min=self.eps), mass_T)
 
+    @torch.compile
     def _f_bare_params(self, log_prob, y, mass_T, eta_bare):
         # eta_bare must already broadcast with y
         log_C_eta = self._log_C_eta(y.clamp(min=self.eps), self._energy(y, mass_T))
@@ -392,6 +394,7 @@ class LearnedParticle(AbstractParticle):
     def _f_bare(self, gen_params, mass_T, eta_bare, y):
         return self._f_bare_params(self._log_prob_bare(gen_params, y, mass_T), y, mass_T, eta_bare)
 
+    @torch.no_grad()
     def _fermion_norm(self, gen_params, mass_T, eta_bare, use_hermgauss):
         # int q = E_p_bare[1/(1+f_bare)]; fermion sampling/density normalization
         return self.generator.general_moment(

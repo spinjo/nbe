@@ -196,6 +196,7 @@ class ODEStepper:
         broadcast_(condition)  # multi-GPU: every rank must condition on the same control points
         return condition
 
+    @torch.compiler.set_stance("force_eager")
     def _g_minus(self, particle, condition, y, params_minus, consts_minus):
         # functional_call substitutes the frozen params without touching the live ones
         def f(r, yy):

@@ -16,7 +16,7 @@ import torch
 from beans.bath import CollisionTerm
 from beans.generator import pad_like
 from beans.kinematics import minkowski_inner
-from beans.linalg import arrowhead_eigh, matmul_small
+from beans.linalg import arrowhead_eigh
 from experiments.neff import mixing as mx
 
 
@@ -27,6 +27,19 @@ def scale_factor(electron):
 def project(m, v):
     """(...,) v^H m v. `.conj()` rather than a transpose, so a complex V (delta_CP != 0) works."""
     return torch.einsum("...ab,...a,...b->...", m, v.conj(), v)
+
+
+@torch.compile
+def _density(V, f):
+    """(..., 3, 3) V diag(f) V^H, without forming diag(f)."""
+    return ((V * f.unsqueeze(-2)).unsqueeze(-2) * V.conj().unsqueeze(-3)).sum(-1)
+
+
+@torch.compile(options={"coordinate_descent_tuning": True})
+def _rates(re_g, im_g, re_l, im_l, R1, I1, v1):
+    """(net, gain, loss, kappa) projected onto v1."""
+    gain, _, loss, _ = mx.collision_gain_loss(re_g, im_g, re_l, im_l, R1, I1)
+    return project(gain - loss, v1), project(gain, v1), project(loss, v1), project(re_g + re_l, v1)
 
 
 def transfer_matrix(V, U):
@@ -45,6 +58,30 @@ def _traceless(m):
     tr = m.diagonal(dim1=-2, dim2=-1).sum(-1)
     eye = torch.eye(mx.N_FLAVOURS, dtype=m.dtype, device=m.device)
     return m - (tr / mx.N_FLAVOURS)[..., None, None] * eye
+
+
+@torch.compile
+def _frame_at(y64, R, head, z, s, sigma_coef, b):
+    ss = 2.0 * y64.square()
+    sigma = sigma_coef * ss  # the charged-lepton term
+    if b is None:
+        mu, W = arrowhead_eigh(head - sigma, z, s)
+    else:
+        head_y, z_y, s_y, ja, jb = mx.matter_arrowhead(head, z, s, b, ss)
+        mu, W = arrowhead_eigh(head_y - sigma, z_y, s_y)
+        # W <- J W for the mu-tau rotation J with columns (ja, jb): three row updates, since
+        # J's first row and column are the identity's
+        W = torch.stack(
+            [
+                W[..., 0, :],
+                ja[..., 0:1] * W[..., 1, :] + jb[..., 0:1] * W[..., 2, :],
+                ja[..., 1:2] * W[..., 1, :] + jb[..., 1:2] * W[..., 2, :],
+            ],
+            dim=-2,
+        )
+    lam = mu / (2.0 * y64)[..., None]  # the arrowhead solves 2y*H_eff, whose order is H_eff's
+    # a fixed 3x3 against a batch: einsum keeps it one GEMM, `R @ W` would broadcast instead
+    return lam, torch.einsum("ij,...jk->...ik", R, W)
 
 
 class MatterFrame:
@@ -127,32 +164,15 @@ class MatterFrame:
         a = scale_factor(e)
         _, R, head, z, s = self._vacuum(a, y.device)
         y64 = y.double().clamp(min=e.tiny)
-        rho_ep = e.ideal_rho_plus_P.double()
-        ss = 2.0 * y64.square()
-        sigma = self.couplings.c_w(a) * ss * pad_like(rho_ep, y64)  # the charged-lepton term
-        if self._rho_nu is None:
-            mu, W = arrowhead_eigh(head - sigma, z, s)
-        else:
+        sigma_coef = self.couplings.c_w(a) * pad_like(e.ideal_rho_plus_P.double(), y64)
+        b = None
+        if self._rho_nu is not None:
             # R acts on the mu-tau plane alone, so it leaves Pi_e and hence `sigma`, which still
             # just shifts the head; only rho_nu has to be carried into the arrowhead's frame
             rot = torch.einsum("ji,...jk,kl->...il", R, _pad_matrix_like(self._rho_nu, y64), R)
-            head_y, z_y, s_y, ja, jb = mx.matter_arrowhead(
-                head, z, s, self.couplings.c_z(a) * rot, ss
-            )
-            mu, W = arrowhead_eigh(head_y - sigma, z_y, s_y)
-            # W <- J W for the mu-tau rotation J with columns (ja, jb): three row updates, since
-            # J's first row and column are the identity's
-            W = torch.stack(
-                [
-                    W[..., 0, :],
-                    ja[..., 0:1] * W[..., 1, :] + jb[..., 0:1] * W[..., 2, :],
-                    ja[..., 1:2] * W[..., 1, :] + jb[..., 1:2] * W[..., 2, :],
-                ],
-                dim=-2,
-            )
-        lam = mu / (2.0 * y64)[..., None]  # the arrowhead solves 2y*H_eff, whose order is H_eff's
-        # a fixed 3x3 against a batch: einsum keeps it one GEMM, `R @ W` would broadcast instead
-        return lam.to(y.dtype), torch.einsum("ij,...jk->...ik", R, W).to(y.dtype)
+            b = self.couplings.c_z(a) * rot
+        lam, V = _frame_at(y64, R, head, z, s, sigma_coef, b)
+        return lam.to(y.dtype), V.to(y.dtype)
 
     def vacuum_frame(self, dtype, device):
         """(3, 3) the vacuum eigenframe, columns ascending: where adiabatic eigenstate i ends up.
@@ -189,7 +209,7 @@ class ATAOState:
         """(V, R, I) at `y`: one frame solve, for the observed leg where the projection wants V."""
         _, V = self.frame.frame(y)
         f = self.occupancies(y)
-        R = matmul_small(V * f.unsqueeze(-2), V.mH)  # V diag(f) V^H, without forming diag(f)
+        R = _density(V, f)
         # delta_CP = 0 makes V real, so Im[F] vanishes identically. None says so to the kernels,
         # which then skip the Im half outright (see mx.tilde)
         return V, R, None
@@ -262,19 +282,18 @@ class ATAOCollisionTerm(CollisionTerm):
         # `sample_phase_space` pins the observed leg p1 to +z and broadcasts it over the inner draw,
         # so its frame is Ns eigenproblems, not Ns*N, and broadcasts back against the kernels
         V1, R1, I1 = self.state.frame_and_matrices(y1.clamp(min=self.f_eval_floor))
-        v1 = V1[..., self.species]
         # the gain and loss anticommutators are this eigenstate's rates and their difference is the
         # net term, so one evaluation serves both whether or not the breakdown is asked for
-        gain, _, loss, _ = mx.collision_gain_loss(re_g, im_g, re_l, im_l, R1, I1)
+        net, gain, loss, kappa = _rates(re_g, im_g, re_l, im_l, R1, I1, V1[..., self.species])
         prefactor = self.multiplicity * det
-        self.results = {"integrand": prefactor * project(gain - loss, v1)}
+        self.results = {"integrand": prefactor * net}
         if with_kappa:
             # kappa_i = Ghat_i + Lhat_i, affine in f_i because G is diagonal in this basis -- which
             # is exactly the structure get_Lambda's Patankar rate has
-            self.results["integrand_kappa"] = prefactor * project(re_g + re_l, v1)
+            self.results["integrand_kappa"] = prefactor * kappa
         if breakdown:
-            self.results["integrand_gain"] = prefactor * project(gain, v1)
-            self.results["integrand_loss"] = prefactor * project(loss, v1)
+            self.results["integrand_gain"] = prefactor * gain
+            self.results["integrand_loss"] = prefactor * loss
         if for_training and self.madnis is not None:  # same contract as the base term
             self.madnis.finish_stash(self.results["integrand"])
 

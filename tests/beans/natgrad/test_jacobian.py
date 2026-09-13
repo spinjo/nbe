@@ -35,7 +35,7 @@ def test_constant_wrapper_j_equals_j_alpha():
     case = make_const_case(Na=5, Ns=12)
     J = _build_op(case).J
     assert J.shape == (case["Ns"], case["Na"])  # Np == Na
-    torch.testing.assert_close(J, _j_alpha(case), rtol=0, atol=0)
+    torch.testing.assert_close(J, _j_alpha(case), rtol=1e-14, atol=1e-15)
 
 
 def test_evaluate_tracks_live_theta():
@@ -43,7 +43,7 @@ def test_evaluate_tracks_live_theta():
     case = make_const_case(Na=4, Ns=6)
     op = _build_op(case)
     v0, J0 = op.values.clone(), op.J.clone()
-    torch.testing.assert_close(op.evaluate(), v0, rtol=0, atol=0)
+    torch.testing.assert_close(op.evaluate(), v0, rtol=1e-14, atol=1e-15)
     with torch.no_grad():
         case["param"].add_(0.1 * torch.ones_like(case["param"]))
     assert not torch.allclose(op.evaluate(), v0)
@@ -51,7 +51,7 @@ def test_evaluate_tracks_live_theta():
     torch.testing.assert_close(op.J, J0, rtol=0, atol=0)
     fresh = _build_op(case)  # a fresh op aliases the live param, so it picks the mutation up
     assert not torch.allclose(fresh.J, J0)
-    torch.testing.assert_close(fresh.J, _j_alpha(case), rtol=0, atol=0)
+    torch.testing.assert_close(fresh.J, _j_alpha(case), rtol=1e-14, atol=1e-15)
 
 
 @pytest.mark.parametrize("make_case", [make_mlp_case, make_const_input_mlp_case])

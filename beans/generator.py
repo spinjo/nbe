@@ -6,13 +6,26 @@ import torch.nn.functional as F
 
 from .quadrature import get_nodes_weights, resolve_use_hermgauss
 
+torch._dynamo.config.recompile_limit = 32
+
 
 def standard_gamma(conc: torch.Tensor):
     return torch._standard_gamma(conc)
 
 
+def gamma_log_norm(conc: torch.Tensor, rate: torch.Tensor):
+    return conc * rate.log() - torch.lgamma(conc)
+
+
 def gamma_log_prob(z: torch.Tensor, conc: torch.Tensor, rate: torch.Tensor):
-    return conc * rate.log() - torch.lgamma(conc) + (conc - 1) * z.log() - rate * z
+    return gamma_log_norm(conc, rate) + (conc - 1) * z.log() - rate * z
+
+
+@torch.compile(options={"triton.persistent_reductions": False, "coordinate_descent_tuning": True})
+def _mixture_log_prob(z, log_norm, conc, rate, z_min: float, log_tiny: float):
+    z = z.clamp(min=z_min).unsqueeze(-1)
+    comp = log_norm + (conc - 1) * z.log() - rate * z  # <= ~MAX_RAW, so no max-shift
+    return comp.exp().sum(dim=-1).log().clamp(min=log_tiny)
 
 
 def pad_like(t, ref):
@@ -89,6 +102,7 @@ class GammaMixture:
         # the one source of the clamped logits, so weights and log_norm agree on where it bites
         return self._channels(params)[..., 0].clamp(max=self.MAX_RAW)
 
+    @torch.compile
     def _unpack_params(self, params: torch.Tensor):
         log_weights = F.log_softmax(self._raw_logits(params), dim=-1)
         channels = self._channels(params)
@@ -114,7 +128,9 @@ class GammaMixture:
         return log_weights + gamma_log_prob(z.clamp(min=self.z_min).unsqueeze(-1), conc, rate)
 
     def log_prob(self, params: torch.Tensor, z: torch.Tensor):
-        return torch.logsumexp(self._log_prob_comp(params, z), dim=-1).clamp(min=self._log_tiny)
+        log_weights, conc, rate = align_row_params(*self._unpack_params(params), z)
+        log_norm = log_weights + gamma_log_norm(conc, rate)
+        return _mixture_log_prob(z, log_norm, conc, rate, self.z_min, self._log_tiny)
 
     def log_prob_components(self, params: torch.Tensor, z: torch.Tensor):
         """Additive terms of log_prob: (..., n_dist), logsumexp over the last axis == log_prob."""
@@ -193,6 +209,7 @@ class RelativeKineticEnergyGenerator:
     def _y_from_kin_T(self, kin_T: torch.Tensor, mass_T: torch.Tensor):
         return (kin_T * (kin_T + 2 * mass_T)).sqrt() * self.temperature
 
+    @torch.compile
     def _kin_from_y(self, y: torch.Tensor, mass_T: torch.Tensor):
         # kin_T plus the log-jacobian of the y-space density, including the y_T = y/T rescale
         y_T = y.clamp(min=self.mixture.z_min) / self.temperature

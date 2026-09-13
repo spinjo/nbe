@@ -83,20 +83,21 @@ def arrowhead_eigh(a, z, s):
     z1d2, z2d1 = z1[..., None] * d2, z2[..., None] * d1
     z1z2 = (z1 * z2)[..., None].expand_as(d1)
     amu = a[..., None] - mu
-    adjugate_columns = torch.stack(
-        [
-            torch.stack([d1 * d2, z1d2, z2d1], dim=-1),
-            torch.stack([z1d2, -(amu * d2 + (z2 * z2)[..., None]), z1z2], dim=-1),
-            torch.stack([z2d1, z1z2, -(amu * d1 + (z1 * z1)[..., None])], dim=-1),
-        ],
-        dim=-2,
+    columns = (
+        torch.stack([d1 * d2, z1d2, z2d1], dim=-1),
+        torch.stack([z1d2, -(amu * d2 + (z2 * z2)[..., None]), z1z2], dim=-1),
+        torch.stack([z2d1, z1z2, -(amu * d1 + (z1 * z1)[..., None])], dim=-1),
     )
-    norms = adjugate_columns.square().sum(-1)
-    k = torch.where(norms[..., 0] > 0, 0, 1 + norms[..., 1:].argmax(dim=-1)).unsqueeze(-1)
-    v = adjugate_columns.gather(-2, k[..., None].expand(*k.shape, 3)).squeeze(-2)
-    pivot = v.gather(-1, k)
-    v = torch.where(pivot < 0, -v, v)
-    return mu, (v / norms.gather(-1, k).sqrt()).transpose(-1, -2)
+    n0, n1, n2 = (c.square().sum(-1, keepdim=True) for c in columns)
+    first = n0 > 0
+    last = ~first & (n2 > n1)
+
+    def pick(x0, x1, x2):
+        return torch.where(first, x0, torch.where(last, x2, x1))
+
+    v = pick(*columns)
+    v = torch.where(pick(v[..., :1], v[..., 1:2], v[..., 2:]) < 0, -v, v)
+    return mu, (v / pick(n0, n1, n2).sqrt()).transpose(-1, -2)
 
 
 def matmul_small(A, B):

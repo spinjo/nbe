@@ -67,12 +67,12 @@ def _own_madspace(outputs, device):
     with no ordering against copies torch has merely ENQUEUED. Taking `outputs` as an argument is
     what holds them across the drain, so the caller cannot get the order wrong; it may drop them
     once this returns. The clone is unconditional: on CPU the next madspace call still recycles the
-    pool out from under the view. phasespace.row_chunks carries the same rule for the chunked sites.
+    pool out from under the view.
     """
     owned = [t.clone() for t in outputs]
     if device.type == "cuda":
-        # a current-stream sync would cover the clones on their own; device-wide is the
-        # conservative match to phasespace.MAX_ROWS, and free at the rate this helper is called
+        # a current-stream sync would cover the clones on their own; device-wide is conservative,
+        # and free at the rate this helper is called
         torch.cuda.synchronize(device)
     return owned
 

@@ -61,6 +61,7 @@ def restframe_boost(p):
     return trafo
 
 
+@torch.compile
 def trafo_to_z_axis(p1, p2):
     """Construct the transformation to the rest frame of p1 + p2 that rotates p1 onto +z."""
     tiny = _tiny(p1)

@@ -202,6 +202,7 @@ class Bath:
                 )
                 if with_kappa:
                     kappa_chunk = kappa_chunk + scale(proc.results["integrand_kappa"]).mean(dim=-1)
+                proc.results = None
             kappa_chunks.append(kappa_chunk)
         per_process = [[self._reduce_mc_stats(*s) for s in per_proc] for per_proc in stats]
         if len(procs) == 1:  # bit-exact: hand back its own reduction, untouched

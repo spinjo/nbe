@@ -284,6 +284,7 @@ def _trace_map(Y):
     return Y + tr * eye
 
 
+@torch.compile
 def kernels_nu_electron(R3, I3, f2, f4, w):
     """Merged nu_alpha e^pm elastic (5.1.1 + 5.1.2), eqs. 124/125 with the eq. 123+130 W map."""
     R3t, I3t = tilde(R3, I3)
@@ -292,6 +293,7 @@ def kernels_nu_electron(R3, I3, f2, f4, w):
     return gain * R3, _scaled(gain, I3), loss * R3t, _scaled(loss, I3t)
 
 
+@torch.compile
 def kernels_nu_annihilation(R2, I2, f3, f4, w):
     """nu nubar -> e^- e^+ (5.1.3), eqs. 139/140; the leg-2 transpose is folded via R^T = R,
     I^T = -I, so the printed Itilde entries appear with an explicit minus."""
@@ -327,6 +329,7 @@ def _self_kernel(R2s, I2s, R3s, I3s, R4s, I4s, pref):
     return re, im
 
 
+@torch.compile
 def kernels_nu_self(R2, I2, R3, I3, R4, I4, pref):
     """nu nu -> nu nu (5.1.4), pref = 8 G_F^2 s^2; symmetry factor S = 1/2 lives in multiplicity."""
     return _nu_nu_kernels(_self_kernel, R2, I2, R3, I3, R4, I4, pref)
@@ -348,6 +351,7 @@ def _pair_kernel(R2s, I2s, R3s, I3s, R4s, I4s, pref):
     return re, im
 
 
+@torch.compile
 def kernels_nu_pair(R2, I2, R3, I3, R4, I4, pref):
     """nu nubar -> nu nubar (5.1.5), pref = 8 G_F^2 u^2; symmetry factor S = 1."""
     return _nu_nu_kernels(_pair_kernel, R2, I2, R3, I3, R4, I4, pref)

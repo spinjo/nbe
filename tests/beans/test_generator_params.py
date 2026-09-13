@@ -50,7 +50,7 @@ def test_log_prob_batched_matches_per_sample_vmap():
     assert lp_batched.shape == (Ns,)
 
     lp_vmap = torch.func.vmap(gm.log_prob)(params_ps, y)
-    torch.testing.assert_close(lp_vmap, lp_batched, rtol=0, atol=0)
+    torch.testing.assert_close(lp_vmap, lp_batched, rtol=1e-14, atol=0)
 
     for s in (0, Ns // 2, Ns - 1):
         scalar = gm.log_prob(params_ps[s], y[s])
