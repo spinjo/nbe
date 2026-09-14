@@ -133,6 +133,10 @@ class NeffCollisionTerm(CollisionTerm):
         # the bath puts the electron first (NeffBathBase.electron)
         return atao.comoving_couplings(self.particles[0], self.GF, self.me)
 
+    def _electron_couplings(self, p1):
+        # (GF^2, me^2) with the electron's thermal mass shift, per row of the (..., 4) leg p1
+        return atao.electron_couplings(self.particles[0], self.GF, self.me, p1[..., 0])
+
 
 class NeutrinoElectronScattering(NeffCollisionTerm):
     """nu_alpha e^-/e^+ -> nu_alpha e^-/e^+ (PDF B.9); legs p1=nu_in, p2=e_in, p3=nu_out, p4=e_out.
@@ -146,7 +150,7 @@ class NeutrinoElectronScattering(NeffCollisionTerm):
 
     def get_amplitude(self, p):
         p1, p2, p3, _ = p.unbind(dim=-2)
-        gf2, me2 = self._comoving_couplings()
+        gf2, me2 = self._electron_couplings(p1)
         s = me2 + 2.0 * minkowski_inner(p1, p2)  # (p1+p2)^2, p1 massless, p2^2 = me2
         t = -2.0 * minkowski_inner(p1, p3)  # (p1-p3)^2, both neutrinos massless
         u = 2.0 * me2 - s - t  # on-shell s+t+u = 2 me^2
@@ -164,7 +168,7 @@ class NeutrinoElectronAnnihilation(NeffCollisionTerm):
 
     def get_amplitude(self, p):
         p1, p2, p3, _ = p.unbind(dim=-2)
-        gf2, me2 = self._comoving_couplings()
+        gf2, me2 = self._electron_couplings(p1)
         s = 2.0 * minkowski_inner(p1, p2)  # (p1+p2)^2, massless neutrino pair
         t = me2 - 2.0 * minkowski_inner(p1, p3)  # (p1-p3)^2, p1 massless, p3^2 = me2
         u = 2.0 * me2 - s - t  # on-shell s+t+u = 2 me^2

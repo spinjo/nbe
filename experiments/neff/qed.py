@@ -36,16 +36,9 @@ def make_qed_nodes(num_2d: int):
     return z01, uz, t, tw
 
 
-def qed_moments(w, zeta, zeta_w, z01, uz, t, tw):
-    """The five dimensionless electron moments at w = mass/T, with D_(n) = (-T d/dE)^n f_e the ml-81
-    derivative hierarchy and L_e the 2D log-kernel integral: tau = 2 eta_e/T^2,
-    d1 = Delta_(1)[n_e]/T^3, d2 = Delta_(2)[rho_e]/T^4, L0 = L_e/T^2, L1 = Delta_(1)[L_e]/T^3.
-
-    `zeta`/`zeta_w` is a 1D rule in zeta = (E-m)/T. There is no branch and no division by w, so this
-    is vmap+grad safe down to w -> 0, and `w` broadcasts to any batch shape."""
+def electron_1d_moments(w, zeta, zeta_w):
+    """(tau, d1, d2) of `qed_moments`, without the 2D log field."""
     w1 = w.unsqueeze(-1)  # against the 1D node axis
-    w2 = w1.unsqueeze(-1)  # against the 2D field
-
     # splitting f = e^{-zeta} e^{-w} sigma peels one e^{-zeta} quadrature weight off each D_(n)
     e_zeta = zeta + w1  # E/T
     p_zeta = (zeta * (zeta + 2 * w1)).sqrt()  # p/T
@@ -55,6 +48,27 @@ def qed_moments(w, zeta, zeta_w, z01, uz, t, tw):
     tau = base.sum(-1) * pref
     d1 = (base * e_zeta * sigma).sum(-1) * pref
     d2 = (base * e_zeta**2 * sigma * (2 * sigma - 1)).sum(-1) * pref
+    return tau, d1, d2
+
+
+def thermal_mass2(T, mass, zeta, zeta_w):
+    """The e+- one-loop thermal mass shift dm^2 = e^2 T^2 (1/6 + tau/2), photon + e+- loop, momentum-
+    independent part (Bennett 2012.02726 type (a); FortEPiaNO dme2_nolog). Degree-2 homogeneous in
+    (T, mass); e^2 T^2/4 at mass -> 0."""
+    tau = electron_1d_moments(mass / T, zeta, zeta_w)[0]
+    return E_SQ * T**2 * (1 / 6 + tau / 2)
+
+
+def qed_moments(w, zeta, zeta_w, z01, uz, t, tw):
+    """The five dimensionless electron moments at w = mass/T, with D_(n) = (-T d/dE)^n f_e the ml-81
+    derivative hierarchy and L_e the 2D log-kernel integral: tau = 2 eta_e/T^2,
+    d1 = Delta_(1)[n_e]/T^3, d2 = Delta_(2)[rho_e]/T^4, L0 = L_e/T^2, L1 = Delta_(1)[L_e]/T^3.
+
+    `zeta`/`zeta_w` is a 1D rule in zeta = (E-m)/T. There is no branch and no division by w, so this
+    is vmap+grad safe down to w -> 0, and `w` broadcasts to any batch shape."""
+    w1 = w.unsqueeze(-1)  # against the 1D node axis
+    w2 = w1.unsqueeze(-1)  # against the 2D field
+    tau, d1, d2 = electron_1d_moments(w, zeta, zeta_w)
 
     # the 2D moments live on the halved z~ <= z triangle (hence the 2x); the substitution z~ = z t
     # leaves the kernel's log a function of t alone, already folded into `tw`, so one (N_o x N_i)

@@ -76,6 +76,12 @@ model:
                             # with the e+-; false keeps them constant, as EJLS do
   qed_num_quad_2d: 32       # nodes per axis for the 2D log-kernel L_e integrals -- the cost driver,
                             # an N x N field per (T, m) eval
+  thermal_mass: true        # B21 type (a): the nu-e rates and the matter term see the e+- at
+                            # m_kin^2 = m_e^2 + e^2 T^2 (1/6 + tau/2) (FortEPiaNO dme2_nolog),
+                            # the EoS stays at m_e. ON in the whole family since 2026-09-14,
+                            # EST -5e-5..-8e-5 on N_eff, not yet measured (NEFF_THERMAL_MASS.md).
+                            # false only for the NLO configs (NEFF_NLO.md). Inert with
+                            # processes: self
  me: 0.51099895             # electron mass (also mass0, the x-clock reference scale)
  GF: 1.1663787e-11          # Fermi constant
  gV: -0.040                 # electron's effective low-energy NC couplings: gL=(gV+gA)/2=-0.273,

@@ -65,6 +65,7 @@ class NeffNoMixingExperiment(MarchingExperiment):
             e.qed_order = m.background.qed_order
             e.qed_num_quad_2d = m.background.qed_num_quad_2d
             e.qed_damp_constants = m.background.qed_damp_constants
+            e.thermal_mass = m.background.thermal_mass
 
     def init_physics_post(self):
         m = self.cfg.model

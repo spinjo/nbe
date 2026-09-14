@@ -4,7 +4,8 @@
 # Expected N_eff = 3.043455 (= Bennett 2012.02726's no-osc 3.04341 at the archived qed_order=3,
 # plus the +4.5e-5 of the O(e^4)+O(e^5) terms this file inherits -- set
 # model.background.qed_order=3 to reproduce an archived number), or 3.0341 +- 2e-4 at qed_order=0
-# for the no-QED column.
+# for the no-QED column. B21's 3.04341 carries their type-(a) thermal electron mass, which beans has
+# too since 2026-09-14 (model.background.thermal_mass); set it false to match an older run.
 #   venv/bin/python run.py --config-name=neff_nomix
 #
 # THIS FILE IS THE PHYSICS LEG, on the debug stepping below. Compose a rung for a number:

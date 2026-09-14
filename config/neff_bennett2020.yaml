@@ -8,10 +8,12 @@
 # delta_CP = 0 and U = R23 R13 R12, the ideal-gas (rho_e + P_e)/m_W^2 matter term, and the
 # N_eff definition (eq. 2.1).
 #
+# B21's type-(a) thermal electron mass (§3.1.2; FortEPiaNO dme2_nolog) comes from neff.yaml's
+# thermal_mass: true since 2026-09-14. The 3.0439279 above was read WITHOUT it, 5.2e-5 below B21;
+# the term is EST -5e-5 (B21) .. -8e-5 (B19), so it is expected to WIDEN that gap to ~-1e-4, not
+# to close it (NEFF_THERMAL_MASS.md A7).
+#
 # B21 content beans cannot express, stated rather than emulated:
-#   type-(a) thermal electron mass, m_e^2 -> m_e^2 + dm_e^2(T) in the nu-e rates and the matter
-#     potential (B21 §3.1.2; FortEPiaNO dme2_nolog). In every B21 number, never measured alone;
-#     B19 estimate -5e-5, B21 Table 5 <~ 1e-4
 #   muons in the plasma and in the matter potential (B21 fn. 4; off by default in FortEPiaNO v1.4.0)
 #   nu self-potential scale: FortEPiaNO uses m_W^2/cos^2 th_W(m_Z) = (91.672 GeV)^2 where mixing.py
 #     uses m_Z^2 = (91.1876 GeV)^2, so beans' c_z is 1.07 % larger (eq. 2.4 prints m_W^2 cos^2 th_W

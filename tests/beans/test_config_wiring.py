@@ -260,6 +260,7 @@ def test_electron_particle_solver_diag_shift_reaches_the_em_particle(shift):
         e.photon_dofs = m.photon.dofs
         e.qed_order = m.background.qed_order
         e.qed_num_quad_2d = m.background.qed_num_quad_2d
+        e.thermal_mass = m.background.thermal_mass
     em = instantiate(e, _convert_="all")
     assert em.solver_diag_shift == want
     # one parameter, so this knob can only rescale the step by 1/(1+ds)
@@ -282,6 +283,8 @@ def test_qed_order_is_pinned_where_the_budget_says():
         ("neff_uncoupled", 0),
     ):
         assert _compose(name).model.background.qed_order == order, name
+        # B21 type (a) in every leg, the pinned-order ones included (NEFF_THERMAL_MASS.md)
+        assert _compose(name).model.background.thermal_mass is True, name
     assert _compose("neff_precision").model.background.qed_damp_constants is True
 
 

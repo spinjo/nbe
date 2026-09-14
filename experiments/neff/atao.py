@@ -21,6 +21,15 @@ def comoving_couplings(electron, GF, me):
     return GF**2 / a**4, (a * me) ** 2
 
 
+def electron_couplings(electron, GF, me, ref):
+    """comoving_couplings for a process with e+- legs: me^2 carries the EM species' per-row thermal
+    shift (B21 type (a)), padded against `ref`, and every m_e^2 of |M|^2 takes it."""
+    gf2, me2 = comoving_couplings(electron, GF, me)
+    if electron.thermal_mass2 is None:
+        return gf2, me2
+    return gf2, me2 + pad_like(electron.thermal_mass2, ref)
+
+
 def project(m, v):
     """(...,) v^T m v."""
     return torch.einsum("...ab,...a,...b->...", m, v, v)
@@ -232,12 +241,12 @@ class ATAONuElectron(ATAOCollisionTerm):
 
     def kernels(self, p, ys):
         p1, p2, p3, _ = p.unbind(dim=-2)
-        gf2, me2 = self._comoving_couplings()
+        electron = self.particles[self.idxs_in[1]]
+        gf2, me2 = electron_couplings(electron, self.GF, self.me, p1[..., 0])
         s = me2 + 2.0 * minkowski_inner(p1, p2)
         t = -2.0 * minkowski_inner(p1, p3)
         u = 2.0 * me2 - s - t
         w = mx.w_nu_electron(s, t, u, me2, gf2, self.weak)
-        electron = self.particles[self.idxs_in[1]]
         f2, f4 = electron.get_f(ys[1]), electron.get_f(ys[3])
         R3, I3 = self.state.matrices(ys[2])
         return mx.kernels_nu_electron(R3, I3, f2, f4, w)
@@ -248,12 +257,12 @@ class ATAONuAnnihilation(ATAOCollisionTerm):
 
     def kernels(self, p, ys):
         p1, p2, p3, _ = p.unbind(dim=-2)
-        gf2, me2 = self._comoving_couplings()
+        electron = self.particles[self.idxs_out[0]]
+        gf2, me2 = electron_couplings(electron, self.GF, self.me, p1[..., 0])
         s = 2.0 * minkowski_inner(p1, p2)
         t = me2 - 2.0 * minkowski_inner(p1, p3)
         u = 2.0 * me2 - s - t
         w = mx.w_nu_annihilation(s, t, u, me2, gf2, self.weak)
-        electron = self.particles[self.idxs_out[0]]
         f3, f4 = electron.get_f(ys[2]), electron.get_f(ys[3])
         R2, I2 = self.state.matrices(ys[1])
         return mx.kernels_nu_annihilation(R2, I2, f3, f4, w)

@@ -2,6 +2,8 @@
 #   venv/bin/python run.py --config-name=neff_precision_nomix
 #
 #   N_eff = 3.043359 +- 2.0e-6
+#   predates the type-(a) thermal electron mass (model.background.thermal_mass, on since
+#   2026-09-14): EST -5e-5..-8e-5, unmeasured
 #
 # The bar is twice the mixing leg's because this leg is not converged: it has no rtol-1.95e-7-class
 # arm and its rungs still drift, so ~1.6e-6 of unresolved rung motion is carried explicitly. The

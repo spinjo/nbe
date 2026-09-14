@@ -3,7 +3,10 @@
 # the EM bath. neff_nomix physics otherwise -- the neutrino sector is untouched, so the only change
 # is the EM equation of state. qed_order=3 is PINNED below: the paper carries the QED EoS too
 # (p_int in its eq. 6b) at that order, and the archived BSM campaign (scan38/39, paper/neff_iia)
-# ran it. Paper Fig. 2: N_eff rises from ~1.5 at m_phi = 1 MeV to ~3.03 at 30 MeV.
+# ran it. thermal_mass (B21 type (a), neff.yaml) is inherited, not pinned: the archived arms ran
+# without it (set model.background.thermal_mass=false to reproduce one). As an SM rate effect it is
+# expected to largely cancel in the BSM - SM plane (unmeasured). Paper Fig. 2: N_eff rises from ~1.5
+# at m_phi = 1 MeV to ~3.03 at 30 MeV.
 #   venv/bin/python run.py --config-name=neff_iia model.bsm.m_phi=10 model.bsm.r=2.01
 defaults:
  - neff_nomix

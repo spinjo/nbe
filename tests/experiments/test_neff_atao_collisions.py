@@ -1,8 +1,11 @@
 """ATAOCollisionTerm and the projection: does the matrix operator reproduce the scalar one?"""
 
+from functools import partial
+
 import pytest
 import torch
 
+import tests.experiments.neff_atao_fixtures as atao_fixtures
 from experiments.neff import mixing as mx
 from experiments.neff.atao import ATAONuAnnihilation, ATAONuElectron, project
 from experiments.neff.bath import (
@@ -10,6 +13,7 @@ from experiments.neff.bath import (
     NeutrinoElectronScattering,
     NeutrinoSelfInteraction,
 )
+from tests.experiments.conftest import em_particle
 from tests.experiments.neff_atao_fixtures import GA, GF, GV, ME, NULL_ANGLES
 from tests.experiments.neff_atao_fixtures import build as _build
 from tests.experiments.neff_atao_fixtures import degenerate as _degenerate
@@ -266,3 +270,35 @@ def test_the_observed_leg_momentum_is_exactly_the_outer_draw(mixed_bath):
         live = det.abs() > 0.0
         assert bool(live.any())
         assert float((ys0 - y1)[live].abs().max()) == 0.0
+
+
+@pytest.mark.parametrize("nu", [1, 2])
+def test_the_thermal_mass_reaches_the_matrix_and_scalar_operators_alike(monkeypatch, nu):
+    """Under B21 type (a) the ATAO kernels and their scalar twins integrate the same per-row me2."""
+    monkeypatch.setattr(atao_fixtures, "em_particle", partial(em_particle, thermal_mass=True))
+    bath, parts, diag, y = _build(processes="all", **NULL_ANGLES)
+    _degenerate(diag)
+    y1 = y.reshape(-1, 1)
+    electron = parts[EM_IP]
+    assert (electron.mass > electron.mass_vac).all()
+    kw = _no_mixing_kwargs(parts)
+    _assert_matches(
+        [_atao_procs(bath, parts, nu, ATAONuElectron, idxs_in=(nu, EM_IP), idxs_out=(nu, EM_IP))],
+        NeutrinoElectronScattering(
+            idxs_in=(nu, EM_IP), idxs_out=(nu, EM_IP), C_alpha=C_ALPHA[nu], delta=DELTA[nu], **kw
+        ),
+        y1,
+        seed=41 + nu,
+    )
+    _assert_matches(
+        [
+            _atao_procs(
+                bath, parts, nu, ATAONuAnnihilation, idxs_in=(nu, nu), idxs_out=(EM_IP, EM_IP)
+            )
+        ],
+        NeutrinoElectronAnnihilation(
+            idxs_in=(nu, nu), idxs_out=(EM_IP, EM_IP), delta=DELTA[nu], **kw
+        ),
+        y1,
+        seed=51 + nu,
+    )

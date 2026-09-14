@@ -13,6 +13,7 @@ from beans.particle import EquilibriumParticle
 from experiments.neff.analytic import make_electron
 from experiments.neff.experiment import NeffIIAExperiment, NeffNoMixingExperiment
 from experiments.neff.particle import EMParticle, PhotonParticle
+from experiments.neff.qed import thermal_mass2
 from tests.experiments.conftest import DOFS_E, ME, em_kwargs, em_particle
 
 MASS0 = ME  # the comoving reference mass; the fixed background sets it to the electron's
@@ -208,3 +209,61 @@ def test_photon_can_share_a_conditional_em_head():
         p.set_logx(-1.0)
         p.prepare(condition)
     assert torch.equal(em.get_temperature(), photon.get_temperature())
+
+
+# --- the thermal electron mass (B21 type (a)) -----------------------------------------------------
+
+
+def _vac_and_kin(logx=-0.3, batch=1):
+    vac = em_particle(num_quad=64, qed_order=5)
+    kin = em_particle(num_quad=64, qed_order=5, thermal_mass=True)
+    for p in (vac, kin):
+        p.set_logx(logx)
+        p.prepare(torch.zeros(batch, 0))
+    return vac, kin
+
+
+@pytest.mark.parametrize("batch", [1, 4])
+def test_thermal_mass_leaves_the_eos_and_the_fit_surface_alone(batch):
+    """B21 fn. 5: the EoS, rho_QED and the natgrad fit surface stay at the vacuum mass, bit for bit."""
+    vac, kin = _vac_and_kin(batch=batch)
+    for name in ("energy_density", "pressure_density", "qed_energy_density"):
+        assert torch.equal(getattr(vac, name), getattr(kin, name)), name
+    assert _em_fit_value(kin) == _em_fit_value(vac)
+    assert torch.equal(kin.mass_vac, vac.mass)
+    assert torch.equal(kin.natgrad_constants(kin.condition)[0], vac.mass)
+    assert vac.thermal_mass2 is None and torch.equal(vac.mass_vac, vac.mass)
+
+
+@pytest.mark.parametrize("batch", [1, 4])
+def test_thermal_mass_moves_the_kinematic_surfaces_to_m_kin(batch):
+    """self.mass is m_kin; the sampler normalisation and the matter-term pair are the moments there."""
+    vac, kin = _vac_and_kin(batch=batch)
+    T = kin.get_temperature()
+    want = thermal_mass2(T, kin.mass_vac, kin._em_nodes, kin._em_weights)
+    assert torch.equal(kin.thermal_mass2, want)
+    torch.testing.assert_close(kin.mass**2, kin.mass_vac**2 + want, rtol=1e-14, atol=0.0)
+    Tc = T.unsqueeze(-1)
+    eta, number, rho, P = kin._get_equi_moments(Tc, torch.zeros_like(Tc), kin.mass.unsqueeze(-1))
+    assert kin.eta_density.shape == vac.eta_density.shape == (batch,)
+    assert torch.equal(kin.eta_density, eta) and torch.equal(kin.number_density, number)
+    assert torch.equal(kin.ideal_rho_plus_P, rho + P)
+    # a heavier pair is a thinner one
+    assert (kin.mass > vac.mass).all() and (kin.eta_density < vac.eta_density).all()
+    assert (kin.ideal_rho_plus_P < vac.ideal_rho_plus_P).all()
+
+
+def test_thermal_mass_sampler_density_is_normalised_at_m_kin():
+    """sample()/get_log_prob stay one normalised density once the draw moves to the m_kin shell."""
+    vac, kin = _vac_and_kin()
+    y = torch.linspace(1e-6, 60.0, 400_001, dtype=torch.float64).unsqueeze(0)
+    norms = [float(torch.trapezoid(p.get_log_prob(y).exp(), y)) for p in (vac, kin)]
+    assert norms[1] == pytest.approx(norms[0], rel=1e-6)
+    torch.manual_seed(0)
+    ys, _ = kin.sample(64)
+    torch.testing.assert_close(kin.get_energy(ys) ** 2 - ys**2, kin.mass.expand_as(ys) ** 2)
+
+
+def test_thermal_mass_needs_the_dofs_4_electron():
+    with pytest.raises(AssertionError):
+        em_particle(dofs=2, thermal_mass=True)

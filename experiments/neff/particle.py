@@ -8,7 +8,7 @@ from beans.bessel import bessel_z2k2, bessel_zk1
 from beans.conditioning import ConditionPrior
 from beans.particle import EquilibriumParticle
 from beans.quadrature import get_nodes_weights
-from experiments.neff.qed import make_qed_nodes, qed_correction
+from experiments.neff.qed import make_qed_nodes, qed_correction, thermal_mass2
 
 
 def boson_rho_P(temperature, mass, dofs, k):
@@ -28,6 +28,7 @@ class EMParticle(EquilibriumParticle):
         qed_order: int = 0,
         qed_num_quad_2d: int = 32,
         qed_damp_constants: bool = True,
+        thermal_mass: bool = False,
         condition_prior=None,
         solver_diag_shift: float | None = None,
         **kwargs,
@@ -41,7 +42,10 @@ class EMParticle(EquilibriumParticle):
         self.photon_dofs = photon_dofs
         self.qed_order = qed_order
         self.qed_damp_constants = qed_damp_constants
-        assert not self.qed_order or self.dofs == 4, "qed.py bakes in the e+- dofs=4 prefactor"
+        self.thermal_mass = bool(thermal_mass)
+        assert not (self.qed_order or self.thermal_mass) or self.dofs == 4, (
+            "qed.py bakes in the e+- dofs=4 prefactor"
+        )
         # frozen at construction: m/T crosses the laguerre/hermgauss threshold as x evolves
         nodes, weights = get_nodes_weights(self.num_quad, use_hermgauss=self._use_hermgauss)
         self.register_buffer("_em_nodes", nodes, persistent=False)
@@ -51,6 +55,10 @@ class EMParticle(EquilibriumParticle):
         self.supports_pins = False  # T is the fit target, so a pin on it would be circular
         self.ideal_rho_plus_P = None  # rho_e + P_e of the ideal pair, per row; set by prepare()
         self.qed_energy_density = None  # rho_QED per row, for the N_eff readout; set by prepare()
+        # B21 type (a): the collision terms see m_kin^2 = mass_vac^2 + thermal_mass2, the EoS and
+        # the fit surface mass_vac. thermal_mass2 stays None with the flag off; set by prepare()
+        self.mass_vac = None
+        self.thermal_mass2 = None
 
     def _electron_energy(self, T, mass):
         # rho alone from the mu=0 fermion branch on the frozen nodes; the base builds four moments
@@ -97,6 +105,27 @@ class EMParticle(EquilibriumParticle):
         self.qed_energy_density = rho_qed
         self.energy_density = self.energy_density + rho_qed
         self.pressure_density = self.pressure_density + P_qed
+        self.mass_vac = self.mass
+        if not self.thermal_mass:
+            return
+        # B21 type (a): bare one-loop, momentum-independent m_kin; from here self.mass is what the
+        # sampler, get_f and the madspace out-legs see, and the matter term is the pair at m_kin.
+        # energy/pressure stay the vacuum-mass EoS (B21 fn. 5)
+        T = self.get_temperature()
+        dm2 = thermal_mass2(T, self.mass_vac, self._em_nodes, self._em_weights).detach()
+        m_kin = (self.mass_vac**2 + dm2).sqrt()
+        Tc = T.unsqueeze(-1)
+        eta, number, rho, P = self._get_equi_moments(Tc, torch.zeros_like(Tc), m_kin.unsqueeze(-1))
+        self.eta_density, self.number_density = eta, number
+        self.ideal_rho_plus_P = (rho + P).detach()
+        self.thermal_mass2 = dm2
+        self.mass = m_kin
+
+    def natgrad_constants(self, condition: torch.Tensor):
+        # the fit surface is the vacuum-mass EoS; m_kin also varies across control points
+        n = condition.shape[0]
+        self._assert_prepared_at(n)
+        return (self.mass_vac.expand(n).detach(),)
 
     def forward(self, condition: torch.Tensor, y: torch.Tensor, mass: torch.Tensor):
         # the natgrad fit surface: g := rho_EM(T(theta)), one moment per sample, y unused
@@ -175,7 +204,7 @@ class BSMEMParticle(EMParticle):
         super().prepare(condition)
         # eta/number stay the ideal electron's: the BSM piece is a separate species
         rho_bsm, P_bsm = self.bsm_rho_P(
-            self.get_temperature(), self.mass, *self.bsm_mass_factors(condition)
+            self.get_temperature(), self.mass_vac, *self.bsm_mass_factors(condition)
         )
         self.energy_density = self.energy_density + rho_bsm
         self.pressure_density = self.pressure_density + P_bsm

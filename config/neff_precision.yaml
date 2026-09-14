@@ -2,6 +2,8 @@
 # converged stepping and quadrature. The config the headline number is quoted from.
 #
 #   N_eff = 3.043786 +- 3.5e-6    (method uncertainty only; nbe1's qed4 arm, one seed, 2026-09-04)
+#   predates the type-(a) thermal electron mass (model.background.thermal_mass, on since
+#   2026-09-14): EST -5e-5..-8e-5, unmeasured
 #
 # History of this line: 3.043919 was the pre-2026-09-02 input set at qed_order=3 (hscan8b). The
 # NuFIT 6.1 angles, the ht_me couplings and the self-potential moved it by -176.6e-6 (nbe1; the

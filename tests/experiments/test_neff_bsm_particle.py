@@ -289,3 +289,17 @@ def test_the_r_axis_needs_a_second_channel_and_an_r_scaled_species():
             net=_MLP_HEAD,
             condition_prior=_R_PRIOR,
         )
+
+
+def test_thermal_mass_leaves_the_bsm_eos_at_the_vacuum_mass():
+    """The BSM species scale off the vacuum electron mass, not off m_kin."""
+    condition0, y = torch.zeros(1, 0), torch.ones(1, 3)
+    off = BSMEMParticle(**_em_kwargs(3), bsm_species=PHI_AP)
+    on = BSMEMParticle(**_em_kwargs(3), bsm_species=PHI_AP, thermal_mass=True)
+    for p in (off, on):
+        p.set_logx(-1.5)
+        p.prepare(condition0)
+    assert (on.mass > off.mass).all()
+    assert torch.equal(on.energy_density, off.energy_density)
+    assert torch.equal(on.pressure_density, off.pressure_density)
+    assert torch.equal(on.fit_quantity(condition0, y), off.fit_quantity(condition0, y))

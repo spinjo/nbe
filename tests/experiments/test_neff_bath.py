@@ -5,6 +5,7 @@ import math
 import pytest
 import torch
 
+from beans.kinematics import minkowski_inner
 from beans.particle import EquilibriumParticle
 from experiments.neff.bath import (
     NeffNoMixing,
@@ -90,7 +91,7 @@ def _prepare(parts, logx, condition=None):
 def test_amplitude_comoving_invariance():
     """The comoving amplitude of every term is invariant under the scale factor at fixed physics."""
     # |M|^2 is a dimensionless scalar, so comoving momenta y = a p, GF/a^2 and a*me must cancel
-    el = _equi(ME, DOFS_E)
+    el = em_particle()
     nu = _equi(0.0, 6)
     parts = torch.nn.ModuleList([el, nu])
     terms = [
@@ -126,7 +127,7 @@ def test_annihilation_cc_split_by_flavour():
     """e+e- <-> nu nubar carries the same CC enhancement as scattering: nu_e beats nu_x on shell."""
     parts = torch.nn.ModuleList(
         [
-            _equi(ME, DOFS_E),
+            em_particle(),
             _equi(0.0, 6),
         ]
     )
@@ -156,7 +157,7 @@ def test_escat_amplitude_sums_electron_and_positron_targets():
     # 2 A(e^-) would only be equal for gL = gR, which the test also checks it is not
     parts = torch.nn.ModuleList(
         [
-            _equi(ME, DOFS_E),
+            em_particle(),
             _equi(0.0, 2),
         ]
     )
@@ -337,3 +338,66 @@ def test_processes_mode_ladder():
         for ip in (1, 2):
             got = {type(p) for p in bath.process_list_by_particle.get(ip, [])}
             assert got == types, (mode, ip, got)
+
+
+# --- the thermal electron mass (B21 type (a)) -----------------------------------------------------
+
+
+def _thermal_nu_e_parts():
+    """[electron at m_kin, massless nu] at one T, so every occupation is an equilibrium one."""
+    parts = torch.nn.ModuleList([em_particle(thermal_mass=True), _equi(0.0, 2)])
+    _prepare(parts, -0.3)
+    return parts
+
+
+def _mass2(q):
+    return minkowski_inner(q, q)
+
+
+@pytest.mark.parametrize("y1", [0.05, 2.0])
+def test_thermal_mass_scattering_is_on_the_m_kin_shell_and_balanced(y1):
+    """The sampled e legs, the amplitude's me2 and f_e share one m_kin, so C[f_eq] = 0 pointwise."""
+    parts = _thermal_nu_e_parts()
+    m2 = parts[0].mass ** 2
+    term = NeutrinoElectronScattering(
+        idxs_in=(1, 0), idxs_out=(1, 0), particles=parts, me=ME, GF=1e-3, C_alpha=1.3, delta=1.0
+    )
+    torch.manual_seed(1)
+    with torch.no_grad():
+        p, det = term.sample_phase_space(512, y1=torch.full((1, 1), y1))
+        rows = p.shape[:-2]
+        assert (det > 0).all()
+        for leg in (1, 3):
+            torch.testing.assert_close(_mass2(p[..., leg, :]), m2.expand(rows), rtol=1e-10, atol=0)
+        _, me2 = term._electron_couplings(p[..., 0, :])
+        torch.testing.assert_close(me2.expand(rows), m2.expand(rows), rtol=1e-12, atol=0.0)
+        Lambda, gain, _, _ = term.get_Lambda(p)
+        assert (Lambda.abs() <= 1e-10 * gain).all()
+
+
+def test_thermal_mass_annihilation_threshold_moves_to_2_m_kin():
+    """Rows above 4 m_kin^2 are on shell and balanced, rows between 4 m_vac^2 and 4 m_kin^2 are
+    closed. madspace does not mask sub-threshold rows (off-shell momenta, a ~1e-10 Jacobian), so
+    pin that their integrand stays negligible rather than assume it."""
+    parts = _thermal_nu_e_parts()
+    em = parts[0]
+    term = NeutrinoElectronAnnihilation(
+        idxs_in=(1, 1), idxs_out=(0, 0), particles=parts, me=ME, GF=1e-3, delta=1.0
+    )
+    torch.manual_seed(1)
+    with torch.no_grad():
+        p, det = term.sample_phase_space(4096, y1=torch.full((1, 1), 2.0))
+        rows = p.shape[:-2]
+        s = 2.0 * minkowski_inner(p[..., 0, :], p[..., 1, :])  # the neutrino legs are always real
+        above = s >= 4 * em.mass**2
+        between = (s >= 4 * em.mass_vac**2) & ~above
+        assert int(above.sum()) > 0 and int(between.sum()) > 0
+        assert float(det[between].max()) < 1e-6 * float(det[above].median())
+        for leg in (2, 3):
+            got = _mass2(p[..., leg, :])[above]
+            torch.testing.assert_close(got, (em.mass**2).expand(rows)[above], rtol=1e-10, atol=0)
+        Lambda, gain, _, _ = term.get_Lambda(p)
+        assert (Lambda[above].abs() <= 1e-10 * gain[above]).all()
+        weight = term.get_amplitude(p) * det
+        leak = float((weight * Lambda)[~above].abs().sum())
+        assert leak < 1e-9 * float((weight * gain)[above].sum())

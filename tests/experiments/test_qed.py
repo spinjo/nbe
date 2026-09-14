@@ -16,6 +16,7 @@ from experiments.neff.qed import (
     make_qed_nodes,
     qed_correction,
     qed_moments,
+    thermal_mass2,
 )
 
 NUM_1D = 64
@@ -287,3 +288,38 @@ def test_damping_is_the_non_log_two_loop_shape():
     )
     c4 = C4 * E_FOUR * math.pi**2 / 45
     assert damped - kept == pytest.approx(c4 * (damping - 1), rel=1e-10)
+
+
+# --- the thermal electron mass (B21 type (a)) -----------------------------------------------------
+
+
+def test_thermal_mass_massless_limit_is_the_asymptotic_mass():
+    """dm^2 -> e^2 T^2/4 at m_e -> 0: the photon loop's e^2 T^2/6 plus the e+- loop's e^2 T^2/12."""
+    # laggauss, as in test_massless_anchors: exact at w = 0, where the folded-Hermite rule is not
+    zeta, zeta_w = _nodes(use_hermgauss=False)[:2]
+    T = torch.tensor([0.5, 1.0, 3.0])
+    got = thermal_mass2(T, torch.zeros_like(T), zeta, zeta_w)
+    torch.testing.assert_close(got, E_SQ * T**2 / 4, rtol=1e-8, atol=0.0)
+
+
+@pytest.mark.parametrize("w", [0.3, 1.0, 3.0])
+def test_thermal_mass_matches_fortepiano_dme2_nolog(w):
+    """FortEPiaNO's dme2_nolog = 2 alpha [pi z^2/3 + (2/pi) int dk k^2 f(E)/E] at z = 1, x = w, on
+    an independent fine trapezoid."""
+    k = torch.linspace(0.0, 60.0, 2_000_001, dtype=torch.float64)
+    E = (k * k + w * w).sqrt()
+    integral = float(torch.trapezoid(k * k / E * torch.sigmoid(-E), k))
+    alpha = E_SQ / (4 * math.pi)
+    want = 2 * alpha * (math.pi / 3 + 2 / math.pi * integral)
+    zeta, zeta_w = _nodes()[:2]
+    got = float(thermal_mass2(torch.tensor(1.0), torch.tensor(w), zeta, zeta_w))
+    assert got == pytest.approx(want, rel=1e-8)
+
+
+def test_thermal_mass_is_degree_two_homogeneous():
+    """Comoving T and mass go in directly: dm^2(lambda T, lambda m) = lambda^2 dm^2(T, m)."""
+    zeta, zeta_w = _nodes()[:2]
+    T, m = torch.tensor([0.7, 1.3]), torch.tensor([0.5, 2.0])
+    base = thermal_mass2(T, m, zeta, zeta_w)
+    for lam in (0.1, 4.0):
+        torch.testing.assert_close(thermal_mass2(lam * T, lam * m, zeta, zeta_w), lam**2 * base)
