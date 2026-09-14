@@ -47,6 +47,7 @@ def save_march_npz(experiment):
         coupling=experiment.bath.em_coupling,
         em_only=experiment.em_only,
         qed_order=m.background.qed_order,
+        qed_damp_constants=m.background.qed_damp_constants,
         processes=m.processes,
         gV=m.gV,
         gA=m.gA,

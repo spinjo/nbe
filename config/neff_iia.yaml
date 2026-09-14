@@ -14,9 +14,9 @@ exp_name: neff_iia
 
 model:
  background:
-  qed_order: 3         # pinned against the family's 4: the paper's own order, and the order every
-                       # archived BSM arm ran. The plane is a BSM - SM difference, so the order
-                       # cancels in it -- this is provenance, not physics
+  qed_order: 3         # pinned: the paper's own order, and the order every archived BSM arm ran.
+                       # The plane is a BSM - SM difference, so the order cancels in it -- this is
+                       # provenance, not physics
  bsm:
   enabled: true        # false -> bit-identical to neff_nomix (the SM anchor arm of the mass scan)
   m_phi: 10.0          # MeV, the paper's chi^2 minimum

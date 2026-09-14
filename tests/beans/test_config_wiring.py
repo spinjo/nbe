@@ -72,6 +72,7 @@ def test_march_npz_dir_off_by_default_in_every_neff_config():
         "neff_fast_nomix",
         "neff_precision",
         "neff_precision_nomix",
+        "neff_bennett2020",
         "neff_iia",
         "neff_iia_emonly",
         "neff_iia_rho",
@@ -266,20 +267,22 @@ def test_electron_particle_solver_diag_shift_reaches_the_em_particle(shift):
 
 
 def test_qed_order_is_pinned_where_the_budget_says():
-    """O(e^4) is the family default, so no leg may run different EM physics from the quoted
-    number; neff_uncoupled and neff_iia pin their own order and say why in the yaml."""
+    """O(e^5) is the family default, so no leg may run different EM physics from the quoted
+    number; neff_uncoupled, neff_iia and neff_bennett2020 pin their own order."""
     for name, order in (
-        ("neff", 4),
-        ("neff_nomix", 4),
-        ("neff_atao", 4),
-        ("neff_fast", 4),
-        ("neff_fast_nomix", 4),
-        ("neff_precision", 4),
-        ("neff_precision_nomix", 4),
+        ("neff", 5),
+        ("neff_nomix", 5),
+        ("neff_atao", 5),
+        ("neff_fast", 5),
+        ("neff_fast_nomix", 5),
+        ("neff_precision", 5),
+        ("neff_precision_nomix", 5),
+        ("neff_bennett2020", 3),
         ("neff_iia", 3),
         ("neff_uncoupled", 0),
     ):
         assert _compose(name).model.background.qed_order == order, name
+    assert _compose("neff_precision").model.background.qed_damp_constants is True
 
 
 def test_the_neff_family_is_a_leg_times_a_stepping_rung():

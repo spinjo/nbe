@@ -49,10 +49,10 @@ def photon_temperature(entropy, dofs_g):
 
 def em_asymptote(electron, *, logx0, me, mass0, dofs_g, T0, qed=None, bsm=None):
     """T_EM/T0 at x -> infinity. For the SM this is (11/4)^(1/3) up to the finite-x0 correction
-    from the electron's mass at x0."""
-    m0 = math.exp(logx0) * me / mass0
-    S0 = em_entropy(electron, T0, m0, dofs_g=dofs_g, qed=qed, bsm=bsm)
-    return photon_temperature(S0, dofs_g) / T0
+    from the electron's mass at x0. Root-found far past annihilation, where a kept QED constant
+    still moves it."""
+    kw = dict(logx0=logx0, me=me, mass0=mass0, dofs_g=dofs_g, T0=T0, qed=qed, bsm=bsm)
+    return em_temperature_entropy(logx0 + 20.0, electron, **kw) / T0
 
 
 def em_temperature_entropy(logx, electron, *, logx0, me, mass0, dofs_g, T0, qed=None, bsm=None):
@@ -68,15 +68,13 @@ def em_temperature_entropy(logx, electron, *, logx0, me, mass0, dofs_g, T0, qed=
 
     if f(T0) >= 0.0:  # x == x0 (or numerically no rise): T == T0 exactly
         return T0
-    hi = photon_temperature(S0, dofs_g)
-    if f(hi) <= 0.0:  # the electron is fully suppressed, so the bound is the answer
-        return hi
-    return brentq(f, T0, hi, xtol=1e-16, rtol=1e-15)
+    # padded: a kept QED constant puts the root just above the ideal-photon bound
+    return brentq(f, T0, 1.001 * photon_temperature(S0, dofs_g), xtol=1e-16, rtol=1e-15)
 
 
-def neff_from_densities(rho_nu_total, rho_gamma):
-    # PDG eq. 245/247
-    return 8.0 / 7.0 * (11.0 / 4.0) ** (4.0 / 3.0) * rho_nu_total / rho_gamma
+def neff_from_densities(rho_nu_total, rho_em):
+    # EJLS 2511.04747 eq. 5.2, rho_em = rho_gamma + rho_QED; PDG eq. 245/247 once rho_QED -> 0
+    return 8.0 / 7.0 * (11.0 / 4.0) ** (4.0 / 3.0) * rho_nu_total / rho_em
 
 
 def neff_from_heating(ratio):

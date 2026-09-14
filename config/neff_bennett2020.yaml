@@ -1,0 +1,44 @@
+# neff_precision at the physical inputs and conventions of Bennett et al. 2012.02726 (B21), Table 1
+# and eq. 2.4. B21 quote 3.04398 (Table 4, Benchmark B, NO); nbe3's `b21_inputs` arm, this file at
+# neff_precision's x range (logx -4.605..5.0), read 3.0439279 (NEFF_BUDGET.md §3.10).
+#   venv/bin/python run.py --config-name=neff_bennett2020
+#
+# Already B21 in neff.yaml, not repeated: alpha = 1/137.035999084 (qed.py), m_e 0.51099895 MeV,
+# G_F 1.1663787e-5 GeV^-2, m_Pl 1.22089e19 GeV (FortEPiaNO const.f90), m_W 80.379 GeV (mixing.py),
+# delta_CP = 0 and U = R23 R13 R12, the ideal-gas (rho_e + P_e)/m_W^2 matter term, and the
+# N_eff definition (eq. 2.1).
+#
+# B21 content beans cannot express, stated rather than emulated:
+#   type-(a) thermal electron mass, m_e^2 -> m_e^2 + dm_e^2(T) in the nu-e rates and the matter
+#     potential (B21 §3.1.2; FortEPiaNO dme2_nolog). In every B21 number, never measured alone;
+#     B19 estimate -5e-5, B21 Table 5 <~ 1e-4
+#   muons in the plasma and in the matter potential (B21 fn. 4; off by default in FortEPiaNO v1.4.0)
+#   nu self-potential scale: FortEPiaNO uses m_W^2/cos^2 th_W(m_Z) = (91.672 GeV)^2 where mixing.py
+#     uses m_Z^2 = (91.1876 GeV)^2, so beans' c_z is 1.07 % larger (eq. 2.4 prints m_W^2 cos^2 th_W
+#     in the denominator; matter.f90 multiplies by cos^2 th_W). No config key
+#   momentum grid and DLSODA tolerances: numerics, kept at neff_precision's
+defaults:
+ - neff_precision
+ - _self_
+
+exp_name: neff_bennett2020
+
+model:
+ background:
+  qed_order: 3                # B21: O(e^2) ln + non-ln + O(e^3); O(e^4) only as an uncertainty
+ mixing:
+  sin2_th12: 0.318            # Table 1, de Salas et al. 2006.11237, NO
+  sin2_th13: 0.02200
+  sin2_th23: 0.574
+  inverted_ordering: false    # B21 headline is NO
+  dm2_21: 7.50e-17            # MeV^2 (7.50e-5 eV^2)
+  dm2_3l_no: 2.55e-15         # Dm2_31 (NO) = 2.55e-3 eV^2
+  dm2_3l_io: -2.525e-15       # B21 quote Dm2_31 (IO) = -2.45e-3 eV^2; this key is Dm2_32, so
+                              # -2.45e-15 - dm2_21. B21's IO keeps the NO angles and dm2_21
+  coupling_scheme: b21        # Table 1 zero-momentum g_L^e 0.727, g~_L -0.273, g_R 0.233
+  sin2w_shift: 0.0
+  self_potential: true        # eq. 2.4 keeps the E_nu term
+
+evolution:
+ logx_min: -6.907755          # x_in = 1e-3, T ~ 511 MeV (B21 §4.1.2)
+ logx_max: 3.555348           # x_fin = 35: not in B21; FortEPiaNO v1.4.0 explanatory.ini / fpini.py

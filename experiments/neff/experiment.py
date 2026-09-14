@@ -64,7 +64,7 @@ class NeffNoMixingExperiment(MarchingExperiment):
             e.photon_dofs = m.photon.dofs
             e.qed_order = m.background.qed_order
             e.qed_num_quad_2d = m.background.qed_num_quad_2d
-            e.qed_profile_power = m.background.qed_profile_power
+            e.qed_damp_constants = m.background.qed_damp_constants
 
     def init_physics_post(self):
         m = self.cfg.model
@@ -190,6 +190,12 @@ class NeffNoMixingExperiment(MarchingExperiment):
     def _T_EM(self):
         return float(self.electron.get_temperature().reshape(-1)[0])
 
+    def _rho_em_readout(self):
+        """Photons plus rho_QED, the N_eff denominator of EJLS eq. 5.2."""
+        return float(self.photon.get_energy_density().mean()) + float(
+            self.electron.qed_energy_density.mean()
+        )
+
     def _record_em_step(self, logx, T_EM):
         self.march_T_EM_ratio.append(T_EM / self.electron.temperature)
         if self.em_only or not self.bath.em_coupling:  # the reference needs the coupling off
@@ -215,7 +221,7 @@ class NeffNoMixingExperiment(MarchingExperiment):
         state = super()._march_moments(logx)
         state["T_EM"] = self._T_EM()
         state["rho_gamma"] = float(self.photon.get_energy_density().mean())
-        state["n_eff"] = neff_from_densities(state["e"], state["rho_gamma"])
+        state["n_eff"] = neff_from_densities(state["e"], self._rho_em_readout())
         return state
 
     def _append_march_curves(self, logx, dlogx, state):
@@ -382,7 +388,7 @@ class NeffNoMixingExperiment(MarchingExperiment):
             rho_gamma = float(self.photon.get_energy_density().mean())
             # N_eff uses total neutrino energy: every species, as restore_nearest left them at B=1
             e_tot = sum(nu.get_energy_density().mean().item() for nu in self.particles)
-            n_eff = neff_from_densities(e_tot, rho_gamma)
+            n_eff = neff_from_densities(e_tot, self._rho_em_readout())
             point.update(
                 {
                     "n_eff": n_eff,
@@ -621,12 +627,12 @@ class NeffIIAExperiment(NeffNoMixingExperiment):
         T_ratio = (self.electron.get_temperature() / self.electron.temperature).tolist()
         neff = None
         if not self.em_only:
-            rho_gamma = self.photon.get_energy_density()
-            e_tot = torch.zeros_like(rho_gamma)
+            rho_em = self.photon.get_energy_density() + self.electron.qed_energy_density
+            e_tot = torch.zeros_like(rho_em)
             for nu in self.particles:
                 nu.prepare(condition)
                 e_tot = e_tot + nu.get_energy_density()
-            neff = neff_from_densities(e_tot, rho_gamma).tolist()
+            neff = neff_from_densities(e_tot, rho_em).tolist()
         for p in (self.electron, self.photon, *self.particles):
             p.prepare(self.condition0)
         return T_ratio, neff

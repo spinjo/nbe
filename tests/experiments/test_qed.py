@@ -106,50 +106,49 @@ def test_1d_moments_match_bessel_series(w):
 # --- the decisive test: thermodynamic consistency ------------------------------------------------
 @pytest.mark.parametrize("order", [2, 3, 4, 5])
 @pytest.mark.parametrize("w", [0.3, 1.0, 3.0, 8.0])
-@pytest.mark.parametrize("k", [0, 1, 2])
-def test_rho_equals_T_dP_dT_minus_P(order, w, k):
+@pytest.mark.parametrize("damp", [False, True])
+def test_rho_equals_T_dP_dT_minus_P(order, w, damp):
     """rho and P satisfy the thermodynamic identity, exact for the continuum expressions."""
     # any error in a coefficient, in the Delta hierarchy, or in the 2D scheme's claim that
     # L1 = T^2 dL0/dT shows up here, with quadrature error as the only residual. It is also the one
     # check on the w dP/dw half of every order's pair, which qed.py writes out analytically.
-    if order < 4 and k:
-        pytest.skip("the profile only enters from O(e^4)")
+    if order < 4 and not damp:
+        pytest.skip("the constants only enter from O(e^4)")
     nodes = _nodes()
     mass = torch.tensor(float(w))
     T = torch.tensor(1.0, requires_grad=True)
-    rho, P = qed_correction(T, mass, order, *nodes, profile_power=k)
+    rho, P = qed_correction(T, mass, order, *nodes, damp_constants=damp)
     (dP_dT,) = torch.autograd.grad(P, T, create_graph=False, retain_graph=True)
     assert float(rho.detach()) == pytest.approx(float((T * dP_dT - P).detach()), rel=1e-9)
 
 
 # --- O(e^4) and O(e^5): EJLS 2511.04747 (D.41)-(D.44) --------------------------------------------
-def _order_increment(order, w, k=1, nodes=None):
+def _order_increment(order, w, damp=True, nodes=None):
     """(rho, P) of `order` alone, i.e. minus everything below it."""
     nodes = nodes or _nodes()
     T, mass = torch.tensor(1.0), torch.tensor(float(w))
-    hi = qed_correction(T, mass, order, *nodes, profile_power=k)
-    lo = qed_correction(T, mass, order - 1 if order == 5 else 3, *nodes, profile_power=k)
+    hi = qed_correction(T, mass, order, *nodes, damp_constants=damp)
+    lo = qed_correction(T, mass, order - 1 if order == 5 else 3, *nodes, damp_constants=damp)
     return tuple(float(a - b) for a, b in zip(hi, lo, strict=True))
 
 
 @pytest.mark.parametrize("order,const", [(4, C4 * E_FOUR), (5, C5 * E_FIVE)])
 def test_the_massless_constant_is_all_that_survives_at_low_T(order, const):
-    """At T << m_e only EJLS's constant is left; the mass profile decides if it survives."""
-    # k = 0 leaves the massless value standing forever (their treatment), k >= 1 damps it away
-    rho0, P0 = _order_increment(order, 40.0, k=0)
+    """At T << m_e only EJLS's constant is left; damping decides if it survives."""
+    # kept, the massless value stands forever (their treatment); damped, it goes with the e+-
+    rho0, P0 = _order_increment(order, 40.0, damp=False)
     assert P0 == pytest.approx(math.pi**2 / 45 * const, rel=1e-9)
     assert rho0 == pytest.approx(3 * P0, rel=1e-9)  # a constant pressure is a pure T^4
-    # and it is not negligible on a readout that divides by the ideal photon energy density
+    # and it is not negligible against the photon energy density the N_eff readout divides by
     assert abs(rho0) / (math.pi**2 / 15) > 1e-6
-    for k in (1, 2):
-        assert abs(_order_increment(order, 40.0, k=k)[0]) < 1e-12 * abs(rho0)
+    assert abs(_order_increment(order, 40.0, damp=True)[0]) < 1e-12 * abs(rho0)
 
 
 def test_the_high_orders_carry_a_trace_anomaly_at_high_T():
     """From O(e^4) on rho - 3P stays nonzero at T >> m_e, so rho and P are returned separately."""
     # EJLS section 4: the RG logs make the pressure depend on T beyond T^4. laggauss again, since
     # w -> 0 is where the folded-Hermite rule is weakest.
-    rho, P = _order_increment(4, 1e-6, k=0, nodes=_nodes(use_hermgauss=False))
+    rho, P = _order_increment(4, 1e-6, damp=False, nodes=_nodes(use_hermgauss=False))
     # rho - 3P = -w dP/dw -> -(-e^2/(6 pi^2)) p~^(2)_/ln(0), the ln w term's own derivative
     want = -(E_SQ / (6 * math.pi**2)) * (-5 * E_SQ / 288)
     assert rho - 3 * P == pytest.approx(-want, rel=1e-6)
@@ -200,13 +199,13 @@ def test_vmap_and_grad_compose():
     torch.testing.assert_close(jac, grad, rtol=1e-10, atol=0)
 
 
-@pytest.mark.parametrize("order,k", [(3, 1), (4, 1), (5, 1), (5, 2)])
-def test_deep_nonrelativistic_tail_is_finite(order, k):
+@pytest.mark.parametrize("order", [3, 4, 5])
+def test_deep_nonrelativistic_tail_is_finite(order):
     """Deep in the nonrelativistic tail every moment underflows without producing a NaN gradient."""
     # the O(e^3) sqrt(d1) and, from O(e^4), the mass profile both differentiate to 0 * inf in their
     # naive forms, on exactly the autograd path the T_EM Newton solve takes at every step
     T = torch.tensor(1.0, requires_grad=True)
-    rho, P = qed_correction(T, torch.tensor(700.0), order, *_nodes(), profile_power=k)
+    rho, P = qed_correction(T, torch.tensor(700.0), order, *_nodes())
     assert abs(float(rho.detach())) < 1e-300 and abs(float(P.detach())) < 1e-300
     (grad,) = torch.autograd.grad(rho, T)
     assert torch.isfinite(grad).all()
@@ -244,3 +243,47 @@ def test_corrections_are_degree_four_homogeneous():
     rho2, P2 = qed_correction(torch.tensor(lam), torch.tensor(1.5 * lam), 3, *nodes)
     assert float(rho2) == pytest.approx(lam**4 * float(rho1), rel=1e-12)
     assert float(P2) == pytest.approx(lam**4 * float(P1), rel=1e-12)
+
+
+# --- EJLS Table III -----------------------------------------------------------------------------
+# p_em^(n) [MeV^4] at m_e = 0.51099895 MeV as printed in EJLS 2511.04747 Table III (constants kept):
+# T -> ((p^(2) non-log, p^(2) log), p^(3), p^(4), p^(5))
+EJLS_TABLE_III = {
+    1.0: ((-1.33e-3, 1.77e-5), 1.34e-4, -4.33e-6, -1.81e-7),
+    10.0: ((-1.59e1, 3.04e-3), 1.42, -1.02e-1, 5.89e-3),
+}
+
+
+def _printed(x):
+    """One unit in the third significant digit: the printed rounding plus quadrature headroom."""
+    return 10 ** (math.floor(math.log10(abs(x))) - 2)
+
+
+@pytest.mark.parametrize("T", sorted(EJLS_TABLE_III))
+def test_orders_reproduce_ejls_table_iii(T):
+    """With kept constants each order's pressure increment is EJLS's to the printed digits."""
+    (p2_nonlog, p2_log), *higher = EJLS_TABLE_III[T]
+    temperature, mass = torch.tensor(T), torch.tensor(0.51099895)
+    pressure = [
+        float(qed_correction(temperature, mass, order, *_nodes(), damp_constants=False)[1])
+        for order in (2, 3, 4, 5)
+    ]
+    assert pressure[0] == pytest.approx(
+        p2_nonlog + p2_log, abs=_printed(p2_nonlog) + _printed(p2_log)
+    )
+    increments = (pressure[i + 1] - pressure[i] for i in range(3))
+    for got, ref in zip(increments, higher, strict=True):
+        assert got == pytest.approx(ref, abs=_printed(ref))
+
+
+def test_damping_is_the_non_log_two_loop_shape():
+    """damp_constants multiplies c_4 by p~^(2)_/ln(w)/p~^(2)_/ln(0) to the first power."""
+    T, mass = torch.tensor(1.0), torch.tensor(3.0)
+    tau = qed_moments(mass / T, *_nodes())[0]
+    damping = float((-(E_SQ / 12) * tau - (E_SQ / 8) * tau**2) / (-5 * E_SQ / 288))
+    damped, kept = (
+        float(qed_correction(T, mass, 4, *_nodes(), damp_constants=damp)[1])
+        for damp in (True, False)
+    )
+    c4 = C4 * E_FOUR * math.pi**2 / 45
+    assert damped - kept == pytest.approx(c4 * (damping - 1), rel=1e-10)

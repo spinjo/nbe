@@ -16,6 +16,6 @@ defaults:
 
 exp_name: neff_precision_nomix
 
-# Nothing else. qed_order 4 comes from neff.yaml and is therefore automatically matched to
+# Nothing else. qed_order comes from neff.yaml and is therefore automatically matched to
 # neff_precision -- which is what keeps the mixing imprint a same-EoS difference. The 3.043359
 # quoted above was measured at order 3, i.e. 4.5e-5 below what this file now produces.

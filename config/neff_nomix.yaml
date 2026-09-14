@@ -2,8 +2,9 @@
 # neutrino mixing not modelled. The SM physics baseline of the family -- neff_atao, neff_iia and
 # both precision configs compose it.
 # Expected N_eff = 3.043455 (= Bennett 2012.02726's no-osc 3.04341 at the archived qed_order=3,
-# plus the +4.5e-5 of the O(e^4) term this file now inherits -- set model.background.qed_order=3 to
-# reproduce an archived number), or 3.0341 +- 2e-4 at qed_order=0 for the no-QED column.
+# plus the +4.5e-5 of the O(e^4)+O(e^5) terms this file inherits -- set
+# model.background.qed_order=3 to reproduce an archived number), or 3.0341 +- 2e-4 at qed_order=0
+# for the no-QED column.
 #   venv/bin/python run.py --config-name=neff_nomix
 #
 # THIS FILE IS THE PHYSICS LEG, on the debug stepping below. Compose a rung for a number:

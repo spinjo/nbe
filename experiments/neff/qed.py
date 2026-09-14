@@ -76,12 +76,11 @@ def qed_moments(w, zeta, zeta_w, z01, uz, t, tw):
     return tau, d1, d2, L0, L1
 
 
-def qed_correction(T, mass, order: int, zeta, zeta_w, z01, uz, t, tw, profile_power: int = 1):
+def qed_correction(T, mass, order: int, zeta, zeta_w, z01, uz, t, tw, damp_constants: bool = True):
     """(rho_qed, P_qed) at temperature `T` and comoving electron mass `mass`; degree-4 homogeneous
     in (T, mass). `order` is a plain Python int fixed at construction, never a traced tensor, so the
     branches below are safe under vmap/grad."""
     assert order in (0, 2, 3, 4, 5), f"unsupported qed order {order}"
-    assert profile_power in (0, 1, 2), f"unsupported qed profile power {profile_power}"
     if not order:
         zero = torch.zeros_like(T * mass)
         return zero, zero
@@ -101,40 +100,35 @@ def qed_correction(T, mass, order: int, zeta, zeta_w, z01, uz, t, tw, profile_po
         dp3 = (E_CUBE / (8 * math.pi)) * root * (3 * d1 - d2)
         P, dP = P + p3, dP + dp3
         if order >= 4:
-            p_hi, dp_hi = _high_order(order, p2, dp2, p3, dp3, w, profile_power)
+            p_hi, dp_hi = _high_order(order, p2, dp2, p3, dp3, w, damp_constants)
             P, dP = P + p_hi, dP + dp_hi
     T4 = T**4
     return (3 * P - dP) * T4, P * T4
 
 
-def _high_order(order, p2, dp2, p3, dp3, w, profile_power):
+def _high_order(order, p2, dp2, p3, dp3, w, damp_constants):
     """(P, w dP/dw)/T^4 at O(e^4) and, for order 5, O(e^5). EJLS (D.43)/(D.44) at mu_bar = m_e:
 
         p~^(4) = -e^2 ln(w) p~^(2)_/ln / (6 pi^2) + c_4 e^4 pi^2/45 ,
         p~^(5) = -e^2 ln(w) p~^(3)      / (4 pi^2) + c_5 e^5 pi^2/45 .
 
-    The logs stay exact at finite m_e, the constants are known only in the massless limit; hence
-    `profile_power`, which damps them by (c_2(w)/c_2(0))^k -- 0 is EJLS's own treatment, 1 and 2
-    bracket the one and two electron loops an O(e^4) diagram can carry. EJLS's K(w) = tau/2 and
-    J(w) = d1/2 are beans' own moments, so no new quadrature enters.
+    c_4, c_5 are massless values. damp_constants scales them by p~^(2)_/ln(w)/p~^(2)_/ln(0) so they
+    vanish with the e+- (EJLS fn. 5); False keeps them constant, as EJLS do. EJLS's K(w) = tau/2
+    and J(w) = d1/2.
     """
     log_w = w.clamp(min=torch.finfo(w.dtype).tiny).log()
-    # per power rather than f**k: pow's backward is 0 * inf once the moments underflow to 0
-    f, df = p2 / _P2_MASSLESS, dp2 / _P2_MASSLESS
-    if profile_power == 1:
-        prof, dprof = f, df
-    elif profile_power == 2:
-        prof, dprof = f * f, 2 * f * df
+    if damp_constants:
+        damping, d_damping = p2 / _P2_MASSLESS, dp2 / _P2_MASSLESS
     else:
-        prof, dprof = torch.ones_like(p2), torch.zeros_like(p2)
+        damping, d_damping = torch.ones_like(p2), torch.zeros_like(p2)
 
     c4 = (math.pi**2 / 45) * C4 * E_FOUR
     log4 = -E_SQ / (6 * math.pi**2)
-    P = log4 * log_w * p2 + c4 * prof
-    dP = log4 * (p2 + log_w * dp2) + c4 * dprof
+    P = log4 * log_w * p2 + c4 * damping
+    dP = log4 * (p2 + log_w * dp2) + c4 * d_damping
     if order >= 5:
         c5 = (math.pi**2 / 45) * C5 * E_FIVE
         log5 = -E_SQ / (4 * math.pi**2)
-        P = P + log5 * log_w * p3 + c5 * prof
-        dP = dP + log5 * (p3 + log_w * dp3) + c5 * dprof
+        P = P + log5 * log_w * p3 + c5 * damping
+        dP = dP + log5 * (p3 + log_w * dp3) + c5 * d_damping
     return P, dP

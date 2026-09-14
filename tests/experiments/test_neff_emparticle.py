@@ -2,6 +2,7 @@
 
 import math
 from functools import partial
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -10,6 +11,7 @@ from beans.conditioning import ConditionPrior, LogAxis
 from beans.mlp import MLP
 from beans.particle import EquilibriumParticle
 from experiments.neff.analytic import make_electron
+from experiments.neff.experiment import NeffIIAExperiment, NeffNoMixingExperiment
 from experiments.neff.particle import EMParticle, PhotonParticle
 from tests.experiments.conftest import DOFS_E, ME, em_kwargs, em_particle
 
@@ -77,6 +79,49 @@ def test_qed_fit_quantity_and_moments_agree(qed_order):
     _prepare([em], -0.3)
     ref = float(em.get_energy_density()) + math.pi**2 / 15.0
     assert _em_fit_value(em) == pytest.approx(ref, rel=1e-6)
+
+
+def test_prepare_exposes_the_qed_energy_density():
+    """The N_eff readout adds rho_QED to the photons, so prepare() hands out the term it added."""
+    off, on = em_particle(num_quad=64), em_particle(num_quad=64, qed_order=5)
+    _prepare([off, on], -0.3)
+    d_rho = float(on.get_energy_density()) - float(off.get_energy_density())
+    assert float(on.qed_energy_density) == pytest.approx(d_rho, rel=1e-9)
+
+
+def test_neff_readout_divides_by_photons_plus_rho_qed():
+    """EJLS eq. 5.2: the march and eval readouts take rho_gamma + rho_QED, not the photons alone."""
+    em = em_particle(num_quad=64, qed_order=5, qed_damp_constants=False)
+    _prepare([em], 3.0)  # e+- gone, so rho_QED is the kept constants' photon-gas term
+    photon = SimpleNamespace(get_energy_density=lambda: torch.tensor([math.pi**2 / 15]))
+    stub = SimpleNamespace(photon=photon, electron=em)
+    rho_qed = float(em.qed_energy_density)
+    assert rho_qed != 0.0
+    got = NeffNoMixingExperiment._rho_em_readout(stub)
+    assert got == pytest.approx(math.pi**2 / 15 + rho_qed, rel=1e-14)
+
+
+def test_iia_endpoint_readout_divides_by_photons_plus_rho_qed():
+    """The per-mass IIA endpoint takes the same eq. 5.2 denominator, row by row."""
+    em = em_particle(num_quad=64, qed_order=5, qed_damp_constants=False)
+    em.set_logx(3.0)
+    rho_gamma, rho_nu = torch.tensor([0.6, 0.7]), torch.tensor([1.1, 1.3])
+    photon = SimpleNamespace(prepare=lambda c: None, get_energy_density=lambda: rho_gamma)
+    nu = SimpleNamespace(prepare=lambda c: None, get_energy_density=lambda: rho_nu)
+    stub = SimpleNamespace(
+        electron=em,
+        photon=photon,
+        particles=[nu],
+        em_only=False,
+        eval_conditions=torch.zeros(2, 0),
+        condition0=torch.zeros(1, 0),
+    )
+    em.prepare(stub.eval_conditions)
+    rho_qed = em.qed_energy_density.clone()
+    _, neff = NeffIIAExperiment._endpoint_by_mass(stub)
+    want = 8 / 7 * (11 / 4) ** (4 / 3) * rho_nu / (rho_gamma + rho_qed)
+    assert neff == pytest.approx(want.tolist(), rel=1e-14)
+    assert (rho_qed != 0).all()
 
 
 def test_qed_preserves_moment_shapes():

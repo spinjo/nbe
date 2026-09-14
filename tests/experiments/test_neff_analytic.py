@@ -9,6 +9,7 @@ from experiments.neff.analytic import (
     make_electron,
 )
 from experiments.neff.particle import BSMEMParticle
+from experiments.neff.qed import C4, C5, E_FIVE, E_FOUR
 from tests.experiments.conftest import DOFS_E, ME, em_kwargs, em_particle
 
 # the paper's chi^2 minimum: phi at 10 MeV, A' at r = 2.01
@@ -53,6 +54,17 @@ def test_entropy_reference_tracks_the_qed_eos(qed_order, dneff):
     T_qed = em_temperature_entropy(4.0, **kw, qed=qed)
     got = -12.0 * (T_qed - T_EM_ASYMPTOTE) / T_EM_ASYMPTOTE
     assert got == pytest.approx(dneff, rel=1e-3)
+
+
+def test_entropy_reference_carries_a_kept_qed_constant():
+    """Kept c_4, c_5 stay in the photon gas and shift the late T_EM by (1+delta)^(-1/3)."""
+    kw = dict(logx0=-8.0, me=ME, mass0=ME, dofs_g=2, T0=1.0, electron=_ref_electron())
+    kept = em_particle(num_quad=64, qed_order=5, qed_damp_constants=False).qed_eos_reference()
+    damped = em_particle(num_quad=64, qed_order=5).qed_eos_reference()
+    a_kept, a_damped = em_asymptote(**kw, qed=kept), em_asymptote(**kw, qed=damped)
+    delta = C4 * E_FOUR + C5 * E_FIVE
+    assert a_kept / a_damped == pytest.approx((1 + delta) ** (-1 / 3), rel=1e-9)
+    assert em_temperature_entropy(4.0, **kw, qed=kept) == pytest.approx(a_kept, rel=1e-10)
 
 
 def test_entropy_reference_tracks_the_bsm_eos():

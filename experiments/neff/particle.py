@@ -27,7 +27,7 @@ class EMParticle(EquilibriumParticle):
         photon_dofs: int = 2,
         qed_order: int = 0,
         qed_num_quad_2d: int = 32,
-        qed_profile_power: int = 1,
+        qed_damp_constants: bool = True,
         condition_prior=None,
         solver_diag_shift: float | None = None,
         **kwargs,
@@ -40,7 +40,7 @@ class EMParticle(EquilibriumParticle):
         assert self.condition_prior.dim == self.condition_dim, "EM condition channels != prior axes"
         self.photon_dofs = photon_dofs
         self.qed_order = qed_order
-        self.qed_profile_power = qed_profile_power
+        self.qed_damp_constants = qed_damp_constants
         assert not self.qed_order or self.dofs == 4, "qed.py bakes in the e+- dofs=4 prefactor"
         # frozen at construction: m/T crosses the laguerre/hermgauss threshold as x evolves
         nodes, weights = get_nodes_weights(self.num_quad, use_hermgauss=self._use_hermgauss)
@@ -50,6 +50,7 @@ class EMParticle(EquilibriumParticle):
         self.register_buffer("_qed_2d", qed_2d, persistent=False)
         self.supports_pins = False  # T is the fit target, so a pin on it would be circular
         self.ideal_rho_plus_P = None  # rho_e + P_e of the ideal pair, per row; set by prepare()
+        self.qed_energy_density = None  # rho_QED per row, for the N_eff readout; set by prepare()
 
     def _electron_energy(self, T, mass):
         # rho alone from the mu=0 fermion branch on the frozen nodes; the base builds four moments
@@ -72,7 +73,7 @@ class EMParticle(EquilibriumParticle):
             self._em_nodes,
             self._em_weights,
             *self._qed_2d,
-            profile_power=self.qed_profile_power,
+            damp_constants=self.qed_damp_constants,
         )
 
     def qed_eos_reference(self):
@@ -93,6 +94,7 @@ class EMParticle(EquilibriumParticle):
         self.ideal_rho_plus_P = (self.energy_density + self.pressure_density).detach()
         # keeps the accessors in step with _rho_em; eta/number stay ideal; an (n,1) here goes (n,n)
         rho_qed, P_qed = self.qed_eos(self.get_temperature(), self.mass)
+        self.qed_energy_density = rho_qed
         self.energy_density = self.energy_density + rho_qed
         self.pressure_density = self.pressure_density + P_qed
 

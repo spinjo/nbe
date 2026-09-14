@@ -5,8 +5,8 @@
 #
 # History of this line: 3.043919 was the pre-2026-09-02 input set at qed_order=3 (hscan8b). The
 # NuFIT 6.1 angles, the ht_me couplings and the self-potential moved it by -176.6e-6 (nbe1; the
-# couplings are -179.8e-6 of that), and qed_order 3 -> 4 (set below) by +44.8e-6. The legacy point
-# is reproduced by nbe2's `legacy` arm (NEFF_BUDGET.md §3.5).
+# couplings are -179.8e-6 of that), and qed_order 3 -> 4 by +44.8e-6; 4 -> 5 is -0.3 +- 2.7e-6 and
+# not applied. The legacy point is reproduced by nbe2's `legacy` arm (NEFF_BUDGET.md §3.5).
 #
 # The bar is the num_quad ladder spread, not the statistical sem of a single rung: the 16/24/32/48
 # ladder alternates instead of converging, and whether that is an unexplained quadrature bias or
@@ -27,5 +27,5 @@ defaults:
 
 exp_name: neff_precision
 
-# Nothing else. qed_order 4 is the family default (neff.yaml, moved there 2026-09-07 because it is
-# free), so this file is leg + rung and nothing may be added to it without moving the quoted number.
+# Nothing else. qed_order is the family default (neff.yaml), so this file is leg + rung and nothing
+# may be added to it without moving the quoted number.
