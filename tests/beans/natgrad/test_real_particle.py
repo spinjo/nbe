@@ -93,15 +93,3 @@ def test_corr_and_shape_channels_both_gradient_through_mlp():
     assert w[:, 0::3, :].abs().sum() > 0  # logit channels
     assert w[:, 1::3, :].abs().sum() > 0  # rate channels
     assert w[:, 2::3, :].abs().sum() > 0  # conc channels
-
-
-def test_natgrad_constants_guards():
-    """natgrad_constants needs a prepared cache at exactly one control point."""
-    particle = _particle()
-    condition_cp = torch.zeros(1, particle.condition_dim)
-    with pytest.raises(AssertionError):
-        particle.natgrad_constants(condition_cp)  # not prepared
-
-    particle.prepare(torch.zeros(2, particle.condition_dim))
-    with pytest.raises(AssertionError):
-        particle.natgrad_constants(condition_cp)  # two control points

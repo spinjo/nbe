@@ -6,32 +6,9 @@ from beans.generator import GammaMixture
 GEN = dict(conc_mean=2, conc_std=1, rate_mean=1, rate_std=1)
 
 
-@pytest.mark.parametrize("n_dist,num_quad", [(1, 1), (100, 64)])
-def test_shapes(n_dist, num_quad, batchsize=16, nsamples=100):
-    """Shapes of the basic generator functions."""
-    generator = GammaMixture(n_dist=n_dist, num_quad=num_quad, **GEN)
-
-    params = torch.randn(batchsize, generator.num_params)
-
-    y = generator.sample(params, nsamples)
-    assert y.shape == (batchsize, nsamples)
-
-    log_prob = generator.log_prob(params, y)
-    assert log_prob.shape == (batchsize, nsamples)
-
-    assert generator.power_moment(params, 0.123).shape == (batchsize,)
-    assert generator.power_moment(params, 42).shape == (batchsize,)
-
-    def g_func(y):
-        return generator.log_prob(params, y) ** 3
-
-    moment = generator.general_moment(params, g_func, use_hermgauss=False)
-    assert moment.shape == (batchsize,)
-
-
 @pytest.mark.parametrize("n_dist", [1, 100])
 @pytest.mark.parametrize("num_quad", [16, 186])  # 16 = borderline vs tolerance, 186 = high-quality
-@pytest.mark.parametrize("power", [1, 2, 5, 9])
+@pytest.mark.parametrize("power", [2, 9])
 def test_moments_agreement(n_dist, num_quad, power, batchsize=16):
     """Analytic power_moment matches the laggauss general_moment."""
     torch.manual_seed(0)

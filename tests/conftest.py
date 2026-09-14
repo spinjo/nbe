@@ -11,8 +11,8 @@ from beans.particle import EquilibriumParticle, LearnedParticle
 
 # Test tensors are small enough that the thread pool costs an order of magnitude more than the math.
 torch.set_num_threads(1)
-# as experiments/base_experiment.py: past the default limit the compiled kernels silently run eager
-torch._dynamo.config.recompile_limit = 32
+# Tests check the math, not the compiler: every new shape recompiles, which more than doubled the suite.
+torch._dynamo.config.disable = True
 
 GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)
 TINY_MLP = partial(MLP, hidden_channels=8, hidden_layers=2, activation="tanh")

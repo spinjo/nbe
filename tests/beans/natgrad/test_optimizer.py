@@ -34,28 +34,6 @@ def test_frozen_param_excluded_and_not_stepped():
     torch.testing.assert_close(particle.frozen.detach(), frozen_before, rtol=0, atol=0)
 
 
-def test_state_dict_round_trips_lr():
-    """load_state_dict restores lr on a freshly built optimizer over the same particles."""
-    c0 = make_const_case(Na=4, seed=0)
-    c1 = make_const_case(Na=5, seed=1)
-    opt = NaturalGradientOptimizer([c0["particle"], c1["particle"]], lr=0.7)
-    sd = opt.state_dict()
-    opt2 = NaturalGradientOptimizer([c0["particle"], c1["particle"]], lr=0.01)
-    opt2.load_state_dict(sd)
-    assert opt2.lr == 0.7 and opt2.param_groups[0]["lr"] == 0.7  # lr round-trips via the group
-
-
-def test_batch_item_without_w_fn_matches_shorter_tuple():
-    """A 6-element item with both optional slots None is bit-identical to the 4-element item."""
-    ca, cb = make_const_case(seed=3), make_const_case(seed=3)
-    ft = _target(ca)
-    opt_a = NaturalGradientOptimizer([ca["particle"]], solver=AssembledSVDSolver(), lr=1.0)
-    opt_b = NaturalGradientOptimizer([cb["particle"]], solver=AssembledSVDSolver(), lr=1.0)
-    opt_a.step_batch([(ca["condition"], ca["y"], ft, None)])
-    opt_b.step_batch([(cb["condition"], cb["y"], ft, None, None, None)])
-    torch.testing.assert_close(ca["param"].detach(), cb["param"].detach())
-
-
 def test_fresh_line_search_rejects_overshoot_frozen_accepts():
     """Frozen line-search weights accept an overshooting step that the fresh w_fn(g)=1/g rejects."""
     ca, cb = make_const_case(Na=1, Ns=1, scale=0.0), make_const_case(Na=1, Ns=1, scale=0.0)

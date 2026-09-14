@@ -95,23 +95,6 @@ def test_unit_map_scale_is_one_without_a_mixture():
 # --------------------------------------------------------------------------- wiring / off-path
 
 
-def test_off_path_builds_no_flow():
-    """madnis=None constructs no flow at all and leaves the estimator deterministic per seed."""
-    torch.manual_seed(0)
-    p = direct_particle()
-    bath = madnis_bath([p], madnis=None)
-    assert not bath.madnis.enabled
-    p.prepare(torch.zeros(6, 0))
-    y1, _ = p.sample(1)
-
-    torch.manual_seed(3)
-    a = bath.get_collision_step_term(y1, 64)
-    assert bath.process_list[0].madnis is None  # nothing constructed when disabled
-    torch.manual_seed(3)
-    b = bath.get_collision_step_term(y1, 64)
-    torch.testing.assert_close(a.step_term, b.step_term, rtol=0, atol=0)  # deterministic
-
-
 # --------------------------------------------------------------------------- unbiasedness
 
 

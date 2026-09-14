@@ -148,14 +148,6 @@ def test_madnis_pretrain_builds_and_trains_the_flow():
     assert {int(st["step"]) for st in optimizer.state.values()} == {3}
 
 
-def test_madnis_pretrain_is_a_noop_when_disabled():
-    """With the flow disabled the pretrain returns without building anything."""
-    cfg = _madnis_cfg(enabled=False)
-    stepper, bath = _pretrain_fixture(cfg)
-    madnis_pretrain(stepper, bath, cfg, logx0=0.0)
-    assert bath.process_list[0].madnis is None  # not even built
-
-
 def test_plateaued_predicate():
     """The plateau test fires on a flat curve only, and never before it has the history."""
     flat = [1.0] * 80

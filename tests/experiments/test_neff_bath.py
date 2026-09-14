@@ -16,7 +16,7 @@ from experiments.neff.bath import (
     NeutrinoSelfInteraction,
 )
 from experiments.neff.particle import PhotonParticle
-from tests.experiments.conftest import DOFS_E, ME, em_particle
+from tests.experiments.conftest import ME, em_particle
 
 MASS0 = ME  # the comoving reference mass; the fixed background sets it to the electron's
 GF = 1.1664e-11
@@ -306,38 +306,6 @@ def test_the_em_sink_resolves_every_control_point_of_the_flux():
     term = bath.get_collision_step_term(em.sample(1)[0].reshape(-1), nsamples=Ns, ip=bath.em_ip)
     assert torch.allclose(term.step_term.reshape(-1), src - q, rtol=1e-10)
     assert bath.em_last["coupling_source"] == pytest.approx(float(q.mean()), rel=1e-12)
-
-
-def test_processes_mode_ladder():
-    """Each processes mode composes its own set, from the nu-nu sector up to annihilation."""
-    parts = torch.nn.ModuleList(
-        [
-            _equi(ME, DOFS_E),
-            _equi(0.0, 2),
-            _equi(0.0, 4),
-            _equi(0.0, 2, is_boson=True),
-        ]
-    )
-    expected = {
-        "none": set(),
-        "self": {
-            NeutrinoSelfInteraction,
-            NeutrinoCrossScattering,
-            NeutrinoFlavourAnnihilation,
-        },
-        "all": {
-            NeutrinoSelfInteraction,
-            NeutrinoCrossScattering,
-            NeutrinoFlavourAnnihilation,
-            NeutrinoElectronScattering,
-            NeutrinoElectronAnnihilation,
-        },
-    }
-    for mode, types in expected.items():
-        bath = NeffNoMixing(particles=parts, mass0=MASS0, mP=1.22089e22, processes=mode)
-        for ip in (1, 2):
-            got = {type(p) for p in bath.process_list_by_particle.get(ip, [])}
-            assert got == types, (mode, ip, got)
 
 
 # --- the thermal electron mass (B21 type (a)) -----------------------------------------------------

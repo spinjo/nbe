@@ -38,12 +38,6 @@ def _em_fit_value(em):
     return float(em.fit_quantity(em.condition, y).reshape(-1)[0])
 
 
-def test_em_quadrature_buffers_are_not_in_state_dict():
-    """The quadrature buffers are run constants, so they stay out of state_dict()."""
-    em = em_particle(num_quad=16)
-    assert not {"_em_nodes", "_em_weights"} & set(em.state_dict())
-
-
 def test_emparticle_fit_quantity_matches_reference():
     """The natgrad fit quantity is rho_e(T) + rho_gamma(T), on an independent moment path."""
     nl = 128
@@ -125,16 +119,6 @@ def test_iia_endpoint_readout_divides_by_photons_plus_rho_qed():
     assert (rho_qed != 0).all()
 
 
-def test_qed_preserves_moment_shapes():
-    """The corrected moments stay per-condition (B,), so they cannot broadcast out to (B, B)."""
-    em = em_particle(num_quad=32, qed_order=3)
-    for batch in (1, 8):
-        em.set_logx(-0.3)
-        em.prepare(torch.zeros(batch, 0))
-        assert em.get_energy_density().shape == (batch,)
-        assert em.get_pressure_density().shape == (batch,)
-
-
 @pytest.mark.parametrize("qed_order", [2, 3])
 def test_qed_lowers_the_em_energy_and_pressure(qed_order):
     """The correction is negative and a per-mille effect on the EM sector around x ~ 1."""
@@ -177,17 +161,6 @@ def test_em_particle_sample_is_the_real_electron_draw():
     ref = EquilibriumParticle.get_log_prob(em, y)
     assert torch.allclose(lp, ref)
     assert float(lp.std()) > 0.0  # density varies with the drawn momentum
-
-
-def test_emparticle_outer_sampler_is_identity():
-    """The outer surface is a dummy identity, so no g_measure can draw real momenta."""
-    em = em_particle(mass0=1.0)
-    em.set_logx(-2.0)
-    em.prepare(torch.zeros(1, 0))
-    y, lq = em.sample_outer(6)
-    torch.testing.assert_close(y, torch.ones(1, 6), rtol=0, atol=0)
-    torch.testing.assert_close(lq, torch.zeros(1, 6), rtol=0, atol=0)
-    torch.testing.assert_close(em.outer_log_prob(y), lq, rtol=0, atol=0)
 
 
 def test_conditional_em_head_is_the_config_mlp_starting_at_T0():

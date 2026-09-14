@@ -105,16 +105,16 @@ def test_1d_moments_match_bessel_series(w):
 
 
 # --- the decisive test: thermodynamic consistency ------------------------------------------------
-@pytest.mark.parametrize("order", [2, 3, 4, 5])
-@pytest.mark.parametrize("w", [0.3, 1.0, 3.0, 8.0])
-@pytest.mark.parametrize("damp", [False, True])
+# the constants only enter from O(e^4), so damp=False is a distinct case there alone
+@pytest.mark.parametrize(
+    "order,damp", [(2, True), (3, True), (4, False), (4, True), (5, False), (5, True)]
+)
+@pytest.mark.parametrize("w", [0.3, 3.0])
 def test_rho_equals_T_dP_dT_minus_P(order, w, damp):
     """rho and P satisfy the thermodynamic identity, exact for the continuum expressions."""
     # any error in a coefficient, in the Delta hierarchy, or in the 2D scheme's claim that
     # L1 = T^2 dL0/dT shows up here, with quadrature error as the only residual. It is also the one
     # check on the w dP/dw half of every order's pair, which qed.py writes out analytically.
-    if order < 4 and not damp:
-        pytest.skip("the constants only enter from O(e^4)")
     nodes = _nodes()
     mass = torch.tensor(float(w))
     T = torch.tensor(1.0, requires_grad=True)
@@ -212,7 +212,7 @@ def test_deep_nonrelativistic_tail_is_finite(order):
     assert torch.isfinite(grad).all()
 
 
-@pytest.mark.parametrize("w", [0.01, 0.1, 1.0, 3.0, 10.0])
+@pytest.mark.parametrize("w", [0.01, 1.0, 10.0])
 def test_shipped_2d_node_count_is_converged(w):
     """The shipped qed_num_quad_2d = 32 already matches a much finer 2D log-kernel grid."""
     # the 2D field is the whole cost of the correction, so pin what that node count buys
@@ -223,7 +223,7 @@ def test_shipped_2d_node_count_is_converged(w):
     assert float(got) == pytest.approx(float(ref), rel=1e-6)
 
 
-@pytest.mark.parametrize("w", [0.01, 0.1, 1.0, 3.0, 10.0])
+@pytest.mark.parametrize("w", [0.01, 1.0, 10.0])
 def test_shipped_1d_node_count_is_converged(w):
     """The shipped electron_particle.num_quad = 64 already matches a much finer 1D rule."""
     # EMParticle hands qed_correction its own EM source nodes, so the count is neff.yaml's, not

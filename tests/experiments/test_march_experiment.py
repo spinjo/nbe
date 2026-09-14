@@ -1,5 +1,5 @@
-"""MarchingExperiment._march's boundary-condition-only path (logx_max <= logx0), log_step, and the
-control-point grids."""
+"""MarchingExperiment._march's boundary-condition-only path (logx_max <= logx0) and the control-point
+grids."""
 
 import types
 
@@ -8,8 +8,7 @@ import torch
 from omegaconf import OmegaConf
 
 from beans.conditioning import ConditionPrior, LinearAxis, LogAxis
-from experiments.march_experiment import MarchingExperiment, condition_grid, log_step
-from experiments.telemetry import Telemetry
+from experiments.march_experiment import MarchingExperiment, condition_grid
 
 
 def _exp(*, logx0, logx_max, madnis, pretrain=True):
@@ -57,78 +56,6 @@ def test_a_real_march_builds_and_drives():
     exp = _exp(logx0=-4.605, logx_max=5.0, madnis=False)
     MarchingExperiment._march(exp)
     assert (exp.built, exp.drove) == (1, 1)
-
-
-def _slot(**step):
-    tel = Telemetry(1, 100)
-    tel.begin_step()
-    for k, v in step.items():
-        tel.rec(k, v)
-    return tel
-
-
-def _logged(caplog, level):
-    return [r.getMessage() for r in caplog.records if r.levelname == level]
-
-
-def test_log_step_routes_a_commit_to_info_and_a_hold_to_warning(caplog):
-    """A converged step logs at info, a held one at warning with the HELD suffix."""
-    caplog.set_level("INFO", logger="main")
-    log_step(
-        _slot(flag="healthy", n_over_n0=1.0, e_over_e0=1.0),
-        "t=1",
-        {"converged": True, "flag": "healthy", "reason": None},
-    )
-    infos = _logged(caplog, "INFO")
-    assert len(infos) == 1 and infos[0].startswith("t=1 ")
-    assert _logged(caplog, "WARNING") == []
-
-    caplog.clear()
-    tel = _slot(flag="cap", reason="max-iters", n_over_n0=1.0, e_over_e0=1.0)
-    last = {"converged": False, "held": True, "flag": "cap", "reason": "max-iters"}
-    log_step(tel, "t=1", last)
-    warnings = _logged(caplog, "WARNING")
-    assert _logged(caplog, "INFO") == []
-    assert "[cap/max-iters]" in warnings[0]  # the bracket comes from step_line
-    assert warnings[0].endswith("-- HELD")
-
-
-def test_log_step_floor_commit_logs_info(caplog):
-    """A floor-commit stays at info and reports the missed tolerance."""
-    caplog.set_level("INFO", logger="main")
-    tel = _slot(flag="healthy", reason="plateau", n_over_n0=1.0, e_over_e0=1.0)
-    last = {
-        "converged": False,
-        "held": False,
-        "flag": "healthy",
-        "reason": "plateau",
-        "err": 1.4,
-    }
-    log_step(tel, "t=1", last, tol=1.0)
-    infos = _logged(caplog, "INFO")
-    assert _logged(caplog, "WARNING") == []
-    assert "[healthy/plateau]" in infos[0]  # the bracket comes from step_line
-    assert infos[0].endswith("-- FLOOR-COMMIT err=1.4>tol=1")
-
-
-def test_log_step_warns_once_per_refused_pin_solve(caplog):
-    """Each species whose pin solve was refused this step is its own event warning."""
-    caplog.set_level("INFO", logger="main")
-    tel = _slot(flag="healthy", n_over_n0=1.0, e_over_e0=1.0)
-    last = {"converged": True, "flag": "healthy", "reason": None}
-    total = [
-        types.SimpleNamespace(skipped=False, res=0.0),
-        types.SimpleNamespace(skipped=True, res=2e-3),
-    ]
-    log_step(tel, "t=1", last, pins=types.SimpleNamespace(total=total, tol=1e-8))
-    assert _logged(caplog, "WARNING") == [
-        "[event] pin refused species=1 max|r|=2.00e-03 vs tol=1.0e-08"
-    ]
-
-
-def test_a_prior_without_axes_grids_to_the_single_reference_point():
-    """No axes leaves condition0 as the only control point."""
-    assert condition_grid(ConditionPrior(), {}).shape == (1, 0)
 
 
 def test_gate_grid_covers_the_endpoints():

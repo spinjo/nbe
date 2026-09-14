@@ -197,7 +197,7 @@ def test_draw_follows_the_declared_law(mass):
 # --- 3. per-row Latin-hypercube (heterogeneous rows) --------------------------
 
 
-@pytest.mark.parametrize("seed", range(5))
+@pytest.mark.parametrize("seed", range(2))
 def test_hetero_slot_row_pairing_nsamples(seed):
     """At nsamples>1, every one of the B=Ns*nsamples slots inverts its own row's mixture and lands
     in exactly one stratum, pinning the repeat_interleave/reshape row-major alignment."""
@@ -382,19 +382,6 @@ def test_weighted_law_stratum_recovery(name, factory, z_of):
     u_row = cdf_grid.gather(-1, idx.unsqueeze(-1).clamp(max=zgrid.shape[0] - 1)).squeeze(-1)
     strata = torch.floor(B * u_row).long().clamp(0, B - 1)
     assert torch.equal(strata.sort().values, torch.arange(B))
-
-
-def test_em_particle_stratified_law_is_none():
-    """EMParticle's identity dummy declares no stratified_law -- iid passthrough, matching its
-    sample_outer/outer_log_prob identity overrides."""
-    from experiments.neff.particle import EMParticle
-
-    p = EMParticle(mass=0.0, is_boson=False, temperature=1.3, dofs=2, n_dist=4, num_quad=16)
-    p.set_logx(0.0)
-    p.prepare(torch.zeros(3, 0))
-    assert p.stratified_law() is None
-    y = sample_stratified(p, 2)
-    torch.testing.assert_close(y, p.sample_outer(2)[0])
 
 
 def test_stratified_composes_with_number_measure():

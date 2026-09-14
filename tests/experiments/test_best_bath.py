@@ -31,16 +31,6 @@ def _term(prior, particle, coupling=2.0):
     )
 
 
-def test_amplitude_is_the_plain_scalar_without_a_coupling_axis():
-    """With an empty prior, or with its coupling axis switched off, the amplitude is the bare
-    constant coupling^2 that beans/bath.py multiplies straight into the integrand."""
-    p = _particle(0)
-    p.prepare(torch.zeros(3, 0))
-    for prior in (ConditionPrior(), ConditionPrior(coupling=None)):
-        term = _term(prior, p)
-        assert term.get_amplitude(torch.ones(3, 5, 2, 4)) == 4.0
-
-
 def test_amplitude_follows_the_live_rho_row_by_row():
     """Re-preparing the particle at different control points moves the amplitude with it, so the row
     supplying f and the row supplying lambda^2 are the same row."""

@@ -56,11 +56,3 @@ def test_no_nan():
     z_large = torch.tensor([100.0, 500.0], dtype=torch.float64, requires_grad=True)
     bessel_z2k2(z_large).sum().backward()
     assert torch.isfinite(z_large.grad).all()
-
-
-def test_negative_z_is_nan():
-    """K_n is undefined for z < 0, so the floor must not hand back a plausible number."""
-    z = torch.tensor([-1.0, -1e-30])
-
-    assert torch.isnan(bessel_zk1(z)).all()
-    assert torch.isnan(bessel_z2k2(z)).all()

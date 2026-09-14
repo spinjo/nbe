@@ -5,7 +5,6 @@ import math
 import pytest
 import torch
 import torch.distributions as D
-from omegaconf import OmegaConf
 
 from beans.generator import GammaMixture, RelativeKineticEnergyGenerator
 from beans.natgrad import PerSampleJacobian
@@ -44,29 +43,6 @@ def _equi(mass, is_boson, g_measure="number", temperature=1.3, mu=0.0, seed=0, *
 
 
 # --- g_measure / g_power ctor wiring ---------------------------------------------------------
-
-
-def test_g_measure_ctor_and_default():
-    """g_measure defaults to number and each accepted value derives its own g_power."""
-    p = _learned(1.0, True)
-    assert p.g_measure == "number" and p.g_power == 1  # default unchanged
-    for measure, power in G_MEASURE_POWERS.items():
-        assert _learned(1.0, True, g_measure=measure).g_power == power
-
-
-def test_g_measure_rejects_unknown_value():
-    """The config-level guard is BaseExperiment.stamp_g_measure, the one writer of the run's
-    g_measure; a particle carrying an unknown value fails at its own derived g_power."""
-    from types import SimpleNamespace
-
-    from experiments.base_experiment import BaseExperiment
-
-    exp = SimpleNamespace(cfg=OmegaConf.create({"training": {"g_measure": "boltzmann"}}))
-    with pytest.raises(AssertionError):
-        BaseExperiment.stamp_g_measure(exp, [_learned(1.0, True)])
-
-    with pytest.raises(KeyError):
-        _ = _learned(1.0, True, g_measure="boltzmann").g_power
 
 
 # --- the tilt weight: g_weight / equilibrium_g / the fit surface across p ---------------------

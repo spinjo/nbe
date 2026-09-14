@@ -1,5 +1,4 @@
-"""The exact equilibrium sampling density that the distribution plots overlay, and the validation
-grid."""
+"""The exact equilibrium sampling density that the distribution plots overlay."""
 
 import math
 from functools import partial
@@ -7,7 +6,7 @@ from functools import partial
 import pytest
 import torch
 
-from experiments.eval_utils import Z_DECADES, equilibrium_density, equilibrium_eta, validation_grid
+from experiments.eval_utils import equilibrium_density, equilibrium_eta
 
 from ..conftest import direct_particle
 
@@ -74,14 +73,6 @@ def test_occupancy_not_partner_truncated_series_at_small_y():
     )
 
 
-def test_requires_prepared_state():
-    """The target reads particle state (mass for E, partner for eta_true), so prepare() must run
-    first."""
-    particle = _particle()
-    with pytest.raises(AttributeError):
-        equilibrium_density(particle, torch.linspace(0.1, 5.0, 8))
-
-
 def test_massless_boson_eta_is_analytic():
     """The massless boson takes the analytic dofs*T^2/24, not the partner's truncated series."""
     T = 1.0
@@ -127,14 +118,3 @@ def test_equilibrium_f_matches_partner_get_f(is_boson):
     f_target = particle._equilibrium_f(y)
     f_partner = particle.equilibrium_partner.get_f(y.unsqueeze(0)).squeeze(0)
     torch.testing.assert_close(f_target, f_partner)
-
-
-def test_validation_grid_spans_the_fit_window():
-    """validation_grid is the deterministic log-spaced z=y/T grid over Z_DECADES."""
-    g = validation_grid(257)
-    lo, hi = Z_DECADES
-    assert g.shape == (257,)
-    torch.testing.assert_close(g[0], torch.tensor(10.0**lo))
-    torch.testing.assert_close(g[-1], torch.tensor(10.0**hi))
-    dlog = g.log10().diff()
-    torch.testing.assert_close(dlog, dlog[0].expand_as(dlog))

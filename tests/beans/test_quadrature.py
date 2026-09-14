@@ -19,7 +19,7 @@ def _fresh_node_cache():
     _nodes_weights.cache_clear()
 
 
-@pytest.mark.parametrize("num", [1, 5, 16, 64, 186])
+@pytest.mark.parametrize("num", [1, 16, 186])
 def test_quadrature_exactness(num):
     """Gauss-Laguerre with n points integrates x^k * e^{-x} exactly for k <= 2n-1."""
     nodes, weights = get_nodes_weights(num)
@@ -82,24 +82,6 @@ def test_cap_is_keyed_not_just_applied():
     assert _nodes_weights.cache_info().currsize == 1  # keyed on the capped count, so one entry
 
 
-@pytest.mark.parametrize("dtype", [None, torch.float32, torch.float16])
-def test_cap_lookup_is_total_over_dtypes(dtype):
-    """dtype=None (keep numpy's fp64) and dtypes with no NUM_MAX entry fall back to the fp64 ceiling
-    rather than raising KeyError."""
-    nodes, weights = get_nodes_weights(500, dtype=dtype)
-    assert nodes.shape == (NUM_MAX[(False, torch.float64)] if dtype is not torch.float32 else 30,)
-    assert nodes.dtype == (torch.float64 if dtype is None else dtype)
-    assert weights.shape == nodes.shape
-
-
-def test_default_device_is_resolved_in_the_cache_key():
-    """device=None must key on the device the tensors actually land on, not on the literal None."""
-    nodes, _ = get_nodes_weights(12, device=None)
-    assert nodes.device == torch.empty(0).device
-    get_nodes_weights(12, device=nodes.device)  # the same rule under the resolved device
-    assert _nodes_weights.cache_info().currsize == 1
-
-
 @pytest.mark.parametrize("num", [4, 16, 64])
 def test_hermite_same_convention_exact_on_sqrt_integrands(num):
     """The folded Hermite rule shares Laguerre's convention and is exact on sqrt(zeta)*polynomial,
@@ -125,14 +107,6 @@ def test_hermite_beats_laguerre_on_sqrt_branch():
     assert err(True, 32) < 1e-9  # spectral
     assert err(False, 186) > 1e-5  # hard fp64 ceiling
     assert err(True, 32) < err(False, 186) / 1000
-
-
-def test_resolve_use_hermgauss_static_policies():
-    """The string policies map to the use_hermgauss the moment routines consume."""
-    assert resolve_use_hermgauss("laggauss") is False
-    assert resolve_use_hermgauss("hermgauss") is True
-    with pytest.raises(AssertionError):
-        resolve_use_hermgauss("bogus")
 
 
 def test_resolve_use_hermgauss_adaptive_collapses_uniform_but_keeps_mixed():

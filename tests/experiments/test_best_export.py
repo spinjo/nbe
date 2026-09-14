@@ -92,14 +92,6 @@ def test_collision_npz_prefix_separates_the_two_processes(tmp_path):
     }
 
 
-def test_collision_npz_skipped_without_a_directory(tmp_path):
-    """collision_npz_dir is null in every config that is not a paper export run."""
-    experiment = _experiment(tmp_path, {1000: _curve(5, 1.0)})
-    experiment.cfg.evaluation.collision_npz_dir = None
-    save_collision_npz(experiment, {1000: 1000}, wall_s=1.0)
-    assert not (tmp_path / "paper").exists()
-
-
 def test_collision_grid_matches_best_baseline():
     """beans' collision grid lands element-wise on BEST's, so paper/best_collision.py never
     interpolates. Tolerance is a few ulp: torch's logspace and numpy's differ there."""

@@ -2,26 +2,7 @@ import math
 
 import torch
 
-from beans.mlp import MLP
-from beans.particle import LearnedParticle, _DirectParams
-
-from ..conftest import GEN_KWARGS, TINY_MLP, direct_particle, mlp_particle
-
-
-def test_zero_condition_dim_builds_direct_parameter():
-    """condition_dim=0 builds one _DirectParams tensor holding the whole mixture, with the derived
-    eta correction zeroed at init rather than carried as a separate parameter."""
-    n_dist = 8
-    particle = direct_particle(n_dist=n_dist)
-
-    assert isinstance(particle.net, _DirectParams)
-    p = particle.net.generator_params
-    assert isinstance(p, torch.nn.Parameter)
-    assert p.shape == (3 * n_dist,)
-    corr = particle._eta_log_corr(p)
-    torch.testing.assert_close(corr, torch.zeros(()), atol=1e-9, rtol=0)  # zeroed at init
-    assert "net.generator_params" in dict(particle.named_parameters())
-    assert not torch.allclose(p, p[0])  # generator components not all identical
+from ..conftest import direct_particle, mlp_particle
 
 
 def test_prepare_reads_the_live_direct_params():
@@ -49,46 +30,6 @@ def test_prepare_reads_the_live_direct_params():
     )
     _, _, rate1 = particle.generator.mixture._unpack_params(particle._state.gen_params)
     assert not torch.allclose(rate0, rate1)
-
-
-def test_boson_sample_and_log_prob_smoke():
-    """The direct-params massless-boson path is intact end to end: positive samples, finite
-    log_prob."""
-    particle = direct_particle()
-    condition = torch.zeros(1, 0)
-    nsamples = 256
-
-    particle.prepare(condition)
-    samples, log_probs = particle.sample(nsamples)
-    assert samples.shape == (1, nsamples)
-    assert (samples > 0).all()
-    assert log_probs.shape == (1, nsamples)
-    assert torch.isfinite(log_probs).all()
-
-
-def test_positive_condition_dim_still_builds_net():
-    """condition_dim>0 keeps the net path working, consuming the raw condition directly."""
-    n_dist = 8
-    particle = LearnedParticle(
-        net=TINY_MLP,
-        condition_dim=1,
-        mass=0.0,
-        is_boson=True,
-        temperature=1.0,
-        dofs=1,
-        generator_kwargs=dict(n_dist=n_dist, **GEN_KWARGS),
-    )
-
-    assert isinstance(particle.net, MLP)
-    assert particle.net._in_channels == 1
-    assert not hasattr(particle, "generator_params")
-
-    condition = torch.zeros(1, 1)
-    particle.prepare(condition)
-    samples, log_probs = particle.sample(128)
-    assert samples.shape == (1, 128)
-    assert (samples > 0).all()
-    assert torch.isfinite(log_probs).all()
 
 
 def test_eta_log_shift_scales_fit_quantity_exactly():

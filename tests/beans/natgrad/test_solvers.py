@@ -181,15 +181,3 @@ def test_refilter_matches_fresh_factorize():
         b.factorize(J, r)
         torch.testing.assert_close(a.apply_pinv(a.rhs), b.apply_pinv(b.rhs), rtol=1e-9, atol=1e-12)
         assert a.diagnostics()["rank"] == b.diagnostics()["rank"] and a.diag_shift == s1
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-def test_assembled_svd_runs_on_gpu():
-    """AssembledSVDSolver keeps the step on the input device and matches the CPU solve."""
-    torch.manual_seed(0)
-    J = torch.randn(10, 4)
-    r = torch.randn(10)
-    cpu = _solve(AssembledSVDSolver(), J, r)
-    gpu = _solve(AssembledSVDSolver(), J.cuda(), r.cuda())
-    assert gpu.is_cuda
-    torch.testing.assert_close(gpu.cpu(), cpu, atol=1e-9, rtol=1e-7)

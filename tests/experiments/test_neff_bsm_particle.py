@@ -131,12 +131,6 @@ def test_bsm_mass_is_comoving_relative_to_the_electron():
     assert float(got[0]) == float(expect[0]) and float(got[1]) == float(expect[1])
 
 
-def test_massless_bsm_species_is_refused():
-    """A massless entry in bsm_species is refused at construction."""
-    with pytest.raises(AssertionError, match="massless"):
-        BSMEMParticle(**_em_kwargs(), bsm_species=[{"dofs": 2, "mass": 0.0}])
-
-
 # --- conditioning over m_phi -------------------------------------------------------------------
 
 

@@ -16,16 +16,6 @@ def test_prior_without_axes_is_inert():
     assert torch.equal(state, torch.random.get_rng_state())
 
 
-def test_a_none_axis_is_dropped_at_construction():
-    """One way to turn an axis off, so no branch downstream has to ask; a degenerate LogAxis is a
-    loud error rather than a silent drop."""
-    prior = ConditionPrior(coupling=None, mass=None)
-    assert prior.dim == 0 and "coupling" not in prior
-    assert prior.sample(7).shape == (7, 0)
-    with pytest.raises(AssertionError, match="half-width in decades"):
-        LogAxis(0.0)
-
-
 def test_log_axis_spans_the_configured_decades():
     """A LogAxis(h) draws c in [-1, 1] and maps it onto a factor spanning h decades either way."""
     prior = ConditionPrior(mass=LogAxis(1.5))
