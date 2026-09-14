@@ -147,10 +147,7 @@ onto one fine evaluation grid:
 
 ```bash
 for s in 0 1 2 3 4 5 6 7 8 9; do
-  python run.py --config-name=neff_iia_rho2d seed=$s exp_name=neff_bsm run_name=P_plane_s$s \
-      training.batchsize=2000 collision.nsamples=2000 \
-      evaluation.num_masses=39 evaluation.num_r=25 evaluation.gate_points=5 \
-      picard.min_iters=15 picard.max_iters=60 picard.cap_commits=true \
+  python run.py --config-name=neff_bsm seed=$s run_name=P_plane_s$s \
       evaluation.march_npz_dir=runs/neff_bsm/npz evaluation.march_npz_name=P_plane_s$s
 done
 python scripts/neff_bsm_paper_drop.py runs/neff_bsm \
