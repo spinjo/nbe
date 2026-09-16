@@ -136,9 +136,9 @@ python run.py --config-name=neff_nomix seed=0 exp_name=neff_check run_name=shape
 ```
 
 Only the MC budget is cut; `rtol` stays at the config's 1e-4, which is what keeps the endpoint
-quotable (`N_eff` 3.0343 against the 3.0341(2) no-mixing/no-QED target). Do not cut `rtol` to 1e-3
-to make it faster — the march then takes 57 steps instead of 156, and the EM-sector time truncation
-inflates `N_eff` by 1.6e-3.
+quotable: `N_eff` 3.04352 (measured 2026-09-16) against the 3.0434 (SM, QED on) target the run
+prints for itself. Do not cut `rtol` to 1e-3 to make it faster — the march then takes 57 steps
+instead of 156, and the EM-sector time truncation inflates `N_eff` by 1.6e-3.
 
 ### 7) The BSM plane
 
@@ -147,10 +147,10 @@ onto one fine evaluation grid:
 
 ```bash
 for s in 0 1 2 3 4 5 6 7 8 9; do
-  python run.py --config-name=neff_bsm seed=$s run_name=P_plane_s$s \
-      evaluation.march_npz_dir=runs/neff_bsm/npz evaluation.march_npz_name=P_plane_s$s
+  python run.py --config-name=neff_bsm_rho seed=$s run_name=P_plane_s$s \
+      evaluation.march_npz_dir=runs/neff_bsm_rho/npz evaluation.march_npz_name=P_plane_s$s
 done
-python scripts/neff_bsm_paper_drop.py runs/neff_bsm \
+python scripts/neff_bsm_paper_drop.py runs/neff_bsm_rho \
     --planes P_plane_s0 P_plane_s1 P_plane_s2 P_plane_s3 P_plane_s4 \
              P_plane_s5 P_plane_s6 P_plane_s7 P_plane_s8 P_plane_s9 \
     --num-masses 201 --num-r 101
