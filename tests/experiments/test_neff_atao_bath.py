@@ -72,7 +72,6 @@ def test_the_diagnostics_report_both_atao_conditions():
     assert set(out) == {
         "gap_over_H",
         "atao_risk",
-        "rho_nu_split",
         "rho_nu_e",
         "rho_nu_mu",
         "rho_nu_tau",
@@ -113,44 +112,3 @@ def test_the_frame_is_solved_per_row_of_the_conditional_batch():
     rho = (e.get_energy_density() + e.get_pressure_density()).reshape(-1)
     assert rho.shape[0] == NS
     assert bath.frame.h_eff(y).shape == (NS, N, N)
-
-
-def test_the_self_potential_matrix_carries_the_exact_species_energies():
-    """Tr rho_nu is the total neutrino energy density exactly: the quadrature weights only the
-    projectors, never the sizes."""
-    bath, _, diag, _ = _build(self_potential=True)
-    m = bath._rho_nu()
-    assert m.shape[-2:] == (3, 3)
-    total = sum(float(p.get_energy_density().reshape(-1)[0]) for p in diag)
-    assert float(m[0].diagonal().sum()) == pytest.approx(total, rel=1e-12)
-    assert torch.allclose(m, m.mT, atol=1e-14 * float(m.abs().max()))
-
-
-def test_the_self_potential_collapses_to_one_control_point():
-    """The prepared batch is an outer sample count, so rho_nu must not inherit its length."""
-    bath, _, diag, y = _build(self_potential=True)
-    _heat(diag[0], 0.4)
-    assert diag[0].condition.shape == (NS, 0)
-    bath.on_iterate()
-    assert bath.frame._rho_nu.shape == (1, 3, 3)
-    assert set(bath.atao_diagnostics(y))
-
-
-def test_on_iterate_is_what_puts_the_self_potential_in_the_frame():
-    """The frame reads a cached rho_nu -- computing it inline would recurse V(y) into V(y) -- and
-    switching the term off leaves the frame bit-for-bit untouched."""
-    bath, _, diag, y = _build(self_potential=True)
-    _heat(diag[0], 0.4)  # break the degeneracy, else the traceless part vanishes by construction
-    assert bath.frame._rho_nu is None
-    before, _ = bath.frame.frame(y)
-    bath.on_iterate()
-    assert bath.frame._rho_nu is not None and bath.frame.rho_nu_split > 0.0
-    after, _ = bath.frame.frame(y)
-    assert float((after - before).abs().max()) > 0.0
-
-    off, _, diag_off, y_off = _build(self_potential=False)
-    _heat(diag_off[0], 0.4)
-    before_off, _ = off.frame.frame(y_off)
-    off.on_iterate()
-    assert off.frame._rho_nu is None
-    assert torch.equal(off.frame.frame(y_off)[0], before_off)

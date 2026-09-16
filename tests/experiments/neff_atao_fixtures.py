@@ -9,8 +9,7 @@ from experiments.neff.particle import PhotonParticle
 from tests.experiments.conftest import ME, em_particle
 
 T, NDIST, NS = 1.0, 6, 4
-GF, SIN2W = 1.1664e-11, 0.231
-GV, GA = -0.5 + 2.0 * SIN2W, -0.5  # tree-level at SIN2W, the fixtures' reference point
+GF = 1.1664e-11
 NULL_ANGLES = {"sin2_th12": 0.0, "sin2_th13": 0.0, "sin2_th23": 0.0}
 
 
@@ -40,16 +39,12 @@ def build(processes="all", em_coupling=False, seed=0, logx=-2.0, dofs=None, **ba
     bath = NeffATAO(
         me=ME,
         GF=GF,
-        gV=GV,
-        gA=GA,
         particles=parts,
         mP=1.221e22,
         mass0=ME,
         processes=processes,
         em_coupling=em_coupling,
-        # the scalar operator these tests A/B against carries a single flavour-blind (gV, gA), so the
-        # fixture keeps the ATAO bath on the same scalar path rather than a per-flavour scheme
-        **{"coupling_scheme": "gv_ga", "self_potential": False, **bath_kwargs},
+        **bath_kwargs,
     )
     for p in parts:
         p.set_logx(logx)

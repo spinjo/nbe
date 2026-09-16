@@ -27,7 +27,6 @@ class EMParticle(EquilibriumParticle):
         photon_dofs: int = 2,
         qed_order: int = 0,
         qed_num_quad_2d: int = 32,
-        qed_damp_constants: bool = True,
         thermal_mass: bool = False,
         condition_prior=None,
         solver_diag_shift: float | None = None,
@@ -41,7 +40,6 @@ class EMParticle(EquilibriumParticle):
         assert self.condition_prior.dim == self.condition_dim, "EM condition channels != prior axes"
         self.photon_dofs = photon_dofs
         self.qed_order = qed_order
-        self.qed_damp_constants = qed_damp_constants
         self.thermal_mass = bool(thermal_mass)
         assert not (self.qed_order or self.thermal_mass) or self.dofs == 4, (
             "qed.py bakes in the e+- dofs=4 prefactor"
@@ -81,7 +79,6 @@ class EMParticle(EquilibriumParticle):
             self._em_nodes,
             self._em_weights,
             *self._qed_2d,
-            damp_constants=self.qed_damp_constants,
         )
 
     def qed_eos_reference(self):

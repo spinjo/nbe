@@ -20,7 +20,6 @@ E_FIVE = E_SQ**2.5
 # e^4 (c~_4 ln(mu_bar/T) + c_4) + e^5 (c~_5 ln(mu_bar/T) + c_5)], at mu_bar = m_e
 C4 = -0.00159412  # Arnold-Zhai hep-ph/9410360 eq. (5.1); EJLS (D.41)
 C5 = -0.000697166  # Zhai-Kastening hep-ph/9507380 eq. (4.3); EJLS (D.42)
-_P2_MASSLESS = -5 * E_SQ / 288  # the non-logarithmic p~^(2) at w -> 0, i.e. K(0) = 1/12 in EJLS
 
 
 def make_qed_nodes(num_2d: int):
@@ -90,7 +89,7 @@ def qed_moments(w, zeta, zeta_w, z01, uz, t, tw):
     return tau, d1, d2, L0, L1
 
 
-def qed_correction(T, mass, order: int, zeta, zeta_w, z01, uz, t, tw, damp_constants: bool = True):
+def qed_correction(T, mass, order: int, zeta, zeta_w, z01, uz, t, tw):
     """(rho_qed, P_qed) at temperature `T` and comoving electron mass `mass`; degree-4 homogeneous
     in (T, mass). `order` is a plain Python int fixed at construction, never a traced tensor, so the
     branches below are safe under vmap/grad."""
@@ -114,35 +113,28 @@ def qed_correction(T, mass, order: int, zeta, zeta_w, z01, uz, t, tw, damp_const
         dp3 = (E_CUBE / (8 * math.pi)) * root * (3 * d1 - d2)
         P, dP = P + p3, dP + dp3
         if order >= 4:
-            p_hi, dp_hi = _high_order(order, p2, dp2, p3, dp3, w, damp_constants)
+            p_hi, dp_hi = _high_order(order, p2, dp2, p3, dp3, w)
             P, dP = P + p_hi, dP + dp_hi
     T4 = T**4
     return (3 * P - dP) * T4, P * T4
 
 
-def _high_order(order, p2, dp2, p3, dp3, w, damp_constants):
+def _high_order(order, p2, dp2, p3, dp3, w):
     """(P, w dP/dw)/T^4 at O(e^4) and, for order 5, O(e^5). EJLS (D.43)/(D.44) at mu_bar = m_e:
 
         p~^(4) = -e^2 ln(w) p~^(2)_/ln / (6 pi^2) + c_4 e^4 pi^2/45 ,
         p~^(5) = -e^2 ln(w) p~^(3)      / (4 pi^2) + c_5 e^5 pi^2/45 .
 
-    c_4, c_5 are massless values. damp_constants scales them by p~^(2)_/ln(w)/p~^(2)_/ln(0) so they
-    vanish with the e+- (EJLS fn. 5); False keeps them constant, as EJLS do. EJLS's K(w) = tau/2
-    and J(w) = d1/2.
+    c_4, c_5 are massless values kept at all T, as EJLS do; their mass dependence is unknown (EJLS
+    fn. 5) and priced as a +-1e-5 theory line (NEFF_BUDGET.md §2.7). EJLS's K(w) = tau/2 and
+    J(w) = d1/2.
     """
     log_w = w.clamp(min=torch.finfo(w.dtype).tiny).log()
-    if damp_constants:
-        damping, d_damping = p2 / _P2_MASSLESS, dp2 / _P2_MASSLESS
-    else:
-        damping, d_damping = torch.ones_like(p2), torch.zeros_like(p2)
-
-    c4 = (math.pi**2 / 45) * C4 * E_FOUR
     log4 = -E_SQ / (6 * math.pi**2)
-    P = log4 * log_w * p2 + c4 * damping
-    dP = log4 * (p2 + log_w * dp2) + c4 * d_damping
+    P = log4 * log_w * p2 + (math.pi**2 / 45) * C4 * E_FOUR
+    dP = log4 * (p2 + log_w * dp2)  # the constants carry no w
     if order >= 5:
-        c5 = (math.pi**2 / 45) * C5 * E_FIVE
         log5 = -E_SQ / (4 * math.pi**2)
-        P = P + log5 * log_w * p3 + c5 * damping
-        dP = dP + log5 * (p3 + log_w * dp3) + c5 * d_damping
+        P = P + log5 * log_w * p3 + (math.pi**2 / 45) * C5 * E_FIVE
+        dP = dP + log5 * (p3 + log_w * dp3)
     return P, dP

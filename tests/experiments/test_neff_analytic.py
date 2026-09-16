@@ -1,5 +1,7 @@
 """The exact entropy reference for the EM temperature (experiments/neff/analytic.py)."""
 
+import math
+
 import pytest
 
 from experiments.neff.analytic import (
@@ -59,11 +61,18 @@ def test_entropy_reference_tracks_the_qed_eos(qed_order, dneff):
 def test_entropy_reference_carries_a_kept_qed_constant():
     """Kept c_4, c_5 stay in the photon gas and shift the late T_EM by (1+delta)^(-1/3)."""
     kw = dict(logx0=-8.0, me=ME, mass0=ME, dofs_g=2, T0=1.0, electron=_ref_electron())
-    kept = em_particle(num_quad=64, qed_order=5, qed_damp_constants=False).qed_eos_reference()
-    damped = em_particle(num_quad=64, qed_order=5).qed_eos_reference()
-    a_kept, a_damped = em_asymptote(**kw, qed=kept), em_asymptote(**kw, qed=damped)
+    kept = em_particle(num_quad=64, qed_order=5).qed_eos_reference()
     delta = C4 * E_FOUR + C5 * E_FIVE
-    assert a_kept / a_damped == pytest.approx((1 + delta) ** (-1 / 3), rel=1e-9)
+
+    def dropped_late(T, m):  # the same EoS with the constant gone once the e+- are
+        rho, P = kept(T, m)
+        if float(m / T) < 1.0:
+            return rho, P
+        P0 = math.pi**2 / 45 * delta * T**4
+        return rho - 3 * P0, P - P0
+
+    a_kept, a_dropped = em_asymptote(**kw, qed=kept), em_asymptote(**kw, qed=dropped_late)
+    assert a_kept / a_dropped == pytest.approx((1 + delta) ** (-1 / 3), rel=1e-9)
     assert em_temperature_entropy(4.0, **kw, qed=kept) == pytest.approx(a_kept, rel=1e-10)
 
 

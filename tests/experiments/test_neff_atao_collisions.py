@@ -14,14 +14,15 @@ from experiments.neff.bath import (
     NeutrinoSelfInteraction,
 )
 from tests.experiments.conftest import em_particle
-from tests.experiments.neff_atao_fixtures import GA, GF, GV, ME, NULL_ANGLES
+from tests.experiments.neff_atao_fixtures import GF, ME, NULL_ANGLES
 from tests.experiments.neff_atao_fixtures import build as _build
 from tests.experiments.neff_atao_fixtures import degenerate as _degenerate
 
 EM_IP = 0  # the electron's bath index
-GE1, GE2 = GV + GA, GV**2 + GA**2
-C_ALPHA = {1: GE2 + 2.0 * (1.0 + GE1), 2: GE2}  # nu_e is CC-enhanced, nu_mu is NC-only
-DELTA = {1: 1.0, 2: 0.0}
+WEAK = mx.WEAK  # the fixture bath's couplings
+# at V = 1 the marched species ARE the flavours, so species nu maps onto flavour nu - 1 alone --
+# which is why these A/Bs are exact at a flavour-DEPENDENT scheme, not only at a blind one
+G = {nu: WEAK.bilinears((nu - 1,)) for nu in (1, 2, 3)}
 
 
 @pytest.fixture
@@ -42,10 +43,7 @@ def mixed_bath():
 
 
 def _no_mixing_kwargs(parts):
-    return {"particles": parts, "me": ME, "GF": GF, "gV": GV, "gA": GA}
-
-
-WEAK = mx.WeakCouplings.from_gv_ga(GV, GA)  # the ATAO form of the scalar reference's couplings
+    return {"particles": parts, "me": ME, "GF": GF}
 
 
 def _fixed_draw(proc, y1, nsamples=8, seed=17):
@@ -74,8 +72,7 @@ def _assert_matches(atao_procs, scalar_proc, y1, seed, key="net"):
 
 def _atao_procs(bath, parts, nu, cls, **kwargs):
     scalar = _no_mixing_kwargs(parts)
-    kw = {"state": bath.state, "species": nu - 1, "weak": WEAK, **kwargs}
-    kw.update({k: scalar[k] for k in ("particles", "me", "GF")})
+    kw = {"state": bath.state, "species": nu - 1, "weak": WEAK, **kwargs, **scalar}
     return cls(**kw)
 
 
@@ -92,8 +89,7 @@ def test_nu_electron_scattering_reproduces_the_scalar_operator(null_bath, nu, ke
         NeutrinoElectronScattering(
             idxs_in=(nu, EM_IP),
             idxs_out=(nu, EM_IP),
-            C_alpha=C_ALPHA[nu],
-            delta=DELTA[nu],
+            g=G[nu],
             **_no_mixing_kwargs(parts),
         ),
         y1,
@@ -114,7 +110,7 @@ def test_nu_annihilation_reproduces_the_scalar_operator(null_bath, nu, key):
             )
         ],
         NeutrinoElectronAnnihilation(
-            idxs_in=(nu, nu), idxs_out=(EM_IP, EM_IP), delta=DELTA[nu], **_no_mixing_kwargs(parts)
+            idxs_in=(nu, nu), idxs_out=(EM_IP, EM_IP), g=G[nu], **_no_mixing_kwargs(parts)
         ),
         y1,
         seed=51 + nu,
@@ -133,13 +129,10 @@ def test_the_whole_bath_step_term_collapses_onto_the_scalar_operator(null_bath, 
         NeutrinoElectronScattering(
             idxs_in=(nu, EM_IP),
             idxs_out=(nu, EM_IP),
-            C_alpha=C_ALPHA[nu],
-            delta=DELTA[nu],
+            g=G[nu],
             **kw,
         ),
-        NeutrinoElectronAnnihilation(
-            idxs_in=(nu, nu), idxs_out=(EM_IP, EM_IP), delta=DELTA[nu], **kw
-        ),
+        NeutrinoElectronAnnihilation(idxs_in=(nu, nu), idxs_out=(EM_IP, EM_IP), g=G[nu], **kw),
     ]
     # the bath's own list: [self, pair, electron, annihilation]; pair shares self's kinematics, so
     # the draw is keyed by the scalar partner each family maps onto. Self + pair together must
@@ -157,15 +150,13 @@ def test_the_whole_bath_step_term_collapses_onto_the_scalar_operator(null_bath, 
 def test_the_three_eigenstates_sum_to_the_scalar_sector_total_at_physical_angles(mixed_bath):
     """The three species' rates sum to the scalar sector total, whatever the mixing angles are."""
     # Tr is frame-independent, so sum_i (V^T C V)_ii = sum_a C_aa: at degenerate occupations the sum
-    # is (nu_e + 2 nu_x) of the no-mixing operator, which makes conservation emerge rather than be
-    # imposed
+    # is the per-FLAVOUR total of the no-mixing operator, which makes conservation emerge rather
+    # than be imposed. It is a sum over e, mu, tau, one vertex each, so no merged nu_x enters
     bath, parts, y1 = mixed_bath
     kw = _no_mixing_kwargs(parts)
     scalars = [
-        NeutrinoElectronScattering(
-            idxs_in=(1, EM_IP), idxs_out=(1, EM_IP), C_alpha=C_ALPHA[a], delta=DELTA[a], **kw
-        )
-        for a in (1, 2, 2)
+        NeutrinoElectronScattering(idxs_in=(1, EM_IP), idxs_out=(1, EM_IP), g=G[a], **kw)
+        for a in (1, 2, 3)
     ]
     # one shared draw for all four operators: the observed leg is species 1's either way
     procs = [
@@ -284,9 +275,7 @@ def test_the_thermal_mass_reaches_the_matrix_and_scalar_operators_alike(monkeypa
     kw = _no_mixing_kwargs(parts)
     _assert_matches(
         [_atao_procs(bath, parts, nu, ATAONuElectron, idxs_in=(nu, EM_IP), idxs_out=(nu, EM_IP))],
-        NeutrinoElectronScattering(
-            idxs_in=(nu, EM_IP), idxs_out=(nu, EM_IP), C_alpha=C_ALPHA[nu], delta=DELTA[nu], **kw
-        ),
+        NeutrinoElectronScattering(idxs_in=(nu, EM_IP), idxs_out=(nu, EM_IP), g=G[nu], **kw),
         y1,
         seed=41 + nu,
     )
@@ -296,9 +285,7 @@ def test_the_thermal_mass_reaches_the_matrix_and_scalar_operators_alike(monkeypa
                 bath, parts, nu, ATAONuAnnihilation, idxs_in=(nu, nu), idxs_out=(EM_IP, EM_IP)
             )
         ],
-        NeutrinoElectronAnnihilation(
-            idxs_in=(nu, nu), idxs_out=(EM_IP, EM_IP), delta=DELTA[nu], **kw
-        ),
+        NeutrinoElectronAnnihilation(idxs_in=(nu, nu), idxs_out=(EM_IP, EM_IP), g=G[nu], **kw),
         y1,
         seed=51 + nu,
     )

@@ -10,7 +10,7 @@
 # rung is not a cheap one -- it takes huge steps and Picard cost climbs steeply with dt, so it
 # measured 222 steps at 68 s/step where the screening rung runs 600 at 17. For anything you intend
 # to read, compose a stepping rung: `neff_fast` (= this + neff_screening, ~1.6 h) or
-# `neff_precision` (= this + neff_converged, ~5.5 h, the quoted number).
+# `neff_precision` (= this + neff_converged, ~4.1 h, the quoted number).
 defaults:
  - neff_nomix
  - learnedparticle@particle2       # the third eigenstate; neff.yaml declares particle0/1
@@ -39,20 +39,8 @@ model:
   dm2_3l_no: 2.521e-15     # NO: Dm2_3l = Dm2_31 = m3^2 - m1^2 (+2.521e-3 eV^2)
   dm2_3l_io: -2.500e-15    # IO: Dm2_3l = Dm2_32 = m3^2 - m2^2 (-2.500e-3 eV^2); the bath adds
                            # dm2_21 to get the m3^2 - m1^2 the vacuum matrix wants
-  # Wilson coefficients of the nu-e Fermi EFT. ht_me is Hill-Tomalak 1911.01493 Table 4 at
-  # mu = m_e, six flavour-diagonal numbers. Comparison schemes: ht_mmu, b21, fpv_tree, and gv_ga
-  # (the model.gV/gA scalars, identical to b21 at -0.040/-0.506).
-  coupling_scheme: ht_me
-  sin2w_shift: 0.0         # ABSOLUTE common shift of all six coefficients = delta sin^2 th_W(0), the
-                           # one hadronic (gamma-Z) input they share. The error line is +-2e-4 (3 sigma
-                           # equivalent, NEFF_BUDGET.md §2.5); HT's own 1 sigma is 8.79e-4 and is
-                           # quoted, not carried. nbe1's cpl_shift_p/m arms ran +-8.79e-4
-  # The nu self-potential -c_z y rho_nu in H_eff (B21 eq. 2.4). B21 keep it, FPV drop it, nobody
-  # has published the difference. On by default; the off arm is the comparison.
-  self_potential: true
-  self_potential_num_quad: 48   # Gauss-Laguerre nodes for the f y^3 projector average
-  self_potential_floor: 1e-6    # zero the traceless part below this share of Tr rho_nu: at x0 the
-                                # eigenstates are degenerate and it is fit noise, physically inert
+  # No nu self-potential -c_z y rho_nu in H_eff (B21 eq. 2.4 keeps it, FPV §4.1 drop it): its
+  # traceless part is ~1e-3 of rho_nu, and on/off measured -1.7 +- 2.7e-6 on N_eff (nbe1).
 
 bath:
  _target_: experiments.neff.bath.NeffATAO
@@ -63,11 +51,6 @@ bath:
  dm2_21: ${model.mixing.dm2_21}
  dm2_3l_no: ${model.mixing.dm2_3l_no}
  dm2_3l_io: ${model.mixing.dm2_3l_io}
- coupling_scheme: ${model.mixing.coupling_scheme}
- sin2w_shift: ${model.mixing.sin2w_shift}
- self_potential: ${model.mixing.self_potential}
- self_potential_num_quad: ${model.mixing.self_potential_num_quad}
- self_potential_floor: ${model.mixing.self_potential_floor}
 
 particles:
  modules:

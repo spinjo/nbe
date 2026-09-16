@@ -7,6 +7,7 @@ import torch
 
 from beans.kinematics import minkowski_inner
 from beans.particle import EquilibriumParticle
+from experiments.neff import mixing as mx
 from experiments.neff.bath import (
     NeffNoMixing,
     NeutrinoCrossScattering,
@@ -21,6 +22,8 @@ from tests.experiments.conftest import ME, em_particle
 MASS0 = ME  # the comoving reference mass; the fixed background sets it to the electron's
 GF = 1.1664e-11
 MP = 1.221e22
+WEAK = mx.WEAK
+G_E, G_X = WEAK.bilinears((0,)), WEAK.bilinears((1, 2))  # nu_e alone; the nu_x mu/tau pair
 
 
 def _equi(mass, dofs, is_boson=False, **kwargs):
@@ -96,16 +99,10 @@ def test_amplitude_comoving_invariance():
     parts = torch.nn.ModuleList([el, nu])
     terms = [
         NeutrinoElectronScattering(
-            idxs_in=(1, 0),
-            idxs_out=(1, 0),
-            particles=parts,
-            me=ME,
-            GF=1e-3,
-            C_alpha=1.1449,
-            delta=1.0,
+            idxs_in=(1, 0), idxs_out=(1, 0), particles=parts, me=ME, GF=1e-3, g=G_E
         ),
         NeutrinoElectronAnnihilation(
-            idxs_in=(1, 1), idxs_out=(0, 0), particles=parts, me=ME, GF=1e-3, delta=1.0
+            idxs_in=(1, 1), idxs_out=(0, 0), particles=parts, me=ME, GF=1e-3, g=G_E
         ),
         NeutrinoSelfInteraction(
             idxs_in=(1, 1), idxs_out=(1, 1), particles=parts, me=ME, GF=1e-3, n_flavours=1
@@ -125,6 +122,7 @@ def test_amplitude_comoving_invariance():
 
 def test_annihilation_cc_split_by_flavour():
     """e+e- <-> nu nubar carries the same CC enhancement as scattering: nu_e beats nu_x on shell."""
+    # the enhancement is not wired in anywhere: it is entirely g_L^e = 1 + g_L^NC
     parts = torch.nn.ModuleList(
         [
             em_particle(),
@@ -133,8 +131,8 @@ def test_annihilation_cc_split_by_flavour():
     )
     parts[0].set_logx(math.log(MASS0))  # scale factor a = 1
     kw = dict(idxs_in=(1, 1), idxs_out=(0, 0), particles=parts, me=ME, GF=1e-3)
-    ann_e = NeutrinoElectronAnnihilation(delta=1.0, **kw)
-    ann_x = NeutrinoElectronAnnihilation(delta=0.0, **kw)
+    ann_e = NeutrinoElectronAnnihilation(g=G_E, **kw)
+    ann_x = NeutrinoElectronAnnihilation(g=G_X, **kw)
     # on-shell nu(0) nu(0) -> e(me) e(me) CM momenta at sqrt(s)=2E, scattering angle theta
     E = 3.0 * ME
     pe = math.sqrt(E**2 - ME**2)
@@ -162,9 +160,6 @@ def test_escat_amplitude_sums_electron_and_positron_targets():
         ]
     )
     parts[0].set_logx(math.log(MASS0))  # a = 1: comoving couplings = physical
-    sin2w = 0.231
-    gV, gA = -0.5 + 2.0 * sin2w, -0.5
-    ge1, ge2, gt1 = gV + gA, gV**2 + gA**2, gV - gA
     gf2, me2 = (1e-3) ** 2, ME**2
     torch.manual_seed(1)
     p = torch.randn(64, 4, 4)
@@ -175,22 +170,18 @@ def test_escat_amplitude_sums_electron_and_positron_targets():
 
     def single_target(gL, gR):  # textbook nu e^- amplitude; e^+ swaps gL <-> gR
         return (
-            8.0 * gf2 * (gL**2 * (s - me2) ** 2 + gR**2 * (u - me2) ** 2 + 2.0 * gL * gR * me2 * t)
+            32.0 * gf2 * (gL**2 * (s - me2) ** 2 + gR**2 * (u - me2) ** 2 + 2.0 * gL * gR * me2 * t)
         )
 
-    for delta in (1.0, 0.0):
-        C = ge2 + 2.0 * delta * (1.0 + ge1)
-        gL, gR = ge1 + 2.0 * delta, gt1
+    for a in range(3):  # every flavour, so a scheme's L/R split is checked where it differs
+        gL, gR = WEAK.g_l[a], WEAK.g_r[a]
         term = NeutrinoElectronScattering(
             idxs_in=(1, 0),
             idxs_out=(1, 0),
             particles=parts,
             me=ME,
             GF=1e-3,
-            gV=gV,
-            gA=gA,
-            C_alpha=C,
-            delta=delta,
+            g=WEAK.bilinears((a,)),
         )
         amp = term.get_amplitude(p)
         ref = single_target(gL, gR) + single_target(gR, gL)
@@ -328,7 +319,7 @@ def test_thermal_mass_scattering_is_on_the_m_kin_shell_and_balanced(y1):
     parts = _thermal_nu_e_parts()
     m2 = parts[0].mass ** 2
     term = NeutrinoElectronScattering(
-        idxs_in=(1, 0), idxs_out=(1, 0), particles=parts, me=ME, GF=1e-3, C_alpha=1.3, delta=1.0
+        idxs_in=(1, 0), idxs_out=(1, 0), particles=parts, me=ME, GF=1e-3, g=G_E
     )
     torch.manual_seed(1)
     with torch.no_grad():
@@ -350,7 +341,7 @@ def test_thermal_mass_annihilation_threshold_moves_to_2_m_kin():
     parts = _thermal_nu_e_parts()
     em = parts[0]
     term = NeutrinoElectronAnnihilation(
-        idxs_in=(1, 1), idxs_out=(0, 0), particles=parts, me=ME, GF=1e-3, delta=1.0
+        idxs_in=(1, 1), idxs_out=(0, 0), particles=parts, me=ME, GF=1e-3, g=G_E
     )
     torch.manual_seed(1)
     with torch.no_grad():

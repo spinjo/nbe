@@ -49,45 +49,40 @@ def test_the_mass_ordering_follows_nufits_dm2_3l_convention():
     assert float(no[2, 2]) > 0.0 > float(io[2, 2])
 
 
-def test_b21_scheme_reproduces_the_archived_scalar_couplings_exactly():
-    """The b21 scheme is the flavour-blind (gV, gA) pair with the CC term on nu_e, exactly."""
-    legacy = mx.WeakCouplings.from_gv_ga(-0.040, -0.506)
-    b21 = mx.WeakCouplings.from_scheme("b21")
-    assert legacy.g_l == pytest.approx(b21.g_l, abs=1e-15)
-    assert legacy.g_r == pytest.approx(b21.g_r, abs=1e-15)
+def test_the_couplings_are_bennetts_table_1_with_the_cc_term_on_nu_e():
+    """The hardcoded vertex is what the retired scalar (gV, gA) = (-0.040, -0.506) path expressed:
+    one NC pair for every flavour, g_L = (gV + gA)/2 and g_R = (gV - gA)/2, plus the charged
+    current on nu_e. Three decimals, as Bennett 2012.02726 Table 1 quotes them."""
+    g_l, g_r = 0.5 * (-0.040 + -0.506), 0.5 * (-0.040 - -0.506)
+    assert mx.WEAK.g_l == pytest.approx((g_l + 1.0, g_l, g_l), abs=1e-15)
+    assert mx.WEAK.g_r == pytest.approx((g_r, g_r, g_r), abs=1e-15)
+    # and as printed: Table 1's g_L, g~_L, g_R in eq. A.7's diag(g_L, g~_L, g~_L), g_R * 1
+    assert (mx.G_L, mx.G_R) == ((0.727, -0.273, -0.273), (0.233, 0.233, 0.233))
 
 
-def test_the_hill_tomalak_running_moves_nu_e_alone():
-    """Running the vector coupling from m_mu to m_e shifts nu_e down and leaves the rest put."""
-    mmu, me = (mx.WeakCouplings.from_scheme(s) for s in ("ht_mmu", "ht_me"))
-    assert me.g_l[0] - mmu.g_l[0] < 0.0
-    assert me.g_r[0] - mmu.g_r[0] < 0.0
-    assert me.g_l[0] - mmu.g_l[0] == pytest.approx(me.g_r[0] - mmu.g_r[0], rel=1e-12)
-    for a in (1, 2):
-        assert abs(me.g_l[a] - mmu.g_l[a]) < 3e-4 and abs(me.g_r[a] - mmu.g_r[a]) < 3e-4
-
-
-def test_the_hadronic_shift_is_one_common_move_of_all_six_coefficients():
-    """The hadronic uncertainty is one shift of sin^2 th_W(0): all six coefficients move alike."""
-    base = mx.WeakCouplings.from_scheme("ht_me")
-    up = mx.WeakCouplings.from_scheme("ht_me", shift=mx.HT_HADRONIC_SIGMA)
+def test_a_merged_species_needs_its_flavours_to_share_a_vertex():
+    """nu_x bundles nu_mu and nu_tau behind one f, which is only the same physics if their vertex
+    is the same -- so the bundle asserts degeneracy instead of averaging over it."""
+    ll, rr, lr = mx.WEAK.bilinears((1, 2))
+    assert (ll, rr, lr) == pytest.approx(mx.WEAK.bilinears((1,)), rel=1e-15)
+    # every bundle is a diagonal cell of the (3, 3) maps the matrix path uses
+    maps = mx.WEAK.matrices(dtype=torch.float64)
     for a in range(3):
-        assert up.g_l[a] - base.g_l[a] == pytest.approx(mx.HT_HADRONIC_SIGMA, abs=1e-12)
-        assert up.g_r[a] - base.g_r[a] == pytest.approx(mx.HT_HADRONIC_SIGMA, abs=1e-12)
-
-    def rate(c, a):  # the m_e -> 0 rate weight of flavour a
-        return c.g_l[a] ** 2 + c.g_r[a] ** 2
-
-    assert rate(up, 0) > rate(base, 0)  # the two flavours respond with opposite sign
-    assert rate(up, 1) < rate(base, 1)
+        got = mx.WEAK.bilinears((a,))
+        assert got == pytest.approx(tuple(float(m[a, a]) for m in maps), rel=1e-15)
+    split = mx.WeakCouplings((0.72, -0.27, -0.26), (0.23, 0.23, 0.24))
+    with pytest.raises(AssertionError, match="share a vertex"):
+        split.bilinears((1, 2))
 
 
-def test_a_flavour_dependent_g_r_is_what_the_general_w_map_adds():
-    """The W map carries a per-flavour g_R, so nu_tau does not inherit nu_mu's rate."""
+def test_the_w_map_carries_a_per_flavour_coupling():
+    """The (3, 3) W map reads g_L, g_R per flavour, so a swapped flavour index would show up. The
+    shipped vertex is flavour-blind for mu/tau, which is why the split case is built by hand."""
     s, t, u, me2, gf2 = _mandelstams(4, seed=31)
-    w = mx.w_nu_electron(s, t, u, me2, gf2, mx.WeakCouplings.from_scheme("ht_me"))
+    split = mx.WeakCouplings((0.72, -0.27, -0.26), (0.23, 0.23, 0.24))
+    w = mx.w_nu_electron(s, t, u, me2, gf2, split)
     # atol=0: the weights are O(1e-20), so the default absolute tolerance would pass anything
     assert not torch.allclose(w[..., 1, 1], w[..., 2, 2], rtol=1e-6, atol=0.0)
-    assert torch.allclose(w[..., 1, 1], w[..., 2, 2], rtol=5e-3)  # but the two stay close
-    flat = mx.w_nu_electron(s, t, u, me2, gf2, mx.WeakCouplings.from_scheme("b21"))
+    assert torch.allclose(w[..., 1, 1], w[..., 2, 2], rtol=5e-2)  # but the two stay close
+    flat = mx.w_nu_electron(s, t, u, me2, gf2, mx.WEAK)
     assert torch.allclose(flat[..., 1, 1], flat[..., 2, 2], rtol=1e-14, atol=0.0)

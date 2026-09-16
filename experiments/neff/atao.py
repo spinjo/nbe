@@ -53,29 +53,10 @@ def transfer_matrix(V, U):
     return torch.einsum("...ai,bi->...ab", V.square(), U.square())
 
 
-def _pad_matrix_like(m, ref):
-    """(B, 3, 3) -> (B, 1, ..., 1, 3, 3), the per-control-point pad rule for a matrix."""
-    return m.reshape(m.shape[0], *([1] * (ref.ndim - 1)), mx.N_FLAVOURS, mx.N_FLAVOURS)
-
-
 @torch.compile
-def _frame_at(y64, R, head, z, s, sigma_coef, b):
-    ss = 2.0 * y64.square()
-    sigma = sigma_coef * ss  # the charged-lepton term
-    if b is None:
-        mu, W = arrowhead_eigh(head - sigma, z, s)
-    else:
-        head_y, z_y, s_y, ja, jb = mx.matter_arrowhead(head, z, s, b, ss)
-        mu, W = arrowhead_eigh(head_y - sigma, z_y, s_y)
-        # W <- J W for the mu-tau rotation J, whose first row and column are the identity's
-        W = torch.stack(
-            [
-                W[..., 0, :],
-                ja[..., 0:1] * W[..., 1, :] + jb[..., 0:1] * W[..., 2, :],
-                ja[..., 1:2] * W[..., 1, :] + jb[..., 1:2] * W[..., 2, :],
-            ],
-            dim=-2,
-        )
+def _frame_at(y64, R, head, z, s, sigma_coef):
+    sigma = sigma_coef * (2.0 * y64.square())  # the charged-lepton term
+    mu, W = arrowhead_eigh(head - sigma, z, s)
     lam = mu / (2.0 * y64)[..., None]  # the arrowhead solves 2y*H_eff, whose order is H_eff's
     # a fixed 3x3 against a batch: einsum keeps it one GEMM, `R @ W` would broadcast instead
     return lam, torch.einsum("ij,...jk->...ik", R, W)
@@ -84,29 +65,10 @@ def _frame_at(y64, R, head, z, s, sigma_coef, b):
 class MatterFrame:
     """V(x, y), the sorted eigenframe of H_eff, in float64: eigenvector error is eps ||H|| / gap."""
 
-    def __init__(self, electron, couplings: mx.Couplings, rho_nu_fn=None, rho_nu_floor=0.0):
+    def __init__(self, electron, couplings: mx.Couplings):
         self.electron = electron
         self.couplings = couplings
-        self.rho_nu_fn = rho_nu_fn  # (B, 3, 3) self-potential source; None drops it (FPV's choice)
-        # below this share of the trace, rho_nu is fit noise that would still set the mu-tau frame
-        self.rho_nu_floor = float(rho_nu_floor)
-        self._rho_nu = None  # cached traceless self-potential; None means identically zero
-        self.rho_nu_split = 0.0  # ||traceless rho_nu||_F / Tr rho_nu
         self._vac = None  # ((a, device), (vac, *arrowhead_reduction(vac)))
-
-    @torch.no_grad()
-    def refresh_rho_nu(self):
-        """Recache rho_nu from the state; once per Picard iterate closes the rho_nu <-> V loop."""
-        if self.rho_nu_fn is None:
-            return
-        m = self.rho_nu_fn().double()
-        tr = m.diagonal(dim1=-2, dim2=-1).sum(-1)
-        # the identity commutes with H_eff, so only the traceless part acts
-        eye = torch.eye(mx.N_FLAVOURS, dtype=m.dtype, device=m.device)
-        traceless = m - (tr / mx.N_FLAVOURS)[..., None, None] * eye
-        size = tr.abs().amax().clamp(min=self.electron.tiny)
-        self.rho_nu_split = float(traceless.norm(dim=(-2, -1)).amax() / size)
-        self._rho_nu = None if self.rho_nu_split < self.rho_nu_floor else traceless
 
     def _vacuum(self, a, device):
         if self._vac is None or self._vac[0] != (a, device):
@@ -123,9 +85,7 @@ class MatterFrame:
             y64,
             self._vacuum(a, y.device)[0],
             pad_like(e.ideal_rho_plus_P.double(), y64),
-            0.0 if self._rho_nu is None else _pad_matrix_like(self._rho_nu, y64),
             self.couplings.c_w(a),
-            self.couplings.c_z(a),
             y_min=e.tiny,
         )
         return 0.5 * (H + H.mH)
@@ -137,12 +97,7 @@ class MatterFrame:
         _, R, head, z, s = self._vacuum(a, y.device)
         y64 = y.double().clamp(min=e.tiny)
         sigma_coef = self.couplings.c_w(a) * pad_like(e.ideal_rho_plus_P.double(), y64)
-        b = None
-        if self._rho_nu is not None:
-            # R leaves Pi_e alone, so only rho_nu is carried into the arrowhead's frame
-            rot = torch.einsum("ji,...jk,kl->...il", R, _pad_matrix_like(self._rho_nu, y64), R)
-            b = self.couplings.c_z(a) * rot
-        lam, V = _frame_at(y64, R, head, z, s, sigma_coef, b)
+        lam, V = _frame_at(y64, R, head, z, s, sigma_coef)
         return lam.to(y.dtype), V.to(y.dtype)
 
     def vacuum_frame(self, dtype, device):
@@ -177,16 +132,6 @@ class ATAOState:
     def matrices(self, y: torch.Tensor):
         """(R, None): delta_CP = 0 makes F real, and None lets the kernels skip the Im half."""
         return self.frame_and_matrices(y)[1], None
-
-    @torch.no_grad()
-    def energy_matrix(self, y: torch.Tensor, w: torch.Tensor):
-        """(B, 3, 3) rho_nu (B21 eq. 2.4): each eigenstate's rho times its unit-trace projector."""
-        _, V = self.frame.frame(y)  # (B, Nq, 3, 3)
-        g = w[..., None] * self.occupancies(y)  # (B, Nq, 3), the y^3 f measure per eigenstate
-        proj = torch.einsum("...qi,...qai,...qbi->...abi", g, V, V)
-        proj = proj / g.sum(dim=-2).clamp(min=self.particles[0].tiny)[..., None, None, :]
-        rho = torch.stack([p.get_energy_density().reshape(-1) for p in self.particles], dim=-1)
-        return (proj * rho[..., None, None, :]).sum(dim=-1)
 
     def flavour_occupancies(self, y: torch.Tensor):
         """(..., 3) F_aa = sum_i |V_ai|^2 f_i, a basis-dependent read-out (FPV 4.4)."""

@@ -72,9 +72,6 @@ class Bath:
         self.tiny = self.particles[0].tiny
         self.eps = self.particles[0].eps
 
-    def on_iterate(self):
-        """Refresh bath state that depends on the whole fit, once per Picard iterate."""
-
     def get_hubble(self):
         condition = self.particles[0].condition
         x = condition.new_full((condition.shape[0], 1, 1), math.exp(self.particles[0].logx))
@@ -133,7 +130,7 @@ class Bath:
         (params, consts) snapshot of the previous solution, history its multistep carry."""
 
     def before_assemble(self, stepper, dlogx, history, it):
-        """At each Picard iterate, after on_iterate and before the outer draws."""
+        """At each Picard iterate, after every species is prepared and before the outer draws."""
 
     @torch.no_grad()  # detached data; also keeps madspace off the autograd tape
     def _draw_species(self, ip, y1, counts, accumulate, keys, for_training):

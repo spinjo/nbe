@@ -1,6 +1,6 @@
-# The SCREENING stepping rung: a 1e-5-class N_eff in ~1.6 h on an A30 instead of 5.5 h. Compose it
+# The SCREENING stepping rung: a 1e-5-class N_eff in ~0.7 h on an A30 instead of 4.1 h. Compose it
 # on a neff physics leg (neff_nomix / neff_atao) -- an overlay, never a primary config; the ready
-# combinations are `neff_fast` (with mixing) and `neff_fast_nomix`.
+# combination is `neff_fast` (with mixing).
 #
 # SCOPE RULE, same as neff_converged: only knobs that cost wall live here. Anything free belongs in
 # neff.yaml, where it reaches the whole family -- which is why this file does NOT touch num_quad,
@@ -14,8 +14,8 @@
 #
 #   dlogx_max 0.025    NOT loosened: the head cap is the largest single effect measured anywhere,
 #                      0.025 -> 0.05 is +7.07 +- 1.94e-6 (R44/R66) and buys no wall
-#   rtol 1.25e-5       `osc_L2`: 600 steps, 2.87 h A30, sigma 4.06e-6 per seed. The whole remaining
-#                      motion up to neff_converged's 1.56e-6 is +1.3 +- 1.1e-6 (A30, n = 12 vs 13)
+#   rtol 6.25e-6       nbe11 `fastR`: bias -6.1 +- 1.8e-6 at sigma 4.2e-6 in 0.68 h, where 1.25e-5 read
+#                      -11.5 +- 1.7e-6 at sigma 5.7e-6 in 0.55 h (both vs neff_precision at batchsize 4000)
 #   dlogx_min 0.005    must scale with rtol or the dip floor-locks; 33 % of converged steps sit on
 #                      the floor at 0.0025, and at this rtol the free-step fraction is what matters
 #   atol 1e-8          not a wall knob; kept at the converged value so the two rungs differ in
@@ -28,23 +28,13 @@
 # So read this rung with >= 3 seeds and a MEDIAN, never a single arm, and never quote it below
 # 1e-5. For a number, compose neff_converged.
 #
-# Cost, projected and NOT yet measured with mixing at this exact combination: 600 steps x ~17 s
-# x 0.57 = ~1.6 h A30 / ~0.7 h H100, peak ~6 GB. nbe5's (E) block establishes the real numbers --
-# `fast_s0..s7` (wall, per-arm sigma to +-27 %, bias against the 21-arm pool to 1.8e-6, and whether
-# the one-sided tail is inherited), `fastb1k_s0/s1` (batchsize 1000 at the same rung: the knob
-# separator -- rtol or batchsize?) and `fast_ns2k_s0..s3` (the IN-WINDOW FALLBACK at four seeds, so
-# that if this rung lands above 2 h the config that ships is itself quotable).
-# The quoting rule for a k-seed read on this rung, fixed before the data: method uncertainty =
-# (|bias| + 2 sem_bias) + 2 sigma_fast / sqrt(k) -- the bias term is an UPPER CONFIDENCE LIMIT, not
-# the point estimate, or the rule under-covers when the true bias is large. The tail test is against
-# these arms' OWN scale (single-drop mean shift and trimmed sd), not against the production sd.
-# REWRITE THE TWO PARAGRAPHS ABOVE WITH THE MEASURED NUMBERS once nbe5 lands -- until then every
-# figure in this file is a projection.
+# Cost (nbe11 `fastR`, A30): 755 steps, 0.68 h, 1.7 GB. A k-seed read carries (|bias| + 2 sem_bias) +
+# 2 sigma / sqrt(k) with neff_precision's bar in quadrature: +-1.8e-5 at k = 1, +-1.5e-5 at k = 3.
 evolution:
  dlogx_max: 0.025
  dlogx_min: 0.005
  error_norm:
-  rtol: 1.25e-5
+  rtol: 6.25e-6
   atol: 1.0e-8
 
 training:

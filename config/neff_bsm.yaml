@@ -2,18 +2,19 @@
 # m_phi) and a kinetically mixed dark photon A' (dofs=3, mass r*m_phi) as extra equilibrium dofs of
 # the EM bath. neff_nomix physics otherwise -- the neutrino sector is untouched, so the only change
 # is the EM equation of state. qed_order=3 is PINNED below: the paper carries the QED EoS too
-# (p_int in its eq. 6b) at that order, and the archived BSM campaign (scan38/39, paper/neff_iia)
+# (p_int in its eq. 6b) at that order, and the archived BSM campaign (scan38/39, paper/neff_bsm)
 # ran it. thermal_mass (B21 type (a), neff.yaml) is inherited, not pinned: the archived arms ran
 # without it (set model.background.thermal_mass=false to reproduce one). As an SM rate effect it is
 # expected to largely cancel in the BSM - SM plane (unmeasured). Paper Fig. 2: N_eff rises from ~1.5
 # at m_phi = 1 MeV to ~3.03 at 30 MeV.
-#   venv/bin/python run.py --config-name=neff_iia model.bsm.m_phi=10 model.bsm.r=2.01
+#   venv/bin/python run.py --config-name=neff_bsm model.bsm.m_phi=10 model.bsm.r=2.01
+# One (m_phi, r) point per march. The amortized plane is neff_bsm_rho; the EM sector alone neff_bsm_emonly.
 defaults:
  - neff_nomix
  - _self_
 
-exp_type: neff_iia   # not inherited: neff.yaml's `neff` would run a plain SM neff_nomix
-exp_name: neff_iia
+exp_type: neff_iia   # the experiment class (run.py); not inherited: neff.yaml's `neff` would run a plain SM neff_nomix
+exp_name: neff_bsm
 
 model:
  background:
@@ -26,13 +27,13 @@ model:
   r: 2.01              # m_A' = r*m_phi; the viable band is 2 < r <= 2.7 (their eq. 5, Bullet+NA64)
   r_bounds: null       # [lo, hi] conditions the march on r too (condition column 1, uniform; needs
                        # log_mass_width > 0), and `r` above is then ignored in favour of the mid
-                       # ratio. null = r fixed. See config/neff_iia_rho2d.yaml
+                       # ratio. null = r fixed. See config/neff_bsm_rho.yaml
   phi_dofs: 2          # complex scalar
   ap_dofs: 3           # massive vector
   n_dist: 100          # Bessel k-series truncation
-  log_mass_width: 0.0  # >0 amortizes ONE march over m_phi in [m_phi/10^w, m_phi*10^w] with r held
-                       # fixed, giving the EM head a condition channel and the neutrino heads an
-                       # MLP one. 0 = the per-point march. Head sizes live in neff_iia_rho.yaml
+  log_mass_width: 0.0  # >0 amortizes ONE march over m_phi in [m_phi/10^w, m_phi*10^w], giving the EM
+                       # head a condition channel and the neutrino heads an MLP one. 0 = the per-point
+                       # march. Head sizes live in neff_bsm_rho.yaml
 
 evolution:
  # the first step is committed with no error estimate (the embedded estimator needs a previous

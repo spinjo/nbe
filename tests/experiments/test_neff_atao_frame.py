@@ -158,66 +158,6 @@ def test_the_closed_form_frame_reproduces_eigh_over_the_whole_matter_sweep():
         assert float((P - Q).abs().max()) < 1e-9
 
 
-@pytest.mark.parametrize("scale", [1e-3, 1.0])
-def test_the_self_potential_keeps_the_arrowhead_path(scale):
-    """rho_nu breaks the rank-one structure, and the per-y mu-tau rotation restores it exactly --
-    at a self-term worth a thousandth of the matter term and at one worth all of it."""
-    torch.manual_seed(3)
-    y = torch.logspace(-1.0, 1.0, 32, dtype=torch.float64)
-    m = torch.randn(3, 3, dtype=torch.float64)
-    rho_nu = scale * 1e-3 * (m + m.T) / (m + m.T).norm()
-    f = MatterFrame(_Electron(1e-3, 0.0), mx.Couplings(GF), rho_nu_fn=lambda: rho_nu[None])
-    f.refresh_rho_nu()
-    lam, V = f.frame(y)
-    ref_lam, ref_V = torch.linalg.eigh(f.h_eff(y))
-    assert torch.allclose(lam, ref_lam, rtol=1e-12)
-    # projectors, so the column-sign convention is not part of the comparison
-    P = torch.einsum("...ai,...bi->...iab", V, V)
-    Q = torch.einsum("...ai,...bi->...iab", ref_V, ref_V)
-    assert float((P - Q).abs().max()) < 1e-12
-    # ... and the potential is actually felt: dropping it moves the spectrum
-    plain, _ = MatterFrame(_Electron(1e-3, 0.0), mx.Couplings(GF)).frame(y)
-    assert float((plain - lam).abs().max()) > 0.0
-
-
-@pytest.mark.parametrize("n", [1, 64])
-def test_the_self_potential_broadcasts_over_any_momentum_grid(n):
-    """The cached rho_nu is one matrix and the per-y rotation carries the y-dependence, so no
-    momentum-grid length is special."""
-    rho_nu = 1e-4 * torch.tensor([[2.0, 1.0, -0.5], [1.0, -1.0, 0.3], [-0.5, 0.3, -1.0]])
-    f = MatterFrame(_Electron(1e-3, 0.0), mx.Couplings(GF), rho_nu_fn=lambda: rho_nu[None])
-    f.refresh_rho_nu()
-    y = torch.logspace(-1.0, 1.0, n, dtype=torch.float64)
-    lam, V = f.frame(y)
-    assert lam.shape == (n, 3) and V.shape == (n, 3, 3)
-    assert torch.allclose(lam, torch.linalg.eigvalsh(f.h_eff(y)), rtol=1e-12)
-
-
-def test_the_self_potential_is_traceless_and_gated_below_the_floor():
-    """Only the traceless part of rho_nu acts, and below rho_nu_floor even that is dropped."""
-    y = torch.logspace(-1.0, 1.0, 16, dtype=torch.float64)
-    pure_trace = 3.7 * torch.eye(3, dtype=torch.float64)
-    f = MatterFrame(_Electron(1e-3, 0.0), mx.Couplings(GF), rho_nu_fn=lambda: pure_trace[None])
-    f.refresh_rho_nu()
-    assert f.rho_nu_split == pytest.approx(0.0, abs=1e-15)
-    plain, _ = MatterFrame(_Electron(1e-3, 0.0), mx.Couplings(GF)).frame(y)
-    assert torch.allclose(f.frame(y)[0], plain, rtol=1e-14)
-    tilt = pure_trace + 1e-8 * torch.diag(torch.tensor([1.0, -1.0, 0.0], dtype=torch.float64))
-    gated = MatterFrame(
-        _Electron(1e-3, 0.0), mx.Couplings(GF), rho_nu_fn=lambda: tilt[None], rho_nu_floor=1e-6
-    )
-    gated.refresh_rho_nu()
-    assert gated._rho_nu is None  # 1.3e-9 of the trace: below the floor
-    live = MatterFrame(
-        _Electron(1e-3, 0.0), mx.Couplings(GF), rho_nu_fn=lambda: tilt[None], rho_nu_floor=1e-12
-    )
-    live.refresh_rho_nu()
-    assert live._rho_nu is not None
-    # the trace is gone: what is left is roundoff on the 3.7 that went in
-    assert float(live._rho_nu.diagonal(dim1=-2, dim2=-1).sum().abs()) < 1e-14
-    assert float((live.frame(y)[0] - gated.frame(y)[0]).abs().max()) > 0.0
-
-
 def test_the_arrowhead_reduction_is_a_similarity_that_fixes_the_matter_axis():
     """The reduction is an orthogonal similarity that leaves Pi_e alone and sorts the poles."""
     # that is what lets the frame skip eigh: the matter potential still only moves the head

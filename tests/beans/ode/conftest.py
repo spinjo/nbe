@@ -87,9 +87,6 @@ class BathDouble:
     particles = ()
     madnis = SimpleNamespace(enabled=False, training_step=lambda: {})
 
-    def on_iterate(self):
-        pass
-
     def begin_attempt(self, stepper, condition, frozen, history):
         pass
 

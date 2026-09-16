@@ -52,7 +52,7 @@ def test_nu_electron_kernels_match_the_complex_reference():
     """The split nu e^pm elastic kernels reproduce the unsplit complex reference."""
     B = 6
     s, t, u, me2, gf2 = _mandelstams(B, seed=11)
-    w = mx.w_nu_electron(s, t, u, me2, gf2, mx.WeakCouplings.from_gv_ga(-0.5 + 2.0 * 0.231, -0.5))
+    w = mx.w_nu_electron(s, t, u, me2, gf2, mx.WEAK)
     F3 = _random_state(B, seed=1)
     gen = torch.Generator().manual_seed(2)
     f2, f4 = (torch.rand(B, generator=gen, dtype=torch.float64) * 0.8 for _ in range(2))
@@ -65,9 +65,7 @@ def test_nu_annihilation_kernels_match_the_complex_reference():
     """The split nu nubar -> e^- e^+ kernels reproduce the unsplit complex reference."""
     B = 6
     s, t, u, me2, gf2 = _mandelstams(B, seed=12)
-    w = mx.w_nu_annihilation(
-        s, t, u, me2, gf2, mx.WeakCouplings.from_gv_ga(-0.5 + 2.0 * 0.231, -0.5)
-    )
+    w = mx.w_nu_annihilation(s, t, u, me2, gf2, mx.WEAK)
     F2 = _random_state(B, seed=4)
     gen = torch.Generator().manual_seed(5)
     f3, f4 = (torch.rand(B, generator=gen, dtype=torch.float64) * 0.8 for _ in range(2))

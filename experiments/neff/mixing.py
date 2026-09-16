@@ -27,7 +27,6 @@ DM2_21 = 7.537e-17  # 7.537e-5 eV^2
 DM2_3L_NO = 2.521e-15  # +2.521e-3 eV^2
 DM2_3L_IO = -2.500e-15  # -2.500e-3 eV^2
 M_W = 80379.0
-M_Z = 91187.6
 
 
 def dm2_31(inverted: bool = False, dm2_21=DM2_21, dm2_3l_no=DM2_3L_NO, dm2_3l_io=DM2_3L_IO):
@@ -78,14 +77,13 @@ def anticommutator(A: torch.Tensor, B: torch.Tensor):
 class Couplings:
     """Comoving oscillation couplings at scale factor a = x/mass0.
 
-    The vacuum term carries a^2 and both thermal potentials a^-4, so H_eff scales as a^1 -- the
+    The vacuum term carries a^2 and the thermal potential a^-4, so H_eff scales as a^1 -- the
     same power the comoving Hubble rate carries, leaving H_eff/H a-invariant.
     """
 
-    def __init__(self, GF, m_W=M_W, m_Z=M_Z, dm2_21=DM2_21, dm2_31=DM2_31, **angles):
+    def __init__(self, GF, m_W=M_W, dm2_21=DM2_21, dm2_31=DM2_31, **angles):
         self.GF = GF
         self.m_W2 = m_W**2
-        self.m_Z2 = m_Z**2
         self.dm2_21 = dm2_21
         self.dm2_31 = dm2_31
         self.angles = angles
@@ -99,26 +97,21 @@ class Couplings:
     def c_w(self, a: float):
         return 4.0 * self.GF / (math.sqrt(2.0) * self.m_W2) / a**4
 
-    def c_z(self, a: float):
-        return 8.0 * math.sqrt(2.0) * self.GF / (3.0 * self.m_Z2) / a**4
 
+def h_eff(y, vac, rho_e_plus_p_e, c_w, y_min):
+    """H_eff(y) = vac/(2y) - c_w*y*(rho_e+P_e)*Pi_e (eq. 100), real and symmetric.
 
-def h_eff(y, vac, rho_e_plus_p_e, rho_nu, c_w, c_z, y_min):
-    """H_eff(y) = vac/(2y) - c_w*y*(rho_e+P_e)*Pi_e - c_z*y*rho_nu (eq. 100), real and symmetric.
-
-    rho_nu is the eq. 101 matrix built from the R components alone: feeding it full-F moments would
-    silently generate the [i*H_I, .] terms the theory does not have; at delta_CP != 0 the full
-    Hermitian moment is the CP-symmetric rho + rhobar, with Fbar = F^T. Callers pass its traceless
-    part, since any multiple of the identity drops out of the commutator.
+    The nu self-potential -c_z*y*rho_nu is dropped, as in FPV 2008.01074 §4.1: at zero asymmetry
+    rho_nu is the identity up to the flavour distortion, and the identity commutes with F.
     """
     y = y.clamp(min=y_min)
     pi_e = torch.diag(vac.new_tensor([1.0, 0.0, 0.0]))
     matter = (c_w * rho_e_plus_p_e.to(dtype=vac.dtype, device=vac.device))[..., None, None]
-    return (0.5 / y)[..., None, None] * vac - y[..., None, None] * (matter * pi_e + c_z * rho_nu)
+    return (0.5 / y)[..., None, None] * vac - y[..., None, None] * (matter * pi_e)
 
 
 def _jacobi(m11, m12, m22):
-    """(c, sn, t) of the Jacobi rotation diagonalising [[m11, m12], [m12, m22]].
+    """(c, sn) of the Jacobi rotation diagonalising [[m11, m12], [m12, m22]].
 
     The |theta| <= pi/4 branch, so an already-diagonal block gives exactly the identity rather than
     a signed permutation.
@@ -128,7 +121,7 @@ def _jacobi(m11, m12, m22):
     sgn = torch.where(tau < 0, -torch.ones_like(tau), torch.ones_like(tau))
     t = torch.where(flat, torch.zeros_like(tau), sgn / (tau.abs() + (1.0 + tau * tau).sqrt()))
     c = 1.0 / (1.0 + t * t).sqrt()
-    return c, t * c, t
+    return c, t * c
 
 
 def arrowhead_reduction(vac: torch.Tensor):
@@ -140,7 +133,7 @@ def arrowhead_reduction(vac: torch.Tensor):
     no `eigh`, no per-matrix workspace. One Jacobi rotation of the mu-tau block does it, since that
     plane commutes with Pi_e and the whole (x, y) dependence sits in sigma = 2 y^2 c_w (rho_e+P_e).
     """
-    c, sn, _ = _jacobi(vac[1, 1], vac[1, 2], vac[2, 2])
+    c, sn = _jacobi(vac[1, 1], vac[1, 2], vac[2, 2])
     R = torch.eye(N_FLAVOURS, dtype=vac.dtype, device=vac.device)
     R[1, 1], R[1, 2], R[2, 1], R[2, 2] = c, sn, -sn, c
     arrow = R.mT @ vac @ R
@@ -151,56 +144,22 @@ def arrowhead_reduction(vac: torch.Tensor):
     return R, arrow[0, 0], z, s
 
 
-def matter_arrowhead(head, z, poles, b, s):
-    """The arrowhead of 2y H_eff = vac - s*B per y, for a general symmetric B and s = 2 y^2.
-
-    `head`, `z`, `poles` are `arrowhead_reduction`'s constants and `b` is R^T B R, broadcasting
-    against `s`. Returns (head, z, poles, ja, jb): the arrowhead pieces at each y, plus the two
-    mu-tau columns of the extra rotation J in sorted-pole order, so the full frame is R J W with W
-    from `arrowhead.arrowhead_eigh(head, z, poles)`. One rotation suffices because B's only
-    shape-breaking entry is its mu-tau off-diagonal, killed by an angle depending on y through s.
-    """
-    b00, b01, b02 = b[..., 0, 0], b[..., 0, 1], b[..., 0, 2]
-    b11, b12, b22 = b[..., 1, 1], b[..., 1, 2], b[..., 2, 2]
-    z1, z2 = z[0] - s * b01, z[1] - s * b02
-    a11, a12, a22 = poles[0] - s * b11, -s * b12, poles[1] - s * b22
-    c, sn, t = _jacobi(a11, a12, a22)
-    p1, p2 = a11 - t * a12, a22 + t * a12
-    zz1, zz2 = c * z1 - sn * z2, sn * z1 + c * z2
-    swap = p1 > p2  # the poles must ascend for the secular interlacing to hold
-    return (
-        head - s * b00,
-        torch.stack([torch.where(swap, zz2, zz1), torch.where(swap, zz1, zz2)], dim=-1),
-        torch.stack([torch.where(swap, p2, p1), torch.where(swap, p1, p2)], dim=-1),
-        torch.stack([torch.where(swap, sn, c), torch.where(swap, c, -sn)], dim=-1),
-        torch.stack([torch.where(swap, c, sn), torch.where(swap, -sn, c)], dim=-1),
-    )
-
-
-# The Wilson coefficients of the Fermi EFT, per flavour, in g units (HT's c/(2 sqrt2 G_F) with
-# 2 sqrt2 G_F = 3.2991e-5 GeV^-2). g_L^e carries the CC piece, i.e. g_L^e = 1 + g_L^NC at tree
-# level, so these are the L_alpha of eqs. 109/110 directly.
+# The Wilson coefficients of the Fermi EFT, per flavour, in g units. g_L^e carries the CC piece,
+# i.e. g_L^e = 1 + g_L^NC at tree level, so these are the L_alpha of eqs. 109/110 directly.
 #
-#   ht_me    Hill-Tomalak 1911.01493 Table 4 at mu = m_e, the muon integrated out and the
-#            coefficients run down to m_e. The default.
-#   ht_mmu   the same table at mu = m_mu, before the electron-loop running of the vector coupling.
-#            The ht_me spread is the LO scheme ambiguity.
-#   b21      Bennett et al. 2012.02726 Table 1, the PDG SM one-loop nu_mu-e couplings; identical
-#            to `gv_ga` at gV = -0.040, gA = -0.506.
-#   fpv_tree Froustey-Pitrou-Volpe 2008.01074 App. B, tree level at sin^2 th_W = 0.231.
-COUPLING_SCHEMES = {
-    #            g_L (e, mu, tau)            g_R (e, mu, tau)
-    "ht_me": ((0.7234, -0.2724, -0.2703), (0.2296, 0.2337, 0.2359)),
-    "ht_mmu": ((0.7274, -0.2726, -0.2704), (0.2336, 0.2336, 0.2358)),
-    "b21": ((0.727, -0.273, -0.273), (0.233, 0.233, 0.233)),
-    "fpv_tree": ((0.731, -0.269, -0.269), (0.231, 0.231, 0.231)),
-}
-
-# Hill-Tomalak's quoted uncertainty, 0.0029e-5 GeV^-2 on every coefficient, divided by 2 sqrt2 G_F.
-# It is a hadronic gamma-Z input, i.e. one common shift of sin^2 th_W(0), so all six coefficients
-# move together and by the same amount -- hence the single scalar `shift` below, in absolute units
-# of sin^2 th_W(0). The budget carries 2e-4 and quotes this one (NEFF_BUDGET.md §2.5).
-HT_HADRONIC_SIGMA = 8.79e-4
+# Bennett et al. 2012.02726 Table 1 (g_L, g~_L, g_R) with their eq. A.7 structure
+# G_L = diag(g_L, g~_L, g~_L), G_R = g_R 1: the one-loop nu_mu-e couplings at zero momentum transfer
+# (their refs. Kumar et al. 1302.6263, Erler-Su 1303.5522), flavour-blind. This is the convention
+# the whole project follows, and the numbers are the retired scalar path's
+# (gV, gA) = (-0.040, -0.506) exactly: g_L = (gV + gA)/2, g_R = (gV - gA)/2. The three decimals are
+# the source's own -- do NOT re-round them to more PDG digits, the benchmark is quoted at three.
+#
+# There is deliberately no scheme knob. The m_e/m_mu scale ambiguity of the electron-loop running
+# (Hill-Tomalak 1911.01493 Table 4, which sits 1.8e-4 below this in N_eff) is the same physics as
+# the uncomputed NLO diagrams and is carried inside that theory line; the hadronic gamma-Z input
+# is a measured input line of its own. See NEFF_BUDGET.md §2.5/§2.6; NEFF_NLO.md §2.1 resolves both.
+G_L = (0.727, -0.273, -0.273)
+G_R = (0.233, 0.233, 0.233)
 
 
 class WeakCouplings:
@@ -212,20 +171,20 @@ class WeakCouplings:
         assert len(self.g_l) == len(self.g_r) == N_FLAVOURS
         self._cache = {}
 
-    @classmethod
-    def from_scheme(cls, scheme: str, shift: float = 0.0):
-        """A `COUPLING_SCHEMES` row, every coefficient moved by `shift` (= delta sin^2 th_W(0))."""
-        assert scheme in COUPLING_SCHEMES, f"scheme={scheme!r} not in {tuple(COUPLING_SCHEMES)}"
-        g_l, g_r = COUPLING_SCHEMES[scheme]
-        d = float(shift)
-        return cls([v + d for v in g_l], [v + d for v in g_r])
+    def bilinears(self, flavours):
+        """(L_aL_a, R_aR_a, L_aR_a + R_aL_a) for a species that bundles `flavours` behind one
+        shared f: the diagonal of `matrices` at the vertex they share.
 
-    @classmethod
-    def from_gv_ga(cls, gV, gA):
-        """One effective NC pair for every flavour, g_L = (gV + gA)/2, g_R = (gV - gA)/2, plus
-        the CC +1 on nu_e. Reproduces `b21` exactly at (-0.040, -0.506)."""
-        g_l, g_r = 0.5 * (gV + gA), 0.5 * (gV - gA)
-        return cls([g_l + 1.0, g_l, g_l], [g_r] * N_FLAVOURS)
+        Sharing one f is only the same physics if the flavours share a vertex, so that is asserted
+        rather than averaged away. G_L/G_R make the mu/tau pair degenerate, so nu_x is exact.
+        """
+        idx = tuple(flavours)
+        assert idx and all(0 <= a < N_FLAVOURS for a in idx), f"flavours={flavours!r}"
+        a = idx[0]
+        assert all(self.g_l[b] == self.g_l[a] and self.g_r[b] == self.g_r[a] for b in idx), (
+            f"flavours={flavours!r} do not share a vertex, so one shared f cannot carry them"
+        )
+        return (self.g_l[a] ** 2, self.g_r[a] ** 2, 2.0 * self.g_l[a] * self.g_r[a])
 
     def matrices(self, dtype=None, device=None):
         """(L_a L_b, R_a R_b, L_a R_b + R_a L_b), each (3, 3): all the W maps need of the vertex.
@@ -250,31 +209,52 @@ class WeakCouplings:
         return f"WeakCouplings(g_L=({gl}), g_R=({gr}))"
 
 
-def w_nu_electron(s, t, u, me2, gf2, couplings: WeakCouplings):
-    """Elementwise W-map weight W[Y]_ab = w_ab * Y_ab for nu_alpha e^-/e^+ elastic, merged.
+# The one vertex the whole Neff system runs on: built once here, so the no-mixing and the ATAO leg
+# cannot drift apart (they did, at +1.8e-4, until 2026-09-16).
+WEAK = WeakCouplings(G_L, G_R)
+
+
+def _same(v):
+    return v
+
+
+def _cell(v):
+    """A per-row Mandelstam as a (..., 1, 1) cell, to weight a (3, 3) flavour map elementwise."""
+    return v[..., None, None]
+
+
+def nu_electron_weight(s, t, u, me2, gf2, ll, rr, lr, cell=_same):
+    """nu_alpha e^-/e^+ -> nu_alpha e^-/e^+ elastic, both targets summed.
 
     Merging 5.1.1 (eq. 123) and 5.1.2 (eq. 130) is exact: with no lepton asymmetry the two
-    processes share the Mandelstams and their W maps differ only by G_L <-> G_R, so they add.
+    processes share the Mandelstams and their W maps differ only by G_L <-> G_R, so they add --
+    which is why only the symmetric (ll + rr) enters, and the m^2 t cross term is swap-invariant.
     `me2` and `gf2` are the comoving scalars at this control point.
+
+    (ll, rr, lr) = (L_aL_b, R_aR_b, L_aR_b + R_aL_b): `WeakCouplings.matrices`' (3, 3) maps for the
+    flavour path (with `cell` lifting each Mandelstam alongside them), or one `bilinears` triple
+    for a merged scalar species. Both paths integrate THIS formula -- there is no second copy.
     """
+    return (
+        32.0 * gf2 * ((ll + rr) * cell((s - me2) ** 2 + (u - me2) ** 2) + 2.0 * lr * cell(me2 * t))
+    )
+
+
+def nu_annihilation_weight(s, t, u, me2, gf2, ll, rr, lr, cell=_same):
+    """nu_alpha nubar_beta -> e^- e^+ (eq. 138), the s/u crossing of `nu_electron_weight`."""
+    return 32.0 * gf2 * (ll * cell((u - me2) ** 2) + rr * cell((t - me2) ** 2) + lr * cell(me2 * s))
+
+
+def w_nu_electron(s, t, u, me2, gf2, couplings: WeakCouplings):
+    """Elementwise W-map weight W[Y]_ab = w_ab * Y_ab for `nu_electron_weight`, per flavour pair."""
     ll, rr, lr = couplings.matrices(dtype=s.dtype, device=s.device)
-    sq = ((s - me2) ** 2 + (u - me2) ** 2)[..., None, None]
-    cross = (me2 * t)[..., None, None]
-    return 32.0 * gf2 * ((ll + rr) * sq + 2.0 * lr * cross)
+    return nu_electron_weight(s, t, u, me2, gf2, ll, rr, lr, cell=_cell)
 
 
 def w_nu_annihilation(s, t, u, me2, gf2, couplings: WeakCouplings):
-    """Elementwise W-map weight for nu_alpha nubar_beta -> e^- e^+ (eq. 138)."""
+    """Elementwise W-map weight for `nu_annihilation_weight`, per flavour pair."""
     ll, rr, lr = couplings.matrices(dtype=s.dtype, device=s.device)
-    return (
-        32.0
-        * gf2
-        * (
-            ll * ((u - me2) ** 2)[..., None, None]
-            + rr * ((t - me2) ** 2)[..., None, None]
-            + lr * (me2 * s)[..., None, None]
-        )
-    )
+    return nu_annihilation_weight(s, t, u, me2, gf2, ll, rr, lr, cell=_cell)
 
 
 def _trace_map(Y):

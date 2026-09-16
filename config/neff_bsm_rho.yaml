@@ -1,0 +1,65 @@
+# Scenario iia AMORTIZED over the (m_phi, r) plane: one march serves paper/neff_bsm.pdf. The BSM masses
+# become m_phi(c0) = m_phi * 10**(log_mass_width*c0) and m_A' = r(c1)*m_phi, both condition channels drawn
+# CONTINUOUSLY from the prior, so every batch row carries its own point and the march learns the whole
+# dependence. m_phi below is the GEOMETRIC CENTRE of the prior, not a point. Eval/gate grids are the
+# num_masses x num_r product with the r grid INCLUDING the bounds. The nu->EM flux resolves both axes
+# exactly: it is a quadrature of each species' committed fit change per control point, not an MC ratio.
+#
+# Batch, eval grid and Picard are the recipe every shipped plane was marched with (scan38 WAVE P,
+# scan_neff_bsm.sh): one march per seed, regridded onto the figure's 201 x 101 afterwards (REPRODUCE.md §7).
+#   venv/bin/python run.py --config-name=neff_bsm_rho seed=0
+#
+# The shipped paper/neff_bsm/ planes predate thermal_mass, the late-time step cap and the gV/gA couplings:
+# today's plane sits ~1.7e-3 below their 10-seed mean, 3.7 seed sd (nbe_1).
+defaults:
+ - neff_bsm
+ - override /training: natgrad_gram   # MLP heads: Np >> Ns, so naive's (Np, Np) matrix is out
+ - _self_
+
+exp_name: neff_bsm_rho
+
+model:
+ bsm:
+  m_phi: 5.4772256          # sqrt(30) MeV: the centre of the [1, 30] MeV grid the money plot spans
+  log_mass_width: 0.7385606 # log10(sqrt(30)) -> m_phi in [1, 30] MeV
+  r_bounds: [2.01, 2.7]
+
+# 64x3 heads: the shipped 128x5 is ~5x the parameters and the Jacobian is materialized dense at (Ns,
+# Np). Same head geometry as best_2to2_rho, the validated conditional territory.
+particle0:
+ net:
+  hidden_channels: 64
+  hidden_layers: 3
+particle1:
+ net:
+  hidden_channels: 64
+  hidden_layers: 3
+
+# T_EM(condition) head: matches the LegendreHead it replaced at the solver floor, at lower wall;
+# bigger heads only cost, since the (Ns, Np) Jacobian scales with Np.
+electron_particle:
+ net:
+  hidden_channels: 32
+  hidden_layers: 2
+
+training:
+ batchsize: 2000
+ natgrad:
+  chunk_size: 250           # cap the vmap tape of the (Ns, Np) Jacobian assemble
+
+collision:
+ nsamples: 2000
+
+evaluation:
+ num_masses: 39             # the march's read-out grid (odd, so it contains the reference mass); the drop
+ num_r: 25                  # regrids the saved state to 201 x 101, so this is not a march cost
+ gate_points: 5
+
+picard:
+ min_iters: 15
+ max_iters: 60
+ cap_commits: true          # the deadlock guard every BSM arm since scan38 carries
+
+pretrain:
+ gate_val_tol: 1e-2         # the MLP head's condition-averaged pretrain loss floors above a direct
+                            # head's single-point fit; a catastrophe catcher, not a tuned edge

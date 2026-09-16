@@ -1,20 +1,19 @@
-# N_eff at ~3e-6 method precision, with oscillations: neff_atao (ATAO-(V,0) mixing) at the
+# N_eff at ~2e-6 method precision, with oscillations: neff_atao (ATAO-(V,0) mixing) at the
 # converged stepping and quadrature. The config the headline number is quoted from.
 #
-#   N_eff = 3.043786 +- 3.5e-6    (method uncertainty only; nbe1's qed4 arm, one seed, 2026-09-04)
-#   predates the type-(a) thermal electron mass (model.background.thermal_mass, on since
-#   2026-09-14): EST -5e-5..-8e-5, unmeasured
+#   N_eff = 3.0437890 +- 1.6e-6   (solver only; 16 arms at batchsize 4000, nbe10/nbe11)
+#   measured at qed_order 4 with damped c_4 (kept since 2026-09-15, damping removed: EST -12.5e-6),
+#   and before the type-(a) thermal electron mass
+#   (model.background.thermal_mass, on since 2026-09-14): EST -5e-5..-8e-5, unmeasured
 #
 # History of this line: 3.043919 was the pre-2026-09-02 input set at qed_order=3 (hscan8b). The
-# NuFIT 6.1 angles, the ht_me couplings and the self-potential moved it by -176.6e-6 (nbe1; the
-# couplings are -179.8e-6 of that), and qed_order 3 -> 4 by +44.8e-6; 4 -> 5 is -0.3 +- 2.7e-6 and
-# not applied. The legacy point is reproduced by nbe2's `legacy` arm (NEFF_BUDGET.md §3.5).
+# NuFIT 6.1 angles and the self-potential (removed again 2026-09-16) moved it by +3.2e-6 (nbe1's
+# -176.6e-6 less the -179.8e-6 coupling move, which is undone now that the couplings are B21's
+# again -- mixing.G_L/G_R; the no-mixing leg never moved at all), and qed_order 3 -> 4 by
+# +44.8e-6; 4 -> 5 is -0.3 +- 2.7e-6 and in the family default since 2026-09-14. The legacy point is reproduced by nbe2's `legacy` arm (NEFF_BUDGET.md §3.5).
 #
-# The bar is the num_quad ladder spread, not the statistical sem of a single rung: the 16/24/32/48
-# ladder alternates instead of converging, and whether that is an unexplained quadrature bias or
-# arm-level heterogeneity, both readings give ~3e-6. Saturation above 32 is screened, not proven.
-# Do not quote below 3.5e-6. No post-hoc correction applies -- the moment quadrature and the photon
-# Bose truncation (electron_particle.n_dist) are both set in neff.yaml.
+# The bar carries the finest measured rungs (NEFF_BUDGET.md §1.3): batchsize 16000 binds at +1.5e-6;
+# every other knob at its finest rung at once is null. No post-hoc correction applies.
 #   venv/bin/python run.py --config-name=neff_precision
 #
 # Pairs with neff_precision_nomix; the difference is the mixing imprint, +5.574e-4. That difference

@@ -1,98 +1,32 @@
-# The RAPID stepping rung: N_eff in ~25 min on an A30, ~11 min on an H100, for scans whose points
-# must be counted in dozens. Compose it on a neff physics leg -- an overlay, never a primary config;
-# the ready combination is `neff_faster` (with mixing).
+# The RAPID stepping rung: the fastest N_eff march, for scans counted in dozens. Compose it on a neff
+# physics leg -- an overlay, never a primary config; the ready combination is `neff_faster`. Speed
+# first: bias and scatter are traded for wall, and only knobs that cost no wall buy accuracy. A30.
 #
-#   neff_converged   rtol 1.56e-6  Ns 1000  1312 steps  5.5 h A30 / 2.4 h H100   sigma  2.2e-6/seed
-#   neff_screening   rtol 1.25e-5  Ns  500   601 steps  1.6 h A30 / 0.7 h H100   sigma  ~7e-6/seed
-#   neff_rapid       rtol 1.0e-4   Ns  250  ~345 steps  ~25 min  / ~11 min       sigma  NOT MEASURED
+#   neff_converged   rtol 1.56e-6  Ns 4000  1315 steps  4.1 h   sigma 1.1e-6/seed
+#   neff_screening   rtol 6.25e-6  Ns  500   755 steps  0.7 h   sigma 4.2e-6/seed
+#   neff_rapid       rtol 1e-4     Ns  500   ceiling 0.5, logx -4.0..3.8: unmeasured (2026-09-15)
 #
-# WHAT THIS RUNG DOES NOT LOOSEN, and why that is the whole point.  `dlogx_max` is held at the
-# production 0.025 (it has to be SET to be held -- the leg's own default is the debug 0.05).  The
-# step ceiling is the largest and the least understood line in the solver budget: nbe7 measures
-# 0.025 -> 0.05 at the converged rung
-# as +3.100 +- 0.256e-6 seed-paired, its convergence order is unresolved (the two-octave ratio is
-# 1.28 +- 0.34, whose Richardson denominator is consistent with zero), and the penalty grows as the
-# rung loosens -- the same doubling is +7.07 +- 1.94e-6 at the screening rung.  A cheap config built
-# on a coarser ceiling inherits an error nobody can currently bound.  This one does not: it differs
-# from `neff_precision` in `rtol`, two sample counts and a measured-free march truncation, and in
-# nothing else.  An earlier draft of this file bought its wall with a coarse head cap (0.1) and was
-# WRONG to; the numbers below show it was not even necessary.
+# Before 2026-09-15 (ceiling 0.025, Ns 250, logx_min -4.605) this rung read 343 steps, 19 min, bias
+# -18.9 +- 8.8e-6 and sigma 36e-6 per seed against neff_precision (nbe8-nbe10).
 #
-# WHERE THE WALL IS, measured.  Per-step cost on an A30, fitted on arms whose metadata names an A30
-# host -- `host: null` in the hscan5/6/8/8b metadata hides an H100 leg inside the big groups and
-# flattens the fit by 10-15 % if you do not exclude it:
-#     rtol 1.56e-6 :  s/step = 2.58 + 3.12*(Ns/1000) + 9.59*(Ns/1000)*(nsamples/4000)   [6 groups]
-#     rtol 1.25e-5 :  s/step = 2.59 + 3.48*(Ns/1000) + 10.93*(Ns/1000)*(nsamples/4000)  [3 groups]
-# THE SAMPLING TERMS ARE THE SMALL ONES.  At Ns = 250 they are ~1.8 s against a ~2.6 s floor that no
-# sample count can touch, so cutting Ns or nsamples alone cannot buy a fast config: `neff_fast` at
-# Ns = 250 / nsamples = 1000 is still 42 min.  Only the STEP COUNT is a lever, and it decomposes
-# (nbe7 `fb_swp_s0`, `prod_s0`, `ceilhd_s0`, `ceil05_s0`, nbe6 `ceil0125_s2`) as
-#     head  logx in [-4.605, -1]     ceiling-bound at every rung   -> span / dlogx_max
-#     body  logx in [-1, +2.5]       error-controlled              -> ~973 * (rtol/1.56e-6)^-1/2
-#     tail  logx in [+2.5, logx_max] ceiling-bound at loose rtol   -> span / dlogx_max
-# times ~1.025 for controller retries.  The rtol^-1/2 law is validated by the body going 973 -> 346
-# steps across an 8x rtol change.  Combined step-and-cost model, checked against nine measured arms
-# spanning 71-379 min: mean error 1.9 %, worst 6.0 %.
-#
-#   rtol 1e-4          THE ONLY ACCURACY DIAL LOOSENED, and it is loosened to its useful limit.  At
-#                      1e-4 the body wants ~121 steps but the 0.025 ceiling forces 140, so the march
-#                      is ceiling-bound essentially everywhere and rtol has gone inert: loosening it
-#                      further buys nothing at all.  345 steps against the uniform-grid floor of 336.
-#                      That makes this rung a de-facto FIXED-STEP march at dlogx = 0.025, which is
-#                      also why it is the natural end of the ladder -- the next saving would have to
-#                      come out of the ceiling, and the paragraph above says why it will not.
-#                      HSCAN_PRECISION's "loosening rtol does not save wall" was measured with the
-#                      CEILING RELEASED at the same time (rtol 1e-4 AND dlogx_max 1.5: 222 steps at
-#                      68 s/step); it is step SIZE that makes Picard expensive, and here dt is capped
-#                      at the production value, so per-step cost cannot run away.
-#   dlogx_min 0.005    NOT 0.01, and not inert.  At rtol 1e-4 the PI controller never shrinks, so the
-#                      only thing that can rescue a failed solve is the reject-and-retry ladder, and
-#                      0.005 gives it two clean halvings from 0.025 where 0.01 gives it one.  Costs
-#                      nothing unless it is needed.  THE KNOWN RISK IN THIS FILE: the converged rung
-#                      spends 8.7 % of its steps on a 0.0025 floor in the dip at logx in [1.92, 2.20];
-#                      this rung will cross that dip in ~11 steps of 0.025.  Whether the solve holds
-#                      there is measured by nbe8 block (H) and by nothing before it.
-#   atol 1e-8          held at the converged value across all three rungs.
-#   logx_max 3.8       FREE, and measured: N_eff moves by 1e-10 over logx in [3.8, 5.0] (nbe7
-#                      `prod_s0`; 0.18e-6 at 3.5, 43e-6 at 3.2, so 3.8 is the knee, not a compromise).
-#                      rho_nu froze at logx ~ 3.2 and T_EM has converged too.  Worth 52 of 397 steps.
-#                      This is a march RANGE key, which march.yaml says belongs in an experiment
-#                      config rather than a rung -- it is here because it costs wall and nothing else,
-#                      and nbe8 arm `fstP_full` re-runs the rung at logx_max 5.0 to confirm that at
-#                      THIS rung too.  Not pushed into neff.yaml: that would renumber every production
-#                      arm's RNG stream for no gain.
-#   batchsize 250      nbe7 measures the seed scatter falling roughly as 1/Ns rather than 1/sqrt(Ns)
-#                      -- 7.53 / 4.96 / 2.2 / 0.77 e-6 at Ns = 250 / 500 / 1000 / 2000, log-log slope
-#                      -1.04 +- 0.21.  TREAT THAT AS SUGGESTIVE, NOT ESTABLISHED: the two top points
-#                      are H100 arms (the A30 has no point above Ns = 1000 because nbe6's bs1500 arms
-#                      OOM'd), an A30-only fit gives -1.09 +- 0.30, i.e. only 2.0 sigma from -0.5, and
-#                      it sits against `neff-sigma-is-not-mc-limited`, where three archival arms had
-#                      sigma go UP with a larger budget.  Either way 250 is a sharp cut in precision
-#                      and it buys only ~4 min of the 25 -- it is here because peak GPU falls to
-#                      3.1 GB (measured), so this rung fits anything, not because it saves wall.
-#
-# THE LADDER THIS WAS CHOSEN FROM (projected A30 / H100; the model is validated to 6 % worst case,
-# and everything below shares Ns 250, nsamples 1000, logx_max 3.8 unless stated).  nbe8 block (H)
-# runs five of these so the shipped rung is measured rather than projected:
-#     neff_fast, unchanged                              603 steps   98 / 42 min   (measured 100 min)
-#     A  cap 0.05 both,          rtol 1.25e-5           457 steps   32 / 14 min
-#     P  cap 0.025 (production), rtol 1e-4              345 steps   25 / 11 min   <- THIS FILE
-#     O  cap 0.025 (production), rtol 5e-5              377 steps   27 / 12 min
-#     R  = P with nsamples 2000                         345 steps   29 / 13 min
-#     L  cap 0.05 both,          rtol 5e-5              277 steps   20 /  9 min
-#     J  cap 0.1 head / 0.05 body, rtol 1e-4            188 steps   14 /  6 min
-# P is the cheapest rung that leaves the ceiling alone; O is the fallback if P's dip behaviour is
-# bad; R is the fallback if the quarter collision budget is; L and J are there only to bound the
-# cost model at the aggressive end, and shipping either would mean accepting an unbounded ceiling
-# error to save ten minutes.
+#   dlogx_max 0.5      the wall knob. The error norm reads only the neutrinos and is blind to the e+-
+#                      entropy handover into T_EM, so the ceiling leaks into N_eff (0.025 -> 0.05 read
+#                      +48e-6, nbe8 fstL), and Picard iterates per step grow with dt
+#   rtol 1e-4          the body (logx -1..2.5) is error-controlled at ~120 steps
+#   dlogx_min 0.005    the reject-and-retry floor
+#   batchsize 500      free: s/iterate is flat in Ns at this rung (0.41 s at 250, 500 and 1000, nbe10/11);
+#                      Ns 250 biased the rung by ~-30e-6 at rtol 2.5e-5
+#   logx_min -4.0      x0 = 0.018 (T ~ 28 MeV): -7 % steps, -0.6 +- 3.0e-6 (nbe9 fstW)
+#   logx_max 3.8       free: N_eff moves by < 2e-10 over logx 3.8..5.0
 
 evolution:
- dlogx_max: 0.025               # the PRODUCTION ceiling; the leg ships the debug 0.05
- logx_max: 3.8
+ dlogx_max: 0.5
  dlogx_min: 0.005
+ logx_min: -4.0
+ logx_max: 3.8
  error_norm:
   rtol: 1.0e-4
   atol: 1.0e-8
 
 training:
- batchsize: 250
+ batchsize: 500

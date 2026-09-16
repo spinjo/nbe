@@ -1,5 +1,5 @@
 # Fixed-background N_eff, step 3: + neutrino, processes=all, nu->EM coupling on (PDF eq. 242),
-# neutrino mixing not modelled. The SM physics baseline of the family -- neff_atao, neff_iia and
+# neutrino mixing not modelled. The SM physics baseline of the family -- neff_atao, neff_bsm and
 # both precision configs compose it.
 # Expected N_eff = 3.043455 (= Bennett 2012.02726's no-osc 3.04341 at the archived qed_order=3,
 # plus the +4.5e-5 of the O(e^4)+O(e^5) terms this file inherits -- set
@@ -9,7 +9,7 @@
 #   venv/bin/python run.py --config-name=neff_nomix
 #
 # THIS FILE IS THE PHYSICS LEG, on the debug stepping below. Compose a rung for a number:
-# `neff_fast_nomix` (+ neff_screening) or `neff_precision_nomix` (+ neff_converged).
+# `neff_precision_nomix` (+ neff_converged).
 defaults:
  - neff
  - _self_

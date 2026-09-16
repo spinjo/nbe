@@ -86,7 +86,7 @@ def test_prepare_exposes_the_qed_energy_density():
 
 def test_neff_readout_divides_by_photons_plus_rho_qed():
     """EJLS eq. 5.2: the march and eval readouts take rho_gamma + rho_QED, not the photons alone."""
-    em = em_particle(num_quad=64, qed_order=5, qed_damp_constants=False)
+    em = em_particle(num_quad=64, qed_order=5)
     _prepare([em], 3.0)  # e+- gone, so rho_QED is the kept constants' photon-gas term
     photon = SimpleNamespace(get_energy_density=lambda: torch.tensor([math.pi**2 / 15]))
     stub = SimpleNamespace(photon=photon, electron=em)
@@ -98,7 +98,7 @@ def test_neff_readout_divides_by_photons_plus_rho_qed():
 
 def test_iia_endpoint_readout_divides_by_photons_plus_rho_qed():
     """The per-mass IIA endpoint takes the same eq. 5.2 denominator, row by row."""
-    em = em_particle(num_quad=64, qed_order=5, qed_damp_constants=False)
+    em = em_particle(num_quad=64, qed_order=5)
     em.set_logx(3.0)
     rho_gamma, rho_nu = torch.tensor([0.6, 0.7]), torch.tensor([1.1, 1.3])
     photon = SimpleNamespace(prepare=lambda c: None, get_energy_density=lambda: rho_gamma)

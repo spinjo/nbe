@@ -64,7 +64,6 @@ class NeffNoMixingExperiment(MarchingExperiment):
             e.photon_dofs = m.photon.dofs
             e.qed_order = m.background.qed_order
             e.qed_num_quad_2d = m.background.qed_num_quad_2d
-            e.qed_damp_constants = m.background.qed_damp_constants
             e.thermal_mass = m.background.thermal_mass
 
     def init_physics_post(self):
@@ -169,8 +168,12 @@ class NeffNoMixingExperiment(MarchingExperiment):
         return (self.bath.attempt_stats,)
 
     def npz_meta_extra(self):
-        """Hook: extra provenance keys merged into the march npz meta."""
-        return {}
+        """Provenance every neff arm carries; subclasses add their own leg's inputs on top.
+
+        The nu-e couplings are NOT here: they are hardcoded (mixing.G_L/G_R), so every arm shares
+        them by construction and there is nothing for the table's rows to disagree on.
+        """
+        return dict(neutrino_fd=bool(self.cfg.model.neutrino_fd))
 
     def npz_arrays_extra(self):
         """Hook: extra npz arrays that are not per-committed-step."""
@@ -515,18 +518,13 @@ class NeffATAOExperiment(NeffNoMixingExperiment):
         # the physics inputs an arm is scanned over, without which two arms of one config match
         mix = self.cfg.model.mixing
         return dict(
+            **super().npz_meta_extra(),
             sin2_th12=float(mix.sin2_th12),
             sin2_th13=float(mix.sin2_th13),
             sin2_th23=float(mix.sin2_th23),
             inverted_ordering=bool(mix.inverted_ordering),
             dm2_21=float(mix.dm2_21),
             dm2_31=float(self.bath.osc.dm2_31),
-            coupling_scheme=str(mix.coupling_scheme),
-            sin2w_shift=float(mix.sin2w_shift),
-            self_potential=bool(mix.self_potential),
-            g_l=list(self.bath.weak.g_l),
-            g_r=list(self.bath.weak.g_r),
-            neutrino_fd=bool(self.cfg.model.neutrino_fd),
         )
 
 
@@ -654,7 +652,7 @@ class NeffIIAExperiment(NeffNoMixingExperiment):
         b = self.cfg.model.bsm
         r_c, r_bounds = self._bsm_r_centre()
         return dict(
-            neutrino_fd=bool(self.cfg.model.neutrino_fd),
+            **super().npz_meta_extra(),
             bsm_enabled=bool(b.enabled),
             bsm_m_phi=float(b.m_phi),
             bsm_r=r_c,  # the centre r under r conditioning; per-point r is in r_by_point

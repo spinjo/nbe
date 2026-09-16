@@ -4,20 +4,19 @@
 #
 # PHYSICS LEGS -- what is being marched. Each one is a `defaults:` step on the one below it:
 #   neff_emonly             EM bath alone, no neutrinos          validates the energy-balance solve
-#   neff_uncoupled          + neutrinos, nu->EM coupling off     null test: N_eff = 3 exactly
 #   neff_nomix              + coupling on, no flavour mixing     the SM physics baseline
 #   neff_atao               + ATAO-(V,0) mixing                  (atao - nomix) = the mixing imprint
-#   neff_iia                nomix + a BSM scalar/dark-photon EM EoS
+#   neff_bsm                nomix + a BSM scalar/dark-photon EM EoS (scenario iia), one point
+#   neff_bsm_rho            neff_bsm amortized over the (m_phi, r) plane; neff_bsm_emonly its EM sector
 #   neff_nomix_fd, neff_atao_fd   the same two legs on the FD (T, mu) ansatz, as a cross-check
 #
 # STEPPING RUNGS -- overlays, never a primary config. They hold ONLY knobs that cost wall:
 #   (none)                  the legs' own loose stepping: a DEBUG rung, not a cheap one (see below)
-#   neff_screening          rtol 1.25e-5, ceiling 0.025, batchsize 500   ~1.6 h A30, sigma ~5e-6
-#   neff_converged          rtol 1.56e-6, ceiling 0.025                  ~5.5 h A30, sigma  2.2e-6
+#   neff_screening          rtol 6.25e-6, ceiling 0.025, batchsize 500   ~0.7 h A30, sigma  4.2e-6
+#   neff_converged          rtol 1.56e-6, ceiling 0.025, batchsize 4000  ~4.1 h A30, sigma  1.1e-6
 #
-# LEG x RUNG -- the four runnable combinations, each a two-line `defaults:` file:
+# LEG x RUNG -- the runnable combinations, each a two-line `defaults:` file:
 #   neff_fast       = neff_atao  + neff_screening      the quick look WITH mixing
-#   neff_fast_nomix = neff_nomix + neff_screening      its no-mixing partner
 #   neff_precision  = neff_atao  + neff_converged      THE QUOTED NUMBER
 #   neff_precision_nomix = neff_nomix + neff_converged its no-mixing partner
 #
@@ -28,7 +27,7 @@
 # rung for any number you intend to read (HSCAN_PRECISION.md "Runtime: where the 5.5 h goes")
 #
 # THIS FILE holds every setting that does not cost wall, so the whole family shares it.
-# neff_converged holds only the knobs that do (dlogx_max, dlogx_min, rtol, atol).
+# neff_converged holds only the knobs that do (dlogx_max, dlogx_min, rtol, atol, batchsize).
 defaults:
  - learnedparticle@particle0        # nu_e template
  - learnedparticle@particle1        # nu_x template
@@ -70,10 +69,9 @@ model:
                             # neff_nomix up
   em_only: false            # march T_EM alone (electron + photon), no neutrino
   qed_order: 5              # finite-T QED EoS: 0=off, 2=O(e^2) incl. the log term, 3=+O(e^3),
-                            # 4=+O(e^4), 5=+O(e^5) (EJLS 2511.04747 App. D 6). neff_uncoupled,
-                            # neff_iia and neff_bennett2020 pin their own order
-  qed_damp_constants: true  # scale the massless c_4/c_5 by the O(e^2) mass profile so they vanish
-                            # with the e+-; false keeps them constant, as EJLS do
+                            # 4=+O(e^4), 5=+O(e^5) (EJLS 2511.04747 App. D 6). neff_bsm and
+                            # neff_bennett2020 pin their own order. c_4/c_5 are kept at all T,
+                            # as EJLS do (+-1e-5 theory line, NEFF_BUDGET §2.7)
   qed_num_quad_2d: 32       # nodes per axis for the 2D log-kernel L_e integrals -- the cost driver,
                             # an N x N field per (T, m) eval
   thermal_mass: true        # B21 type (a): the nu-e rates and the matter term see the e+- at
@@ -84,9 +82,9 @@ model:
                             # processes: self
  me: 0.51099895             # electron mass (also mass0, the x-clock reference scale)
  GF: 1.1663787e-11          # Fermi constant
- gV: -0.040                 # electron's effective low-energy NC couplings: gL=(gV+gA)/2=-0.273,
- gA: -0.506                 # gR=(gV-gA)/2=0.233 (Bennett 2012.02726 Table 1 / PDG nu-e)
  mP: 1.22089e22             # Planck mass
+                            # (the six nu-e Wilson coefficients are NOT a key: they are hardcoded
+                            # to Bennett 2012.02726 Table 1 in mixing.G_L/G_R, shared by both legs)
  processes: self
  neutrino_fd: false         # march the neutrinos as trainable Fermi-Diracs (the literature's
                             # momentum-averaged ansatz) instead of LearnedParticle. Declared here so
@@ -114,15 +112,13 @@ particle0: {generator_kwargs: {num_quad: 32}}
 particle1: {generator_kwargs: {num_quad: 32}}
 
 training:
- pin_tol: 1.0e-10          # relative pin residual for early exit; the solve is capped at
+ pin_tol: 1.0e-10          # relative pin residual for early exit (the FD configs keep 1e-8); the solve is capped at
                            # training.pin_iters either way, so tightening it is nearly free
 
 bath:
  _target_: experiments.neff.bath.NeffNoMixing
  me: ${model.me}
  GF: ${model.GF}
- gV: ${model.gV}
- gA: ${model.gA}
  mP: ${model.mP}
  mass0: ${model.me}
  processes: ${model.processes}
@@ -132,7 +128,7 @@ evolution:
  logx_min: -2.0            # march start
  logx_max: 0.0             # march end
  dlogx: 0.2                # initial step only, clamped into [dlogx_min, dlogx_max], so it is
-                           # inert wherever dlogx_max is tighter. neff_iia lowers it because the
+                           # inert wherever dlogx_max is tighter. neff_bsm lowers it because the
                            # first step commits with no error estimate
  dlogx_max: 0.05           # the error norm reads only the neutrinos and is blind to the late e+-
                            # entropy handover into T_EM, so a looser ceiling leaks it into N_eff
@@ -161,11 +157,11 @@ particles:
 evaluation:
  grid_size: 1000
  nsamples: 6000           # likewise 2000 per carrier x 3
- num_masses: 1            # control points of a conditional march (neff_iia with
+ num_masses: 1            # control points of a conditional march (neff_bsm with
                           # log_mass_width > 0): the m_phi grid the endpoints are reported on
                           # and the pretrain gate takes its worst point over. Keep it odd so
                           # the grids contain the reference mass
- num_r: 1                 # r-axis eval points of a 2-D conditional march (neff_iia with r_bounds):
+ num_r: 1                 # r-axis eval points of a 2-D conditional march (neff_bsm_rho, r_bounds):
                           # the grid is the num_masses x num_r product, r INCLUDING the bounds
  gate_points: null        # per-axis control points the pretrain gate walks (it loops in Python, so
                           # it cannot follow a 1000-point scan grid); null -> the eval grid

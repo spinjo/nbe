@@ -1,60 +1,23 @@
-# The 25-minute look WITH mixing: neff_atao physics on the rapid rung, at a quarter of the production
-# collision budget.  ~25 min A30 / ~11 min H100, PROJECTED -- config/neff_rapid.yaml carries the cost
-# model, its validation and the ladder this knob set was chosen from.
+# The fastest look WITH mixing: neff_atao physics on the rapid rung (neff_rapid.yaml), at a quarter of
+# the production collision budget. A scan and contrast config: run it on an A30.
 #   venv/bin/python run.py --config-name=neff_faster
 #
-# WHAT THIS IS FOR.  neff_fast answers "what is N_eff here" to ~2e-5; this answers "which way does it
-# move" for a scan whose points must be counted in dozens.  It is a CONTRAST config first.  nbe6/nbe7
-# established that for neff_fast the bias against neff_precision is common-mode and cancels in a
-# two-sided lever -- th12 reproduces production at 0.984 / 1.006 / 1.001 on N_eff / D_12 / D_13, th13
-# at 1.09 +- 0.19 on D_13, sin2w at 1.15 +- 0.23 on N_eff, the mass ordering at 0.999 on D_12 -- but
-# NOT for every lever: Dm^2_21's N_eff response does not survive even the screening rung (production
-# +7.66 +- 2.19e-6, screening -0.76 +- 2.59e-6, wrong sign).  Expect the same shape here, further from
-# production.  CHECK THE LEVER BEFORE TRUSTING IT.
+# Not every lever's response is common-mode at a loose rung: Dm^2_21's N_eff response already fails at
+# the screening rung (nbe6/nbe7). Check a lever against neff_precision before trusting it.
+# Quote a k-seed read as (|bias| + 2 sem_bias) + 2 sigma / sqrt(k) from this rung's calibration arms.
 #
-# UNCERTAINTY: NOT YET ESTABLISHED.  This file ships with a projected wall and no measured bias.
-# nbe8 block (H) runs the rung ladder and block (B) provides the in-array `neff_precision` anchor; the
-# two together fix, in this order:
-#   1. wall and step count on both partitions -- six seeds of this rung plus three of the rtol 5e-5
-#      variant, one of the nsamples 2000 variant, two of the coarse-ceiling fallback and one of the
-#      most aggressive rung, so the shipped choice is measured rather than extrapolated.  It also
-#      answers the one real risk in the rung: whether the solve holds crossing the dip at logx in
-#      [1.92, 2.20] in ~11 steps where the converged rung uses ~114.
-#   2. sigma per seed.  Ns = 250 alone is ~7.5e-6 at the converged rung; the loose body and the
-#      quarter collision budget each add their own term, so expect 10-20e-6 and do not be surprised
-#      by more.
-#   3. the bias, as a point estimate with a sem, over six seeds against the six-seed anchor.
-# Until block (H) lands, quote nothing from this config.  This rung was chosen for WALL FIRST: the
-# knobs were picked to land under 30 min on an A30 and the accuracy consequences were accepted, not
-# optimised.  Retuning against the measured bias belongs after (H), not before it.  The one thing
-# that was NOT traded away is the step ceiling -- see neff_rapid.yaml for why.
-# The quoting rule, fixed HERE and BEFORE the data, is neff_screening's: for a k-seed read,
-#      method uncertainty = (|bias| + 2 sem_bias) + 2 sigma_faster / sqrt(k)
-# with the bias term an upper confidence limit rather than the point estimate, so the rule still
-# covers when the true bias is large.  A single-seed read quoted at +-sigma covers the truth only
-# ~40 % of the time when |bias| ~ sigma, which is what neff_fast turned out to look like -- that is
-# the trap this rule exists to avoid.  Correcting the bias instead of inflating for it is legitimate
-# ONLY once |bias| / sem_bias > 3, and only for a point outside the calibration set.
-#
-# SAMPLE COUNTS AND THE PER-CARRIER INVARIANT.  collision.nsamples is a per-species TOTAL that
-# Bath._allocation_counts splits over the leg's carriers, and it is the PER-CARRIER budget that must
-# match between two legs whose difference is quoted.  This leg (ATAO, model.processes=all) has four
-# carriers -- self, pair, e-scattering, e-annihilation, registered in experiments/neff/bath.py -- so
-# 1000 here is 250 each, a quarter of production's 1000 each.  A `neff_faster_nomix` partner would
-# therefore set 1250 (five carriers x 250), never 1000.  Do not "match the totals".
+# collision.nsamples is a per-species TOTAL split over the leg's carriers: four here (self, pair,
+# e-scattering, e-annihilation), so 1000 is 250 each. A no-mixing partner would set 1250.
 defaults:
  - neff_atao                      # the physics LEG
  - neff_rapid                     # the stepping RUNG
  - _self_
 
 exp_name: neff_faster
+evaluate: false                   # the march npz carries the result; evaluation and plots cost wall
+plot: false
 
 collision:
- nsamples: 1000                   # 250 per carrier x 4.  The inner-MC axis, orthogonal to
-                                  # training.batchsize: at the converged rung DOUBLING it moves
-                                  # N_eff by <= 1.3e-6 (accumulate_nsamples=2), so a 4x cut is
-                                  # expected in the 5e-6 class -- the least-known term in this file,
-                                  # and nbe8 measures both its size (block E) and its cost (block H,
-                                  # arm fstR, which is this rung at nsamples 2000)
+ nsamples: 1000                   # 250 per carrier x 4
 evaluation:
  nsamples: 2000                   # 2x collision, the family ratio; inert while evaluate=false

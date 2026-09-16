@@ -312,7 +312,6 @@ class ODEStepper:
         # every collision reads every species' f, so prepare all before assembling any step term
         for p in self.all_particles:
             p.prepare(condition)
-        self.bath.on_iterate()  # state-functional bath terms, at the live iterate
         ys, g_targets, errs, err_stds, g_minuses, live_steps = [], [], [], [], [], []
         self.bath.before_assemble(self, dlogx, history, it)
         for j, p in enumerate(self.particles):
@@ -435,7 +434,6 @@ class ODEStepper:
             # the terminal iteration wrote theta past the state it prepared at
             for p in self.all_particles:
                 p.prepare(condition)
-            self.bath.on_iterate()
         cfl = None if self.cfl_guard is None else self.cfl_step(condition, itr)
         if accepted:
             if err_trusted and self.tol is not None and err is not None:
