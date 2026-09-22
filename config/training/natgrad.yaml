@@ -27,6 +27,7 @@ pin_rcond: 1e-6              # eigenfilter on the k x k pin GRAM, NOT
                              # natgrad.solver.rcond: it cuts on relative energy spread,
                              # dropping the energy row before the number one
 stratified: false            # draw the outer batch by exact stratified inverse-CDF instead of iid
+                             # (condition columns as a Latin hypercube)
                              # -- same density, lower estimator variance; composes with any tilt.
                              # Under g_measure=number only the ENERGY moment is reachable (q ~ g)
 g_measure: number            # the TILT: fitted/sampled measure g_p = g_0*E^p, g_0 = y^2*f/E --

@@ -58,3 +58,17 @@ def test_axes_are_sampled_independently_and_read_by_name():
     assert torch.equal(
         prior.value("mass", two), ConditionPrior(mass=LogAxis(0.5)).value("mass", two)
     )
+
+
+def test_stratified_sample_is_a_latin_hypercube():
+    """Every column hits each of the n strata exactly once, with columns permuted independently."""
+    torch.manual_seed(0)
+    prior = ConditionPrior(mass=LogAxis(0.5), r=LinearAxis(2.01, 2.7))
+    n = 257
+    c = prior.sample(n, stratified=True)
+    assert c.shape == (n, 2) and float(c.min()) >= -1.0 and float(c.max()) <= 1.0
+    strata = ((c + 1.0) * (n / 2.0)).floor().long().clamp(max=n - 1)
+    for col in strata.T:
+        assert torch.equal(col.sort().values, torch.arange(n))
+    assert not torch.equal(strata[:, 0], strata[:, 1])
+    assert ConditionPrior().sample(5, stratified=True).shape == (5, 0)

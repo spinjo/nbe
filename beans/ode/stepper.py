@@ -149,8 +149,12 @@ class ODEStepper:
     def sample_condition(self, n):
         if not self.condition_prior.dim:
             return self.condition0.expand(n, -1)  # no axes: no draw, no sync
+        # stratified y alone leaves the condition main effect: the columns join the Latin hypercube
         return self.condition_prior.sample(
-            n, device=self.condition0.device, dtype=self.condition0.dtype
+            n,
+            device=self.condition0.device,
+            dtype=self.condition0.dtype,
+            stratified=self._stratified,
         )
 
     @torch.compiler.set_stance("force_eager")
