@@ -52,7 +52,9 @@ picard:
                           # driving the residual to chi2_acc/eta_plateau
  fixed_iters: null        # run EXACTLY this many iterates and accept unconditionally: no exit
                           # decision conditions on a noise realization (err/cfl guards still apply)
- min_iters: 0             # applied GN steps before any accept may fire, so 1 kills it=0 noops
+ min_iters: 0             # applied GN steps before any accept may fire, so 1 kills it=0 noops.
+                          # A CONDITIONAL march needs >= 1 (or fixed_iters): it redraws its control
+                          # points every iterate, so an it=0 accept would read one draw alone
  cap_commits: false       # commit the terminal iterate on a max_iters exit instead of rolling back.
                           # A cap is otherwise a REJECTION, and shrinking dt cannot fix a residual
                           # that is iterate-limited; true is what makes "iterate to the cap"

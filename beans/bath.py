@@ -129,8 +129,11 @@ class Bath:
         """Once per step attempt, every species already at the new node: frozen is the stepper's
         (params, consts) snapshot of the previous solution, history its multistep carry."""
 
-    def before_assemble(self, stepper, dlogx, history, it):
-        """At each Picard iterate, after every species is prepared and before the outer draws."""
+    def before_assemble(self, stepper, condition, dlogx, history, it):
+        """At each Picard iterate, after every species is prepared at `condition` and before the
+        outer draws. `condition` is the iterate's own rows, which on a conditional march are not
+        the ones begin_attempt saw -- a hook that differences against a hoisted snapshot
+        has to notice that and rebuild."""
 
     @torch.no_grad()  # detached data; also keeps madspace off the autograd tape
     def _draw_species(self, ip, y1, counts, accumulate, keys, for_training):

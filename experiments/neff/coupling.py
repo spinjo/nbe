@@ -29,14 +29,31 @@ class EnergyFluxCoupling:
     flux in set_coupling_source."""
 
     _snapshots = {}
+    _snap_condition = None
+    _frozen = None
+    _coupled = frozenset()
 
     def begin_attempt(self, stepper, condition, frozen, history):
         # [rho(g_minus), rho(g_prev), rho(g_prev2)] per coupled species, hoisted for the whole
         # attempt since only the scheme weights that combine them depend on dlogx
-        coupled = set(self.coupling_source_ips())
-        params_minus, consts_minus = frozen
+        self._frozen = frozen
+        self._coupled = frozenset(self.coupling_source_ips())
+        self._snapshots, self._snap_condition = {}, None
+        # a conditional march's iterate 0 already arrives on rows of its own, so this hoist would
+        # be thrown away unread; before_assemble builds it at the rows actually used
+        if not stepper.condition_prior.dim:
+            self._hoist(stepper, condition, history)
+
+    @torch.no_grad()
+    def _hoist(self, stepper, condition, history):
+        """Replay each coupled species' history rungs onto `condition`'s control points."""
+        coupled = self._coupled
+        params_minus, consts_minus = self._frozen
         old, _, old2, _ = history
         self._snapshots = {}
+        self._snap_condition = condition
+        # cost: two prepare() calls per (coupled species x history rung), 3 x 3 on the ATAO leg,
+        # paid every iterate on a conditional march -- +4 % wall on neff_bsm_cond (test1, A30)
         for j, (p, ip) in enumerate(zip(stepper.particles, stepper.ips, strict=True)):
             if ip in coupled:
                 rungs = [(params_minus[j], consts_minus[j])]
@@ -46,10 +63,18 @@ class EnergyFluxCoupling:
                 ]
 
     @torch.no_grad()
-    def before_assemble(self, stepper, dlogx, history, it):
+    def before_assemble(self, stepper, condition, dlogx, history, it):
         # Q = [rho(fit) - rho(history)]/coef per control point, at the live iterate
-        if not self._snapshots:
+        if not self._coupled:
             return
+        # identity, not equality: both callers pass the tensor they prepared at, and an equal-but-
+        # distinct tensor only costs a recompute. It would fail OPEN on an in-place mutation of the
+        # condition, which nothing does today.
+        if condition is not self._snap_condition:
+            # a conditional march: the hoisted rho's sit on the previous iterate's control
+            # points, and Q differences them against a live rho on THESE rows. Replay them here or
+            # every row of Q would subtract a different (m_phi, r).
+            self._hoist(stepper, condition, history)
         _, dlogx_prev, _, dlogx_prev2 = history
         weights = stepper.scheme.history_weights(dlogx, dlogx_prev, dlogx_prev2)
         w_minus, w_prev, w_prev2, coef = weights

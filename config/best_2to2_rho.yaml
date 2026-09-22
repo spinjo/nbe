@@ -15,6 +15,10 @@ model:
 evaluation:
  num_couplings: 5
 
+picard:
+ min_iters: 1              # the control points are redrawn every iterate, so no accept may read
+                           # the first draw alone (the stepper refuses 0 on a conditional march)
+
 # 64x3 head: Np = 18,198 against the shipped 128x5's 85,526, and the Jacobian is
 # materialized dense at (Ns, Np).
 particle0:

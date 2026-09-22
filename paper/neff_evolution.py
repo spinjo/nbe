@@ -73,7 +73,7 @@ CROSS_PAGE_ATOL = 5e-5
 REPORT_Y = (1.0, 3.0, 5.0, 7.0, 10.0)
 ARM_LABEL = dict(spectral="spectral", ansatz="equilib.")
 
-# House style shared with equilibrium.py/best_collision.py; needs LaTeX mathdesign/Charter, no
+# House style (style.py); set in one row with neff_bsm.py. Needs LaTeX mathdesign/Charter, no
 # fallback.
 FONTSIZE = 15
 AXES_W = 1.48
@@ -188,7 +188,7 @@ def summarize(data):
     print(
         f"{meta['exp_name']} seed {meta['seed']} ({meta['run_name']}, {meta['beans_git_sha']}), "
         f"{len(data['x'])} committed steps"
-        + ("" if seeds is None else f" -- the drawn curves; {len(seeds)} seeds in the ensemble")
+        + ("" if seeds is None or len(seeds) < 2 else f" -- the drawn curves; {len(seeds)} seeds")
     )
     print(
         f"processes={meta['processes']} qed_order={meta['qed_order']} "
@@ -203,22 +203,24 @@ def summarize(data):
         f"rho_EM/rho_EM,0 = {data['rho_em'][-1]:.6f}  vs (11/4)^(1/3) = {T_EM_ASYMPTOTE:.6f} "
         f"({data['rho_em'][-1] - T_EM_ASYMPTOTE:+.2e}) <- the top panel, the same deficit x4"
     )
-    if meta["qed_order"]:
+    if meta["qed_order"] == 3:
         print(
-            f"  both references are the IDEAL-gas limit and this march runs qed_order="
-            f"{meta['qed_order']}: -1.11e-3 of the T_EM gap is the QED equation of "
-            "state, the rest the neutrinos"
+            "  both references are the IDEAL-gas limit and this march runs qed_order=3: -1.11e-3 "
+            "of the T_EM gap is the QED equation of state, the rest the neutrinos"
         )
-    if seeds is not None:
+    if seeds is not None and len(seeds) > 1:
         neff = np.array([sd["neff"] for sd in seeds])
         print(
             f"N_eff = {neff.mean():.6f} +/- {neff.std(ddof=1):.6f} over {len(seeds)} seeds "
             f"({[sd['seed'] for sd in seeds]}) vs {LIT_NEFF:.5f} ({neff.mean() - LIT_NEFF:+.2e})"
         )
-    ens = None if seeds is None else np.array([sd["rho_ratio"] for sd in seeds])
+    else:
+        n = data["neff"][-1]
+        print(f"N_eff = {n:.6f} vs {LIT_NEFF:.5f} ({n - LIT_NEFF:+.2e})")
+    ens = None if seeds is None or len(seeds) < 2 else np.array([sd["rho_ratio"] for sd in seeds])
     print(
-        f"{'species':>10} {'dofs':>5} {'rho/rho0':>10} {'seed sd':>9} {'delta rho':>10} "
-        f"{'z':>9} {'z (FPV)':>9}"
+        f"{'species':>10} {'dofs':>5} {'rho/rho0':>10} {'' if ens is None else 'seed sd':>9} "
+        f"{'delta rho':>10} {'z':>9} {'z (FPV)':>9}"
     )
     for i, name in enumerate(data["species"]):
         ratio = rho[-1, i] / rho0[i]
@@ -310,16 +312,19 @@ def check_spectra(spectra, data):
         )
 
 
+def _mean_sd(r):
+    """Seed mean and seed sd over axis 0; the sd is None for a single seed."""
+    return r.mean(axis=0), (r.std(axis=0, ddof=1) if len(r) > 1 else None)
+
+
 def deviation(spectra, tag, i):
     """Species i's percent departure from the boundary equilibrium: seed mean and seed sd."""
-    r = 100.0 * (spectra["f"][tag][:, i, :] / spectra["f_eq"] - 1.0)
-    return r.mean(axis=0), r.std(axis=0, ddof=1)
+    return _mean_sd(100.0 * (spectra["f"][tag][:, i, :] / spectra["f_eq"] - 1.0))
 
 
 def ratio(spectra, i):
     """Species i's spectral/equilibrium ratio (the drawn curve) as seed mean and seed sd."""
-    r = spectra["f"]["spectral"][:, i, :] / spectra["f"]["ansatz"][:, i, :]
-    return r.mean(axis=0), r.std(axis=0, ddof=1)
+    return _mean_sd(spectra["f"]["spectral"][:, i, :] / spectra["f"]["ansatz"][:, i, :])
 
 
 def sha_note(meta):
@@ -336,19 +341,20 @@ def summarize_spectra(spectra):
     neff = {t: np.array([m["neff"] for m in meta[t]]) for t in ("spectral", "ansatz")}
     print()
     print(
-        f"page 2: {meta['source']} ({sha_note(meta)}), {len(meta['spectral'])} seeds, "
+        f"page 2: {meta['source']} ({sha_note(meta)}), {len(meta['spectral'])} seed(s), "
         f"qed_order={meta['qed_order']} processes={meta['processes']} logx_max={meta['logx_max']}"
     )
+    many = len(neff["ansatz"]) > 1
     for tag in ("spectral", "ansatz"):
         v = neff[tag]
         seeds = [m["seed"] for m in meta[tag]]
-        print(
-            f"  N_eff {ARM_LABEL[tag]:<9} {v.mean():.6f} +/- {v.std(ddof=1):.6f}  (seeds {seeds})"
-        )
+        sd = f" +/- {v.std(ddof=1):.6f}" if many else ""
+        print(f"  N_eff {ARM_LABEL[tag]:<9} {v.mean():.6f}{sd}  (seeds {seeds})")
     d = neff["spectral"].mean() - neff["ansatz"].mean()
-    sd = np.hypot(neff["spectral"].std(ddof=1), neff["ansatz"].std(ddof=1))
+    sd = np.hypot(neff["spectral"].std(ddof=1), neff["ansatz"].std(ddof=1)) if many else None
+    err = "" if sd is None else f" +/- {sd / np.sqrt(len(neff['ansatz'])):.6f}"
     print(
-        f"  N_eff spectral - equilib. = {d:+.6f} +/- {sd / np.sqrt(len(neff['ansatz'])):.6f}"
+        f"  N_eff spectral - equilib. = {d:+.6f}{err}"
         "   <- the equilib. arm's error on the OBSERVABLE"
     )
     print()
@@ -377,6 +383,8 @@ def summarize_spectra(spectra):
     keep = (y >= Y_XLIM[0]) & (y <= Y_XLIM[1])
     for i, name in enumerate(spectra["species"]):
         mean, sd = ratio(spectra, i)
+        if sd is None:
+            continue
         lo_b, hi_b = (mean - sd)[keep], (mean + sd)[keep]
         out = np.mean((lo_b < RATIO_YLIM[0]) | (hi_b > RATIO_YLIM[1]))
         print(
@@ -410,7 +418,10 @@ def plot_spectra(spectra, file):
     for i, name in enumerate(spectra["species"]):
         color = SPECIES_COLOR.get(name, f"C{i}")
         mean, sd = ratio(spectra, i)
-        ax_r.fill_between(y, mean - sd, mean + sd, color=color, alpha=BAND_ALPHA, lw=0, zorder=2)
+        if sd is not None:
+            ax_r.fill_between(
+                y, mean - sd, mean + sd, color=color, alpha=BAND_ALPHA, lw=0, zorder=2
+            )
         ax_r.plot(
             y,
             mean,

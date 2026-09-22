@@ -6,6 +6,7 @@ from experiments.best.experiment import BestThermalizationExperiment
 from experiments.detbal.experiment import DetailedBalanceExperiment
 from experiments.neff.experiment import (
     NeffATAOExperiment,
+    NeffIIAATAOExperiment,
     NeffIIAExperiment,
     NeffNoMixingExperiment,
 )
@@ -18,7 +19,8 @@ EXPERIMENTS = {
     "phi4_n": Phi4NExperiment,
     "neff": NeffNoMixingExperiment,
     "neff_atao": NeffATAOExperiment,
-    "neff_iia": NeffIIAExperiment,
+    "neff_iia": NeffIIAExperiment,  # BSM EoS on the no-mixing leg (the archived plane)
+    "neff_iia_atao": NeffIIAATAOExperiment,  # ...and on the ATAO mixing leg
     "best_2to2": BestThermalizationExperiment,
     "best_2to3": BestThermalizationExperiment,
 }

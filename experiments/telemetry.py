@@ -233,12 +233,18 @@ class StepRecorder:
         _record(tel, stepper.pins.stats())
         for meter in self.meters:
             _record(tel, meter(stepper))
-        # this step's per-species relative moment deltas (exact quadrature, no MC)
-        pairs = zip(self._densities_old, _mean_densities(stepper.particles), strict=True)
-        for name, (old, new) in zip(("drift_n", "drift_E"), pairs, strict=True):
-            tel.rec_species(
-                name, [(a - b) / max(abs(b), eps) for a, b in zip(new, old, strict=True)]
-            )
+        # this step's per-species relative moment deltas (exact quadrature, no MC). Both ends are
+        # means over the control points, and on_step_begin took the first at the ATTEMPT's draw --
+        # on a conditional march the terminal iterate's rows are a DIFFERENT draw of the prior and
+        # the difference is dominated by that, not by the step. Record nothing rather than a
+        # misleading number; the row-resolved drift_E_max / drift_E_spread come from the flux
+        # coupling's own replay, which follows the rows, and stay valid.
+        if not stepper.condition_prior.dim:
+            pairs = zip(self._densities_old, _mean_densities(stepper.particles), strict=True)
+            for name, (old, new) in zip(("drift_n", "drift_E"), pairs, strict=True):
+                tel.rec_species(
+                    name, [(a - b) / max(abs(b), eps) for a, b in zip(new, old, strict=True)]
+                )
         if torch.cuda.is_initialized():
             # mem_get_info sees madspace's own allocations, which the torch allocator peak misses
             free_b, total_b = torch.cuda.mem_get_info()

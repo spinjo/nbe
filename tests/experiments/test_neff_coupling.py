@@ -127,3 +127,67 @@ def test_an_uncoupled_bath_is_never_pushed_a_source():
     toy.prepare(torch.zeros(1, 0).expand(8, -1))
     assert stepper.run_step(0.0, 0.1)["usable"]
     assert bath.pushed == [] and bath._snapshots == {}
+
+
+def test_moving_control_points_rehoist_the_history_snapshots():
+    """On a conditional march the iterate's rows are not begin_attempt's, and Q differences
+    a live rho against the hoisted ones -- so the hoist has to follow the rows or every entry of Q
+    would subtract a different control point."""
+    h = 0.1
+    toy = MomentParticle(1.0)
+    bath = RecordingBath(toy, lam=0.5)
+    stepper = make_stepper(toy, bath, scheme=IntegratorScheme("implicit_euler"))
+    toy.set_logx(0.0)
+
+    # a per-row moment, so a stale hoist cannot hide behind a constant
+    rows_a = torch.linspace(0.0, 1.0, 8).reshape(8, 1)
+    rows_b = torch.linspace(2.0, 3.0, 8).reshape(8, 1)
+    toy.prepare(rows_a)
+    frozen = ([{n: t.detach().clone() for n, t in toy.named_parameters()}], [()])
+    history = (None, None, None, None)
+
+    bath.begin_attempt(stepper, rows_a, frozen, history)
+    assert bath._snap_condition is rows_a
+    hoisted_a = bath._snapshots[0][0].clone()
+
+    # same rows: no rebuild, and the snapshot tensor is the very one begin_attempt made
+    bath.before_assemble(stepper, rows_a, h, history, it=0)
+    assert bath._snap_condition is rows_a
+    assert torch.equal(bath._snapshots[0][0], hoisted_a)
+
+    # new rows: rebuilt at them, and the pushed source is finite and shaped per row
+    toy.prepare(rows_b)
+    bath.before_assemble(stepper, rows_b, h, history, it=1)
+    assert bath._snap_condition is rows_b
+    assert bath.pushed[-1][0].shape == (8,)
+    assert bool(torch.isfinite(bath.pushed[-1][0]).all())
+
+
+def test_no_condition_axes_means_one_hoist_per_attempt():
+    """`sample_condition` hands back a fresh condition0.expand() object on every call, and the
+    rehoist keys on tensor IDENTITY -- so an unconditional march that redrew would re-replay the
+    whole history every iterate for bit-identical numbers. The stepper skips the redraw when the
+    prior has no axes, which keeps the object stable and the hoist single."""
+    torch.manual_seed(0)
+    toy = MomentParticle(1.0)
+    bath = RecordingBath(toy, lam=0.5)
+    stepper = make_stepper(
+        toy,
+        bath,
+        scheme=IntegratorScheme("implicit_euler"),
+        picard={"fixed_iters": 4, "max_iters": 4},
+    )
+    toy.set_logx(0.0)
+    toy.prepare(torch.zeros(1, 0).expand(8, -1))
+
+    hoists = []
+    real_hoist = bath._hoist
+
+    def counting_hoist(*a, **kw):
+        hoists.append(1)
+        return real_hoist(*a, **kw)
+
+    bath._hoist = counting_hoist
+    res = stepper.run_step(0.0, 0.1)
+    assert res["iters"] == 4
+    assert len(hoists) == 1, f"re-hoisted {len(hoists)}x on a march with no condition axes"

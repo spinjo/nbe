@@ -1,177 +1,139 @@
 ## Reproducing our results
 
-This file lists the commands behind every figure in the paper. Run them from the repository root
-with the venv active. Some figures fit one laptop GPU; the rest are cluster jobs, one GPU each, and
-their data is shipped in `paper/` so the figures can be rebuilt without re-running the physics.
-Each figure script reads one directory named after it (`paper/<figure>/`) and writes its pdf beside
-it, so the data a figure needs is exactly the folder next to it.
+The commands behind every figure and table in the paper, run from the repository root with the
+venv active. The data of every figure is shipped in `paper/<figure>/`, so each figure script
+redraws its pdf and prints the numbers behind it without any of the runs below.
 
 ### 1) Setup
 
 ```bash
 git clone https://github.com/spinjo/beans
 cd beans
-
 python -m venv venv
 source venv/bin/activate
 pip install -e .
 pip install -r requirements.txt
+git clone https://github.com/best-hep/best ../best   # the reference solver for section 4
 ```
 
-The collision figure is measured against the official BEST solver, which it expects next to this
-repository (or at `BEST_DIR`):
-
-```bash
-git clone https://github.com/best-hep/best ../best
-```
-
-Quick check that the environment works:
+Quick check:
 
 ```bash
 pytest tests/beans -s
 python run.py -cn detbal training.iterations=100
 ```
 
-We use hydra for config management; `config/` is the reference for the available options. An
-override naming an undeclared key is silently dropped, so `--cfg job --resolve` is worth a look
-before submitting anything expensive.
+Configs live in `config/` (hydra). An override naming an undeclared key is silently dropped, so
+check `--cfg job --resolve` before anything expensive.
 
 ### 2) Overview
 
-| figure | script | cost |
+| result | script | cost |
 |---|---|---|
-| `paper/equilibrium.pdf` | `paper/equilibrium.py` | laptop, ~40 min |
-| `paper/best_collision.pdf` + `.txt` | `paper/best_collision.py` | laptop, ~25 min |
-| `paper/best_evolution.pdf` | `paper/best_evolution.py` | 1 GPU-job, ~4 h |
-| `paper/neff_evolution.pdf` | `paper/neff_evolution.py` | 10 GPU-jobs, ~4-5 h each |
-| `paper/neff_bsm.pdf` | `paper/neff_bsm.py` | 10 GPU-jobs, ~2.4 h each |
+| `paper/equilibrium.pdf` | `paper/equilibrium.py` | laptop GPU, ~40 min |
+| `paper/best_collision.pdf` + `.txt` | `paper/best_collision.py` | laptop GPU, ~25 min |
+| `paper/best_evolution.pdf` | `paper/best_evolution.py` | 1 A30 job, ~2.5 h |
+| `paper/neff_evolution.pdf` | `paper/neff_evolution.py` | 2 A30 jobs, ~0.5 h each |
+| `paper/neff_bsm.pdf` | `paper/neff_bsm.py` | 1 A30 job, ~3-6 h |
+| N_eff effects table | section 8 | 13 A30 jobs, ~3.5-4.5 h each |
 
-Each script prints the numbers behind its figure and redraws it from the data shipped in `paper/`
-without any of the runs below.
+Every result is one training (seed 0), except the table's FD row, a six-seed mean. On a SLURM
+cluster, `nbe16.sh` submits all A30 jobs as one array and `NBE16_GRADE=1 bash nbe16.sh` prints the
+table once they are back.
 
 ### 3) Equilibrium pretraining
-
-The fitted `y^2 f` against the analytic BE/FD distribution, and natural gradient against a tuned
-Adam. One script produces all three pages and draws the figure:
 
 ```bash
 bash paper/equilibrium_runs.sh
 ```
 
-~40 min on one laptop GPU. The runs are sequential on purpose: the printed ms/it columns are
-wall-clock, so a shared GPU would corrupt them.
+The runs are sequential on purpose: the printed ms/it columns are wall-clock.
 
 ### 4) Collision integrals
 
 The collision integral against BEST, for `phi phi -> phi phi` (the figure) and
-`phi phi <-> phi phi phi` (`best_collision.txt` only):
+`phi phi <-> phi phi phi` (`best_collision.txt`), each sampled plainly and through its trained
+MadNIS flow:
 
 ```bash
 bash paper/collision_runs.sh
 ```
 
-~25 min on one laptop GPU. Each config is run twice, once sampling plainly and once through its own
-trained MadNIS flow; that pair is the precision ladder the figure plots. The BEST reference alone,
-which is the slow half, is `python paper/best_baseline.py [--process 2to3]`.
-
 ### 5) Cannibal evolution
 
-The 2<->3 cannibal's number and energy density against the exact asymptote, one curve per coupling
-from a single coupling-conditional network. This needs a full march at production budget (~4 h,
-6.24 GB peak), which is what puts it on a cluster and not a laptop:
+The 2<->3 cannibal against the exact asymptote, one curve per coupling from one
+coupling-conditional network:
 
 ```bash
 python run.py --config-name=best_2to3_rho seed=0 exp_name=best_evolution run_name=coupling \
     model.log_coupling_width=0.25 evolution.dlogx=14.1 evolution.dlogx_min=2.8
-cp runs/best_evolution/coupling/plots_0/coupling.npz paper/best_evolution/
+cp runs/best_evolution/coupling/plots_0/coupling.npz paper/best_evolution/best_evolution.npz
 python paper/best_evolution.py
 ```
 
-The prior width and the step floor move together: `dlogx`/`dlogx_min` scale by `10^-w` off
-`best_2to2`'s 25/5, so `w = 0.25` gives 14.1/2.8.
+`dlogx`/`dlogx_min` scale by `10^-w` off `best_2to2`'s 25/5, so the prior width `w = 0.25` gives
+14.1/2.8.
 
-### 6) Neutrino decoupling and N_eff
+### 6) Neutrino decoupling
 
-Page 1 is the EM sector's heating and the neutrinos' share of it; page 2 resolves that in momentum
-against the literature's momentum-averaged ansatz. Both are the same ATAO-(V,0) march with flavour
-oscillations on, five seeds:
+Page 1 is one ATAO-(V,0) march with flavour oscillations; page 2 compares its spectra with the
+twin that collapses each species to a (T, mu) Fermi-Dirac:
 
 ```bash
-for s in 0 1 2 3 4; do
-  python run.py --config-name=neff_atao seed=$s exp_name=neff_osc run_name=D_osc_s$s \
-      model.background.qed_order=3 \
-      evaluation.march_npz_dir=runs/neff_osc/npz evaluation.march_npz_name=D_osc_s$s
-done
+python run.py --config-name=neff_atao seed=0 exp_name=neff_osc run_name=D_osc_s0 \
+    model.background.qed_order=3 \
+    evaluation.march_npz_dir=runs/neff_osc/npz evaluation.march_npz_name=D_osc_s0
+python run.py --config-name=neff_atao_fd seed=0 exp_name=neff_osc run_name=E_osceq_s0 \
+    model.background.qed_order=3 \
+    evaluation.march_npz_dir=runs/neff_osc/npz evaluation.march_npz_name=E_osceq_s0
 python scripts/neff_evolution_drop.py runs/neff_osc --arm D_osc
-```
-
-Page 2 additionally needs the ansatz twin — identical physics, each species collapsed to a trainable
-(T, mu) Fermi-Dirac — as a matched five-seed battery:
-
-```bash
-for s in 0 1 2 3 4; do
-  python run.py --config-name=neff_atao_fd seed=$s exp_name=neff_osc_fd run_name=E_osceq_s$s \
-      model.background.qed_order=3 \
-      evaluation.march_npz_dir=runs/neff_osc_fd/npz evaluation.march_npz_name=E_osceq_s$s
-done
-python scripts/neff_spectra_drop.py runs/neff_osc --spectral D_osc \
-    --ansatz E_osceq --ansatz-run runs/neff_osc_fd
+python scripts/neff_spectra_drop.py runs/neff_osc --spectral D_osc --ansatz E_osceq
 python paper/neff_evolution.py
 ```
 
-Leave plotting on in both batteries: page 2 reads `plots_0/endpoint_spectra.npz`, which the plotting
-stage writes. Both drop scripts refuse to build a drop whose arms disagree on anything but the knob
-under study, and both carry the seed ensemble into the npz, which is where the figure's `±` come
-from.
-
-A reduced-budget no-mixing march reproduces page 1's shape in ~8 min on a laptop GPU. It is a check
-rather than the shipped file, since it has neither the mixing sector nor the MC budget (it does
-carry the QED EoS: `neff_nomix` inherits the family's qed_order=5, so this run sits ~4.5e-5 above
-an archived order-3 one and `model.background.qed_order=3` recovers that):
-
-```bash
-python run.py --config-name=neff_nomix seed=0 exp_name=neff_check run_name=shape \
-    evaluate=false plot=false training.iterations=400 training.batchsize=300 \
-    collision.nsamples=128 evaluation.march_npz_dir=runs/neff_check/npz
-```
-
-Only the MC budget is cut; `rtol` stays at the config's 1e-4, which is what keeps the endpoint
-quotable: `N_eff` 3.04352 (measured 2026-09-16) against the 3.0434 (SM, QED on) target the run
-prints for itself. Do not cut `rtol` to 1e-3 to make it faster — the march then takes 57 steps
-instead of 156, and the EM-sector time truncation inflates `N_eff` by 1.6e-3.
+Keep plotting on: page 2 reads each run's `plots_0/endpoint_spectra.npz`.
 
 ### 7) The BSM plane
 
-N_eff over the (m_phi, r) plane of scenario iia. One amortized march per seed, ten seeds, regridded
-onto one fine evaluation grid:
+N_eff over the (m_phi, r) plane of scenario iia, m_phi in [1, 20] MeV and r in [2.01, 2.7], from
+one amortized march, re-read on a 201 x 101 grid from its saved state (`states/`; keep it when
+copying results off a cluster):
 
 ```bash
-for s in 0 1 2 3 4 5 6 7 8 9; do
-  python run.py --config-name=neff_bsm_rho seed=$s run_name=P_plane_s$s \
-      evaluation.march_npz_dir=runs/neff_bsm_rho/npz evaluation.march_npz_name=P_plane_s$s
-done
-python scripts/neff_bsm_paper_drop.py runs/neff_bsm_rho \
-    --planes P_plane_s0 P_plane_s1 P_plane_s2 P_plane_s3 P_plane_s4 \
-             P_plane_s5 P_plane_s6 P_plane_s7 P_plane_s8 P_plane_s9 \
+python run.py --config-name=neff_bsm_cond seed=0 run_name=P_plane_s0 \
+    evaluation.march_npz_dir=runs/neff_bsm_cond/npz evaluation.march_npz_name=P_plane_s0
+git rm -q paper/neff_bsm/*.npz    # the drop refuses to write next to files it did not produce
+python scripts/neff_bsm_paper_drop.py runs/neff_bsm_cond --plane P_plane_s0 \
     --num-masses 201 --num-r 101
-python paper/neff_bsm.py --prior 0,0
+python paper/neff_bsm.py
 ```
 
-The evaluation grid is a read-out knob, not a march cost: the regrid reads the same saved state at
-more points, which is why the runs scan 39 x 25 and the figure draws 201 x 101. It reads
-`states/state_run<N>.pt`, so keep that when copying results off a cluster.
+The plane's error is its amortization gap, not a seed spread: against per-point marches with the
+same physics and settings (`neff_bsm`, e.g. `model.bsm.m_phi=10 model.bsm.r=2.01`) it is off by up
+to ~1.5e-3 in N_eff, while seeds scatter by 2-4e-4.
 
-The shipped drop is `paper/neff_bsm/`: `P_plane_s0..s9_fine.npz` are the ten regridded marches, page
-1 drawing their mean and page 2 their seed spread, and `P_1d_r2p01/r2p35/r2p70.npz` are r-fixed
-per-point chords (`--fixed`, copied through as-is) that are not drawn but back the printed
-amortization-gap line. Three things to know before rebuilding it:
+### 8) The N_eff effects table
 
-* `--prior <mass_support>,<r_support>` is not optional once the directory holds more than one arm.
-  Two amortized marches can report the same (m_phi, r) and still be different estimators, so pooling
-  them would turn an estimator difference into a fake seed spread. Every current run tags `0,0`.
-* The regrid keeps only the finest grid in a group and drops the rest by name, so a directory mixing
-  resolutions silently draws one arm — a seed-spread line reading `0.0000` for more than one arm
-  means the drop is wrong.
-* The figure is clipped to `m_phi in [1.08875, 20] MeV` (`--mass-limit` to override). The floor is
-  the prior's own lowest anchored mass; the ceiling is real, above it the surface keeps an r-slope
-  the per-point chords say must have died.
+Each row adds one effect to `neff_precision`, the paper's configuration, by switching the later ones
+off: the FD (T, mu) ansatz without QED (six seeds), the full spectrum, finite-temperature QED,
+flavour oscillations. Three more runs split the QED step by order, and one uses Bennett et al.'s
+inputs:
+
+```bash
+NULL="model.mixing.sin2_th12=0 model.mixing.sin2_th13=0 model.mixing.sin2_th23=0"
+NOTM="model.background.thermal_mass=false"
+FD="model.neutrino_fd=true training.pin_tol=1.0e-8"
+Q="model.background.qed_order"
+run() { python run.py --config-name=$1 seed=$2 exp_name=neff_table run_name=$3 evaluate=false \
+          evaluation.march_npz_dir=runs/neff_table/npz evaluation.march_npz_name=$3 "${@:4}"; }
+for s in 0 1 2 3 4 5; do run neff_precision $s L1_fd_s$s $NULL $FD $Q=0 $NOTM; done  # nu-e int.
+run neff_precision 0 L1s   $NULL $Q=0 $NOTM                                     # + spectrum
+run neff_precision 0 L2    $NULL                                                # + finite-T QED
+run neff_precision 0 L3                                                         # + oscillations
+run neff_precision 0 q2    $NULL $Q=2 $NOTM                                     # QED: O(e^2)
+run neff_precision 0 q3    $NULL $Q=3 $NOTM                                     #      O(e^3)
+run neff_precision 0 q3_tm $NULL $Q=3                                           #      thermal mass
+run neff_bennett2020 0 B21
+```
+
+Each run prints its N_eff. The QED split reads `q2 - L1s`, `q3 - q2`, `q3_tm - q3` and `L2 - q3_tm`.

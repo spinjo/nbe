@@ -77,8 +77,10 @@ class ErrorNorm:
 
 @dataclass
 class _Iterate:
-    """What one Picard iterate assembled; every field is a list indexed like self.particles."""
+    """What one Picard iterate assembled. `condition` is the (Ns, dim) control points it was drawn
+    at; every other field is a list indexed like self.particles."""
 
+    condition: torch.Tensor  # the control points THIS iterate used, not necessarily the step's
     ys: list  # (Ns,) outer momenta
     g_targets: list  # the scheme's implicit target
     g_minuses: list  # frozen previous solution at the same y
@@ -127,6 +129,18 @@ class ODEStepper:
         self.error_norm = error_norm or ErrorNorm()
         self.condition0 = condition0  # (1, condition_dim) reference control point
         self.condition_prior = condition_prior or ConditionPrior()
+        # a conditional march redraws its control points every iterate (see _assemble), so every
+        # residual exit differences across draws and an it=0 accept would read one draw alone
+        if (
+            self.condition_prior.dim
+            and self.picard.fixed_iters is None
+            and self.picard.min_iters < 1
+        ):
+            raise ValueError(
+                "a conditional march redraws its control points every Picard iterate, so its "
+                "residual exits compare different draws: set picard.fixed_iters, or "
+                "picard.min_iters >= 1"
+            )
         self.batchsize = batchsize  # Ns outer samples
         self.nsamples = nsamples  # inner MC samples for the collision integral
         self.accumulate_nsamples = accumulate_nsamples  # inner-MC chunks averaged (noise / sqrt)
@@ -310,14 +324,25 @@ class ODEStepper:
 
     def _assemble(self, condition, dlogx, frozen, history, it):
         """One Picard iterate: draw the outer batch, evaluate the collision at the live state,
-        build each species' target and GN fit weights."""
+        build each species' target and GN fit weights. `condition` is the step attempt's draw; a
+        conditional march draws its own control points here instead, so each step sees
+        n_iterates x batchsize of them. That is sound because the frozen solution is a FUNCTION
+        (params + row-invariant consts) replayed at whatever rows the iterate holds -- nothing in
+        the target is tied to the attempt's rows."""
         params_minus, consts_minus = frozen
         old, dlogx_prev, old2, dlogx_prev2 = history
+        # no axes: keep the attempt's tensor. sample_condition would hand back a fresh
+        # condition0.expand() object, and the flux coupling keys its hoist on tensor IDENTITY, so an
+        # unconditional march would re-hoist every iterate for nothing
+        if self.condition_prior.dim:
+            condition = self.sample_condition(self.batchsize)
         # every collision reads every species' f, so prepare all before assembling any step term
         for p in self.all_particles:
             p.prepare(condition)
         ys, g_targets, errs, err_stds, g_minuses, live_steps = [], [], [], [], [], []
-        self.bath.before_assemble(self, dlogx, history, it)
+        # the bath's per-iterate hooks read the rows too: the flux coupling differences the live
+        # fit against a snapshot, and both sides have to sit on the same control points
+        self.bath.before_assemble(self, condition, dlogx, history, it)
         for j, p in enumerate(self.particles):
             y = self.draw_outer(p, 1).reshape(-1).detach()  # (Ns,) outer momenta
             live = self.bath.get_collision_step_term(
@@ -359,8 +384,9 @@ class ODEStepper:
             weights.append(w_j)
             qs.append(q_j)
             gs.append(g_j.reshape(-1))
-        itr = _Iterate(ys, g_targets, g_minuses, errs, err_stds, live_steps, weights, qs, gs)
-        return itr
+        return _Iterate(
+            condition, ys, g_targets, g_minuses, errs, err_stds, live_steps, weights, qs, gs
+        )
 
     def run_step(self, logx_minus, logx_new, old_solutions=None, dlogx_prevs=None):
         """One logx-step, warm-started from the live (logx_minus) params and leaving them at the
@@ -375,7 +401,10 @@ class ODEStepper:
             _at(old_solutions, 1) if n_prev >= 2 else None,
             _at(dlogx_prevs, 1) if n_prev >= 2 else None,
         )
-        # one outer batch for everything: the collision requires B=Ns
+        # one outer batch for everything: the collision requires B=Ns. On a
+        # conditional march this is only the attempt's draw -- the one the frozen snapshot
+        # and the bath's hoist are built at; each iterate then draws its own (see _assemble), and
+        # everything downstream of the loop reads itr.condition, the terminal iterate's rows
         condition = self.sample_condition(self.batchsize)
         dlogx = logx_new - logx_minus
 
@@ -408,10 +437,10 @@ class ODEStepper:
             # neither applying nor pinning would pay a full GN factorization for one diagnostic
             info = {}
             if did_pin:
-                batch = self._pin_batch(condition, itr)
+                batch = self._pin_batch(itr.condition, itr)
                 info = self.optimizer.step_batch(batch, apply=apply_now) or {}
                 # after the shape GN; runs with both pins off too, to keep the checkpoint fresh
-                self.pins.solve(condition, itr.ys, itr.qs)
+                self.pins.solve(itr.condition, itr.ys, itr.qs)
             else:
                 self.pins.clear()
             self.pins.end_iteration(accumulate=did_pin)
@@ -437,8 +466,8 @@ class ODEStepper:
         if did_pin:
             # the terminal iteration wrote theta past the state it prepared at
             for p in self.all_particles:
-                p.prepare(condition)
-        cfl = None if self.cfl_guard is None else self.cfl_step(condition, itr)
+                p.prepare(itr.condition)
+        cfl = None if self.cfl_guard is None else self.cfl_step(itr.condition, itr)
         if accepted:
             if err_trusted and self.tol is not None and err is not None:
                 accepted = err <= self.tol
@@ -460,5 +489,5 @@ class ODEStepper:
             "solution_carry": solution_carry,
         }
         if observer is not None:
-            observer.on_step_end(self, condition, itr, cfl, result)
+            observer.on_step_end(self, itr.condition, itr, cfl, result)
         return result

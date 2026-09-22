@@ -297,3 +297,19 @@ def test_thermal_mass_leaves_the_bsm_eos_at_the_vacuum_mass():
     assert torch.equal(on.energy_density, off.energy_density)
     assert torch.equal(on.pressure_density, off.pressure_density)
     assert torch.equal(on.fit_quantity(condition0, y), off.fit_quantity(condition0, y))
+
+
+def test_ideal_rho_plus_P_excludes_the_bsm_species():
+    """The matter potential's input stays the e+- pair alone, which is what lets BSM run on the
+    ATAO leg: `ideal_rho_plus_P` is the only thing the frame reads off the EM node (atao.py), and
+    phi/A' are not charged under the weak interaction."""
+    condition0 = torch.zeros(1, 0)
+    for thermal in (False, True):
+        ref = EMParticle(**_em_kwargs(3), thermal_mass=thermal)
+        bsm = BSMEMParticle(**_em_kwargs(3), bsm_species=PHI_AP, thermal_mass=thermal)
+        for p in (ref, bsm):
+            p.set_logx(-1.5)
+            p.prepare(condition0)
+        # the BSM term is large here, so an accidental inclusion could not hide in the tolerance
+        assert float(bsm.energy_density) > 1.1 * float(ref.energy_density)
+        assert torch.equal(bsm.ideal_rho_plus_P, ref.ideal_rho_plus_P)

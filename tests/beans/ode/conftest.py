@@ -90,7 +90,7 @@ class BathDouble:
     def begin_attempt(self, stepper, condition, frozen, history):
         pass
 
-    def before_assemble(self, stepper, dlogx, history, it):
+    def before_assemble(self, stepper, condition, dlogx, history, it):
         pass
 
 

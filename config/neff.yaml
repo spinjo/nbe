@@ -6,8 +6,13 @@
 #   neff_emonly             EM bath alone, no neutrinos          validates the energy-balance solve
 #   neff_nomix              + coupling on, no flavour mixing     the SM physics baseline
 #   neff_atao               + ATAO-(V,0) mixing                  (atao - nomix) = the mixing imprint
-#   neff_bsm                nomix + a BSM scalar/dark-photon EM EoS (scenario iia), one point
-#   neff_bsm_rho            neff_bsm amortized over the (m_phi, r) plane; neff_bsm_emonly its EM sector
+#   bsm                     an OVERLAY, not a leg: the scenario-iia phi/A' EM equation of state.
+#                           neff_bsm = neff_fast + bsm (one point, LEG x RUNG already composed);
+#                           neff_bsm_cond = neff_bsm + the (m_phi, r) conditioning (the plane);
+#                           neff_bsm_emonly = neff_emonly + bsm + emonly (the EM sector alone).
+#                           This branch does NOT follow the leg-then-rung rule below: a BSM arm is
+#                           read against its own SM twin, so the pair must share a rung by
+#                           construction. The retired no-mixing plane is parked/neff_bsm_rho.yaml
 #   neff_nomix_fd, neff_atao_fd   the same two legs on the FD (T, mu) ansatz, as a cross-check
 #
 # STEPPING RUNGS -- overlays, never a primary config. They hold ONLY knobs that cost wall:
@@ -157,11 +162,11 @@ particles:
 evaluation:
  grid_size: 1000
  nsamples: 6000           # likewise 2000 per carrier x 3
- num_masses: 1            # control points of a conditional march (neff_bsm with
+ num_masses: 1            # control points of a conditional march (neff_bsm_cond, or neff_bsm with
                           # log_mass_width > 0): the m_phi grid the endpoints are reported on
                           # and the pretrain gate takes its worst point over. Keep it odd so
                           # the grids contain the reference mass
- num_r: 1                 # r-axis eval points of a 2-D conditional march (neff_bsm_rho, r_bounds):
+ num_r: 1                 # r-axis eval points of a 2-D conditional march (neff_bsm_cond, r_bounds):
                           # the grid is the num_masses x num_r product, r INCLUDING the bounds
  gate_points: null        # per-axis control points the pretrain gate walks (it loops in Python, so
                           # it cannot follow a 1000-point scan grid); null -> the eval grid

@@ -554,7 +554,12 @@ class NeffIIAExperiment(NeffNoMixingExperiment):
 
     def init_physics_pre(self):
         super().init_physics_pre()
-        assert str(self.cfg.bath._target_).endswith("NeffNoMixing"), "BSM + mixing is untested"
+        # ATAO is allowed: the frame's matter term reads electron.ideal_rho_plus_P, which
+        # BSMEMParticle.prepare leaves as the e+- pair alone (it adds the BSM (rho, P) after
+        # super().prepare() has already captured it). Any other bath has not been looked at.
+        assert str(self.cfg.bath._target_).rsplit(".", 1)[-1] in ("NeffNoMixing", "NeffATAO"), (
+            f"BSM with bath {self.cfg.bath._target_} is untested"
+        )
         b = self.cfg.model.bsm
         r_c, r_bounds = self._bsm_r_centre()
         species = []
@@ -658,3 +663,14 @@ class NeffIIAExperiment(NeffNoMixingExperiment):
             bsm_r=r_c,  # the centre r under r conditioning; per-point r is in r_by_point
             bsm_r_bounds=r_bounds,
         )
+
+
+class NeffIIAATAOExperiment(NeffIIAExperiment, NeffATAOExperiment):
+    """Scenario iia on the ATAO-(V,0) mixing leg: the BSM equation of state of NeffIIAExperiment
+    with the three H_eff eigenstates of NeffATAOExperiment.
+
+    Nothing new: the BSM species are equilibrium dofs of the EM bath and the neutrino sector is
+    untouched, so the two supers compose along the MRO (IIA -> ATAO -> NoMixing). The one coupling
+    between them is the matter potential, which reads the electron's ideal_rho_plus_P -- captured
+    before the BSM (rho, P) is added, so the frame never sees phi/A'.
+    """

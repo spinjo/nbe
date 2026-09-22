@@ -3,9 +3,18 @@
 # laptop. With logx_min = ln(m_e/T_dec) the final T_EM/T0 is exactly the instantaneous-decoupling
 # heating ratio, so N_eff is comparable against scripts/neff_iia_reference.py.
 #   venv/bin/python run.py --config-name=neff_bsm_emonly model.bsm.m_phi=10
+#
+# It composes neff_emonly, NOT neff_bsm, and that is deliberate: em_only marches T_EM alone, so the
+# neutrino sector is absent and the mixing leg neff_bsm now sits on would be dead weight --
+# NeffATAOExperiment.init_physics_pre refuses em_only outright ("ATAO needs the neutrino sector"),
+# and its three eigenstates would not match NeffNoMixingExperiment's two species specs either.
+# `bsm` is an overlay precisely so this file can take the phi/A' equation of state without it.
+# `emonly` comes last so its dense fixed grid wins over bsm's cautious first step.
 defaults:
- - neff_bsm
+ - neff_emonly
+ - bsm
  - emonly
  - _self_
 
+exp_type: neff_iia    # the no-mixing BSM class: two species specs, NeffNoMixing bath
 exp_name: neff_bsm_emonly
