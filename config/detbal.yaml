@@ -1,6 +1,7 @@
-# Detailed-balance check: no x-march, so march.yaml is not composed.
+# Detailed-balance check; no march, so march.yaml is not composed.
+#   venv/bin/python run.py --config-name=detbal seed=0
 defaults:
- - learnedparticle@particle0
+ - particle@particle0: learned
  - default
  - _self_
 

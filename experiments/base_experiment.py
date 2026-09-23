@@ -11,7 +11,7 @@ from omegaconf import OmegaConf, open_dict
 from tqdm.auto import tqdm
 
 from beans.bath import Bath
-from beans.conditioning import ConditionPrior
+from beans.condition import ConditionPrior
 from beans.natgrad import (
     AssembledSVDSolver,
     GramEighSolver,
@@ -20,8 +20,8 @@ from beans.natgrad import (
 )
 from beans.particle import G_MEASURE_POWERS
 from beans.pretrain import pretrain_batches
-from experiments.logger import FORMATTER, LOGGER, MEMORY_HANDLER
-from experiments.provenance import env_stamp, git_sha, source_hash, write_source_zip
+from experiments.logger import LOGGER, add_file_handler
+from experiments.provenance import git_sha, madspace_hash, source_hash, write_source_zip
 
 # the compiled particle kernels recompile per input shape; past the limit they silently run eager
 torch._dynamo.config.recompile_limit = 32
@@ -56,24 +56,14 @@ class BaseExperiment:
     def __call__(self):
         try:
             run_name = self._init()
-            env = env_stamp()
             LOGGER.info(
                 f"### Starting experiment {self.cfg.exp_name}/{run_name} (git_hash={git_sha()}, "
-                f"source={source_hash()}, madspace={env['madspace']}, cores={env['cores']}, "
-                f"cpus={env['cpus']}, jobid={self.cfg.jobid}) ###"
+                f"source={source_hash()}, madspace={madspace_hash()}, jobid={self.cfg.jobid}) ###"
             )
             self.full_run()
         except Exception:
             LOGGER.exception("Exiting with error")
             raise
-        finally:
-            # flush buffered logger messages if init never got far enough to install a handler
-            if MEMORY_HANDLER in LOGGER.handlers:
-                stream_handler = logging.StreamHandler()
-                stream_handler.setLevel(logging.DEBUG)
-                stream_handler.setFormatter(FORMATTER)
-                MEMORY_HANDLER.setTarget(stream_handler)
-                MEMORY_HANDLER.close()
 
     def full_run(self):
         t0 = time.time()
@@ -132,7 +122,6 @@ class BaseExperiment:
         )
         for particle in particles:
             particle.g_measure = g_measure
-        return particles
 
     def _init(self):
         run_name = self._init_experiment()
@@ -201,35 +190,12 @@ class BaseExperiment:
                 logging.getLogger(name).setLevel(logging.WARNING)
 
         # a second run in the same process keeps logging into the first run's file
-        if MEMORY_HANDLER not in LOGGER.handlers:
+        if any(isinstance(handler, logging.FileHandler) for handler in LOGGER.handlers):
             LOGGER.info("Logger already initialized")
             return
 
         if self.cfg.save:
-            file_handler = logging.FileHandler(
-                Path(self.cfg.run_dir) / f"out_{self.cfg.run_idx}.log"
-            )
-            file_handler.setFormatter(FORMATTER)
-            file_handler.setLevel(logging.DEBUG)
-            LOGGER.addHandler(file_handler)
-
-        stream_handler = logging.StreamHandler()
-        stream_handler.setLevel(LOGGER.level)
-        stream_handler.setFormatter(FORMATTER)
-        LOGGER.addHandler(stream_handler)
-
-        LOGGER.propagate = False  # avoid duplicate log outputs
-        # the beans package logs under its module names; same handlers, same run log
-        library = logging.getLogger("beans")
-        library.setLevel(LOGGER.level)
-        for handler in LOGGER.handlers:
-            if handler is not MEMORY_HANDLER:
-                library.addHandler(handler)
-        library.propagate = False
-        LOGGER.removeHandler(MEMORY_HANDLER)
-        for record in MEMORY_HANDLER.buffer:  # pre-init logs: run identity, seed
-            LOGGER.handle(record)
-        MEMORY_HANDLER.close()
+            add_file_handler(Path(self.cfg.run_dir) / f"out_{self.cfg.run_idx}.log")
 
         LOGGER.debug("Logger initialized")
 
@@ -272,11 +238,6 @@ class BaseExperiment:
         elif mode == "natgrad":
             natgrad_cfg = self.cfg.training.natgrad
             solver_cfg = natgrad_cfg.solver
-            if solver_cfg.name not in self._SOLVER_CLASSES:
-                raise ValueError(
-                    f"training.natgrad.solver.name {solver_cfg.name!r} not implemented; expected "
-                    f"one of {sorted(self._SOLVER_CLASSES)}"
-                )
             solver = self._SOLVER_CLASSES[solver_cfg.name](
                 rcond=solver_cfg.rcond, diag_shift=solver_cfg.diag_shift
             )
@@ -290,11 +251,9 @@ class BaseExperiment:
             raise ValueError(f"training.mode {mode!r} not implemented; expected 'gd' or 'natgrad'")
         LOGGER.debug(f"Using {mode} optimizer with lr={self.cfg.training.lr}")
 
-        if self.warm_start:
-            saved = self._warm_state().get("optimizer")
-            # natgrad's state is param_groups only, and neff rebuilds it over other parameters
-            if saved is not None and mode != "natgrad":
-                self.optimizer.load_state_dict(saved)
+        # natgrad's state is param_groups only, and neff rebuilds it over other parameters
+        if self.warm_start and mode != "natgrad":
+            self.optimizer.load_state_dict(self._warm_state()["optimizer"])
 
     def _init_scheduler(self, reset=False):
         """reset=True is the gate retry: restore the initial lr and skip the warm-start reload."""
@@ -320,13 +279,11 @@ class BaseExperiment:
 
     def _init_train_curves(self):
         """Empty pretrain history; runs that skip the fit (neff's em_only) need it too."""
-        (
-            self.train_lr,
-            self.train_loss,
-            self.val_loss,
-            self.val_mae,
-            self.train_time,  # cumulative training seconds per iteration
-        ) = ([], [], [], [], [])
+        self.train_lr = []
+        self.train_loss = []
+        self.val_loss = []
+        self.val_mae = []
+        self.train_time = []  # cumulative training seconds per iteration
         self.train_metrics = self._init_metrics()
         self.val_metrics = self._init_metrics()
         self.val_metrics["step"] = []
@@ -339,7 +296,6 @@ class BaseExperiment:
         best_state = None
         best_step = None
         patience = 0
-        n_done = 0
         es_min_delta = float(self.cfg.training.es_min_delta)
 
         LOGGER.info(
@@ -358,7 +314,6 @@ class BaseExperiment:
             loss = self._step()
             pbar.set_description(f"Loss = {loss:>10.2e}")
             train_time += time.time() - t0
-            n_done = step + 1
             self.train_time.append(train_time)  # validation is not a production cost
 
             if step == 0 or (step + 1) % self.cfg.training.validate_interval == 0:
@@ -392,7 +347,7 @@ class BaseExperiment:
 
         full_time = time.time() - start_time
         LOGGER.info(
-            f"Finished training for {n_done} iterations after "
+            f"Finished training for {len(self.train_loss)} iterations after "
             f"{full_time / 60:.2f}min = {full_time / 60**2:.2f}h"
         )
 
@@ -404,7 +359,7 @@ class BaseExperiment:
         tel.set_aux("pretrain_train_loss", self.train_loss)
         tel.set_aux("pretrain_val_loss", self.val_loss)
         tel.set_aux("pretrain_val_mae", self.val_mae)
-        tel.set_aux("pretrain_val_step", self.val_metrics.get("step", []))
+        tel.set_aux("pretrain_val_step", self.val_metrics["step"])
         tel.set_aux("pretrain_train_time", self.train_time)
         tel.set_aux("pretrain_lr", self.train_lr)
 
@@ -497,7 +452,7 @@ class BaseExperiment:
         # snapshots are keyed by logx and never cleared, so a re-march could roll back into them
         trajectory, snaps = self.trajectory, state.get("trajectory")
         if trajectory is not None and snaps and not self.cfg.train:
-            trajectory.load_state_dict(snaps, device=self.device)
+            trajectory.load_state_dict(snaps)
             LOGGER.info(f"Loaded {len(trajectory.logxs)} trajectory snapshots")
         for key, value in (state.get("march_refs") or {}).items():
             setattr(self, key, value)
@@ -536,8 +491,6 @@ class BaseExperiment:
 
     def _render_plots(self, plotter, plot_dict, msg="Creating plots"):
         """Resolve the run's plot dir and hand `plot_dict` to `plotter`."""
-        # val curves are drawn at their training step, not squeezed into 1..L
-        plot_dict.setdefault("val_step", list(self.val_metrics.get("step", [])))
         plot_path = os.path.join(self.cfg.run_dir, f"plots_{self.cfg.run_idx}")
         os.makedirs(plot_path, exist_ok=True)
         LOGGER.info(f"{msg} in {plot_path}")

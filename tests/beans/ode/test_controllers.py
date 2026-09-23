@@ -9,16 +9,11 @@ def _result(converged, err, err_trusted=True):
     return {"converged": converged, "err": err, "err_trusted": err_trusted}
 
 
-def test_pi_shrinks_when_error_exceeds_tol():
-    """An err above tol shrinks the step."""
-    c = PIController(0.2, tol=1e-3, dlogx_floor=0.01, dlogx_max=0.5, rho_min=0.1)
-    assert c.next_dlogx(_result(False, 1e-1)) < 0.2
-
-
-def test_pi_grows_capped_when_error_below_tol():
-    """An err far below tol grows the step by rho_grow, no further."""
-    c = PIController(0.2, tol=1e-3, dlogx_floor=0.01, dlogx_max=0.5, rho_grow=1.5)
-    assert c.next_dlogx(_result(True, 1e-9)) == pytest.approx(0.2 * 1.5)
+@pytest.mark.parametrize(("converged", "err", "expected"), [(False, 1.0, 0.02), (True, 1e-9, 0.3)])
+def test_pi_shrinks_above_tol_and_grows_capped_below(converged, err, expected):
+    """An err above tol shrinks the step to rho_min; one far below grows it by rho_grow only."""
+    c = PIController(0.2, tol=1e-3, dlogx_floor=0.01, dlogx_max=0.5, rho_min=0.1, rho_grow=1.5)
+    assert c.next_dlogx(_result(converged, err)) == pytest.approx(expected)
 
 
 def test_pi_holds_when_the_stepper_distrusts_err():
@@ -32,8 +27,6 @@ def test_pi_never_grows_after_reject():
     """A non-converged step never earns a larger dt, however small its err."""
     c = PIController(0.2, tol=1.0, dlogx_floor=0.01, dlogx_max=0.5, rho_grow=1.5)
     assert c.next_dlogx(_result(False, 1e-9)) <= 0.2 + 1e-12
-    c2 = PIController(0.2, tol=1.0, dlogx_floor=0.01, dlogx_max=0.5, rho_grow=1.5)
-    assert c2.next_dlogx(_result(True, 1e-9)) == pytest.approx(0.3)
 
 
 def test_pi_err_floor_collapses_subfloor_error():
@@ -63,5 +56,5 @@ def test_on_reject_shrinks_and_floors():
     """on_reject commits through _commit_dlogx, so a retry can never step below dlogx_floor."""
     c = PIController(0.2, tol=1e-3, dlogx_floor=0.01, dlogx_max=0.5)
     assert c.on_reject(shrink=0.5) == pytest.approx(0.1)
-    assert c.dlogx == pytest.approx(0.1)  # state updated in place
+    assert c.dlogx == pytest.approx(0.1)
     assert c.on_reject(shrink=0.5) == pytest.approx(0.05)

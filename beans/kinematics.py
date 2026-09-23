@@ -1,10 +1,14 @@
 import torch
 
-from beans.linalg import matmul_small
-
 UNIFORM_ANGLE_DENSITY = 1 / (4 * torch.pi)  # isotropic density in (phi, cos theta)
 
 _SIGN_CACHE = {}
+
+
+def matmul_small(A, B):
+    """A @ B for small trailing matrices (n <= 4), contracted elementwise and broadcasting the
+    batch axes, instead of through a batched GEMM."""
+    return (A.unsqueeze(-1) * B.unsqueeze(-3)).sum(-2)
 
 
 def _tiny(p):

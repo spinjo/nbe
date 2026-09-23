@@ -1,4 +1,4 @@
-"""Suite-wide isolation guard: torch's default dtype and device are restored after every test."""
+"""Suite-wide builders and isolation guard: tests run in float64, dtype and device restored."""
 
 import math
 from functools import partial
@@ -60,6 +60,7 @@ def equilibrium_at_mu(mu, mass=0.0, mass0=1.0, **kwargs):
 def _restore_torch_global_state():
     dtype = torch.get_default_dtype()
     device = torch.get_default_device()
+    torch.set_default_dtype(torch.float64)  # the Gauss-Newton solves need it
     try:
         yield
     finally:

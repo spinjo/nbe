@@ -1,6 +1,5 @@
-# BEST Fig 4: phi phi <-> phi phi phi (2C2+3C3 cannibal), thermalization-in-a-box (H=0), sigmoid IC.
+# BEST Fig 4: phi phi <-> phi phi phi cannibal thermalization in a box (H=0), sigmoid IC.
 #   venv/bin/python run.py --config-name=best_2to3 seed=0
-# Inherits best_2to2 and overrides only the number-changing bath + the heavier 3-body MC budget.
 defaults:
  - best_2to2
  - _self_
@@ -12,14 +11,13 @@ bath:
  _target_: experiments.best.bath.Cannibal2to3
 
 collision:
- nsamples: 4000           # the 9-dim 2->3 MC is noisier than 2->2 (BEST uses neval=1e7 vs 1e6).
-                          # TOTAL over the two processes (C2, C3), i.e. 2000 each at the even split
+ nsamples: 4000           # TOTAL over the two processes (C2, C3), i.e. 2000 each
  madnis:
   pretrain:
-   nsamples: 500          # total over the two processes, matching the 250-per-process default
+   nsamples: 500          # likewise total, 250 per process
 
 training:
- batchsize: 300           # lowered for the 5-leg 3-body collision, ~4x costlier per outer point
+ batchsize: 300           # the 3-body collision costs ~4x per outer point
 
 evaluation:
- nsamples: 4000           # likewise TOTAL over the two processes, for the xdependence walk
+ nsamples: 4000           # likewise total over the two processes

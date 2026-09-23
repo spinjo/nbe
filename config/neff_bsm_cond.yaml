@@ -1,36 +1,10 @@
-# Scenario iia AMORTIZED over the (m_phi, r) plane, WITH mixing, on the screening rung: one march
-# serves the whole plane. The BSM masses become m_phi(c0) = m_phi * 10**(log_mass_width*c0) and
-# m_A' = r(c1)*m_phi, both condition channels drawn CONTINUOUSLY from the prior, so every batch row
-# carries its own point and the march learns the whole dependence. m_phi below is the GEOMETRIC
-# CENTRE of the prior, not a point. Eval/gate grids are the num_masses x num_r product with the r
-# grid INCLUDING the bounds. The nu->EM flux resolves both axes exactly: it is a quadrature of each
-# species' committed fit change per control point, not an MC ratio.
+# Scenario iia amortized over the (m_phi, r) plane (the paper plane): neff_bsm plus conditioning.
+# m_phi(c0) = m_phi * 10**(log_mass_width*c0), m_A' = r(c1)*m_phi, drawn continuously.
+# Precision keys come from neff_bsm; do not set them here. The gram solver the MLP heads need is
+# part of the measured amortization gap against neff_bsm's naive one.
 #   venv/bin/python run.py --config-name=neff_bsm_cond seed=0
-#
-# THIS FILE IS neff_bsm PLUS THE CONDITIONING, and nothing else. Every precision value -- rtol,
-# atol, the step ceiling and floor, collision.nsamples, batchsize, the Picard policy -- comes from
-# neff_bsm, and nothing below may touch one. What the conditioning adds is the prior, the head geometry, the
-# Gram solver those heads need and the read-out grid; being conditional, the march redraws its
-# control points every iterate.
-#
-# VALIDATION: neff_bsm at a fixed (m_phi, r) is the per-point twin. The amortization gap is
-# (this plane, read at that point) - (that point); test1/test2 (2026-09-21/22, at min_iters 15 /
-# batchsize 2000, the pair's values then) measured it at up to ~1.5e-3, a smooth oscillation in
-# log m whose phase moves with the prior's parametrisation. A seed ensemble of THIS config cannot see it (seed
-# sd 2-4e-4), which is why the paper draws one run and quotes the gap, not a seed spread.
-#
-# Np/Ns IS 18:1 PER HEAD. Each eigenstate's net carries 18262 parameters (2 -> 64, two 64 -> 64,
-# 64 -> 150 = n_dist 50 x 3 channels), 54786 over the three, against batchsize 1000 rows -- so every
-# GN step is a minimum-norm solve, not a fit, and solver.diag_shift (1e-5, from natgrad_gram) is
-# what sets the conditioning: the shipped plane logged sigma_max/sigma_min pinned at ~1e6 on every
-# iterate. batchsize is therefore a conditioning knob here and not only an MC one.
-#
-# The solver pair IS a confound in the measured gap: an MLP head with Np >> Ns cannot use the
-# per-point twin's naive solver at all (naive would need a (Np, Np) matrix), so gram/1e-5 vs
-# naive/1e-8 rides inside (cond at a point) - (point). It cannot be removed, only measured (the
-# test1 round's `shift` cell, 2026-09-21).
 defaults:
- - neff_bsm                           # the physics and the stepping precision; the per-point twin
+ - neff_bsm
  - override /training: natgrad_gram   # MLP heads: Np >> Ns, so naive's (Np, Np) matrix is out
  - _self_
 
@@ -38,35 +12,21 @@ exp_name: neff_bsm_cond
 
 model:
  bsm:
-  m_phi: 4.472135955        # sqrt(20) MeV: the geometric centre of the [1, 20] MeV prior
-  log_mass_width: 0.650515  # log10(sqrt(20)) -> m_phi in [1, 20] MeV. Was [1, 30] until 2026-09-21:
-                            # above 20 the phi/A' annihilate from the first step on, and the physics
-                            # of interest sits near 10 (test1)
+  m_phi: 4.472135955        # sqrt(20) MeV: the geometric centre of the prior, not a point
+  log_mass_width: 0.650515  # log10(sqrt(20)) -> m_phi in [1, 20] MeV
   r_bounds: [2.01, 2.7]
 
-# The neutrino heads are NOT set here: abstractparticle.yaml already defaults to 64x3, which is the
-# best_2to2_rho geometry -- the validated conditional territory -- and leaving them on that default
-# is what keeps all three eigenstates at one capacity when it changes. Raise them together via
-# particle0/1/2.net.hidden_channels, never one alone; the Jacobian is materialized dense at (Ns, Np)
-# so width costs directly. (Both nets are inert in the per-point twin anyway: at condition_dim 0
-# LearnedParticle and EquilibriumParticle build direct parameters and never touch `net`.)
-
-# T_EM(condition) head: matches the LegendreHead it replaced at the solver floor, at lower wall;
-# bigger heads only cost, since the (Ns, Np) Jacobian scales with Np.
-electron_particle:
+# neutrino heads stay on the particle/abstract.yaml net; raise particle0/1/2 together, never one
+electron_particle:          # T_EM(condition) head; bigger only costs, the (Ns, Np) Jacobian grows
  net:
   hidden_channels: 32
   hidden_layers: 2
 
 training:
  natgrad:
-  chunk_size: 250          # cap the vmap tape of the (Ns, Np) Jacobian assemble
+  chunk_size: 250          # caps the vmap tape of the (Ns, Np) Jacobian
 
 evaluation:
- num_masses: 39            # the march's read-out grid (odd, so it contains the reference mass); the
- num_r: 25                 # drop regrids the saved state, so this is not a march cost
+ num_masses: 39            # read-out grid, odd so it contains the reference mass; no march cost
+ num_r: 25
  gate_points: 5
-
-pretrain:
- gate_val_tol: 1e-2        # the MLP head's condition-averaged pretrain loss floors above a direct
-                           # head's single-point fit; a catastrophe catcher, not a tuned edge

@@ -1,32 +1,18 @@
-# N_eff at ~2e-6 method precision, with oscillations: neff_atao (ATAO-(V,0) mixing) at the
-# converged stepping and quadrature. The config the headline number is quoted from.
-#
-#   N_eff = 3.0437890 +- 1.6e-6   (solver only; 16 arms at batchsize 4000, nbe10/nbe11)
-#   measured at qed_order 4 with damped c_4 (kept since 2026-09-15, damping removed: EST -12.5e-6),
-#   and before the type-(a) thermal electron mass
-#   (model.background.thermal_mass, on since 2026-09-14): EST -5e-5..-8e-5, unmeasured
-#
-# History of this line: 3.043919 was the pre-2026-09-02 input set at qed_order=3 (hscan8b). The
-# NuFIT 6.1 angles and the self-potential (removed again 2026-09-16) moved it by +3.2e-6 (nbe1's
-# -176.6e-6 less the -179.8e-6 coupling move, which is undone now that the couplings are B21's
-# again -- mixing.G_L/G_R; the no-mixing leg never moved at all), and qed_order 3 -> 4 by
-# +44.8e-6; 4 -> 5 is -0.3 +- 2.7e-6 and in the family default since 2026-09-14. The legacy point is reproduced by nbe2's `legacy` arm (NEFF_BUDGET.md §3.5).
-#
-# The bar carries the finest measured rungs (NEFF_BUDGET.md §1.3): batchsize 16000 binds at +1.5e-6;
-# every other knob at its finest rung at once is null. No post-hoc correction applies.
+# N_eff at ~2e-6 with oscillations: neff_atao at the converged stepping. The reference config the
+# headline number and the effects table are quoted from.
 #   venv/bin/python run.py --config-name=neff_precision
-#
-# Pairs with neff_precision_nomix; the difference is the mixing imprint, +5.574e-4. That difference
-# is 3-species ATAO minus the 2-species no-mixing leg -- an unavoidable confound, and the only one:
-# the two legs' collision.nsamples (4000 vs 5000) are the same per-carrier budget, 1000 each over
-# four and five carriers. Do not "match" the totals -- that would unmatch the per-carrier budgets,
-# and with them the MC-noise bias that cancels in the difference.
 defaults:
- - neff_atao                      # the physics LEG: ATAO-(V,0) mixing
- - neff_converged                 # the stepping RUNG; every value justified there
+ - neff_atao
  - _self_
 
 exp_name: neff_precision
 
-# Nothing else. qed_order is the family default (neff.yaml), so this file is leg + rung and nothing
-# may be added to it without moving the quoted number.
+evolution:
+ dlogx_max: 0.025          # the head cap: the largest single stepping effect
+ dlogx_min: 0.0025         # must fall with rtol or the dip floor-locks
+ error_norm:
+  rtol: 1.0e-6
+  atol: 1.0e-8             # g = y^2 f is O(1e-2), so 1e-6 would own the band
+
+training:
+ batchsize: 4000           # outer MC

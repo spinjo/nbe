@@ -1,12 +1,18 @@
-# The quick look WITH mixing: neff_atao physics on the screening rung. Same physics as
-# neff_precision -- same inputs, same quadratures, same QED order -- solved less hard.
+# N_eff at ~1e-5 with oscillations: neff_atao on a looser stepping. Read >= 3 seeds by the median:
+# the cheap batch fails by a one-sided tail.
 #   venv/bin/python run.py --config-name=neff_fast
-#
-# Expect neff_precision's value to within ~1e-5 (bias -6e-6, sigma 4.2e-6 per seed, nbe11); quote
-# with neff_screening.yaml's rule.
 defaults:
- - neff_atao                      # the physics LEG
- - neff_screening                 # the stepping RUNG
+ - neff_atao
  - _self_
 
 exp_name: neff_fast
+
+evolution:
+ dlogx_max: 0.025          # the head cap leaks into N_eff and buys no wall
+ dlogx_min: 0.005          # must scale with rtol or the dip floor-locks
+ error_norm:
+  rtol: 6.25e-6
+  atol: 1.0e-8
+
+training:
+ batchsize: 500

@@ -1,5 +1,4 @@
-# Single massive (mass=1) phi4 boson freezing out across m/T = exp(logx) in [4.5e-5, 2.72]. Inherits
-# phi4_1 (the massless-gate baseline) and overrides only the freeze-out knobs.
+# One massive phi4 boson freezing out over m/T = exp(logx) in [4.5e-5, 2.72].
 #   venv/bin/python run.py --config-name=phi4_1_freezeout seed=0
 defaults:
  - phi4_1
@@ -8,29 +7,25 @@ defaults:
 exp_name: phi4_1_freezeout
 
 model:
- mass: 1.0                # massive: the vacuum mass m(x)/T = exp(logx) drives Boltzmann suppression
+ mass: 1.0
 
-# The pretrain budget is headroom for a slow basin, not a per-run cost.
-# validate_interval MUST stay below iterations: above it, validation runs only at step 0
-# and a gate failure leaves no loss trace.
+# validate_interval must stay below iterations, or validation runs only at step 0.
 training:
- iterations: 1500
  validate_interval: 100
  es_patience: 10000
  es_min_delta: 0.0
- batchsize: 600           # outer Ns sets the number-integral accuracy ~1/sqrt(Ns); the n-cons lever
+ batchsize: 600           # sets the number-integral accuracy ~1/sqrt(Ns)
 
 evolution:
- logx_min: -10.0          # m/T ~ 4.5e-5: deeply-massless start, equilibrium target exact
- logx_max: 1.0            # end at m/T = e ~ 2.72: clear relic plateau
+ logx_min: -10.0          # deeply massless start
+ logx_max: 1.0            # clear relic plateau
  dlogx_min: 0.01
 
-# Near equilibrium the per-sample redchi2 spikes, so mc-floor rarely fires and the
-# plateau criterion carries the step.
+# near equilibrium the redchi2 spikes, so the plateau criterion carries the step
 picard:
  max_iters: 25
- plateau_patience: 5      # let each implicit step reach its fixed point before accepting
+ plateau_patience: 5
  eta_plateau: 0.03
 
 evaluation:
- nsamples: 250            # lighter collision budget for the per-x |C/H| diagnostic walk
+ nsamples: 250

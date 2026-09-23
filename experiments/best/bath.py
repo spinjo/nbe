@@ -1,7 +1,6 @@
 """H=0 thermalization-in-a-box bath: dg/dt = y^2 * integrand/(2E), no Hubble.
 
-BEST's |M|^2 = coupling^2 is flat, with no identical-particle symmetry divisor -- experiments/phi4
-divides by one instead, so do not mix the two; here the multiplicity carries BEST's rate factor.
+BEST's |M|^2 = coupling^2 carries no symmetry divisor (unlike experiments/phi4); multiplicity does.
 """
 
 from beans.bath import Bath, CollisionTerm
@@ -16,12 +15,9 @@ class StaticParticle(LearnedParticle):
 
 
 class BestCollisionTerm(CollisionTerm):
-    """Raises the per-leg |p| floor: f=g/y^2 diverges numerically as |p|->0 (a parametrization
-    artifact -- the true f(0) is finite) and a 2->3 final state can put a leg near rest."""
-
     def __init__(self, idxs_in, idxs_out, particles, coupling, condition_prior):
         super().__init__(idxs_in, idxs_out, particles, multiplicity=len(idxs_in))  # BEST Eq. 7
-        self.f_eval_floor = 1e-2
+        self.f_eval_floor = 1e-2  # f=g/y^2 blows up near rest, where 2->3 final states can land
         self.coupling = coupling
         self.condition_prior = condition_prior
 

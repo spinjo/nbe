@@ -1,25 +1,7 @@
-# neff_precision at the physical inputs and conventions of Bennett et al. 2012.02726 (B21), Table 1
-# and eq. 2.4. B21 quote 3.04398 (Table 4, Benchmark B, NO); nbe3's `b21_inputs` arm, these inputs at
-# neff_precision's numerics of the time (batchsize 1000), read 3.0439279 (NEFF_BUDGET.md §3.10).
+# neff_precision at the inputs of Bennett et al. 2012.02726 (B21), Table 1 and eq. 2.4.
 #   venv/bin/python run.py --config-name=neff_bennett2020
-#
-# Already B21 in neff.yaml, not repeated: alpha = 1/137.035999084 (qed.py), m_e 0.51099895 MeV,
-# G_F 1.1663787e-5 GeV^-2, m_Pl 1.22089e19 GeV (FortEPiaNO const.f90), m_W 80.379 GeV (mixing.py),
-# delta_CP = 0 and U = R23 R13 R12, the ideal-gas (rho_e + P_e)/m_W^2 matter term, the N_eff
-# definition (eq. 2.1), and the nu-e couplings: Table 1's g_L 0.727, g~_L -0.273, g_R 0.233 in
-# eq. A.7's flavour structure are hardcoded (mixing.G_L/G_R), so every neff config runs them.
-#
-# B21's type-(a) thermal electron mass (§3.1.2; FortEPiaNO dme2_nolog) comes from neff.yaml's
-# thermal_mass: true since 2026-09-14. The 3.0439279 above was read WITHOUT it, 5.2e-5 below B21;
-# the term is EST -5e-5 (B21) .. -8e-5 (B19), so it is expected to WIDEN that gap to ~-1e-4, not
-# to close it (NEFF_THERMAL_MASS.md A7).
-#
-# B21 content beans cannot express, stated rather than emulated:
-#   muons in the plasma and in the matter potential (B21 fn. 4; off by default in FortEPiaNO v1.4.0)
-#   the nu self-potential (eq. 2.4's E_nu term): dropped as in FPV; on/off measured -1.7 +- 2.7e-6
-#     (nbe1, NEFF_BUDGET.md §2.3). No config key
-#   momentum grid, DLSODA tolerances and x range (x_in 1e-3, x_fin 35): numerics, so every numerical
-#   setting is neff_precision's (x_in 1e-3 is a measured null, x_fin 35 a ~6e-8 truncation)
+# Constants, couplings and the thermal electron mass are already B21 in neff.yaml. Not expressed:
+#   muons (B21 fn. 4), the nu self-potential (dropped as in FPV), and B21's numerics
 defaults:
  - neff_precision
  - _self_
@@ -28,13 +10,11 @@ exp_name: neff_bennett2020
 
 model:
  background:
-  qed_order: 3                # B21: O(e^2) ln + non-ln + O(e^3); O(e^4) only as an uncertainty
+  qed_order: 3                # B21: O(e^2) ln + non-ln + O(e^3)
  mixing:
   sin2_th12: 0.318            # Table 1, de Salas et al. 2006.11237, NO
   sin2_th13: 0.02200
   sin2_th23: 0.574
-  inverted_ordering: false    # B21 headline is NO
   dm2_21: 7.50e-17            # MeV^2 (7.50e-5 eV^2)
   dm2_3l_no: 2.55e-15         # Dm2_31 (NO) = 2.55e-3 eV^2
-  dm2_3l_io: -2.525e-15       # B21 quote Dm2_31 (IO) = -2.45e-3 eV^2; this key is Dm2_32, so
-                              # -2.45e-15 - dm2_21. B21's IO keeps the NO angles and dm2_21
+  dm2_3l_io: -2.525e-15       # B21's Dm2_31 (IO) = -2.45e-3 eV^2, minus dm2_21 (this key is Dm2_32)

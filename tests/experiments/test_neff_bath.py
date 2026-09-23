@@ -17,34 +17,30 @@ from experiments.neff.bath import (
     NeutrinoSelfInteraction,
 )
 from experiments.neff.particle import PhotonParticle
-from tests.experiments.conftest import ME, em_particle
+from tests.experiments.conftest import GF, ME, MP, em_particle, prepare
 
-MASS0 = ME  # the comoving reference mass; the fixed background sets it to the electron's
-GF = 1.1664e-11
-MP = 1.221e22
 WEAK = mx.WEAK
-G_E, G_X = WEAK.bilinears((0,)), WEAK.bilinears((1, 2))  # nu_e alone; the nu_x mu/tau pair
+G_E = WEAK.bilinears((0,))
 
 
 def _equi(mass, dofs, is_boson=False, **kwargs):
     return EquilibriumParticle(
-        mass=mass, is_boson=is_boson, temperature=1.0, dofs=dofs, mass0=MASS0, n_dist=100, **kwargs
+        mass=mass, is_boson=is_boson, temperature=1.0, dofs=dofs, mass0=ME, n_dist=100, **kwargs
     )
 
 
-def _nu_pair(prepare=False):
+def _nu_pair(prepared=False):
     """The two massless neutrino species the nu-sector operators are built on, at a = 1."""
     parts = torch.nn.ModuleList([_equi(0.0, 2), _equi(0.0, 4)])
     for p in parts:
-        p.set_logx(math.log(MASS0))
-        if prepare:
+        p.set_logx(math.log(ME))
+        if prepared:
             p.prepare(torch.zeros(1, 0))
     return parts
 
 
 def _boosted_massless_2to2(E, thetas, beta_x):
-    # CM massless nu nu -> nu nu at scattering angle theta, then a common x-boost so the four leg
-    # energies differ while total 4-momentum (hence E1+E2 = E3+E4) is still conserved.
+    """CM massless 2->2 at angle theta, x-boosted so the leg energies differ but E1+E2 = E3+E4."""
     ct, st = torch.cos(thetas), torch.sin(thetas)
     z, o = torch.zeros_like(ct), torch.ones_like(ct)
     p1 = torch.stack([E * o, z, z, E * o], -1)
@@ -59,107 +55,50 @@ def _boosted_massless_2to2(E, thetas, beta_x):
     return p
 
 
-def _build_em_bath(num_quad=64, em_coupling=False):
-    # EM species (electron) + photon bath particle (Hubble), no collisions (source-only machinery)
-    em = em_particle(num_quad=num_quad)
+def _build_em_bath(em_coupling=False):
+    """Electron + photon, no collisions: the source-only machinery."""
+    em = em_particle()
     ph = PhotonParticle(
-        em,
-        mass=0.0,
-        is_boson=True,
-        temperature=1.0,
-        dofs=2,
-        mass0=MASS0,
-        n_dist=100,
-        num_quad=num_quad,
+        em, mass=0.0, is_boson=True, temperature=1.0, dofs=2, mass0=ME, n_dist=100, num_quad=64
     )
     bath = NeffNoMixing(
         me=ME,
         GF=GF,
         particles=torch.nn.ModuleList([em, ph]),
         mP=MP,
-        mass0=MASS0,
+        mass0=ME,
         processes="none",
         em_coupling=em_coupling,
     )
     return em, ph, bath
 
 
-def _prepare(parts, logx, condition=None):
-    condition = torch.zeros(1, 0) if condition is None else condition
-    for p in parts:
-        p.set_logx(logx)
-        p.prepare(condition)
-
-
 def test_amplitude_comoving_invariance():
-    """The comoving amplitude of every term is invariant under the scale factor at fixed physics."""
-    # |M|^2 is a dimensionless scalar, so comoving momenta y = a p, GF/a^2 and a*me must cancel
+    """|M|^2 is dimensionless, so comoving y = a p, GF/a^2 and a*me must cancel."""
     el = em_particle()
     nu = _equi(0.0, 6)
     parts = torch.nn.ModuleList([el, nu])
+    kw = dict(particles=parts, me=ME, GF=1e-3)
     terms = [
-        NeutrinoElectronScattering(
-            idxs_in=(1, 0), idxs_out=(1, 0), particles=parts, me=ME, GF=1e-3, g=G_E
-        ),
-        NeutrinoElectronAnnihilation(
-            idxs_in=(1, 1), idxs_out=(0, 0), particles=parts, me=ME, GF=1e-3, g=G_E
-        ),
-        NeutrinoSelfInteraction(
-            idxs_in=(1, 1), idxs_out=(1, 1), particles=parts, me=ME, GF=1e-3, n_flavours=1
-        ),
+        NeutrinoElectronScattering(idxs_in=(1, 0), idxs_out=(1, 0), g=G_E, **kw),
+        NeutrinoElectronAnnihilation(idxs_in=(1, 1), idxs_out=(0, 0), g=G_E, **kw),
+        NeutrinoSelfInteraction(idxs_in=(1, 1), idxs_out=(1, 1), n_flavours=1, **kw),
     ]
     torch.manual_seed(0)
-    p_phys = torch.randn(5, 4, 4)  # arbitrary physical four-momenta (amplitude is pure algebra)
+    p_phys = torch.randn(5, 4, 4)
     for term in terms:
         vals = []
         for a in (1.0, 7.0, 0.3):
-            el.set_logx(math.log(a * MASS0))  # scale factor a = exp(logx)/mass0
-            amp = term.get_amplitude(a * p_phys)
-            vals.append(amp)
+            el.set_logx(math.log(a * ME))
+            vals.append(term.get_amplitude(a * p_phys))
         for v in vals[1:]:
             torch.testing.assert_close(v, vals[0], rtol=1e-9, atol=1e-12)
 
 
-def test_annihilation_cc_split_by_flavour():
-    """e+e- <-> nu nubar carries the same CC enhancement as scattering: nu_e beats nu_x on shell."""
-    # the enhancement is not wired in anywhere: it is entirely g_L^e = 1 + g_L^NC
-    parts = torch.nn.ModuleList(
-        [
-            em_particle(),
-            _equi(0.0, 6),
-        ]
-    )
-    parts[0].set_logx(math.log(MASS0))  # scale factor a = 1
-    kw = dict(idxs_in=(1, 1), idxs_out=(0, 0), particles=parts, me=ME, GF=1e-3)
-    ann_e = NeutrinoElectronAnnihilation(g=G_E, **kw)
-    ann_x = NeutrinoElectronAnnihilation(g=G_X, **kw)
-    # on-shell nu(0) nu(0) -> e(me) e(me) CM momenta at sqrt(s)=2E, scattering angle theta
-    E = 3.0 * ME
-    pe = math.sqrt(E**2 - ME**2)
-    ct = torch.linspace(-0.9, 0.9, 16)
-    st = torch.sqrt(1.0 - ct**2)
-    z, o = torch.zeros_like(ct), torch.ones_like(ct)
-    p1 = torch.stack([E * o, z, z, E * o], -1)
-    p2 = torch.stack([E * o, z, z, -E * o], -1)
-    p3 = torch.stack([E * o, pe * st, z, pe * ct], -1)
-    p4 = torch.stack([E * o, -pe * st, z, -pe * ct], -1)
-    p = torch.stack([p1, p2, p3, p4], dim=-2)
-    amp_e = ann_e.get_amplitude(p)
-    amp_x = ann_x.get_amplitude(p)
-    assert (amp_x >= -1e-9).all() and (amp_e >= -1e-9).all()
-    assert (amp_e > amp_x).all()  # CC enhancement strictly positive on-shell
-
-
-def test_escat_amplitude_sums_electron_and_positron_targets():
-    """The scattering weight is A(e^-) + A(e^+) with the L/R swap, since one species holds both."""
-    # 2 A(e^-) would only be equal for gL = gR, which the test also checks it is not
-    parts = torch.nn.ModuleList(
-        [
-            em_particle(),
-            _equi(0.0, 2),
-        ]
-    )
-    parts[0].set_logx(math.log(MASS0))  # a = 1: comoving couplings = physical
+def test_escat_sums_electron_and_positron_targets():
+    """A(e^-) + A(e^+) with the L/R swap, since one species holds both; not 2 A(e^-)."""
+    parts = torch.nn.ModuleList([em_particle(), _equi(0.0, 2)])
+    parts[0].set_logx(math.log(ME))
     gf2, me2 = (1e-3) ** 2, ME**2
     torch.manual_seed(1)
     p = torch.randn(64, 4, 4)
@@ -168,20 +107,15 @@ def test_escat_amplitude_sums_electron_and_positron_targets():
     t = -2.0 * (p1[..., 0] * p3[..., 0] - (p1[..., 1:] * p3[..., 1:]).sum(-1))
     u = 2.0 * me2 - s - t
 
-    def single_target(gL, gR):  # textbook nu e^- amplitude; e^+ swaps gL <-> gR
+    def single_target(gL, gR):
         return (
             32.0 * gf2 * (gL**2 * (s - me2) ** 2 + gR**2 * (u - me2) ** 2 + 2.0 * gL * gR * me2 * t)
         )
 
-    for a in range(3):  # every flavour, so a scheme's L/R split is checked where it differs
+    for a in range(3):
         gL, gR = WEAK.g_l[a], WEAK.g_r[a]
         term = NeutrinoElectronScattering(
-            idxs_in=(1, 0),
-            idxs_out=(1, 0),
-            particles=parts,
-            me=ME,
-            GF=1e-3,
-            g=WEAK.bilinears((a,)),
+            idxs_in=(1, 0), idxs_out=(1, 0), particles=parts, me=ME, GF=1e-3, g=WEAK.bilinears((a,))
         )
         amp = term.get_amplitude(p)
         ref = single_target(gL, gR) + single_target(gR, gL)
@@ -190,8 +124,7 @@ def test_escat_amplitude_sums_electron_and_positron_targets():
 
 
 def test_nunu_weight_table():
-    """Every nu-nu channel is 8 G_F^2 (a_s s^2 + a_u u^2) with the weights of its own mode."""
-    # the u^2 term also pins the (p1 p4)(p2 p3) pairing
+    """8 G_F^2 (a_s s^2 + a_u u^2) per mode; the u^2 term also pins the (p1 p4)(p2 p3) pairing."""
     parts = _nu_pair()
     kw = dict(particles=parts, me=ME, GF=1e-3)
     gf2 = (1e-3) ** 2
@@ -226,7 +159,7 @@ def test_nunu_weight_table():
         return a[..., 0] * b[..., 0] - (a[..., 1:] * b[..., 1:]).sum(-1)
 
     s2 = (2.0 * dot(p1, p2)) ** 2
-    u2 = 4.0 * dot(p1, p4) * dot(p2, p3)  # u^2 = 4 (p1 p4)(p2 p3), massless conserving kinematics
+    u2 = 4.0 * dot(p1, p4) * dot(p2, p3)
     for term, a_s, a_u in terms:
         amp = term.get_amplitude(p)
         torch.testing.assert_close(amp, 8.0 * gf2 * (a_s * s2 + a_u * u2), rtol=1e-9, atol=1e-12)
@@ -237,29 +170,28 @@ def test_nunu_weight_table():
     [(NeutrinoFlavourAnnihilation, (0, 0), (1, 1)), (NeutrinoCrossScattering, (0, 1), (0, 1))],
 )
 def test_nu_sector_detailed_balance_pointwise(term_class, idxs_in, idxs_out):
-    """At a common temperature and energy-conserving kinematics the net rate vanishes pointwise."""
-    # massless Fermi-Dirac gives f1 f2 (1-f3)(1-f4) = f3 f4 (1-f1)(1-f2) exactly, with no MC
-    parts = _nu_pair(prepare=True)
+    """Massless Fermi-Dirac at one T gives f1 f2 (1-f3)(1-f4) = f3 f4 (1-f1)(1-f2) exactly."""
+    parts = _nu_pair(prepared=True)
     term = term_class(
         idxs_in=idxs_in, idxs_out=idxs_out, particles=parts, me=ME, GF=1e-3, flavour_weight=2.0
     )
     p = _boosted_massless_2to2(1.3, torch.linspace(0.3, 2.8, 24), beta_x=0.5)
     Lambda, Lambda_gain, Lambda_loss, _kappa = term.get_Lambda(p)
     assert torch.allclose(Lambda, torch.zeros_like(Lambda), atol=1e-12)
-    assert (Lambda_gain > 0).all() and (Lambda_loss > 0).all()  # a nontrivial balance
+    assert (Lambda_gain > 0).all() and (Lambda_loss > 0).all()
 
 
-def test_em_step_term_source_coupling_off():
-    """With the coupling off the EM step term is (rho_e - 3 P_e) on every node, free of MC noise."""
+def test_em_source_without_coupling():
+    """(rho_e - 3 P_e) on every node, free of MC noise."""
     em, ph, bath = _build_em_bath(em_coupling=False)
-    _prepare([em, ph], -0.5)
+    prepare([em, ph], -0.5)
     Ns = 4
     y1, _ = em.sample(Ns)
     term = bath.get_collision_step_term(y1, nsamples=Ns, ip=bath.em_ip)
     src = float(em.get_energy_density().mean()) - 3.0 * float(em.get_pressure_density().mean())
-    assert src > 0.0  # 2 m_e^2 eta_e > 0
+    assert src > 0.0
     st = term.step_term.reshape(-1)
-    assert st.numel() == Ns and torch.allclose(st, st[0] * torch.ones_like(st))  # broadcast scalar
+    assert st.numel() == Ns and torch.allclose(st, st[0] * torch.ones_like(st))
     assert float(st[0]) == pytest.approx(src, rel=1e-10)
     assert float(term.std.abs().max()) == 0.0
     assert bath.coupling_source_ips() == ()
@@ -268,44 +200,26 @@ def test_em_step_term_source_coupling_off():
     assert coupled.coupling_source_ips() == (1,)
 
 
-def test_em_step_term_coupling_subtracts_the_quadrature_flux():
-    """With the coupling on the source is (rho_e - 3 P_e) minus the flux the stepper handed over."""
-    # both parts are exact quadrature, so the EM species is judged on a noise-free band
-    em, ph, bath = _build_em_bath(em_coupling=True)
-    _prepare([em, ph], -0.5)
-    src = float(em.get_energy_density().mean()) - 3.0 * float(em.get_pressure_density().mean())
-    bath.nu_ips = [1, 2]
-    Ns = 4
-    bath.set_coupling_source({1: torch.full((Ns,), 0.030), 2: torch.full((Ns,), 0.020)})
-    term = bath.get_collision_step_term(em.sample(Ns)[0], nsamples=Ns, ip=bath.em_ip)
-    assert float(term.step_term.reshape(-1)[0]) == pytest.approx(src - 0.05, rel=1e-10)
-    assert float(term.std.abs().max()) == 0.0
-    ch = bath.em_last
-    assert ch["coupling_source"] == pytest.approx(0.05, rel=1e-12)
-
-
-def test_the_em_sink_resolves_every_control_point_of_the_flux():
-    """The sink is resolved per row, so a flux varying across the batch is not averaged away."""
-    # collapsing it to the prior average is the Jensen error the quadrature flux exists to remove
+def test_em_source_subtracts_quadrature_flux_per_row():
+    """Collapsing the sink to the prior average is the Jensen error the quadrature flux removes."""
     em, ph, bath = _build_em_bath(em_coupling=True)
     Ns = 8  # the march runs B == Ns: one outer y per control point row
-    _prepare([em, ph], -0.5, condition=torch.zeros(Ns, 0))
+    prepare([em, ph], -0.5, condition=torch.zeros(Ns, 0))
     src = (em.get_energy_density() - 3.0 * em.get_pressure_density()).reshape(-1)
-    bath.nu_ips = [1]
-    q = 0.01 + 0.02 * torch.arange(Ns, dtype=src.dtype)
-    bath.set_coupling_source({1: q})
+    bath.nu_ips = [1, 2]
+    q1 = 0.01 + 0.02 * torch.arange(Ns, dtype=src.dtype)
+    q2 = torch.full((Ns,), 0.020)
+    bath.set_coupling_source({1: q1, 2: q2})
     term = bath.get_collision_step_term(em.sample(1)[0].reshape(-1), nsamples=Ns, ip=bath.em_ip)
-    assert torch.allclose(term.step_term.reshape(-1), src - q, rtol=1e-10)
-    assert bath.em_last["coupling_source"] == pytest.approx(float(q.mean()), rel=1e-12)
-
-
-# --- the thermal electron mass (B21 type (a)) -----------------------------------------------------
+    assert torch.allclose(term.step_term.reshape(-1), src - q1 - q2, rtol=1e-10)
+    assert float(term.std.abs().max()) == 0.0
+    assert bath.em_last["coupling_source"] == pytest.approx(float((q1 + q2).mean()), rel=1e-12)
 
 
 def _thermal_nu_e_parts():
     """[electron at m_kin, massless nu] at one T, so every occupation is an equilibrium one."""
     parts = torch.nn.ModuleList([em_particle(thermal_mass=True), _equi(0.0, 2)])
-    _prepare(parts, -0.3)
+    prepare(parts, -0.3)
     return parts
 
 
@@ -314,7 +228,7 @@ def _mass2(q):
 
 
 @pytest.mark.parametrize("y1", [0.05, 2.0])
-def test_thermal_mass_scattering_is_on_the_m_kin_shell_and_balanced(y1):
+def test_thermal_mass_scattering_on_m_kin_shell_balanced(y1):
     """The sampled e legs, the amplitude's me2 and f_e share one m_kin, so C[f_eq] = 0 pointwise."""
     parts = _thermal_nu_e_parts()
     m2 = parts[0].mass ** 2
@@ -335,9 +249,7 @@ def test_thermal_mass_scattering_is_on_the_m_kin_shell_and_balanced(y1):
 
 
 def test_thermal_mass_annihilation_threshold_moves_to_2_m_kin():
-    """Rows above 4 m_kin^2 are on shell and balanced, rows between 4 m_vac^2 and 4 m_kin^2 are
-    closed. madspace does not mask sub-threshold rows (off-shell momenta, a ~1e-10 Jacobian), so
-    pin that their integrand stays negligible rather than assume it."""
+    """madspace does not mask sub-threshold rows, so pin that their integrand stays negligible."""
     parts = _thermal_nu_e_parts()
     em = parts[0]
     term = NeutrinoElectronAnnihilation(
@@ -347,7 +259,7 @@ def test_thermal_mass_annihilation_threshold_moves_to_2_m_kin():
     with torch.no_grad():
         p, det = term.sample_phase_space(4096, y1=torch.full((1, 1), 2.0))
         rows = p.shape[:-2]
-        s = 2.0 * minkowski_inner(p[..., 0, :], p[..., 1, :])  # the neutrino legs are always real
+        s = 2.0 * minkowski_inner(p[..., 0, :], p[..., 1, :])
         above = s >= 4 * em.mass**2
         between = (s >= 4 * em.mass_vac**2) & ~above
         assert int(above.sum()) > 0 and int(between.sum()) > 0

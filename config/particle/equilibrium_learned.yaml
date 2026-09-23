@@ -1,0 +1,8 @@
+# EquilibriumParticle with trainable (T, mu), marched like a learned particle.
+defaults:
+ - equilibrium
+ - _self_
+
+learn_temperature: true
+learn_chemical_potential: true
+condition_dim: 0

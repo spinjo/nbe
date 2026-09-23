@@ -4,20 +4,10 @@ import math
 
 import torch
 
-from beans.bessel import bessel_z2k2, bessel_zk1
-from beans.conditioning import ConditionPrior
-from beans.particle import EquilibriumParticle
+from beans.condition import ConditionPrior
+from beans.particle import EquilibriumParticle, boson_moments
 from beans.quadrature import get_nodes_weights
 from experiments.neff.qed import make_qed_nodes, qed_correction, thermal_mass2
-
-
-def boson_rho_P(temperature, mass, dofs, k):
-    """(rho, P) of an ideal boson gas at mu=0; k is a (K,) index buffer."""
-    arg = k * (mass / temperature).unsqueeze(-1)
-    common = dofs / (2 * math.pi**2)
-    eta = common * temperature**2 * (bessel_zk1(arg) / (2 * k**2)).sum(-1)
-    pressure = common * temperature**4 * (bessel_z2k2(arg) / k**4).sum(-1)
-    return 3 * pressure + 2 * mass**2 * eta, pressure
 
 
 class EMParticle(EquilibriumParticle):
@@ -35,16 +25,16 @@ class EMParticle(EquilibriumParticle):
         kwargs["learn_temperature"] = True  # the yaml base says false; T_EM is the whole fit
         super().__init__(*args, **kwargs)
         # march damping for this species; None keeps training.natgrad.solver.diag_shift
-        self.solver_diag_shift = None if solver_diag_shift is None else float(solver_diag_shift)
+        self.solver_diag_shift = solver_diag_shift
         self.condition_prior = condition_prior or ConditionPrior()
         assert self.condition_prior.dim == self.condition_dim, "EM condition channels != prior axes"
         self.photon_dofs = photon_dofs
         self.qed_order = qed_order
-        self.thermal_mass = bool(thermal_mass)
+        self.thermal_mass = thermal_mass
         assert not (self.qed_order or self.thermal_mass) or self.dofs == 4, (
             "qed.py bakes in the e+- dofs=4 prefactor"
         )
-        # frozen at construction: m/T crosses the laguerre/hermgauss threshold as x evolves
+        # the EoS nodes shared by the fit, the QED correction and the thermal mass
         nodes, weights = get_nodes_weights(self.num_quad, use_hermgauss=self._use_hermgauss)
         self.register_buffer("_em_nodes", nodes, persistent=False)
         self.register_buffer("_em_weights", weights, persistent=False)
@@ -53,8 +43,7 @@ class EMParticle(EquilibriumParticle):
         self.supports_pins = False  # T is the fit target, so a pin on it would be circular
         self.ideal_rho_plus_P = None  # rho_e + P_e of the ideal pair, per row; set by prepare()
         self.qed_energy_density = None  # rho_QED per row, for the N_eff readout; set by prepare()
-        # B21 type (a): the collision terms see m_kin^2 = mass_vac^2 + thermal_mass2, the EoS and
-        # the fit surface mass_vac. thermal_mass2 stays None with the flag off; set by prepare()
+        # B21 type (a) m_kin^2 = mass_vac^2 + thermal_mass2 (None when off); set by prepare()
         self.mass_vac = None
         self.thermal_mass2 = None
 
@@ -72,14 +61,8 @@ class EMParticle(EquilibriumParticle):
 
     def qed_eos(self, T, mass):
         """(rho_QED, P_QED) for the whole EM bath; exactly zero at qed_order=0."""
-        return qed_correction(
-            T,
-            mass,
-            self.qed_order,
-            self._em_nodes,
-            self._em_weights,
-            *self._qed_2d,
-        )
+        em_1d = (self._em_nodes, self._em_weights)
+        return qed_correction(T, mass, self.qed_order, em_1d, self._qed_2d)
 
     def qed_eos_reference(self):
         """qed_eos as a (T, mass) callable that moves its inputs to this device, or None if off."""
@@ -105,11 +88,9 @@ class EMParticle(EquilibriumParticle):
         self.mass_vac = self.mass
         if not self.thermal_mass:
             return
-        # B21 type (a): bare one-loop, momentum-independent m_kin; from here self.mass is what the
-        # sampler, get_f and the madspace out-legs see, and the matter term is the pair at m_kin.
-        # energy/pressure stay the vacuum-mass EoS (B21 fn. 5)
+        # sampler, get_f, madspace and the matter term see m_kin; rho/P stay vacuum (B21 fn. 5)
         T = self.get_temperature()
-        dm2 = thermal_mass2(T, self.mass_vac, self._em_nodes, self._em_weights).detach()
+        dm2 = thermal_mass2(T, self.mass_vac, (self._em_nodes, self._em_weights)).detach()
         m_kin = (self.mass_vac**2 + dm2).sqrt()
         Tc = T.unsqueeze(-1)
         eta, number, rho, P = self._get_equi_moments(Tc, torch.zeros_like(Tc), m_kin.unsqueeze(-1))
@@ -153,8 +134,7 @@ class BSMEMParticle(EMParticle):
         species = []
         for spec in bsm_species:
             assert float(spec["mass"]) > 0.0, "a massless BSM species belongs in photon_dofs"
-            r_scaled = bool(spec["r_scaled"]) if "r_scaled" in spec else False
-            species.append((float(spec["dofs"]), float(spec["mass"]) / me, r_scaled))
+            species.append((float(spec["dofs"]), float(spec["mass"]) / me, bool(spec["r_scaled"])))
         # plain floats: a buffer read would sync inside every natgrad forward
         self._bsm_species = tuple(species)
         assert self._r_mid is None or any(r_scaled for *_, r_scaled in self._bsm_species), (
@@ -176,7 +156,7 @@ class BSMEMParticle(EMParticle):
             m_i = mass * ratio * scale
             if r_scaled:
                 m_i = m_i * r_factor
-            rho_i, P_i = boson_rho_P(T, m_i, dofs, self._bsm_k)
+            _, _, rho_i, P_i = boson_moments(T, torch.zeros_like(T), m_i, dofs, self._bsm_k)
             rho_tot, P_tot = rho_tot + rho_i, P_tot + P_i
         return rho_tot, P_tot
 
@@ -208,8 +188,7 @@ class BSMEMParticle(EMParticle):
 
 
 class PhotonParticle(EquilibriumParticle):
-    """The photon in thermal contact with the electron: its temperature is read off the electron's
-    own log(T_EM/T0) parameter, so the EM bath carries one temperature dof."""
+    """The photon, reading T_EM off the electron's parameter: the bath has one temperature dof."""
 
     def __init__(self, electron, **kwargs):
         super().__init__(condition_dim=electron.condition_dim, **kwargs)

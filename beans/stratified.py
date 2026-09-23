@@ -1,15 +1,11 @@
-"""Stratified outer y-sampling for the natgrad Boltzmann solve.
-
-One jittered draw per 1/B-quantile stratum replaces B iid outer-momentum draws, keeping every
-weighted sum sum_i h(y_i)/(B q(y_i)) unbiased and removing the between-strata part of its variance.
-Each law is q(z) = M(z)*w(z)/Z in z = kin/T: a Gamma mixture M times an optional bounded acceptance
-weight w in (0, 1]. w=None inverts the closed-form mixture CDF, otherwise the CDF comes from
-anchored Gauss-Legendre panels. A random permutation assigns strata to slots and each slot inverts
-its own row's law, so heterogeneous rows stay unbiased. The inverse-CDF residual, O(tol) plus the
-weighted table's quadrature error, is the only bias.
+"""Stratified outer y-sampling for the natgrad Boltzmann solve: one jittered draw per 1/B-quantile
+stratum instead of B iid draws, unbiased with the between-strata variance removed. Each law is
+q(z) = M(z)*w(z)/Z in z = kin/T, a Gamma mixture M times an acceptance weight w in (0, 1], inverted
+in closed form when w == 1 and through an anchored Gauss-Legendre CDF table otherwise.
 """
 
 import warnings
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -125,13 +121,8 @@ class StratifiedLaw:
     rate: torch.Tensor
     temperature: torch.Tensor
     mass_T: torch.Tensor
-    weight_fn: object
+    weight_fn: Callable | None
     n_rows: int
-
-
-def _law_y_from_z(law, z):
-    T, a = pad_like(law.temperature, z), pad_like(law.mass_T, z)
-    return (T * (z * (z + 2 * a)).sqrt()).clamp(min=torch.finfo(T.dtype).eps)
 
 
 def _law_pdf(law, z):
@@ -239,16 +230,16 @@ def sample_stratified(particle, nsamples, *, tol=DEFAULT_TOL):
     u = (perm + torch.rand(B, device=dev, dtype=torch.float64)) / B
 
     if law.weight_fn is None:
-        # a pooled (R=1) law broadcasts to Ns rows
-        log_weights = law.log_weights.expand(Ns, -1).repeat_interleave(nsamples, dim=0)
-        conc = law.conc.expand(Ns, -1).repeat_interleave(nsamples, dim=0)
-        rate = law.rate.expand(Ns, -1).repeat_interleave(nsamples, dim=0)
-        z = mixture_icdf(log_weights, conc, rate, u, tol=tol)
+        # one mixture per slot; a pooled (R=1) law repeats to all B
+        params = (law.log_weights, law.conc, law.rate)
+        z = mixture_icdf(*(t.repeat_interleave(B // t.shape[0], dim=0) for t in params), u, tol=tol)
     else:
         # a pooled law solves the whole (B,) batch as one row
         R = law.log_weights.shape[0]
         u_w = u.reshape(1, B) if R == 1 else u.reshape(Ns, nsamples)
         z = _sample_weighted(law, u_w, tol=tol)
 
-    y = _law_y_from_z(law, z.reshape(Ns, nsamples))
+    z = z.reshape(Ns, nsamples)
+    T, a = pad_like(law.temperature, z), pad_like(law.mass_T, z)
+    y = (T * (z * (z + 2 * a)).sqrt()).clamp(min=torch.finfo(T.dtype).eps)
     return y.to(law.log_weights.dtype)

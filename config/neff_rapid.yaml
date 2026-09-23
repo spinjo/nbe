@@ -1,32 +1,26 @@
-# The RAPID stepping rung: the fastest N_eff march, for scans counted in dozens. Compose it on a neff
-# physics leg -- an overlay, never a primary config; the ready combination is `neff_faster`. Speed
-# first: bias and scatter are traded for wall, and only knobs that cost no wall buy accuracy. A30.
-#
-#   neff_converged   rtol 1.56e-6  Ns 4000  1315 steps  4.1 h   sigma 1.1e-6/seed
-#   neff_screening   rtol 6.25e-6  Ns  500   755 steps  0.7 h   sigma 4.2e-6/seed
-#   neff_rapid       rtol 1e-4     Ns  500   ceiling 0.5, logx -4.0..3.8: unmeasured (2026-09-15)
-#
-# Before 2026-09-15 (ceiling 0.025, Ns 250, logx_min -4.605) this rung read 343 steps, 19 min, bias
-# -18.9 +- 8.8e-6 and sigma 36e-6 per seed against neff_precision (nbe8-nbe10).
-#
-#   dlogx_max 0.5      the wall knob. The error norm reads only the neutrinos and is blind to the e+-
-#                      entropy handover into T_EM, so the ceiling leaks into N_eff (0.025 -> 0.05 read
-#                      +48e-6, nbe8 fstL), and Picard iterates per step grow with dt
-#   rtol 1e-4          the body (logx -1..2.5) is error-controlled at ~120 steps
-#   dlogx_min 0.005    the reject-and-retry floor
-#   batchsize 500      free: s/iterate is flat in Ns at this rung (0.41 s at 250, 500 and 1000, nbe10/11);
-#                      Ns 250 biased the rung by ~-30e-6 at rtol 2.5e-5
-#   logx_min -4.0      x0 = 0.018 (T ~ 28 MeV): -7 % steps, -0.6 +- 3.0e-6 (nbe9 fstW)
-#   logx_max 3.8       free: N_eff moves by < 2e-10 over logx 3.8..5.0
+# The fastest N_eff march with oscillations, ~1e-4, for scans counted in dozens. Check a lever
+# against neff_precision before trusting its response here.
+#   venv/bin/python run.py --config-name=neff_rapid
+defaults:
+ - neff_atao
+ - _self_
+
+exp_name: neff_rapid
+evaluate: false            # the march npz carries the result
+plot: false
 
 evolution:
- dlogx_max: 0.5
+ dlogx_max: 0.5            # the wall knob; the error norm is blind to the e+- handover into T_EM
  dlogx_min: 0.005
  logx_min: -4.0
  logx_max: 3.8
  error_norm:
-  rtol: 1.0e-4
   atol: 1.0e-8
 
 training:
- batchsize: 500
+ batchsize: 500            # s/iterate is flat in Ns here
+
+collision:
+ nsamples: 1000            # 250 per carrier x 4
+evaluation:
+ nsamples: 2000

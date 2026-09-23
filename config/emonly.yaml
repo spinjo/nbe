@@ -1,5 +1,4 @@
-# EM-sector-only overlay (the Run A vehicle): march the shared EM temperature T_EM alone on a dense
-# fixed grid, no neutrino. Composed by the neff_*_emonly configs after their parent.
+# Overlay: march the EM temperature T_EM alone on a dense fixed grid, no neutrino.
 model:
  processes: none
  background:
@@ -7,7 +6,10 @@ model:
   em_only: true
 
 evolution:
- logx_min: -4.6            # x0 = 1e-2 (T_phys ~ 51 MeV)
+ logx_min: -4.6            # x0 = 1e-2
  logx_max: 6.9             # x = 1e3
- dlogx: 0.05               # dense fixed grid; the 1-D solve is cheap
+ dlogx: 0.05               # the 1-D solve is cheap
  step_control: fixed
+
+em_closure:
+ enabled: false

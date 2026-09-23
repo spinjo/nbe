@@ -2,7 +2,6 @@
 
 from functools import partial
 
-import pytest
 import torch
 
 from beans.bath import Bath, CollisionTerm
@@ -17,20 +16,13 @@ MADNIS_CFG = dict(
 )
 
 
-@pytest.fixture(autouse=True)
-def _fp64():
-    # the Gauss-Newton solve's conditioning needs it; tests/conftest.py restores the caller's dtype
-    torch.set_default_dtype(torch.float64)
-
-
 class ConstAmpCollision(CollisionTerm):
     """Constant positive amplitude amp; keeps the real get_Lambda (so equilibrium -> 0)."""
 
     amp = 1.0
 
     def get_amplitude(self, p):
-        s = p[..., 0, 0]  # (Ns, N) shape carrier
-        return self.amp * torch.ones_like(s)
+        return self.amp * torch.ones_like(p[..., 0, 0])
 
 
 class PosLambdaCollision(ConstAmpCollision):
@@ -42,8 +34,7 @@ class PosLambdaCollision(ConstAmpCollision):
 
 
 class MockBath(Bath):
-    """A real Bath whose process list is hand-built from cls (a class or a list of them), all
-    sharing the same legs and all attributed to particle 0."""
+    """A real Bath whose processes are built from cls (a class or list), all on particle 0."""
 
     def __init__(
         self,
@@ -60,6 +51,5 @@ class MockBath(Bath):
         self.process_list_by_particle = {0: procs}
 
 
-# Lambda=+1 => integrand == det (a pure phase-space-volume estimator, proposal-independent in
-# expectation -- the basis of the MadNIS unbiasedness tests)
+# Lambda=+1 makes the integrand a pure phase-space volume, proposal-independent in expectation
 madnis_bath = partial(MockBath, cls=PosLambdaCollision)

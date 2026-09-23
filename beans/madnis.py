@@ -24,9 +24,8 @@ def apply_function(fn, x, cond):
 
 
 def flow_layout(term):
-    """(legs, randoms, dim): per free leg its (momentum, polar, azimuth) flow columns, the trailing
-    final-state randoms, and the flow dimension. The first free leg's azimuth is the gauge angle
-    about the pinned observed leg: drawn, never flowed, so its column is None."""
+    """(legs, randoms, dim): per free leg its (momentum, polar, azimuth) columns, then the
+    final-state randoms. The first free leg's azimuth is the gauge angle: never flowed, so None."""
     legs, col = [], 0
     for j in range(len(term.idxs_in) - 1):
         legs.append((col, col + 1, None if j == 0 else col + 2))
@@ -40,8 +39,8 @@ _scales = {}  # id(particle) -> (the prepared state the scale was fit to, the sc
 
 @torch.no_grad()
 def unit_map_scale(particle):
-    """b = 1/E[z] of the bare mixture at the particle's latest prepare, so the cube stays uniform
-    as the march cools and a fermion mismatch is variance, not bias; 1 without a mixture."""
+    """b = 1/E[z] of the bare mixture at the latest prepare, keeping the cube uniform as the march
+    cools, so a fermion mismatch is variance, not bias; 1 without a mixture."""
     if particle.generator is None:
         return torch.ones(1)
     state = particle._state
@@ -105,20 +104,17 @@ class FlowedDraw:
 
 
 class MadnisSampler:
-    """One CollisionTerm's MadNIS flow: build, sample through, score, and train online with Adam on
-    the variance loss. Built lazily, once the particles carry the control points; the Adam state is
-    not checkpointed, so a warm start restarts it from zeroed moments."""
+    """One CollisionTerm's MadNIS flow, trained online with Adam on the variance loss. Built once
+    the particles carry the control points; Adam state is not checkpointed."""
 
     def __init__(self, term, cfg, device, state=None, seed_index=0):
-        # seed_index is this term's position in its bath: the seed must be reproducible from
-        # init_seed alone, not from the process-global flow counter
+        # seed by position in the bath, not the global flow counter, so init_seed reproduces it
         self.term = term
         self.legs, self.randoms, self.dim = flow_layout(term)
         self.stash = None
         self._draw = None  # (v, log_q, cond) of the latest transform, for finish_stash
 
-        # the flow is conditioned on y1 of the observed leg (see Bath.process_list_by_particle),
-        # then on the march's control points; madspace freezes that width at build time
+        # conditioned on the observed leg's y1, then the control points; madspace freezes the width
         self.observed = term.particles[term.idxs_in[0]]
         if self.observed.condition is None:
             raise RuntimeError(f"madnis flow for {term!r} built before prepare() -- prepare first")
@@ -152,8 +148,7 @@ class MadnisSampler:
             self._reinit_seeded()
 
     def _reinit_seeded(self):
-        # seeded redraw of the madspace-unseeded hidden layers; std == 0 keeps the zero-init output
-        # layers at identity
+        # std == 0 keeps madspace's zero-init output layers, so the flow starts at identity
         with torch.no_grad():
             for t in self.flow_fwd.global_params.values():
                 std = t.std(unbiased=False) if t.numel() > 1 else t.abs().max()
@@ -187,8 +182,7 @@ class MadnisSampler:
         """(Ns, condition_dim) flow condition rows for this outer batch."""
         y1 = y1.reshape(-1, 1)
         p = self.observed
-        # map_to_unit's own z = y^2/(E+m)/T on a bounded log scale, with T read live like the map
-        # itself, so a learned-T species tracks its drift along the march
+        # map_to_unit's z on a bounded log scale, at live T like the map itself
         mass = p.mass.view(-1, 1)
         temperature = p.get_temperature().view(-1, 1)
         z = y1**2 / (p.get_energy(y1) + mass).clamp(min=p.tiny) / temperature
@@ -245,9 +239,6 @@ class MadnisSampler:
     @contextlib.contextmanager
     def i_rest_prepared(self, row):
         """Prepare each i_rest particle at row's state so it broadcasts against a flat subsample."""
-        if row is None:
-            yield
-            return
         particles = self.term.particles
         idxs = sorted(set(self.term.idxs_in[1:]))
         saved = [(i, particles[i].condition) for i in idxs]
@@ -262,9 +253,9 @@ class MadnisSampler:
                 for i, condition in saved:
                     particles[i].prepare(condition)
 
-    def score(self, v, cond, row=None):
-        """log q(v) under the current flow and particle proposals (arXiv:2212.06172), differentiable
-        in the flow parameters. For fresh v out of transform() this equals the recorded log_q."""
+    def score(self, v, cond, row):
+        """log q(v) under the current flow and proposals (arXiv:2212.06172), differentiable in the
+        flow parameters; row is each v's outer row. Equals transform()'s log_q on its own draw."""
         u_flat, det_flat = apply_function(
             self.flow_inv, v.reshape(-1, self.dim), cond.reshape(-1, self.condition_dim)
         )
@@ -283,8 +274,8 @@ class MadnisSampler:
         return min(n_outer * n_inner, max(2, n_outer * self.train_nsamples))
 
     def finish_stash(self, integrand, y1, denom):
-        """Resample the latest draw with p ~ c into uniform training rows. denom is the bath's
-        (Ns, 1) 2*E1*H, so rows carry the march estimator's own weight w(y)/(q(y)*2*E1*H)."""
+        """Resample the latest draw with p ~ c into training rows; denom is the bath's (Ns, 1)
+        2*E1*H, so c carries the march estimator's own weight."""
         v, log_q, cond = self._draw
         base_shape = log_q.shape  # (Ns, N)
         self.stash = None  # a degenerate draw (no c mass) leaves no stash to train on
@@ -311,8 +302,7 @@ class MadnisSampler:
             )
 
     def _host_step_state(self):
-        """Re-host Adam's step counter on CPU: set_default_device(cuda) allocates it on the GPU,
-        where torch does not expect it."""
+        """Adam expects its step counter on CPU; set_default_device(cuda) puts it on the GPU."""
         for st in self.optimizer.state.values():
             if isinstance(st.get("step"), torch.Tensor) and st["step"].is_cuda:
                 st["step"] = st["step"].cpu()
@@ -354,8 +344,7 @@ class MadnisSampler:
 
 
 class MadnisFlows:
-    """One Bath's MadNIS control surface over the collision.madnis mapping cfg; inert when cfg is
-    None or not enabled."""
+    """One Bath's MadNIS flows over the collision.madnis cfg; inert unless enabled."""
 
     def __init__(self, bath, cfg):
         self.bath = bath

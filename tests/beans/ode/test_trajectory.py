@@ -13,7 +13,7 @@ _particle = partial(direct_particle, n_dist=5)
 
 
 def test_trajectory_roundtrip_and_nearest():
-    """Snapshots restore the nearest logx below the request and survive a state_dict round trip."""
+    """Restore loads the snapshot nearest the request; snapshots survive a state_dict round trip."""
     torch.manual_seed(0)
     p = _particle()
     condition = torch.zeros(1, 0)
@@ -23,7 +23,7 @@ def test_trajectory_roundtrip_and_nearest():
     for x in [1.0, 2.0, 5.0, 10.0]:
         with torch.no_grad():
             p.net.generator_params.copy_(torch.full_like(p.net.generator_params, x))
-        traj.snapshot(math.log(x))  # keyed by logx
+        traj.snapshot(math.log(x))
         saved[x] = p.net.generator_params.detach().clone()
 
     with torch.no_grad():
@@ -37,7 +37,7 @@ def test_trajectory_roundtrip_and_nearest():
 
     sd = traj.state_dict()
     traj2 = ParameterTrajectory(p, [p], condition)
-    traj2.load_state_dict(sd, p.net.generator_params.device)
+    traj2.load_state_dict(sd)
     assert traj2.logxs == [math.log(x) for x in [1.0, 2.0, 5.0, 10.0]]
     torch.testing.assert_close(
         traj2._snaps[math.log(5.0)]["net.generator_params"], saved[5.0], rtol=0, atol=0

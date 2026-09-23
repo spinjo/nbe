@@ -4,18 +4,6 @@ import time
 
 import torch
 
-# Picard exit reasons, healthiest first; cfl and err are post-loop gates that overwrite the rest.
-REASONS = (
-    "fixed-iters",
-    "tol-conv",
-    "mc-floor",
-    "plateau",
-    "diverged",
-    "max-iters",
-    "cfl",
-    "err",
-)
-
 
 class Telemetry:
     """Per-march curve collector: step scalars, per-species vectors, per-Picard trajectories."""
@@ -180,21 +168,23 @@ class StepRecorder:
         self.tel = telemetry
         self.meters = tuple(meters)
         self.walls = {}
-        self.returns = {}  # the wrapped calls' latest results, by method name
+        self._madnis_diag = None  # the latest training_step result
         self._timed(bath, "get_collision_step_term", "wall_coll")
         if bath.madnis.enabled:
-            self._timed(bath.madnis, "training_step", "wall_train")
+            self._timed(bath.madnis, "training_step", "wall_train", keep=True)
         self._densities_old = None
 
-    def _timed(self, owner, name, key):
+    def _timed(self, owner, name, key, keep=False):
         call = getattr(owner, name)
         self.walls[key] = 0.0
 
         def timed(*args, **kwargs):
             t0 = time.monotonic()
             try:
-                self.returns[name] = call(*args, **kwargs)
-                return self.returns[name]
+                out = call(*args, **kwargs)
+                if keep:
+                    self._madnis_diag = out
+                return out
             finally:
                 self.walls[key] += time.monotonic() - t0
 
@@ -217,13 +207,13 @@ class StepRecorder:
         conds = [
             (a / b)
             for a, b in zip(info.get("sigma_max") or [], info.get("sigma_min") or [], strict=False)
-            if a and b and b > 0
+            if b > 0
         ]
         tel.rec_iter("cond", _fold(conds, max))
         if not stepper.bath.madnis.enabled:
             return
         # a process whose batch was skipped contributes None
-        mad = [d for d in self.returns["training_step"].values() if d is not None]
+        mad = [d for d in self._madnis_diag.values() if d is not None]
         for key in ("gnorm", "ess"):
             tel.rec_iter(f"madnis_{key}", _fold([d[key] for d in mad], _mean))
 
@@ -233,12 +223,7 @@ class StepRecorder:
         _record(tel, stepper.pins.stats())
         for meter in self.meters:
             _record(tel, meter(stepper))
-        # this step's per-species relative moment deltas (exact quadrature, no MC). Both ends are
-        # means over the control points, and on_step_begin took the first at the ATTEMPT's draw --
-        # on a conditional march the terminal iterate's rows are a DIFFERENT draw of the prior and
-        # the difference is dominated by that, not by the step. Record nothing rather than a
-        # misleading number; the row-resolved drift_E_max / drift_E_spread come from the flux
-        # coupling's own replay, which follows the rows, and stay valid.
+        # a conditional march redraws the prior rows, so the mean delta would read the draw
         if not stepper.condition_prior.dim:
             pairs = zip(self._densities_old, _mean_densities(stepper.particles), strict=True)
             for name, (old, new) in zip(("drift_n", "drift_E"), pairs, strict=True):
@@ -273,7 +258,6 @@ class StepRecorder:
             tel.rec(key, wall)
         tel.rec("fres", result["fres"])
         tel.rec("err", result["err"])
-        # no collision MC, so it is read on every exit even with the guard off
-        tel.rec("cfl", stepper.cfl_step(condition, itr) if cfl is None else cfl)
+        tel.rec("cfl", cfl)
         for key in ("iters", "flag", "reason", "converged"):
             tel.rec(key, result[key])

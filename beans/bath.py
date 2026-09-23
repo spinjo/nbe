@@ -7,11 +7,11 @@ from madspace import TPropagatorMapping
 from beans.kinematics import (
     UNIFORM_ANGLE_DENSITY,
     get_mass,
+    matmul_small,
     sample_spherical_angles,
     spherical_to_cartesian,
     trafo_to_z_axis,
 )
-from beans.linalg import matmul_small
 from beans.madnis import MadnisFlows
 from beans.particle import tilt_weight
 
@@ -41,7 +41,6 @@ class CollisionStepTerm:
 
     step_term: torch.Tensor
     std: torch.Tensor
-    c_over_h: torch.Tensor  # C/H = df/dlogx
     kappa: torch.Tensor | None = None  # -d(C/H)/df at the observed leg, >=0, a rate on f
 
 
@@ -125,15 +124,10 @@ class Bath:
         assert len(set(keys)) == len(keys), keys
         return keys
 
-    def begin_attempt(self, stepper, condition, frozen, history):
-        """Once per step attempt, every species already at the new node: frozen is the stepper's
-        (params, consts) snapshot of the previous solution, history its multistep carry."""
-
-    def before_assemble(self, stepper, condition, dlogx, history, it):
+    def before_assemble(self, stepper, condition, dlogx, frozen, history, it):
         """At each Picard iterate, after every species is prepared at `condition` and before the
-        outer draws. `condition` is the iterate's own rows, which on a conditional march are not
-        the ones begin_attempt saw -- a hook that differences against a hoisted snapshot
-        has to notice that and rebuild."""
+        outer draws. frozen is the stepper's (params, consts) snapshot of the previous solution,
+        history its multistep carry; a conditional march redraws `condition` every iterate."""
 
     @torch.no_grad()  # detached data; also keeps madspace off the autograd tape
     def _draw_species(self, ip, y1, counts, accumulate, keys, for_training):
@@ -168,24 +162,23 @@ class Bath:
         return (means, stds), per_process
 
     @torch.no_grad()
-    def get_collision_step_term(self, y1, nsamples, ip=0, accumulate=1, for_training=True):
+    def get_collision_step_term(self, y1, nsamples, ip=0, accumulate=1):
         """Per-outer-sample step term y^2*(C/H) and its MC std for particle ip, at the fixed outer
-        momentum y1, so the particles must be prepared at batch B=Ns.
-        for_training=False keeps a diagnostic draw out of the flow-trainer stash and the allocator,
-        which must only ever see the solve path."""
-        y1 = y1.reshape(-1, 1)  # (Ns, 1)
+        momentum y1, so the particles must be prepared at batch B=Ns. A solve-path draw: it feeds
+        the flow-trainer stash and the allocator."""
+        y = y1.reshape(-1)  # (Ns,)
         particle = self.particles[ip]
         counts = self._allocation_counts(ip, nsamples)
         ((c_over_h, kappa_over_h), (std, _)), per_process = self._draw_species(
-            ip, y1, counts, accumulate, ("net", "kappa"), for_training
+            ip, y.unsqueeze(-1), counts, accumulate, ("net", "kappa"), for_training=True
         )
 
         # tilt_weight on the energy directly: g_weight would rebuild it
-        E1 = particle.get_energy(y1).reshape(-1)
-        weight = tilt_weight(y1.squeeze(-1) ** 2, E1.clamp(min=self.tiny), particle.g_power)
-        if for_training and len(counts) > 1:
+        E1 = particle.get_energy(y)
+        weight = tilt_weight(y**2, E1.clamp(min=self.tiny), particle.g_power)
+        if len(counts) > 1:
             # undoing the 1/N in the standard error leaves what one more sample of each process buys
-            q = particle.outer_log_prob(y1.reshape(-1)).reshape(-1).exp()
+            q = particle.outer_log_prob(y).reshape(-1).exp()
             w = weight / q.clamp(min=self.tiny)
             self._pending_var[ip] = torch.stack(
                 [
@@ -197,7 +190,6 @@ class Bath:
         return CollisionStepTerm(
             step_term=weight * c_over_h,
             std=weight * std,
-            c_over_h=c_over_h,
             kappa=kappa_over_h.clamp(min=0.0),
         )
 
@@ -308,14 +300,12 @@ class CollisionTerm:
         p_lab.masked_fill_(~(det_out >= self.tiny).unsqueeze(-1).unsqueeze(-1), 0.0)
 
         # one determinant factor per freely-sampled incoming leg; the fixed leg i1 is not integrated
-        flow_factors = [None] * len(ys_rest) if flow is None else flow.factors
         factors = []
-        for y_k, E_k, log_prob_k, flow_k in zip(
-            ys_rest, E_rest, log_prob_rest, flow_factors, strict=True
-        ):
+        for y_k, E_k, log_prob_k in zip(ys_rest, E_rest, log_prob_rest, strict=True):
             prob_k = log_prob_k.exp() * UNIFORM_ANGLE_DENSITY
-            factor_k = y_k**2 / ((2 * math.pi) ** 3 * 2 * E_k) / prob_k.clamp(min=self.tiny)
-            factors.append(factor_k if flow_k is None else factor_k * flow_k)
+            factors.append(y_k**2 / ((2 * math.pi) ** 3 * 2 * E_k) / prob_k.clamp(min=self.tiny))
+        if flow is not None:
+            factors = [f_k * flow_k for f_k, flow_k in zip(factors, flow.factors, strict=True)]
         det = det_out * math.prod(factors)
         if flow is not None:
             det = det * flow.det

@@ -10,11 +10,7 @@ import torch
 
 from beans.quadrature import get_legendre_nodes_weights
 
-ALPHA_EM = 1 / 137.035999084  # e^2 = 4 pi alpha
-E_SQ = 4 * math.pi * ALPHA_EM
-E_CUBE = E_SQ**1.5
-E_FOUR = E_SQ**2
-E_FIVE = E_SQ**2.5
+E_SQ = 4 * math.pi * (1 / 137.035999084)  # e^2 = 4 pi alpha
 
 # the massless three- and four-loop constants of EJLS eq. 4.1, p = (pi^2 T^4/45)[c_0 + ... +
 # e^4 (c~_4 ln(mu_bar/T) + c_4) + e^5 (c~_5 ln(mu_bar/T) + c_5)], at mu_bar = m_e
@@ -35,8 +31,9 @@ def make_qed_nodes(num_2d: int):
     return z01, uz, t, tw
 
 
-def electron_1d_moments(w, zeta, zeta_w):
+def electron_1d_moments(w, nodes_1d):
     """(tau, d1, d2) of `qed_moments`, without the 2D log field."""
+    zeta, zeta_w = nodes_1d
     w1 = w.unsqueeze(-1)  # against the 1D node axis
     # splitting f = e^{-zeta} e^{-w} sigma peels one e^{-zeta} quadrature weight off each D_(n)
     e_zeta = zeta + w1  # E/T
@@ -50,28 +47,27 @@ def electron_1d_moments(w, zeta, zeta_w):
     return tau, d1, d2
 
 
-def thermal_mass2(T, mass, zeta, zeta_w):
-    """The e+- one-loop thermal mass shift dm^2 = e^2 T^2 (1/6 + tau/2), photon + e+- loop, momentum-
-    independent part (Bennett 2012.02726 type (a); FortEPiaNO dme2_nolog). Degree-2 homogeneous in
-    (T, mass); e^2 T^2/4 at mass -> 0."""
-    tau = electron_1d_moments(mass / T, zeta, zeta_w)[0]
+def thermal_mass2(T, mass, nodes_1d):
+    """The e+- one-loop thermal mass shift dm^2 = e^2 T^2 (1/6 + tau/2), photon + e+- loop,
+    momentum-independent part (Bennett 2012.02726 type (a); FortEPiaNO dme2_nolog)."""
+    tau = electron_1d_moments(mass / T, nodes_1d)[0]
     return E_SQ * T**2 * (1 / 6 + tau / 2)
 
 
-def qed_moments(w, zeta, zeta_w, z01, uz, t, tw):
+def qed_moments(w, nodes_1d, nodes_2d):
     """The five dimensionless electron moments at w = mass/T, with D_(n) = (-T d/dE)^n f_e the ml-81
     derivative hierarchy and L_e the 2D log-kernel integral: tau = 2 eta_e/T^2,
     d1 = Delta_(1)[n_e]/T^3, d2 = Delta_(2)[rho_e]/T^4, L0 = L_e/T^2, L1 = Delta_(1)[L_e]/T^3.
 
-    `zeta`/`zeta_w` is a 1D rule in zeta = (E-m)/T. There is no branch and no division by w, so this
-    is vmap+grad safe down to w -> 0, and `w` broadcasts to any batch shape."""
+    `nodes_1d` is a rule in zeta = (E-m)/T. Branch-free and never divides by w, so vmap and grad
+    stay finite down to w -> 0."""
+    z01, uz, t, tw = nodes_2d
     w1 = w.unsqueeze(-1)  # against the 1D node axis
     w2 = w1.unsqueeze(-1)  # against the 2D field
-    tau, d1, d2 = electron_1d_moments(w, zeta, zeta_w)
+    tau, d1, d2 = electron_1d_moments(w, nodes_1d)
 
-    # the 2D moments live on the halved z~ <= z triangle (hence the 2x); the substitution z~ = z t
-    # leaves the kernel's log a function of t alone, already folded into `tw`, so one (N_o x N_i)
-    # field of f evaluations serves both moments and the singular diagonal is never formed
+    # z~ = z t on the halved z~ <= z triangle (hence the 2x); the log sits in `tw`, so one field
+    # of f serves both moments and the singular diagonal is never formed
     z_max = 30.0 + 3.0 * w1  # the 3w holds the e-fold count past the mass shell at large w
     z = z01 * z_max
     e_z = (z * z + w1 * w1).sqrt()
@@ -89,16 +85,15 @@ def qed_moments(w, zeta, zeta_w, z01, uz, t, tw):
     return tau, d1, d2, L0, L1
 
 
-def qed_correction(T, mass, order: int, zeta, zeta_w, z01, uz, t, tw):
+def qed_correction(T, mass, order: int, nodes_1d, nodes_2d):
     """(rho_qed, P_qed) at temperature `T` and comoving electron mass `mass`; degree-4 homogeneous
-    in (T, mass). `order` is a plain Python int fixed at construction, never a traced tensor, so the
-    branches below are safe under vmap/grad."""
+    in (T, mass). Each order carries its pair (P, w dP/dw)/T^4, and rho = 3P - w dP/dw."""
     assert order in (0, 2, 3, 4, 5), f"unsupported qed order {order}"
     if not order:
         zero = torch.zeros_like(T * mass)
         return zero, zero
     w = mass / T
-    tau, d1, d2, L0, L1 = qed_moments(w, zeta, zeta_w, z01, uz, t, tw)
+    tau, d1, d2, L0, L1 = qed_moments(w, nodes_1d, nodes_2d)
     # w d/dw on the moment hierarchy: tau -> 2 tau - d1, d1 -> 3 d1 - d2, L0 -> 2 L0 - L1
     p2 = -(E_SQ / 12) * tau - (E_SQ / 8) * tau**2  # eqs. 265/270, without the log kernel
     dp2 = (-(E_SQ / 12) - (E_SQ / 4) * tau) * (2 * tau - d1)
@@ -107,34 +102,21 @@ def qed_correction(T, mass, order: int, zeta, zeta_w, z01, uz, t, tw):
     P = p2 + log_pref * L0
     dP = dp2 + log_pref * (4 * L0 - L1)
     if order >= 3:  # eqs. 278/279, the plasmon T m_D^3/12 pi with m_D^2 = e^2 Delta_(1)[n_e]/T
-        # sqrt'(0) is inf; clamp at the tensor's dtype -- a float64 literal rounds to 0 in float32
-        root = d1.clamp(min=torch.finfo(d1.dtype).tiny).sqrt()
-        p3 = (E_CUBE / (12 * math.pi)) * d1 * root
-        dp3 = (E_CUBE / (8 * math.pi)) * root * (3 * d1 - d2)
+        root = d1.clamp(min=torch.finfo(d1.dtype).tiny).sqrt()  # sqrt'(0) is inf
+        p3 = (E_SQ**1.5 / (12 * math.pi)) * d1 * root
+        dp3 = (E_SQ**1.5 / (8 * math.pi)) * root * (3 * d1 - d2)
         P, dP = P + p3, dP + dp3
-        if order >= 4:
-            p_hi, dp_hi = _high_order(order, p2, dp2, p3, dp3, w)
-            P, dP = P + p_hi, dP + dp_hi
+    if order >= 4:
+        # EJLS (D.43)/(D.44) at mu_bar = m_e, K(w) = tau/2, J(w) = d1/2; c_4, c_5 stay massless at
+        # all T as in EJLS, their mass dependence (fn. 5) priced as a theory line in NEFF_BUDGET.md
+        log_w = w.clamp(min=torch.finfo(w.dtype).tiny).log()
+        log4 = -E_SQ / (6 * math.pi**2)  # -e^2 ln(w) p~^(2)_/ln / (6 pi^2) + c_4 e^4 pi^2/45
+        p_hi = log4 * log_w * p2 + (math.pi**2 / 45) * C4 * E_SQ**2
+        dp_hi = log4 * (p2 + log_w * dp2)
+        if order >= 5:
+            log5 = -E_SQ / (4 * math.pi**2)  # -e^2 ln(w) p~^(3) / (4 pi^2) + c_5 e^5 pi^2/45
+            p_hi = p_hi + log5 * log_w * p3 + (math.pi**2 / 45) * C5 * E_SQ**2.5
+            dp_hi = dp_hi + log5 * (p3 + log_w * dp3)
+        P, dP = P + p_hi, dP + dp_hi
     T4 = T**4
     return (3 * P - dP) * T4, P * T4
-
-
-def _high_order(order, p2, dp2, p3, dp3, w):
-    """(P, w dP/dw)/T^4 at O(e^4) and, for order 5, O(e^5). EJLS (D.43)/(D.44) at mu_bar = m_e:
-
-        p~^(4) = -e^2 ln(w) p~^(2)_/ln / (6 pi^2) + c_4 e^4 pi^2/45 ,
-        p~^(5) = -e^2 ln(w) p~^(3)      / (4 pi^2) + c_5 e^5 pi^2/45 .
-
-    c_4, c_5 are massless values kept at all T, as EJLS do; their mass dependence is unknown (EJLS
-    fn. 5) and priced as a +-1e-5 theory line (NEFF_BUDGET.md §2.7). EJLS's K(w) = tau/2 and
-    J(w) = d1/2.
-    """
-    log_w = w.clamp(min=torch.finfo(w.dtype).tiny).log()
-    log4 = -E_SQ / (6 * math.pi**2)
-    P = log4 * log_w * p2 + (math.pi**2 / 45) * C4 * E_FOUR
-    dP = log4 * (p2 + log_w * dp2)  # the constants carry no w
-    if order >= 5:
-        log5 = -E_SQ / (4 * math.pi**2)
-        P = P + log5 * log_w * p3 + (math.pi**2 / 45) * C5 * E_FIVE
-        dP = dP + log5 * (p3 + log_w * dp3)
-    return P, dP

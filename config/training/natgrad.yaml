@@ -9,37 +9,22 @@ validate_interval: 100
 es_patience: 10
 es_min_delta: 0.0            # min relative val improvement to reset ES patience
 
-# x-march outer-draw / preconditioner knobs (read by build_stepper). The pins constrain
-# the collision-unconstrained moments by a rank-k solve on autodiff moment gradients
-# (beans/natgrad/pins.py), so the mechanism is parametrization-agnostic and the rows
-# follow the prior's own support.
-pin_number: true             # pin the IS number moment n = sum(g/q) to the target's
-pin_energy: true             # pin the INTENSIVE mean energy <E> = e/n to the target's;
-                             # with both on the pinned pair is the two raw target sums,
-                             # so there is no ratio to debias
-pin_iters: 6                 # chord-Newton residual refreshes per solve (the first reuses the shape
-                             # GN's factorization; later ones relinearize)
-pin_tol: 1e-8                # relative pin residual for early exit, decades below the target's
-                             # own O(1/B) sampling uncertainty
-pin_cfl: 1.0                 # cap on one pin move's relative Fisher-Rao length; never binds on a
-                             # healthy step, but keeps an unreachable ask's refusal all-or-nothing
-pin_rcond: 1e-6              # eigenfilter on the k x k pin GRAM, NOT
-                             # natgrad.solver.rcond: it cuts on relative energy spread,
-                             # dropping the energy row before the number one
-stratified: false            # draw the outer batch by exact stratified inverse-CDF instead of iid
-                             # (condition columns as a Latin hypercube)
-                             # -- same density, lower estimator variance; composes with any tilt.
-                             # Under g_measure=number only the ENERGY moment is reachable (q ~ g)
-g_measure: number            # the TILT: fitted/sampled measure g_p = g_0*E^p, g_0 = y^2*f/E --
-                             # eta(p=0) | number(p=1) | energy(p=2); canonical in beans/particle.py
+# x-march pins and outer draw (read by build_stepper; pins in beans/natgrad/pins.py)
+pin_number: true             # pin the number moment n = sum(g/q) to the target's
+pin_energy: true             # pin the mean energy <E> = e/n to the target's
+pin_iters: 6                 # chord-Newton refreshes per solve
+pin_tol: 1e-8                # relative pin residual for early exit
+pin_cfl: 1.0                 # cap on one pin move's relative Fisher-Rao length
+pin_rcond: 1e-6              # eigenfilter on the k x k pin Gram (not natgrad.solver.rcond)
+stratified: false            # stratified inverse-CDF outer draw (LHS on condition columns) vs iid;
+                             # under g_measure=number only the energy moment is reachable
+g_measure: number            # fitted measure g_p = g_0*E^p: eta (p=0) | number (1) | energy (2)
 
 scheduler: null              # null | CosineAnnealingLR
 
 natgrad:
  chunk_size: null            # caps the Jacobian vmap tape; raise if Ns is large
- solver:                     # for an MLP head (Np >> Ns) use training=natgrad_gram: naive's (Np,
-                             # Np) matrix does not fit and assembled's thin SVD is far slower
-  name: naive                # gram | naive | assembled | gradient
+ solver:                     # MLP head (Np >> Ns): use training=natgrad_gram
+  name: naive                # gram | naive | assembled
   rcond: 1e-12               # drop eigenvalues below rcond*max
-  diag_shift: 1e-8           # relative Tikhonov damping, just enough to tame the near-null tail;
-                             # raise to ~1e-6 for a rank-deficient MLP head
+  diag_shift: 1e-8           # relative Tikhonov damping

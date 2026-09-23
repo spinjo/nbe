@@ -4,11 +4,7 @@ import torch
 import torch.distributions as D
 import torch.nn.functional as F
 
-from .quadrature import get_nodes_weights, resolve_use_hermgauss
-
-
-def standard_gamma(conc: torch.Tensor):
-    return torch._standard_gamma(conc)
+from .quadrature import get_nodes_weights
 
 
 def gamma_log_norm(conc: torch.Tensor, rate: torch.Tensor):
@@ -27,7 +23,9 @@ def _mixture_log_prob(z, log_norm, conc, rate, z_min: float, log_tiny: float):
 
 
 def pad_like(t, ref):
-    # (R,) -> (R, 1, ..., 1) to broadcast against ref's trailing axes
+    # (R,) or (R, 1) -> (R, 1, ..., 1) to broadcast against ref's trailing axes; 0-d passes through
+    if t.ndim == 0:
+        return t
     return t.reshape(t.shape[0], *([1] * (ref.ndim - 1)))
 
 
@@ -87,9 +85,6 @@ class GammaMixture:
         self.num_quad = num_quad
         self.quadrature = quadrature
 
-    def use_hermgauss(self, mass_T):
-        return resolve_use_hermgauss(self.quadrature, mass_T=mass_T)
-
     def _channels(self, params: torch.Tensor):
         # reshape, not view, for vmap-safety
         return params.reshape(*params.shape[:-1], self.n_dist, self.CHANNELS)
@@ -119,10 +114,6 @@ class GammaMixture:
         p[..., 0] += delta
         return p.reshape(params.shape)
 
-    def _log_prob_comp(self, params: torch.Tensor, z: torch.Tensor):
-        log_weights, conc, rate = align_row_params(*self._unpack_params(params), z)
-        return log_weights + gamma_log_prob(z.clamp(min=self.z_min).unsqueeze(-1), conc, rate)
-
     def log_prob(self, params: torch.Tensor, z: torch.Tensor):
         log_weights, conc, rate = align_row_params(*self._unpack_params(params), z)
         log_norm = log_weights + gamma_log_norm(conc, rate)
@@ -132,7 +123,7 @@ class GammaMixture:
         mix = D.Categorical(logits=log_weights, validate_args=False)
         # movedim, not transpose(0, 1): the draw axis goes last for any batch rank
         idx = mix.sample((nsamples,)).movedim(0, -1)
-        z = standard_gamma(conc.gather(-1, idx)) / rate.gather(-1, idx)
+        z = torch._standard_gamma(conc.gather(-1, idx)) / rate.gather(-1, idx)
         return z.clamp(min=self.z_min)
 
     def sample(self, params: torch.Tensor, nsamples: int):
@@ -168,13 +159,6 @@ class GammaMixture:
         return _quad(bool(use_hermgauss))
 
 
-def align_mass_T(mass_T: torch.Tensor, ndim: int = 2):
-    # scalar passes through; batched (B,) or (B, 1) -> (B, 1, ..., 1) of rank ndim
-    if mass_T.ndim == 0:
-        return mass_T
-    return mass_T.reshape(mass_T.shape[0], *([1] * (ndim - 1)))
-
-
 class RelativeKineticEnergyGenerator:
     """Stateless y <-> relative-kinetic-energy transform wrapping a GammaMixture."""
 
@@ -189,7 +173,7 @@ class RelativeKineticEnergyGenerator:
     def _kin_from_y(self, y: torch.Tensor, mass_T: torch.Tensor):
         # kin_T plus the log-jacobian of the y-space density, including the y_T = y/T rescale
         y_T = y.clamp(min=self.mixture.z_min) / self.temperature
-        mass_T = align_mass_T(mass_T, y.ndim)
+        mass_T = pad_like(mass_T, y)
         energy_T = (y_T**2 + mass_T**2).sqrt()
         kin_T = y_T**2 / (energy_T + mass_T)
         return kin_T, y_T.log() - energy_T.log() - math.log(self.temperature)
@@ -201,14 +185,15 @@ class RelativeKineticEnergyGenerator:
     def general_moment(
         self, params: torch.Tensor, g_func_y: callable, mass_T: torch.Tensor, use_hermgauss
     ):
-        mass_T = align_mass_T(mass_T)
         return self.mixture.general_moment(
-            params, lambda kin_T: g_func_y(self._y_from_kin_T(kin_T, mass_T)), use_hermgauss
+            params,
+            lambda kin_T: g_func_y(self._y_from_kin_T(kin_T, pad_like(mass_T, kin_T))),
+            use_hermgauss,
         )
 
     def sample(self, params: torch.Tensor, mass_T: torch.Tensor, nsamples: int):
         kin_T = self.mixture.sample(params, nsamples)
-        return self._y_from_kin_T(kin_T, align_mass_T(mass_T, kin_T.ndim))
+        return self._y_from_kin_T(kin_T, pad_like(mass_T, kin_T))
 
     def tilt_energy(self, params: torch.Tensor, mass_T: torch.Tensor, power: int):
         """Expanded mixture tables for the E^power reweighting: with E = m_eff + T*z affine in
@@ -216,7 +201,7 @@ class RelativeKineticEnergyGenerator:
         Returns (normalized log_weights, conc, rate, log<E^power>)."""
         log_weights, conc, rate = self.mixture._unpack_params(params)
         T = self.temperature
-        m_eff = align_mass_T(mass_T).to(rate) * T
+        m_eff = pad_like(mass_T, rate).to(rate) * T
         coeffs = [math.comb(power, k) * m_eff ** (power - k) * T**k for k in range(power + 1)]
         log_rate, lgamma_c = rate.log(), torch.lgamma(conc)
         # log(a_k) = -inf for a massless m_eff -> that branch gets weight 0, correct
@@ -237,4 +222,4 @@ class RelativeKineticEnergyGenerator:
         the caller's."""
         m1 = self.mixture.power_moment(params, 1)
         m2 = self.mixture.power_moment(params, 2)
-        return self.temperature**2 * (m2 + 2 * align_mass_T(mass_T, m1.ndim) * m1)
+        return self.temperature**2 * (m2 + 2 * pad_like(mass_T, m1) * m1)

@@ -2,8 +2,9 @@
 
 import numpy as np
 
-from experiments.neff.analytic import T_EM_ASYMPTOTE
 from experiments.plots import (
+    F_LABELS,
+    P_LABELS,
     decade_guides,
     plot_common,
     plot_setpoints,
@@ -20,35 +21,15 @@ PROC_LABELS = {
 }
 
 
-def _conservation(cfg):
-    """(conserved, legend tag) for the summed neutrino n and e; "all" moves both to EM."""
-    conserved = cfg.model.processes != "all"
-    return conserved, (
-        "conserved: deviation = solver error" if conserved else "not conserved: physics + error"
-    )
-
-
-_F_LABELS = (
-    r"$f(y)$",
-    r"$|f_\mathrm{NN} - f_\mathrm{eq}(T_0)|$",
-    r"$|f_\mathrm{NN}/f_\mathrm{eq}(T_0)-1|$ (spectral distortion)",
-)
-_P_LABELS = (
-    r"$p(y)$",
-    r"$|p_\mathrm{NN} - p_\mathrm{eq}(T_0)|$",
-    r"$|p_\mathrm{NN}/p_\mathrm{eq}(T_0)-1|$",
-)
-
-
 def train_plotter(cfg, plot_path, plot_dict):
     plot_common(cfg, plot_path, plot_dict, extra_pages=_pages_closure)
     if plot_dict["endpoint_spectra"]:
         np.savez(f"{plot_path}/endpoint_spectra.npz", **plot_dict["endpoint_spectra"])
-    _plot_results(cfg, plot_path, plot_dict)
+    _plot_results(plot_path, plot_dict)
     plot_setpoints(
         plot_path,
         plot_dict["setpoints"],
-        [("distribution", "f", _F_LABELS, False), ("density", "prob", _P_LABELS, True)],
+        [("distribution", "f", F_LABELS, False), ("density", "prob", P_LABELS, True)],
         true_label=r"equilibrium ($T_0$)",
     )
 
@@ -58,14 +39,13 @@ def eval_plotter(cfg, plot_path, plot_dict):
         _plot_xdependence(cfg, plot_path, plot_dict)
 
 
-def _plot_results(cfg, plot_path, plot_dict):
+def _plot_results(plot_path, plot_dict):
     from matplotlib.backends.backend_pdf import PdfPages
 
     with PdfPages(f"{plot_path}/results.pdf") as file:
         _page_neff(file, plot_dict)
         _page_background(file, plot_dict)
         _page_spectral_evolution(file, plot_dict)
-        _page_conservation(file, cfg, plot_dict)
 
 
 def _page_neff(file, plot_dict):
@@ -98,7 +78,6 @@ def _page_background(file, plot_dict):
     x = np.exp(plot_dict["march_logx"])
     ratio = plot_dict["march_T_EM_ratio"]
     T_ref = plot_dict["march_T_ref"]
-    ref_ratio = np.asarray(T_ref) / plot_dict["T0"]
     if T_ref:
         fig, (ax1, ax2) = plt.subplots(
             2, 1, figsize=(5, 4), sharex=True, gridspec_kw={"height_ratios": [3, 1], "hspace": 0.0}
@@ -115,28 +94,18 @@ def _page_background(file, plot_dict):
         label=rf"$T_\mathrm{{EM}}/T_\mathrm{{EM,0}}$ (marched, final = {ratio[-1]:.5f})",
     )
     if T_ref:
+        ref_ratio = np.asarray(T_ref) / plot_dict["T0"]
         ax1.plot(x, ref_ratio, "k--", lw=1, label="entropy reference")
-    # extra equilibrium dofs (the BSM runs) move the asymptote off (11/4)^(1/3)
-    asym = plot_dict["T_EM_asymptote"]
-    asym_label = (
-        rf"$(11/4)^{{1/3}}$ = {asym:.5f} (asymptote)"
-        if abs(asym - T_EM_ASYMPTOTE) < 1e-6
-        else f"entropy asymptote = {asym:.5f}"
-    )
-    ax1.axhline(asym, color="C3", ls=":", lw=1, label=asym_label)
-    ax1.set_ylabel(r"$T_\mathrm{EM}/T_\mathrm{EM,0}$")
-    ax1.legend(frameon=False, fontsize=8, loc=2)
-
-    if T_ref:
-        reldev = np.abs((np.asarray(ratio) - ref_ratio) / ref_ratio)
         ax2.set_yscale("log")
-        ax2.plot(x, reldev, "-", color="C0")
+        ax2.plot(x, np.abs(np.asarray(ratio) / ref_ratio - 1), "-", color="C0")
         decade_guides(ax2)
         ax2.set_ylim(1e-7, 1e-1)
         ax2.set_ylabel(r"$|T_\mathrm{EM}/T_\mathrm{ref} - 1|$")
-        ax2.set_xlabel(r"$x$")
-    else:
-        ax1.set_xlabel(r"$x$")
+    (ax2 if T_ref else ax1).set_xlabel(r"$x$")
+    asym = plot_dict["T_EM_asymptote"]
+    ax1.axhline(asym, color="C3", ls=":", lw=1, label=f"entropy asymptote = {asym:.5f}")
+    ax1.set_ylabel(r"$T_\mathrm{EM}/T_\mathrm{EM,0}$")
+    ax1.legend(frameon=False, fontsize=8, loc=2)
     save_page(fig, file)
 
 
@@ -161,36 +130,6 @@ def _page_spectral_evolution(file, plot_dict):
     ax.plot(y, np.asarray(snaps["equilibrium"]), "k--", label="equilibrium (x0)")
     ax.set_xlabel(r"$y$")
     ax.set_ylabel(_G_LABELS[int(snaps["g_power"])])
-    ax.legend(frameon=False, fontsize=7)
-    save_page(fig, file)
-
-
-def _page_conservation(file, cfg, plot_dict):
-    import matplotlib.pyplot as plt
-
-    tel = plot_dict["telemetry"]
-    n_curve = tel.step.get("n_over_n0")  # an em_only run marches no neutrino and records neither
-    if not n_curve:
-        return
-    # held slots restored the old state, so drawing them would put sawteeth at spurious x
-    rows = [
-        (x, n, e)
-        for x, n, e, held in zip(
-            tel.clock, n_curve, tel.step["e_over_e0"], tel.step["held"], strict=True
-        )
-        if not held and n is not None and e is not None
-    ]
-    if not rows:
-        return
-    _, tag = _conservation(cfg)
-    x, n_vals, e_vals = (list(column) for column in zip(*rows, strict=True))
-    fig, ax = plt.subplots()
-    ax.set_xscale("log")
-    for vals, base in ((n_vals, r"$n/n_0$"), (e_vals, r"$e/e_0$")):
-        ax.plot(x, vals, "-o", ms=2, label=f"{base} (final = {vals[-1]:.4f}; {tag})")
-    ax.axhline(1.0, color="k", ls="--", lw=0.5)
-    ax.set_xlabel(r"$x$ (freeze-out clock)")
-    ax.set_ylabel("neutrino moment / initial value")
     ax.legend(frameon=False, fontsize=7)
     save_page(fig, file)
 
@@ -233,7 +172,9 @@ def _plot_xdependence(cfg, plot_path, plot_dict):
     ref = plot_dict["eval_T_ref_ratio"]  # empty when the coupling is on
     if ref:
         overlays["T_EM_ratio"] = (ref, dict(color="k", ls="--", lw=1), "entropy reference")
-    conserved, tag = _conservation(cfg)
+    # "all" moves neutrino number and energy into the EM sector
+    conserved = cfg.model.processes != "all"
+    tag = "conserved: deviation = solver error" if conserved else "not conserved: physics + error"
     plot_xdependence(
         plot_path,
         plot_dict["eval_x"],

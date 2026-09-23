@@ -26,15 +26,15 @@ def _scale_rows(vec, mat):
     return (vec.unsqueeze(-1) if mat.ndim > 1 else vec) * mat
 
 
-def spectrum_diagnostics(values, min_dim):
-    """The optimizer diagnostics from fetched (rank, dof, eval_max, kept eval_min) values."""
-    rank, dof, eval_max, eval_min = values
+def spectrum_diagnostics(values):
+    """The optimizer diagnostics from fetched (rank, n_truncated, dof, eval_max, kept eval_min)."""
+    rank, n_truncated, dof, eval_max, eval_min = values
     rank = int(rank)
     return {
         "sigma_max": eval_max**0.5,
         "sigma_min": eval_min**0.5 if rank else 0.0,
         "rank": rank,
-        "n_truncated": min_dim - rank,
+        "n_truncated": int(n_truncated),
         "dof": dof,
     }
 
@@ -45,8 +45,7 @@ class _Solver:
     def __init__(self, rcond=1e-12, diag_shift=0.0):
         self.rcond = rcond
         self.diag_shift = diag_shift
-        self.spectrum = self.min_dim = None
-        self.rhs = self._evals = self._inv = self._J = None
+        self.spectrum = self.rhs = self._inv = self._J = None
 
     def _weighted_J_rhs(self, J, r, weights):
         """J (Ns, Np) and rhs = -r, both sqrt(weight)-scaled when weights are given."""
@@ -55,26 +54,19 @@ class _Solver:
         sw = weights.sqrt()
         return sw[:, None] * J, -sw * r
 
-    def refilter(self, diag_shift):
-        """Re-damp the cached factorization at a new diag_shift without refactorizing."""
-        self.diag_shift = diag_shift
-        self._inv = self._filter()
-
-    def _filter(self):
-        evals = self._evals
-        inv, keep = filtered_inverse(evals, self.rcond, self.diag_shift)
+    def _filter(self, evals, diag_shift):
+        """Damp at diag_shift, or at the configured self.diag_shift when None."""
+        if diag_shift is None:
+            diag_shift = self.diag_shift
+        inv, keep = filtered_inverse(evals, self.rcond, diag_shift)
         kept = torch.where(keep, evals, torch.full_like(evals, torch.inf))
+        rank = keep.sum().to(evals.dtype)
         # left on the device for the caller's own fetch; dof = sum eval/(eval+lambda) tracks
         # diag_shift where rank, a hard cut, cannot
         self.spectrum = torch.stack(
-            [keep.sum().to(evals.dtype), (evals * inv).sum(), evals.max(), kept.min()]
+            [rank, min(self._J.shape) - rank, (evals * inv).sum(), evals.max(), kept.min()]
         ).detach()
-        self.min_dim = min(self._J.shape)
-        return inv
-
-    def diagnostics(self):
-        """This factorization's spectrum_diagnostics, at the cost of one fetch."""
-        return spectrum_diagnostics(self.spectrum.tolist(), self.min_dim)
+        self._inv = inv
 
     def vjp(self, vec):
         return self._J.T @ vec
@@ -83,13 +75,12 @@ class _Solver:
 class AssembledSVDSolver(_Solver):
     """Full thin SVD of J: the accuracy reference, resolving sigma without squaring kappa(J)."""
 
-    def factorize(self, J, r, weights=None):
+    def factorize(self, J, r, weights=None, diag_shift=None):
         J, rhs = self._weighted_J_rhs(J, r, weights)
         U, S, Vh = torch.linalg.svd(J, full_matrices=False)
         self._J, self.rhs = J, rhs
         self._U, self._S, self._V = U, S, Vh.transpose(-2, -1)
-        self._evals = S * S
-        self._inv = self._filter()
+        self._filter(S * S, diag_shift)
 
     def apply_pinv(self, rhs):
         return self._V @ _scale_rows(self._S * self._inv, self._U.transpose(-2, -1) @ rhs)
@@ -99,14 +90,14 @@ class _EighSolver(_Solver):
     """Shared tail of the normal-equation solvers: eigh of whichever side of J^T J / J J^T is small.
     Both square the effective condition number relative to AssembledSVDSolver."""
 
-    def factorize(self, J, r, weights=None):
+    def factorize(self, J, r, weights=None, diag_shift=None):
         J, rhs = self._weighted_J_rhs(J, r, weights)
         evals, self._evecs = robust_eigh(self._gram(J))
         evals = evals.clamp_min(0)
         # eigh's padded structural nullspace is zero only to its own noise; never filter on it
         evals[: evals.numel() - min(J.shape)] = 0
-        self._J, self.rhs, self._evals = J, rhs, evals
-        self._inv = self._filter()
+        self._J, self.rhs = J, rhs
+        self._filter(evals, diag_shift)
 
     def _eig_pinv(self, v):
         return self._evecs @ _scale_rows(self._inv, self._evecs.T @ v)

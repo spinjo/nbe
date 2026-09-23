@@ -20,7 +20,31 @@ _LOGY_METRICS = {
 
 
 def train_plotter(cfg, plot_path, plot_dict):
-    _plot_training(plot_path, plot_dict)
+    from matplotlib.backends.backend_pdf import PdfPages
+
+    val_step = plot_dict["val_step"]
+    with PdfPages(f"{plot_path}/training.pdf") as file:
+        plot_training_metric(
+            file=file,
+            metrics=[plot_dict["train_loss"], plot_dict["val_loss"]],
+            metric_label="Loss",
+            labels=["train", "val"],
+            xs=[None, val_step],
+            lr=plot_dict["train_lr"],
+            logy=True,
+        )
+        train, val = plot_dict["train_metrics"], plot_dict["val_metrics"]
+        for key in train:
+            for curve, label, x in ((train[key], "train", None), (val[key], "val", val_step)):
+                if curve:
+                    plot_training_metric(
+                        file=file,
+                        metrics=[curve],
+                        metric_label=key,
+                        labels=[label],
+                        xs=[x],
+                        logy=key in _LOGY_METRICS,
+                    )
     plot_setpoints(
         plot_path,
         plot_dict["setpoints"],
@@ -34,39 +58,3 @@ def train_plotter(cfg, plot_path, plot_dict):
         phi_fit=True,
         mixture=True,
     )
-
-
-def _plot_training(plot_path, plot_dict):
-    from matplotlib.backends.backend_pdf import PdfPages
-
-    with PdfPages(f"{plot_path}/training.pdf") as file:
-        plot_training_metric(
-            file=file,
-            metrics=[plot_dict["train_loss"], plot_dict["val_loss"]],
-            metric_label="Loss",
-            labels=["train", "val"],
-            xs=[None, plot_dict["val_step"]],
-            lr=plot_dict["train_lr"],
-            logy=True,
-        )
-        train_metrics, val_metrics = plot_dict["train_metrics"], plot_dict["val_metrics"]
-        for key in train_metrics:
-            curves = [
-                (curve, label, x)
-                for curve, label, x in (
-                    (train_metrics[key], "train", None),
-                    (val_metrics[key], "val", plot_dict["val_step"]),
-                )
-                if curve
-            ]
-            if not curves:
-                continue
-            metrics, labels, xs = map(list, zip(*curves, strict=True))
-            plot_training_metric(
-                file=file,
-                metrics=metrics,
-                metric_label=key,
-                labels=labels,
-                xs=xs,
-                logy=key in _LOGY_METRICS,
-            )

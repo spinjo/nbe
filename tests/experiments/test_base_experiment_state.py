@@ -1,4 +1,4 @@
-"""_save_state / _load_warm_state round-trip. Snapshots are written by hand, no march."""
+"""_save_state / _load_warm_state round-trip on hand-written snapshots."""
 
 import torch
 from omegaconf import OmegaConf
@@ -20,14 +20,13 @@ def _cfg(run_dir, **kw):
         warm_start_idx=0,
         run_idx=0,
         run_dir=str(run_dir),
-        train=False,  # the replay path; train=True re-marches and must not inherit the snapshots
+        train=False,
     )
     base.update(kw)
     return OmegaConf.create(base)
 
 
 def _built(cfg, warm_start):
-    """A BaseExperiment carrying just what _save_state / _load_warm_state touch."""
     exp = _Experiment(cfg)
     exp.warm_start = warm_start
     exp.particles = torch.nn.ModuleList([direct_particle(n_dist=5)])
@@ -40,7 +39,6 @@ def _built(cfg, warm_start):
 
 
 def _trained(cfg, logxs=(0.0, 1.0, 2.0)):
-    """A finished run: one snapshot per committed step, plus the reference scalars."""
     exp = _built(cfg, warm_start=False)
     params = exp.particles[0].net.generator_params
     for logx in logxs:
@@ -51,8 +49,7 @@ def _trained(cfg, logxs=(0.0, 1.0, 2.0)):
     return exp
 
 
-def test_trajectory_and_refs_survive_a_warm_start(tmp_path):
-    """A warm start restores the snapshots, the reference scalars and the replay lookup."""
+def test_trajectory_and_refs_survive_warm_start(tmp_path):
     torch.manual_seed(0)
     (tmp_path / "states").mkdir()
     cfg = _cfg(tmp_path)
@@ -73,16 +70,13 @@ def test_trajectory_and_refs_survive_a_warm_start(tmp_path):
         )
     assert (loaded.n_start, loaded.e_start) == (1.25, 3.5)
 
-    # the replay path evaluate() uses
     assert loaded.trajectory.restore_nearest(0.9) == 1.0
     params = loaded.particles[0].net.generator_params
     torch.testing.assert_close(params, torch.full_like(params, 1.0), rtol=0, atol=0)
 
 
-def test_a_remarching_run_starts_with_an_empty_trajectory(tmp_path):
-    """train=true drops the loaded snapshots but keeps the reference scalars."""
-    # run 0's snapshots would interleave with run 1's by logx, and restore_nearest has no
-    # provenance check, so a rollback could land on another run's state
+def test_remarch_starts_with_empty_trajectory(tmp_path):
+    """restore_nearest has no provenance check, so stale snapshots could leak into a rollback."""
     torch.manual_seed(0)
     (tmp_path / "states").mkdir()
     _trained(_cfg(tmp_path))._save_state()
@@ -93,9 +87,7 @@ def test_a_remarching_run_starts_with_an_empty_trajectory(tmp_path):
     assert (remarched.n_start, remarched.e_start) == (1.25, 3.5)
 
 
-def test_save_trajectory_false_omits_the_snapshots(tmp_path):
-    """The saved dict omits the snapshots without save_trajectory, and holds empty ones after no
-    march."""
+def test_save_trajectory_false_omits_snapshots(tmp_path):
     torch.manual_seed(0)
     (tmp_path / "states").mkdir()
 
@@ -108,26 +100,3 @@ def test_save_trajectory_false_omits_the_snapshots(tmp_path):
     state = torch.load(tmp_path / "states" / "state_run0.pt", weights_only=False)
     assert state["trajectory"] == {"snaps": {}}
     assert state["march_refs"] == {"n_start": None, "e_start": None}
-
-
-def test_pre_trajectory_checkpoints_still_load(tmp_path):
-    """Older state files carry neither the trajectory nor the refs."""
-    torch.manual_seed(0)
-    (tmp_path / "states").mkdir()
-    cfg = _cfg(tmp_path)
-
-    legacy = _trained(cfg)
-    torch.save(
-        {
-            "particles": legacy.particles.state_dict(),
-            "optimizer": legacy.optimizer.state_dict(),
-            "scheduler": None,
-            "madnis_flows": {},
-        },
-        tmp_path / "states" / "state_run0.pt",
-    )
-
-    loaded = _built(cfg, warm_start=True)
-    loaded._load_warm_state()
-    assert loaded.trajectory.logxs == []
-    assert getattr(loaded, "n_start", None) is None

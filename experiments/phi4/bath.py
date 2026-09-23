@@ -60,33 +60,24 @@ def _bind_partner_self_energy(particle, coupling):
 
 
 class SingleParticle(Bath):
-    def __init__(
-        self,
-        coupling,
-        *args,
-        include_NLO=False,
-        cfg_NLO=None,
-        **kwargs,
-    ):
+    def __init__(self, coupling, *args, include_NLO=False, nlo_mc_samples=32, **kwargs):
         super().__init__(*args, **kwargs)
         assert len(self.particles) == 1
         self.self_energy_from_partner = False  # the pretrain sets it, read live by mass_shift
-
+        p0 = self.particles[0]
         if include_NLO:
-            p0 = self.particles[0]
-            p0.mass_shift = lambda: coupling * _lagged_self_energy_eta(
-                p0, p0.condition, self.self_energy_from_partner
+            p0.mass_shift = lambda: (
+                coupling * _lagged_self_energy_eta(p0, p0.condition, self.self_energy_from_partner)
             )
             _bind_partner_self_energy(p0, coupling)
 
         self.process_list = [
             Phi4CollisionTerm(
+                coupling,
                 idxs_in=(0, 0),
                 idxs_out=(0, 0),
                 particles=self.particles,
-                couplings={(0, 0): coupling},
-                include_NLO=include_NLO,
-                cfg_NLO=cfg_NLO,
+                nlo_mc_samples=nlo_mc_samples if include_NLO else None,
             )
         ]
         self.process_list_by_particle = {0: list(self.process_list)}
@@ -94,101 +85,51 @@ class SingleParticle(Bath):
 
 class NParticles(Bath):
     def __init__(
-        self,
-        coupling_mean,
-        coupling_std_rel,
-        coupling_seed,
-        *args,
-        include_NLO=False,
-        cfg_NLO=None,
-        processes="all",
-        **kwargs,
+        self, coupling_mean, coupling_std_rel, coupling_seed, *args, processes="all", **kwargs
     ):
         super().__init__(*args, **kwargs)
-        assert processes in ["self", "elastic", "all"], f"processes={processes} not supported"
-        self.self_energy_from_partner = False  # the pretrain sets it, read live by mass_shift
+        assert processes in ["elastic", "all"], f"processes={processes} not supported"
+        n = len(self.particles)
 
-        self.couplings = {}
+        couplings = {}
         rng = random.Random(coupling_seed)
-        for i in range(len(self.particles)):
-            for j in range(i, len(self.particles)):
+        for i in range(n):
+            for j in range(i, n):
                 coupling = max(0, rng.gauss(coupling_mean, coupling_std_rel * coupling_mean))
-                self.couplings[(i, j)] = coupling
-                self.couplings[(j, i)] = coupling
+                couplings[(i, j)] = couplings[(j, i)] = coupling
 
-        if include_NLO:
-            # Pi_i = sum_j coupling_ij * eta_j (in-medium tadpole, summed over the bath)
-            for ip in range(len(self.particles)):
-
-                def self_energy(ip=ip):
-                    condition = self.particles[ip].condition
-                    return sum(
-                        self.couplings[(ip, j)]
-                        * _lagged_self_energy_eta(pj, condition, self.self_energy_from_partner)
-                        for j, pj in enumerate(self.particles)
-                    )
-
-                self.particles[ip].mass_shift = self_energy
-                # only the self term: an O(coupling) approximation that avoids a coupled solve
-                _bind_partner_self_energy(self.particles[ip], self.couplings[(ip, ip)])
-
-        # "self": (i,i)<->(i,i); "elastic": all (i,j)<->(i,j); "all": elastic + (i,i)<->(j,j)
+        # "elastic": all (i,j)<->(i,j); "all": elastic + (i,i)<->(j,j)
         self.process_list = []
-        self.process_list_by_particle = {i: [] for i in range(len(self.particles))}
-        proc_kwargs = {
-            "particles": self.particles,
-            "couplings": self.couplings,
-            "include_NLO": include_NLO,
-            "cfg_NLO": cfg_NLO,
-        }
-        for i in range(len(self.particles)):
-            for j in range(len(self.particles)):
-                if processes == "self" and i != j:
-                    continue
-                proc = Phi4CollisionTerm(idxs_in=(i, j), idxs_out=(i, j), **proc_kwargs)
-                self.process_list.append(proc)
-                self.process_list_by_particle[i].append(proc)
+        self.process_list_by_particle = {i: [] for i in range(n)}
+        for i in range(n):
+            for j in range(n):
+                idxs = [((i, j), (i, j))]
                 if processes == "all" and i != j:
-                    proc = Phi4CollisionTerm(idxs_in=(i, i), idxs_out=(j, j), **proc_kwargs)
+                    idxs.append(((i, i), (j, j)))
+                for idxs_in, idxs_out in idxs:
+                    proc = Phi4CollisionTerm(
+                        couplings[(i, j)],
+                        idxs_in=idxs_in,
+                        idxs_out=idxs_out,
+                        particles=self.particles,
+                    )
                     self.process_list.append(proc)
                     self.process_list_by_particle[i].append(proc)
         LOGGER.info(f"Initialized {len(self.process_list)} processes: {self.process_list}")
 
 
 class Phi4CollisionTerm(CollisionTerm):
-    def __init__(self, couplings, include_NLO, cfg_NLO, *args, **kwargs):
+    def __init__(self, coupling, *args, nlo_mc_samples=None, **kwargs):
         super().__init__(*args, **kwargs)
-        self.couplings = couplings
-        self.include_NLO = include_NLO
-        self.cfg_NLO = cfg_NLO
-
-        i1, i2 = self.idxs_in
-        i3, i4 = self.idxs_out
-        if i1 == i2 == i3 == i4:
-            self.process_type, self.idxa, self.idxb = "self", i1, i2
-        elif i1 == i2 and i3 == i4:
-            self.process_type, self.idxa, self.idxb = "annihilation", i1, i3
-        elif (i1 == i3 and i2 == i4) or (i1 == i4 and i2 == i3):
-            self.process_type, self.idxa, self.idxb = "scattering", i1, i2
-        else:
-            raise ValueError(
-                f"Invalid process with idxs_in={self.idxs_in}, idxs_out={self.idxs_out}"
-            )
-        # 1/S! for identical final-state particles, applied to the full amplitude; the /2's inside
-        # get_amp_NLO are the separate loop symmetry factor for identical internal lines
-        self.symmetry_factor = 2 if i3 == i4 else 1
+        self.coupling = coupling
+        self.nlo_mc_samples = nlo_mc_samples  # None = LO; the NLO amplitude is single-species
+        # 1/S! for identical final-state particles; the loop symmetry factor sits in get_amp_NLO
+        self.symmetry_factor = 2 if self.idxs_out[0] == self.idxs_out[1] else 1
 
     def get_amplitude(self, p):
-        amp = self.couplings[(self.idxa, self.idxb)] ** 2
-        if self.include_NLO:
-            amp = amp + get_amp_NLO(
-                p,
-                self.process_type,
-                self.couplings,
-                self.particles,
-                self.idxa,
-                self.idxb,
-                self.particles[self.idxs_in[0]].temperature ** 2,
-                cfg_NLO=self.cfg_NLO,
-            )
+        amp = self.coupling**2
+        if self.nlo_mc_samples is not None:
+            particle = self.particles[0]
+            mu2 = particle.temperature**2
+            amp = amp + get_amp_NLO(p, particle, self.coupling, mu2, self.nlo_mc_samples)
         return amp / self.symmetry_factor

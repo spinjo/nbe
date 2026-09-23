@@ -36,12 +36,7 @@ def save_march_npz(experiment):
         return
     m, ev = cfg.model, cfg.evolution
     meta = dict(
-        run_meta(
-            cfg,
-            f"beans experiments/neff, config {cfg.exp_name}",
-            device=experiment.device,
-            wall_s=experiment.march_wall_s,
-        ),
+        run_meta(cfg, device=experiment.device, wall_s=experiment.march_wall_s),
         exp_type=cfg.exp_type,
         species=list(experiment.SPECIES_LABELS[: len(experiment.particles)]),
         coupling=experiment.bath.em_coupling,
@@ -70,7 +65,7 @@ def save_march_npz(experiment):
         neff=experiment.march_neff or None,
         rho_nu=experiment.march_e_species or None,
         rho_nu0=experiment.e_start_species,
-        dofs=[float(nu.dofs) for nu in experiment.particles],
+        dofs=[nu.dofs for nu in experiment.particles],
     )
     # extra curves live on the control-point axis, not the committed-step one
     arrays.update({n: np.asarray(c, dtype=float) for n, c in experiment.npz_arrays_extra().items()})

@@ -1,5 +1,5 @@
 defaults:
- - abstractparticle
+ - abstract
  - _self_
 
 _target_: beans.particle.LearnedParticle
@@ -9,12 +9,12 @@ pauli_oversample: 2
 
 generator_kwargs:
  n_dist: 50
- num_quad: 16           # quadrature nodes (Ns*n_dist^2*num_quad is the batchsize memory wall)
+ num_quad: 16           # quadrature nodes (Ns*n_dist^2*num_quad is the memory wall)
  quadrature: adaptive   # laggauss | hermgauss | adaptive
  conc_mean: 2
  conc_std: 5
  rate_mean: 1
  rate_std: 1
- rate_floor: 0          # the four clamps: 0 = off, semantics in beans/generator.py
+ rate_floor: 0          # clamps: 0 = off, see beans/generator.py
  rate_ceil: 1000
  conc_ceil: 50

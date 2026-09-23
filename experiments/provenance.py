@@ -31,53 +31,48 @@ def git_sha():
 
 
 def source_files():
-    """(tree-prefixed archive name, path) for every file that defines what ran, sorted."""
-    out = []
-    for tree in SOURCE_TREES:
-        for root, dirs, files in os.walk(REPO / tree):
-            dirs[:] = [d for d in dirs if d != "__pycache__"]
-            for name in files:
-                path = Path(root) / name
-                out.append((str(path.relative_to(REPO)), path))
-    return sorted(out)
+    """Repo-relative names of every file that defines what ran, sorted."""
+    return sorted(
+        str(path.relative_to(REPO))
+        for tree in SOURCE_TREES
+        for path in (REPO / tree).rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts
+    )
 
 
 @functools.cache
 def source_hash():
     """Short content hash over source_files, the provenance key git_sha cannot be."""
     h = hashlib.sha256()
-    for name, path in source_files():
+    for name in source_files():
         h.update(name.encode())
-        h.update(path.read_bytes())
+        h.update((REPO / name).read_bytes())
     return h.hexdigest()[:10]
 
 
 def write_source_zip(run_dir):
     """Archive source_files into run_dir/source.zip, the same file list source_hash covers."""
     with zipfile.ZipFile(Path(run_dir) / "source.zip", "w", zipfile.ZIP_DEFLATED) as zipf:
-        for name, path in source_files():
-            zipf.write(path, name)
+        for name in source_files():
+            zipf.write(REPO / name, name)
 
 
 @functools.cache
-def env_stamp():
-    """The madspace build, plus node cores (which size its thread pool) and our cpus."""
+def madspace_hash():
+    """Source hash of the installed madspace build, "none" without one."""
     try:
         from madspace._source_hash import SOURCE_HASH
-
-        madspace = SOURCE_HASH[:10]
     except ImportError:
-        madspace = "none"
-    return dict(madspace=madspace, cores=os.cpu_count(), cpus=len(os.sched_getaffinity(0)))
+        return "none"
+    return SOURCE_HASH[:10]
 
 
-def run_meta(cfg, source, *, device, wall_s):
+def run_meta(cfg, *, device, wall_s):
     """Which tree, which run, which arithmetic; the physics keys are the caller's."""
     return dict(
-        source=source,
         beans_git_sha=git_sha(),
         beans_source_hash=source_hash(),
-        **env_stamp(),
+        madspace=madspace_hash(),
         host=socket.gethostname(),
         exp_name=cfg.exp_name,
         run_name=Path(cfg.run_dir).name,

@@ -6,15 +6,15 @@ from beans.particle import DegenerateProposalError
 from experiments.logger import LOGGER
 
 
-def _retry_action(last, *, retry_pi, at_floor, shrink_used, resample_used, max_retries):
-    """How to retry a failed attempt: "shrink" (pi only), "resample" (same dlogx, fresh draw), or
-    None to stop. Both draw on max_retries, except that a stall gets at most one resample."""
+def _retry_action(last, *, can_shrink, shrink_used, resample_used, max_retries):
+    """How to retry a failed attempt: "shrink" (pi above the floor), "resample" (same dlogx, fresh
+    draw), or None to stop. Both draw on max_retries, but a stall gets at most one resample."""
     if last["converged"]:
         return None
-    if last["reason"] == "err" and at_floor:
+    if last["reason"] == "err" and not can_shrink:
         # curvature-dominated: shrinking is impossible and a resample only redraws MC noise
         return None
-    action = "resample" if (not retry_pi or at_floor) else "shrink"
+    action = "shrink" if can_shrink else "resample"
     if action == "resample" and last["flag"] == "stall":
         return "resample" if resample_used < 1 else None
     return action if shrink_used + resample_used < max_retries else None
@@ -24,8 +24,7 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, telemetry
     """Yield (logx_new, dlogx, result) per committed or held slot. A held slot does not advance logx
     and is retried in place; the march stops after ev.max_holds consecutive holds."""
     retry_pi = ev.step_control == "pi"
-    old_solution = old_solution2 = None
-    dlogx_prev = dlogx_prev2 = None
+    old_solutions, dlogx_prevs = [None, None], [None, None]
     logx, last = logx0, None
     consecutive_holds = 0
     # relative: an absolute epsilon is below the float64 spacing at best's largest t_max
@@ -40,8 +39,8 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, telemetry
                 last = stepper.run_step(
                     logx,
                     logx_new,
-                    old_solutions=[old_solution, old_solution2],
-                    dlogx_prevs=[dlogx_prev, dlogx_prev2],
+                    old_solutions=old_solutions,
+                    dlogx_prevs=dlogx_prevs,
                 )
             except DegenerateProposalError as e:
                 # run_step may have left its slot open; reopen it so no spurious clock point commits
@@ -51,8 +50,7 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, telemetry
                 return
             action = _retry_action(
                 last,
-                retry_pi=retry_pi,
-                at_floor=retry_pi and dlogx <= controller.dlogx_floor * (1 + 1e-9),
+                can_shrink=retry_pi and dlogx > controller.dlogx_floor * (1 + 1e-9),
                 shrink_used=shrink_used,
                 resample_used=resample_used,
                 max_retries=ev.max_retries,
@@ -82,9 +80,8 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, telemetry
             trajectory.snapshot(logx_new)
             # the next step's inner-MC split follows this committed sigma
             stepper.bath.commit_allocation()
-            if last["solution_carry"] is not None:
-                old_solution, old_solution2 = last["solution_carry"], old_solution
-            dlogx_prev, dlogx_prev2 = dt, dlogx_prev
+            old_solutions = [last["solution_carry"], old_solutions[0]]
+            dlogx_prevs = [dt, dlogx_prevs[0]]
             logx = logx_new
             consecutive_holds = 0
 

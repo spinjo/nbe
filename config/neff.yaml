@@ -1,57 +1,25 @@
-# N_eff base: the neff physics plus its march overrides. Shared stepper / Picard / collision /
-# pretrain defaults live in march.yaml. Running this bare is a debug march (a -2.0..0.0 window);
-# the family builds on it:
-#
-# PHYSICS LEGS -- what is being marched. Each one is a `defaults:` step on the one below it:
-#   neff_emonly             EM bath alone, no neutrinos          validates the energy-balance solve
-#   neff_nomix              + coupling on, no flavour mixing     the SM physics baseline
-#   neff_atao               + ATAO-(V,0) mixing                  (atao - nomix) = the mixing imprint
-#   bsm                     an OVERLAY, not a leg: the scenario-iia phi/A' EM equation of state.
-#                           neff_bsm = neff_fast + bsm (one point, LEG x RUNG already composed);
-#                           neff_bsm_cond = neff_bsm + the (m_phi, r) conditioning (the plane);
-#                           neff_bsm_emonly = neff_emonly + bsm + emonly (the EM sector alone).
-#                           This branch does NOT follow the leg-then-rung rule below: a BSM arm is
-#                           read against its own SM twin, so the pair must share a rung by
-#                           construction.
-#   neff_nomix_fd, neff_atao_fd   the same two legs on the FD (T, mu) ansatz, as a cross-check
-#
-# STEPPING RUNGS -- overlays, never a primary config. They hold ONLY knobs that cost wall:
-#   (none)                  the legs' own loose stepping: a DEBUG rung, not a cheap one (see below)
-#   neff_screening          rtol 6.25e-6, ceiling 0.025, batchsize 500   ~0.7 h A30, sigma  4.2e-6
-#   neff_converged          rtol 1.56e-6, ceiling 0.025, batchsize 4000  ~4.1 h A30, sigma  1.1e-6
-#
-# LEG x RUNG -- the runnable combinations, each a two-line `defaults:` file:
-#   neff_fast       = neff_atao  + neff_screening      the quick look WITH mixing
-#   neff_precision  = neff_atao  + neff_converged      THE QUOTED NUMBER
-#   neff_precision_nomix = neff_nomix + neff_converged its no-mixing partner
-#
-# A LEG'S OWN STEPPING IS THE DEBUG RUNG, NOT A CHEAP ONE. neff_nomix's rtol 1e-4 / dlogx_max 0.05
-# takes BIGGER steps, and the Picard cost per step climbs steeply with dt (5 -> 25 iterates across
-# the head), so bare neff_atao measured 222 steps at 68 s/step where neff_screening's rung runs 600
-# steps at 17 s/step -- looser stepping is both less accurate AND slower per unit march. Compose a
-# rung for any number you intend to read (HSCAN_PRECISION.md "Runtime: where the 5.5 h goes")
-#
-# THIS FILE holds every setting that does not cost wall, so the whole family shares it.
-# neff_converged holds only the knobs that do (dlogx_max, dlogx_min, rtol, atol, batchsize).
+# N_eff base: the no-mixing SM physics leg; every neff config composes it.
+# Its own loose stepping is a debug rung, slower per unit march and less accurate than a tuned one.
+#   venv/bin/python run.py --config-name=neff
 defaults:
- - learnedparticle@particle0        # nu_e template
- - learnedparticle@particle1        # nu_x template
- - equiparticle@electron_particle   # the electron equilibrium node (instantiated, not trained)
+ - particle@particle0: learned        # nu_e
+ - particle@particle1: learned        # nu_x
+ - particle@electron_particle: equilibrium   # instantiated, not trained
  - march
  - default
  - _self_
 
 exp_type: neff
-exp_name: neff_debug
+exp_name: neff
 
 model:
- neutrino:                  # nu_e: CC+NC coupling (bath idx 1). dofs=2 (nu_e + nu-bar_e)
+ neutrino:                  # nu_e: CC+NC (bath idx 1); dofs = nu_e + nu-bar_e
   is_boson: false
   mass: 0.0
   mass0: ${model.me}
   dofs: 2                   # f is per-dof; dofs only enters density conversions
   temperature: 1.0
- neutrino_x:                # nu_x = nu_mu + nu_tau: NC-only (bath idx 2). dofs=4
+ neutrino_x:                # nu_x = nu_mu + nu_tau: NC only (bath idx 2)
   is_boson: false
   mass: 0.0
   mass0: ${model.me}
@@ -63,62 +31,38 @@ model:
   mass0: ${model.me}
   dofs: 4
   temperature: 1.0
- photon:                    # massless boson; shares the electron's temperature DOF (T_EM)
+ photon:                    # shares the electron's temperature DOF (T_EM)
   is_boson: true
   mass: 0.0
   mass0: ${model.me}
   dofs: 2
   temperature: 1.0
  background:                # EM sector energy-balance solve
-  coupling: false           # include the nu->EM energy flux Q in the T_EM source; on from
-                            # neff_nomix up
+  coupling: true            # subtract flux_E*rho_nu (current iterate) in the T_EM solve
   em_only: false            # march T_EM alone (electron + photon), no neutrino
-  qed_order: 5              # finite-T QED EoS: 0=off, 2=O(e^2) incl. the log term, 3=+O(e^3),
-                            # 4=+O(e^4), 5=+O(e^5) (EJLS 2511.04747 App. D 6). neff_bsm and
-                            # neff_bennett2020 pin their own order. c_4/c_5 are kept at all T,
-                            # as EJLS do (+-1e-5 theory line, NEFF_BUDGET §2.7)
-  qed_num_quad_2d: 32       # nodes per axis for the 2D log-kernel L_e integrals -- the cost driver,
-                            # an N x N field per (T, m) eval
-  thermal_mass: true        # B21 type (a): the nu-e rates and the matter term see the e+- at
-                            # m_kin^2 = m_e^2 + e^2 T^2 (1/6 + tau/2) (FortEPiaNO dme2_nolog),
-                            # the EoS stays at m_e. ON in the whole family since 2026-09-14,
-                            # EST -5e-5..-8e-5 on N_eff, not yet measured (NEFF_THERMAL_MASS.md).
-                            # false only for the NLO configs (NEFF_NLO.md). Inert with
-                            # processes: self
- me: 0.51099895             # electron mass (also mass0, the x-clock reference scale)
- GF: 1.1663787e-11          # Fermi constant
- mP: 1.22089e22             # Planck mass
-                            # (the six nu-e Wilson coefficients are NOT a key: they are hardcoded
-                            # to Bennett 2012.02726 Table 1 in mixing.G_L/G_R, shared by both legs)
- processes: self
- neutrino_fd: false         # march the neutrinos as trainable Fermi-Diracs (the literature's
-                            # momentum-averaged ansatz) instead of LearnedParticle. Declared here so
-                            # every neff-family config can set it from the CLI
- neutrino_fd_mu: true       # give the FD arm a chemical potential as well as a
-                            # temperature -- the RICHER ansatz, matching n and condition
-                            # separately. Ignored unless neutrino_fd
+  qed_order: 5              # finite-T QED EoS order in e, 0 = off (EJLS 2511.04747 App. D 6)
+  qed_num_quad_2d: 32       # nodes per axis of the 2D L_e integrals; the cost driver
+  thermal_mass: true        # B21 type (a): rates and matter term see m_e^2 + e^2 T^2 (1/6 + tau/2);
+                            # the EoS stays at m_e
+ me: 0.51099895             # electron mass; also mass0, the x-clock scale
+ GF: 1.1663787e-11          # MeV^-2
+ mP: 1.22089e22             # MeV
+ processes: all
+ neutrino_fd: false         # trainable Fermi-Dirac neutrinos (the literature ansatz); run it with
+                            # training.pin_tol=1.0e-8
 
 electron_particle:
- num_quad: 64               # EM source-moment quadrature (separate from the collision MC).
-                            # Noise-free fit, so nodes are nearly free
- n_dist: 1000               # the photon's Bose k-series order, not the electron's: inert for a
-                            # fermion, but the photon inherits the key and neff_from_densities
-                            # divides by its truncated rho_gamma. Readout-only, the march is
-                            # unchanged. Not set on the shared equiparticle, whose phi4 bosons are
-                            # sampled and expand k_vec to (Ns, n_dist) in the hot path
- solver_diag_shift: 1e-12   # this particle's natgrad damping, overriding
-                            # training.natgrad.solver.diag_shift: its fit is noise-free, so the
-                            # shift tuned for the noisy neutrino MLPs would only blur it
+ num_quad: 64               # EM source-moment quadrature; noise-free fit, so nodes are nearly free
+ n_dist: 1000               # the photon's Bose k-series order: the N_eff readout divides by its
+                            # truncated rho_gamma. Inert for the electron
+ solver_diag_shift: 1e-12   # noise-free fit: the noisy-MLP damping would only blur it
 
-# the neutrino moment quadrature; the 16/24/32/48 ladder alternates rather than converging, so its
-# spread is the method systematic. Set here, not in neff_converged, so all three eigenstates move
-# together -- an overlay only knows particle0/1 and would leave neff_atao's particle2 behind.
+# neutrino moment quadrature; set here so all eigenstates move together (neff_atao adds particle2)
 particle0: {generator_kwargs: {num_quad: 32}}
 particle1: {generator_kwargs: {num_quad: 32}}
 
 training:
- pin_tol: 1.0e-10          # relative pin residual for early exit (the FD configs keep 1e-8); the solve is capped at
-                           # training.pin_iters either way, so tightening it is nearly free
+ pin_tol: 1.0e-10          # the solve is capped at pin_iters, so tightening is nearly free
 
 bath:
  _target_: experiments.neff.bath.NeffNoMixing
@@ -127,49 +71,39 @@ bath:
  mP: ${model.mP}
  mass0: ${model.me}
  processes: ${model.processes}
- em_coupling: ${model.background.coupling}   # include Q = sum_j drho_nu/dlogx in the T_EM source
+ em_coupling: ${model.background.coupling}   # Q = sum_j drho_nu/dlogx in the T_EM source
 
 evolution:
- logx_min: -2.0            # march start
- logx_max: 0.0             # march end
- dlogx: 0.2                # initial step only, clamped into [dlogx_min, dlogx_max], so it is
-                           # inert wherever dlogx_max is tighter. neff_bsm lowers it because the
-                           # first step commits with no error estimate
- dlogx_max: 0.05           # the error norm reads only the neutrinos and is blind to the late e+-
-                           # entropy handover into T_EM, so a looser ceiling leaks it into N_eff
+ logx_min: -4.605          # x0 = 1e-2 (T ~ 51 MeV), before the |C/H| = 1 crossing
+ logx_max: 5.0             # x ~ 148; T_EM/T0 asymptotic by logx ~ 4.4
+ dlogx: 0.2                # initial step, clamped into [dlogx_min, dlogx_max]
+ dlogx_max: 0.05           # the error norm is blind to the e+- handover into T_EM, so a looser
+                           # ceiling leaks it into N_eff
  max_holds: 25
+ error_norm:
+  rtol: 1e-4
  pi:
-  err_floor: 1e-3          # floor the control signal: kills frozen-tail dt whiplash on MC noise
+  err_floor: 1e-3          # kills frozen-tail dt whiplash on MC noise
 
 collision:
- nsamples: 3000            # 1000 per carrier x 3 (processes=self: self, cross, fcann). The value
-                           # is a per-species total that Bath._allocation_counts splits, so it
-                           # scales with the carrier count: a leg with five carriers sets 5000 to
-                           # buy the same 1000 each. Keep that invariant -- matched per-carrier
-                           # budgets are what makes the MC-noise bias cancel in a difference of two
-                           # legs. The split follows N_i ~ sigma_i, so the total need not divide
-                           # evenly
+ nsamples: 5000            # 1000 per carrier x 5. A per-species total split over carriers: keep the
+                           # per-carrier budget matched across legs so the MC-noise bias cancels in
+                           # a difference
 
 em_closure:
- enabled: false            # debug: accumulate the W/Q energy-balance closure integrals
+ enabled: true             # accumulate the W/Q energy-balance closure integrals
 
 particles:
  _target_: torch.nn.ModuleList
  modules:
-  - ${particle0}           # nu_e (trained/marched species, CC+NC)
-  - ${particle1}           # nu_x (trained/marched species, NC only)
+  - ${particle0}           # nu_e
+  - ${particle1}           # nu_x
 
 evaluation:
  grid_size: 1000
- nsamples: 6000           # likewise 2000 per carrier x 3
- num_masses: 1            # control points of a conditional march (neff_bsm_cond, or neff_bsm with
-                          # log_mass_width > 0): the m_phi grid the endpoints are reported on
-                          # and the pretrain gate takes its worst point over. Keep it odd so
-                          # the grids contain the reference mass
- num_r: 1                 # r-axis eval points of a 2-D conditional march (neff_bsm_cond, r_bounds):
-                          # the grid is the num_masses x num_r product, r INCLUDING the bounds
- gate_points: null        # per-axis control points the pretrain gate walks (it loops in Python, so
-                          # it cannot follow a 1000-point scan grid); null -> the eval grid
- march_npz_dir: null      # dir (relative to base_dir) for the paper npz export of the march curves
-                          # (x, T_EM/T0, N_eff, per-species rho_nu); null = skip
- march_npz_name: neff_evolution  # npz basename stem, no extension
+ nsamples: 10000           # 2000 per carrier x 5
+ num_masses: 1             # m_phi grid of a conditional march; odd to contain the reference mass
+ num_r: 1                  # r grid of a 2-D conditional march, bounds included
+ gate_points: null         # per-axis points the pretrain gate walks (Python loop); null = eval grid
+ march_npz_dir: null       # dir (relative to base_dir) for the paper npz of the march; null = skip
+ march_npz_name: neff_evolution

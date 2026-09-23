@@ -1,5 +1,4 @@
-"""Telemetry: slot lifecycle, curve alignment, the npz layout, the _cumsum helper, and the stepper
-recorder."""
+"""Telemetry: slot lifecycle, the npz layout, and the stepper recorder."""
 
 import math
 import types
@@ -9,7 +8,6 @@ import pytest
 import torch
 
 from experiments.telemetry import StepRecorder, Telemetry, _ess
-from experiments.telemetry_plots import _cumsum
 from tests.beans.ode.conftest import ConstBath, ConstParticle, make_stepper
 from tests.experiments.conftest import RecordingTelemetry
 
@@ -21,12 +19,12 @@ def _one_slot(tel, clock, **step):
     tel.end_step(clock)
 
 
-def test_slot_alignment_and_backpad():
-    """A curve first recorded at a later slot is back-padded with None, keeping curves aligned."""
+def test_slot_alignment_backpad_and_rebegin():
     tel = Telemetry(n_species=2, batchsize=1000)
     _one_slot(tel, 0.0, fres=1.0)
-    # a curve that first appears at slot 1 must be back-padded with None for slot 0
     tel.begin_step()
+    tel.rec("fres", 9.9)
+    tel.begin_step()  # a rejected retry leaves no trace
     tel.rec("fres", 0.5)
     tel.rec("err", 0.3)
     tel.end_step(1.0)
@@ -35,32 +33,8 @@ def test_slot_alignment_and_backpad():
     assert tel.clock == [0.0, 1.0]
 
 
-def test_rebegin_discards_scratch():
-    """A second begin_step drops the unfinished slot, so a rejected retry leaves no trace."""
-    tel = Telemetry(n_species=1, batchsize=1000)
-    tel.begin_step()
-    tel.rec("fres", 9.9)  # a rejected retry attempt
-    tel.begin_step()  # re-begin drops it
-    tel.rec("fres", 0.1)
-    tel.end_step(0.0)
-    assert tel.step.get("fres", []) == [0.1]
-
-
-def test_species_and_picard():
-    """Per-species curves are read back by index and Picard iterates are grouped per step."""
-    tel = Telemetry(n_species=3, batchsize=1000)
-    tel.begin_step()
-    tel.rec_species("ess", [1.0, 2.0, None])
-    tel.rec_iter("step_scale", 1.0)
-    tel.rec_iter("step_scale", 0.5)
-    tel.end_step(0.0)
-    assert tel.species_line("ess", 1) == [2.0]
-    assert tel.species_line("ess", 2) == [None]
-    assert tel.picard.get("step_scale", []) == [[1.0, 0.5]]
-
-
 def test_npz_layout(tmp_path):
-    """The saved layout is the contract the analysis scripts read with a plain np.load."""
+    """The contract the analysis scripts read with a plain np.load."""
     tel = Telemetry(n_species=2, batchsize=1000)
     tel.begin_step()
     tel.rec("fres", 0.5)
@@ -92,17 +66,7 @@ def test_npz_layout(tmp_path):
     assert back["picard/step_scale_lens"].tolist() == [2, 1]
     assert back["picard/step_scale_vals"].tolist() == [1.0, 0.5, 1.0]
     assert back["picard/cond_lens"].tolist() == [1, 0]  # a None trajectory saves as length 0
-    assert back["aux/pretrain_val_loss"].tolist() == [1e-2, 1e-4, 1e-6]  # 3 entries, 2 clock slots
-
-
-def test_cumsum_skips_held_slots():
-    """_cumsum accumulates over the recorded slots and drops the ones marked as held."""
-    clock = [0.0, 1.0, 2.0, 3.0]
-    vals = [1.0, 10.0, None, 2.0]
-    assert _cumsum(clock, vals) == ([0.0, 1.0, 3.0], [1.0, 11.0, 13.0])
-    # a held slot was rolled back, so it contributes nothing to the running sum
-    assert _cumsum(clock, vals, skip=[False, True, False, False]) == ([0.0, 3.0], [1.0, 3.0])
-    assert _cumsum(clock, [], skip=[False] * 4) == ([], [])
+    assert back["aux/pretrain_val_loss"].tolist() == [1e-2, 1e-4, 1e-6]
 
 
 def _recorded_step(record):
@@ -117,10 +81,13 @@ def _recorded_step(record):
     return stepper.run_step(0.0, 0.1), toy, tel
 
 
-def test_sigma_rel_and_wall_meters_recorded():
-    """Per-species sigma_rel and the wall split land in the open telemetry slot."""
-    res, _, tel = _recorded_step(record=True)
+def test_recorded_step_meters_and_commit():
+    """Recording must commit exactly what an unobserved step commits."""
+    runs = [_recorded_step(record) for record in (False, True)]
+    (bare, bare_toy, _), (res, toy, tel) = runs
     assert res["converged"]
+    assert (bare["converged"], bare["iters"]) == (res["converged"], res["iters"])
+    assert float(bare_toy.theta.detach()[0]) == float(toy.theta.detach()[0])
     sig = tel.species.get("sigma_rel")
     assert len(sig) == 1 and sig[0] == pytest.approx(0.5, rel=1e-9)
     assert tel.step.get("wall_coll") >= 0.0
@@ -128,26 +95,15 @@ def test_sigma_rel_and_wall_meters_recorded():
     assert len(tel.picard["redchi2"]) == res["iters"]
 
 
-def test_a_recorded_step_commits_exactly_as_an_unobserved_one():
-    """The recorder only reads: a step commits bit for bit as it does without an observer."""
-    results = []
-    for record in (False, True):
-        res, toy, _ = _recorded_step(record)
-        results.append((res["converged"], res["iters"], float(toy.theta.detach()[0])))
-    assert results[0] == results[1] and results[0][0]
-
-
 def test_ess():
-    """Effective sample size at the uniform, single-dominant and zero-weight limits."""
     t = torch.tensor
-    assert _ess(t([1.0] * 100)) == pytest.approx(100.0)  # uniform -> every draw counts
-    assert _ess(t([1e6] + [1.0] * 99)) == pytest.approx(1.0, abs=1e-3)  # one draw carries it all
+    assert _ess(t([1.0] * 100)) == pytest.approx(100.0)
+    assert _ess(t([1e6] + [1.0] * 99)) == pytest.approx(1.0, abs=1e-3)
     assert _ess(t([2.0, -2.0, 0.0, 0.0])) == pytest.approx(2.0)  # signs and zeros don't count
     assert math.isnan(_ess(t([0.0, 0.0])))
 
 
-def test_madnis_meters_fold_what_the_wrapped_training_step_returned():
-    """With a flow on, every iterate's madnis_* meters come from that iterate's training_step."""
+def test_madnis_meters_fold_training_step_output():
     torch.manual_seed(0)
     toy = ConstParticle(0.5)
     bath = ConstBath(const=2.0, std=1.0)

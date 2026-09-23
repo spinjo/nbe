@@ -8,10 +8,11 @@ TARGET_REL_FLOOR = 1e-8  # int r^2/t dy diverges once the tail decays slower tha
 
 
 @torch.no_grad()
-def fisher_rao_weights(log_q, target, rel_floor=TARGET_REL_FLOOR):
-    """Mean-1 normalized w = 1/(q*max(t, rel_floor*t_max)), built in log space: q*t underflows."""
+def fisher_rao_weights(log_q, target):
+    """Mean-1 normalized w = 1/(q*max(t, TARGET_REL_FLOOR*t_max)), built in log space: q*t
+    underflows."""
     t = target.reshape(-1).abs()
-    t = t.clamp(min=rel_floor * t.max())
+    t = t.clamp(min=TARGET_REL_FLOOR * t.max())
     log_w = -(log_q.reshape(-1) + t.clamp(min=torch.finfo(t.dtype).tiny).log())
     w = (log_w - log_w.max()).exp()
     return w / w.mean()

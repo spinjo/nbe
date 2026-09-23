@@ -12,8 +12,7 @@ T_EM_ASYMPTOTE = (11.0 / 4.0) ** (1.0 / 3.0)
 
 
 def make_electron(me, mass0, dofs_e, *, num_quad, quadrature):
-    """A fixed-T fermion whose _get_equi_moments gives rho_e/P_e at arbitrary (T, m). Sharing the
-    marched electron's quadrature rule leaves max|T_EM-T_ref| a pure discretization error."""
+    """Share the marched electron's quadrature so max|T_EM-T_ref| is pure discretization error."""
     return EquilibriumParticle(
         mass=me,
         is_boson=False,
@@ -33,7 +32,7 @@ def em_entropy(electron, T, m, *, dofs_g, qed=None, bsm=None):
         temperature=Tt, chemical_potential=torch.zeros_like(Tt), mass=mt
     )
     rho_g = dofs_g * math.pi**2 / 30.0 * T**4
-    s = (float(rho_e) + float(P_e) + rho_g + rho_g / 3.0) / T
+    s = (float(rho_e) + float(P_e) + 4.0 / 3.0 * rho_g) / T
     for extra in (qed, bsm):
         if extra is not None:
             rho_x, P_x = extra(Tt, mt)
@@ -41,35 +40,24 @@ def em_entropy(electron, T, m, *, dofs_g, qed=None, bsm=None):
     return s
 
 
-def photon_temperature(entropy, dofs_g):
-    """The T at which the photon alone carries this entropy: the x -> infinity limit of T_EM, and
-    an upper bound on it at finite x, since every other species contributes entropy of its own."""
-    return (45.0 * entropy / (2.0 * dofs_g * math.pi**2)) ** (1.0 / 3.0)
+def em_asymptote(electron, *, logx0, dofs_g, T0, qed=None, bsm=None):
+    """T_EM/T0 at x -> infinity, finite-x0 electron mass and any kept QED constant included."""
+    kw = dict(logx0=logx0, dofs_g=dofs_g, T0=T0, qed=qed, bsm=bsm)
+    return em_temperature_entropy(electron, logx0 + 20.0, **kw) / T0
 
 
-def em_asymptote(electron, *, logx0, me, mass0, dofs_g, T0, qed=None, bsm=None):
-    """T_EM/T0 at x -> infinity. For the SM this is (11/4)^(1/3) up to the finite-x0 correction
-    from the electron's mass at x0. Root-found far past annihilation, where a kept QED constant
-    still moves it."""
-    kw = dict(logx0=logx0, me=me, mass0=mass0, dofs_g=dofs_g, T0=T0, qed=qed, bsm=bsm)
-    return em_temperature_entropy(logx0 + 20.0, electron, **kw) / T0
-
-
-def em_temperature_entropy(logx, electron, *, logx0, me, mass0, dofs_g, T0, qed=None, bsm=None):
-    """Exact T_EM(logx) from entropy conservation s(T, m_e(x)) = s(T0, m_e(x0)). qed is
-    EMParticle.qed_eos_reference() and bsm is BSMEMParticle.bsm_reference(): pass the march's own
-    EoS so the reference tracks it."""
-    m0 = math.exp(logx0) * me / mass0
-    S0 = em_entropy(electron, T0, m0, dofs_g=dofs_g, qed=qed, bsm=bsm)
-    m = math.exp(logx) * me / mass0
+def em_temperature_entropy(electron, logx, *, logx0, dofs_g, T0, qed=None, bsm=None):
+    """Exact T_EM(logx) from s(T, m_e(x)) = s(T0, m_e(x0)); pass the march's own qed/bsm EoS."""
+    me_over_mass0 = electron._mass / electron.mass0
+    S0 = em_entropy(electron, T0, math.exp(logx0) * me_over_mass0, dofs_g=dofs_g, qed=qed, bsm=bsm)
+    m = math.exp(logx) * me_over_mass0
 
     def f(T):
         return em_entropy(electron, T, m, dofs_g=dofs_g, qed=qed, bsm=bsm) - S0
 
-    if f(T0) >= 0.0:  # x == x0 (or numerically no rise): T == T0 exactly
-        return T0
-    # padded: a kept QED constant puts the root just above the ideal-photon bound
-    return brentq(f, T0, 1.001 * photon_temperature(S0, dofs_g), xtol=1e-16, rtol=1e-15)
+    # photon-only temperature bounds the root, padded since a kept QED constant sits just above it
+    T_photon = (45.0 * S0 / (2.0 * dofs_g * math.pi**2)) ** (1.0 / 3.0)
+    return brentq(f, T0, 1.001 * T_photon, xtol=1e-16, rtol=1e-15)
 
 
 def neff_from_densities(rho_nu_total, rho_em):
@@ -78,5 +66,4 @@ def neff_from_densities(rho_nu_total, rho_em):
 
 
 def neff_from_heating(ratio):
-    # N_eff from an em_only heating ratio T_EM(x->inf)/T_EM(x0); the SM (11/4)^(1/3) gives 3
-    return 3.0 * (11.0 / 4.0) ** (4.0 / 3.0) / ratio**4
+    return 3.0 * (T_EM_ASYMPTOTE / ratio) ** 4

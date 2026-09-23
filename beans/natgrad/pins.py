@@ -19,9 +19,9 @@ def fisher_weight(q, g, eps):
 
 
 @dataclass
-class PinDiag:
-    """One species' pin motion over one Picard iteration, as fractions of the pre-GN IS baseline:
-    solve_mot = post-GN - pre-GN, pin = post-pin - post-GN."""
+class PinStepTotals:
+    """One species' pin activity over a step's pinned Picard iterations, as fractions of each
+    iteration's pre-GN IS baseline: solve_mot = post-GN - pre-GN, pin = post-pin - post-GN."""
 
     solve_mot_n: float = 0.0
     solve_mot_E: float = 0.0
@@ -30,7 +30,7 @@ class PinDiag:
     length: float = 0.0  # largest Fisher-Rao move length taken
     iters: float = 0.0
     skipped: bool = False
-    res: float = 0.0  # max|r| the solve exited on, in the same units as `tol`
+    res: float = 0.0  # worst max|r| a refused solve exited on, in the same units as `tol`
 
 
 @dataclass
@@ -107,29 +107,11 @@ class Pins:
         self.tol = tol  # relative pin residual for early exit
         self.cfl = cfl  # Fisher-Rao cap on one pin move
         self.rcond = rcond  # eigenfilter on the k x k pin Gram, not on F
-        self.clear()
         self.begin_step()
 
     def begin_step(self):
-        """Reset the totals `stats` reports, accumulated over the step's Picard iterations."""
-        self.total = [PinDiag() for _ in self.particles]
-
-    def clear(self):
-        """No solve this iteration: drop the diagnostics rather than re-report the last one's."""
-        self.diag = [PinDiag() for _ in self.particles]
-
-    def end_iteration(self, accumulate):
-        """With accumulate, fold the iteration into the step totals."""
-        if not accumulate:
-            return
-        for tot, d in zip(self.total, self.diag, strict=True):
-            for f in ("solve_mot_n", "solve_mot_E", "pin_n", "pin_E"):
-                setattr(tot, f, getattr(tot, f) + getattr(d, f))
-            # worst over the iterations, and on `total`: the exit iteration clear()s `diag`
-            for f in ("length", "iters", "skipped"):
-                setattr(tot, f, max(getattr(tot, f), getattr(d, f)))
-            if d.skipped:  # neutralize left this solve as the only carrier of (n, <E>)
-                tot.res = max(tot.res, d.res)
+        """Reset the totals that `solve` accumulates over the step's Picard iterations."""
+        self.total = [PinStepTotals() for _ in self.particles]
 
     def stats(self):
         """The step's pin motion: per-species lists, then the worst move length and iterations."""
@@ -226,21 +208,20 @@ class Pins:
         blind to a saturating dtheta that barely moves g, and the drop alone lets such a move walk
         theta miles before the refusal fires."""
         for j, p in enumerate(self.particles):
-            d = self.diag[j] = PinDiag()
             ch, tg = self._channels[j], self._targets[j]
             if tg is None:
                 continue
+            tot = self.total[j]
             y, q = ys[j].reshape(-1), qs_list[j]
             # (n, e) track the live moments from here; (gn_n, gn_E) hold the post-GN ones
             r, n, e, worst = self.state(p, condition_s, y, q, tg)
             gn_n, gn_E = n, e
             pre_n, pre_E = self._pre_gn[j]
-            d.solve_mot_n = _fraction(n - pre_n, pre_n, self.eps)
-            d.solve_mot_E = _fraction(e - pre_E, pre_E, self.eps)
+            tot.solve_mot_n += _fraction(n - pre_n, pre_n, self.eps)
+            tot.solve_mot_E += _fraction(e - pre_E, pre_E, self.eps)
             # nothing pinned (ch None): the solve_mot checkpoint is all this species wanted
-            if ch is not None and not ch.rank:  # no leverage on any row, e.g. a flat spectrum
-                d.skipped = True
-            elif ch is not None:
+            skipped = ch is not None and not ch.rank  # no leverage on any row, e.g. a flat spectrum
+            if ch is not None and not skipped:
                 snap = self.optimizer.snapshot(j)
                 for it in range(self.iters):
                     if worst <= self.tol:
@@ -248,7 +229,7 @@ class Pins:
                     if it:  # the chord's linearization went stale: make it a true Newton
                         ch = self._relinearize(j, p, condition_s, y, q, tg)
                         if not ch.rank:
-                            d.skipped = True
+                            skipped = True
                             break
                     dtheta, length = ch.step(r)
                     scale = min(1.0, self.cfl / length) if length > 0.0 else 1.0
@@ -261,12 +242,14 @@ class Pins:
                         scale *= 0.5
                     else:  # unreachable target: keep the last good iterate
                         self.optimizer.restore(j, snap)
-                        d.skipped = True
+                        skipped = True
                         break
                     snap = self.optimizer.snapshot(j)
                     r, n, e, worst = r_try, n_try, e_try, new
-                    d.length = max(d.length, length * scale)
-                    d.iters = it + 1.0
-            d.res = worst  # a refused species reports where it stalled, not 0
-            d.pin_n = _fraction(n - gn_n, pre_n, self.eps)
-            d.pin_E = _fraction(e - gn_E, pre_E, self.eps)
+                    tot.length = max(tot.length, length * scale)
+                    tot.iters = max(tot.iters, it + 1.0)
+            if skipped:  # neutralize left this solve as the only carrier of (n, <E>)
+                tot.skipped = True
+                tot.res = max(tot.res, worst)  # where it stalled, not 0
+            tot.pin_n += _fraction(n - gn_n, pre_n, self.eps)
+            tot.pin_E += _fraction(e - gn_E, pre_E, self.eps)

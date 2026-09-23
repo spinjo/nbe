@@ -1,5 +1,4 @@
-mode: gd                     # pretrain / detbal only: the x-march needs mode=natgrad (ODEStepper
-                             # drives natgrad-only optimizer APIs)
+mode: gd                     # pretrain / detbal only; the x-march needs natgrad
 
 iterations: 10000
 batchsize: 10000

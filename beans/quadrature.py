@@ -38,8 +38,7 @@ def _nodes_weights(rule, num, dtype, device):
 def get_nodes_weights(num: int, dtype=torch.float64, device=None, use_hermgauss: bool = False):
     """(nodes, weights) of shape (num,) for sum(w * g) ~ INT_0^inf e^{-zeta} g(zeta) dzeta."""
     rule = bool(use_hermgauss)
-    # an unlisted dtype (incl. None) falls back to the fp64 ceiling
-    num = min(int(num), NUM_MAX.get((rule, dtype), NUM_MAX[(rule, torch.float64)]))
+    num = min(int(num), NUM_MAX[(rule, dtype)])
     nodes, weights = _nodes_weights(
         "hermite" if rule else "laguerre", num, dtype, _resolve_device(device)
     )
@@ -52,18 +51,16 @@ def get_legendre_nodes_weights(num: int, dtype=torch.float64, device=None):
     return nodes.clone(), weights.clone()
 
 
-QUADRATURES = ("laggauss", "hermgauss", "adaptive")
 MT_CRIT = 0.1  # adaptive switches to hermgauss above this m/T, well above the accuracy crossover
 
 
-def resolve_use_hermgauss(quadrature, mass_T=None):
-    """A QUADRATURES policy -> use_hermgauss: bool, or a per-element bool mask under "adaptive"."""
+def resolve_use_hermgauss(quadrature, mass_T):
+    """A quadrature policy -> use_hermgauss: bool, or a per-element bool mask under "adaptive"."""
     if quadrature == "laggauss":
         return False
     if quadrature == "hermgauss":
         return True
-    assert quadrature == "adaptive", f"quadrature={quadrature!r} not in {QUADRATURES}"
-    assert mass_T is not None, "adaptive quadrature needs mass_T"
+    assert quadrature == "adaptive", f"quadrature={quadrature!r} not laggauss/hermgauss/adaptive"
     mask = torch.as_tensor(mass_T).abs() > MT_CRIT
     try:  # collapse a uniform, concrete mask -> scalar; a vmap-traced mask raises instead
         if bool(mask.all()):

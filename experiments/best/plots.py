@@ -90,8 +90,7 @@ def _be_fit(cfg, plot_dict):
 
 
 def _be_f(be_fit, y, mass):
-    """The BE endpoint distribution on a |p| grid, in numpy: a torch factory here would land on
-    the CUDA default device."""
+    """The BE endpoint f on a |p| grid, in numpy so it stays off the CUDA default device."""
     T, mu = be_fit
     y = np.asarray(y, dtype=float)
     return 1.0 / np.expm1((np.sqrt(y**2 + mass**2) - mu) / T)
@@ -111,7 +110,7 @@ def _plot_results(cfg, plot_path, plot_dict, be_fit, be_label):
         )
         if n is not None
     ]
-    ts = sorted(setpoints)  # experiment.snapshot_times, snapped to the committed steps
+    ts = sorted(setpoints)  # the snapshot targets, snapped to the committed steps
     mass = float(cfg.model.mass)
     cmap = plt.get_cmap("viridis")
 

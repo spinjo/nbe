@@ -1,34 +1,23 @@
-import pytest
+"""Lorentz frames, isotropic angles and the small-matrix product in beans.kinematics."""
+
 import torch
 from madspace import TPropagatorMapping
 
 from beans.kinematics import (
-    UNIFORM_ANGLE_DENSITY,
-    restframe_boost,
+    matmul_small,
     sample_spherical_angles,
     trafo_to_z_axis,
 )
 
 
 def sample_momenta(N, mass=None):
+    """Random on-shell four-momenta (E, p) with log-normal masses unless given."""
     if mass is None:
         mass = torch.randn(N).exp()
     p3 = torch.randn(N, 3)
     E = (mass**2 + p3.square().sum(dim=-1)).sqrt()
     p = torch.cat([E.unsqueeze(-1), p3], dim=-1)
     return p, mass
-
-
-def test_restframe_boost(N=1000):
-    """The boost takes a momentum to its own rest frame: zero 3-momentum, energy equal to mass."""
-    p, mass = sample_momenta(N)
-
-    boost = restframe_boost(p)
-    p_rest = torch.einsum("...ij,...j->...i", boost, p)
-    expect_zero = p_rest[..., 1:]
-    torch.testing.assert_close(expect_zero, torch.zeros_like(expect_zero), atol=1e-6, rtol=1e-6)
-    expect_mass = p_rest[..., 0]
-    torch.testing.assert_close(expect_mass, mass, atol=1e-6, rtol=1e-6)
 
 
 def test_trafo_to_z_axis(N=1000):
@@ -58,10 +47,9 @@ def test_trafo_to_z_axis(N=1000):
     torch.testing.assert_close(expect_zero_2, torch.zeros_like(expect_zero_2), atol=1e-6, rtol=1e-6)
 
 
-@pytest.mark.parametrize("mass_zero", [True])
-def test_madspace_agreement(mass_zero, N=1000):
+def test_madspace_agreement(N=1000):
     """The frame transform agrees with madspace's own z-axis alignment, forwards and backwards."""
-    mass = torch.zeros(N) if mass_zero else None
+    mass = torch.zeros(N)
     p1 = sample_momenta(N, mass=mass)[0]
     p2 = sample_momenta(N, mass=mass)[0]
     praw = torch.stack([p1, p2], dim=-2)
@@ -74,8 +62,7 @@ def test_madspace_agreement(mass_zero, N=1000):
     e_cm = s.sqrt()
     mapping = TPropagatorMapping(integration_order=[0], invariant_power=0.7)
     r1, r2 = torch.rand((N, 2)).unbind(dim=-1)
-    mass_zero = torch.zeros(N)
-    inputs = [r1, r2, e_cm, mass_zero, mass_zero]
+    inputs = [r1, r2, e_cm, mass, mass]
     p_madevent = torch.stack(mapping.map_forward(inputs)[:-1], dim=-2)
 
     p_raw_prime = torch.einsum("...ij,...kj->...ki", trafo, praw)
@@ -86,17 +73,18 @@ def test_madspace_agreement(mass_zero, N=1000):
 
 
 def test_sample_spherical_angles(N=100000):
-    """Shape, range, uniform cos(theta), and correct probability density."""
+    """phi lies in [0, 2pi), theta in [0, pi], and cos(theta) is uniform on [-1, 1]."""
     phi, theta = sample_spherical_angles((N,))
-
     assert phi.shape == (N,) and theta.shape == (N,)
-
-    # phi in [0, 2pi), theta in [0, pi]
     assert (phi >= 0).all() and (phi < 2 * torch.pi).all()
     assert (theta >= 0).all() and (theta <= torch.pi).all()
-
-    # cos(theta) uniform on [-1, 1]: mean should be ~0
     torch.testing.assert_close(theta.cos().mean(), torch.tensor(0.0), atol=0.02, rtol=0)
 
-    # probability density in (phi, cos(theta)) space: 1/(2pi) * 1/2 = 1/(4pi)
-    assert abs(UNIFORM_ANGLE_DENSITY - 1.0 / (4 * torch.pi)) < 1e-12
+
+def test_matmul_small_broadcasts_the_batch_axes():
+    """matmul_small equals @ with a (Ns, 1, 3, 3) operand broadcast against (Ns, N, 3, 3)."""
+    gen = torch.Generator().manual_seed(6)
+    A = torch.randn(4, 1, 3, 3, generator=gen, dtype=torch.float64)
+    B = torch.randn(4, 6, 3, 3, generator=gen, dtype=torch.float64)
+    assert torch.allclose(matmul_small(A, B), A @ B, atol=1e-14)
+    assert torch.allclose(matmul_small(B, A), B @ A, atol=1e-14)

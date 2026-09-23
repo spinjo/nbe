@@ -1,4 +1,5 @@
 import math
+from dataclasses import KW_ONLY, dataclass
 
 
 class FixedStep:
@@ -9,33 +10,23 @@ class FixedStep:
         return self.dlogx
 
 
+@dataclass(eq=False)
 class PIController:
-    def __init__(
-        self,
-        dlogx,
-        *,
-        tol,
-        dlogx_floor,
-        dlogx_max,
-        err_floor=0.0,
-        p=1,  # order of the embedded error estimate (err ~ h^(p+1)), not the scheme's own order
-        beta=0.9,
-        kI=0.7,
-        kP=0.4,
-        rho_min=0.5,
-        rho_grow=1.5,
-    ):
-        self.tol = tol
-        self.err_floor = err_floor
-        self.dlogx_floor = dlogx_floor
-        self.dlogx_max = dlogx_max
-        self.dlogx = min(max(dlogx, dlogx_floor), dlogx_max)
-        self.p = p
-        self.beta = beta
-        self.kI = kI
-        self.kP = kP
-        self.rho_min = rho_min
-        self.rho_grow = rho_grow
+    dlogx: float
+    _: KW_ONLY
+    tol: float
+    dlogx_floor: float
+    dlogx_max: float
+    err_floor: float = 0.0
+    p: int = 1  # order of the embedded error estimate (err ~ h^(p+1)), not the scheme's own order
+    beta: float = 0.9
+    kI: float = 0.7
+    kP: float = 0.4
+    rho_min: float = 0.5
+    rho_grow: float = 1.5
+
+    def __post_init__(self):
+        self.dlogx = min(max(self.dlogx, self.dlogx_floor), self.dlogx_max)
         self._err_prev = None
 
     def next_dlogx(self, last_result):

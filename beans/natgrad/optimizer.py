@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import torch
-import torch.func
 
 from .jacobian import PerSampleJacobian
 from .solvers import NaiveEighSolver, spectrum_diagnostics
@@ -66,22 +65,8 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
         return PerSampleJacobian(fn, self._params[i], args, self.chunk_size)
 
     def _factorize(self, i, J, rhs, weights):
-        """Factorize into the shared solver at this particle's own damping, restoring the
-        configured damping for the next particle."""
-        self.solver.factorize(J, rhs, weights=weights)
-        shift = self._diag_shifts[i]
-        configured = self.solver.diag_shift
-        if shift is not None and shift != configured:
-            self.solver.refilter(shift)
-            self.solver.diag_shift = configured
+        self.solver.factorize(J, rhs, weights=weights, diag_shift=self._diag_shifts[i])
         return self.solver
-
-    @torch.no_grad()
-    def _direction(self, i, op, r, weights, channel):
-        """Flat Gauss-Newton direction, with any moments channel binds projected out."""
-        solver = self._factorize(i, op.J, r, weights)
-        delta_flat = solver.apply_pinv(solver.rhs)
-        return delta_flat if channel is None else channel.bind(solver).neutralize(delta_flat)
 
     @torch.no_grad()
     def relinearize(self, i, condition, y, weights):
@@ -98,26 +83,27 @@ class NaturalGradientOptimizer(torch.optim.Optimizer):
             raise ValueError(f"step_batch got {len(batch)} items, {len(self._particles)} particles")
         info = {k: [] for k in ("step_scale", *self.DIAGNOSTIC_KEYS)}
         # kept on device; every species' loss and solver spectrum come back in one fetch at the end
-        losses, spectra, min_dims = [], [], []
+        losses, spectra = [], []
         for i, item in enumerate(batch):
             condition, y, target, weights, channel, w_fn = (*item, None, None)[:6]
             weight_fn = w_fn or (lambda _values, w=weights: w)
             op = self._build_op(i, condition, y)
             values = op.values
             pre = self._loss(values, target, weight_fn)
-            delta_flat = self._direction(i, op, values - target, weights, channel)
+            solver = self._factorize(i, op.J, values - target, weights)
+            delta_flat = solver.apply_pinv(solver.rhs)
+            if channel is not None:  # project out the moments the channel binds
+                delta_flat = channel.bind(solver).neutralize(delta_flat)
             step_scale = (
                 self._line_search(i, op, target, weight_fn, delta_flat, pre) if apply else None
             )
             losses.append(pre)
-            spectra.append(self.solver.spectrum)
-            min_dims.append(self.solver.min_dim)
+            spectra.append(solver.spectrum)
             info["step_scale"].append(step_scale)
-        n = len(losses)
-        fetched = torch.cat([torch.stack(losses), *spectra]).tolist()
-        info["loss"] = fetched[:n]
-        for i, min_dim in enumerate(min_dims):
-            diagnostics = spectrum_diagnostics(fetched[n + 4 * i : n + 4 * i + 4], min_dim)
+        rows = torch.cat([torch.stack(losses)[:, None], torch.stack(spectra)], dim=1).tolist()
+        info["loss"] = [loss for loss, *_ in rows]
+        for _, *spectrum in rows:
+            diagnostics = spectrum_diagnostics(spectrum)
             for k in self.DIAGNOSTIC_KEYS:
                 info[k].append(diagnostics[k])
         self._opt_called = True  # what step() would set; a scheduler warns without it

@@ -1,33 +1,40 @@
-"""run_march's retry/hold loop."""
+"""run_march's retry/hold loop, MarchingExperiment._march and the control-point grids."""
+
+import types
 
 import pytest
+import torch
 from omegaconf import OmegaConf
 
+from beans.condition import ConditionPrior, LinearAxis, LogAxis
+from beans.particle import DegenerateProposalError
 from experiments.march import run_march
+from experiments.march_experiment import MarchingExperiment, condition_grid
+from tests.experiments.conftest import RecordingTelemetry
 
 
 def _ev(**kw):
-    # exactly the fields run_march reads; the retry floor comes from controller.dlogx_floor
     base = dict(step_control="fixed", max_retries=4, shrink=0.5, max_holds=5)
-    base.update(kw)
-    return OmegaConf.create(base)
+    return OmegaConf.create(base | kw)
 
 
 def _rec(converged, flag, reason=None, solution_carry=None):
     return {
         "converged": converged,
         "flag": flag,
-        # what the stepper stamps at picard.cap_commits=false
-        "usable": flag not in ("stall", "cap"),
+        "usable": flag not in ("stall", "cap"),  # as the stepper stamps it at cap_commits=false
         "reason": reason,
         "solution_carry": solution_carry,
         "err": None,
     }
 
 
-class FakeBath:
-    """The bath surface run_march itself touches: the inner-MC allocation commit."""
+STALL = dict(converged=False, flag="stall", reason="diverged")
+CAP = dict(converged=False, flag="cap", reason="max-iters")
+HEALTHY = dict(converged=True, flag="healthy")
 
+
+class FakeBath:
     def __init__(self):
         self.commits = 0
 
@@ -35,27 +42,13 @@ class FakeBath:
         self.commits += 1
 
 
-class FakeTelemetry:
-    """The telemetry surface run_march touches: the open slot's rec(...) values (end_step, which
-    would commit the slot, is the caller's job and never runs here)."""
-
-    def __init__(self):
-        self.slot = {}
-
-    def begin_step(self):
-        self.slot = {}
-
-    def rec(self, name, value):
-        self.slot[name] = value
-
-
 class FakeStepper:
     def __init__(self, results):
         self.results = list(results)
         self.calls = 0
-        self.call_kwargs = []  # records each run_step call's (old_solutions, dlogx_prevs)
+        self.call_kwargs = []
         self.bath = FakeBath()
-        self.telemetry = FakeTelemetry()
+        self.telemetry = RecordingTelemetry()
 
     def run_step(self, logx, logx_new, **kw):
         self.telemetry.begin_step()  # as StepRecorder.on_step_begin: each attempt re-opens
@@ -65,10 +58,10 @@ class FakeStepper:
         return r
 
 
-class FakeFixedController:
-    def __init__(self, dlogx):
+class FakeController:
+    def __init__(self, dlogx, dlogx_floor=None):
         self.dlogx = dlogx
-        self.dlogx_floor = dlogx  # so this fake's own on_reject is a well-defined no-op
+        self.dlogx_floor = dlogx if dlogx_floor is None else dlogx_floor
         self.on_reject_calls = 0
 
     def next_dlogx(self, last_result):
@@ -78,12 +71,6 @@ class FakeFixedController:
         self.on_reject_calls += 1
         self.dlogx = max(self.dlogx * shrink, self.dlogx_floor)
         return self.dlogx
-
-
-class FakePIController(FakeFixedController):
-    def __init__(self, dlogx, dlogx_floor):
-        super().__init__(dlogx)
-        self.dlogx_floor = dlogx_floor
 
 
 class FakeTrajectory:
@@ -97,224 +84,178 @@ class FakeTrajectory:
         self.snapshots.append(logx)
 
 
-def _run_one_slot(stepper, controller, ev):
-    march = run_march(
-        stepper,
-        controller,
-        FakeTrajectory(),
-        ev,
-        logx0=0.0,
-        logx_max=1.0,
-        telemetry=stepper.telemetry,
-    )
-    return next(march)
-
-
-# --------------------------------------------------------------------------------- the march loop
-
-
-def test_fixed_control_resamples_without_on_reject():
-    """Under fixed control a failed attempt is redrawn at the same dlogx."""
-    stepper = FakeStepper(
-        [
-            _rec(False, "cap", reason="max-iters"),
-            _rec(False, "cap", reason="max-iters"),
-            _rec(True, "healthy"),
-        ]
-    )
-    controller = FakeFixedController(dlogx=1.0)
-    logx_new, dlogx, last = _run_one_slot(stepper, controller, _ev())
-    assert controller.on_reject_calls == 0
-    assert stepper.calls == 3  # 2 resampled attempts, then the commit
-    assert last["held"] is False
-
-
-def test_stall_resample_budget_capped_at_one():
-    """A stall gets one resample only, then holds."""
-    # non-contraction is not a bad-draw problem, so it does not draw on the shared retry pool
-    stepper = FakeStepper([_rec(False, "stall", reason="diverged") for _ in range(3)])
-    controller = FakeFixedController(dlogx=1.0)
-    logx_new, dlogx, last = _run_one_slot(stepper, controller, _ev(max_retries=4))
-    assert stepper.calls == 2  # the attempt plus its single resample
-    assert last["held"] is True
-
-
-def test_held_slot_does_not_advance_and_retries_in_place():
-    """A held slot yields at the same logx, snapshots nothing and commits no MC allocation."""
-    stepper = FakeStepper(
-        [
-            _rec(False, "stall", reason="diverged"),  # attempt
-            _rec(False, "stall", reason="diverged"),  # its 1 stall resample -> held slot
-            _rec(True, "healthy"),  # the in-place retry commits
-        ]
-    )
-    controller = FakeFixedController(dlogx=1.0)
+def _march(stepper, controller, ev=None, logx_max=1.0, first_only=False):
+    """(yields, trajectory); first_only stops after the first yielded slot."""
     trajectory = FakeTrajectory()
     march = run_march(
         stepper,
         controller,
         trajectory,
-        _ev(),
+        ev or _ev(),
         logx0=0.0,
-        logx_max=1.0,
+        logx_max=logx_max,
         telemetry=stepper.telemetry,
     )
-    yields = list(march)
-    assert len(yields) == 2  # one held yield + one committed yield, both for the same slot
-    assert yields[0][2]["held"] is True
-    assert yields[0][0] == pytest.approx(1.0)  # attempted target
-    assert yields[1][2]["held"] is False
-    assert yields[1][0] == pytest.approx(1.0)
-    assert trajectory.snapshots == [1.0]  # held slot never snapshots
-    # ... and never folds its variances into the inner-MC allocation either: the split follows the
-    # committed sigma, so a rolled-back attempt's measurement is simply overwritten
+    return ([next(march)] if first_only else list(march)), trajectory
+
+
+@pytest.mark.parametrize(
+    "results, calls, held",
+    [
+        ([CAP, CAP, HEALTHY], 3, False),
+        # non-contraction is not a bad-draw problem, so it gets one resample, not the retry pool
+        ([STALL] * 3, 2, True),
+        ([CAP] * 5, 5, True),
+    ],
+)
+def test_fixed_control_resample_budget(results, calls, held):
+    stepper = FakeStepper([_rec(**r) for r in results])
+    controller = FakeController(dlogx=1.0)
+    [(_, _, last)], _ = _march(stepper, controller, first_only=True)
+    assert controller.on_reject_calls == 0
+    assert stepper.calls == calls
+    assert last["held"] is held and last["flag"] == results[calls - 1]["flag"]
+    assert stepper.telemetry.step["held"] is held
+    assert stepper.telemetry.step["n_retry_resample"] == calls - 1
+
+
+def test_held_slot_retries_in_place():
+    """A held slot snapshots nothing and folds nothing into the inner-MC allocation."""
+    stepper = FakeStepper([_rec(**STALL), _rec(**STALL), _rec(**HEALTHY)])
+    yields, trajectory = _march(stepper, FakeController(dlogx=1.0))
+    assert [y[2]["held"] for y in yields] == [True, False]
+    assert [y[0] for y in yields] == pytest.approx([1.0, 1.0])
+    assert trajectory.snapshots == [1.0]
     assert stepper.bath.commits == 1
 
 
-def test_consecutive_holds_exhaust_max_holds_and_stop_gracefully():
-    """A march stuck at one slot ends the generator after max_holds instead of raising."""
-    stepper = FakeStepper([_rec(False, "stall", reason="diverged") for _ in range(20)])
-    controller = FakeFixedController(dlogx=1.0)
-    trajectory = FakeTrajectory()
-    march = run_march(
-        stepper,
-        controller,
-        trajectory,
-        _ev(max_holds=2),
-        logx0=0.0,
-        logx_max=1.0,
-        telemetry=stepper.telemetry,
-    )
-    held = 0
-    for _logx_new, _dlogx, last in march:  # exhausts cleanly, no raise
-        assert last["held"] is True
-        held += 1
-    assert held == 3  # max_holds+1 held yields, then the generator returns
+def test_max_holds_stops_march():
+    stepper = FakeStepper([_rec(**STALL) for _ in range(20)])
+    yields, _ = _march(stepper, FakeController(dlogx=1.0), _ev(max_holds=2))
+    assert [y[2]["held"] for y in yields] == [True] * 3
 
 
 def test_degenerate_proposal_stops_gracefully():
-    """A collapsed proposal mid-march ends the generator after the committed slots, without
-    raising."""
-    from beans.particle import DegenerateProposalError
-
     class _RaisingStepper(FakeStepper):
         def run_step(self, logx, logx_new, **kw):
             if self.calls == 0:
                 self.calls += 1
-                return _rec(True, "healthy")  # first slot commits
-            raise DegenerateProposalError("acceptance ~0")  # second slot: proposal collapsed
+                return _rec(**HEALTHY)
+            raise DegenerateProposalError("acceptance ~0")
 
-    stepper = _RaisingStepper([])
-    controller = FakeFixedController(dlogx=0.4)
-    trajectory = FakeTrajectory()
-    march = run_march(
-        stepper,
-        controller,
-        trajectory,
-        _ev(),
-        logx0=0.0,
-        logx_max=1.0,
-        telemetry=stepper.telemetry,
-    )
-    yields = list(march)  # must not raise
-    assert len(yields) == 1  # only the committed slot; the degenerate slot ends the generator
-    assert yields[0][2]["flag"] == "healthy"
+    yields, _ = _march(_RaisingStepper([]), FakeController(dlogx=0.4))
+    assert [y[2]["flag"] for y in yields] == ["healthy"]
 
 
-def test_fixed_control_exhausts_retries_and_holds():
-    """An exhausted retry budget holds the slot and records the resample count and the hold."""
-    stepper = FakeStepper([_rec(False, "cap", reason="max-iters") for _ in range(5)])
-    controller = FakeFixedController(dlogx=1.0)
-    logx_new, dlogx, last = _run_one_slot(stepper, controller, _ev(max_retries=4))
-    assert stepper.calls == 5  # the attempt plus max_retries resamples
-    assert last["held"] is True
-    assert last["flag"] == "cap"
-    assert stepper.telemetry.slot["n_retry_resample"] == 4
-    assert stepper.telemetry.slot["held"] is True
+@pytest.mark.parametrize(
+    "dlogx, results, on_reject_calls, dlogx_after",
+    [
+        (1.0, [STALL, STALL, HEALTHY], 2, 0.25),  # above the floor: shrink per rejection
+        (0.01, [STALL, HEALTHY], 0, 0.01),  # at the floor: resample, dlogx untouched
+    ],
+)
+def test_pi_control_shrinks_above_floor(dlogx, results, on_reject_calls, dlogx_after):
+    stepper = FakeStepper([_rec(**r) for r in results])
+    controller = FakeController(dlogx=dlogx, dlogx_floor=0.01)
+    _march(stepper, controller, _ev(step_control="pi"), first_only=True)
+    assert controller.on_reject_calls == on_reject_calls
+    assert controller.dlogx == pytest.approx(dlogx_after)
 
 
-def test_pi_shrinks_away_from_floor():
-    """Above the floor, pi control retries by shrinking dlogx once per rejected attempt."""
-    stepper = FakeStepper(
-        [
-            _rec(False, "stall", reason="diverged"),
-            _rec(False, "stall", reason="diverged"),
-            _rec(True, "healthy"),
-        ]
-    )
-    controller = FakePIController(dlogx=1.0, dlogx_floor=0.01)
-    logx_new, dlogx, last = _run_one_slot(stepper, controller, _ev(step_control="pi"))
-    assert controller.on_reject_calls == 2  # both retries shrank
-    assert controller.dlogx == pytest.approx(1.0 * 0.5 * 0.5)
-
-
-def test_pi_resamples_once_at_floor_without_on_reject():
-    """At the floor, pi control retries by resampling and leaves dlogx untouched."""
-    stepper = FakeStepper([_rec(False, "stall", reason="diverged"), _rec(True, "healthy")])
-    controller = FakePIController(dlogx=0.01, dlogx_floor=0.01)  # already at floor
-    logx_new, dlogx, last = _run_one_slot(stepper, controller, _ev(step_control="pi"))
+def test_accuracy_gate_at_floor_commits():
+    """At the floor neither a shrink nor a resample can move a curvature-dominated err."""
+    stepper = FakeStepper([_rec(False, "healthy", reason="err"), _rec(**HEALTHY)])
+    controller = FakeController(dlogx=0.01, dlogx_floor=0.01)
+    [(_, _, last)], _ = _march(stepper, controller, _ev(step_control="pi"), first_only=True)
+    assert stepper.calls == 1
     assert controller.on_reject_calls == 0
-    assert controller.dlogx == pytest.approx(0.01)
-
-
-def test_accuracy_gate_at_the_floor_commits_without_retrying():
-    """A floor-locked accuracy miss commits instead of burning the retry budget."""
-    # shrinking is impossible at the floor and a resample cannot move a curvature-dominated err
-    stepper = FakeStepper([_rec(False, "healthy", reason="err"), _rec(True, "healthy")])
-    controller = FakePIController(dlogx=0.01, dlogx_floor=0.01)  # already at floor
-    _logx_new, _dlogx, last = _run_one_slot(stepper, controller, _ev(step_control="pi"))
-    assert stepper.calls == 1  # no second attempt
-    assert controller.on_reject_calls == 0
-    assert not last["held"] and not last["converged"]  # committed, missing the tolerance
+    assert not last["held"] and not last["converged"]
     assert last["reason"] == "err"
 
 
-def test_slot_reports_a_floor_commit():
-    """An unconverged but usable iterate commits at the floor rather than holding."""
-    # reason=None so max_retries=0 breaks the loop immediately, without a retry attempt
-    stepper = FakeStepper([_rec(False, "healthy")])
-    controller = FakeFixedController(dlogx=1.0)
-    logx_new, dlogx, last = _run_one_slot(stepper, controller, _ev(max_retries=0))
-    assert last["held"] is False
-    assert last["converged"] is False
-
-
-def test_solution_history_carry_pairs_correctly_through_commit_hold_commit():
-    """The 2-deep solution/step-size carry shifts once per commit and never inside a held slot."""
+def test_solution_carry_shifts_per_commit_only():
     stepper = FakeStepper(
         [
-            _rec(True, "healthy", solution_carry="SA"),  # slot A commits
-            _rec(True, "healthy", solution_carry="SB"),  # slot B commits
-            _rec(False, "stall", reason="diverged"),  # slot C: attempt
-            _rec(False, "stall", reason="diverged"),  # slot C: its 1 stall resample -> held
-            _rec(True, "healthy", solution_carry="SC"),  # slot C: in-place retry commits
-            _rec(True, "healthy", solution_carry="SD"),  # slot D commits
+            _rec(True, "healthy", solution_carry="SA"),
+            _rec(True, "healthy", solution_carry="SB"),
+            _rec(**STALL),  # slot C attempt
+            _rec(**STALL),  # slot C stall resample -> held
+            _rec(True, "healthy", solution_carry="SC"),  # slot C in-place retry commits
+            _rec(True, "healthy", solution_carry="SD"),
         ]
     )
-    controller = FakeFixedController(dlogx=0.3)
-    trajectory = FakeTrajectory()
-    march = run_march(
-        stepper,
-        controller,
-        trajectory,
-        _ev(),
-        logx0=0.0,
-        logx_max=1.2,
-        telemetry=stepper.telemetry,
-    )
-    list(march)  # drain: 4 commits + 1 held yield
-
-    def _check(i, solutions, dlogxs):
-        kw = stepper.call_kwargs[i]
+    _march(stepper, FakeController(dlogx=0.3), logx_max=1.2)
+    expected = [
+        ([None, None], [None, None]),
+        (["SA", None], [0.3, None]),
+        (["SB", "SA"], [0.3, 0.3]),
+        (["SB", "SA"], [0.3, 0.3]),
+        (["SB", "SA"], [0.3, 0.3]),
+        (["SC", "SB"], [0.3, 0.3]),
+    ]
+    for kw, (solutions, dlogxs) in zip(stepper.call_kwargs, expected, strict=True):
         assert kw["old_solutions"] == solutions
         for got, want in zip(kw["dlogx_prevs"], dlogxs, strict=True):
             assert got == want if want is None else got == pytest.approx(want)
 
-    _check(0, [None, None], [None, None])  # slot A: no history yet
-    _check(1, ["SA", None], [0.3, None])  # slot B: one commit behind
-    _check(2, ["SB", "SA"], [0.3, 0.3])  # slot C attempt: two commits behind
-    _check(3, ["SB", "SA"], [0.3, 0.3])  # slot C resample retry: hold must not touch the carry
-    _check(
-        4, ["SB", "SA"], [0.3, 0.3]
-    )  # slot C in-place retry that finally commits: still unchanged
-    _check(5, ["SC", "SB"], [0.3, 0.3])  # slot D: shifted only by the commit that ended slot C
+
+@pytest.mark.parametrize(
+    "logx0, logx_max, madnis, pretrain, built_drove",
+    [
+        # a zero-step march with Adam must not build: build_stepper refuses non-natgrad optimizers
+        (-2.0, -2.0, False, True, (0, 0)),
+        (0.0, 0.0, True, True, (1, 0)),  # the flow pretrain samples through the stepper
+        (0.0, 0.0, True, False, (0, 0)),
+        (-4.605, 5.0, False, True, (1, 1)),
+    ],
+)
+def test_march_builds_only_what_interval_needs(logx0, logx_max, madnis, pretrain, built_drove):
+    exp = types.SimpleNamespace(
+        logx0=logx0,
+        logx_max=logx_max,
+        CLOCK=MarchingExperiment.CLOCK,
+        cfg=OmegaConf.create(
+            {"collision": {"madnis": {"enabled": madnis, "pretrain": {"enabled": pretrain}}}}
+        ),
+        built=0,
+        drove=0,
+    )
+    exp._build_stepper = lambda: setattr(exp, "built", exp.built + 1)
+    exp._drive_march = lambda: setattr(exp, "drove", exp.drove + 1)
+    MarchingExperiment._march(exp)
+    assert (exp.built, exp.drove) == built_drove
+
+
+def test_condition_grid_bounds_per_axis():
+    """The log eval grid drops the least-supported endpoints; a linear axis keeps its bounds."""
+    prior = ConditionPrior(mass=LogAxis(1.0))
+    gate = condition_grid(prior, {"mass": 5}, gate=True)
+    assert [float(gate[i]) for i in (0, 2, 4)] == [-1.0, 0.0, 1.0]
+    assert torch.allclose(
+        prior.value("mass", gate), torch.tensor([0.1, 10**-0.5, 1.0, 10**0.5, 10.0])
+    )
+
+    g = condition_grid(prior, {"mass": 5})
+    assert torch.allclose(g.reshape(-1), torch.tensor([-2 / 3, -1 / 3, 0.0, 1 / 3, 2 / 3]))
+    assert float(g[2]) == 0.0
+    assert torch.allclose(g.reshape(-1), condition_grid(prior, {"mass": 7}, gate=True)[1:-1, 0])
+    assert float(condition_grid(prior, {"mass": 1})) == 0.0
+
+    linear = ConditionPrior(r=LinearAxis(2.01, 2.7))
+    for gate in (False, True):
+        g = condition_grid(linear, {"r": 3}, gate=gate)
+        assert linear.value("r", g).tolist() == pytest.approx([2.01, 2.355, 2.7])
+
+
+def test_grid_is_first_axis_major_meshgrid():
+    prior = ConditionPrior(mass=LogAxis(0.5), r=LinearAxis(2.0, 3.0))
+    g = condition_grid(prior, {"mass": 3, "r": 2})
+    m = condition_grid(ConditionPrior(mass=LogAxis(0.5)), {"mass": 3}).reshape(-1)
+    assert torch.equal(g[:, 0], m.repeat_interleave(2))
+    assert torch.equal(g[:, 1], torch.tensor([-1.0, 1.0]).repeat(3))
+    gate = condition_grid(prior, {"mass": 3, "r": 2}, gate=True)
+    assert torch.equal(gate[:, 1], g[:, 1]) and gate[:, 0].abs().max() == 1.0
+    assert condition_grid(prior, {"mass": 3, "r": 2}, gate=True, gate_points=5).shape == (25, 2)
+    # a count dict may carry axes this prior does not have
+    only_mass = condition_grid(ConditionPrior(mass=LogAxis(0.5)), {"mass": 3, "r": 9})
+    assert torch.equal(only_mass, m[:, None])

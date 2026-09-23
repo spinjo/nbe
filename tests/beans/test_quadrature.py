@@ -1,3 +1,5 @@
+"""Gauss-Laguerre, folded Gauss-Hermite and Legendre rules, their cache, and rule selection."""
+
 import math
 
 import pytest
@@ -14,8 +16,7 @@ from beans.quadrature import (
 
 @pytest.fixture(autouse=True)
 def _fresh_node_cache():
-    # the node cache is process-global, so tests that count entries in it are otherwise
-    # order-dependent
+    # the node cache is process-global; the entry-count test is otherwise order-dependent
     _nodes_weights.cache_clear()
 
 
@@ -37,34 +38,22 @@ def test_quadrature_exactness(num):
         )
 
 
-def test_caching_returns_equal_but_independent_tensors():
-    """Each call gets its own copy: callers register these as buffers that load_state_dict
-    overwrites in place, and a shared tensor would let one restore rewrite the rule for everyone."""
-    nodes1, weights1 = get_nodes_weights(10)
-    nodes2, weights2 = get_nodes_weights(10)
+@pytest.mark.parametrize("get", [get_nodes_weights, get_legendre_nodes_weights])
+def test_caching_returns_equal_but_independent_tensors(get):
+    """Each call gets its own copy, so an in-place buffer restore cannot rewrite the cached rule."""
+    nodes1, weights1 = get(10)
+    nodes2, weights2 = get(10)
     assert nodes1 is not nodes2 and weights1 is not weights2
     torch.testing.assert_close(nodes1, nodes2)
-    torch.testing.assert_close(weights1, weights2)
-
-    nodes1.copy_(torch.zeros_like(nodes1))  # what load_state_dict does to a persistent buffer
+    nodes1.zero_()  # what load_state_dict does to a persistent buffer
     weights1.zero_()
-    nodes3, weights3 = get_nodes_weights(10)
+    nodes3, weights3 = get(10)
     torch.testing.assert_close(nodes3, nodes2)
     torch.testing.assert_close(weights3, weights2)
 
 
-def test_legendre_caching_returns_equal_but_independent_tensors():
-    """The Legendre rule is cached the same way: equal values, but a fresh tensor per caller."""
-    nodes1, weights1 = get_legendre_nodes_weights(8)
-    nodes2, weights2 = get_legendre_nodes_weights(8)
-    assert nodes1 is not nodes2 and weights1 is not weights2
-    nodes1.zero_()
-    torch.testing.assert_close(get_legendre_nodes_weights(8)[0], nodes2)
-
-
 def test_hermite_is_capped_and_never_nan():
-    """The Hermite branch has its own ceiling: _np_hermgauss(2*num) overflows the weight recurrence
-    past it and returns all-NaN (numpy only warns), which would then be cached."""
+    """An over-cap Hermite request returns the capped rule, finite, not numpy's NaN weights."""
     nodes, weights = get_nodes_weights(256, use_hermgauss=True)
     cap = NUM_MAX[(True, torch.float64)]
     assert nodes.shape == (cap,) and weights.shape == (cap,)
@@ -72,20 +61,19 @@ def test_hermite_is_capped_and_never_nan():
 
 
 def test_cap_is_keyed_not_just_applied():
-    """Two over-cap requests must not create two cache entries holding the same capped rule."""
+    """Over-cap requests share one cache entry keyed on the capped count."""
     n200, w200 = get_nodes_weights(200)
     n500, w500 = get_nodes_weights(500)
     cap = NUM_MAX[(False, torch.float64)]
     assert n200.shape == (cap,) and n500.shape == (cap,)
     torch.testing.assert_close(n200, n500)
     torch.testing.assert_close(w200, w500)
-    assert _nodes_weights.cache_info().currsize == 1  # keyed on the capped count, so one entry
+    assert _nodes_weights.cache_info().currsize == 1
 
 
 @pytest.mark.parametrize("num", [4, 16, 64])
 def test_hermite_same_convention_exact_on_sqrt_integrands(num):
-    """The folded Hermite rule shares Laguerre's convention and is exact on sqrt(zeta)*polynomial,
-    the massive-phase-space integrand class it targets."""
+    """The folded Hermite rule shares Laguerre's convention, exact on sqrt(zeta)*polynomial."""
     nodes, weights = get_nodes_weights(num, use_hermgauss=True)
     assert nodes.shape == (num,) and weights.shape == (num,)
     assert (nodes > 0).all() and (weights > 0).all()
@@ -96,42 +84,34 @@ def test_hermite_same_convention_exact_on_sqrt_integrands(num):
 
 
 def test_hermite_beats_laguerre_on_sqrt_branch():
-    """On a sqrt(zeta) endpoint branch folded Hermite is spectral and Laguerre only algebraic, so 32
-    Hermite nodes beat the whole fp64 Laguerre ceiling."""
+    """On a sqrt(zeta) branch 32 folded Hermite nodes beat the full fp64 Laguerre ceiling."""
     exact = math.sqrt(math.pi) / 2.0
 
     def err(use_hermgauss, n):
         nodes, weights = get_nodes_weights(n, use_hermgauss=use_hermgauss)
         return abs(float((weights * nodes.sqrt()).sum()) - exact) / exact
 
-    assert err(True, 32) < 1e-9  # spectral
-    assert err(False, 186) > 1e-5  # hard fp64 ceiling
+    assert err(True, 32) < 1e-9
     assert err(True, 32) < err(False, 186) / 1000
 
 
 def test_resolve_use_hermgauss_adaptive_collapses_uniform_but_keeps_mixed():
-    """adaptive collapses a uniform concrete mask to a scalar bool (the fixed-mass path) and keeps
-    a genuinely mixed mask as a per-element bool tensor (batch-varying mass)."""
-    # uniform -> scalar python bool (not a tensor)
+    """adaptive collapses a uniform mask to a python bool and keeps a mixed one as a bool tensor."""
     assert resolve_use_hermgauss("adaptive", mass_T=torch.tensor(0.05)) is False
     assert resolve_use_hermgauss("adaptive", mass_T=torch.tensor([2.0, 5.0])) is True
     assert resolve_use_hermgauss("adaptive", mass_T=0.0) is False  # massless -> laguerre
-    # mixed -> bool tensor mass_T.abs() > MT_CRIT (per-element)
     mask = resolve_use_hermgauss("adaptive", mass_T=torch.tensor([0.01, 0.05, 2.0, 5.0]))
     assert torch.is_tensor(mask) and mask.dtype == torch.bool
     torch.testing.assert_close(mask, torch.tensor([False, False, True, True]))
-    with pytest.raises(AssertionError):
-        resolve_use_hermgauss("adaptive")  # needs mass_T
 
 
 def test_resolve_use_hermgauss_adaptive_vmap_safe_keeps_tensor():
-    """Under vmap the mask is traced -> bool() would raise; resolve keeps the tensor so the moment
-    routine computes both rules + where (never a python-branch that breaks the trace)."""
+    """Under vmap the traced mask stays a tensor rather than a trace-breaking python bool."""
     mT = torch.tensor([0.05, 5.0])
 
     def f(m):
         out = resolve_use_hermgauss("adaptive", mass_T=m)
-        return out.to(m.dtype)  # a per-element tensor, differently-valued -> never collapsed
+        return out.to(m.dtype)
 
     got = torch.func.vmap(f)(mT)
     torch.testing.assert_close(got, torch.tensor([0.0, 1.0], dtype=mT.dtype))

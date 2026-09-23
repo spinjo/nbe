@@ -1,49 +1,20 @@
-# Scenario iia of arXiv:2603.22391 at ONE (m_phi, r) point, with mixing: the `bsm` overlay (the
-# phi/A' equation of state) on neff_fast. The neutrino sector is untouched, so the only change is
-# the EM equation of state. Paper Fig. 2: N_eff rises ~1.5 at m_phi = 1 MeV to ~3.03 at 30 MeV.
+# Scenario iia of arXiv:2603.22391 at one (m_phi, r) point: the bsm overlay on neff_fast.
 #   venv/bin/python run.py --config-name=neff_bsm model.bsm.m_phi=10 model.bsm.r=2.01
-#
-# PRECISION IS neff_fast's, INHERITED AND NOT RESTATED: neff_atao (ATAO-(V,0) mixing) x
-# neff_screening (rtol 6.25e-6, dlogx_max 0.025, dlogx_min 0.005, atol 1e-8), collision.nsamples
-# 4000 = 1000 per carrier x 4. Read neff_fast.yaml and neff_screening.yaml for what that costs and
-# what it gives up; quote nothing from this file below 1e-5 without composing neff_converged.
-# TWO things move off neff_fast, set HERE so the conditional child neff_bsm_cond inherits them and
-# the pair differs in the conditioning only -- which is what makes (plane at a point) - (point) an
-# amortization gap:
-#
-#   batchsize 1000    a single-point march would run neff_screening's 500; in the child every row is
-#                     its own (m_phi, r), so the batch is the control-point coverage of the heads.
-#   picard policy     min_iters 15 / max_iters 60 / cap_commits. min_iters >= 1 is required by the
-#                     child (its exits compare redrawn rows).
-# test1/test2 measured the gap (~1e-3) at batchsize 2000 / min_iters 15; at m 10 min_iters 30 moved
-# the point by only -3.9e-5. min_iters 5 with batchsize 1000 stalls the child on its third step
-# (nbe16, 2026-09-23).
-# ON THE MIXING LEG since 2026-09-20 (was neff_nomix). ATAO costs a third eigenstate and buys the
-# +5.6e-4 imprint, which under BSM rides on a T_EM that has moved by up to 0.25, so it is not simply
-# additive with the SM value. The frame is safe here: its matter term reads
-# electron.ideal_rho_plus_P, which BSMEMParticle.prepare leaves as the e+- pair alone (the BSM
-# (rho, P) is added AFTER super().prepare() captured it), so phi/A' never enter H_eff. Pinned by
-# tests/experiments/test_neff_bsm_particle.py::test_ideal_rho_plus_P_excludes_the_bsm_species.
-#
-# The BSM keys themselves live in config/bsm.yaml, so neff_bsm_emonly can reuse them on a leg that
-# has no neutrino sector at all. qed_order is the family default 5 (it was pinned to the paper's
-# own 3 while this file fed the archived plane). The plane is a BSM - SM difference, so the order
-# largely cancels in it; set model.background.qed_order=3 to compare against an archived arm.
-# thermal_mass is inherited (the archived arms ran without it; as an SM rate effect it is expected
-# to largely cancel in the difference, unmeasured).
+# batchsize and the Picard policy are set here, not in neff_bsm_cond, so the pair differs in the
+# conditioning only and (plane at a point) - (point) is an amortization gap.
 defaults:
- - neff_fast          # = neff_atao (LEG) x neff_screening (RUNG); every precision value lives there
- - bsm                # the phi/A' equation of state, as an overlay
+ - neff_fast
+ - bsm
  - _self_
 
-exp_type: neff_iia_atao   # the experiment class (run.py); not inherited, or neff_atao's would run
-                          # a plain SM march with the BSM keys silently ignored
+exp_type: neff_bsm_atao   # must be set here, or neff_atao's class runs and silently ignores the
+                          # BSM keys
 exp_name: neff_bsm
 
 training:
- batchsize: 1000       # see the header; shared with neff_bsm_cond
+ batchsize: 1000       # in the conditional child every row is its own point: the heads' coverage
 
 picard:
- min_iters: 15         # see the header; shared with neff_bsm_cond
+ min_iters: 15         # >= 1: the conditional child redraws its control points every iterate
  max_iters: 60
  cap_commits: true     # the deadlock guard

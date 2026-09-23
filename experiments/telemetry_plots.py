@@ -1,10 +1,20 @@
-"""stepping.pdf rendering for experiments.telemetry; matplotlib is imported lazily to stay headless."""
+"""stepping.pdf rendering for experiments.telemetry; matplotlib is imported lazily (headless)."""
 
 import math
 
-from experiments.telemetry import REASONS
-
 _FIGSIZE = (7.0, 4.0)
+
+# Picard exit reasons, healthiest first; cfl and err are post-loop gates that overwrite the rest.
+REASONS = (
+    "fixed-iters",
+    "tol-conv",
+    "mc-floor",
+    "plateau",
+    "diverged",
+    "max-iters",
+    "cfl",
+    "err",
+)
 
 
 def _unzip(points):
@@ -23,27 +33,8 @@ def _xy(clock, vals):
     return _unzip(pts)
 
 
-def _cumsum(clock, vals, skip=None):
-    if not vals:
-        return [], []
-    drop = {i for i, h in enumerate(skip or ()) if h}
-    xs, ys, total = [], [], 0.0
-    for i, (x, v) in enumerate(zip(clock, vals, strict=True)):
-        if i in drop or v is None or math.isnan(v):
-            continue
-        total += float(v)
-        xs.append(x)
-        ys.append(total)
-    return xs, ys
-
-
 def _positive(xs, ys):
     return _unzip([(x, y) for x, y in zip(xs, ys, strict=True) if y > 0])
-
-
-def _split_signed(xs, ys):
-    # (positive branch, |negative| branch): a log axis readable through zero without symlog
-    return _positive(xs, ys), _unzip([(x, -y) for x, y in zip(xs, ys, strict=True) if y < 0])
 
 
 def _draw(ax, xs, ys, *, color="C0", label=None, ls="-"):
@@ -58,7 +49,9 @@ def _draw(ax, xs, ys, *, color="C0", label=None, ls="-"):
 
 
 def _draw_signed(ax, xs, ys, *, color="C0", label=None):
-    (px, py), (nx, ny) = _split_signed(xs, ys)
+    # |negative| branch dashed: a log axis readable through zero without symlog
+    px, py = _positive(xs, ys)
+    nx, ny = _unzip([(x, -y) for x, y in zip(xs, ys, strict=True) if y < 0])
     drew = _draw(ax, px, py, color=color, label=label)
     drew |= _draw(ax, nx, ny, color=color, ls="--")
     return drew
@@ -71,8 +64,8 @@ def _hlines(ax, values):
 
 
 class Pages:
-    """Page factory for one stepping.pdf: `page` renders, `multi` and its delegates build the
-    `draw(ax)` callables it takes, and `refs` holds the guide-line values."""
+    """Page factory for one stepping.pdf: page renders, multi and its delegates build the draw(ax)
+    callables it takes, and refs holds the guide-line values."""
 
     def __init__(self, tel, pdf, plt, refs):
         self.tel = tel
@@ -132,12 +125,15 @@ class Pages:
     def scalar(self, name, **kw):
         return self.multi([(None, self.tel.step.get(name, []))], **kw)
 
-    def species(self, name, **kw):
-        lines = [
-            (rf"$p_{j}$" if self.ns > 1 else None, self.tel.species_line(name, j))
-            for j in range(self.ns)
+    def species_lines(self, name, prefix=""):
+        tags = [rf"$p_{j}$" for j in range(self.ns)] if self.ns > 1 else [""]
+        return [
+            (f"{prefix} {tag}".strip() or None, self.tel.species_line(name, j))
+            for j, tag in enumerate(tags)
         ]
-        return self.multi(lines, **kw)
+
+    def species(self, name, **kw):
+        return self.multi(self.species_lines(name), **kw)
 
 
 def plot_stepping(tel, pdf, refs):
@@ -158,31 +154,18 @@ def plot_stepping(tel, pdf, refs):
 
 
 def _outcome_pages(pg):
-    for name, phys, ylabel in (
-        ("n_over_n0", "number", r"$n/n_0$"),
-        ("e_over_e0", "energy", r"$e/e_0$"),
-    ):
-        pg.page(
-            "Outcome",
-            f"{phys} density relative to its initial value",
-            pg.scalar(name, ylabel=ylabel, hlines=(1.0,)),
-        )
-    # a held slot's Picard motion was rolled back, so it must not enter the running sum
-    held = pg.tel.step.get("held", [])
-    for c, phys in (("n", "number"), ("E", "energy")):
-
-        def cumdrift(ax, c=c):
-            xs, ys = _cumsum(pg.clock, pg.tel.species_line(f"drift_{c}", 0), skip=held)
-            drew = _draw(ax, xs, ys)
-            ax.axhline(0.0, color="k", ls="--", lw=0.5)
-            ax.set_ylabel(rf"$\Sigma\,\mathrm{{drift}}_{c}$")
-            return drew
-
-        pg.page(
-            "Outcome",
-            f"cumulative per-step {phys} drift (running sum over committed slots only, species 0)",
-            cumdrift,
-        )
+    pg.page(
+        "Outcome",
+        "number and energy density relative to their initial values",
+        pg.multi(
+            [
+                (r"$n/n_0$", pg.tel.step.get("n_over_n0", [])),
+                (r"$e/e_0$", pg.tel.step.get("e_over_e0", [])),
+            ],
+            ylabel="relative to initial",
+            hlines=(1.0,),
+        ),
+    )
 
 
 def _mc_variance_pages(pg):
@@ -190,13 +173,12 @@ def _mc_variance_pages(pg):
     ess_guides = [batch, 0.1 * batch] if batch else ()
     pg.page(
         "MC variance",
-        "effective sample size of the collision-flux weights s/q (draws carrying the committed step)",
+        "effective sample size of the collision-flux weights s/q of the committed step",
         pg.species("ess", ylabel="ess", scale="log", hlines=ess_guides),
     )
     pg.page(
         "MC variance",
-        "IS-integrated MC std over integrated |C/H| (per-sample sampling quality; compare across "
-        "runs at equal collision.nsamples — the madnis variance-reduction meter)",
+        "IS-integrated MC std over integrated |C/H|, comparable at equal collision.nsamples",
         pg.species("sigma_rel", ylabel="sigma_rel", scale="log"),
     )
 
@@ -206,38 +188,21 @@ def _time_pages(pg):
     pg.page(
         "Time discretization",
         f"step size in {pg.xlabel}; guide lines = dlogx_min / dlogx_max",
-        pg.scalar(
-            "dt", ylabel="dt", scale="log", hlines=(refs.get("dlogx_min"), refs.get("dlogx_max"))
-        ),
+        pg.scalar("dt", ylabel="dt", scale="log", hlines=(refs["dlogx_min"], refs["dlogx_max"])),
     )
     pg.page(
         "Time discretization",
         "embedded local error in the atol/rtol/noise scale; guide = pi tol (accept if err <= tol)",
-        pg.scalar(
-            "err", ylabel="err (WRMS embedded error)", scale="log", hlines=(refs.get("pi_tol"),)
-        ),
+        pg.scalar("err", ylabel="err (WRMS embedded error)", scale="log", hlines=(refs["pi_tol"],)),
     )
 
 
 def _fit_quality_pages(pg):
-    tel = pg.tel
-
-    def fres(ax):
-        curve = pg.scalar("fres", ylabel="fres (1 = noise/tol floor)", scale="log", hlines=(1.0,))
-        drew = curve(ax)
-        conv = tel.step.get("converged", [])
-        if drew and conv:
-            # npz round-trip stores converged as 0.0/1.0, so test truthiness
-            bad = [
-                (x, v)
-                for x, v, c in zip(pg.clock, tel.step["fres"], conv, strict=True)
-                if v is not None and v > 0 and not c
-            ]
-            if bad:
-                ax.plot(*_unzip(bad), "rx", ms=8, label="not converged")
-        return drew
-
-    pg.page("Fit quality", "Picard-exit fit residual, normalized so 1 = the noise/tol floor", fres)
+    pg.page(
+        "Fit quality",
+        "Picard-exit fit residual, normalized so 1 = the noise/tol floor",
+        pg.scalar("fres", ylabel="fres (1 = noise/tol floor)", scale="log", hlines=(1.0,)),
+    )
     pg.page(
         "Fit quality",
         "number of Picard iterations taken this step",
@@ -263,31 +228,16 @@ def _invariant_drift_pages(pg):
 
 
 def _pin_tracking_pages(pg):
-    tel, clock, cmap, ns = pg.tel, pg.clock, pg.cmap, pg.ns
-
-    def solve_mot(c):
-        motion = pg.species(f"solve_mot_{c}", ylabel=f"solve_mot_{c} / pin_{c}", signed=True)
-
-        def draw(ax):
-            drew = motion(ax)
-            for j in range(ns):
-                xs, ys = _xy(clock, tel.species_line(f"pin_{c}", j))
-                pts = [(x, abs(y)) for x, y in zip(xs, ys, strict=True) if y]
-                if pts:
-                    ax.plot(*_unzip(pts), ":", lw=1, color=cmap(j), alpha=0.6)
-                    drew = True  # the pin series alone is worth a page
-            if drew:
-                ax.set_yscale("log")
-            return drew
-
-        return draw
-
     for c, phys in (("n", "number"), ("E", "energy")):
         pg.page(
             "Pin tracking",
-            f"{phys} motion of the shape solve (its second-order curvature leak) vs what the pin "
-            "then transported (dotted); solid: >0, dashed: <0",
-            solve_mot(c),
+            f"{phys} motion of the shape solve (its curvature leak) vs what the pin then "
+            "transported; solid: >0, dashed: <0",
+            pg.multi(
+                pg.species_lines(f"solve_mot_{c}", "solve") + pg.species_lines(f"pin_{c}", "pin"),
+                ylabel=f"solve_mot_{c} / pin_{c}",
+                signed=True,
+            ),
         )
     pg.page(
         "Pin tracking",
@@ -306,17 +256,12 @@ def _stepper_health_pages(pg):
     pg.page(
         "Stepper health",
         "Fisher-Rao step length (distribution-space CFL); guide = cfl_guard",
-        pg.scalar("cfl", ylabel="cfl", scale="log", hlines=(pg.refs.get("cfl_guard"),)),
+        pg.scalar("cfl", ylabel="cfl", scale="log", hlines=(pg.refs["cfl_guard"],)),
     )
     pg.page(
         "Stepper health",
-        "wall-clock seconds spent on the slot",
-        pg.scalar("wall_dt", ylabel="wall-clock / slot (s)", scale="log"),
-    )
-    pg.page(
-        "Stepper health",
-        "wall split of the committed attempt: collision sampling+integrand vs madnis flow training",
-        pg.multi(["wall_coll", "wall_train"], ylabel="wall (s)", scale="log"),
+        "wall-clock per slot, and the committed attempt's collision and madnis-training share",
+        pg.multi(["wall_dt", "wall_coll", "wall_train"], ylabel="wall (s)", scale="log"),
     )
     pg.page(
         "Stepper health",
@@ -331,7 +276,6 @@ _PICARD_METRICS = [
     ("step_scale", "line-search step scale", False),
     ("redchi2", "robust reduced chi^2", True),
     ("sval", "Fisher solve loss", True),
-    # gd reports the raw gradient norm, natgrad the applied update norm -- not comparable
     ("madnis_gnorm", "madnis flow gradient norm", True),
     ("madnis_ess", "madnis regression-weight ESS", False),
 ]

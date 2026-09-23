@@ -28,7 +28,5 @@ class ParameterTrajectory:
     def state_dict(self):
         return {"snaps": self._snaps}
 
-    def load_state_dict(self, sd, device):
-        self._snaps = {
-            logx: {k: v.to(device) for k, v in snap.items()} for logx, snap in sd["snaps"].items()
-        }
+    def load_state_dict(self, sd):
+        self._snaps = sd["snaps"]

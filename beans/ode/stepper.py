@@ -8,13 +8,11 @@ from functools import partial
 import torch
 import torch.func
 
-from ..conditioning import ConditionPrior
+from ..condition import ConditionPrior
 from ..natgrad.pins import fisher_weight
 from ..stratified import sample_stratified
-from .schemes import SchemeInputs
 
-# One species' frozen previous solution, the multistep history carry.
-# params: theta-dependent; consts: theta-independent.
+# one species' frozen previous solution: theta-dependent params, theta-independent consts
 FrozenSolution = namedtuple("FrozenSolution", ["params", "consts"])
 
 
@@ -24,8 +22,7 @@ def _at(items, k):
 
 @dataclass
 class PicardConfig:
-    """The inner loop's budget and exit criteria; knobs documented at config `picard`
-    (config/march.yaml)."""
+    """The inner loop's budget and exit criteria; knobs documented in config/march.yaml."""
 
     max_iters: int = 30
     min_iters: int = 0
@@ -47,8 +44,7 @@ class PicardConfig:
         if self.min_iters >= self.max_iters and not self.cap_commits:
             raise ValueError(
                 f"picard.min_iters={self.min_iters} collides with max_iters={self.max_iters}: "
-                f"every step would exit cap/max-iters and the march cannot advance "
-                f"(set picard.cap_commits to make that exit commit)"
+                "no step can commit without picard.cap_commits"
             )
         if self.fixed_iters is not None and self.fixed_iters > self.max_iters:
             raise ValueError(
@@ -57,9 +53,8 @@ class PicardConfig:
         exits = (self.fixed_iters, self.inner_tol, self.chi2_acc, self.eta_plateau)
         if not self.cap_commits and all(v is None for v in exits):
             raise ValueError(
-                "picard has no reachable accept criterion, so no step can ever be committed: arm "
-                "one of picard.fixed_iters, .inner_tol, .chi2_acc, .eta_plateau, or set "
-                "picard.cap_commits"
+                "picard has no reachable accept criterion: arm fixed_iters, inner_tol, chi2_acc, "
+                "eta_plateau or cap_commits"
             )
 
 
@@ -77,8 +72,7 @@ class ErrorNorm:
 
 @dataclass
 class _Iterate:
-    """What one Picard iterate assembled. `condition` is the (Ns, dim) control points it was drawn
-    at; every other field is a list indexed like self.particles."""
+    """What one Picard iterate assembled; every list is indexed like self.particles."""
 
     condition: torch.Tensor  # the control points THIS iterate used, not necessarily the step's
     ys: list  # (Ns,) outer momenta
@@ -129,17 +123,14 @@ class ODEStepper:
         self.error_norm = error_norm or ErrorNorm()
         self.condition0 = condition0  # (1, condition_dim) reference control point
         self.condition_prior = condition_prior or ConditionPrior()
-        # a conditional march redraws its control points every iterate (see _assemble), so every
-        # residual exit differences across draws and an it=0 accept would read one draw alone
+        # a conditional march redraws its rows every iterate, so an it=0 accept reads one draw
         if (
             self.condition_prior.dim
             and self.picard.fixed_iters is None
             and self.picard.min_iters < 1
         ):
             raise ValueError(
-                "a conditional march redraws its control points every Picard iterate, so its "
-                "residual exits compare different draws: set picard.fixed_iters, or "
-                "picard.min_iters >= 1"
+                "a conditional march needs picard.fixed_iters or picard.min_iters >= 1"
             )
         self.batchsize = batchsize  # Ns outer samples
         self.nsamples = nsamples  # inner MC samples for the collision integral
@@ -195,10 +186,8 @@ class ODEStepper:
 
     @torch.no_grad()
     def _residual_metrics(self, itr):
-        """(redchi2, sval, fres, err) from one pass over r = g - g_target, each maxed over species;
-        `err` is None where no embedded estimate exists."""
-        g_targets, g_minuses, err_stds = itr.g_targets, itr.g_minuses, itr.err_stds
-        weights, gs, errs = itr.weights, itr.gs, itr.errs
+        """(redchi2, sval, fres, err) of r = g - g_target, worst species; err None if absent."""
+        g_targets, err_stds, gs, errs = itr.g_targets, itr.err_stds, itr.gs, itr.errs
         n = len(self.particles)
         en = self.error_norm
         noisefree = [
@@ -211,8 +200,8 @@ class ODEStepper:
             r = gs[j].reshape(-1) - g_targets[j].reshape(-1)
             std = err_stds[j].reshape(-1)
             # err_std is the damped noise; the plain std lets the chi2 gate accept at iteration 0
-            scales.append(en.atol + en.rtol * g_minuses[j].reshape(-1).abs() + en.c_mc * std)
-            sv.append((r * r * weights[j].reshape(-1)).sum())
+            scales.append(en.atol + en.rtol * itr.g_minuses[j].reshape(-1).abs() + en.c_mc * std)
+            sv.append((r * r * itr.weights[j].reshape(-1)).sum())
             fr.append(((r / scales[j]) ** 2).sum())
             if noisefree[j]:
                 sc = en.noisefree_atol + en.noisefree_rtol * g_targets[j].reshape(-1).abs()
@@ -229,8 +218,7 @@ class ODEStepper:
         chi_by = [v if noisefree[j] else v / self._CHI2_1_MEDIAN for j, v in enumerate(got[:n])]
         fres_by = [v / rows for v in got[2 * n : 3 * n]]
         sval_by = [v / rows for v in got[n : 2 * n]]
-        err_by = None if err_terms is None else [math.sqrt(v) for v in got[3 * n :]]
-        err = None if err_by is None else self._worst(err_by)
+        err = None if err_terms is None else math.sqrt(self._worst(got[3 * n :]))
         return self._worst(chi_by), max(sval_by), self._worst(fres_by), err
 
     @staticmethod
@@ -247,15 +235,14 @@ class ODEStepper:
         return (ref - sval_hist[-1]) <= eta_plateau * ref
 
     def _exit_decision(self, it, redchi2, fres, sval, err, sval_hist):
-        """(flag, reason) for this iterate, or (None, None) to keep solving; every accept is gated
-        on applied GN steps (`it`, not it+1), the divergence reject is not."""
+        """(flag, reason), or (None, None) to keep solving; accepts gate on applied GN steps."""
         c = self.picard
         sval_hist.append(sval)
-        rel = c.inner_tol is not None and err is not None and math.sqrt(fres) <= c.inner_tol * err
         can_accept = it >= c.min_iters
         if c.fixed_iters is not None:
             # the only exit is the count, so no decision conditions on a noise realization
             return ("healthy", "fixed-iters") if it + 1 >= c.fixed_iters else (None, None)
+        rel = c.inner_tol is not None and err is not None and math.sqrt(fres) <= c.inner_tol * err
         if it >= 1 and can_accept and rel:
             # the it >= 1 floor stops a march freezing at iterate 0
             return "healthy", "tol-conv"
@@ -275,8 +262,7 @@ class ODEStepper:
         return None, None
 
     def _pin_batch(self, condition, itr):
-        """Per-species GN batch items (condition, y, target, weights, PinChannel, fresh-Fisher
-        closure), the closure re-evaluated at each line-search candidate."""
+        """Per-species (condition, y, target, weights, PinChannel, line-search Fisher closure)."""
         channels = self.pins.build(itr.ys, itr.g_targets, itr.weights, itr.qs, itr.gs)
         return [
             (
@@ -291,7 +277,7 @@ class ODEStepper:
         ]
 
     @torch.no_grad()
-    def cfl_step(self, condition, itr):
+    def _cfl_step(self, condition, itr):
         # sqrt(<dg,dg>_W / <g,g>_W) in the solver's own metric, max over species
         worst = 0.0
         for j, p in enumerate(self.particles):
@@ -305,8 +291,7 @@ class ODEStepper:
 
     @torch.no_grad()
     def _freeze_previous(self, logx_minus, condition):
-        """Prepare every species at logx_minus and snapshot the previous solution as the frozen
-        (params, consts) pair per species."""
+        """Prepare every species at logx_minus and snapshot its (params, consts) solution."""
         for p in self.all_particles:
             p.set_logx(logx_minus)
             p.prepare(condition)
@@ -323,26 +308,18 @@ class ODEStepper:
         return params_minus, consts_minus
 
     def _assemble(self, condition, dlogx, frozen, history, it):
-        """One Picard iterate: draw the outer batch, evaluate the collision at the live state,
-        build each species' target and GN fit weights. `condition` is the step attempt's draw; a
-        conditional march draws its own control points here instead, so each step sees
-        n_iterates x batchsize of them. That is sound because the frozen solution is a FUNCTION
-        (params + row-invariant consts) replayed at whatever rows the iterate holds -- nothing in
-        the target is tied to the attempt's rows."""
+        """One Picard iterate; a conditional march redraws its rows, the frozen solution replays."""
         params_minus, consts_minus = frozen
         old, dlogx_prev, old2, dlogx_prev2 = history
-        # no axes: keep the attempt's tensor. sample_condition would hand back a fresh
-        # condition0.expand() object, and the flux coupling keys its hoist on tensor IDENTITY, so an
-        # unconditional march would re-hoist every iterate for nothing
+        # no axes: keep the attempt's tensor, the flux coupling keys its hoist on tensor identity
         if self.condition_prior.dim:
             condition = self.sample_condition(self.batchsize)
         # every collision reads every species' f, so prepare all before assembling any step term
         for p in self.all_particles:
             p.prepare(condition)
         ys, g_targets, errs, err_stds, g_minuses, live_steps = [], [], [], [], [], []
-        # the bath's per-iterate hooks read the rows too: the flux coupling differences the live
-        # fit against a snapshot, and both sides have to sit on the same control points
-        self.bath.before_assemble(self, condition, dlogx, history, it)
+        # the flux coupling differences the live fit against a snapshot at these same rows
+        self.bath.before_assemble(self, condition, dlogx, frozen, history, it)
         for j, p in enumerate(self.particles):
             y = self.draw_outer(p, 1).reshape(-1).detach()  # (Ns,) outer momenta
             live = self.bath.get_collision_step_term(
@@ -359,17 +336,14 @@ class ODEStepper:
             if live.kappa is not None:
                 g_live = p.fit_quantity(condition, y).reshape(-1).detach()
             target = self.scheme.build(
-                SchemeInputs(
-                    g_minus,
-                    live,
-                    dlogx,
-                    g_prev=g_prev,
-                    dlogx_prev=dlogx_prev,
-                    g_prev2=g_prev2,
-                    dlogx_prev2=dlogx_prev2,
-                    kappa=live.kappa,
-                    g_live=g_live,
-                )
+                g_minus,
+                live,
+                dlogx,
+                g_prev=g_prev,
+                dlogx_prev=dlogx_prev,
+                g_prev2=g_prev2,
+                dlogx_prev2=dlogx_prev2,
+                g_live=g_live,
             )
             ys.append(y)
             g_targets.append(target.g_target)
@@ -378,22 +352,15 @@ class ODEStepper:
             g_minuses.append(g_minus)
             live_steps.append(live)
 
-        weights, qs, gs = [], [], []
-        for j, p in enumerate(self.particles):
-            w_j, g_j, q_j = self._gn_inputs(p, condition, ys[j])
-            weights.append(w_j)
-            qs.append(q_j)
-            gs.append(g_j.reshape(-1))
+        inputs = [self._gn_inputs(p, condition, y) for p, y in zip(self.particles, ys, strict=True)]
+        weights, gs, qs = (list(col) for col in zip(*inputs, strict=True))
         return _Iterate(
             condition, ys, g_targets, g_minuses, errs, err_stds, live_steps, weights, qs, gs
         )
 
     def run_step(self, logx_minus, logx_new, old_solutions=None, dlogx_prevs=None):
-        """One logx-step, warm-started from the live (logx_minus) params and leaving them at the
-        logx_new solution. `old_solutions` is [FrozenSolution list at g_{n-1}, at g_{n-2}] (newest
-        first; missing or short self-starts a rung lower) and `dlogx_prevs` the parallel
-        [h_n, h_{n-1}]. Returns a control-flow dict; an observer sees every iterate and the step."""
-        # truncated to the rungs this scheme consumes, so every consumer only tests for None
+        """One logx-step from the live params; old_solutions and dlogx_prevs are newest first."""
+        # truncated to the snapshots this scheme keeps, so every consumer only tests for None
         n_prev = self.scheme.n_prev_solutions
         history = (
             _at(old_solutions, 0) if n_prev >= 1 else None,
@@ -401,10 +368,7 @@ class ODEStepper:
             _at(old_solutions, 1) if n_prev >= 2 else None,
             _at(dlogx_prevs, 1) if n_prev >= 2 else None,
         )
-        # one outer batch for everything: the collision requires B=Ns. On a
-        # conditional march this is only the attempt's draw -- the one the frozen snapshot
-        # and the bath's hoist are built at; each iterate then draws its own (see _assemble), and
-        # everything downstream of the loop reads itr.condition, the terminal iterate's rows
+        # the attempt's draw, for the frozen snapshot; loop rows are itr.condition
         condition = self.sample_condition(self.batchsize)
         dlogx = logx_new - logx_minus
 
@@ -414,7 +378,6 @@ class ODEStepper:
             observer.on_step_begin(self)
         for p in self.all_particles:
             p.set_logx(logx_new)
-        self.bath.begin_attempt(self, condition, frozen, history)
         sval_hist = []
         self.pins.begin_step()
         # a capped iterate is an ordinary one that ran out of budget, not a failed solve
@@ -441,9 +404,6 @@ class ODEStepper:
                 info = self.optimizer.step_batch(batch, apply=apply_now) or {}
                 # after the shape GN; runs with both pins off too, to keep the checkpoint fresh
                 self.pins.solve(itr.condition, itr.ys, itr.qs)
-            else:
-                self.pins.clear()
-            self.pins.end_iteration(accumulate=did_pin)
             if observer is not None:
                 observer.on_iterate(self, info, redchi2, fres, sval)
             if flag is not None:  # accepted (noop/healthy) or rejected (stall): theta left in place
@@ -451,7 +411,6 @@ class ODEStepper:
         else:
             # out of budget without committing; the stale metrics are harmless, this rolls back
             flag, reason = "cap", "max-iters"
-        used = it + 1
 
         # multistep carry: this step's frozen g_n is next step's g_{n-1}
         solution_carry = (
@@ -467,7 +426,7 @@ class ODEStepper:
             # the terminal iteration wrote theta past the state it prepared at
             for p in self.all_particles:
                 p.prepare(itr.condition)
-        cfl = None if self.cfl_guard is None else self.cfl_step(itr.condition, itr)
+        cfl = self._cfl_step(itr.condition, itr)
         if accepted:
             if err_trusted and self.tol is not None and err is not None:
                 accepted = err <= self.tol
@@ -482,7 +441,7 @@ class ODEStepper:
             "reason": reason,
             "converged": accepted,
             "usable": usable,
-            "iters": used,
+            "iters": it + 1,
             "fres": fres,
             "err": err,
             "err_trusted": err_trusted,  # False -> the accuracy gate skipped it, so must the PI

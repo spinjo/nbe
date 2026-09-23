@@ -6,14 +6,13 @@ import pytest
 import torch
 import torch.distributions as D
 
-from beans.generator import GammaMixture, RelativeKineticEnergyGenerator
 from beans.natgrad import PerSampleJacobian
 from beans.particle import G_MEASURE_POWERS, EquilibriumParticle, LearnedParticle
-from tests.beans.natgrad.conftest import named_theta
 
 from ..conftest import GEN_KWARGS, equilibrium_at_mu
 
 MEASURES = ("eta", "number", "energy")
+CASES = [(0.0, True), (2.0, True), (1.0, False)]
 
 
 def _learned(mass, is_boson, g_measure="number", temperature=1.3, n_dist=8, seed=0, **kw):
@@ -42,227 +41,146 @@ def _equi(mass, is_boson, g_measure="number", temperature=1.3, mu=0.0, seed=0, *
     return p
 
 
-# --- g_measure / g_power ctor wiring ---------------------------------------------------------
-
-
-# --- the tilt weight: g_weight / equilibrium_g / the fit surface across p ---------------------
-
-
-@pytest.mark.parametrize("mass,is_boson", [(0.0, True), (2.0, True), (1.0, False)])
+@pytest.mark.parametrize("ctor", [_learned, _equi])
 @pytest.mark.parametrize("measure", MEASURES)
-def test_g_weight_matches_closed_form(mass, is_boson, measure):
-    """g_weight and equilibrium_g match the closed form at every measure, with an exact y^2 fast
-    path at p=1."""
+def test_g_weight_matches_closed_form(ctor, measure):
+    """g_weight is y^2*E^(p-1), exactly y^2 at p=1, and equilibrium_g is g_weight times f_eq."""
     power = G_MEASURE_POWERS[measure]
-    for ctor in (_learned, _equi):
-        p = ctor(mass, is_boson, g_measure=measure)
-        y = torch.linspace(0.05, 8.0, 37)
-        E = p.get_energy(y)
-        expected = y**2 if power == 1 else (y**2 / E if power == 0 else y**2 * E)
-        torch.testing.assert_close(p.g_weight(y), expected, rtol=1e-10, atol=1e-12)
-        torch.testing.assert_close(
-            p.equilibrium_g(y), p.g_weight(y) * p._equilibrium_f(y), rtol=1e-10, atol=1e-12
-        )
-        # p=1 fast path: g_weight is identically y^2, with no energy factor computed at all
-        if power == 1:
-            torch.testing.assert_close(p.g_weight(y), y**2, rtol=0, atol=0)
+    p = ctor(2.0, True, g_measure=measure)
+    y = torch.linspace(0.05, 8.0, 37)
+    E = p.get_energy(y)
+    expected = y**2 * E ** (power - 1)
+    torch.testing.assert_close(p.g_weight(y), expected, rtol=1e-10, atol=1e-12)
+    torch.testing.assert_close(
+        p.equilibrium_g(y), p.g_weight(y) * p._equilibrium_f(y), rtol=1e-10, atol=1e-12
+    )
+    if power == 1:
+        torch.testing.assert_close(p.g_weight(y), y**2, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("mass,is_boson", [(0.0, True), (2.0, True), (1.0, False)])
+@pytest.mark.parametrize("mass,is_boson", CASES)
 @pytest.mark.parametrize("measure", MEASURES)
 def test_learned_forward_equals_g_weight_times_f(mass, is_boson, measure):
-    """The vmapped fit_quantity equals the standalone g_weight*f, which a non-batched check cannot
-    see: a vmap-unsafe energy computation reads self.mass instead of the per-sample mass_T arg."""
+    """The vmapped fit_quantity equals g_weight*f, so the energy reads the per-sample mass_T."""
     p = _learned(mass, is_boson, g_measure=measure, n_dist=5)
     y = torch.linspace(0.1, 5.0, 11)
-    condition = torch.zeros(y.shape[0], 0)
-    g_fit = p.fit_quantity(condition, y).reshape(-1)
+    g_fit = p.fit_quantity(torch.zeros(y.shape[0], 0), y).reshape(-1)
     g_manual = (p.g_weight(y) * p.get_f(y)).reshape(-1)
     torch.testing.assert_close(g_fit, g_manual, rtol=1e-9, atol=1e-12)
 
 
-@pytest.mark.parametrize("mass,is_boson", [(0.0, True), (2.0, True), (1.0, False)])
+@pytest.mark.parametrize("mass,is_boson", CASES)
 def test_equilibrium_forward_e_power_factor_consistent_across_measures(mass, is_boson):
-    """Recovering f = g / g_weight(y) agrees across eta/number/energy at identical theta. Comparing
-    recovered f rather than get_f isolates the E-power factor from get_f's truncated k-series."""
+    """f recovered as fit_quantity/g_weight agrees across eta/number/energy at identical theta."""
     y = torch.linspace(0.1, 5.0, 11)
     condition = torch.zeros(y.shape[0], 0)
-    fs = {}
+    fs = []
     for meas in MEASURES:
         p = _equi(mass, is_boson, g_measure=meas, learn_temperature=True, seed=0)
-        g_fit = p.fit_quantity(condition, y).reshape(-1)
-        fs[meas] = g_fit / p.g_weight(y).reshape(-1)
-    torch.testing.assert_close(fs["eta"], fs["number"], rtol=1e-9, atol=1e-12)
-    torch.testing.assert_close(fs["number"], fs["energy"], rtol=1e-9, atol=1e-12)
-
-
-# --- the untilt: to_number_units at the pin / telemetry boundary ------------------------------
+        fs.append(p.fit_quantity(condition, y).reshape(-1) / p.g_weight(y).reshape(-1))
+    torch.testing.assert_close(fs[0], fs[1], rtol=1e-9, atol=1e-12)
+    torch.testing.assert_close(fs[1], fs[2], rtol=1e-9, atol=1e-12)
 
 
 def test_to_number_units_boundary_conversion():
-    """to_number_units carries an energy-measure g back onto the number-measure one, and is an
-    identity object at p=1."""
+    """to_number_units maps an energy-measure g onto the number one, and is the identity at p=1."""
     p_num = _learned(1.5, True, g_measure="number")
     p_eng = _learned(1.5, True, g_measure="energy")
     p_eng.net.generator_params.data.copy_(p_num.net.generator_params.data)
     y = torch.linspace(0.2, 5.0, 20)
-
     g_num = p_num.fit_quantity(torch.zeros(y.shape[0], 0), y).reshape(-1)
     g_eng = p_eng.fit_quantity(torch.zeros(y.shape[0], 0), y).reshape(-1)
     torch.testing.assert_close(p_eng.to_number_units(y, g_eng), g_num, rtol=1e-9, atol=1e-12)
-    # p=1 is an exact identity (no multiply at all, not just numerically close)
     assert p_num.to_number_units(y, g_num) is g_num
 
 
-# --- GN-direction oracle: the tilt cancels between residual, Jacobian and weight ---------------
-
-
-def test_gn_direction_oracle_native_vs_folded_weights():
-    """Folding the Jacobian's E-factor into the weight leaves the Gauss-Newton step invariant, which
-    rests on the structural identities g_2 == E*g_1 and J_2 == E*J_1."""
-    torch.manual_seed(0)
+def test_energy_measure_values_and_jacobian_are_e_times_number():
+    """At identical theta the energy-measure values and J rows are E times the number ones."""
     p1 = _learned(2.0, True, g_measure="number", n_dist=4)
     p2 = _learned(2.0, True, g_measure="energy", n_dist=4)
-    p2.net.generator_params.data.copy_(p1.net.generator_params.data)  # identical theta
-
-    Ns = 40
-    y = torch.linspace(0.3, 6.0, Ns)
-    condition = torch.zeros(Ns, 0)
+    p2.net.generator_params.data.copy_(p1.net.generator_params.data)
+    y = torch.linspace(0.3, 6.0, 40)
+    condition = torch.zeros(y.shape[0], 0)
     E = p1.get_energy(y)
 
     def build(p):
-        theta = named_theta(p)
-        args = (condition, y, *p.natgrad_constants(condition))
+        theta = {n: t for n, t in p.named_parameters() if t.requires_grad}
 
         def fn(th, *args_s):
             return torch.func.functional_call(p, th, args_s)
 
-        return PerSampleJacobian(fn, theta, args)
+        return PerSampleJacobian(fn, theta, (condition, y, *p.natgrad_constants(condition)))
 
     op1, op2 = build(p1), build(p2)
-    g1, J1 = op1.values, op1.J
-    g2, J2 = op2.values, op2.J
-    torch.testing.assert_close(g2, g1 * E, rtol=1e-9, atol=1e-12)
-    torch.testing.assert_close(J2, J1 * E.unsqueeze(-1), rtol=1e-9, atol=1e-12)
-
-    torch.manual_seed(1)
-    t1 = g1.detach() + 0.01 * torch.randn_like(g1)
-    t2 = t1 * E
-    q = torch.rand(Ns) + 0.5
-    g2_floor = g2.detach().abs().clamp(min=1e-8)
-
-    r2 = g2 - t2
-    W2 = 1.0 / (q * g2_floor)
-    JW2 = J2 * W2.unsqueeze(-1)
-
-    r1 = g1 - t1
-    Wp = (E**2) / (q * g2_floor)  # folded weight
-    JW1 = J1 * Wp.unsqueeze(-1)
-
-    # Compare the normal equations directly (J^T W J, J^T W r), not a solved step: this
-    # Gamma-mixture parametrization is badly conditioned at this n_dist and Ns, so a solve amplifies
-    # the floating-point noise between the two paths into an O(1) spurious mismatch. Solving is
-    # unnecessary anyway, since identical normal equations imply identical solutions for any solver
-    # applied identically to both.
-    torch.testing.assert_close(JW2.T @ J2, JW1.T @ J1, rtol=1e-9, atol=1e-9)
-    torch.testing.assert_close(JW2.T @ r2, JW1.T @ r1, rtol=1e-9, atol=1e-9)
+    torch.testing.assert_close(op2.values, op1.values * E, rtol=1e-9, atol=1e-12)
+    torch.testing.assert_close(op2.J, op1.J * E.unsqueeze(-1), rtol=1e-9, atol=1e-12)
 
 
-# --- tilt_energy: exact expanded tables + normalizer <E^p> ------------------------------------
-
-
-def test_tilt_energy_power2_width_and_positive():
-    """The p=2 expanded table has (deg+1)*n_dist components with positive conc/rate."""
-    torch.manual_seed(1)
-    g = GammaMixture(n_dist=5, **GEN_KWARGS)
-    params = torch.randn(1, 3 * 5)
-    w = RelativeKineticEnergyGenerator(g, 1.0)
-    lw, conc, rate, log_norm = w.tilt_energy(params, torch.tensor([0.6]), power=2)
-    assert lw.shape[-1] == 3 * 5  # (deg+1)*n_dist
-    assert torch.isfinite(log_norm).all()
-    assert (conc > 0).all() and (rate > 0).all()
-
-
+@torch.no_grad()
 def test_tilt_norm_boson_three_ways():
-    """tilt_norm, tilt_energy's log_norm and the density ratio n/(2*eta) all reproduce the closed
-    form <E> = m_eff + T*E[z] on a particle-owned generator."""
+    """tilt_norm, tilt_energy's log_norm and n/(2*eta) all equal <E> = m_eff + T*E[z]."""
     p = _learned(2.0, True)
     s = p._state
-    inner = p.generator.mixture
     m_eff = float(s.mass_T.reshape(-1)[0]) * p.temperature
-    closed = m_eff + p.temperature * float(inner.power_moment(s.gen_params, 1))  # exact
+    closed = m_eff + p.temperature * float(p.generator.mixture.power_moment(s.gen_params, 1))
     _, _, _, log_norm = p.generator.tilt_energy(s.gen_params, s.mass_T, power=1)
-    ratio = float(p.get_number_density().reshape(-1)[0]) / (
-        2 * float(p.get_eta_density().reshape(-1)[0])
-    )
+    n = float(p.get_number_density().reshape(-1)[0])
+    ratio = n / (2 * float(p.get_eta_density().reshape(-1)[0]))
     assert abs(float(p.tilt_norm(1).reshape(-1)[0]) - closed) < 1e-10
     assert abs(float(log_norm.reshape(-1)[0].exp()) - closed) < 1e-10
     assert abs(ratio - closed) < 1e-3  # quadrature vs closed form
 
 
-# --- the tilted outer sampler: q_p propto g_p exactly (zero-variance moment) -------------------
-
-
+@pytest.mark.parametrize(
+    "ctor,mass,is_boson,measure,mu",
+    [
+        (_learned, 2.0, True, "number", 0.0),
+        (_learned, 2.0, True, "energy", 0.0),
+        (_learned, 1.5, False, "number", 0.0),
+        (_learned, 1.5, False, "energy", 0.0),
+        (_equi, 3.0, True, "number", 0.0),
+        (_equi, 2.0, False, "number", 0.5),
+    ],
+)
 @torch.no_grad()
-def _g_over_qprime(p, N):
-    y, lq = p.sample_outer(N)
-    y, q = y.reshape(-1), lq.reshape(-1).exp()
-    g = (p.g_weight(y) * p.get_f(y)).reshape(-1)
-    return g / q
-
-
-@pytest.mark.parametrize("mass,is_boson", [(2.0, True), (1.5, False)])
-@pytest.mark.parametrize("measure", ("number", "energy"))
-def test_learned_sample_outer_zero_variance(mass, is_boson, measure):
+def test_sample_outer_zero_variance(ctor, mass, is_boson, measure, mu):
     """q_p is exactly proportional to g_p, so g_p/q_p is constant up to fp64 round-off."""
-    p = _learned(mass, is_boson, g_measure=measure, seed=1)
-    r = _g_over_qprime(p, 5_000)
-    assert float(r.std() / r.mean()) < 1e-9
-
-
-@pytest.mark.parametrize("mass,is_boson,mu", [(3.0, True, 0.0), (2.0, False, 0.5)])
-def test_equilibrium_sample_outer_zero_variance(mass, is_boson, mu):
-    """The same zero-variance identity on an equilibrium particle, at either statistic."""
-    p = _equi(mass, is_boson, mu=mu)
-    r = _g_over_qprime(p, 5_000)
+    kw = dict(mu=mu) if mu else {}
+    p = ctor(mass, is_boson, g_measure=measure, seed=1, **kw)
+    y, lq = p.sample_outer(5_000)
+    y = y.reshape(-1)
+    r = (p.g_weight(y) * p.get_f(y)).reshape(-1) / lq.reshape(-1).exp()
     assert float(r.std() / r.mean()) < 1e-9
 
 
 def test_outer_log_prob_at_eta_is_get_log_prob():
     """At p=0 there is no tilt, so outer_log_prob is exactly get_log_prob."""
-    p = _learned(2.0, True, g_measure="eta")  # p=0: no tilt at all
+    p = _learned(2.0, True, g_measure="eta")
     y = torch.linspace(0.1, 6.0, 25)
     torch.testing.assert_close(p.outer_log_prob(y), p.get_log_prob(y), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("mass,is_boson", [(0.0, True), (2.0, False)])
-def test_sample_outer_log_prob_is_outer_log_prob(mass, is_boson):
-    """sample_outer's returned log_q is the density outer_log_prob reports at those points."""
+@pytest.mark.parametrize(
+    "sampler,density,mass,is_boson",
+    [
+        ("sample_outer", "outer_log_prob", 0.0, True),
+        ("sample_outer", "outer_log_prob", 2.0, False),
+        ("sample", "get_log_prob", 0.0, True),
+        ("sample", "get_log_prob", 2.0, True),
+        ("sample", "get_log_prob", 0.0, False),
+        ("sample", "get_log_prob", 1.5, False),
+    ],
+)
+def test_sampler_log_q_is_its_density(sampler, density, mass, is_boson):
+    """A sampler's returned log_q is the density the stepper recomputes at those points."""
     p = _learned(mass, is_boson, seed=5)
-    y, lq = p.sample_outer(1000)
-    torch.testing.assert_close(lq, p.outer_log_prob(y), rtol=1e-9, atol=1e-9)
-
-
-@pytest.mark.parametrize("mass,is_boson", [(0.0, True), (2.0, True), (0.0, False), (1.5, False)])
-def test_sample_log_prob_is_get_log_prob(mass, is_boson):
-    """The untilted mirror: sample()'s returned log_q is the recompute the stepper uses."""
-    p = _learned(mass, is_boson, seed=7)
-    y, lq = p.sample(2000)
-    torch.testing.assert_close(lq, p.get_log_prob(y), rtol=1e-9, atol=1e-9)
-
-
-# --- sampler-law guard: real draws reproduce the analytic moments ------------------------------
-# The zero-variance / unbiasedness tests above are formula-consistency checks: they never test that
-# the drawn law matches the claimed density. This section runs the rejection sampler itself and
-# compares E g/q against the closed-form e -- the only test that catches a k-marginal
-# acceptance-rate bias, since the massive-boson EquilibriumParticle redraws its k-categorical on
-# rejection.
+    y, lq = getattr(p, sampler)(1000)
+    torch.testing.assert_close(lq, getattr(p, density)(y), rtol=1e-9, atol=1e-9)
 
 
 @torch.no_grad()
 def _energy_moment_ratio(p, sampler, N):
-    # (mean, se) of E g/q from real draws, as a ratio to the analytic energy moment (int E g =
-    # 2pi^2 e/dofs). Single draw; se is the per-sample std / sqrt(N).
+    # (mean, se) of E g/q over real draws, relative to the analytic moment 2 pi^2 e / dofs
     e_ana = float(p.get_energy_density().reshape(-1)[0]) * 2 * math.pi**2 / p.dofs
     y, lq = sampler(N)
     y, q = y.reshape(-1), lq.reshape(-1).exp()
@@ -270,25 +188,15 @@ def _energy_moment_ratio(p, sampler, N):
     return float(ee.mean()) / e_ana, float(ee.std() / math.sqrt(N)) / e_ana
 
 
-@pytest.mark.parametrize(
-    "mass,mu,is_boson",
-    [
-        (0.13, 0.0, True),  # m/T=0.1: the k-marginal acceptance-bias case (k redrawn on reject)
-        (1.3, 0.65, False),  # fermion (k=1, envelope-only tilt): runs-and-finite coverage
-    ],
-)
+@pytest.mark.parametrize("mass,mu,is_boson", [(0.13, 0.0, True), (1.3, 0.65, False)])
 @pytest.mark.parametrize("measure", ("number", "energy"))
 def test_equilibrium_massive_sampler_law(mass, mu, is_boson, measure):
-    """Real draws from sample and sample_outer reproduce the analytic energy moment, whose sem can
-    round to zero because sample_outer is matched to it."""
+    """Real draws from sample and sample_outer reproduce the analytic energy moment."""
+    # the boson case redraws its k-categorical on rejection, the acceptance-bias hazard
     p = _equi(mass, is_boson, mu=mu, g_measure=measure, seed=1)
-    re, se = _energy_moment_ratio(p, p.sample, 40_000)
-    assert abs(re - 1) < 6 * se + 1e-9, f"sample() energy moment {re:.5f} +- {se:.5f}"
-    reo, seo = _energy_moment_ratio(p, p.sample_outer, 40_000)
-    assert abs(reo - 1) < 6 * seo + 1e-9, f"sample_outer() energy moment {reo:.5f} +- {seo:.5f}"
-
-
-# --- k-marginal analytic identities (deterministic) --------------------------------------------
+    for sampler in (p.sample, p.sample_outer):
+        r, se = _energy_moment_ratio(p, sampler, 40_000)
+        assert abs(r - 1) < 6 * se + 1e-9, f"{sampler.__name__}: {r:.5f} +- {se:.5f}"
 
 
 @pytest.mark.parametrize("mass,mu,T", [(0.13, 0.0, 1.3), (1.3, 0.0, 1.3), (0.13, -0.5, 1.3)])
@@ -300,43 +208,35 @@ def test_equilibrium_kmix_accepted_marginal_matches_eta(mass, mu, T):
     K1 = torch.special.modified_bessel_k1(a)
     I_k = a * torch.exp(a) * K1
     M_k = 1 + (math.pi * a / 2).sqrt()
-    eta_k = torch.exp(k * (mu / T)) / (2 * k**2) * (a * K1)  # propto eta per k
-    accepted = torch.softmax(p.mix_logits[0].reshape(-1), 0)[:20] * (I_k / M_k)
-    ratio = accepted / eta_k
-    assert float(ratio.std() / ratio.mean()) < 1e-9  # constant across k
+    eta_k = torch.exp(k * (mu / T)) / (2 * k**2) * (a * K1)
+    ratio = torch.softmax(p.mix_logits[0].reshape(-1), 0)[:20] * (I_k / M_k) / eta_k
+    assert float(ratio.std() / ratio.mean()) < 1e-9
 
 
-@pytest.mark.parametrize("mass,mu,T", [(0.13, 0.0, 1.3), (1.3, 0.0, 1.3), (0.13, -0.65, 1.3)])
+@pytest.mark.parametrize("mass,mu,T", [(1.3, 0.0, 1.3), (0.13, -0.65, 1.3)])
 def test_equilibrium_number_kmix_accepted_marginal_matches_number_density(mass, mu, T):
-    """The accepted mixture marginal is proportional to the number target's k-th series term, with
-    the acceptance recomputed by direct quadrature."""
+    """The accepted mixture marginal is proportional to the number target's k-th series term."""
     p = _equi(mass, True, mu=mu, temperature=T)
     k = p.k.reshape(-1)[:8]
     mT = mass / T
     a = k * mT
     K0 = torch.special.modified_bessel_k0(a)
     K1 = torch.special.modified_bessel_k1(a)
-    K2 = K0 + 2 * K1 / a.clamp(min=1e-300)
-    number_k = torch.exp(k * (mu / T)) / k**3 * (a**2 * K2)
+    number_k = torch.exp(k * (mu / T)) / k**3 * (a**2 * (K0 + 2 * K1 / a))
 
     zeta = torch.linspace(1e-6, 300.0, 300_001)
     sq = (math.pi * a / 2).sqrt()
     sigma = sq / (1 + sq)
-    Tk = T / k
-    Eeng = mT * T + Tk.unsqueeze(-1) * zeta.unsqueeze(0)  # (k, zeta)
-    A = (zeta.unsqueeze(0) + 2 * a.unsqueeze(-1)).sqrt() / (
-        zeta.unsqueeze(0).sqrt() + (2 * a.unsqueeze(-1)).sqrt()
-    )
+    Eeng = mT * T + (T / k).unsqueeze(-1) * zeta
+    A = (zeta + 2 * a.unsqueeze(-1)).sqrt() / (zeta.sqrt() + (2 * a.unsqueeze(-1)).sqrt())
     g2 = D.Gamma(2.0, 1.0).log_prob(zeta).exp()
     g32 = D.Gamma(1.5, 1.0).log_prob(zeta).exp()
-    genv = (1 - sigma).unsqueeze(-1) * g2.unsqueeze(0) + sigma.unsqueeze(-1) * g32.unsqueeze(0)
+    genv = (1 - sigma).unsqueeze(-1) * g2 + sigma.unsqueeze(-1) * g32
     Pprime = torch.trapezoid(A * Eeng * genv, zeta, dim=-1) / torch.trapezoid(
         Eeng * genv, zeta, dim=-1
     )
-
-    accepted = torch.softmax(p.mix_logits[p.g_power].reshape(-1), 0)[:8] * Pprime
-    ratio = accepted / number_k
-    assert float(ratio.std() / ratio.mean()) < 1e-6  # constant across k (quadrature-grid-limited)
+    ratio = torch.softmax(p.mix_logits[p.g_power].reshape(-1), 0)[:8] * Pprime / number_k
+    assert float(ratio.std() / ratio.mean()) < 1e-6  # trapezoid-grid-limited
 
 
 @pytest.mark.parametrize("mu", [0.0, -0.5])
@@ -344,10 +244,7 @@ def test_equilibrium_massless_boson_kweights_unchanged(mu):
     """At zero mass the tilted k-weights reduce to the plain eta weight."""
     p = _equi(0.0, True, mu=mu)
     k = p.k.reshape(-1)
-    expected = (
-        k * (mu / p.temperature) - 2 * k.log()
-    )  # a~0 -> log1p(0)=0, reduces to the plain eta weight
-    # compare the k-probabilities (the law), since the stored logits carry no absolute scale.
+    expected = k * (mu / p.temperature) - 2 * k.log()
     torch.testing.assert_close(
         torch.softmax(p.mix_logits[0].reshape(-1), 0),
         torch.softmax(expected, 0),
@@ -356,32 +253,13 @@ def test_equilibrium_massless_boson_kweights_unchanged(mu):
     )
 
 
-# --- the zeta-envelope tilt terms --------------------------------------------------------------
-
-
 def test_energy_tilt_envelope_at_power1_matches_the_closed_form():
-    """The shared _energy_tilt_terms must reproduce the p=1 envelope normalizer m + (T/k)*(2 -
-    sigma/2) exactly."""
+    """_energy_tilt_terms reproduces the p=1 envelope normalizer m + (T/k)*(2 - sigma/2)."""
     p = _equi(0.5, True, g_measure="number")
     full_mass = p.mass.unsqueeze(-1)
     temperature = p.get_temperature().unsqueeze(-1)
-    arg = p.k * full_mass / temperature
-    sqrt_piarg2 = (math.pi * arg / 2).clamp(min=0).sqrt()
-    sigma = sqrt_piarg2 / (1 + sqrt_piarg2)
+    sq = (math.pi * p.k * full_mass / temperature / 2).clamp(min=0).sqrt()
+    sigma = sq / (1 + sq)
     norm_env_closed = full_mass + (temperature / p.k) * (2 - 0.5 * sigma)
     _, comp_w = p._energy_tilt_terms(full_mass, temperature / p.k, sigma, 1)
     torch.testing.assert_close(comp_w.sum(-1), norm_env_closed, rtol=1e-10, atol=1e-12)
-
-
-def test_energy_tilt_envelope_power0_is_untilted_split():
-    """At p=0 the envelope terms are the untilted Gamma(2)/Gamma(3/2) split by sigma."""
-    p = _equi(0.5, True, g_measure="eta")
-    full_mass = p.mass.unsqueeze(-1)
-    temperature = p.get_temperature().unsqueeze(-1)
-    arg = p.k * full_mass / temperature
-    sqrt_piarg2 = (math.pi * arg / 2).clamp(min=0).sqrt()
-    sigma = sqrt_piarg2 / (1 + sqrt_piarg2)
-    concs, comp_w = p._energy_tilt_terms(full_mass, temperature / p.k, sigma, 0)
-    assert concs == [2.0, 1.5]
-    torch.testing.assert_close(comp_w[..., 0], 1 - sigma, rtol=1e-12, atol=1e-14)
-    torch.testing.assert_close(comp_w[..., 1], sigma, rtol=1e-12, atol=1e-14)

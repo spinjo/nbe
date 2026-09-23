@@ -26,12 +26,7 @@ def save_collision_npz(experiment, drawn_nsamples, wall_s):
     if not cfg.save or not npz_dir:
         return
     meta_common = dict(
-        run_meta(
-            cfg,
-            f"beans experiments/best, config {cfg.exp_name}",
-            device=experiment.device,
-            wall_s=wall_s,
-        ),
+        run_meta(cfg, device=experiment.device, wall_s=wall_s),
         p_min=COLLISION_P_MIN,
         p_max=COLLISION_P_MAX,
         mass=float(experiment.particles[0].get_mass().mean()),
@@ -44,10 +39,11 @@ def save_collision_npz(experiment, drawn_nsamples, wall_s):
     prefix = cfg.evaluation.collision_npz_prefix
     for key, curve in experiment.collision_data.items():
         arrays = {
-            name: np.asarray(curve[src], dtype=float)
-            for name, src in (("p", "y"), ("C", "net"), ("C_std", "net_std"))
-            if src in curve
+            "p": np.asarray(curve["y"], dtype=float),
+            "C": np.asarray(curve["net"], dtype=float),
         }
+        if "net_std" in curve:
+            arrays["C_std"] = np.asarray(curve["net_std"], dtype=float)
         meta = dict(meta_common, n_grid=len(arrays["p"]))
         if is_analytic(key):
             name = f"{prefix}_{key}"

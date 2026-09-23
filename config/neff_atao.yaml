@@ -1,46 +1,26 @@
 # Neutrino flavour mixing in the ATAO-(V,0) scheme: the three eigen-occupations of H_eff marched as
-# ordinary species, oscillations and matter effects entering only through the frame V(x, y). This
-# composes neff_nomix, and (this arm) - (neff_nomix) is the mixing imprint, expected +5.7e-4 on
-# N_eff (FPV 2008.01074 Table 1, Bennett 2012.02726 Table 4).
+# species, oscillations and matter effects entering through the frame V(x, y). (this - neff) is the
+# mixing imprint. Physics leg on neff's debug stepping; neff_precision/fast/rapid add a stepping.
 #   venv/bin/python run.py --config-name=neff_atao
-# Variants: null = sin2_th12/13/23 all 0 (H_eff diagonal, V = 1, three independent no-mixing
-# species); inverted ordering = model.mixing.inverted_ordering=true.
-#
-# THIS FILE IS THE PHYSICS LEG, on the inherited DEBUG stepping (rtol 1e-4, dlogx_max 0.05). That
-# rung is not a cheap one -- it takes huge steps and Picard cost climbs steeply with dt, so it
-# measured 222 steps at 68 s/step where the screening rung runs 600 at 17. For anything you intend
-# to read, compose a stepping rung: `neff_fast` (= this + neff_screening, ~1.6 h) or
-# `neff_precision` (= this + neff_converged, ~4.1 h, the quoted number).
 defaults:
- - neff_nomix
- - learnedparticle@particle2       # the third eigenstate; neff.yaml declares particle0/1
+ - neff
+ - particle@particle2: learned       # the third eigenstate
  - _self_
 
 exp_type: neff_atao
 exp_name: neff_atao
 
 model:
- # one spec for all three: at x0 the eigenstates are degenerate (F = f*1 is frame-independent), and
- # 2 dofs each = nu + nubar of ONE eigenstate. model.neutrino_x is unused here.
+ # one spec for all three eigenstates (degenerate at x0); model.neutrino_x is unused here
  mixing:
-  # NuFIT 6.1 (with JUNO), normal ordering, delta_CP = 0. The two angles are the only 1e-5-level
-  # neutrino inputs: sigma(th12) -> 9e-6 and sigma(th13) -> 7e-6 on N_eff via FPV 2008.01074
-  # eq. 4.11. Scan them one at a time:
-  #   +model.mixing.sin2_th12=0.3155,0.3022   (+-1 sigma: +0.0067 -0.0066)
-  #   +model.mixing.sin2_th13=0.02306,0.02192 (+-1 sigma: +-0.00057)
-  # theta23, the mass splittings and delta_CP are nulls.
+  # NuFIT 6.1 (with JUNO), normal ordering, delta_CP = 0; no nu self-potential (as FPV §4.1)
   sin2_th12: 0.3088
   sin2_th13: 0.02249
-  sin2_th23: 0.470         # lower octant; a full IO arm should also take NuFIT's IO row,
-                           # sin2_th13 = 0.02273 and sin2_th23 = 0.550 (both nulls at 1e-5)
-  inverted_ordering: false # true picks the dm2_3l_io row below instead of dm2_3l_no. FPV §4.4
-                           # measure IO - NO = +5e-6 on N_eff; quote NO, give IO
+  sin2_th23: 0.470
+  inverted_ordering: false # true picks dm2_3l_io instead of dm2_3l_no
   dm2_21: 7.537e-17        # MeV^2 (7.537e-5 eV^2)
-  dm2_3l_no: 2.521e-15     # NO: Dm2_3l = Dm2_31 = m3^2 - m1^2 (+2.521e-3 eV^2)
-  dm2_3l_io: -2.500e-15    # IO: Dm2_3l = Dm2_32 = m3^2 - m2^2 (-2.500e-3 eV^2); the bath adds
-                           # dm2_21 to get the m3^2 - m1^2 the vacuum matrix wants
-  # No nu self-potential -c_z y rho_nu in H_eff (B21 eq. 2.4 keeps it, FPV §4.1 drop it): its
-  # traceless part is ~1e-3 of rho_nu, and on/off measured -1.7 +- 2.7e-6 on N_eff (nbe1).
+  dm2_3l_no: 2.521e-15     # Dm2_31 = m3^2 - m1^2 (+2.521e-3 eV^2)
+  dm2_3l_io: -2.500e-15    # Dm2_32 = m3^2 - m2^2 (-2.500e-3 eV^2); the bath adds dm2_21
 
 bath:
  _target_: experiments.neff.bath.NeffATAO
@@ -54,19 +34,15 @@ bath:
 
 particles:
  modules:
-  - ${particle0}           # nu_1: the LOWEST eigenvalue of H_eff (e-like while matter dominates)
+  - ${particle0}           # nu_1: the lowest eigenvalue of H_eff
   - ${particle1}           # nu_2
   - ${particle2}           # nu_3
 
-# the third eigenstate's moment quadrature. neff.yaml sets particle0/1; particle2 is declared here,
-# so it has to be raised here too or the three eigenstates run at different orders.
-particle2: {generator_kwargs: {num_quad: 32}}
+particle2: {generator_kwargs: {num_quad: 32}}   # match neff's particle0/1
 
 collision:
- nsamples: 4000            # 1000 per carrier x 4 (ATAO: self, pair, e-scattering, e-annihilation).
-                           # Not 5000: this leg has four carriers where neff_nomix has five, and it
-                           # is the per-carrier budget that must match, so the MC-noise bias
-                           # cancels in the mixing imprint
+ nsamples: 4000            # 1000 per carrier x 4: four carriers here, and the per-carrier budget
+                           # must match neff's so the MC-noise bias cancels in the imprint
 
 evaluation:
- nsamples: 8000            # likewise 2000 per carrier x 4
+ nsamples: 8000            # 2000 per carrier x 4

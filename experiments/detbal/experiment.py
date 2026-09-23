@@ -6,17 +6,12 @@ from experiments.detbal.plots import train_plotter
 from experiments.eval_utils import setpoint_vals, validation_grid
 from experiments.logger import LOGGER
 
+_DENSITIES = ("eta", "energy", "pressure", "number")
+
 
 class DetailedBalanceExperiment(BaseExperiment):
     _EXTRA_METRIC_KEYS = (
-        "absdev_eta_density",
-        "absdev_energy_density",
-        "absdev_pressure_density",
-        "absdev_number_density",
-        "eta_density",
-        "energy_density",
-        "pressure_density",
-        "number_density",
+        *(f"absdev_{name}_density" for name in _DENSITIES),
         "collision_dev",
         "collision_std",
     )
@@ -35,19 +30,17 @@ class DetailedBalanceExperiment(BaseExperiment):
 
     @torch.no_grad()
     def validate(self):
-        self.particles.eval()
         self.particle.prepare(self.condition0)
         y = self.val_z * self.particle.temperature
         residual = self.particle.live_g(y) - self.particle.equilibrium_g(y)
         val_loss = self._record_validation(*self._residual_metrics(residual))
 
-        for name in ["eta", "energy", "pressure", "number"]:
+        for name in _DENSITIES:
             learned = getattr(self.particle, f"get_{name}_density")()
             partner = getattr(self.particle.equilibrium_partner, f"get_{name}_density")()
             self.val_metrics[f"absdev_{name}_density"].append(
-                ((learned - partner) / partner).abs().mean().cpu().item()
+                ((learned - partner) / partner).abs().mean().item()
             )
-            self.val_metrics[f"{name}_density"].append(learned.mean().cpu().item())
 
         # forked RNG so the diagnostic's sampling never perturbs the optimization trajectory
         fork_devices = [self.device] if self.device.type == "cuda" else []
@@ -77,6 +70,7 @@ class DetailedBalanceExperiment(BaseExperiment):
             dict(
                 train_loss=self.train_loss,
                 val_loss=self.val_loss,
+                val_step=self.val_metrics["step"],
                 train_lr=self.train_lr,
                 setpoints=self.setpoints,
                 train_metrics=self.train_metrics,

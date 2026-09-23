@@ -1,130 +1,70 @@
-"""ODEStepper integration: analytic ODEs, the g-measure dispatch, scheme order and history carry."""
+"""ODEStepper: analytic marches, residual reductions, Picard exits and scheme order."""
 
 import math
 
 import pytest
 import torch
 
-from beans.ode import (
-    FixedStep,
-    IntegratorScheme,
-    ParameterTrajectory,
-)
-from beans.particle import G_MEASURE_POWERS
+from beans.ode import IntegratorScheme, ODEStepper
 
-from .conftest import ConstBath, ConstParticle, LinearBath, make_stepper
+from .conftest import BathDouble, ConstBath, ConstParticle, LinearBath, Step, iterate, make_stepper
 
 
-def test_stepper_integrates_constant_ode():
-    """A constant drift integrates as exact implicit Euler, with one redchi2 record per iterate."""
-    torch.manual_seed(0)
-    g0, c, dlogx, N, Ns = 0.5, 2.0, 0.1, 5, 8
+class SplitBath(BathDouble):
+    """Step term alternating +a/-a across the batch, which a constant model cannot fit."""
 
-    toy = ConstParticle(g0)
-    stepper = make_stepper(toy, ConstBath(const=c), batchsize=Ns)
-    traj = ParameterTrajectory(toy, [toy], torch.zeros(1, 0))
-    ctrl = FixedStep(dlogx)
+    def __init__(self, a, std):
+        self.a, self._std = float(a), float(std)
 
-    logx = 0.0
-    toy.set_logx(logx)
-    toy.prepare(torch.zeros(1, 0).expand(Ns, -1))
-    traj.snapshot(logx)
-
-    for _ in range(N):
-        logx_new = logx + ctrl.next_dlogx(None)
-        res = stepper.run_step(logx, logx_new)
-        assert res["converged"] and res["flag"] == "healthy"
-
-        # one record per Picard iteration; val == min redchi2 (monotone descent)
-        redchi2, fres = stepper.observer.redchi2, stepper.observer.fres
-        assert len(redchi2) == res["iters"] and len(fres) == res["iters"]
-        assert all(math.isfinite(v) for v in redchi2)
-        assert all(math.isfinite(v) for v in fres)
-        assert min(redchi2) == pytest.approx(redchi2[-1], abs=1e-9)
-
-        traj.snapshot(logx_new)
-        logx = logx_new
-
-    # exact (implicit) Euler integration of dg/dlogx = const: theta = g0 + N*dlogx*c
-    assert toy.theta.item() == pytest.approx(g0 + N * dlogx * c, abs=1e-6)
-    for k, lxi in enumerate(traj.logxs):
-        assert traj._snaps[lxi]["theta"].item() == pytest.approx(g0 + k * dlogx * c, abs=1e-6)
+    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1):
+        n = y.reshape(-1).shape[0]
+        st = self.a * torch.where(torch.arange(n) % 2 == 0, 1.0, -1.0).to(y)
+        return Step(step_term=st, std=self._std * torch.ones_like(st))
 
 
-def test_stepper_g_measure_dispatch():
-    """The draw and density surfaces resolve the tilt from the particle's own g_power."""
+class RelapseBath(BathDouble):
+    """A per-iteration constant step term, the last value of seq held once it runs out."""
 
-    class _RoutingSpy:  # not a real particle; only the outer draw/density surface is exercised
-        def fit_quantity(self, condition, y):
-            return torch.ones_like(y)
+    def __init__(self, seq, std):
+        self.seq, self._std, self.calls = [float(s) for s in seq], float(std), 0
 
-        def sample(self, n):
-            return torch.full((1, n), 2.0), torch.full((1, n), -2.0)
-
-        def sample_outer(self, n):
-            p = self.g_power
-            if p == 0:
-                return self.sample(n)
-            return torch.full((1, n), 5.0 + p), torch.full((1, n), -5.0 - p)
-
-        def get_log_prob(self, y):
-            return torch.full_like(y, 3.0)
-
-        def outer_log_prob(self, y):
-            p = self.g_power
-            if p == 0:
-                return self.get_log_prob(y)
-            return torch.full_like(y, 8.0 + p)
-
-    spy, y = _RoutingSpy(), torch.ones(1, 4)
-    stepper = make_stepper(ConstParticle(0.5), ConstBath(const=0.0))
-    cases = [("eta", 2.0, 3.0), ("number", 6.0, 9.0), ("energy", 7.0, 10.0)]
-    for measure, draw_val, dens_logval in cases:
-        spy.g_power = G_MEASURE_POWERS[measure]  # the particle's own measure selects the surface
-        assert torch.all(stepper.draw_outer(spy, 4) == draw_val)
-        q = stepper._gn_inputs(spy, None, y)[2]
-        torch.testing.assert_close(q, torch.full((4,), math.exp(dens_logval)))
+    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1):
+        c = self.seq[min(self.calls, len(self.seq) - 1)]
+        self.calls += 1
+        o = torch.ones_like(y)
+        return Step(step_term=c * o, std=self._std * o)
 
 
-def test_stepper_two_species_independent():
-    """Two species integrate independently via the positional batch<->particle map."""
-    torch.manual_seed(0)
-    (g0A, g0B), (cA, cB), dlogx, N, Ns = (0.5, 1.5), (2.0, -1.5), 0.1, 4, 8
-
-    toyA, toyB = ConstParticle(g0A), ConstParticle(g0B)
-    particles = [toyA, toyB]
-    stepper = make_stepper(particles, ConstBath(const=[cA, cB]), batchsize=Ns)
-
-    logx = 0.0
+def _prepared(particles, Ns=8):
     for p in particles:
-        p.set_logx(logx)
-        p.prepare(torch.zeros(1, 0).expand(Ns, -1))
-    ctrl = FixedStep(dlogx)
-    for _ in range(N):
-        logx_new = logx + ctrl.next_dlogx(None)
-        res = stepper.run_step(logx, logx_new)
-        assert res["converged"]
-        logx = logx_new
-
-    assert toyA.theta.item() == pytest.approx(g0A + N * dlogx * cA, abs=1e-6)
-    assert toyB.theta.item() == pytest.approx(g0B + N * dlogx * cB, abs=1e-6)
+        p.set_logx(0.0)
+        p.prepare(torch.zeros(Ns, 0))
 
 
-def test_stepper_integrates_noise_free_species():
-    """A noise-free species is driven to the solver floor each step, not frozen at rtol."""
+@pytest.mark.parametrize(
+    ("g0", "c", "std", "atol"),
+    [
+        ((0.5,), (2.0,), 1.0, 1e-6),
+        ((0.5, 1.5), (2.0, -1.5), 1.0, 1e-6),  # independent species via the positional ip map
+        ((0.5,), (2.0,), 0.0, 1e-9),  # noise-free: driven to the solver floor, not frozen at rtol
+    ],
+)
+def test_stepper_integrates_constant_ode(g0, c, std, atol):
+    """A constant drift integrates as exact implicit Euler, redchi2 ending at its minimum."""
     torch.manual_seed(0)
-    g0, c, dlogx, N, Ns = 0.5, 2.0, 0.1, 5, 8
-    toy = ConstParticle(g0)
-    stepper = make_stepper(toy, ConstBath(const=c, std=0.0), batchsize=Ns)
-    logx = 0.0
-    toy.set_logx(logx)
-    toy.prepare(torch.zeros(1, 0).expand(Ns, -1))
-    for _ in range(N):
-        res = stepper.run_step(logx, logx + dlogx)
-        assert res["converged"]
-        logx += dlogx
-    assert toy.theta.item() != pytest.approx(g0, abs=1e-3)  # not frozen
-    assert toy.theta.item() == pytest.approx(g0 + N * dlogx * c, abs=1e-9)  # solver-floor accurate
+    dlogx, N = 0.1, 5
+    toys = [ConstParticle(g) for g in g0]
+    stepper = make_stepper(toys, ConstBath(const=list(c), std=std))
+    _prepared(toys)
+    for k in range(N):
+        res = stepper.run_step(k * dlogx, (k + 1) * dlogx)
+        assert res["converged"] and res["flag"] == "healthy"
+        redchi2, fres = stepper.observer.redchi2, stepper.observer.fres
+        assert len(redchi2) == len(fres) == res["iters"]
+        assert all(math.isfinite(v) for v in redchi2 + fres)
+        assert min(redchi2) == pytest.approx(redchi2[-1], abs=1e-9)
+    for toy, g, cc in zip(toys, g0, c, strict=True):
+        assert toy.theta.item() == pytest.approx(g + N * dlogx * cc, abs=atol)
 
 
 def test_noop_leaves_theta_unmoved():
@@ -132,124 +72,212 @@ def test_noop_leaves_theta_unmoved():
     torch.manual_seed(0)
     toy = ConstParticle(0.7)
     stepper = make_stepper(toy, ConstBath(const=0.0))
-    toy.set_logx(0.0)
-    toy.prepare(torch.zeros(1, 0).expand(8, -1))
-
+    _prepared([toy])
     res = stepper.run_step(0.0, 0.1)
-    assert res["flag"] == "noop" and res["converged"]
-    assert res["iters"] == 1  # accepted on the first iterate, no descent step
+    assert res["flag"] == "noop" and res["converged"] and res["iters"] == 1
     assert toy.theta.item() == pytest.approx(0.7, abs=1e-12)
 
 
-def test_cfl_guard_rejects_implausible_moment_jump():
-    """cfl_guard rejects a step whose Fisher-Rao length is implausible; off, the step accepts."""
+@pytest.mark.parametrize("cfl_guard", [1e-3, None])
+def test_cfl_guard_rejects_implausible_moment_jump(cfl_guard):
+    """cfl_guard rejects a ~21x Fisher-Rao jump that the unguarded stepper accepts."""
     torch.manual_seed(0)
     toy = ConstParticle(0.5)
-    # target = 0.5 + 0.1*100 = 10.5 -> a ~21x moment jump
-    stepper = make_stepper(toy, ConstBath(const=100.0, std=1e-6), batchsize=8, cfl_guard=1e-3)
-    toy.set_logx(0.0)
-    toy.prepare(torch.zeros(1, 0).expand(8, -1))
-
+    stepper = make_stepper(toy, ConstBath(const=100.0, std=1e-6), cfl_guard=cfl_guard)
+    _prepared([toy])
     res = stepper.run_step(0.0, 0.1)
-    assert not res["converged"] and res["reason"] == "cfl"
+    if cfl_guard is None:
+        assert res["converged"]
+    else:
+        assert not res["converged"] and res["reason"] == "cfl"
 
+
+def test_embedded_error_combines_species_by_max_not_pooled():
+    """The local-error norm takes the max over species, so a small block is not diluted."""
+    stepper = make_stepper([ConstParticle(0.5), ConstParticle(0.5)], ConstBath(const=[0.0, 0.0]))
+    en = stepper.error_norm
+    en.atol, en.rtol, en.c_mc = 0.0, 0.0, 1.0  # scale = std, so err = rms(e/std)
+    gs = [torch.ones(400), torch.ones(1)]  # zero residual: only the embedded error is under test
+    errs = [torch.ones(400), 10.0 * torch.ones(1)]
+    itr = iterate(g_targets=gs, g_minuses=gs, errs=errs, err_stds=gs, weights=gs, gs=gs)
+    assert stepper._residual_metrics(itr)[3] == pytest.approx(10.0, rel=1e-9)
+
+
+def test_reduced_chi2_worst_species_and_noisefree_residual():
+    """The joint reduced chi2 is the max over species, a noise-free one read off its residual."""
     torch.manual_seed(0)
-    toy2 = ConstParticle(0.5)
-    stepper2 = make_stepper(toy2, ConstBath(const=100.0, std=1e-6), batchsize=8, cfl_guard=None)
-    toy2.set_logx(0.0)
-    toy2.prepare(torch.zeros(1, 0).expand(8, -1))
-    res2 = stepper2.run_step(0.0, 0.1)
-    assert res2["converged"] and res2["flag"] in ("healthy", "noop")
+    stepper = make_stepper([ConstParticle(0.7), ConstParticle(0.7)], ConstBath(const=[0.0, 0.0]))
+    en = stepper.error_norm
+    en.atol = 1e-6
+    Ns = 8
+    g_minus = [0.7 * torch.ones(Ns)] * 2
+    w, stds, fits = [torch.ones(Ns)] * 2, [torch.ones(Ns), torch.zeros(Ns)], g_minus
 
-
-def _integrate_linear(scheme, lam, h, n_steps, g0=1.0, Ns=8):
-    toy = ConstParticle(g0)
-    stepper = make_stepper(
-        toy, LinearBath(toy, lam), scheme=scheme, batchsize=Ns, picard=dict(max_iters=80)
-    )
-    toy.set_logx(0.0)
-    toy.prepare(torch.zeros(1, 0).expand(Ns, -1))
-    # 2-deep solution-history carry: inert for implicit_euler, first slot only for bdf2, both for CN
-    old_solution, old_solution2 = None, None
-    dlogx_prev, dlogx_prev2 = None, None
-    logx = 0.0
-    for _ in range(n_steps):
-        res = stepper.run_step(
-            logx,
-            logx + h,
-            old_solutions=[old_solution, old_solution2],
-            dlogx_prevs=[dlogx_prev, dlogx_prev2],
+    def metrics(targets):
+        return stepper._residual_metrics(
+            iterate(
+                g_targets=targets,
+                g_minuses=g_minus,
+                errs=[None, None],
+                err_stds=stds,
+                weights=w,
+                gs=fits,
+            )
         )
-        assert res["converged"], f"linear ODE step did not converge ({res['flag']})"
+
+    # the matched noise-free species does not block; the noisy one alone sets chi2
+    chi = metrics([0.7 + 3.0 * torch.ones(Ns), 0.7 * torch.ones(Ns)])[0]
+    assert chi == pytest.approx(9.0 / stepper._CHI2_1_MEDIAN, rel=1e-9)
+    assert metrics(g_minus)[0] == 0.0
+
+    # an unsolved noise-free target reads against noisefree_atol + noisefree_rtol*|g|
+    chi2, _sval, fres, _err = metrics([0.7 * torch.ones(Ns), 1.05 * torch.ones(Ns)])
+    sc = en.noisefree_atol + en.noisefree_rtol * 1.05
+    assert chi2 == pytest.approx((0.35 / sc) ** 2, rel=1e-9)
+    assert chi2 > stepper.picard.chi2_acc
+    # fres scores the same residual against the local-error band, decades looser
+    assert fres == pytest.approx((0.35 / (en.atol + en.rtol * 0.7)) ** 2, rel=1e-9)
+
+
+def test_plateau_accepts_at_expressivity_floor():
+    """A drift a constant model cannot fit plateaus above the MC floor: accept, not reject."""
+    torch.manual_seed(0)
+    toy = ConstParticle(0.3)
+    stepper = make_stepper(
+        toy, SplitBath(a=1.0, std=1e-2), picard=dict(max_iters=10, plateau_patience=3)
+    )
+    _prepared([toy])
+    res = stepper.run_step(0.0, 0.1)
+    assert res["flag"] == "healthy" and res["converged"]
+    assert stepper.observer.redchi2[-1] > stepper.picard.chi2_acc
+    assert res["iters"] >= 2
+
+
+def test_windowed_plateau_lets_steady_slow_descent_continue():
+    """A descent below eta_plateau each iteration but above it cumulatively is not a plateau."""
+    patience, eta = 3, 0.05
+    steady = [0.96**k for k in range(patience + 1)]  # ~11.5% over the window
+    assert not ODEStepper._windowed_plateau(steady, patience, eta)
+    flat = [0.99**k for k in range(patience + 1)]  # ~3% over the window
+    assert ODEStepper._windowed_plateau(flat, patience, eta)
+    assert not ODEStepper._windowed_plateau(steady[:patience], patience, eta)
+
+
+def _bdf2_pair(**picard):
+    """Two bdf2 steps of g' = 0.5 g: the Euler self-start, then one with an embedded error."""
+    torch.manual_seed(0)
+    toy = ConstParticle(1.0)
+    stepper = make_stepper(
+        toy, LinearBath(toy, lam=0.5), scheme=IntegratorScheme("bdf2"), picard=picard
+    )
+    _prepared([toy])
+    r1 = stepper.run_step(0.0, 0.1)
+    return r1, stepper.run_step(0.1, 0.2, old_solutions=[r1["solution_carry"]], dlogx_prevs=[0.1])
+
+
+def test_inner_tol_stops_the_solve_at_a_fraction_of_the_embedded_error():
+    """inner_tol accepts once sqrt(fres) <= inner_tol*err, and is off by default."""
+    b1, b2 = _bdf2_pair(max_iters=20, plateau_patience=3)
+    assert b1["err"] is None and b2["err"] is not None
+    assert b2["reason"] == "mc-floor"
+    assert math.sqrt(b2["fres"]) < 1e-3 * b2["err"]
+
+    iters = []
+    for inner_tol in (0.1, 0.01):
+        r1, r2 = _bdf2_pair(max_iters=20, plateau_patience=3, inner_tol=inner_tol)
+        assert r1["reason"] != "tol-conv"  # no embedded estimate on the self-start rung
+        assert r2["converged"] and r2["reason"] == "tol-conv"
+        assert math.sqrt(r2["fres"]) <= inner_tol * r2["err"]
+        iters.append(r2["iters"])
+    assert iters[0] < iters[1] < b2["iters"]
+    unreachable = _bdf2_pair(max_iters=20, plateau_patience=3, inner_tol=1e-12)[1]
+    assert unreachable["iters"] == b2["iters"]
+
+
+def test_inner_tol_never_accepts_before_a_gn_step():
+    """A wide-open inner_tol still spends one applied GN step before it may accept."""
+    res = _bdf2_pair(inner_tol=1e6)[1]
+    assert res["converged"] and res["reason"] == "tol-conv"
+    assert res["iters"] == 2
+    assert _bdf2_pair(inner_tol=1e6, min_iters=3)[1]["iters"] >= 4
+
+
+def test_diverging_step_rejected():
+    """A non-contractive implicit map is rejected as diverged, outside the tolerance band."""
+    torch.manual_seed(0)
+    toy = ConstParticle(1.0)
+    stepper = make_stepper(
+        toy, LinearBath(toy, lam=40.0), picard=dict(max_iters=10, div_factor=5.0)
+    )
+    _prepared([toy])
+    res = stepper.run_step(0.0, 0.1)
+    assert res["flag"] == "stall" and not res["converged"] and res["reason"] == "diverged"
+    assert res["fres"] > stepper.picard.div_fres
+
+
+def test_solve_loss_spike_at_a_warm_start_still_accepts():
+    """A solve-loss spike inside the tolerance band is accepted, not read as a divergence."""
+    torch.manual_seed(0)
+    toy = ConstParticle(100.0)  # large g so the rtol*|g| band dominates the MC std
+    stepper = make_stepper(toy, RelapseBath([0.01, 0.05], std=1e-3))
+    _prepared([toy])
+    res = stepper.run_step(0.0, 0.1)
+    assert res["converged"] and res["flag"] in ("healthy", "noop")
+    assert res["fres"] < 1.0
+
+
+@pytest.mark.parametrize("cap_commits", [False, True])
+def test_a_capped_step_is_usable_only_when_cap_commits(cap_commits):
+    """A cap exit leaves an ordinary iterate; usable tells run_march whether to keep it."""
+    torch.manual_seed(0)
+    toy = ConstParticle(1.0)
+    # inner_tol without an embedded error keeps an accept armed but unreachable: every step caps
+    kw = dict(chi2_acc=None, eta_plateau=None, inner_tol=0.0, max_iters=1, cap_commits=cap_commits)
+    stepper = make_stepper(toy, LinearBath(toy, lam=0.5), picard=kw)
+    _prepared([toy])
+    res = stepper.run_step(0.0, 0.1)
+    assert res["flag"] == "cap" and res["usable"] == cap_commits
+    assert not res["converged"] or cap_commits
+
+
+def _integrate_linear(name, lam, h, n_steps):
+    toy = ConstParticle(1.0)
+    stepper = make_stepper(
+        toy, LinearBath(toy, lam), scheme=IntegratorScheme(name), picard=dict(max_iters=80)
+    )
+    _prepared([toy])
+    olds, dlogx_prevs = [None, None], [None, None]
+    for k in range(n_steps):
+        res = stepper.run_step(k * h, (k + 1) * h, old_solutions=olds, dlogx_prevs=dlogx_prevs)
+        assert res["converged"]
         if res["solution_carry"] is not None:
-            old_solution2 = old_solution
-            old_solution = res["solution_carry"]
-        dlogx_prev2 = dlogx_prev
-        dlogx_prev = h
-        logx += h
+            olds = [res["solution_carry"], olds[0]]
+        dlogx_prevs = [h, dlogx_prevs[0]]
     return toy.theta.item()
 
 
-def test_crank_nicolson_is_second_order():
-    """Global-error Richardson check on g'=lambda*g: implicit Euler ~ O(h), CN ~ O(h^2)."""
+@pytest.mark.parametrize(
+    ("name", "lo", "hi"),
+    [("implicit_euler", 1.7, 2.4), ("bdf2", 3.3, 4.7), ("crank_nicolson", 3.3, 4.7)],
+)
+def test_global_error_order(name, lo, hi):
+    """Richardson check on g' = lambda*g: halving h halves Euler's error and quarters BDF2/CN's."""
     torch.manual_seed(0)
     lam, T = 0.5, 0.4
-    exact = math.exp(lam * T)
 
-    def err(scheme, h):
-        return abs(_integrate_linear(scheme, lam, h, round(T / h)) - exact)
+    def err(h):
+        return abs(_integrate_linear(name, lam, h, round(T / h)) - math.exp(lam * T))
 
-    eE1, eE2 = (
-        err(IntegratorScheme("implicit_euler"), 0.1),
-        err(IntegratorScheme("implicit_euler"), 0.05),
-    )
-    eC1, eC2 = (
-        err(IntegratorScheme("crank_nicolson"), 0.1),
-        err(IntegratorScheme("crank_nicolson"), 0.05),
-    )
-
-    assert 1.7 < eE1 / eE2 < 2.4  # 1st order: error halves
-    assert 3.3 < eC1 / eC2 < 4.7  # 2nd order: error quarters
-    assert eC1 < eE1
+    assert lo < err(0.1) / err(0.05) < hi
 
 
-def test_bdf2_is_second_order():
-    """The same Richardson check for BDF2, one Euler self-start step aside."""
-    torch.manual_seed(0)
-    lam, T = 0.5, 0.4
-    exact = math.exp(lam * T)
-
-    def err(scheme, h):
-        return abs(_integrate_linear(scheme, lam, h, round(T / h)) - exact)
-
-    eB1, eB2 = err(IntegratorScheme("bdf2"), 0.1), err(IntegratorScheme("bdf2"), 0.05)
-    assert 3.3 < eB1 / eB2 < 4.7  # 2nd order: error quarters
-    assert eB1 < err(IntegratorScheme("implicit_euler"), 0.1)
-
-
-def test_bdf2_solution_carry_and_embedded_error():
-    """BDF2 carries a solution every step, self-starts as Euler, then exposes a finite err."""
+@pytest.mark.parametrize("name", ["implicit_euler", "bdf2", "crank_nicolson"])
+def test_self_start_chain_reaches_full_history(name):
+    """Every rung converges, and a finite err appears once one snapshot exists, Euler included."""
     torch.manual_seed(0)
     toy = ConstParticle(1.0)
-    stepper = make_stepper(toy, LinearBath(toy, lam=0.5), scheme=IntegratorScheme("bdf2"))
-    toy.set_logx(0.0)
-    toy.prepare(torch.zeros(1, 0).expand(8, -1))
-
-    r1 = stepper.run_step(0.0, 0.1)
-    assert r1["converged"] and r1["err"] is None
-    assert r1["solution_carry"] is not None and len(r1["solution_carry"]) == 1
-    r2 = stepper.run_step(0.1, 0.2, old_solutions=[r1["solution_carry"]], dlogx_prevs=[0.1])
-    assert r2["converged"] and r2["err"] is not None and math.isfinite(r2["err"])
-
-
-def test_crank_nicolson_self_start_chain_reaches_full_history():
-    """CN's three rungs (Euler -> BDF2 -> full 3-snapshot CN) all converge in sequence."""
-    torch.manual_seed(0)
-    toy = ConstParticle(1.0)
-    stepper = make_stepper(toy, LinearBath(toy, lam=0.5), scheme=IntegratorScheme("crank_nicolson"))
-    toy.set_logx(0.0)
-    toy.prepare(torch.zeros(1, 0).expand(8, -1))
-
+    stepper = make_stepper(toy, LinearBath(toy, lam=0.5), scheme=IntegratorScheme(name))
+    _prepared([toy])
     r1 = stepper.run_step(0.0, 0.1)
     assert r1["converged"] and r1["err"] is None
     r2 = stepper.run_step(0.1, 0.2, old_solutions=[r1["solution_carry"]], dlogx_prevs=[0.1])
@@ -260,4 +288,4 @@ def test_crank_nicolson_self_start_chain_reaches_full_history():
         old_solutions=[r2["solution_carry"], r1["solution_carry"]],
         dlogx_prevs=[0.1, 0.1],
     )
-    assert r3["converged"] and r3["err"] is not None and math.isfinite(r3["err"])
+    assert r3["converged"] and math.isfinite(r3["err"])

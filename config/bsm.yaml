@@ -1,46 +1,23 @@
-# BSM-sector OVERLAY (scenario iia of arXiv:2603.22391): a complex scalar phi (dofs=2, mass m_phi)
-# and a kinetically mixed dark photon A' (dofs=3, mass r*m_phi) as extra equilibrium dofs of the EM
-# bath. Compose it on a neff physics config -- like `emonly`, it is an overlay and never a primary
-# config, and it deliberately carries NO exp_type: the parent picks the experiment class, because
-# that is what decides whether the neutrino sector is ATAO, no-mixing or absent.
-#
-#   neff_bsm          = neff_fast   + this   -> exp_type neff_iia_atao   (the mixing leg)
-#   neff_bsm_emonly   = neff_emonly + this + emonly -> exp_type neff_iia (T_EM alone)
-#   neff_bsm_cond     = neff_bsm    + the (m_phi, r) conditioning
-#
-# The whole numerical change is the EM equation of state: the phi/A' processes
-# (e+e- <-> A', A' <-> phi phi*, ...) are all subsumed by equilibrium, so ZERO collision terms are
-# implemented. BSMEMParticle folds (rho, P) into the fit quantity, the trace source and Hubble at
-# the same two touch points the QED corrections use.
+# Overlay: scenario iia of arXiv:2603.22391, a complex scalar phi and a kinetically mixed dark
+# photon A' as extra equilibrium dofs of the EM bath. Only the EM equation of state changes, no
+# collision terms. It carries no exp_type: the parent picks the experiment class.
 model:
  bsm:
-  enabled: true        # false -> BSMEMParticle carries no species and is bit-identical to
-                       # EMParticle, so the EM EoS is the SM one. The arm is still NOT identical to
-                       # composing the parent alone: this overlay also sets evolution.dlogx and
-                       # em_closure below. Use it as the matched SM anchor of a BSM scan, not as a
-                       # way to reproduce neff_fast
+  enabled: true        # false -> the SM EoS (the rest of this overlay still applies)
   m_phi: 10.0          # MeV, the paper's chi^2 minimum
-  r: 2.01              # m_A' = r*m_phi; the viable band is 2 < r <= 2.7 (their eq. 5, Bullet+NA64)
-  r_bounds: null       # [lo, hi] conditions the march on r too (condition column 1, uniform; needs
-                       # log_mass_width > 0), and `r` above is then ignored in favour of the mid
-                       # ratio. null = r fixed. See config/neff_bsm_cond.yaml
+  r: 2.01              # m_A' = r*m_phi; viable band 2 < r <= 2.7 (their eq. 5)
+  r_bounds: null       # [lo, hi] also conditions on r (uniform; needs log_mass_width > 0) and
+                       # ignores r; null = r fixed
   phi_dofs: 2          # complex scalar
   ap_dofs: 3           # massive vector
   n_dist: 100          # Bessel k-series truncation
-  log_mass_width: 0.0  # >0 amortizes ONE march over m_phi in [m_phi/10^w, m_phi*10^w], giving the
-                       # EM head a condition channel and the neutrino heads an MLP one. 0 = the
-                       # per-point march. Head sizes live in neff_bsm_cond.yaml
+  log_mass_width: 0.0  # > 0 amortizes one march over m_phi in [m_phi/10^w, m_phi*10^w]
 
 evolution:
- # the first step is committed with no error estimate (the embedded estimator needs a previous
- # solution). With BSM species x0 can already sit inside the phi/A' annihilation, and entropy
- # conservation then locks that step's truncation into T_EM for the rest of the march. Do NOT raise
- # it, and do not raise logx_min either: at the heavy edge of a conditional prior (m_phi = 20 MeV)
- # x0 = 1e-2 is already only T/m_phi ~ 2.6, and the A' (r*m_phi up to 54 MeV) is starting to
- # annihilate. An `emonly` composed AFTER this one restores its own dense fixed grid, which is
- # intended -- there is no neutrino sector there to truncate into.
+ # the first step commits with no error estimate, and x0 can already sit inside the phi/A'
+ # annihilation, where entropy conservation locks that step's truncation into T_EM. Keep it small,
+ # and keep logx_min
  dlogx: 0.02
 
 em_closure:
- enabled: false      # its rho_EM0 baseline is ideal e+-/photon only, so
-                     # under BSM the closure curves are offset by rho_BSM
+ enabled: false        # its rho_EM0 baseline is ideal e+-/photon, so BSM offsets the curves
