@@ -13,10 +13,11 @@
 #
 #   batchsize 1000    a single-point march would run neff_screening's 500; in the child every row is
 #                     its own (m_phi, r), so the batch is the control-point coverage of the heads.
-#   picard policy     min_iters 5 / max_iters 60 / cap_commits. min_iters >= 1 is required by the
-#                     child (its exits compare redrawn rows); 5 is for wall.
-# Both were 2000 / 15 until 2026-09-22; test1/test2 measured the gap (~1e-3) at those values, and at
-# m 10 min_iters 30 moved the point by only -3.9e-5.
+#   picard policy     min_iters 15 / max_iters 60 / cap_commits. min_iters >= 1 is required by the
+#                     child (its exits compare redrawn rows).
+# test1/test2 measured the gap (~1e-3) at batchsize 2000 / min_iters 15; at m 10 min_iters 30 moved
+# the point by only -3.9e-5. min_iters 5 with batchsize 1000 stalls the child on its third step
+# (nbe16, 2026-09-23).
 # ON THE MIXING LEG since 2026-09-20 (was neff_nomix). ATAO costs a third eigenstate and buys the
 # +5.6e-4 imprint, which under BSM rides on a T_EM that has moved by up to 0.25, so it is not simply
 # additive with the SM value. The frame is safe here: its matter term reads
@@ -29,8 +30,7 @@
 # own 3 while this file fed the archived plane). The plane is a BSM - SM difference, so the order
 # largely cancels in it; set model.background.qed_order=3 to compare against an archived arm.
 # thermal_mass is inherited (the archived arms ran without it; as an SM rate effect it is expected
-# to largely cancel in the difference, unmeasured). The superseded no-mixing plane config is
-# parked/neff_bsm_rho.yaml.
+# to largely cancel in the difference, unmeasured).
 defaults:
  - neff_fast          # = neff_atao (LEG) x neff_screening (RUNG); every precision value lives there
  - bsm                # the phi/A' equation of state, as an overlay
@@ -44,6 +44,6 @@ training:
  batchsize: 1000       # see the header; shared with neff_bsm_cond
 
 picard:
- min_iters: 5          # see the header; shared with neff_bsm_cond
+ min_iters: 15         # see the header; shared with neff_bsm_cond
  max_iters: 60
  cap_commits: true     # the deadlock guard

@@ -24,11 +24,11 @@ saved state and today's code disagree and no finer grid off it is worth having.
 `--drift` additionally lists the keys where the run's own config.yaml and the composed one differ.
 
 Verify, then regrid:
-  venv/bin/python scripts/neff_iia_regrid.py runs/scan33/C_plane \
-      --npz runs/scan33/npz/C_plane.npz --verify
-  venv/bin/python scripts/neff_iia_regrid.py runs/scan33/C_plane \
-      --npz runs/scan33/npz/C_plane.npz --out runs/scan33/npz/C_plane_fine.npz \
-      --num-masses 121 --num-r 61
+  venv/bin/python paper/neff_iia_regrid.py runs/neff_bsm_cond/P_plane_s0 \
+      --npz runs/neff_bsm_cond/npz/P_plane_s0.npz --verify
+  venv/bin/python paper/neff_iia_regrid.py runs/neff_bsm_cond/P_plane_s0 \
+      --npz runs/neff_bsm_cond/npz/P_plane_s0.npz --out paper/neff_bsm/P_plane_s0_fine.npz \
+      --num-masses 201 --num-r 101
 """
 
 import argparse
@@ -45,10 +45,7 @@ from omegaconf import OmegaConf, open_dict
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
-from run import EXPERIMENTS  # noqa: E402  -- dispatch on cfg.exp_type, not a fixed class:
-
-# the BSM family spans neff_iia (no mixing, 2 species) and neff_iia_atao (3 eigenstates),
-# and loading a state with the wrong one trips the species-count assert in init_particles
+from run import EXPERIMENTS  # noqa: E402
 
 # the arrays the eval grid produces; everything else in the npz is march output and is copied through
 REGRID_KEYS = (
@@ -58,20 +55,8 @@ REGRID_KEYS = (
     "T_EM_ratio_by_mass",
     "T_EM_ratio_asymptote_by_mass",
 )
-# Run bookkeeping only (scan33's C_plane names); the numerics come from the config. No npz keys: this
-# script writes the npz itself.
-# The default moved neff_bsm_rho -> neff_bsm_cond on 2026-09-20 (the plane went onto the ATAO mixing
-# leg); to re-read a state from an archived NO-MIXING plane, restore parked/neff_bsm_rho.yaml into
-# config/ and pass --config-name neff_bsm_rho. The rebuild reads today's tree either way, so a
-# --verify failure on an old state means the config it was marched with no longer composes.
+VERIFY_TOL = 1e-10
 DEFAULT_CONFIG = "neff_bsm_cond"
-DEFAULT_OVERRIDES = (
-    "exp_type=neff_iia_atao",
-    "exp_name=scan33",
-    "seed=0",
-    "run_name=C_plane",
-    "evaluation.gate_points=5",
-)
 
 
 def build_config(config_name, overrides, run_dir, num_masses, num_r, warm_idx, gpus):
@@ -136,6 +121,9 @@ def load_experiment(cfg):
     exp.condition0 = exp.condition_prior.zeros(device=exp.device, dtype=exp.dtype)
     exp.init_physics_post()
     exp._load_warm_state()
+    logx_end = max(exp.trajectory.logxs)  # the load leaves every particle at logx0
+    for p in (exp.electron, exp.photon, *exp.particles):
+        p.set_logx(logx_end)
     return exp
 
 
@@ -186,10 +174,11 @@ def verify(arrays, src_npz):
     return worst
 
 
-def splice(src_npz, arrays, run_dir, counts):
+def splice(src_npz, arrays, run_dir, counts, bsm_meta):
     """The source npz with its eval-grid arrays replaced. The march curves and the meta -- git sha,
     prior, window, `march_incomplete` -- are the finished run's and stay exactly as they were; the
-    `regrid` block is what keeps the file from silently claiming to be the original export."""
+    `regrid` block is what keeps the file from silently claiming to be the original export. bsm_* keys
+    the run predates are filled from the rebuilt experiment."""
     src = np.load(src_npz, allow_pickle=True)
     out = {k: src[k] for k in src.files}
     missing = [k for k in REGRID_KEYS if k in src.files and k not in arrays]
@@ -198,6 +187,7 @@ def splice(src_npz, arrays, run_dir, counts):
         out[key] = np.asarray(value)
 
     meta = json.loads(str(src["meta"]))
+    meta = {**{k: v for k, v in bsm_meta.items() if k.startswith("bsm_")}, **meta}
     meta["regrid"] = {
         "source_npz": os.path.basename(src_npz),
         "source_run": run_dir,
@@ -213,7 +203,7 @@ def splice(src_npz, arrays, run_dir, counts):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("run_dir", help="the finished run, e.g. runs/scan33/C_plane")
+    p.add_argument("run_dir", help="the finished run, e.g. runs/neff_bsm_cond/P_plane_s0")
     p.add_argument(
         "--npz", required=True, help="that run's exported npz: verified and spliced into"
     )
@@ -221,7 +211,7 @@ def main():
     p.add_argument("--num-masses", type=int, default=121)
     p.add_argument("--num-r", type=int, default=61)
     p.add_argument("--config-name", default=DEFAULT_CONFIG)
-    p.add_argument("--override", action="append", default=None, help="repeatable; replaces the set")
+    p.add_argument("--override", action="append", default=[], help="repeatable")
     p.add_argument("--warm-idx", type=int, default=0, help="which states/state_run<N>.pt to read")
     p.add_argument(
         "--gpus", type=int, default=None, help="0 forces CPU; default keeps the config's"
@@ -260,9 +250,8 @@ def main():
             f"{name}={n} must be odd, so the grid contains the reference point"
         )
 
-    overrides = args.override if args.override is not None else DEFAULT_OVERRIDES
     cfg = build_config(
-        args.config_name, overrides, args.run_dir, num_masses, num_r, args.warm_idx, args.gpus
+        args.config_name, args.override, args.run_dir, num_masses, num_r, args.warm_idx, args.gpus
     )
     if args.drift:
         report_drift(cfg, args.run_dir)
@@ -280,9 +269,11 @@ def main():
         print(f"against {args.npz}:")
         worst = verify(arrays, args.npz)
         print(f"worst disagreement over every eval-grid array: {worst:.3e}")
+        if worst > VERIFY_TOL:
+            sys.exit(f"FAILED: past float noise ({VERIFY_TOL:.0e}) -- do not regrid off this state")
         return
 
-    out = splice(args.npz, arrays, args.run_dir, (num_masses, num_r))
+    out = splice(args.npz, arrays, args.run_dir, (num_masses, num_r), exp.npz_meta_extra())
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     np.savez(args.out, **out)
     print(f"wrote {args.out}")

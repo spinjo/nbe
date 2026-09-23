@@ -12,7 +12,7 @@ re-read off a saved state is only as good as its `--verify` (the config is rebui
 tree, not the run's frozen one), so verify runs first and a failure is fatal.
 
 Run:
-  venv/bin/python scripts/neff_bsm_paper_drop.py runs/nbe16 --plane P_plane_s0 \
+  venv/bin/python paper/neff_bsm_drop.py runs/neff_bsm_cond --plane P_plane_s0 \
       --num-masses 201 --num-r 101
   venv/bin/python paper/neff_bsm.py                    # paper/neff_bsm is the default --npz-dir
 """
@@ -28,7 +28,7 @@ import numpy as np
 from omegaconf import OmegaConf
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-REGRID = os.path.join(REPO, "scripts", "neff_iia_regrid.py")
+REGRID = os.path.join(REPO, "paper", "neff_iia_regrid.py")
 
 # read off the run's frozen config and replayed as overrides, so the re-read composes the SAME
 # experiment the march did. Everything else comes from today's defaults, which is what --verify tests.
@@ -75,13 +75,11 @@ def main():
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.add_argument("scan", help="the finished round directory, e.g. runs/nbe16")
+    p.add_argument("scan", help="the finished round directory, e.g. runs/neff_bsm_cond")
     p.add_argument("--plane", required=True, help="the amortized (m_phi, r) arm to regrid")
     p.add_argument("--num-masses", type=int, default=201)
     p.add_argument("--num-r", type=int, default=101)
     p.add_argument("--out", default=os.path.join(REPO, "paper", "neff_bsm"))
-    # neff_bsm_cond since 2026-09-20; an archived no-mixing plane needs parked/neff_bsm_rho.yaml
-    # put back into config/ and named here
     p.add_argument("--config-name", default="neff_bsm_cond")
     p.add_argument("--chunk", type=int, default=None, help="eval points per batch (peak memory)")
     p.add_argument("--gpus", type=int, default=None)

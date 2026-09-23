@@ -12,8 +12,7 @@ EquilibriumParticle alike (the learned T lives in `_temperature_per_condition`).
 literally 1/(exp(y)+1) in both, the arms are comparable point by point, and this script checks that
 rather than assuming it.
 
-The two arms usually sit in one battery directory; `--ansatz-run` splits that when they do not, which
-is how the mixing pair is built (scan42_b's D_osc is the spectral half, scan42_c's E_osceq the ansatz).
+The two arms usually sit in one battery directory; `--ansatz-run` splits that when they do not.
 Split that way they can also come from different trees, so the sha check is its own gate with its own
 flag rather than one line in the loop over the physics knobs.
 
@@ -23,9 +22,7 @@ each run confirms in its own telemetry -- so this script rotates, refuses if the
 otherwise, and writes both bases (`f_*` flavour, `f_*_eigen` as marched, `pmns_sq` the map).
 
 Run:
-  venv/bin/python scripts/neff_spectra_drop.py runs/neff_sm_final --spectral C --ansatz B
-  venv/bin/python scripts/neff_spectra_drop.py runs/scan42_b --spectral D_osc --ansatz E_osceq \
-      --ansatz-run runs/scan42_c --allow-sha-mismatch
+  venv/bin/python paper/neff_spectra_drop.py runs/neff_osc --spectral D_osc --ansatz E_osceq
   venv/bin/python paper/neff_evolution.py
 
 """
@@ -119,14 +116,13 @@ def _arm(run_dir, prefix):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("run_dir", help="battery directory, e.g. runs/neff_sm_final")
-    ap.add_argument("--spectral", default="C", help="arm prefix marching the full spectrum")
-    ap.add_argument("--ansatz", default="B", help="arm prefix marching the (T, mu) equilibrium")
+    ap.add_argument("run_dir", help="battery directory, e.g. runs/neff_osc")
+    ap.add_argument("--spectral", required=True, help="arm prefix marching the full spectrum")
+    ap.add_argument("--ansatz", required=True, help="arm prefix marching the (T, mu) equilibrium")
     ap.add_argument(
         "--ansatz-run",
         default=None,
-        help="battery directory of the ansatz arm when it is not `run_dir` -- the mixing pair is "
-        "split across two (runs/scan42_b D_osc spectral, runs/scan42_c E_osceq ansatz)",
+        help="battery directory of the ansatz arm when it is not `run_dir`",
     )
     ap.add_argument(
         "--allow-sha-mismatch",

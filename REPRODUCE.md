@@ -34,12 +34,10 @@ check `--cfg job --resolve` before anything expensive.
 | `paper/best_collision.pdf` + `.txt` | `paper/best_collision.py` | laptop GPU, ~25 min |
 | `paper/best_evolution.pdf` | `paper/best_evolution.py` | 1 A30 job, ~2.5 h |
 | `paper/neff_evolution.pdf` | `paper/neff_evolution.py` | 2 A30 jobs, ~0.5 h each |
-| `paper/neff_bsm.pdf` | `paper/neff_bsm.py` | 1 A30 job, ~3-6 h |
+| `paper/neff_bsm.pdf` | `paper/neff_bsm.py` | 1 A30 job, ~7 h |
 | N_eff effects table | section 8 | 13 A30 jobs, ~3.5-4.5 h each |
 
-Every result is one training (seed 0), except the table's FD row, a six-seed mean. On a SLURM
-cluster, `nbe16.sh` submits all A30 jobs as one array and `NBE16_GRADE=1 bash nbe16.sh` prints the
-table once they are back.
+Every result is one training (seed 0), except the table's FD row, a six-seed mean.
 
 ### 3) Equilibrium pretraining
 
@@ -86,8 +84,8 @@ python run.py --config-name=neff_atao seed=0 exp_name=neff_osc run_name=D_osc_s0
 python run.py --config-name=neff_atao_fd seed=0 exp_name=neff_osc run_name=E_osceq_s0 \
     model.background.qed_order=3 \
     evaluation.march_npz_dir=runs/neff_osc/npz evaluation.march_npz_name=E_osceq_s0
-python scripts/neff_evolution_drop.py runs/neff_osc --arm D_osc
-python scripts/neff_spectra_drop.py runs/neff_osc --spectral D_osc --ansatz E_osceq
+python paper/neff_evolution_drop.py runs/neff_osc --arm D_osc
+python paper/neff_spectra_drop.py runs/neff_osc --spectral D_osc --ansatz E_osceq
 python paper/neff_evolution.py
 ```
 
@@ -103,7 +101,7 @@ copying results off a cluster):
 python run.py --config-name=neff_bsm_cond seed=0 run_name=P_plane_s0 \
     evaluation.march_npz_dir=runs/neff_bsm_cond/npz evaluation.march_npz_name=P_plane_s0
 git rm -q paper/neff_bsm/*.npz    # the drop refuses to write next to files it did not produce
-python scripts/neff_bsm_paper_drop.py runs/neff_bsm_cond --plane P_plane_s0 \
+python paper/neff_bsm_drop.py runs/neff_bsm_cond --plane P_plane_s0 \
     --num-masses 201 --num-r 101
 python paper/neff_bsm.py
 ```

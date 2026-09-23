@@ -662,6 +662,7 @@ class NeffIIAExperiment(NeffNoMixingExperiment):
             bsm_m_phi=float(b.m_phi),
             bsm_r=r_c,  # the centre r under r conditioning; per-point r is in r_by_point
             bsm_r_bounds=r_bounds,
+            bsm_log_mass_width=float(b.log_mass_width),
         )
 
 

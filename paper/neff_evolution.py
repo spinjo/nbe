@@ -252,7 +252,7 @@ def summarize(data):
         print(
             f"the flavour curves are anchored on the first committed step, where the neutrinos "
             f"have already taken {slip:.1e} of their {total - 1:.1e} (see "
-            f"scripts/neff_evolution_drop.py)"
+            f"paper/neff_evolution_drop.py)"
         )
 
 

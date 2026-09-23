@@ -12,7 +12,7 @@
 #                           neff_bsm_emonly = neff_emonly + bsm + emonly (the EM sector alone).
 #                           This branch does NOT follow the leg-then-rung rule below: a BSM arm is
 #                           read against its own SM twin, so the pair must share a rung by
-#                           construction. The retired no-mixing plane is parked/neff_bsm_rho.yaml
+#                           construction.
 #   neff_nomix_fd, neff_atao_fd   the same two legs on the FD (T, mu) ansatz, as a cross-check
 #
 # STEPPING RUNGS -- overlays, never a primary config. They hold ONLY knobs that cost wall:

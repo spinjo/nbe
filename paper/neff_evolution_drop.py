@@ -22,7 +22,7 @@ rides along in `meta["seeds"]`, which is what `paper/neff_evolution.py` prints a
 number it quotes.
 
 Run:
-  venv/bin/python scripts/neff_evolution_drop.py runs/scan42_b --arm D_osc
+  venv/bin/python paper/neff_evolution_drop.py runs/neff_osc --arm D_osc
   venv/bin/python paper/neff_evolution.py
 """
 
@@ -115,7 +115,7 @@ def collect(run_dir, arm):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("run_dir", help="the scan directory, e.g. runs/scan42_b")
+    ap.add_argument("run_dir", help="the scan directory, e.g. runs/neff_osc")
     ap.add_argument("--arm", default="D_osc", help="arm prefix; its _s* runs are the ensemble")
     ap.add_argument("--out", default=os.path.join(REPO, "paper", "neff_evolution"))
     ap.add_argument("--name", default="neff_evolution")
