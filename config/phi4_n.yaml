@@ -1,7 +1,54 @@
-# phi4_n: N learned-mixture species marched jointly in logx. All the physics / evolution / solver
-# knobs live in phi4_n_base.yaml; this file only picks the representation.
-#   venv/bin/python run.py --config-name=phi4_n seed=0
+# N phi4 species.
 defaults:
- - phi4_n_base
- - learnedparticle@particle0
+ - particle@particle0: learned
+ - march
+ - default
  - _self_
+
+exp_type: phi4_n
+exp_name: phi4_n_debug
+
+model:
+ is_boson: true
+ num_particles: 2
+ processes: all            # elastic | all
+ coupling_mean: 1.0
+ coupling_std_rel: 0.1
+ mass: 0.0
+ mass0: 1.0
+ mP: 1e4
+ temperature: 1.0
+ temperature_std_rel: 0.0
+ dofs: 1
+ seed: 0                   # seeds the per-species draws
+
+bath:
+ _target_: experiments.phi4.bath.NParticles
+ coupling_mean: ${model.coupling_mean}
+ coupling_std_rel: ${model.coupling_std_rel}
+ coupling_seed: ${model.seed}
+ processes: ${model.processes}
+ mP: ${model.mP}
+ mass0: ${model.mass0}
+
+training:
+ batchsize: 300
+ validate_interval: 25
+ es_patience: 8
+ es_min_delta: 3e-2
+
+evolution:
+ logx_min: -2.0
+ logx_max: 0.0
+ cfl_guard: 0.03
+
+particles:
+ _target_: torch.nn.ModuleList
+ modules: []               # filled from particle0
+
+collision:
+ nsamples: 750
+
+evaluation:
+ grid_size: 1000
+ nsamples: 1500

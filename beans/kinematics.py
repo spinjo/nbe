@@ -1,49 +1,46 @@
 import torch
 
-_CONST_CACHE = {}
+UNIFORM_ANGLE_DENSITY = 1 / (4 * torch.pi)  # isotropic density in (phi, cos theta)
+
+_SIGN_CACHE = {}
 
 
-def _get_eye3(device, dtype):
-    key = ("eye3", device, dtype)
-    t = _CONST_CACHE.get(key)
-    if t is None:
-        t = torch.eye(3, device=device, dtype=dtype)
-        _CONST_CACHE[key] = t
-    return t
+def matmul_small(A, B):
+    """A @ B for small trailing matrices (n <= 4), contracted elementwise and broadcasting the
+    batch axes, instead of through a batched GEMM."""
+    return (A.unsqueeze(-1) * B.unsqueeze(-3)).sum(-2)
 
 
-def _get_minkowski(device, dtype):
-    key = ("g", device, dtype)
-    t = _CONST_CACHE.get(key)
-    if t is None:
-        t = torch.diag(torch.tensor([1, -1, -1, -1], device=device, dtype=dtype))
-        _CONST_CACHE[key] = t
-    return t
+def _tiny(p):
+    return torch.finfo(p.dtype).tiny ** 0.2
 
 
-def get_mass(p, tiny=None):
-    tiny = torch.finfo(p.dtype).tiny ** 0.2 if tiny is None else tiny
+def _minkowski_sign(p):
+    """outer(g, g) for g = diag(1, -1, -1, -1), so M -> g M g is one elementwise multiply."""
+    key = (p.device, p.dtype)
+    sign = _SIGN_CACHE.get(key)
+    if sign is None:
+        g = torch.tensor([1, -1, -1, -1], device=p.device, dtype=p.dtype)
+        sign = g.unsqueeze(-1) * g
+        _SIGN_CACHE[key] = sign
+    return sign
 
+
+def get_mass(p):
     mass2 = p[..., 0].square() - p[..., 1:].square().sum(dim=-1)
-    mass = mass2.clamp(min=tiny).sqrt()
-    return mass
+    return mass2.clamp(min=_tiny(p)).sqrt()
 
 
 def minkowski_inner(p1, p2):
-    inner = p1[..., 0] * p2[..., 0] - (p1[..., 1:] * p2[..., 1:]).sum(dim=-1)
-    return inner
+    return p1[..., 0] * p2[..., 0] - (p1[..., 1:] * p2[..., 1:]).sum(dim=-1)
 
 
 def sample_spherical_angles(shape, device=None, dtype=None):
+    """Isotropic (phi, theta) at the constant density UNIFORM_ANGLE_DENSITY."""
     phi = 2 * torch.pi * torch.rand(shape, device=device, dtype=dtype)
-    prob_phi = 1 / (2 * torch.pi)
-
     u = torch.rand(shape, device=device, dtype=dtype)
     theta = torch.arccos(2 * u - 1)
-    prob_costheta = 1 / 2
-
-    prob = prob_phi * prob_costheta
-    return phi, theta, prob
+    return phi, theta
 
 
 def spherical_to_cartesian(r, phi, theta):
@@ -51,19 +48,16 @@ def spherical_to_cartesian(r, phi, theta):
     return r * sin_theta * phi.cos(), r * sin_theta * phi.sin(), r * theta.cos()
 
 
-def restframe_boost(p, tiny=None):
-    """Construct boost to rest frame."""
-    tiny = torch.finfo(p.dtype).tiny ** 0.2 if tiny is None else tiny
+def restframe_boost(p):
+    tiny = _tiny(p)
     beta = p[..., 1:] / p[..., :1]
     beta2 = (beta**2).sum(dim=-1, keepdim=True)
     gamma = torch.rsqrt(torch.clamp_min(1 - beta2, min=tiny))
     boost = -gamma * beta
 
-    eye3 = _get_eye3(p.device, p.dtype)
-    eye3 = eye3.reshape(*(1,) * len(p.shape[:-1]), 3, 3).expand(*p.shape[:-1], 3, 3)
     scale = (gamma - 1) / torch.clamp_min(beta2, min=tiny)
     outer = beta.unsqueeze(-1) * beta.unsqueeze(-2)
-    rot = eye3 + scale.unsqueeze(-1) * outer
+    rot = torch.eye(3, device=p.device, dtype=p.dtype) + scale.unsqueeze(-1) * outer
 
     row0 = torch.cat((gamma, boost), dim=-1)
     lower = torch.cat((boost.unsqueeze(-1), rot), dim=-1)
@@ -71,13 +65,13 @@ def restframe_boost(p, tiny=None):
     return trafo
 
 
-def trafo_to_z_axis(p1, p2, tiny=None):
-    """Construct transformation to boost two momenta p1, p2 to the rest frame
-    and align with +z and -z."""
-    tiny = torch.finfo(p1.dtype).tiny ** 0.2 if tiny is None else tiny
-    boost = restframe_boost(p1 + p2, tiny=tiny)
+@torch.compile
+def trafo_to_z_axis(p1, p2):
+    """Construct the transformation to the rest frame of p1 + p2 that rotates p1 onto +z."""
+    tiny = _tiny(p1)
+    boost = restframe_boost(p1 + p2)
 
-    p1_3 = torch.einsum("...ij,...j->...i", boost, p1)[..., 1:]
+    p1_3 = matmul_small(boost, p1.unsqueeze(-1)).squeeze(-1)[..., 1:]
     kx, ky, kz = p1_3.unbind(dim=-1)
     k = p1_3.norm(dim=-1).clamp(min=tiny)
     kT = (kx**2 + ky**2).sqrt().clamp(min=tiny)
@@ -85,23 +79,19 @@ def trafo_to_z_axis(p1, p2, tiny=None):
 
     zeros = torch.zeros_like(c)
     ones = torch.ones_like(c)
+    nx, ny = kx / k, ky / k
+    off_diag = -(1 - c) * kx * ky / kT**2
     rotation = torch.stack(
         [
             torch.stack([ones, zeros, zeros, zeros], dim=-1),
-            torch.stack(
-                [zeros, c + (1 - c) * ky**2 / kT**2, -(1 - c) * kx * ky / kT**2, -kx / k], dim=-1
-            ),
-            torch.stack(
-                [zeros, -(1 - c) * kx * ky / kT**2, c + (1 - c) * kx**2 / kT**2, -ky / k], dim=-1
-            ),
-            torch.stack([zeros, kx / k, ky / k, c], dim=-1),
+            torch.stack([zeros, c + (1 - c) * ky**2 / kT**2, off_diag, -nx], dim=-1),
+            torch.stack([zeros, off_diag, c + (1 - c) * kx**2 / kT**2, -ny], dim=-1),
+            torch.stack([zeros, nx, ny, c], dim=-1),
         ],
         dim=-2,
     )
 
-    trafo = torch.einsum("...ij,...jk->...ik", rotation, boost)
-
-    g = _get_minkowski(p1.device, p1.dtype)
-    trafo_inv = g @ trafo.transpose(-1, -2) @ g
+    trafo = matmul_small(rotation, boost)
+    trafo_inv = trafo.transpose(-1, -2) * _minkowski_sign(p1)
 
     return trafo, trafo_inv

@@ -1,83 +1,73 @@
-"""Paper artefact: the neff march curves as one npz per run.
-
-`results.pdf` renders T_EM(x), N_eff(x) and the per-species rho_nu(x) and then drops them -- telemetry.npz
-carries only the summed n/n0, e/e0 and the solver diagnostics. This module persists the curves the paper
-figure needs, in `experiments/best/export.py`'s format (arrays + a JSON `meta` string). Consumed by
-`paper/neff_evolution.py`.
-
-Which arrays are present follows the run: Run A (em_only) has no neutrino, so no `neff`/`rho_nu`; Run C
-(nu-coupling on) has no `T_ref_over_T0`, since the entropy reference is only valid with the coupling
-off. `T_ref_over_T0` is carried for inspection -- `paper/neff_evolution.py` rebuilds its own reference.
-"""
+"""The neff march curves as one npz per run, for paper/neff_evolution.py and paper/neff_bsm.py."""
 
 import json
+import math
 import os
 
 import numpy as np
 
-from beans.logger import LOGGER
+from experiments.logger import LOGGER
+from experiments.provenance import run_meta, save_npz
 
 
-def march_npz_arrays(
-    x,
-    T_EM_over_T0,
-    meta,
-    *,
-    T_ref_over_T0=None,
-    neff=None,
-    rho_nu=None,
-    rho_nu0=None,
-    dofs=None,
-    extra=None,
-):
-    """{name: array} for one march: `x` = exp(logx) at the committed steps (x0 first), the per-step
-    curves, and `meta` as a JSON string. `rho_nu` is (n_steps, n_species) and `rho_nu0` its x0 anchor,
-    so a per-species ratio needs no dofs bookkeeping. Optional curves are omitted rather than NaN-padded
-    -- a consumer tests for the key and gets a clear KeyError instead of a silently flat line."""
-    arrays = {
-        "x": np.asarray(x, dtype=float),
-        "T_EM_over_T0": np.asarray(T_EM_over_T0, dtype=float),
-    }
-    if T_ref_over_T0 is not None:
-        arrays["T_ref_over_T0"] = np.asarray(T_ref_over_T0, dtype=float)
-    if neff is not None:
-        arrays["neff"] = np.asarray(neff, dtype=float)
+def march_npz_arrays(x, T_EM_over_T0, meta, *, neff=None, rho_nu=None, rho_nu0=None, dofs=None):
+    """{name: array} over the committed steps (x0 first) plus meta as JSON; rho_nu0 is rho_nu's x0
+    anchor. An absent curve is omitted, so a consumer gets a KeyError rather than a flat line."""
+    per_step = {"x": x, "T_EM_over_T0": T_EM_over_T0, "neff": neff, "rho_nu": rho_nu}
+    arrays = {n: np.asarray(c, dtype=float) for n, c in per_step.items() if c is not None}
+    n_steps = len(arrays["x"])
+    for name, curve in arrays.items():
+        if len(curve) != n_steps:
+            raise ValueError(f"{name}: {len(curve)} entries, expected {n_steps} committed steps")
     if rho_nu is not None:
-        # a required triple: without this the missing partner surfaces as a len() TypeError inside
-        # the shape checks below instead of as the message this function otherwise works to give
         if rho_nu0 is None or dofs is None:
             raise ValueError("rho_nu needs rho_nu0 and dofs (one entry per species)")
-        arrays["rho_nu"] = np.asarray(rho_nu, dtype=float)
         arrays["rho_nu0"] = np.asarray(rho_nu0, dtype=float)
         arrays["dofs"] = np.asarray(dofs, dtype=float)
-    n_steps = len(arrays["x"])
-    # a length mismatch here would draw a curve against the wrong x; fail at write time, not in the figure
-    for name, arr in arrays.items():
-        if name not in ("rho_nu0", "dofs") and len(arr) != n_steps:
-            raise ValueError(
-                f"{name}: {len(arr)} entries, expected {n_steps} (one per committed step)"
-            )
-    if "rho_nu" in arrays:
-        n_species = len(arrays["rho_nu0"])
-        if arrays["rho_nu"].shape != (n_steps, n_species):
-            raise ValueError(
-                f"rho_nu: shape {arrays['rho_nu'].shape} is not ({n_steps}, {n_species})"
-            )
-        if len(arrays["dofs"]) != n_species:
-            raise ValueError(f"dofs: {len(arrays['dofs'])} entries, expected {n_species}")
-    # `extra` carries arrays on a DIFFERENT axis than the committed steps (a conditional march's
-    # endpoint curves over the m_phi control points), so it is added past the per-step length checks.
-    for name, arr in (extra or {}).items():
-        arrays[name] = np.asarray(arr, dtype=float)
-    arrays["meta"] = json.dumps(dict(meta, n_steps=n_steps))
+    arrays["meta"] = json.dumps(meta)
     return arrays
 
 
-def write_march_npz(out_dir, name, arrays):
-    """np.savez the record into `out_dir`, created if missing; returns the written path."""
-    os.makedirs(out_dir, exist_ok=True)
-    path = os.path.join(out_dir, f"{name}.npz")
-    if os.path.exists(path):
-        LOGGER.warning(f"Overwriting {path}")
-    np.savez(path, **arrays)
-    return path
+def save_march_npz(experiment):
+    """Write the march curves into evaluation.march_npz_dir under base_dir; null skips."""
+    cfg = experiment.cfg
+    npz_dir = cfg.evaluation.march_npz_dir
+    if not cfg.save or not npz_dir:
+        return
+    m, ev = cfg.model, cfg.evolution
+    meta = dict(
+        run_meta(cfg, device=experiment.device, wall_s=experiment.march_wall_s),
+        exp_type=cfg.exp_type,
+        species=list(experiment.SPECIES_LABELS[: len(experiment.particles)]),
+        coupling=experiment.bath.em_coupling,
+        em_only=experiment.em_only,
+        qed_order=m.background.qed_order,
+        thermal_mass=m.background.thermal_mass,
+        processes=m.processes,
+        me=m.me,
+        mass0=m.electron.mass0,
+        dofs_e=m.electron.dofs,
+        logx_min=ev.logx_min,
+        logx_max=ev.logx_max,
+        rtol=ev.error_norm.rtol,
+        nsamples=cfg.collision.nsamples,
+        batchsize=cfg.training.batchsize,
+        neff_final=experiment.march_neff[-1] if experiment.march_neff else None,
+        T_EM_ratio_final=experiment.march_T_EM_ratio[-1],
+        # a stuck march still writes what it committed
+        march_incomplete=bool(experiment.march_logx[-1] < ev.logx_max - 1e-9),
+        **experiment.npz_meta_extra(),
+    )
+    arrays = march_npz_arrays(
+        [math.exp(lx) for lx in experiment.march_logx],
+        experiment.march_T_EM_ratio,
+        meta,
+        neff=experiment.march_neff or None,
+        rho_nu=experiment.march_e_species or None,
+        rho_nu0=experiment.e_start_species,
+        dofs=[nu.dofs for nu in experiment.particles],
+    )
+    # extra curves live on the control-point axis, not the committed-step one
+    arrays.update({n: np.asarray(c, dtype=float) for n, c in experiment.npz_arrays_extra().items()})
+    path = save_npz(os.path.join(cfg.base_dir, npz_dir), cfg.evaluation.march_npz_name, arrays)
+    LOGGER.info(f"Wrote march npz {path}")

@@ -1,7 +1,4 @@
-# BEST Fig 2 (right/massive panel): |C[f](p)| collision-integral MC benchmark at t=0 (the pretrained
-# sigmoid boundary fit), no march. Sweeps evaluation.nsamples_collision to show MC convergence
-# against the semi-analytical overlay (experiments/best/analytic.py).
-#   venv/bin/python run.py --config-name=best_2to2_collision seed=0
+# BEST Fig. 2 (massive): |C[f](p)| at t=0, no march.
 defaults:
  - best_2to2
  - _self_
@@ -9,17 +6,12 @@ defaults:
 exp_name: best_2to2_collision
 
 evolution:
- t_max: 0.0               # skip the march: run_march is a no-op when t_max <= t0
+ t_max: 0.0
 
 collision:
  madnis:
-  enabled: false          # the PLAIN-sampling leg of the figure. The MadNIS leg is this
-                          # config with madnis.{enabled,pretrain.enabled}=true and its own npz
-                          # prefix -- pretrain runs before the t_max gate, so the flow IS
-                          # trained. See paper/collision_runs.sh
+  enabled: false
 
 evaluation:
- nsamples_collision: [1000000]  # MC budget for the Fig 2 benchmark; the figure's second hue is the
-                                # same budget through the trained MadNIS flow
- collision_npz_dir: paper       # paper/beans_collision_*.npz, overwritten on every run
- plot_results: false            # no march here, so results.pdf is a degenerate page
+ nsamples_collision: [1000000]
+ collision_npz_dir: paper/best_collision

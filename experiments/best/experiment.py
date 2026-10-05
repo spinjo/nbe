@@ -1,33 +1,68 @@
-"""BEST benchmark: H=0 thermalization-in-a-box, marched in physical time t (the Boltzmann eq loses
-its clock at H=0, so t takes logx's place in the generic step-size machinery). Only the boundary
-condition (sigmoid, not equilibrium) and the bath (StaticBox, no Hubble) are new."""
+"""BEST benchmark: H=0 thermalization in a box, marched in physical time t in logx's place, from a
+sigmoid boundary condition instead of equilibrium."""
 
 import math
-import os
 import time
 
 import numpy as np
 import torch
 
-from beans.conditioning import ConditionPrior, LogAxis
-from beans.distributed import broadcast_
-from beans.logger import LOGGER
-from experiments.base_experiment import BaseExperiment
+from beans.condition import ConditionPrior, LogAxis
+from beans.pretrain import TARGET_REL_FLOOR, pretrain_batches
+from experiments.base_experiment import BaseExperiment, apply_species_spec
 from experiments.best.analytic import analytic_collision_2to2
-from experiments.best.export import write_collision_npz
-from experiments.best.initial import f0, sigmoid_pretrain_closure, warm_start_eta
-from experiments.best.plots import PROC_LABELS, eval_plotter, snapshot_times, train_plotter
+from experiments.best.export import (
+    COLLISION_N_GRID,
+    COLLISION_P_MAX,
+    COLLISION_P_MIN,
+    save_collision_npz,
+)
+from experiments.best.plots import PROC_LABELS, eval_plotter, train_plotter
 from experiments.eval_utils import (
     collision_breakdown_features,
     learned_vals,
     phi_fit,
     process_labels,
     record_feature,
+    validation_grid,
     xdependence_point,
 )
+from experiments.logger import LOGGER
 from experiments.march_experiment import MarchingExperiment
-from experiments.pretrain import enforce_pretrain_gate, reinit_pretrain_particles
-from experiments.provenance import apply_species_spec, run_meta
+from experiments.pretrain import enforce_pretrain_gate
+
+# the quadrature's partner domain: wider than COLLISION_P_*, but at fixed n wider is coarser
+ANALYTIC_P_MIN = 1e-6
+ANALYTIC_P_MAX = 50.0
+# partner axis and the t-substitution axis resolving the p3=p1 kink (see best/analytic.py)
+ANALYTIC_N_F = 800
+ANALYTIC_N_SUB = 800
+ANALYTIC_N_PLOT = 300  # denser re-evaluation drawn as a line; never divided into
+
+
+def f0(y):
+    """Non-thermal sigmoid initial distribution (BEST examples/2to2m1.py::init_f)."""
+    return 1.0 / (1.0 + ((y - 3.0) / 2.0).exp())
+
+
+def sigmoid_target(particle):
+    # tilted like fit_quantity; an untilted y^2*f0 would fit f0*E^(1-p) at p != 1 and fail the gate
+    return lambda y: particle.g_weight(y) * f0(y)
+
+
+@torch.no_grad()
+def warm_start_eta(particle, condition0):
+    """Rescale eta onto the sigmoid IC: a* = int g dy / int g^2/t dy, the exact single-scalar
+    minimizer of the pretrain's own Fisher-Rao objective (w = 1/t)."""
+    particle.prepare(condition0)
+    y = validation_grid().to(condition0) * particle.temperature
+    t = particle.g_weight(y) * f0(y)
+    t = t.clamp(min=TARGET_REL_FLOOR * t.max())
+    g = particle.live_g(y)
+    num, den = float(torch.trapezoid(g, y)), float(torch.trapezoid(g * g / t, y))
+    net = particle.net
+    head = net.generator_params if hasattr(net, "generator_params") else net.output_layer.bias
+    head.copy_(particle.generator.mixture.shift_log_norm(head, math.log(num / den)))
 
 
 class BestThermalizationExperiment(MarchingExperiment):
@@ -43,9 +78,7 @@ class BestThermalizationExperiment(MarchingExperiment):
     def init_physics_pre(self):
         m = self.cfg.model
         p0 = apply_species_spec(self.cfg.particles.modules[0], m)
-        # width is in decades of coupling^2; >0 turns on the condition input and the MLP head, 0
-        # drops the axis and keeps the direct params. The axis is CONTINUOUS: every batch row its own
-        # coupling, so the head learns the whole dependence rather than a handful of control points.
+        # >0 turns on the continuous coupling axis and the MLP head, 0 keeps the direct params
         width = float(m.log_coupling_width)
         self.condition_prior = ConditionPrior(coupling=LogAxis(width) if width > 0.0 else None)
         p0.condition_dim = self.condition_prior.dim
@@ -53,22 +86,17 @@ class BestThermalizationExperiment(MarchingExperiment):
     def init_physics_post(self):
         self.collision_data = {}  # filled by evaluate(); empty when the collision eval is skipped
         self.bath = self._make_bath(self.particles, condition_prior=self.condition_prior)
-        # evolution.{dlogx,dlogx_min,dlogx_max,pi,...} are reused verbatim as the generic step-size
-        # fields; here they mean dt, not dlog(m/T). t_max is best/'s own field (t0 is always 0).
         self._init_march()
         self.eval_couplings = self._couplings(self.eval_conditions)
         self.gate_couplings = self._couplings(self.gate_conditions)
-        # number-changing bath (2<->3) <=> more than one process on the observed particle; the BE
-        # endpoint fit, the N/N0 labels and the analytic reference all key off this
+        # more than one process on the observed particle means a number-changing bath (2<->3)
         self.number_changing = len(self.bath.process_list_by_particle[0]) > 1
 
-        self.march_n = self.march_e = None  # last committed step, for the evaluation log line
-        # one (K,) row per committed step -> coupling.pdf
+        # one (K,) row per committed step, for coupling.pdf
         self.march_n_lam, self.march_e_lam, self.march_T_lam = [], [], []
         self.n_start_lam = self.e_start_lam = None
         self.gate_rel_by_coupling, self.gate_val_by_coupling = [], []
         self.pretrain_rel_l2 = None  # measured L2(y^2 f, y^2 f0); never overloaded by the val veto
-        self.pretrain_val_failed = False
 
     def _clock_range(self):
         return 0.0, float(self.cfg.evolution.t_max)
@@ -83,9 +111,14 @@ class BestThermalizationExperiment(MarchingExperiment):
             return [g] * condition.shape[0]
         return [g * float(v) ** 0.5 for v in self.condition_prior.value("coupling", condition)]
 
-    def make_closure(self):
-        return sigmoid_pretrain_closure(
-            self.particles, self.condition0, self.cfg.training.batchsize, self.condition_prior
+    def make_batch(self):
+        """Fit BEST's non-thermal f0, not the equilibrium occupancy every other experiment uses."""
+        return pretrain_batches(
+            self.particles,
+            self.condition0,
+            self.cfg.training.batchsize,
+            self.condition_prior,
+            sigmoid_target,
         )
 
     def _pretrain_prepare(self):
@@ -98,7 +131,7 @@ class BestThermalizationExperiment(MarchingExperiment):
         val MAE) on the deterministic grid; leaves the particle prepared at condition0. f0 is
         coupling-independent, so a conditional net must reproduce it at every condition."""
         particle = self.particles[0]
-        particle.set_logx(0.0)
+        particle.set_logx(self.logx0)
         y = self.val_grids[0]
         f_ref = f0(y)
         target = y**2 * f_ref
@@ -107,9 +140,7 @@ class BestThermalizationExperiment(MarchingExperiment):
         for i in range(self.gate_conditions.shape[0]):
             particle.prepare(self.gate_conditions[i : i + 1])
             f = particle.get_f(y.unsqueeze(0)).squeeze(0)
-            # the early-stop meter lives in the particle's tilted units so it tracks the training
-            # objective, while the L2 gate stays in number units. g_weight reads the live per-row
-            # mass, so it must be re-read inside the loop.
+            # val is in the particle's tilted units, the L2 gate in number units
             gw = particle.g_weight(y)
             rels.append(float(((y**2 * f - target) ** 2).sum().sqrt() / denom))
             val, mae = self._residual_metrics(gw * f - gw * f_ref)
@@ -124,16 +155,12 @@ class BestThermalizationExperiment(MarchingExperiment):
         the particle prepared at condition0. T_fit is the BE-fit temperature, None unless asked."""
         particle = self.particles[0]
         particle.prepare(self.eval_conditions)
-        n = particle.get_number_density().detach().cpu().numpy().copy()
-        e = particle.get_energy_density().detach().cpu().numpy().copy()
+        n = particle.get_number_density().detach().cpu().numpy()
+        e = particle.get_energy_density().detach().cpu().numpy()
         T = None
         if with_fit:
-            # (K, G): the particle carries a per-row mass, so the grid needs the same row axis
-            y = (
-                self._snapshot_grid(self._MARCH_GRID_SIZE)
-                .unsqueeze(0)
-                .expand(self.eval_conditions.shape[0], -1)
-            )
+            # (K, G): a per-row mass needs a per-row grid; 128 points suffice for a 2-parameter fit
+            y = self._snapshot_grid(128).unsqueeze(0).expand(self.eval_conditions.shape[0], -1)
             f, energy = particle.get_f(y), particle.get_energy(y)
             T = [
                 phi_fit(f[i], energy[i], 1.0, particle.sign)["temperature"]
@@ -144,53 +171,30 @@ class BestThermalizationExperiment(MarchingExperiment):
 
     @torch.no_grad()
     def validate(self):
-        # WORST control point, not the mean: the boundary condition has to hold at every one, and
-        # gate_val_tol applies the same reduction. Identical at num_couplings=1.
-        self.particles.eval()
+        # the worst control point, not the mean: gate_val_tol applies the same reduction
         _, vals, maes = self._boundary_metrics()
         i = int(np.argmax(vals))
         return self._record_validation(vals[i], maes[i])
 
     def _check_pretrain_gate(self):
-        # Gate on the L2 residual to f0, NOT n/n_eq: the gas has no well-defined T until it
-        # thermalizes, so there is no equilibrium reference here.
+        # gate on the L2 residual to f0, not n/n_eq: the unthermalized gas has no equilibrium
         def evaluate():
             self.gate_rel_by_coupling, self.gate_val_by_coupling, _ = self._boundary_metrics()
             rel = max(self.gate_rel_by_coupling)
-            # freshly measured, not val_loss[-1]: that is up to validate_interval iterations stale,
-            # and a retry must be judged on the basin it landed in
+            # freshly measured, not val_loss[-1]: a retry must be judged on the basin it landed in;
+            # the L2 residual is blind to bad natgrad basins, the val-loss floor separates them
             val_now = max(self.gate_val_by_coupling)
-            val_min = min(self.val_loss) if self.val_loss else float("nan")
-            # the L2 residual is blind to bad natgrad basins (both clean and leaky seeds pass it);
-            # the pretrain val-loss floor separates them by 1-2 orders of magnitude
             val_tol = self.cfg.pretrain.gate_val_tol
             val_fail = val_tol is not None and val_now >= float(val_tol)
-            # the two verdicts stay separate: `rel` is the measured L2 the npz reports, `val_fail`
-            # is an independent veto. Only the value handed BACK to the gate merges them.
             self.pretrain_rel_l2 = rel
-            self.pretrain_val_failed = val_fail
-            lam_worst = self.gate_couplings[int(np.argmax(self.gate_rel_by_coupling))]
-            worst = (
-                ""
-                if not self.condition_prior.dim
-                else f" worst over {len(self.gate_couplings)} couplings (lambda={lam_worst:.3g})"
-            )
             desc = (
-                f"Pretrain gate at t=0: relative L2(y^2 f, y^2 f0)={rel:.2%}{worst} "
-                f"(tol={float(self.cfg.pretrain.gate_tol):.2%}) "
-                f"val_loss(now={val_now:.3e}, hist_min={val_min:.3e}"
-                + (f", tol={float(val_tol):.3e}" if val_tol is not None else "")
-                + ")"
+                f"Pretrain gate at t=0: relative L2(y^2 f, y^2 f0)={rel:.2%} "
+                f"(tol={float(self.cfg.pretrain.gate_tol):.2%}) val_loss={val_now:.3e}"
             )
             return (math.inf if val_fail else rel), desc
 
-        attempt = 0
-
-        def retrain():  # reinit wipes the eta correction; redo it
-            nonlocal attempt
-            attempt += 1
-            if self.cfg.pretrain.reinit_on_retry:
-                reinit_pretrain_particles(self, attempt)
+        def retrain():
+            if self.cfg.pretrain.reinit_on_retry:  # the reinit wiped the eta correction; redo it
                 warm_start_eta(self.particles[0], self.condition0)
             BaseExperiment.train(self)  # the x0 fit alone, not the gate/march template
 
@@ -203,13 +207,10 @@ class BestThermalizationExperiment(MarchingExperiment):
 
     def post_pretrain(self):
         super().post_pretrain()
-        self.n_start_lam, self.e_start_lam, _ = self._meters_by_coupling()
-
-    def _record_start(self):
-        LOGGER.info(f"Marching from n_start={self.n_start:.3e}, e_start={self.e_start:.3e}")
+        if self.condition_prior.dim:  # the x0 anchors coupling.pdf divides by
+            self.n_start_lam, self.e_start_lam, _ = self._meters_by_coupling()
 
     def _append_march_curves(self, t, dt, state):
-        self.march_n, self.march_e = state["n"], state["e"]
         if self.condition_prior.dim:  # per-coupling meters for coupling.pdf
             n_lam, e_lam, T_lam = self._meters_by_coupling(with_fit=True)
             self.march_n_lam.append(n_lam)
@@ -217,27 +218,17 @@ class BestThermalizationExperiment(MarchingExperiment):
             self.march_T_lam.append(T_lam)
 
     def _evaluate(self):
-        if self.march_logx:
-            LOGGER.info(
-                f"Recorded {len(self.trajectory.logxs)} states ({len(self.march_logx)} committed "
-                f"steps + t0 boundary); final n/n0={self.march_n / self.n_start:.4f}, "
-                f"e/e0={self.march_e / self.e_start:.4f}"
-            )
-        else:
-            LOGGER.info(f"Recorded {len(self.trajectory.logxs)} states (march skipped)")
+        LOGGER.info(f"Evaluating {len(self.trajectory.logxs)} recorded states")
         self.eval_x, self.xdependence = self._eval_xdependence()
         t_collision = time.time()
-        self.collision_data, chunking = self._eval_collision()
-        self._save_collision_npz(chunking, time.time() - t_collision)
-
-    _MARCH_GRID_SIZE = 128  # per-step BE fit: 2 parameters, run on every committed step
+        self.collision_data, drawn_nsamples = self._eval_collision()
+        save_collision_npz(self, drawn_nsamples, time.time() - t_collision)
 
     def _log_grid(self, p_min, p_max, n_grid):
-        return (10 ** torch.linspace(math.log10(p_min), math.log10(p_max), n_grid)).to(self.device)
+        return torch.logspace(math.log10(p_min), math.log10(p_max), n_grid, device=self.device)
 
     def _snapshot_grid(self, n_grid=None):
-        # log-spaced [1e-2, 30]: beyond that the p^2 f weight is negligible, and the log spacing
-        # resolves the low-p Bose pile-up
+        # p^2 f is negligible outside [1e-2, 30]; log spacing resolves the low-p Bose pile-up
         n_grid = self.cfg.evaluation.grid_size if n_grid is None else n_grid
         return self._log_grid(1e-2, 30.0, n_grid)
 
@@ -258,27 +249,25 @@ class BestThermalizationExperiment(MarchingExperiment):
         eval_t, feats = [], {}
         LOGGER.info("Evaluation walk (t, T_fit, mu_fit, N/N0, E/E0, |C|):")
         # at condition0 only; the coupling axis comes off the march, not this walk
-        for target in self._eval_logxs():
-            t = self.trajectory.restore_nearest(target, self.condition0)
-            if eval_t and t <= eval_t[-1]:  # neighboring targets snapped to the same state
-                continue
+        for t in self._eval_logxs():
+            self.trajectory.restore_nearest(t)
             eval_t.append(t)
-            # (T, mu) come off the Phi slope alone, so they are the gas' own even though
-            # particle.temperature is only best/'s momentum unit: the BE endpoint as t -> inf
+            # (T, mu) come off the Phi slope, not particle.temperature (only best's momentum unit)
             point = xdependence_point(particle, y_grid, self.n_start, self.e_start)
             for key in ("n_eq", "n_over_n_eq", "m_over_T"):
                 del point[key]  # no equilibrium reference in the box, and m/T is fixed at H=0
-            # re-prepare at B=Ns for the collision (phi4 pattern); y sampled from the particle
+            # B=Ns for the collision
             particle.prepare(self.condition0.expand(Ns, -1))
-            y_s = broadcast_(particle.sample(1)[0].reshape(-1).detach())  # shared across ranks
-            bd, per = self.bath.get_collision_breakdown(y_s, nsamples, ip=0, by_process=True)
+            y_s = particle.sample(1)[0].reshape(-1).detach()
+            bd, per = self.bath.get_collision_breakdown(y_s, nsamples, ip=0)
             for k, v in point.items():
                 record_feature(feats, k, v)
             collision_breakdown_features(
                 feats,
                 bd,
-                per_process=per if len(per) > 1 else None,
-                labels=process_labels(self.bath, by_repr=PROC_LABELS),
+                self.bath.get_hubble().mean().item(),
+                per,
+                labels=process_labels(self.bath, PROC_LABELS),
             )
             LOGGER.info(
                 f"  t={t:.3e}  T_fit={point['temperature']:.4f}  "
@@ -286,173 +275,78 @@ class BestThermalizationExperiment(MarchingExperiment):
                 f"N/N0={point['n_over_n_start']:.4f}  "
                 f"E/E0={point['e_over_e_start']:.4f}  |C|={bd.net.abs().mean().item():.2e}"
             )
-        self.trajectory.restore_nearest(self.logx0, self.condition0)  # leave it at the boundary
+        self.trajectory.restore_nearest(self.logx0)  # leave it at the boundary
         return eval_t, [feats]
-
-    # BEST Fig 2 (right/massive panel), on a subrange of the paper's grid (arXiv:2603.28848 Sec. V.A
-    # runs q in [0.1, 50]; beyond y ~ 20 the rate is ~1e-11 of its peak). Must stay identical to
-    # P_MAX/N_GRID in paper/best_baseline.py so the two y arrays match element-wise and the paper
-    # figure never interpolates.
-    _COLLISION_P_MIN = 0.1
-    _COLLISION_P_MAX = 20.0
-    _COLLISION_N_GRID = 100
-    # The quadrature's own (p2, p3, p4) domain, fixed absolutely rather than tied to _COLLISION_P_*:
-    # momentum-conservation partners for a reported p1 run past both ends. Kept no WIDER than needed
-    # -- at fixed n a wider domain is a coarser grid.
-    _ANALYTIC_P_MIN = 1e-6
-    _ANALYTIC_P_MAX = 50.0
-    # the only two discretized axes (the angular integral is closed-form): n_F the partner axis,
-    # n_sub the t-substitution axis that resolves the p3=p1 kink -- see best/analytic.py
-    _ANALYTIC_N_F = 800
-    _ANALYTIC_N_SUB = 800
-    # the learned-f curve walks the grid through the mixture's log_prob, so it needs tighter p1
-    # chunking than f0's closed form
-    _ANALYTIC_FIT_P1_CHUNK = 1
-    _ANALYTIC_N_PLOT = 300  # denser re-evaluation drawn as a line; never divided into
 
     @torch.no_grad()
     def _eval_collision(self):
-        """BEST Fig 2: ({curve key -> |C[f](p)| at t=0}, {MC budget -> chunking}), swept over
-        evaluation.nsamples_collision, plus -- for 2->2 only -- the semi-analytical benchmark.
-
-        Each MC total is drawn in chunks capped at collision.nsamples to bound memory, so a budget
-        that is not a multiple of the chunk size is ROUNDED UP; the REQUESTED budget stays the key
-        and the label, and `nsamples_drawn` in the npz meta is what was actually drawn."""
+        """BEST Fig 2: ({curve key -> |C[f](p)| at t=0}, {MC budget -> samples drawn}), plus the
+        2->2 semi-analytical benchmark. Budgets round up to whole collision.nsamples chunks."""
         nsamples_list = self.cfg.evaluation.nsamples_collision
         if not nsamples_list:
             return {}, {}
         particle = self.particles[0]
-        self.trajectory.restore_nearest(self.logx0, self.condition0)  # the t=0 boundary condition
-        n_grid = self._COLLISION_N_GRID
-        y = self._log_grid(self._COLLISION_P_MIN, self._COLLISION_P_MAX, n_grid)
+        self.trajectory.restore_nearest(self.logx0)  # the t=0 boundary condition
+        y = self._log_grid(COLLISION_P_MIN, COLLISION_P_MAX, COLLISION_N_GRID)
         # at condition0, which is what the semi-analytical overlay and the npz meta are stamped with
-        particle.prepare(self.condition0.expand(n_grid, -1))  # B = n_grid
+        particle.prepare(self.condition0.expand(COLLISION_N_GRID, -1))
         chunk_nsamples = int(self.cfg.collision.nsamples)
-        out, chunking = {}, {}
+        out, drawn_nsamples = {}, {}
         for requested in nsamples_list:
             requested = int(requested)
             per_chunk = min(requested, chunk_nsamples)
             accumulate = -(-requested // per_chunk)  # ceil division (beans/bath.py's own idiom)
-            drawn = per_chunk * accumulate
-            if drawn != requested:
-                LOGGER.info(
-                    f"Collision budget {requested} is not a multiple of the {per_chunk}-sample "
-                    f"chunk; drawing (and reporting) {drawn}"
-                )
-            bd = self.bath.get_collision_breakdown(y, per_chunk, ip=0, accumulate=accumulate)
-            # keyed by the REQUESTED budget: two entries can round up to the same drawn count, and
-            # keying by that would silently drop one curve's MC work and one npz
+            bd, _ = self.bath.get_collision_breakdown(y, per_chunk, ip=0, accumulate=accumulate)
+            # keyed by the requested budget: two budgets can round up to the same drawn count
             out[requested] = {
                 "y": y.detach().cpu(),
                 "net": bd.net.detach().cpu(),
                 "net_std": bd.net_std.detach().cpu(),
             }
-            chunking[requested] = dict(
-                nsamples_drawn=drawn, nsamples_per_chunk=per_chunk, accumulate=accumulate
-            )
+            drawn_nsamples[requested] = per_chunk * accumulate
 
-        # analytic.py implements the benchmark for 2->2 only; plots.py's `data.get("analytic")` and
-        # paper/best_collision.py's sigma_bar both degrade gracefully without it
-        if self.number_changing:
-            return out, chunking
+        if self.number_changing:  # analytic.py covers 2->2 only
+            return out, drawn_nsamples
 
-        # semi-analytical overlay on the CLOSED-FORM f0: this curve is the reference for beans' own
-        # MC and for any other solver plotted against it, so it must not carry the pretrain fit
-        # error. The mass comes off the LIVE particle, so it describes the same physical system.
+        # the reference every MC curve is judged against, so on the closed-form f0, not the fit
         multiplicity = self.bath.process_list_by_particle[0][0].multiplicity
         mass_phys = float(particle.get_mass().mean())
 
-        def analytic_on(grid, f_fn=f0, p1_chunk=2):
+        def analytic_on(grid):
             net = analytic_collision_2to2(
                 grid,
                 particle,
-                self.condition0,
                 mass=mass_phys,
                 coupling=float(self.cfg.model.coupling),
                 multiplicity=multiplicity,
-                p_min=self._ANALYTIC_P_MIN,
-                p_max=self._ANALYTIC_P_MAX,
-                n_F=self._ANALYTIC_N_F,
-                n_sub=self._ANALYTIC_N_SUB,
-                p1_chunk=p1_chunk,
-                f_fn=f_fn,
+                p_min=ANALYTIC_P_MIN,
+                p_max=ANALYTIC_P_MAX,
+                n_F=ANALYTIC_N_F,
+                n_sub=ANALYTIC_N_SUB,
+                p1_chunk=2,
+                f_fn=f0,
             )
             return {"y": grid.detach().cpu(), "net": net.detach().cpu()}
 
         out["analytic"] = analytic_on(y)  # on-grid: the reference the ratio panels divide by
-        y_dense = self._log_grid(
-            self._COLLISION_P_MIN, self._COLLISION_P_MAX, self._ANALYTIC_N_PLOT
-        )
+        y_dense = self._log_grid(COLLISION_P_MIN, COLLISION_P_MAX, ANALYTIC_N_PLOT)
         out["analytic_dense"] = analytic_on(y_dense)
-        # the same quadrature on the LEARNED f, so its offset from `analytic` is the pretrain fit
-        # error expressed in C. f_fn=None re-`prepare`s the particle, so this follows the MC loop.
-        out["analytic_fit"] = analytic_on(y, f_fn=None, p1_chunk=self._ANALYTIC_FIT_P1_CHUNK)
-        return out, chunking
-
-    def _save_collision_npz(self, chunking, wall_s):
-        """Paper artefacts: one npz per collision curve in evaluation.collision_npz_dir, in
-        paper/best_baseline.npz's format (p, C, C_std, meta). No-op when the key is null."""
-        if not self.cfg.save or not self.is_master:
-            return
-        npz_dir = self.cfg.evaluation.collision_npz_dir
-        if not npz_dir or not self.collision_data:
-            return
-        meta_common = dict(
-            run_meta(
-                self.cfg,
-                f"beans experiments/best, config {self.cfg.exp_name}",
-                device=self.device,
-                wall_s=wall_s,
-            ),
-            p_min=self._COLLISION_P_MIN,
-            p_max=self._COLLISION_P_MAX,
-            n_grid=self._COLLISION_N_GRID,
-            mass=float(self.particles[0].get_mass().mean()),
-            coupling=float(self.cfg.model.coupling),
-            log_coupling_width=float(self.cfg.model.log_coupling_width),
-            # every curve here is at condition=0 alone, i.e. `coupling` above; the run's other
-            # points are recorded for provenance only (coupling.npz is the coupling-resolved view)
-            run_eval_couplings=list(self.eval_couplings),
-            # one entry per process on the observed particle: [2] for 2->2, [2, 3] for the cannibal
-            multiplicities=[p.multiplicity for p in self.bath.process_list_by_particle[0]],
-            f0="1/(1+exp((p-3)/2))",
-            M_squared="coupling**2",
-            # beans evaluates C on its LEARNED fit to f0, BEST on a log-grid interpolation of it;
-            # this is the relative L2 of the fit, i.e. the honest size of beans' IC mismatch.
-            pretrain_rel_l2=self.pretrain_rel_l2,
-            pretrain_val_failed=bool(self.pretrain_val_failed),
-        )
-
-        paths = write_collision_npz(
-            os.path.join(self.cfg.base_dir, npz_dir),
-            self.collision_data,
-            meta_common,
-            quadrature=dict(
-                analytic_p_min=self._ANALYTIC_P_MIN,
-                analytic_p_max=self._ANALYTIC_P_MAX,
-                n_F=self._ANALYTIC_N_F,
-                n_sub=self._ANALYTIC_N_SUB,
-            ),
-            chunking=chunking,
-            prefix=self.cfg.evaluation.collision_npz_prefix,
-        )
-        for path in paths:
-            LOGGER.info(f"Wrote collision npz {path}")
+        return out, drawn_nsamples
 
     @torch.no_grad()
     def _eval_setpoints(self):
-        # restore_nearest snaps each target to the closest committed step; the plotter re-derives
-        # the same list
         if not self.trajectory.logxs:
             return {}
         particle = self.particles[0]
         y = self._snapshot_grid()
+        y_host = y.detach().cpu()
         out = {}
-        for target in snapshot_times(self.logx_max):
-            t = self.trajectory.restore_nearest(target, self.condition0)  # the snapped time
-            _, vals = learned_vals(particle, y)
-            out[t] = {"y": y.detach().cpu(), **vals}
-        self.trajectory.restore_nearest(self.logx0, self.condition0)  # leave it at the boundary
+        # the paper's (0, 5e3, 1e4, 1.5e4, 2e4) at t_max=2e4, snapped to the committed steps
+        for target in [i * self.logx_max / 4 for i in range(5)]:
+            t = self.trajectory.restore_nearest(target)  # the snapped time
+            vals = learned_vals(particle, y)
+            out[t] = {"y": y_host, **vals}
+        self.trajectory.restore_nearest(self.logx0)  # leave it at the boundary
         return out
 
     def _training_plot_extra(self):
@@ -474,6 +368,5 @@ class BestThermalizationExperiment(MarchingExperiment):
     def _plot_extra(self):
         return dict(
             collision_data=self.collision_data,
-            couplings=self.eval_couplings,
             number_changing=self.number_changing,
         )

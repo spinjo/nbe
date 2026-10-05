@@ -1,0 +1,20 @@
+defaults:
+ - abstract
+ - _self_
+
+_target_: beans.particle.LearnedParticle
+
+condition_dim: 0        # 0 = direct parameters, > 0 = MLP head
+pauli_oversample: 2
+
+generator_kwargs:
+ n_dist: 50
+ num_quad: 16           # moment quadrature nodes
+ quadrature: adaptive   # laggauss | hermgauss | adaptive
+ conc_mean: 2
+ conc_std: 5
+ rate_mean: 1
+ rate_std: 1
+ rate_floor: 0          # 0 = off
+ rate_ceil: 1000
+ conc_ceil: 50

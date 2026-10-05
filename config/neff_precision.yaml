@@ -1,0 +1,16 @@
+# N_eff with mixing, ~2e-6.
+defaults:
+ - neff_atao
+ - _self_
+
+exp_name: neff_precision
+
+evolution:
+ dlogx_max: 0.025
+ dlogx_min: 0.0025
+ error_norm:
+  rtol: 1.0e-6
+  atol: 1.0e-8
+
+training:
+ batchsize: 4000

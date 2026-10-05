@@ -1,28 +1,24 @@
-# BEST Fig 4, coupling-CONDITIONAL: the 2<->3 cannibal over a log-uniform coupling prior.
-# best_2to3's bath + MC budget on top of best_2to2_rho's conditional head, window and solver.
-#   venv/bin/python run.py --config-name=best_2to3_rho seed=0
+# BEST Fig. 4, conditioned on the coupling.
 defaults:
- - best_2to2_rho
+ - best_2to3
+ - override /training: natgrad_gram
  - _self_
 
-exp_type: best_2to3
 exp_name: best_2to3_rho
 
-bath:
- _target_: experiments.best.bath.Cannibal2to3
-
-collision:
- nsamples: 4000           # the 9-dim 2->3 MC is noisier than 2->2. TOTAL over the two processes
-                          # (C2, C3), i.e. 2000 each at the even split
- madnis:
-  pretrain:
-   nsamples: 500          # total over the two processes, matching the 250-per-process default
-
-training:
- batchsize: 1000          # an iid condition draw must cover a 2-D (y, condition)
-                          # function and also carries the per-coupling pin targets'
-                          # sampling error; ~3.3x the step cost of best_2to3's 300, so
-                          # time a few steps before committing to a sweep
+model:
+ log_coupling_width: 0.25
 
 evaluation:
- nsamples: 4000           # likewise TOTAL over the two processes, for the xdependence walk
+ num_couplings: 5
+
+picard:
+ min_iters: 1
+
+training:
+ batchsize: 1000
+ natgrad:
+  chunk_size: 250
+
+pretrain:
+ gate_val_tol: 1e-2

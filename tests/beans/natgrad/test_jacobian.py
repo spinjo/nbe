@@ -1,85 +1,78 @@
+"""PerSampleJacobian: the per-sample Gauss-Newton Jacobian of a particle's pure forward."""
+
 import pytest
 import torch
 
 from beans.natgrad import PerSampleJacobian
+from beans.particle import EquilibriumParticle
+
+from ...conftest import direct_particle, mlp_particle
+from .conftest import make_const_case
 
 
-def _build_op(case, get_flat_funcs):
-    """Mirror the optimizer's _build_op: functional_call closure over the particle."""
-    particle = case["particle"]
-    theta, flatten, unflatten = get_flat_funcs(particle)
-    args = (case["condition"], case["y"], *particle.natgrad_constants(case["condition"]))
+def _functional(particle):
+    def fn(theta, *args_s):
+        return torch.func.functional_call(particle, theta, args_s)
 
-    def fn(th, *args_s):
-        return torch.func.functional_call(particle, th, args_s)
-
-    return PerSampleJacobian(fn, theta, args, unflatten)
+    return fn
 
 
-def _j_alpha(case):
-    """Closed-form d p/d alpha of the toy density via vmap(grad), bypassing the net."""
-
-    def prob_alpha(alpha, y_s):
-        k = torch.arange(alpha.shape[-1], dtype=y_s.dtype)
-        return torch.exp((alpha * torch.exp(-k * y_s)).sum())
-
-    alpha = case["particle"].net(case["condition"]).detach()
-    return torch.func.vmap(torch.func.grad(prob_alpha))(alpha, case["y"])
+def _theta(particle):
+    return {n: p for n, p in particle.named_parameters() if p.requires_grad}
 
 
-def test_constant_wrapper_assemble_equals_j_alpha(make_const_case, get_flat_funcs):
-    """One (Na,) param (Np==Na -> identity grad through expand) gives assemble() == J_alpha exactly."""
-    case = make_const_case(Na=5, Ns=12)
-    op = _build_op(case, get_flat_funcs)
+def _equilibrium(mass, is_boson):
+    p = EquilibriumParticle(
+        mass=mass,
+        is_boson=is_boson,
+        temperature=1.0,
+        learn_temperature=True,
+        learn_chemical_potential=True,
+    )
+    with torch.no_grad():  # off the init zeros, so the mu guard and both channels are live
+        p.net.generator_params.copy_(torch.tensor([0.1, -0.3]))
+    return p
 
-    J = op.assemble()
-    assert J.shape == (case["Ns"], case["Na"])  # Np == Na
-    torch.testing.assert_close(J, _j_alpha(case), rtol=0, atol=0)
+
+PARTICLES = {
+    "direct": lambda mass: direct_particle(n_dist=4, mass=mass),
+    "mlp": lambda mass: mlp_particle(n_dist=4, mass=mass),
+    "equilibrium_boson": lambda mass: _equilibrium(mass, True),
+    "equilibrium_fermion": lambda mass: _equilibrium(mass, False),
+}
 
 
-def test_constant_wrapper_aliases_live_param(make_const_case, get_flat_funcs):
-    """In-place add_ on the live param is seen by a fresh op (the optimizer mutates what prepare() reads)"""
+def test_evaluate_tracks_live_theta():
+    """evaluate() re-reads the live theta; values and J stay at build, a fresh op sees the add."""
     case = make_const_case(Na=4, Ns=6)
-    param = case["param"]
-    before = _build_op(case, get_flat_funcs).assemble().clone()
-    with torch.no_grad():
-        param.add_(torch.ones_like(param))
-    after = _build_op(case, get_flat_funcs).assemble()
-    assert not torch.allclose(before, after)
-    torch.testing.assert_close(after, _j_alpha(case), rtol=0, atol=0)
-
-
-def test_values_track_live_theta(make_const_case, get_flat_funcs):
-    """values() re-evaluates at the live theta (what the line search needs); value_and_jac is cached."""
-    case = make_const_case(Na=4, Ns=6)
-    op = _build_op(case, get_flat_funcs)
-    v0, J0 = op.value_and_jac()
-    torch.testing.assert_close(op.values(), v0, rtol=0, atol=0)
-    with torch.no_grad():
-        case["param"].add_(0.1 * torch.ones_like(case["param"]))
-    assert not torch.allclose(op.values(), v0)
-    assert op.value_and_jac()[1] is J0  # cache: consumed before theta writes in the step
-
-
-def _get_case(name, request, **kwargs):
-    """Resolve a case-factory fixture by name (parametrize-friendly indirection)."""
-    return request.getfixturevalue(name)(**kwargs)
-
-
-@pytest.mark.parametrize("case_name", ["make_mlp_case", "make_const_input_mlp_case"])
-def test_assemble_matches_jacrev(case_name, request, get_flat_funcs):
-    """assemble() == brute-force autograd Jacobian of the batched map (the chain rule through the net)"""
-    case = _get_case(case_name, request, Na=4, Ns=9)
-    op = _build_op(case, get_flat_funcs)
     particle = case["particle"]
-    theta, flatten, _ = get_flat_funcs(particle)
+    args = (case["condition"], case["y"])
+    op = PerSampleJacobian(_functional(particle), _theta(particle), args)
+    v0, J0 = op.values.clone(), op.J.clone()
+    torch.testing.assert_close(op.evaluate(), v0, rtol=1e-14, atol=1e-15)
+    with torch.no_grad():
+        case["param"].add_(0.1)
+    assert not torch.allclose(op.evaluate(), v0)
+    torch.testing.assert_close(op.values, v0, rtol=0, atol=0)
+    torch.testing.assert_close(op.J, J0, rtol=0, atol=0)
+    fresh = PerSampleJacobian(_functional(particle), _theta(particle), args)
+    assert not torch.allclose(fresh.J, J0)
 
-    def F(th):
-        def one(condition_s, y_s):
-            return torch.func.functional_call(particle, th, (condition_s, y_s))
 
-        return torch.func.vmap(one)(case["condition"], case["y"])
+@pytest.mark.parametrize("mass", [0.0, 1.0])
+@pytest.mark.parametrize("kind", list(PARTICLES))
+def test_j_matches_jacrev(kind, mass):
+    """J == the brute-force jacrev of the batched map, for every particle head."""
+    torch.manual_seed(0)
+    particle = PARTICLES[kind](mass)
+    Ns = 9
+    condition_cp = torch.zeros(1, particle.condition_dim)
+    particle.prepare(condition_cp)
+    condition = condition_cp.expand(Ns, -1)
+    args = (condition, torch.linspace(0.05, 6.0, Ns), *particle.natgrad_constants(condition))
+    theta, fn = _theta(particle), _functional(particle)
+    op = PerSampleJacobian(fn, theta, args)
 
-    jac = torch.func.jacrev(F)(theta)  # pytree of (Ns, *param_shape)
-    ref = torch.stack([flatten({n: jac[n][s] for n in jac}) for s in range(case["Ns"])])
-    torch.testing.assert_close(op.assemble(), ref)
+    jac = torch.func.jacrev(lambda th: torch.func.vmap(lambda *a: fn(th, *a))(*args))(theta)
+    ref = torch.cat([jac[n].reshape(Ns, -1) for n in theta], dim=-1)
+    torch.testing.assert_close(op.J, ref)

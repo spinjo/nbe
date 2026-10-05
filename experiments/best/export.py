@@ -1,65 +1,70 @@
-"""Paper artefacts: the BEST Fig-2 collision curves as npz, one file per curve, consumed by
-`paper/best_collision.py`.
-
-Format is `paper/best_baseline.py`'s -- the official BEST solver's own output, the source of truth
-here: float64 arrays `p`, `C`, `C_std` and a JSON string `meta`. The semi-analytical curves omit
-`C_std`; their error is deterministic quadrature truncation, not a 1-sigma MC error. `prefix` keeps
-one process' file set apart from another's in the shared `paper/` directory (`beans_collision_*` for
-2->2, `beans_collision_2to3_*` for 2->3).
-"""
+"""Paper npz records: BEST Fig-2 collision curves and coupling.pdf's march curves."""
 
 import json
 import os
 
 import numpy as np
 
-from beans.logger import LOGGER
+from experiments.logger import LOGGER
+from experiments.provenance import run_meta, save_npz
 
-DEFAULT_PREFIX = "beans_collision"
+# must match paper/best_baseline.py's grid element-wise, so the paper figure never interpolates
+COLLISION_P_MIN = 0.1
+COLLISION_P_MAX = 20.0
+COLLISION_N_GRID = 100
 
 
 def is_analytic(key):
-    """The one discriminator of the two key spaces: analytic curves are named ("analytic",
-    "analytic_dense", "analytic_fit"), MC curves by the sample count they were drawn at."""
+    """Analytic curves are keyed by name, MC curves by the sample count they were drawn at."""
     return isinstance(key, str)
 
 
-def _f64(x):
-    return np.asarray(x.detach().cpu().numpy(), dtype=float)  # the format contract is float64
-
-
-def write_collision_npz(
-    out_dir,
-    collision_data,
-    meta_common,
-    *,
-    quadrature=None,
-    chunking=None,
-    prefix=DEFAULT_PREFIX,
-):
-    """np.savez one record per `_eval_collision` curve into `out_dir`, created if missing; returns
-    the written paths. `meta_common` is the run-level provenance every record carries, `quadrature`
-    the analytic curves' resolution and `chunking` each MC budget's {nsamples_drawn, ...}."""
-    os.makedirs(out_dir, exist_ok=True)
-    paths = []
-    for key, curve in collision_data.items():
-        arrays = {"p": _f64(curve["y"]), "C": _f64(curve["net"])}
+def save_collision_npz(experiment, drawn_nsamples, wall_s):
+    """One npz per collision curve into base_dir/evaluation.collision_npz_dir, if that is set."""
+    cfg = experiment.cfg
+    npz_dir = cfg.evaluation.collision_npz_dir
+    if not cfg.save or not npz_dir:
+        return
+    meta_common = dict(
+        run_meta(cfg, device=experiment.device, wall_s=wall_s),
+        p_min=COLLISION_P_MIN,
+        p_max=COLLISION_P_MAX,
+        mass=float(experiment.particles[0].get_mass().mean()),
+        coupling=float(cfg.model.coupling),
+        f0="1/(1+exp((p-3)/2))",
+        M_squared="coupling**2",
+        pretrain_rel_l2=experiment.pretrain_rel_l2,  # the size of beans' IC mismatch
+    )
+    out_dir = os.path.join(cfg.base_dir, npz_dir)
+    prefix = cfg.evaluation.collision_npz_prefix
+    for key, curve in experiment.collision_data.items():
+        arrays = {
+            "p": np.asarray(curve["y"], dtype=float),
+            "C": np.asarray(curve["net"], dtype=float),
+        }
+        if "net_std" in curve:
+            arrays["C_std"] = np.asarray(curve["net_std"], dtype=float)
+        meta = dict(meta_common, n_grid=len(arrays["p"]))
         if is_analytic(key):
-            name = f"{prefix}_{key}.npz"
-            # n_grid off the array: analytic_dense lives on its own denser grid
-            meta = dict(
-                meta_common, **(quadrature or {}), kind="beans_analytic", n_grid=len(arrays["p"])
-            )
+            name = f"{prefix}_{key}"
         else:
-            name = f"{prefix}_n{int(key)}.npz"
-            arrays["C_std"] = _f64(curve["net_std"])
-            meta = dict(
-                meta_common, **(chunking or {}).get(key, {}), kind="beans_mc", nsamples=int(key)
-            )
+            name = f"{prefix}_n{int(key)}"
+            meta.update(nsamples=int(key), nsamples_drawn=drawn_nsamples[key])
         arrays["meta"] = json.dumps(meta)
-        path = os.path.join(out_dir, name)
-        if os.path.exists(path):
-            LOGGER.warning(f"Overwriting {path}")
-        np.savez(path, **arrays)
-        paths.append(path)
-    return paths
+        LOGGER.info(f"Wrote collision npz {save_npz(out_dir, name, arrays)}")
+
+
+def save_coupling_npz(cfg, plot_path, **arrays):
+    """plot_path/coupling.npz: coupling.pdf's curves plus the meta paper/best_evolution.py reads."""
+    meta = dict(
+        exp_type=cfg.exp_type,
+        exp_name=cfg.exp_name,
+        seed=cfg.seed,
+        mass=cfg.model.mass,
+        log_coupling_width=cfg.model.log_coupling_width,
+        t_max=cfg.evolution.t_max,
+        batchsize=cfg.training.batchsize,
+        nsamples=cfg.collision.nsamples,
+        accumulate_nsamples=cfg.collision.accumulate_nsamples,
+    )
+    save_npz(plot_path, "coupling", dict(arrays, meta=json.dumps(meta)))

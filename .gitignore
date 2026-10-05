@@ -20,3 +20,6 @@ notebooks/
 # Others
 *~
 *.md.backup
+
+# Data, kept out of git (figure data lives in paper/*/ on disk only)
+*.npz

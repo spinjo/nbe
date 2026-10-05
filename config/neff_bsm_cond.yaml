@@ -1,0 +1,27 @@
+# neff_bsm conditioned on (m_phi, r).
+defaults:
+ - neff_bsm
+ - override /training: natgrad_gram
+ - _self_
+
+exp_name: neff_bsm_cond
+
+model:
+ bsm:
+  m_phi: 4.472135955
+  log_mass_width: 0.650515  # m_phi in [1, 20] MeV
+  r_bounds: [2.01, 2.7]
+
+electron_particle:
+ net:
+  hidden_channels: 32
+  hidden_layers: 2
+
+training:
+ natgrad:
+  chunk_size: 250
+
+evaluation:
+ num_masses: 39
+ num_r: 25
+ gate_points: 5

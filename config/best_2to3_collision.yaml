@@ -1,7 +1,4 @@
-# BEST Fig 4's process (phi phi <-> phi phi phi): |C[f](p)| collision-integral MC benchmark at t=0,
-# no march. experiments/best/analytic.py has no 2->3 counterpart, so this exports the MC curves
-# alone and paper/best_collision.py reports their sigma_bar into best_collision.txt. No figure.
-#   venv/bin/python run.py --config-name=best_2to3_collision seed=0
+# BEST Fig. 4 process: |C[f](p)| at t=0, no march.
 defaults:
  - best_2to3
  - _self_
@@ -9,15 +6,13 @@ defaults:
 exp_name: best_2to3_collision
 
 evolution:
- t_max: 0.0               # skip the march: run_march is a no-op when t_max <= t0
+ t_max: 0.0
 
 collision:
  madnis:
-  enabled: false          # as in best_2to2_collision: off is the plain leg, on is the MadNIS one
+  enabled: false
 
 evaluation:
- nsamples_collision: [1000, 10000, 1000000]  # TOTAL phase-space points over the two processes, so
-                                             # the quoted N means the same thing as on 2->2
- collision_npz_dir: paper                    # paper/beans_collision_2to3_*.npz, rewritten each run
- collision_npz_prefix: beans_collision_2to3  # keeps the 2->2 file set in paper/ untouched
- plot_results: false                         # no march here, so results.pdf is a degenerate page
+ nsamples_collision: [1000, 10000, 1000000]
+ collision_npz_dir: paper/best_collision
+ collision_npz_prefix: beans_collision_2to3

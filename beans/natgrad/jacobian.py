@@ -1,48 +1,34 @@
-from __future__ import annotations
-
 import torch
 import torch.func
 
 
-class PerSampleJacobian:
-    """Per-sample Jacobian of a pure scalar function, ``J[s, :] = d fn / dtheta``.
+@torch.compile
+def _per_sample(fn, with_grad, in_dims, chunk_size, theta, *args):
+    f = torch.func.grad_and_value(fn) if with_grad else fn
+    return torch.func.vmap(f, in_dims=in_dims, chunk_size=chunk_size)(theta, *args)
 
-    ``fn(theta, *args_s) -> scalar`` must be ``torch.func``-pure (no BatchNorm, no dim-0 reductions,
-    no data-dependent control flow). ``args`` are ``(Ns, ...)`` tensors vmapped over dim 0; ``theta``
-    is shared (``in_dims=None``). ``theta`` and ``unflatten`` both use the OPTIMIZER-owned key order,
-    which is what makes the flat R^Np vector the solver returns unpack correctly.
+
+class PerSampleJacobian:
+    """Per-sample Jacobian J[s, :] = d fn / dtheta of a vmap-pure scalar fn(theta, *args_s).
+
+    args are (Ns, ...) tensors vmapped over dim 0; theta is shared and read live, so values (Ns,)
+    and J (Ns, Np) are frozen at construction while evaluate() re-reads theta.
     """
 
-    def __init__(self, fn, theta, args, unflatten):
+    def __init__(self, fn, theta, args, chunk_size=None):
         self.fn = fn
         self.theta = theta
         self.args = args
-        self.unflatten = unflatten
+        self.chunk_size = chunk_size
         self._in_dims = (None,) + (0,) * len(args)
-        self._cache = None  # (values, J), filled by the FIRST value_and_jac() call
+        grads, self.values = self._vmap(with_grad=True)
+        self.J = torch.cat([grads[n].reshape(self.values.shape[0], -1) for n in theta], dim=-1)
 
-    def _batched(self, theta, chunk_size=None):  # -> (Ns,)
-        return torch.func.vmap(self.fn, in_dims=self._in_dims, chunk_size=chunk_size)(
-            theta, *self.args
+    def _vmap(self, with_grad):
+        return _per_sample(
+            self.fn, with_grad, self._in_dims, self.chunk_size, self.theta, *self.args
         )
 
-    def values(self, chunk_size=None):
-        """(Ns,) at the LIVE theta -- line search re-evaluates after in-place writes."""
-        return self._batched(self.theta, chunk_size)
-
-    def value_and_jac(self, chunk_size=None):
-        """(values (Ns,), J (Ns, Np)) at the theta of the FIRST call, cached -- so a later call's
-        ``chunk_size`` has no effect."""
-        if self._cache is None:
-            rows = torch.func.vmap(
-                torch.func.grad_and_value(self.fn), in_dims=self._in_dims, chunk_size=chunk_size
-            )
-            grads, values = rows(self.theta, *self.args)
-            # column order = theta key order == unflatten's name order
-            J = torch.cat([grads[n].reshape(values.shape[0], -1) for n in self.theta], dim=-1)
-            self._cache = (values, J)
-        return self._cache
-
-    def assemble(self, chunk_size=None):
-        """J (Ns, Np) only; the solver entry point."""
-        return self.value_and_jac(chunk_size)[1]
+    def evaluate(self):
+        """(Ns,) at the live theta."""
+        return self._vmap(with_grad=False)

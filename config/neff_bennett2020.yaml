@@ -1,0 +1,17 @@
+# neff_precision at the inputs of Bennett et al., arXiv:2012.02726.
+defaults:
+ - neff_precision
+ - _self_
+
+exp_name: neff_bennett2020
+
+model:
+ background:
+  qed_order: 3
+ mixing:
+  sin2_th12: 0.318
+  sin2_th13: 0.02200
+  sin2_th23: 0.574
+  dm2_21: 7.50e-17
+  dm2_3l_no: 2.55e-15
+  dm2_3l_io: -2.525e-15

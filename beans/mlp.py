@@ -12,7 +12,6 @@ class MLP(nn.Module):
         hidden_channels,
         hidden_layers,
         activation="gelu",
-        dropout_prob=None,
     ):
         super().__init__()
 
@@ -29,13 +28,9 @@ class MLP(nn.Module):
         }[activation]
 
         layers: list[nn.Module] = [nn.Linear(in_channels, hidden_channels)]
-        if dropout_prob is not None:
-            layers.append(nn.Dropout(dropout_prob))
         for _ in range(hidden_layers - 1):
             layers.append(activation_cls())
             layers.append(nn.Linear(hidden_channels, hidden_channels))
-            if dropout_prob is not None:
-                layers.append(nn.Dropout(dropout_prob))
 
         layers.append(activation_cls())
         layers.append(nn.Linear(hidden_channels, out_channels))

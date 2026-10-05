@@ -1,11 +1,10 @@
 # Rules by range: laggauss/hermgauss for [0, inf) with weight e^{-zeta}, leggauss for finite ranges.
+from functools import cache
+
 import torch
 from numpy.polynomial.hermite import hermgauss as _np_hermgauss
 from numpy.polynomial.laguerre import laggauss as _np_laggauss
 from numpy.polynomial.legendre import leggauss as _np_leggauss
-
-_LAGUERRE_CACHE = {}  # (use_hermgauss, num, dtype, device) -> (nodes, weights)
-_LEGENDRE_CACHE = {}  # (num, dtype, device) -> (nodes, weights)
 
 # Node ceilings per (use_hermgauss, dtype), applied silently; past them numpy's weights go NaN.
 NUM_MAX = {
@@ -17,60 +16,52 @@ NUM_MAX = {
 
 
 def _resolve_device(device):
-    """The device the tensors land on: None -> the current default, cuda -> cuda:0."""
+    # None -> the current default device, cuda -> cuda:0
     return torch.empty(0, device=device).device
+
+
+@cache
+def _nodes_weights(rule, num, dtype, device):
+    if rule == "laguerre":
+        arrays = _np_laggauss(num)
+    elif rule == "hermite":
+        # zeta=u^2 fold: resolves a sqrt(zeta) phase-space factor spectrally
+        u, w = _np_hermgauss(2 * num)  # symmetric -> num strictly-positive nodes after folding
+        pos = u > 0.0
+        arrays = (u[pos] ** 2, 2.0 * w[pos] * u[pos])
+    else:
+        x, w = _np_leggauss(num)
+        arrays = (0.5 * (x + 1.0), 0.5 * w)
+    return tuple(torch.as_tensor(a).to(dtype=dtype, device=device) for a in arrays)
 
 
 def get_nodes_weights(num: int, dtype=torch.float64, device=None, use_hermgauss: bool = False):
     """(nodes, weights) of shape (num,) for sum(w * g) ~ INT_0^inf e^{-zeta} g(zeta) dzeta."""
-    rule = bool(use_hermgauss)  # an unlisted dtype (incl. None) falls back to the fp64 ceiling
-    num = min(int(num), NUM_MAX.get((rule, dtype), NUM_MAX[(rule, torch.float64)]))
-    key = (rule, num, dtype, _resolve_device(device))
-    if key not in _LAGUERRE_CACHE:
-        if use_hermgauss:  # zeta=u^2 fold: resolves a sqrt(zeta) phase-space factor spectrally
-            u, w = _np_hermgauss(2 * num)  # symmetric -> num strictly-positive nodes after folding
-            pos = u > 0.0
-            nodes, weights = u[pos] ** 2, 2.0 * w[pos] * u[pos]
-        else:
-            nodes, weights = _np_laggauss(num)
-        nodes = torch.as_tensor(nodes)
-        weights = torch.as_tensor(weights)
-        if dtype is not None:
-            nodes, weights = nodes.to(dtype=dtype), weights.to(dtype=dtype)
-        nodes, weights = nodes.to(device=key[-1]), weights.to(device=key[-1])
-        _LAGUERRE_CACHE[key] = (nodes, weights)
-    nodes, weights = _LAGUERRE_CACHE[key]
-    return nodes.clone(), weights.clone()  # fresh copy: callers register these as mutable buffers
+    rule = bool(use_hermgauss)
+    num = min(int(num), NUM_MAX[(rule, dtype)])
+    nodes, weights = _nodes_weights(
+        "hermite" if rule else "laguerre", num, dtype, _resolve_device(device)
+    )
+    return nodes.clone(), weights.clone()  # callers register these as mutable buffers
 
 
 def get_legendre_nodes_weights(num: int, dtype=torch.float64, device=None):
     """(nodes, weights) of shape (num,) for sum(w * g) ~ INT_0^1 g(x) dx, rescaled to any panel."""
-    key = (int(num), dtype, _resolve_device(device))
-    if key not in _LEGENDRE_CACHE:
-        x, w = _np_leggauss(num)
-        nodes = torch.as_tensor(0.5 * (x + 1.0))
-        weights = torch.as_tensor(0.5 * w)
-        if dtype is not None:
-            nodes, weights = nodes.to(dtype=dtype), weights.to(dtype=dtype)
-        nodes, weights = nodes.to(device=key[-1]), weights.to(device=key[-1])
-        _LEGENDRE_CACHE[key] = (nodes, weights)
-    nodes, weights = _LEGENDRE_CACHE[key]
-    return nodes.clone(), weights.clone()  # fresh copy: callers register these as mutable buffers
+    nodes, weights = _nodes_weights("legendre", int(num), dtype, _resolve_device(device))
+    return nodes.clone(), weights.clone()
 
 
-QUADRATURES = ("laggauss", "hermgauss", "adaptive")
+MT_CRIT = 0.1  # adaptive switches to hermgauss above this m/T, well above the accuracy crossover
 
 
-def resolve_use_hermgauss(quadrature, mass_T=None, mT_crit: float = 0.1):
-    """A QUADRATURES policy -> use_hermgauss: bool, or a per-element bool mask under "adaptive"."""
+def resolve_use_hermgauss(quadrature, mass_T):
+    """A quadrature policy -> use_hermgauss: bool, or a per-element bool mask under "adaptive"."""
     if quadrature == "laggauss":
         return False
     if quadrature == "hermgauss":
         return True
-    assert quadrature == "adaptive", f"quadrature={quadrature!r} not in {QUADRATURES}"
-    assert mass_T is not None, "adaptive quadrature needs mass_T"
-    # mT_crit=0.1 is conservative: the measured accuracy crossover sits near 0.02-0.03
-    mask = torch.as_tensor(mass_T).abs() > mT_crit
+    assert quadrature == "adaptive", f"quadrature={quadrature!r} not laggauss/hermgauss/adaptive"
+    mask = torch.as_tensor(mass_T).abs() > MT_CRIT
     try:  # collapse a uniform, concrete mask -> scalar; a vmap-traced mask raises instead
         if bool(mask.all()):
             return True
@@ -78,4 +69,4 @@ def resolve_use_hermgauss(quadrature, mass_T=None, mT_crit: float = 0.1):
             return False
     except RuntimeError:
         pass
-    return mask.to(torch.bool)  # mixed -> per-element dispatch, moment routine does both + where
+    return mask  # mixed -> per-element dispatch, moment routine does both + where

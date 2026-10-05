@@ -1,121 +1,107 @@
-import json
-import os
+"""Fit one species to its equilibrium, then check detailed balance: its 2<->2 collision integral
+over both incoming momenta vanishes."""
+
+import math
 
 import torch
 
-from beans.logger import LOGGER
-from beans.pretrain import equilibrium_pretrain_closure, validation_grid
+from beans.bath import CollisionTerm
+from beans.kinematics import UNIFORM_ANGLE_DENSITY
 from experiments.base_experiment import BaseExperiment
-from experiments.detbal.bath import SingleParticleBath
-from experiments.detbal.plots import train_plotter
-from experiments.eval_utils import setpoint_vals
+from experiments.eval_utils import setpoint_vals, validation_grid
+from experiments.logger import LOGGER
+from experiments.plots import F_LABELS, P_LABELS, plot_setpoints, plot_training_metric
+
+
+class FlatSelfScattering(CollisionTerm):
+    """One species scattering off itself with a constant |M|^2."""
+
+    def __init__(self, particle):
+        super().__init__(idxs_in=(0, 0), idxs_out=(0, 0), particles=[particle])
+
+    def get_amplitude(self, p):
+        # normalised by the massless unblocked loss rate, so the integral reads as a relative rate
+        particle = self.particles[0]
+        loss_rate = particle.temperature**4 / (18432 * math.pi) * (4 if particle.is_boson else 1)
+        return 1 / loss_rate
 
 
 class DetailedBalanceExperiment(BaseExperiment):
-    _train_plotter = staticmethod(train_plotter)
-    _EXTRA_METRIC_KEYS = (
-        "absdev_eta_density",
-        "absdev_energy_density",
-        "absdev_pressure_density",
-        "absdev_number_density",
-        "eta_density",
-        "energy_density",
-        "pressure_density",
-        "number_density",
-        "collision_dev",
-        "collision_std",
-    )
-
     def init_physics_post(self):
-        self.bath = SingleParticleBath(particle=self.particles[0])
+        self.particle = self.particles[0]
+        self.bath = FlatSelfScattering(self.particle)
         self.val_z = validation_grid().to(self.device)
-        self.val_grids = [self.val_z * p.temperature for p in self.particles]
-        self.setpoints = {}  # iteration -> setpoint_vals, the source of every distribution page
-
-    def make_closure(self):
-        return equilibrium_pretrain_closure(
-            self.particles, self.condition0, self.cfg.training.batchsize, self.condition_prior
-        )
-
-    def _collision_residual(self, nsamples):
-        """Inner-MC mean of the normalized collision operator, and its standard error."""
-        integrand = self.bath.get_collision_operator(nsamples=nsamples)
-        mean = integrand.mean(dim=-1)
-        stderr = (integrand.var(dim=-1) / integrand.shape[-1]).sqrt()
-        return mean.mean().item(), stderr.mean().item()
 
     @torch.no_grad()
     def validate(self):
-        self.particles.eval()
-
-        residuals = []
-        for p, y in zip(self.particles, self.val_grids, strict=True):
-            p.prepare(self.condition0)
-            residuals.append(p.live_g(y) - p.equilibrium_g(y))
-
-        val_loss = self._record_validation(*self._residual_metrics(*residuals))
-
-        particle = self.particles[0]
-        for name in ["eta", "energy", "pressure", "number"]:
-            learned = getattr(particle, f"get_{name}_density")()
-            partner = getattr(particle.equilibrium_partner, f"get_{name}_density")()
-            self.val_metrics[f"absdev_{name}_density"].append(
-                ((learned - partner) / partner).abs().mean().cpu().item()
-            )
-            self.val_metrics[f"{name}_density"].append(learned.mean().cpu().item())
-
-        # forked RNG so the diagnostic's sampling never perturbs the optimization trajectory
-        fork_devices = [self.device] if self.device.type == "cuda" else []
-        with torch.random.fork_rng(devices=fork_devices):
-            dev, std = self._collision_residual(self.cfg.training.nsamples)
-        self.val_metrics["collision_dev"].append(dev)
-        self.val_metrics["collision_std"].append(std)
-
-        self.setpoints[len(self.train_loss)] = setpoint_vals(particle, self.val_z)
-        return val_loss
-
-    def train(self):
-        super().train()
-        if not self.is_master:
-            return
-        # a closing checkpoint on the restored best state, before plot_training() renders
-        self.validate()
-        fit = self.setpoints[max(self.setpoints)]["phi_fit"]
-        LOGGER.info(
-            f"Phi fit: T={fit['temperature']:.4e}, mu={fit['chem_potential']:.4e}, "
-            f"wrmse={fit['wrmse']:.4e}"
-        )
+        self.particle.prepare(self.condition0)
+        y = self.val_z * self.particle.temperature
+        residual = self.particle.live_g(y) - self.particle.equilibrium_g(y)
+        return self._record_validation(*self._residual_metrics(residual))
 
     @torch.no_grad()
     def evaluate(self):
-        self.bath.prepare(self.condition0)
+        particle = self.particle
+        particle.prepare(self.condition0)
+        for name in ("number", "energy", "pressure"):
+            learned = getattr(particle, f"get_{name}_density")()
+            exact = getattr(particle.equilibrium_partner, f"get_{name}_density")()
+            LOGGER.info(
+                f"{name} density: learned/equilibrium - 1 = {(learned / exact - 1).item():.2e}"
+            )
 
-        dev, std = self._collision_residual(self.cfg.evaluation.nsamples)
-        LOGGER.info(f"Collision integral = {dev:.2e} +/- {std:.2e}")
-
-        if not self.particles[0].is_boson:
-            LOGGER.info(f"Fermion acceptance rate: {self.particles[0].norm.mean().item():.4f}")
-
-        if self.cfg.save and self.is_master:
-            cache_path = os.path.join(self.cfg.run_dir, "states", "cache.json")
-            with open(cache_path, "w") as f:
-                json.dump(self.particles[0].export_state(), f, indent=2)
+        # the bath integrates the second incoming leg; the first is sampled here
+        nsamples = self.cfg.evaluation.nsamples
+        y1, log_prob_y1 = particle.sample(nsamples)
+        prob_y1 = log_prob_y1.exp() * UNIFORM_ANGLE_DENSITY
+        y1_measure = y1**2 / ((2 * math.pi) ** 3 * 2 * particle.get_energy(y1)) / prob_y1
+        net = self.bath.collision_contribution(nsamples, y1)["net"]
+        integrand = (net * y1_measure).reshape(-1)
+        stderr = (integrand.var() / integrand.numel()).sqrt()
+        LOGGER.info(f"Collision integral = {integrand.mean().item():.2e} +/- {stderr.item():.2e}")
 
     def plot_training(self):
-        # before evaluate(), whose 1e5-sample collision draw can OOM; plot() has nothing left to add
         self._render_plots(
-            self._train_plotter,
-            dict(
-                train_loss=self.train_loss,
-                val_loss=self.val_loss,
-                train_lr=self.train_lr,
-                # grad_norm_train is empty for natgrad -> skip the plot
-                grad_norm=torch.stack(self.grad_norm_train).cpu() if self.grad_norm_train else None,
-                setpoints=self.setpoints,
-                train_metrics=self.train_metrics,
-                val_metrics=self.val_metrics,
-            ),
+            _plot_loss,
+            {
+                "train": self.train_loss,
+                "val": self.val_loss,
+                "val_step": self.val_metrics["step"],
+                "lr": self.train_lr,
+            },
         )
 
+    @torch.no_grad()
     def plot(self):
-        pass  # plot_training covers it
+        self.particle.prepare(self.condition0)
+        final_fit = {len(self.train_loss): setpoint_vals(self.particle, self.val_z)}
+        self._render_plots(_plot_fit, final_fit)
+
+
+def _plot_loss(cfg, plot_path, curves):
+    from matplotlib.backends.backend_pdf import PdfPages
+
+    with PdfPages(f"{plot_path}/training.pdf") as file:
+        plot_training_metric(
+            file=file,
+            metrics=[curves["train"], curves["val"]],
+            metric_label="Loss",
+            labels=["train", "val"],
+            xs=[None, curves["val_step"]],
+            lr=curves["lr"],
+            logy=True,
+        )
+
+
+def _plot_fit(cfg, plot_path, setpoints):
+    y2f_labels = (
+        r"$y^2 f(y)$",
+        r"$|(y^2 f)_\mathrm{NN} - (y^2 f)_\mathrm{equi}|$",
+        r"$|(y^2 f)_\mathrm{NN}/(y^2 f)_\mathrm{equi}-1|$",
+    )
+    pages = [
+        ("distribution", "f", F_LABELS, False),
+        ("density", "prob", P_LABELS, True),
+        ("y2f", "y2f", y2f_labels, True),
+    ]
+    plot_setpoints(plot_path, setpoints, pages, clock_name="iteration", phi_fit=True, mixture=True)

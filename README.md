@@ -1,47 +1,33 @@
 <div align="center">
 
-## Simulating the Early Universe with BEANs
+## Neural Boltzmann Equations
 
 [![pytorch](https://img.shields.io/badge/PyTorch_2.0+-ee4c2c?logo=pytorch&logoColor=white)](https://pytorch.org/get-started/locally/)
+[![hydra](https://img.shields.io/badge/Config-Hydra_1.3-89b8cd)](https://hydra.cc/)
+[![ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
+
+[![arXiv](http://img.shields.io/badge/paper-arxiv.2608.23022-B31B1B.svg)](https://arxiv.org/abs/2608.23022)
 
 </div>
 
-## 1) Setup environment
+This repository contains `beans`, a framework for solving early-universe Boltzmann equations with neural distribution functions, Monte Carlo collision integrals, and natural gradient time stepping. We use it for toy problems, the BEST benchmark, and a precision calculation of N_eff in the Standard Model and beyond.
 
-```bash
-git clone https://github.com/spinjo/beans
-cd beans
+A complete explanation on how to reproduce the results of the paper is available in [REPRODUCE.md](REPRODUCE.md). This contains useful information on
+- setting up the code and the BEST reference solver
+- the runs behind each figure and table, and their compute cost
+- the N_eff calculation and its uncertainty studies
 
-python -m venv venv
-source venv/bin/activate
-pip install -e .
-pip install -r requirements.txt
-pre-commit install
-```
+## Citation
 
-## 2) Run unit tests
+If you find this code useful in your research, please cite our paper
 
-The code is (or will be) covered with unit tests. You can run them with
-
-```bash
-pytest tests/beans -s
-```
-
-Advanced unit tests might follow in other subdirectories of `tests/`
-
-## 3) Run experiments
-
-We use hydra for config management. More information will follow once we have proper experiments.
-
-```bash
-python run.py
-```
-
-Many options can be controlled via the command line. The `config/` files serve as a living reference for the options. For example:
-
-```bash
-python run.py -cn detbal\
-	training.iterations=1000\
-	training.nsamples=10000
-	particle0.generator_kwargs.n_dist=50
+```bibtex
+@article{Spinner:2026nbe,
+    author = "Spinner, Jonas and Shergold, Jack D.",
+    title = "{Neural Boltzmann Equations}",
+    eprint = "2608.23022",
+    archivePrefix = "arXiv",
+    month = "8",
+    year = "2026"
+}
 ```

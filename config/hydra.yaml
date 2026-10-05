@@ -1,4 +1,3 @@
-# Keep hydra from creating dirs, changing the cwd, or hijacking logging.
 hydra:
  output_subdir: null
  run:
