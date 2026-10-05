@@ -74,7 +74,6 @@ def _partner_grid(E_needed, mass, p_min, p_max, n):
 def analytic_collision_2to2(
     p1_grid,
     particle,
-    condition0,
     mass,
     coupling,
     multiplicity,
@@ -88,36 +87,28 @@ def analytic_collision_2to2(
     """BEST Fig 2 semi-analytical C(p1) = multiplicity*(gain - loss) for constant
     |M|^2 = coupling^2 and all four masses equal, signed like beans.bath.CollisionBreakdown.net.
 
-    f_fn is elementwise f(p): experiment.f0 gives a reference free of pretrain fit error; None uses
-    particle.get_f, re-preparing it per chunk from condition0 and clobbering prior prepared state.
+    f_fn is elementwise f(p); experiment.f0 gives a reference free of pretrain fit error.
     n_F resolves the partner leg, n_sub the p3 substitution axis; the largest tensor per chunk is
     (p1_chunk, n_sub, n_F)."""
     tiny = particle.tiny
     mass2 = mass**2
     Q = 2.0 * mass2
-    get_f = particle.get_f if f_fn is None else f_fn
-
-    def occupancy(p):  # get_f takes (B, N) only
-        return get_f(p.reshape(p.shape[0], -1)).reshape(p.shape)
-
     nets = []
     for start in range(0, p1_grid.shape[0], p1_chunk):
         p1_c = p1_grid[start : start + p1_chunk]
         c = p1_c.shape[0]
-        if f_fn is None:
-            particle.prepare(condition0.expand(c, -1))
 
         p1v = p1_c.reshape(c, 1, 1)
         E1 = (p1_c**2 + mass2).sqrt()  # (c,)
         E1v = E1.reshape(c, 1, 1)
         prefactor = (2.0 / (2 * math.pi) ** 4) / (2 * E1)
-        f1 = occupancy(p1v)
+        f1 = f_fn(p1v)
 
         # p3, the singular axis of both branches, is dim=1 in both with the partner leg on dim=2
         p3, t3, jac3 = _substitution_grid(p1_c, p_min, p_max, n_sub)  # each (c, n_sub)
         p3v = p3.reshape(c, n_sub, 1)
         E3v = (p3v**2 + mass2).sqrt()
-        f3v = occupancy(p3v)
+        f3v = f_fn(p3v)
         weight3 = p3v**2 / (2 * E3v)
 
         # --- backward/gain: p3 (substitution) x p4 (threshold) ---------------------------------
@@ -130,8 +121,8 @@ def analytic_collision_2to2(
 
         F_bw = _kinematic_F(p1v, p3v, p4_bw, gamma_bw, Q, tiny)  # (c, n_sub, n_F)
 
-        f4_bw = occupancy(p4_bw)
-        f2_bw = occupancy(p2_bw)
+        f4_bw = f_fn(p4_bw)
+        f2_bw = f_fn(p2_bw)
         integrand_bw = (
             weight3 * (p4_bw**2 / (2 * E4_bw)) * F_bw * f3v * f4_bw * (1 + f1) * (1 + f2_bw)
         )
@@ -150,8 +141,8 @@ def analytic_collision_2to2(
 
         F_fw = _kinematic_F(p1v, p3v, p2_fw, gamma_fw, Q, tiny)  # (c, n_sub, n_F)
 
-        f2_fw = occupancy(p2_fw)
-        f4_fw = occupancy(p4_fw)
+        f2_fw = f_fn(p2_fw)
+        f4_fw = f_fn(p4_fw)
         integrand_fw = (
             (p2_fw**2 / (2 * E2_fw)) * weight3 * F_fw * f1 * f2_fw * (1 + f3v) * (1 + f4_fw)
         )

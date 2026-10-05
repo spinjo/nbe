@@ -1,10 +1,8 @@
-# N_eff base: the no-mixing SM physics leg; every neff config composes it.
-# Its own loose stepping is a debug rung, slower per unit march and less accurate than a tuned one.
-#   venv/bin/python run.py --config-name=neff
+# N_eff, SM without mixing.
 defaults:
- - particle@particle0: learned        # nu_e
- - particle@particle1: learned        # nu_x
- - particle@electron_particle: equilibrium   # instantiated, not trained
+ - particle@particle0: learned
+ - particle@particle1: learned
+ - particle@electron_particle: equilibrium
  - march
  - default
  - _self_
@@ -13,13 +11,13 @@ exp_type: neff
 exp_name: neff
 
 model:
- neutrino:                  # nu_e: CC+NC (bath idx 1); dofs = nu_e + nu-bar_e
+ neutrino:                  # nu_e
   is_boson: false
   mass: 0.0
   mass0: ${model.me}
-  dofs: 2                   # f is per-dof; dofs only enters density conversions
+  dofs: 2
   temperature: 1.0
- neutrino_x:                # nu_x = nu_mu + nu_tau: NC only (bath idx 2)
+ neutrino_x:                # nu_mu + nu_tau
   is_boson: false
   mass: 0.0
   mass0: ${model.me}
@@ -31,38 +29,34 @@ model:
   mass0: ${model.me}
   dofs: 4
   temperature: 1.0
- photon:                    # shares the electron's temperature DOF (T_EM)
+ photon:
   is_boson: true
   mass: 0.0
   mass0: ${model.me}
   dofs: 2
   temperature: 1.0
- background:                # EM sector energy-balance solve
-  coupling: true            # subtract flux_E*rho_nu (current iterate) in the T_EM solve
-  em_only: false            # march T_EM alone (electron + photon), no neutrino
-  qed_order: 5              # finite-T QED EoS order in e, 0 = off (EJLS 2511.04747 App. D 6)
-  qed_num_quad_2d: 32       # nodes per axis of the 2D L_e integrals; the cost driver
-  thermal_mass: true        # B21 type (a): rates and matter term see m_e^2 + e^2 T^2 (1/6 + tau/2);
-                            # the EoS stays at m_e
- me: 0.51099895             # electron mass; also mass0, the x-clock scale
+ background:
+  coupling: true            # neutrino energy transfer in the T_EM solve
+  em_only: false
+  qed_order: 5              # finite-T QED EoS order; 0 = off
+  qed_num_quad_2d: 32
+  thermal_mass: true        # thermal electron mass in rates and matter term
+ me: 0.51099895             # MeV
  GF: 1.1663787e-11          # MeV^-2
  mP: 1.22089e22             # MeV
  processes: all
- neutrino_fd: false         # trainable Fermi-Dirac neutrinos (the literature ansatz); run it with
-                            # training.pin_tol=1.0e-8
+ neutrino_fd: false         # Fermi-Dirac ansatz
 
 electron_particle:
- num_quad: 64               # EM source-moment quadrature; noise-free fit, so nodes are nearly free
- n_dist: 1000               # the photon's Bose k-series order: the N_eff readout divides by its
-                            # truncated rho_gamma. Inert for the electron
- solver_diag_shift: 1e-12   # noise-free fit: the noisy-MLP damping would only blur it
+ num_quad: 64
+ n_dist: 1000
+ solver_diag_shift: 1e-12
 
-# neutrino moment quadrature; set here so all eigenstates move together (neff_atao adds particle2)
 particle0: {generator_kwargs: {num_quad: 32}}
 particle1: {generator_kwargs: {num_quad: 32}}
 
 training:
- pin_tol: 1.0e-10          # the solve is capped at pin_iters, so tightening is nearly free
+ pin_tol: 1.0e-10
 
 bath:
  _target_: experiments.neff.bath.NeffNoMixing
@@ -71,39 +65,36 @@ bath:
  mP: ${model.mP}
  mass0: ${model.me}
  processes: ${model.processes}
- em_coupling: ${model.background.coupling}   # Q = sum_j drho_nu/dlogx in the T_EM source
+ em_coupling: ${model.background.coupling}
 
 evolution:
- logx_min: -4.605          # x0 = 1e-2 (T ~ 51 MeV), before the |C/H| = 1 crossing
- logx_max: 5.0             # x ~ 148; T_EM/T0 asymptotic by logx ~ 4.4
- dlogx: 0.2                # initial step, clamped into [dlogx_min, dlogx_max]
- dlogx_max: 0.05           # the error norm is blind to the e+- handover into T_EM, so a looser
-                           # ceiling leaks it into N_eff
+ logx_min: -4.605
+ logx_max: 5.0
+ dlogx: 0.2
+ dlogx_max: 0.05
  max_holds: 25
  error_norm:
   rtol: 1e-4
  pi:
-  err_floor: 1e-3          # kills frozen-tail dt whiplash on MC noise
+  err_floor: 1e-3
 
 collision:
- nsamples: 5000            # 1000 per carrier x 5. A per-species total split over carriers: keep the
-                           # per-carrier budget matched across legs so the MC-noise bias cancels in
-                           # a difference
+ nsamples: 5000
 
 em_closure:
- enabled: true             # accumulate the W/Q energy-balance closure integrals
+ enabled: true
 
 particles:
  _target_: torch.nn.ModuleList
  modules:
-  - ${particle0}           # nu_e
-  - ${particle1}           # nu_x
+  - ${particle0}
+  - ${particle1}
 
 evaluation:
  grid_size: 1000
- nsamples: 10000           # 2000 per carrier x 5
- num_masses: 1             # m_phi grid of a conditional march; odd to contain the reference mass
- num_r: 1                  # r grid of a 2-D conditional march, bounds included
- gate_points: null         # per-axis points the pretrain gate walks (Python loop); null = eval grid
- march_npz_dir: null       # dir (relative to base_dir) for the paper npz of the march; null = skip
+ nsamples: 10000
+ num_masses: 1              # m_phi grid of a conditional march; odd
+ num_r: 1                   # r grid of a conditional march
+ gate_points: null          # per-axis pretrain gate points; null = eval grid
+ march_npz_dir: null        # relative to base_dir; null = skip
  march_npz_name: neff_evolution

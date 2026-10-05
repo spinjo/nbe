@@ -1,4 +1,3 @@
-# Assembled solver: pseudo-inverse via SVD of J (no squared condition number); precise but slow.
 defaults:
  - natgrad
  - _self_

@@ -1,5 +1,4 @@
-# One massive phi4 boson freezing out over m/T = exp(logx) in [4.5e-5, 2.72].
-#   venv/bin/python run.py --config-name=phi4_1_freezeout seed=0
+# Massive phi4 freeze-out.
 defaults:
  - phi4_1
  - _self_
@@ -9,19 +8,17 @@ exp_name: phi4_1_freezeout
 model:
  mass: 1.0
 
-# validate_interval must stay below iterations, or validation runs only at step 0.
 training:
  validate_interval: 100
  es_patience: 10000
  es_min_delta: 0.0
- batchsize: 600           # sets the number-integral accuracy ~1/sqrt(Ns)
+ batchsize: 600
 
 evolution:
- logx_min: -10.0          # deeply massless start
- logx_max: 1.0            # clear relic plateau
+ logx_min: -10.0
+ logx_max: 1.0
  dlogx_min: 0.01
 
-# near equilibrium the redchi2 spikes, so the plateau criterion carries the step
 picard:
  max_iters: 25
  plateau_patience: 5

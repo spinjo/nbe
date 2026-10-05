@@ -70,7 +70,7 @@ def _page_neff(file, plot_dict):
 
 
 def _page_background(file, plot_dict):
-    # Fig. 2; the entropy reference exists only with the nu coupling off, and adds a deviation panel
+    # the entropy reference exists only with the nu coupling off, and adds a deviation panel
     import matplotlib.pyplot as plt
 
     if not plot_dict["march_logx"]:

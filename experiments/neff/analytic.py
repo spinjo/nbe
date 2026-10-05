@@ -61,7 +61,7 @@ def em_temperature_entropy(electron, logx, *, logx0, dofs_g, T0, qed=None, bsm=N
 
 
 def neff_from_densities(rho_nu_total, rho_em):
-    # EJLS 2511.04747 eq. 5.2, rho_em = rho_gamma + rho_QED; PDG eq. 245/247 once rho_QED -> 0
+    # EJLS 2511.04747 eq. 5.2, rho_em = rho_gamma + rho_QED; the textbook form once rho_QED -> 0
     return 8.0 / 7.0 * (11.0 / 4.0) ** (4.0 / 3.0) * rho_nu_total / rho_em
 
 

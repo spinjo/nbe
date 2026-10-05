@@ -477,7 +477,7 @@ class NeffNoMixingExperiment(MarchingExperiment):
 
 
 class NeffATAOExperiment(NeffNoMixingExperiment):
-    """Sec. 5.1 QKEs in the ATAO-(V,0) scheme; the bath rebuilds the frame from the live state.
+    """Three-flavour QKEs in the ATAO-(V,0) scheme; the bath rebuilds the frame from the live state.
 
     Species are H_eff eigenstates indexed by eigenvalue (0 = lowest), not flavours.
     """

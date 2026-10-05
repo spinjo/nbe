@@ -1,23 +1,17 @@
-# Overlay: scenario iia of arXiv:2603.22391, a complex scalar phi and a kinetically mixed dark
-# photon A' as extra equilibrium dofs of the EM bath. Only the EM equation of state changes, no
-# collision terms. It carries no exp_type: the parent picks the experiment class.
+# Overlay: scenario iia of arXiv:2603.22391 (complex scalar + dark photon in the EM bath).
 model:
  bsm:
-  enabled: true        # false -> the SM EoS (the rest of this overlay still applies)
-  m_phi: 10.0          # MeV, the paper's chi^2 minimum
-  r: 2.01              # m_A' = r*m_phi; viable band 2 < r <= 2.7 (their eq. 5)
-  r_bounds: null       # [lo, hi] also conditions on r (uniform; needs log_mass_width > 0) and
-                       # ignores r; null = r fixed
-  phi_dofs: 2          # complex scalar
-  ap_dofs: 3           # massive vector
-  n_dist: 100          # Bessel k-series truncation
-  log_mass_width: 0.0  # > 0 amortizes one march over m_phi in [m_phi/10^w, m_phi*10^w]
+  enabled: true
+  m_phi: 10.0          # MeV
+  r: 2.01              # m_A' / m_phi
+  r_bounds: null       # [lo, hi]: condition on r (overrides r); null = fixed
+  phi_dofs: 2
+  ap_dofs: 3
+  n_dist: 100          # Bessel series order
+  log_mass_width: 0.0  # > 0: condition on m_phi in [m_phi/10^w, m_phi*10^w]
 
 evolution:
- # the first step commits with no error estimate, and x0 can already sit inside the phi/A'
- # annihilation, where entropy conservation locks that step's truncation into T_EM. Keep it small,
- # and keep logx_min
  dlogx: 0.02
 
 em_closure:
- enabled: false        # its rho_EM0 baseline is ideal e+-/photon, so BSM offsets the curves
+ enabled: false

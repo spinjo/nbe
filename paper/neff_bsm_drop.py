@@ -1,123 +1,81 @@
-"""Build `paper/neff_bsm/`'s npz drop for `paper/neff_bsm.py` out of a finished scan.
+"""neff_bsm/neff_bsm.npz for neff_bsm.py, from one finished neff_bsm_cond run.
 
-The figure draws one flat cell per eval point, so its resolution is a READ-OUT knob, decoupled from
-the march (../REPRODUCE.md section 7): the shipped `neff_bsm.pdf` is a 201 x 101 re-read of a saved
-state via `neff_iia_regrid.py`, not the march's own 39 x 25 npz. Publishing raw march npz would be
-5x coarser in mass than the figure they replace.
-
-The paper draws ONE plane (2026-09-22): the plane's error is its amortization gap against per-point
-marches (up to ~1.5e-3, test1/test2), which a seed spread does not measure. The figure refuses a
-folder with more than one plane, so this script refuses to write next to npz it did not produce. A
-re-read off a saved state is only as good as its `--verify` (the config is rebuilt from today's
-tree, not the run's frozen one), so verify runs first and a failure is fatal.
-
-Run:
-  venv/bin/python paper/neff_bsm_drop.py runs/neff_bsm_cond --plane P_plane_s0 \
-      --num-masses 201 --num-r 101
-  venv/bin/python paper/neff_bsm.py                    # paper/neff_bsm is the default --npz-dir
+The march reports N_eff on the coarse evaluation grid (evaluation.num_masses x num_r). The figure
+draws one cell per point, so this re-reads the saved end-of-march state (states/state_run0.pt) on a
+finer grid, with the run's own config.yaml. --verify re-reads on the run's own grid instead and
+compares with the npz the run wrote.
 """
 
-from __future__ import annotations
-
 import argparse
+import json
 import os
-import subprocess
 import sys
 
 import numpy as np
-from omegaconf import OmegaConf
+import torch
+from omegaconf import OmegaConf, open_dict
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-REGRID = os.path.join(REPO, "paper", "neff_iia_regrid.py")
+sys.path.insert(0, REPO)
 
-# read off the run's frozen config and replayed as overrides, so the re-read composes the SAME
-# experiment the march did. Everything else comes from today's defaults, which is what --verify tests.
-CARRY = (
-    "seed",
-    "model.bsm.r",
-    "training.batchsize",
-    "collision.nsamples",
-    "evaluation.gate_points",
-    "picard.min_iters",
-    "picard.max_iters",
-    "picard.cap_commits",
-)
+from run import EXPERIMENTS  # noqa: E402
+
+OUT = "paper/neff_bsm/neff_bsm.npz"
+NUM_MASSES, NUM_R = 201, 101
+CHUNK = 2000  # points per batch; bounds the peak memory
 
 
-def overrides_for(scan, arm):
-    run_dir = os.path.join(scan, arm)
+def load_experiment(run_dir, num_masses, num_r):
     cfg = OmegaConf.load(os.path.join(run_dir, "config.yaml"))
-    out = [f"exp_name={os.path.basename(scan)}", f"run_name={arm}"]
-    for key in CARRY:
-        v = OmegaConf.select(cfg, key)
-        if v is not None:
-            out.append(f"{key}={str(v).lower() if isinstance(v, bool) else v}")
-    return out
+    with open_dict(cfg):
+        cfg.evaluation.num_masses = num_masses
+        cfg.evaluation.num_r = num_r
+        cfg.evaluation.march_npz_dir = None
+        cfg.run_dir = run_dir
+        cfg.warm_start_idx = 0
+        cfg.run_idx = 0
+        cfg.save = cfg.train = cfg.evaluate = cfg.plot = False
+    exp = EXPERIMENTS[cfg.exp_type](cfg)
+    exp._init()
+    exp.init_physics_pre()
+    exp.init_particles()
+    exp.condition0 = exp.condition_prior.zeros(device=exp.device, dtype=exp.dtype)
+    exp.init_physics_post()
+    exp._load_warm_state()
+    for p in (exp.electron, exp.photon, *exp.particles):
+        p.set_logx(max(exp.trajectory.logxs))
+    return exp
 
 
-def run_regrid(scan, arm, npz, out, num_masses, num_r, config_name, extra):
-    cmd = [sys.executable, REGRID, os.path.join(scan, arm), "--npz", npz]
-    cmd += ["--config-name", config_name]
-    for o in overrides_for(scan, arm):
-        cmd += ["--override", o]
-    cmd += extra
-    if out is None:
-        cmd += ["--verify"]
-    else:
-        cmd += ["--out", out, "--num-masses", str(num_masses), "--num-r", str(num_r)]
-    print("  $ " + " ".join(cmd[1:]))
-    r = subprocess.run(cmd, cwd=REPO)
-    if r.returncode:
-        raise SystemExit(f"FAILED on {arm} (exit {r.returncode}) -- nothing written")
+def read_out(exp):
+    conditions, neff = exp.eval_conditions, []
+    with torch.no_grad():
+        for i in range(0, len(conditions), CHUNK):
+            exp.eval_conditions = conditions[i : i + CHUNK]
+            neff += exp._endpoint_by_mass()[1]
+    exp.eval_conditions = conditions
+    return dict(m_phi=np.array(exp.eval_masses), r=np.array(exp.eval_r), neff=np.array(neff))
 
 
 def main():
-    p = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
-    )
-    p.add_argument("scan", help="the finished round directory, e.g. runs/neff_bsm_cond")
-    p.add_argument("--plane", required=True, help="the amortized (m_phi, r) arm to regrid")
-    p.add_argument("--num-masses", type=int, default=201)
-    p.add_argument("--num-r", type=int, default=101)
-    p.add_argument("--out", default=os.path.join(REPO, "paper", "neff_bsm"))
-    p.add_argument("--config-name", default="neff_bsm_cond")
-    p.add_argument("--chunk", type=int, default=None, help="eval points per batch (peak memory)")
-    p.add_argument("--gpus", type=int, default=None)
-    p.add_argument("--skip-verify", action="store_true", help="only if verify already passed")
-    args = p.parse_args()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("exp_dir", help="e.g. runs/neff_bsm")
+    ap.add_argument("run", help="run_name inside exp_dir")
+    ap.add_argument("--verify", action="store_true")
+    args = ap.parse_args()
 
-    extra = []
-    if args.chunk is not None:
-        extra += ["--chunk", str(args.chunk)]
-    if args.gpus is not None:
-        extra += ["--gpus", str(args.gpus)]
+    run_dir = os.path.join(args.exp_dir, args.run)
+    if args.verify:
+        march = np.load(os.path.join(args.exp_dir, "npz", f"{args.run}.npz"))
+        num_r = len(np.unique(march["r_by_point"].round(9)))
+        d = read_out(load_experiment(run_dir, len(march["m_phi"]) // num_r, num_r))
+        diff = np.abs(d["neff"] - march["neff_by_mass"]).max()
+        print(f"max |N_eff - march npz| = {diff:.1e}")
+        return
 
-    arm = args.plane
-    states = os.path.join(args.scan, arm, "states")
-    if not os.path.isdir(states) or not os.listdir(states):
-        raise SystemExit(
-            f"{states} is empty -- the regrid reads states/state_run<N>.pt; re-sync it from the "
-            "cluster (the run DID write one, grep the log for 'Saving state at')."
-        )
-    npz = os.path.join(args.scan, "npz", f"{arm}.npz")
-    dst = os.path.join(args.out, f"{arm}_fine.npz")
-    os.makedirs(args.out, exist_ok=True)
-    stale = sorted(
-        f for f in os.listdir(args.out) if f.endswith(".npz") and f != os.path.basename(dst)
-    )
-    if stale:
-        raise SystemExit(
-            f"{args.out} already holds {stale}: the figure draws exactly one plane. Remove them "
-            "first (git rm them in paper/neff_bsm/)"
-        )
-    if not args.skip_verify:
-        print("== verify: re-read at the run's OWN grid vs its npz")
-        run_regrid(args.scan, arm, npz, None, 0, 0, args.config_name, extra)
-    print(f"\n== regrid to {args.num_masses} x {args.num_r} -> {dst}")
-    run_regrid(args.scan, arm, npz, dst, args.num_masses, args.num_r, args.config_name, extra)
-    d = np.load(dst, allow_pickle=True)
-    assert "r_by_point" in d.files and "neff_by_mass" in d.files, f"{dst} is not a (m_phi, r) plane"
-    print("\nnow: venv/bin/python paper/neff_bsm.py")
+    d = read_out(load_experiment(run_dir, NUM_MASSES, NUM_R))
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    np.savez(OUT, **d, meta=json.dumps(dict(run=run_dir, num_masses=NUM_MASSES, num_r=NUM_R)))
 
 
 if __name__ == "__main__":

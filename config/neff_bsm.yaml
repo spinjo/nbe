@@ -1,20 +1,16 @@
-# Scenario iia of arXiv:2603.22391 at one (m_phi, r) point: the bsm overlay on neff_fast.
-#   venv/bin/python run.py --config-name=neff_bsm model.bsm.m_phi=10 model.bsm.r=2.01
-# batchsize and the Picard policy are set here, not in neff_bsm_cond, so the pair differs in the
-# conditioning only and (plane at a point) - (point) is an amortization gap.
+# Scenario iia of arXiv:2603.22391 at one (m_phi, r) point.
 defaults:
  - neff_fast
  - bsm
  - _self_
 
-exp_type: neff_bsm_atao   # must be set here, or neff_atao's class runs and silently ignores the
-                          # BSM keys
+exp_type: neff_bsm_atao
 exp_name: neff_bsm
 
 training:
- batchsize: 1000       # in the conditional child every row is its own point: the heads' coverage
+ batchsize: 1000
 
 picard:
- min_iters: 15         # >= 1: the conditional child redraws its control points every iterate
+ min_iters: 15
  max_iters: 60
- cap_commits: true     # the deadlock guard
+ cap_commits: true

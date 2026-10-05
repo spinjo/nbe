@@ -1,4 +1,3 @@
-# EquilibriumParticle with trainable (T, mu), marched like a learned particle.
 defaults:
  - equilibrium
  - _self_

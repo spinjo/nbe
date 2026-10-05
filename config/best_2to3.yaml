@@ -1,5 +1,4 @@
-# BEST Fig 4: phi phi <-> phi phi phi cannibal thermalization in a box (H=0), sigmoid IC.
-#   venv/bin/python run.py --config-name=best_2to3 seed=0
+# BEST Fig. 4: phi phi <-> phi phi phi thermalisation in a static box.
 defaults:
  - best_2to2
  - _self_
@@ -10,14 +9,15 @@ exp_name: best_2to3
 bath:
  _target_: experiments.best.bath.Cannibal2to3
 
+# nsamples are totals over the two processes
 collision:
- nsamples: 4000           # TOTAL over the two processes (C2, C3), i.e. 2000 each
+ nsamples: 4000
  madnis:
   pretrain:
-   nsamples: 500          # likewise total, 250 per process
+   nsamples: 500
 
 training:
- batchsize: 300           # the 3-body collision costs ~4x per outer point
+ batchsize: 300
 
 evaluation:
- nsamples: 4000           # likewise total over the two processes
+ nsamples: 4000

@@ -9,5 +9,5 @@ learn_chemical_potential: false
 
 pauli_oversample: 2
 n_dist: 100
-num_quad: 16            # moment quadrature nodes (Ns*n_dist^2*num_quad is the memory wall)
-quadrature: adaptive    # laggauss | hermgauss | adaptive (resolved at x=1, see beans/particle.py)
+num_quad: 16            # moment quadrature nodes
+quadrature: adaptive    # laggauss | hermgauss | adaptive

@@ -9,7 +9,7 @@ EPS = 1e-50
 def get_amp_NLO(p, particle, coupling, mu2, mc_samples):
     p1, p2, p3, p4 = p.unbind(dim=-2)
     channels = sum(bubble(particle, P, mu2, mc_samples)[0] for P in (p1 + p2, p1 - p3, p1 - p4))
-    return -coupling**3 * channels  # 2 M_LO M_NLO, M_LO = -coupling, 1/2 loop symmetry factor
+    return -(coupling**3) * channels  # 2 M_LO M_NLO, M_LO = -coupling, 1/2 loop symmetry factor
 
 
 def bubble(particle, P, mu2, mc_samples):

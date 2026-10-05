@@ -1,7 +1,4 @@
-# neff_precision at the inputs of Bennett et al. 2012.02726 (B21), Table 1 and eq. 2.4.
-#   venv/bin/python run.py --config-name=neff_bennett2020
-# Constants, couplings and the thermal electron mass are already B21 in neff.yaml. Not expressed:
-#   muons (B21 fn. 4), the nu self-potential (dropped as in FPV), and B21's numerics
+# neff_precision at the inputs of Bennett et al., arXiv:2012.02726.
 defaults:
  - neff_precision
  - _self_
@@ -10,11 +7,11 @@ exp_name: neff_bennett2020
 
 model:
  background:
-  qed_order: 3                # B21: O(e^2) ln + non-ln + O(e^3)
+  qed_order: 3
  mixing:
-  sin2_th12: 0.318            # Table 1, de Salas et al. 2006.11237, NO
+  sin2_th12: 0.318
   sin2_th13: 0.02200
   sin2_th23: 0.574
-  dm2_21: 7.50e-17            # MeV^2 (7.50e-5 eV^2)
-  dm2_3l_no: 2.55e-15         # Dm2_31 (NO) = 2.55e-3 eV^2
-  dm2_3l_io: -2.525e-15       # B21's Dm2_31 (IO) = -2.45e-3 eV^2, minus dm2_21 (this key is Dm2_32)
+  dm2_21: 7.50e-17
+  dm2_3l_no: 2.55e-15
+  dm2_3l_io: -2.525e-15

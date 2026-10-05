@@ -1,24 +1,23 @@
 #!/bin/bash
-# Produces every npz paper/equilibrium.py reads. Run from the repo root:
+# The runs behind paper/equilibrium.py: four converged fits (page 1), then natural gradient vs
+# Adam over 10 seeds (page 2) and a long Adam run over 10 seeds (page 3). Run from the repo root:
 #   bash paper/equilibrium_runs.sh
 set -e
 
-# runs are sequential: the printed ms/it columns are wall-clock
 EXP=paper_equilibrium
-rm -rf "runs/$EXP"  # a leftover dir aborts run.py
+rm -rf "runs/$EXP"
 COMMON="--config-name=phi4_1 exp_type=phi4_1 evaluate=false exp_name=$EXP
         training.es_min_delta=0.0 training.es_patience=100000
         pretrain.gate_strict=false pretrain.gate_retries=0"
-ADAM="training=gd training.optimizer=Adam training.lr=0.02 training.scheduler=null
-      training.batchsize=300"
+ADAM="training=gd training.optimizer=Adam training.lr=0.03 training.scheduler=CosineAnnealingLR
+      training.betas=[0.9,0.99] training.batchsize=300"
 SEEDS="0 1 2 3 4 5 6 7 8 9"
 SEED_ITERS=110
-RUN_TIMEOUT=600
 
 run() {
   local name=$1 seed=$2 is_boson=$3 mass=$4 logx=$5 iters=$6
   shift 6
-  timeout $RUN_TIMEOUT venv/bin/python run.py $COMMON run_name="$name" seed=$seed \
+  python run.py $COMMON run_name="$name" seed=$seed \
     training.validate_interval=$VAL_INTERVAL \
     training.iterations=$iters \
     model.is_boson=$is_boson model.mass=$mass \
@@ -26,6 +25,7 @@ run() {
 }
 
 VAL_INTERVAL=1
+mkdir -p paper/equilibrium
 for spec in "boson_m0 true 0.0 -2.0" "boson_m1 true 1.0 0.0" \
             "fermion_m0 false 0.0 -2.0" "fermion_m1 false 1.0 0.0"; do
   set -- $spec
@@ -57,4 +57,4 @@ for spec in "boson_m0 true 0.0 -2.0" "fermion_m0 false 0.0 -2.0"; do
 done
 rm -rf "runs/$EXP"
 
-venv/bin/python paper/equilibrium.py
+python paper/equilibrium.py

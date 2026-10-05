@@ -1,5 +1,4 @@
-# BEST Fig 3: phi phi -> phi phi thermalization in a box (H=0) from a sigmoid non-thermal IC.
-#   venv/bin/python run.py --config-name=best_2to2 seed=0
+# BEST Fig. 3: phi phi -> phi phi thermalisation in a static box.
 defaults:
  - particle@particle0: learned
  - march
@@ -11,11 +10,11 @@ exp_name: best_2to2
 
 model:
  is_boson: true
- coupling: 1.0            # BEST examples/2to2m1.py; |M|^2 = coupling^2, flat
+ coupling: 1.0            # |M|^2 = coupling^2
  log_coupling_width: 0.0  # prior half-width in decades of coupling^2; 0 = direct params
  mass: 1.0
  mass0: 1.0
- temperature: 1.0         # a momentum unit here, not the gas temperature
+ temperature: 1.0         # momentum unit
  dofs: 1
 
 bath:
@@ -23,33 +22,33 @@ bath:
  coupling: ${model.coupling}
 
 training:
- batchsize: 2000          # cuts the per-step variance of the 2->2 flux
+ batchsize: 2000
  validate_interval: 25
  es_patience: 8
  es_min_delta: 3e-2
 
-# Static box, no logx clock: evolution.dlogx* are dt.
+# static box: evolution.dlogx* are dt
 evolution:
- t_max: 2.0e4             # the Fig 3/4 window of arXiv:2603.28848
+ t_max: 2.0e4
  dlogx: 25.0
  dlogx_min: 5.0
- dlogx_max: 25.0          # the accuracy knob: MC noise swamps error_norm, so pi never binds
+ dlogx_max: 25.0
  cfl_guard: 0.05
  pi:
-  err_floor: 1e-3         # no dt whiplash on MC noise of the heavy-tailed 2->2 flux
+  err_floor: 1e-3
 
 collision:
  nsamples: 2000
- accumulate_nsamples: 3   # 6000 effective inner samples at no extra per-chunk memory
- madnis:                  # on: the best family is nsamples-limited
+ accumulate_nsamples: 3
+ madnis:
   enabled: true
   pretrain:
-   enabled: true          # otherwise the march starts from an identity flow
+   enabled: true
 
 pretrain:
- gate_tol: 5e-2           # relative L2(y^2 f, y^2 f0)
- gate_val_tol: 3e-5       # the fit is bimodal; gate_tol alone misses the blown basin
- gate_retries: 10         # a blown basin needs several redraws, 2->3 more than 2->2
+ gate_tol: 5e-2
+ gate_val_tol: 3e-5       # max validation loss
+ gate_retries: 10
  reinit_on_retry: true
 
 particles:
@@ -58,15 +57,15 @@ particles:
   - ${particle0}
 
 particle0:
- _target_: experiments.best.bath.StaticParticle  # pins logx=0
+ _target_: experiments.best.bath.StaticParticle
  generator_kwargs:
   conc_floor: 0.5
   rate_floor: 0.2
 
 evaluation:
- num_couplings: 1         # log-spaced, strictly inside the prior; keep odd so 0 is on the grid
- grid_size: 1000          # y-grid for pretrain validation and snapshot plots
- nsamples: 2000           # collision budget per point of the xdependence walk
- nsamples_collision: null # Fig 2 |C[f](p)| budget list; null = skip
+ num_couplings: 1         # log-spaced inside the prior; odd
+ grid_size: 1000
+ nsamples: 2000
+ nsamples_collision: null # |C[f](p)| budgets; null = skip
  collision_npz_dir: null  # relative to base_dir; null = skip
  collision_npz_prefix: beans_collision

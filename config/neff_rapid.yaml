@@ -1,16 +1,14 @@
-# The fastest N_eff march with oscillations, ~1e-4, for scans counted in dozens. Check a lever
-# against neff_precision before trusting its response here.
-#   venv/bin/python run.py --config-name=neff_rapid
+# N_eff with mixing, ~1e-4.
 defaults:
  - neff_atao
  - _self_
 
 exp_name: neff_rapid
-evaluate: false            # the march npz carries the result
+evaluate: false
 plot: false
 
 evolution:
- dlogx_max: 0.5            # the wall knob; the error norm is blind to the e+- handover into T_EM
+ dlogx_max: 0.5
  dlogx_min: 0.005
  logx_min: -4.0
  logx_max: 3.8
@@ -18,9 +16,9 @@ evolution:
   atol: 1.0e-8
 
 training:
- batchsize: 500            # s/iterate is flat in Ns here
+ batchsize: 500
 
 collision:
- nsamples: 1000            # 250 per carrier x 4
+ nsamples: 1000
 evaluation:
  nsamples: 2000

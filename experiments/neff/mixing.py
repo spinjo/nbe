@@ -1,4 +1,4 @@
-"""Three-flavour QKE algebra, Sec. 5.1 of solving_boltzmann_ml-80.pdf (eqs. 98-154).
+"""Three-flavour QKE algebra.
 
 F is the real symmetric 3x3 flavour matrix (e, mu, tau) at delta_CP = 0; everything is comoving
 (y = a*p_phys, a = x/mass0), so each dimensionful constant carries its own a-power.
@@ -44,14 +44,14 @@ def pmns_matrix(sin2_th12=SIN2_TH12, sin2_th13=SIN2_TH13, sin2_th23=SIN2_TH23, *
 
 
 def vacuum_matrix(dm2_21=DM2_21, dm2_31=DM2_31, angles=None, **tensor_kwargs):
-    """U dM^2 U^dag with dM^2 = diag(0, dm2_21, dm2_31) (eq. 102: the absolute masses drop out)."""
+    """U dM^2 U^dag with dM^2 = diag(0, dm2_21, dm2_31); the absolute masses drop out."""
     u = pmns_matrix(**(angles or {}), **tensor_kwargs)
     dm2 = torch.diag(u.new_tensor([0.0, dm2_21, dm2_31]))
     return u @ dm2 @ u.transpose(-1, -2)
 
 
 def tilde(F: torch.Tensor):
-    """Fermionic tilded matrix 1 - F (eq. 113, lower sign)."""
+    """Fermionic tilded matrix 1 - F."""
     return torch.eye(N_FLAVOURS, dtype=F.dtype, device=F.device).expand_as(F) - F
 
 
@@ -75,7 +75,7 @@ class Couplings:
 
 
 def h_eff(y, vac, rho_e_plus_p_e, c_w, y_min):
-    """H_eff(y) = vac/(2y) - c_w*y*(rho_e+P_e)*Pi_e (eq. 100), real and symmetric.
+    """H_eff(y) = vac/(2y) - c_w*y*(rho_e+P_e)*Pi_e, real and symmetric.
 
     The nu self-potential is dropped as in FPV 2008.01074 §4.1 (~identity at zero asymmetry).
     """
@@ -85,14 +85,14 @@ def h_eff(y, vac, rho_e_plus_p_e, c_w, y_min):
     return (0.5 / y)[..., None, None] * vac - y[..., None, None] * (matter * pi_e)
 
 
-# nu-e vertex per flavour (eqs. 109/110), Bennett 2012.02726 Table 1 in eq. A.7's structure;
+# nu-e vertex per flavour, Bennett 2012.02726 Table 1 in eq. A.7's structure;
 # g_L^e carries the CC piece
 G_L = (0.727, -0.273, -0.273)
 G_R = (0.233, 0.233, 0.233)
 
 
 class WeakCouplings:
-    """Flavour-diagonal G_L = diag(g_L), G_R = diag(g_R) of the nu-e vertex (eqs. 109/110)."""
+    """Flavour-diagonal G_L = diag(g_L), G_R = diag(g_R) of the nu-e vertex."""
 
     def __init__(self, g_l, g_r):
         self.g_l = tuple(float(v) for v in g_l)
@@ -133,13 +133,14 @@ WEAK = WeakCouplings(G_L, G_R)
 def nu_electron_weight(s, t, u, me2, gf2, ll, rr, lr):
     """nu_alpha e^-/e^+ -> nu_alpha e^-/e^+ elastic, both targets summed.
 
-    Merging 5.1.1 and 5.1.2 is exact at zero lepton asymmetry: the maps differ by G_L <-> G_R.
+    Merging the e^- and e^+ targets is exact at zero lepton asymmetry: the maps differ by
+    G_L <-> G_R.
     """
     return 32.0 * gf2 * ((ll + rr) * ((s - me2) ** 2 + (u - me2) ** 2) + 2.0 * lr * (me2 * t))
 
 
 def nu_annihilation_weight(s, t, u, me2, gf2, ll, rr, lr):
-    """nu_alpha nubar_beta -> e^- e^+ (eq. 138), the s/u crossing of `nu_electron_weight`."""
+    """nu_alpha nubar_beta -> e^- e^+, the s/u crossing of `nu_electron_weight`."""
     return 32.0 * gf2 * (ll * (u - me2) ** 2 + rr * (t - me2) ** 2 + lr * (me2 * s))
 
 
@@ -151,7 +152,7 @@ def flavour_map(weight, s, t, u, me2, gf2, weak: WeakCouplings):
 
 
 def _trace_map(Y):
-    """T[Y] = Y + Tr[Y]*1 (eqs. 145/152)."""
+    """T[Y] = Y + Tr[Y]*1."""
     eye = torch.eye(N_FLAVOURS, dtype=Y.dtype, device=Y.device)
     tr = Y.diagonal(dim1=-2, dim2=-1).sum(-1)[..., None, None]
     return Y + tr * eye
@@ -159,7 +160,7 @@ def _trace_map(Y):
 
 @torch.compile
 def kernels_nu_electron(F3, f2, f4, w):
-    """(K_G, K_L) of the merged nu_alpha e^pm elastic (5.1.1 + 5.1.2), eqs. 124/125."""
+    """(K_G, K_L) of the merged nu_alpha e^pm elastic (e^- and e^+ targets)."""
     gain = ((1.0 - f2) * f4)[..., None, None] * w
     loss = (f2 * (1.0 - f4))[..., None, None] * w
     return gain * F3, loss * tilde(F3)
@@ -167,20 +168,20 @@ def kernels_nu_electron(F3, f2, f4, w):
 
 @torch.compile
 def kernels_nu_annihilation(F2, f3, f4, w):
-    """(K_G, K_L) of nu nubar -> e^- e^+ (5.1.3), eqs. 139/140; the leg-2 transpose is F2^T = F2."""
+    """(K_G, K_L) of nu nubar -> e^- e^+; the leg-2 transpose is F2^T = F2."""
     gain = (f3 * f4)[..., None, None] * w
     loss = ((1.0 - f3) * (1.0 - f4))[..., None, None] * w
     return gain * tilde(F2), loss * F2
 
 
 def _self_kernel(F2, F3, F4, pref):
-    # 8 G_F^2 s^2 (F3 T[F2 F4] + F4 T[F2 F3]), eqs. 146/147
+    # 8 G_F^2 s^2 (F3 T[F2 F4] + F4 T[F2 F3])
     a, b = _trace_map(matmul_small(F2, F4)), _trace_map(matmul_small(F2, F3))
     return pref[..., None, None] * (matmul_small(F3, a) + matmul_small(F4, b))
 
 
 def _pair_kernel(F2, F3, F4, pref):
-    # 8 G_F^2 u^2 (T[F2^T F4^T] F3 + T[F3 F4^T] F2^T), eqs. 153/154; the antineutrino legs 2 and 4
+    # 8 G_F^2 u^2 (T[F2^T F4^T] F3 + T[F3 F4^T] F2^T); the antineutrino legs 2 and 4
     # enter transposed, which is the identity on a symmetric F
     a, b = _trace_map(matmul_small(F2, F4)), _trace_map(matmul_small(F3, F4))
     return pref[..., None, None] * (matmul_small(a, F3) + matmul_small(b, F2))
@@ -193,18 +194,18 @@ def _nu_nu_kernels(kernel, F2, F3, F4, pref):
 
 @torch.compile
 def kernels_nu_self(F2, F3, F4, pref):
-    """nu nu -> nu nu (5.1.4), pref = 8 G_F^2 s^2; symmetry factor S = 1/2 lives in multiplicity."""
+    """nu nu -> nu nu, pref = 8 G_F^2 s^2; symmetry factor S = 1/2 lives in multiplicity."""
     return _nu_nu_kernels(_self_kernel, F2, F3, F4, pref)
 
 
 @torch.compile
 def kernels_nu_pair(F2, F3, F4, pref):
-    """nu nubar -> nu nubar (5.1.5), pref = 8 G_F^2 u^2; symmetry factor S = 1."""
+    """nu nubar -> nu nubar, pref = 8 G_F^2 u^2; symmetry factor S = 1."""
     return _nu_nu_kernels(_pair_kernel, F2, F3, F4, pref)
 
 
 def collision_gain_loss(k_g, k_l, F1):
-    """(1/2 {K_G, Ftilde_1}, 1/2 {K_L, F_1}); gain - loss is eqs. 116/117 without 1/(2E1), S^(p)."""
+    """(1/2 {K_G, Ftilde_1}, 1/2 {K_L, F_1}); gain - loss without 1/(2E1), S^(p)."""
     F1t = tilde(F1)
     gain = matmul_small(k_g, F1t) + matmul_small(F1t, k_g)
     loss = matmul_small(k_l, F1) + matmul_small(F1, k_l)

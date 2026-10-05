@@ -12,5 +12,5 @@ scipy
 # deep learning
 torch>=2.0.0
 
-# project-specific
-madspace
+# project-specific: MadSpace from our fork, with the CUDA backend
+madspace @ git+https://github.com/spinjo/MadGraph7.git@improve-streams#subdirectory=madspace --config-settings=cmake.define.ENABLE_CUDA=ON

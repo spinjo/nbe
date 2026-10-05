@@ -1,5 +1,4 @@
-# BEST Fig 2 (massive panel): |C[f](p)| MC benchmark on the pretrained t=0 fit, no march.
-#   venv/bin/python run.py --config-name=best_2to2_collision seed=0
+# BEST Fig. 2 (massive): |C[f](p)| at t=0, no march.
 defaults:
  - best_2to2
  - _self_
@@ -7,13 +6,12 @@ defaults:
 exp_name: best_2to2_collision
 
 evolution:
- t_max: 0.0               # skips the march
+ t_max: 0.0
 
 collision:
  madnis:
-  enabled: false          # the plain leg. The MadNIS leg (paper/collision_runs.sh) still gets a
-                          # trained flow: its pretrain runs before the t_max gate
+  enabled: false
 
 evaluation:
  nsamples_collision: [1000000]
- collision_npz_dir: paper/best_collision  # overwritten by every run
+ collision_npz_dir: paper/best_collision

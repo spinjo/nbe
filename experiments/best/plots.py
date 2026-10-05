@@ -434,7 +434,7 @@ def _plot_collision(plot_path, plot_dict):
             ax_logratio.set_yscale("log")
             ax_logratio.set_xlabel(r"$|p|$")
             # not a pure MC-convergence meter: analytic uses the closed-form f0 while the MC
-            # integrates the learned fit, so this floors at the pretrain fit error (analytic_fit)
+            # integrates the learned fit, so this floors at the pretrain fit error
             ax_logratio.set_ylabel("|MC / analytical - 1|")
         else:
             ax.set_xlabel(r"$|p|$")

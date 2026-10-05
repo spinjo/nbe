@@ -1,4 +1,4 @@
-# Overlay: march the EM temperature T_EM alone on a dense fixed grid, no neutrino.
+# Overlay: T_EM alone, no neutrinos.
 model:
  processes: none
  background:
@@ -6,9 +6,9 @@ model:
   em_only: true
 
 evolution:
- logx_min: -4.6            # x0 = 1e-2
- logx_max: 6.9             # x = 1e3
- dlogx: 0.05               # the 1-D solve is cheap
+ logx_min: -4.6
+ logx_max: 6.9
+ dlogx: 0.05
  step_control: fixed
 
 em_closure:

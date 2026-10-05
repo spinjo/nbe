@@ -1,30 +1,24 @@
-# BEST Fig 4, amortized over a log-uniform coupling prior (MLP head conditioned on the coupling).
-#   venv/bin/python run.py --config-name=best_2to3_rho seed=0
+# BEST Fig. 4, conditioned on the coupling.
 defaults:
  - best_2to3
- - override /training: natgrad_gram   # Np >> Ns
+ - override /training: natgrad_gram
  - _self_
 
 exp_name: best_2to3_rho
 
 model:
- log_coupling_width: 1.0   # lambda in [0.316, 3.16]
+ log_coupling_width: 0.25
 
 evaluation:
  num_couplings: 5
 
 picard:
- min_iters: 1              # >= 1: a conditional march redraws its control points every iterate
+ min_iters: 1
 
 training:
- batchsize: 1000           # iid draws must cover a 2-D (y, condition) function
+ batchsize: 1000
  natgrad:
-  chunk_size: 250          # caps the vmap tape of the (Ns, Np) Jacobian
-
-# dt scaled by 10^-w with the prior width
-evolution:
- dlogx: 2.5
- dlogx_min: 0.5
+  chunk_size: 250
 
 pretrain:
- gate_val_tol: 1e-2        # a condition-averaged MLP fit floors higher than the direct head
+ gate_val_tol: 1e-2

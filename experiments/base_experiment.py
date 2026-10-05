@@ -400,14 +400,15 @@ class BaseExperiment:
 
     @staticmethod
     def _residual_metrics(*residuals, weights=None):
-        """Pooled (0.5 sum w r^2, mean w|r|); `weights`: one mean-1 tensor per residual, or None."""
+        """Pooled (0.5 sum w r^2, mean |r|); `weights`: one mean-1 tensor per residual, or None.
+        The MAE stays unweighted: it is the plain |g - g_target| the paper plots."""
         n = sum(r.numel() for r in residuals)
         ws = [None] * len(residuals) if weights is None else weights
         loss = abs_sum = 0.0
         for r, w in zip(residuals, ws, strict=True):
             wr = r if w is None else w.reshape(r.shape) * r
             loss += 0.5 * float((wr * r).sum())
-            abs_sum += float(wr.abs().sum())
+            abs_sum += float(r.abs().sum())
         return loss, abs_sum / max(n, 1)
 
     def _record_validation(self, val_loss, val_mae):
@@ -496,10 +497,8 @@ class BaseExperiment:
         LOGGER.info(f"{msg} in {plot_path}")
         plotter(self.cfg, plot_path, plot_dict)
 
-    _EXTRA_METRIC_KEYS = ()  # experiment-specific curves beyond the optimizer diagnostics
-
     def _init_metrics(self):
         """Empty per-metric curves in page order; gd records no solver diagnostics."""
         natgrad = self.cfg.training.mode == "natgrad"
         keys = ["step_scale", *NaturalGradientOptimizer.DIAGNOSTIC_KEYS] if natgrad else []
-        return {k: [] for k in [*keys, *self._EXTRA_METRIC_KEYS]}
+        return {k: [] for k in keys}

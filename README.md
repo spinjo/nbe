@@ -3,35 +3,19 @@
 ## Neural Boltzmann Equations
 
 [![pytorch](https://img.shields.io/badge/PyTorch_2.0+-ee4c2c?logo=pytorch&logoColor=white)](https://pytorch.org/get-started/locally/)
+[![hydra](https://img.shields.io/badge/Config-Hydra_1.3-89b8cd)](https://hydra.cc/)
 [![ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 
 [![arXiv](http://img.shields.io/badge/paper-arxiv.2608.23022-B31B1B.svg)](https://arxiv.org/abs/2608.23022)
 
 </div>
 
-This repository contains `beans`, a framework for solving early-universe Boltzmann equations with
-Neural Boltzmann Equations (NBEs). It combines three ingredients:
-- neural distribution functions, which contain the equilibrium solutions and can be conditioned on
-  model parameters, so one training covers a whole parameter scan
-- Monte Carlo collision integrals, optionally importance-sampled with a MadNIS flow
-- natural gradient training, which evolves the network parameters step by step in time
+This repository contains `beans`, a framework for solving early-universe Boltzmann equations with neural distribution functions, Monte Carlo collision integrals, and natural gradient time stepping. We use it for toy problems, the BEST benchmark, and a precision calculation of N_eff in the Standard Model and beyond.
 
-We use it for toy problems (equilibrium fits, the `phi phi <-> phi phi (phi)` collision operator and
-evolution of the BEST benchmark) and for a precision calculation of N_eff in the Standard Model,
-N_eff = 3.04392 +- 2e-6 (solver) +- 2e-5 (experiment). A single conditional training also scans
-N_eff over the parameter plane of a new-physics model.
-
-The repository is organized as follows:
-- `beans/`: the generic framework (particles, collision baths, natural gradient solver, ODE stepper)
-- `experiments/`: the physics problems built on it (`detbal`, `phi4`, `best`, `neff`)
-- `config/`: hydra configs, one per experiment, for example `python run.py -cn neff_precision`
-- `paper/`: the data behind every figure of the paper and the scripts that draw them
-- `tests/`: unit tests, `pytest tests`
-
-[REPRODUCE.md](REPRODUCE.md) explains how to reproduce the results of the paper. It covers
+A complete explanation on how to reproduce the results of the paper is available in [REPRODUCE.md](REPRODUCE.md). This contains useful information on
 - setting up the code and the BEST reference solver
-- the runs behind each figure and table, and whether they fit a laptop or need a cluster GPU
-- the N_eff calculation, with its solver and experimental uncertainty studies
+- the runs behind each figure and table, and their compute cost
+- the N_eff calculation and its uncertainty studies
 
 ## Citation
 

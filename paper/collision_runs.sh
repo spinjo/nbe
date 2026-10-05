@@ -1,24 +1,21 @@
 #!/bin/bash
-# Produces every npz paper/best_collision.py reads, for both processes. Run from the repo root:
+# The runs behind paper/best_collision.py, for 2<->2 and 2<->3: BEST's own rate (needs the BEST repo
+# at $BEST_DIR), then NBE's rate at t = 0 with plain and MadNIS sampling. Run from the repo root:
 #   bash paper/collision_runs.sh
 set -e
 
 export BEST_DIR=${BEST_DIR:-../best}
 
-[ -d "$BEST_DIR" ] || {
-  echo "$BEST_DIR missing: git clone https://github.com/best-hep/best" >&2
-  exit 1
-}
-venv/bin/python paper/best_baseline.py
-venv/bin/python paper/best_baseline.py --process 2to3
+mkdir -p paper/best_collision
+python paper/best_baseline.py
+python paper/best_baseline.py --process 2to3
 
-# a stale differently-budgeted npz would survive the copies below
 rm -f paper/best_collision/beans_collision_*.npz
 
-# a CUDA madnis run exits 134 at teardown after all outputs are written
+# a CUDA MadNIS run can exit 134 at teardown, after all outputs are written
 run_leg() {
   local rc=0
-  venv/bin/python run.py "$@" || rc=$?
+  python run.py "$@" || rc=$?
   [ "$rc" = 0 ] || [ "$rc" = 134 ] || return $rc
 }
 
@@ -43,4 +40,4 @@ for spec in "paper_collision best_2to2_collision beans_collision" \
   rm -rf "runs/$exp"
 done
 
-venv/bin/python paper/best_collision.py
+python paper/best_collision.py

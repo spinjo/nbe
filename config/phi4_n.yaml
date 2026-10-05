@@ -1,5 +1,4 @@
-# N learned-mixture phi4 species marched jointly in logx; particle0 is cloned num_particles times.
-#   venv/bin/python run.py --config-name=phi4_n seed=0
+# N phi4 species.
 defaults:
  - particle@particle0: learned
  - march
@@ -19,9 +18,9 @@ model:
  mass0: 1.0
  mP: 1e4
  temperature: 1.0
- temperature_std_rel: 0.0  # 0 = all species share T
+ temperature_std_rel: 0.0
  dofs: 1
- seed: 0                   # seeds the per-species temperature and coupling draws
+ seed: 0                   # seeds the per-species draws
 
 bath:
  _target_: experiments.phi4.bath.NParticles
@@ -45,13 +44,11 @@ evolution:
 
 particles:
  _target_: torch.nn.ModuleList
- modules: []              # filled by init_physics_pre
+ modules: []               # filled from particle0
 
-# collision.nsamples is TOTAL over a species' 2n-1 = 3 processes=all carriers (250 each);
-# a child with another `processes` must rescale it.
 collision:
  nsamples: 750
 
 evaluation:
  grid_size: 1000
- nsamples: 1500           # likewise total, 500 per carrier
+ nsamples: 1500

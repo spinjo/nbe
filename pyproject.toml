@@ -9,7 +9,7 @@ requires-python = ">=3.11"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["experiments*", "beans"]
+include = ["experiments*", "beans*"]
 exclude = ["tests*"]
 
 [tool.ruff]

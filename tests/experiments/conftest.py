@@ -17,7 +17,7 @@ GF = 1.1664e-11
 MP = 1.221e22
 NULL_ANGLES = {"sin2_th12": 0.0, "sin2_th13": 0.0, "sin2_th23": 0.0}
 
-# the paper's chi^2 minimum: phi at 10 MeV, A' at r = 2.01
+# the chi^2 minimum of Escudero et al. 2603.22391: phi at 10 MeV, A' at r = 2.01
 PHI_AP = [
     {"dofs": 2, "mass": 10.0, "r_scaled": False},
     {"dofs": 3, "mass": 20.1, "r_scaled": False},

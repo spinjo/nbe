@@ -1,30 +1,27 @@
 mode: natgrad                # gd | natgrad
 
-lr: 1.0                      # full Gauss-Newton step at 1.0
+lr: 1.0
 iterations: 1500
-batchsize: 1000              # Ns: MC y-support points sampled each step
-nsamples: 1000               # per-validate() collision-diagnostic budget
+batchsize: 1000              # outer samples Ns
 
 validate_interval: 100
 es_patience: 10
-es_min_delta: 0.0            # min relative val improvement to reset ES patience
+es_min_delta: 0.0            # min relative improvement
 
-# x-march pins and outer draw (read by build_stepper; pins in beans/natgrad/pins.py)
-pin_number: true             # pin the number moment n = sum(g/q) to the target's
-pin_energy: true             # pin the mean energy <E> = e/n to the target's
-pin_iters: 6                 # chord-Newton refreshes per solve
-pin_tol: 1e-8                # relative pin residual for early exit
-pin_cfl: 1.0                 # cap on one pin move's relative Fisher-Rao length
-pin_rcond: 1e-6              # eigenfilter on the k x k pin Gram (not natgrad.solver.rcond)
-stratified: false            # stratified inverse-CDF outer draw (LHS on condition columns) vs iid;
-                             # under g_measure=number only the energy moment is reachable
-g_measure: number            # fitted measure g_p = g_0*E^p: eta (p=0) | number (1) | energy (2)
+pin_number: true
+pin_energy: true
+pin_iters: 6                 # Newton iterations
+pin_tol: 1e-8                # relative residual
+pin_cfl: 1.0                 # max relative Fisher-Rao length per pin move
+pin_rcond: 1e-6
+stratified: false            # stratified outer draw instead of iid
+g_measure: number            # eta | number | energy
 
 scheduler: null              # null | CosineAnnealingLR
 
 natgrad:
- chunk_size: null            # caps the Jacobian vmap tape; raise if Ns is large
- solver:                     # MLP head (Np >> Ns): use training=natgrad_gram
-  name: naive                # gram | naive | assembled
-  rcond: 1e-12               # drop eigenvalues below rcond*max
+ chunk_size: null            # Jacobian vmap chunk
+ solver:
+  name: naive                # naive | gram | assembled
+  rcond: 1e-12
   diag_shift: 1e-8           # relative Tikhonov damping

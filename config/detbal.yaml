@@ -1,12 +1,11 @@
-# Detailed-balance check; no march, so march.yaml is not composed.
-#   venv/bin/python run.py --config-name=detbal seed=0
+# Detailed-balance check.
 defaults:
  - particle@particle0: learned
  - default
  - _self_
 
 exp_type: detbal
-exp_name: detbal_debug
+exp_name: detbal
 
 particles:
  _target_: torch.nn.ModuleList

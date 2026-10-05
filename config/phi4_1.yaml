@@ -1,5 +1,4 @@
-# One learned-mixture phi4 boson marched in logx; massless-gate baseline.
-#   venv/bin/python run.py --config-name=phi4_1 seed=0
+# Single phi4 boson.
 defaults:
  - particle@particle0: learned
  - march
@@ -24,7 +23,7 @@ bath:
  mP: ${model.mP}
  mass0: ${model.mass0}
  include_NLO: false
- nlo_mc_samples: 32       # MC draws per point for the 1-loop k-integral
+ nlo_mc_samples: 32       # MC samples of the 1-loop integral
 
 training:
  batchsize: 300
@@ -32,7 +31,6 @@ training:
  es_patience: 8
  es_min_delta: 3e-2
 
-# logx = log(m/T); the elastic bath conserves n, so n(x)/n(x0) meters solver error.
 evolution:
  logx_min: -2.0
  logx_max: 0.0
@@ -44,5 +42,5 @@ particles:
   - ${particle0}
 
 evaluation:
- grid_size: 1000          # y-grid for pretrain validation and plots
- nsamples: 500            # collision budget for the per-x |C/H| diagnostic
+ grid_size: 1000
+ nsamples: 500

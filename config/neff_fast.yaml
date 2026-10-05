@@ -1,6 +1,4 @@
-# N_eff at ~1e-5 with oscillations: neff_atao on a looser stepping. Read >= 3 seeds by the median:
-# the cheap batch fails by a one-sided tail.
-#   venv/bin/python run.py --config-name=neff_fast
+# N_eff with mixing, ~1e-5.
 defaults:
  - neff_atao
  - _self_
@@ -8,8 +6,8 @@ defaults:
 exp_name: neff_fast
 
 evolution:
- dlogx_max: 0.025          # the head cap leaks into N_eff and buys no wall
- dlogx_min: 0.005          # must scale with rtol or the dip floor-locks
+ dlogx_max: 0.025
+ dlogx_min: 0.005
  error_norm:
   rtol: 6.25e-6
   atol: 1.0e-8

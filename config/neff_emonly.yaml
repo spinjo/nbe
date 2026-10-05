@@ -1,6 +1,4 @@
-# The EM sector alone: march T_EM through e+e- annihilation, no neutrino; validates the
-# energy-balance solve against the entropy reference.
-#   venv/bin/python run.py --config-name=neff_emonly
+# N_eff EM sector alone.
 defaults:
  - neff
  - emonly

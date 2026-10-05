@@ -57,5 +57,5 @@ def page(axes_w, gutter):
 def save(fig, path, margins):
     """Fixed margins, never bbox_inches='tight': pages set together must share an axes rectangle."""
     fig.subplots_adjust(**margins)
-    fig.savefig(path, format="pdf")
+    fig.savefig(path, format="pdf", metadata={"CreationDate": None})
     plt.close(fig)

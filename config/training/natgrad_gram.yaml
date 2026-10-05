@@ -1,4 +1,3 @@
-# Gram solver: eigh of K = J J^T (Ns x Ns), for Np >> Ns (MLP heads).
 defaults:
  - natgrad
  - _self_
@@ -6,4 +5,4 @@ defaults:
 natgrad:
  solver:
   name: gram
-  diag_shift: 1e-5    # smaller under-conserves, larger over-damps
+  diag_shift: 1e-5

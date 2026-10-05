@@ -1,8 +1,7 @@
-mode: gd                     # pretrain / detbal only; the x-march needs natgrad
+mode: gd
 
 iterations: 10000
 batchsize: 10000
-nsamples: 10000
 
 optimizer: AdamW
 lr: 3e-4

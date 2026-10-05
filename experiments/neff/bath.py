@@ -1,6 +1,6 @@
 """Collision operator for the Neff system: a learned neutrino plus trained EM-sector equilibrium
 particles (electron + photon sharing one temperature dof), coupled by weak processes. The EM sector
-marches as one more species, driven by the eq. 243 energy-balance source, not a collision draw."""
+marches as one more species, driven by the energy-balance source, not a collision draw."""
 
 import torch
 
@@ -13,7 +13,7 @@ from experiments.neff.coupling import EnergyFluxCoupling
 
 
 class NeffBathBase(EnergyFluxCoupling, Bath):
-    """Shared Neff machinery: the weak-coupling constants, the EM energy-balance source (eq. 243)
+    """Shared Neff machinery: the weak-coupling constants, the EM energy-balance source
     and the neutrino -> EM energy-flux cache. Subclasses build the collision operator itself."""
 
     def __init__(
@@ -51,7 +51,7 @@ class NeffBathBase(EnergyFluxCoupling, Bath):
         return super().get_collision_step_term(y1, nsamples, ip=ip, accumulate=accumulate)
 
     def _em_step_term(self, y1):
-        # eq. 243 (rho_e - 3 P_e) - Q, Q = sum_j drho_nu_j/dlogx, per row: a mean is a Jensen error
+        # (rho_e - 3 P_e) - Q, Q = sum_j drho_nu_j/dlogx, per row: a mean is a Jensen error
         e = self.electron
         src = (e.get_energy_density() - 3.0 * e.get_pressure_density()).detach().reshape(-1)
         Q = sum(self._nu_flux.values(), torch.zeros_like(src))
@@ -101,7 +101,7 @@ class NuElectronTerm(am.NeffCollisionTerm):
 
 
 class NeutrinoElectronScattering(NuElectronTerm):
-    """nu_alpha e^-/e^+ -> nu_alpha e^-/e^+ (B.9); legs p1=nu_in, p2=e_in, p3=nu_out, p4=e_out."""
+    """nu_alpha e^-/e^+ -> nu_alpha e^-/e^+; legs p1=nu_in, p2=e_in, p3=nu_out, p4=e_out."""
 
     def get_amplitude(self, p):
         p1, p2, p3, _ = p.unbind(dim=-2)
@@ -113,7 +113,7 @@ class NeutrinoElectronScattering(NuElectronTerm):
 
 
 class NeutrinoElectronAnnihilation(NuElectronTerm):
-    """nu nubar <-> e^+ e^- (B.8), the s/u crossing of the scattering form; legs p1,p2=nu,
+    """nu nubar <-> e^+ e^-, the s/u crossing of the scattering form; legs p1,p2=nu,
     p3,p4=e."""
 
     def get_amplitude(self, p):

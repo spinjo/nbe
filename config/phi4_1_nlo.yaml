@@ -1,5 +1,4 @@
-# NLO phi4_1: self-consistent thermal mass m^2 = m_vac^2 + coupling*eta plus the 1-loop amplitude.
-#   venv/bin/python run.py --config-name=phi4_1_nlo seed=0
+# phi4_1 at NLO: thermal mass and 1-loop amplitude.
 defaults:
  - phi4_1
  - _self_
@@ -12,7 +11,6 @@ bath:
 training:
  batchsize: 1000
 
-# T is fixed, so equilibrium at m_eff is x-independent: a "nothing happens" gate.
 evolution:
  integrator: implicit_euler
  step_control: fixed
@@ -23,8 +21,8 @@ collision:
  nsamples: 500
 
 pretrain:
- gate_tol: 0.02            # the thermal-partner reference has a ~0.4% systematic in n/n_eq
+ gate_tol: 0.02
 
 particle0:
  generator_kwargs:
-  rate_floor: 0.2          # forbids far-tail components that blow up the number density
+  rate_floor: 0.2

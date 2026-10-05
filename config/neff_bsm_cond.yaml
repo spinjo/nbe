@@ -1,32 +1,27 @@
-# Scenario iia amortized over the (m_phi, r) plane (the paper plane): neff_bsm plus conditioning.
-# m_phi(c0) = m_phi * 10**(log_mass_width*c0), m_A' = r(c1)*m_phi, drawn continuously.
-# Precision keys come from neff_bsm; do not set them here. The gram solver the MLP heads need is
-# part of the measured amortization gap against neff_bsm's naive one.
-#   venv/bin/python run.py --config-name=neff_bsm_cond seed=0
+# neff_bsm conditioned on (m_phi, r).
 defaults:
  - neff_bsm
- - override /training: natgrad_gram   # MLP heads: Np >> Ns, so naive's (Np, Np) matrix is out
+ - override /training: natgrad_gram
  - _self_
 
 exp_name: neff_bsm_cond
 
 model:
  bsm:
-  m_phi: 4.472135955        # sqrt(20) MeV: the geometric centre of the prior, not a point
-  log_mass_width: 0.650515  # log10(sqrt(20)) -> m_phi in [1, 20] MeV
+  m_phi: 4.472135955
+  log_mass_width: 0.650515  # m_phi in [1, 20] MeV
   r_bounds: [2.01, 2.7]
 
-# neutrino heads stay on the particle/abstract.yaml net; raise particle0/1/2 together, never one
-electron_particle:          # T_EM(condition) head; bigger only costs, the (Ns, Np) Jacobian grows
+electron_particle:
  net:
   hidden_channels: 32
   hidden_layers: 2
 
 training:
  natgrad:
-  chunk_size: 250          # caps the vmap tape of the (Ns, Np) Jacobian
+  chunk_size: 250
 
 evaluation:
- num_masses: 39            # read-out grid, odd so it contains the reference mass; no march cost
+ num_masses: 39
  num_r: 25
  gate_points: 5

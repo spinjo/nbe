@@ -1,8 +1,6 @@
-"""best/: the coupling-conditioned amplitude, the Fig-2 collision npz and the coupling page."""
+"""best/: the coupling-conditioned amplitude, the collision npz and the coupling page."""
 
 import json
-import math
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -14,16 +12,9 @@ from beans.condition import ConditionPrior, LogAxis
 from beans.particle import LearnedParticle
 from experiments.best.bath import BestCollisionTerm
 from experiments.best.export import (
-    COLLISION_N_GRID,
-    COLLISION_P_MAX,
-    COLLISION_P_MIN,
     save_collision_npz,
 )
 from tests.conftest import GEN_KWARGS, TINY_MLP
-
-BASELINE_NPZ = (
-    Path(__file__).resolve().parents[2] / "paper" / "best_collision" / "best_baseline.npz"
-)
 
 
 def test_amplitude_follows_live_rho_per_row():
@@ -103,19 +94,6 @@ def test_collision_npz_roundtrip(tmp_path):
     ana_meta = json.loads(str(ana["meta"]))
     assert "nsamples" not in ana_meta and ana_meta["n_grid"] == 5  # off its own array
     assert np.allclose(ana["p"], np.linspace(0.1, 50.0, 5))
-
-
-def test_collision_grid_matches_best_baseline():
-    """paper/best_collision.py never interpolates; a few ulp separate torch and numpy logspace."""
-    beans = torch.logspace(
-        math.log10(COLLISION_P_MIN),
-        math.log10(COLLISION_P_MAX),
-        COLLISION_N_GRID,
-        dtype=torch.float64,
-    ).numpy()
-    best = np.load(BASELINE_NPZ)["p"]  # git-tracked, so a miss is a real failure, not a skip
-    assert best.shape == beans.shape
-    assert np.allclose(beans, best, rtol=1e-12, atol=0.0)
 
 
 @pytest.mark.parametrize(

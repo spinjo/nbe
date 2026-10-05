@@ -1,6 +1,4 @@
-# N_eff at ~2e-6 with oscillations: neff_atao at the converged stepping. The reference config the
-# headline number and the effects table are quoted from.
-#   venv/bin/python run.py --config-name=neff_precision
+# N_eff with mixing, ~2e-6.
 defaults:
  - neff_atao
  - _self_
@@ -8,11 +6,11 @@ defaults:
 exp_name: neff_precision
 
 evolution:
- dlogx_max: 0.025          # the head cap: the largest single stepping effect
- dlogx_min: 0.0025         # must fall with rtol or the dip floor-locks
+ dlogx_max: 0.025
+ dlogx_min: 0.0025
  error_norm:
   rtol: 1.0e-6
-  atol: 1.0e-8             # g = y^2 f is O(1e-2), so 1e-6 would own the band
+  atol: 1.0e-8
 
 training:
- batchsize: 4000           # outer MC
+ batchsize: 4000

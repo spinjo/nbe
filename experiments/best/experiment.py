@@ -312,11 +312,10 @@ class BestThermalizationExperiment(MarchingExperiment):
         multiplicity = self.bath.process_list_by_particle[0][0].multiplicity
         mass_phys = float(particle.get_mass().mean())
 
-        def analytic_on(grid, f_fn=f0, p1_chunk=2):
+        def analytic_on(grid):
             net = analytic_collision_2to2(
                 grid,
                 particle,
-                self.condition0,
                 mass=mass_phys,
                 coupling=float(self.cfg.model.coupling),
                 multiplicity=multiplicity,
@@ -324,17 +323,14 @@ class BestThermalizationExperiment(MarchingExperiment):
                 p_max=ANALYTIC_P_MAX,
                 n_F=ANALYTIC_N_F,
                 n_sub=ANALYTIC_N_SUB,
-                p1_chunk=p1_chunk,
-                f_fn=f_fn,
+                p1_chunk=2,
+                f_fn=f0,
             )
             return {"y": grid.detach().cpu(), "net": net.detach().cpu()}
 
         out["analytic"] = analytic_on(y)  # on-grid: the reference the ratio panels divide by
         y_dense = self._log_grid(COLLISION_P_MIN, COLLISION_P_MAX, ANALYTIC_N_PLOT)
         out["analytic_dense"] = analytic_on(y_dense)
-        # the learned f: its offset from `analytic` is the pretrain fit error in C. f_fn=None
-        # re-prepares the particle, so it runs after the MC loop; the mixture needs finer p1 chunks
-        out["analytic_fit"] = analytic_on(y, f_fn=None, p1_chunk=1)
         return out, drawn_nsamples
 
     @torch.no_grad()

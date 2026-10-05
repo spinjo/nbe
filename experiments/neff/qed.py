@@ -1,6 +1,6 @@
 """Finite-temperature QED corrections to the EM equation of state, O(e^2) through O(e^5).
 
-O(e^2)/O(e^3) follow solving_boltzmann_ml-81.pdf section 10 (eqs. 235-282) at mu_e = 0 and dofs = 4;
+O(e^2)/O(e^3) are the standard results (cf. Bennett 1911.04504) at mu_e = 0 and dofs = 4;
 O(e^4)/O(e^5) follow Escudero-Jackson-Laine-Sandner 2511.04747 App. D 6, eqs. (D.41)-(D.44).
 """
 
@@ -55,7 +55,7 @@ def thermal_mass2(T, mass, nodes_1d):
 
 
 def qed_moments(w, nodes_1d, nodes_2d):
-    """The five dimensionless electron moments at w = mass/T, with D_(n) = (-T d/dE)^n f_e the ml-81
+    """The five dimensionless electron moments at w = mass/T, with D_(n) = (-T d/dE)^n f_e the
     derivative hierarchy and L_e the 2D log-kernel integral: tau = 2 eta_e/T^2,
     d1 = Delta_(1)[n_e]/T^3, d2 = Delta_(2)[rho_e]/T^4, L0 = L_e/T^2, L1 = Delta_(1)[L_e]/T^3.
 
@@ -95,20 +95,20 @@ def qed_correction(T, mass, order: int, nodes_1d, nodes_2d):
     w = mass / T
     tau, d1, d2, L0, L1 = qed_moments(w, nodes_1d, nodes_2d)
     # w d/dw on the moment hierarchy: tau -> 2 tau - d1, d1 -> 3 d1 - d2, L0 -> 2 L0 - L1
-    p2 = -(E_SQ / 12) * tau - (E_SQ / 8) * tau**2  # eqs. 265/270, without the log kernel
+    p2 = -(E_SQ / 12) * tau - (E_SQ / 8) * tau**2  # without the log kernel
     dp2 = (-(E_SQ / 12) - (E_SQ / 4) * tau) * (2 * tau - d1)
-    # eq. 272; Bennett 1911.04504 eq. 4.7 reads e^2 w^2/16 pi^4, its kernel absorbing the spin dofs
+    # Bennett 1911.04504 eq. 4.7 reads e^2 w^2/16 pi^4, its kernel absorbing the spin dofs
     log_pref = E_SQ / (4 * math.pi**4) * w**2
     P = p2 + log_pref * L0
     dP = dp2 + log_pref * (4 * L0 - L1)
-    if order >= 3:  # eqs. 278/279, the plasmon T m_D^3/12 pi with m_D^2 = e^2 Delta_(1)[n_e]/T
+    if order >= 3:  # the plasmon T m_D^3/12 pi with m_D^2 = e^2 Delta_(1)[n_e]/T
         root = d1.clamp(min=torch.finfo(d1.dtype).tiny).sqrt()  # sqrt'(0) is inf
         p3 = (E_SQ**1.5 / (12 * math.pi)) * d1 * root
         dp3 = (E_SQ**1.5 / (8 * math.pi)) * root * (3 * d1 - d2)
         P, dP = P + p3, dP + dp3
     if order >= 4:
         # EJLS (D.43)/(D.44) at mu_bar = m_e, K(w) = tau/2, J(w) = d1/2; c_4, c_5 stay massless at
-        # all T as in EJLS, their mass dependence (fn. 5) priced as a theory line in NEFF_BUDGET.md
+        # all T as in EJLS, their mass dependence (fn. 5) priced as a theory line
         log_w = w.clamp(min=torch.finfo(w.dtype).tiny).log()
         log4 = -E_SQ / (6 * math.pi**2)  # -e^2 ln(w) p~^(2)_/ln / (6 pi^2) + c_4 e^4 pi^2/45
         p_hi = log4 * log_w * p2 + (math.pi**2 / 45) * C4 * E_SQ**2
