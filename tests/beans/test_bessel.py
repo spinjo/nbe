@@ -1,9 +1,9 @@
-"""The scaled Bessel functions z*K_1(z) and z^2*K_2(z) and their custom autograd."""
+"""The scaled Bessel functions z*K_1(z), z^2*K_2(z), their e^z twins, and their custom autograd."""
 
 import scipy.special
 import torch
 
-from beans.bessel import bessel_z2k2, bessel_zk1
+from beans.bessel import bessel_z2k2, bessel_z2k2e, bessel_zk1, bessel_zk1e
 
 
 def test_known_values():
@@ -40,3 +40,16 @@ def test_gradients():
     z = torch.tensor([0.5, 1.0, 2.0], dtype=torch.float64)
     torch.autograd.gradcheck(bessel_zk1, z.clone().requires_grad_(True))
     torch.autograd.gradcheck(bessel_z2k2, z.clone().requires_grad_(True))
+
+
+def test_exponentially_scaled_twins():
+    """e^z times the plain ones, finite where K underflows, gradcheck to second order."""
+    z = torch.tensor([0.5, 2.0, 20.0, 300.0])
+    torch.testing.assert_close(bessel_zk1e(z), z.exp() * bessel_zk1(z), rtol=1e-12, atol=0)
+    torch.testing.assert_close(bessel_z2k2e(z), z.exp() * bessel_z2k2(z), rtol=1e-12, atol=0)
+    z_far = torch.tensor([800.0, 1e4])
+    assert (bessel_zk1e(z_far) > 0).all() and (bessel_z2k2e(z_far) > 0).all()
+    zg = torch.tensor([0.3, 2.0, 40.0], dtype=torch.float64, requires_grad=True)
+    for fn in (bessel_zk1e, bessel_z2k2e):
+        torch.autograd.gradcheck(fn, zg)
+        torch.autograd.gradgradcheck(fn, zg)

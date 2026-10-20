@@ -7,13 +7,14 @@ import torch.func
 import torch.nn.functional as F
 from torch.nn import Module, Parameter
 
-from beans.bessel import bessel_z2k2, bessel_zk1
+from beans.bessel import bessel_z2k2e, bessel_zk1e
 from beans.generator import GammaMixture, RelativeKineticEnergyGenerator, pad_like
 from beans.quadrature import get_nodes_weights, resolve_use_hermgauss
 from beans.stratified import StratifiedLaw
 
 # g_p(y) = y^2*E(y)^(p-1)*f(y) = g_0(y)*E(y)^p; g_power is p.
 G_MEASURE_POWERS = {"eta": 0, "number": 1, "energy": 2}
+ZETA3 = 1.2020569031595942
 
 
 def tilt_weight(y2: torch.Tensor, E: torch.Tensor, p: int) -> torch.Tensor:
@@ -40,7 +41,7 @@ class ParticleState:
 
     gen_params: torch.Tensor  # (B, GammaMixture.num_params)
     mass_T: torch.Tensor  # (B, 1) effective mass / temperature
-    eta_bare: torch.Tensor  # (B,) eta_equi*exp(corr); full eta = eta_bare*norm
+    eta_bare: torch.Tensor  # (B,) eta_ref*exp(corr); full eta = eta_bare*norm
     norm: torch.Tensor | None  # (B,) fermion Pauli normalization; None for bosons
     # resolved per prepare(); re-resolving per call costs a device sync
     use_hermgauss: bool | torch.Tensor
@@ -96,6 +97,7 @@ class AbstractParticle(Module):
         dofs: int = 1,
         mass0: float = 1.0,
         g_measure: str = "number",
+        track_error: bool = True,
     ):
         super().__init__()
         self._mass = mass
@@ -108,6 +110,8 @@ class AbstractParticle(Module):
 
         # false where the fit target is itself a moment: pinning it to (n, <E>) would be circular
         self.supports_pins = False
+        self.track_error = track_error  # false: left out of the step's embedded error
+        self.prefit_number = False  # the stepper sets n onto its number balance each step
 
         finfo = torch.finfo(torch.get_default_dtype())
         self.eps = finfo.eps
@@ -248,11 +252,20 @@ class LearnedParticle(AbstractParticle):
         condition_dim: int = 0,
         pauli_oversample: float = 2,
         generator_kwargs=None,
+        eta_freezeout: bool = False,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
         self.equilibrium_partner = EquilibriumParticle(**self._species_kwargs())
         self.pauli_oversample = pauli_oversample
+
+        # freeze-out: eta_ref = eta_eq*n_0/n_eq (n_0 massless) is comoving, so a fixed theta keeps n
+        # instead of following n_eq; while the species is coupled the stepper prefits n per step
+        self.eta_freezeout = eta_freezeout
+        statistics = 1.0 if self.is_boson else 0.75
+        self._massless_number = self.dofs * ZETA3 / math.pi**2 * self.temperature**3 * statistics
+        # a head shift moves every row alike, so a conditional head keeps only the reference
+        self.prefit_number = eta_freezeout and condition_dim == 0
 
         inner_generator = GammaMixture(**(generator_kwargs or {}))
         self.generator = RelativeKineticEnergyGenerator(inner_generator, self.temperature)
@@ -281,21 +294,36 @@ class LearnedParticle(AbstractParticle):
         inner = self.generator.mixture
         return inner.log_norm(params) - math.log(inner.n_dist)
 
-    @staticmethod
-    def _eta_bare(eta_equi: torch.Tensor, eta_log_corr: torch.Tensor):
-        # a fermion's corr is nonzero at equilibrium: the bare MB reproducing FD has its own eta
-        return eta_equi * eta_log_corr.clamp(min=-20, max=20).exp()
+    def _eta_reference(self):
+        # a natgrad constant, so a frozen (params, consts) snapshot replays its own reference
+        partner = self.equilibrium_partner
+        if not self.eta_freezeout:
+            return partner.eta_density
+        return partner.eta_density * self._massless_number / partner.number_density
+
+    @torch.no_grad()
+    def shift_log_abundance(self, delta: float):
+        """n -> n*e^delta at fixed shape, by a uniform logit shift."""
+        head = self.net.generator_params if self.condition_dim == 0 else self.net.output_layer.bias
+        head.copy_(self.generator.mixture.shift_log_norm(head, delta))
+
+    def _eta_bare(self, eta_ref: torch.Tensor, eta_log_corr: torch.Tensor):
+        # a fermion's corr is nonzero at equilibrium: the bare MB reproducing FD has its own eta;
+        # under eta_freezeout corr carries the whole departure from n_0, so it is uncapped
+        if not self.eta_freezeout:
+            eta_log_corr = eta_log_corr.clamp(min=-20, max=20)
+        return eta_ref * eta_log_corr.exp()
 
     def forward(
         self,
         condition: torch.Tensor,
         y: torch.Tensor,
         mass_T: torch.Tensor,
-        eta_equi: torch.Tensor,
+        eta_ref: torch.Tensor,
     ):
-        """Per-sample g_p for vmap: scalar y/mass_T/eta_equi; net must not reduce over dim 0."""
+        """Per-sample g_p for vmap: scalar y/mass_T/eta_ref; net must not reduce over dim 0."""
         gen_params = self.net(condition.unsqueeze(0)).squeeze(0)
-        eta_bare = self._eta_bare(eta_equi, self._eta_log_corr(gen_params))
+        eta_bare = self._eta_bare(eta_ref, self._eta_log_corr(gen_params))
         f = self._physical_f(self._f_bare(y, (gen_params, mass_T, eta_bare)))
         # per-sample E via the vmap-safe _energy, never get_energy, which reads whole-batch state
         return self._tilt_y2(y, lambda: self._energy(y, mass_T)) * f
@@ -324,8 +352,8 @@ class LearnedParticle(AbstractParticle):
         n = condition.shape[0]
         self._assert_prepared_at(n)
         mass_T = (self.mass / self.temperature).expand(n).detach()
-        eta_equi = self.equilibrium_partner.eta_density.expand(n).detach()
-        return mass_T, eta_equi
+        eta_ref = self._eta_reference().expand(n).detach()
+        return mass_T, eta_ref
 
     @torch.no_grad()
     def reinit_generator_params(self, sub_seed: int | None = None):
@@ -356,9 +384,7 @@ class LearnedParticle(AbstractParticle):
         mass_T = self.mass.unsqueeze(-1) / self.temperature  # (B, 1)
 
         gen_params = self.net(condition)
-        eta_bare = self._eta_bare(
-            self.equilibrium_partner.eta_density, self._eta_log_corr(gen_params)
-        )
+        eta_bare = self._eta_bare(self._eta_reference(), self._eta_log_corr(gen_params))
 
         uh = resolve_use_hermgauss(self.generator.mixture.quadrature, mass_T=mass_T.reshape(-1))
         norm = None
@@ -504,9 +530,10 @@ def boson_moments(temperature, chemical_potential, mass, dofs, k):
     """Ideal boson (eta, n, rho, P) as a k-series; it converges only for mu < mass."""
     T, mu, m = temperature.unsqueeze(-1), chemical_potential.unsqueeze(-1), mass.unsqueeze(-1)
     arg = k * (m / T)
-    common = dofs * torch.exp(k * (mu / T)) / (2 * math.pi**2)
-    zk1 = bessel_zk1(arg)
-    z2k2 = bessel_z2k2(arg)
+    # e^(k mu/T) K(z) = e^(k (mu-m)/T) e^z K(z): finite where K underflows
+    common = dofs * torch.exp(k * ((mu - m) / T)) / (2 * math.pi**2)
+    zk1 = bessel_zk1e(arg)
+    z2k2 = bessel_z2k2e(arg)
     eta = (T**2 * common / (2 * k**2) * zk1).sum(-1)
     number = (T**3 * common / k**3 * z2k2).sum(-1)
     pressure = (T**4 * common / k**4 * z2k2).sum(-1)

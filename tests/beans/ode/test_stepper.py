@@ -5,6 +5,7 @@ import math
 import pytest
 import torch
 
+from beans.condition import ConditionPrior, LinearAxis
 from beans.ode import IntegratorScheme, ODEStepper
 
 from .conftest import BathDouble, ConstBath, ConstParticle, LinearBath, Step, iterate, make_stepper
@@ -92,15 +93,19 @@ def test_cfl_guard_rejects_implausible_moment_jump(cfl_guard):
         assert not res["converged"] and res["reason"] == "cfl"
 
 
-def test_embedded_error_combines_species_by_max_not_pooled():
-    """The local-error norm takes the max over species, so a small block is not diluted."""
-    stepper = make_stepper([ConstParticle(0.5), ConstParticle(0.5)], ConstBath(const=[0.0, 0.0]))
+@pytest.mark.parametrize(("track_error", "err"), [(True, 10.0), (False, 1.0)])
+def test_embedded_error_combines_species_by_max_not_pooled(track_error, err):
+    """The local-error norm takes the max over species, so a small block is not diluted; an
+    untracked species drops out."""
+    small = ConstParticle(0.5)
+    small.track_error = track_error
+    stepper = make_stepper([ConstParticle(0.5), small], ConstBath(const=[0.0, 0.0]))
     en = stepper.error_norm
     en.atol, en.rtol, en.c_mc = 0.0, 0.0, 1.0  # scale = std, so err = rms(e/std)
     gs = [torch.ones(400), torch.ones(1)]  # zero residual: only the embedded error is under test
     errs = [torch.ones(400), 10.0 * torch.ones(1)]
     itr = iterate(g_targets=gs, g_minuses=gs, errs=errs, err_stds=gs, weights=gs, gs=gs)
-    assert stepper._residual_metrics(itr)[3] == pytest.approx(10.0, rel=1e-9)
+    assert stepper._residual_metrics(itr)[3] == pytest.approx(err, rel=1e-9)
 
 
 def test_reduced_chi2_worst_species_and_noisefree_residual():
@@ -289,3 +294,39 @@ def test_self_start_chain_reaches_full_history(name):
         dlogx_prevs=[0.1, 0.1],
     )
     assert r3["converged"] and math.isfinite(r3["err"])
+
+
+def test_step_metrics_are_invariant_under_the_species_scale():
+    """A species 2^-40 smaller steps with the same iters, fres and err: no absolute floor binds."""
+
+    def second_step(scale):
+        torch.manual_seed(0)
+        toy = ConstParticle(scale)
+        stepper = make_stepper(toy, LinearBath(toy, lam=0.5, std=1e-9 * scale))
+        _prepared([toy])
+        r1 = stepper.run_step(0.0, 0.1)
+        r2 = stepper.run_step(0.1, 0.2, old_solutions=[r1["solution_carry"]], dlogx_prevs=[0.1])
+        return r2["iters"], r2["fres"], r2["err"]
+
+    assert second_step(2.0**-40) == pytest.approx(second_step(1.0), rel=1e-9)
+
+
+def test_conditional_rows_carry_equal_fisher_mass():
+    """Rows 1e8 apart in abundance carry equal Fisher mass <g,g>_W; 1/(q g) alone weights by n."""
+    eta = torch.tensor([1.0, 1e-4, 1e-8])
+    toy = ConstParticle(1.0)
+    toy.get_eta_density = lambda: eta
+    toy.fit_quantity = lambda condition, y: 0.3 * eta  # g follows each row's abundance
+    stepper = make_stepper(
+        toy,
+        ConstBath(const=0.0),
+        condition0=torch.zeros(1, 1),
+        condition_prior=ConditionPrior(a=LinearAxis(-1.0, 1.0)),
+        picard={"min_iters": 1},
+    )
+    row_unit = stepper._row_unit(toy)
+    unit = stepper._g_unit(0.3 * eta, row_unit)
+    w, g, _ = stepper._gn_inputs(toy, torch.zeros(3, 1), torch.ones(3), unit, row_unit)
+    assert float(unit) == pytest.approx(0.3)
+    mass = w * g * g
+    torch.testing.assert_close(mass, mass[:1].expand(3), rtol=1e-12, atol=0)

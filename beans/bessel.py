@@ -63,8 +63,59 @@ class BesselZ2K2(_BesselFunction):
         return -z * bessel_zk1(z)
 
 
+# e^z K(z): finite where K underflows
+class BesselK0e(_BesselFunction):
+    @staticmethod
+    def forward(z):
+        return torch.special.scaled_modified_bessel_k0(z)
+
+    @staticmethod
+    def deriv(z):
+        return bessel_k0e(z) - bessel_k1e(z)
+
+
+class BesselK1e(_BesselFunction):
+    @staticmethod
+    def forward(z):
+        return torch.special.scaled_modified_bessel_k1(z)
+
+    @staticmethod
+    def deriv(z):
+        return bessel_k1e(z) * (1 - 1 / z) - bessel_k0e(z)
+
+
+class BesselZK1e(_BesselFunction):
+    @staticmethod
+    def forward(z):
+        return z * torch.special.scaled_modified_bessel_k1(z)
+
+    @staticmethod
+    def deriv(z):
+        return z * (bessel_k1e(z) - bessel_k0e(z))
+
+
+class BesselZ2K2e(_BesselFunction):
+    @staticmethod
+    def forward(z):
+        k0 = torch.special.scaled_modified_bessel_k0(z)
+        k1 = torch.special.scaled_modified_bessel_k1(z)
+        return z * z * k0 + 2 * z * k1
+
+    @staticmethod
+    def deriv(z):
+        return z * z * (bessel_k0e(z) - bessel_k1e(z)) + 2 * z * bessel_k1e(z)
+
+
 def bessel_k0(z):
     return BesselK0.apply(z)
+
+
+def bessel_k0e(z):
+    return BesselK0e.apply(z)
+
+
+def bessel_k1e(z):
+    return BesselK1e.apply(z)
 
 
 def bessel_k1(z):
@@ -81,3 +132,11 @@ def bessel_zk1(z):
 
 def bessel_z2k2(z):
     return BesselZ2K2.apply(_floor(z))
+
+
+def bessel_zk1e(z):
+    return BesselZK1e.apply(_floor(z))
+
+
+def bessel_z2k2e(z):
+    return BesselZ2K2e.apply(_floor(z))

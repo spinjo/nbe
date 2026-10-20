@@ -11,6 +11,7 @@ import torch.func
 from ..condition import ConditionPrior
 from ..natgrad.pins import fisher_weight
 from ..stratified import sample_stratified
+from .schemes import log_balance_shift
 
 # one species' frozen previous solution: theta-dependent params, theta-independent consts
 FrozenSolution = namedtuple("FrozenSolution", ["params", "consts"])
@@ -84,6 +85,8 @@ class _Iterate:
     weights: list  # Fisher-Rao GN weights 1/(q*g)
     qs: list  # density the batch was drawn from
     gs: list  # fit_quantity at this theta and this draw
+    units: list  # the g unit of each species' absolute floors (_g_unit)
+    row_units: list  # (Ns,) row abundance over its max on a conditional march, else 1
 
 
 class ODEStepper:
@@ -112,11 +115,13 @@ class ODEStepper:
         ip=None,
     ):
         self.particles = list(particles)
+        self.eta_shifts = [0.0] * len(self.particles)  # the last prefit, ln(n/n_live)
         # ip maps each stepper particle to its bath particle index; None -> the lists coincide
         self.ips = list(range(len(self.particles))) if ip is None else list(ip)
         assert len(self.ips) == len(self.particles), "one bath index per stepper particle"
 
         self.bath = bath
+        self._prefit = self._prefit_network()
         self.optimizer = optimizer
         self.scheme = scheme
         self.picard = picard or PicardConfig()
@@ -178,11 +183,28 @@ class ODEStepper:
         return particle.sample_outer(n_per_row)[0]
 
     @torch.no_grad()
-    def _gn_inputs(self, particle, condition, y):
-        # one forward pass, so the pre-GN IS-moment checkpoint costs no extra fit_quantity call
-        q = particle.outer_log_prob(y).reshape(-1).exp().detach()
+    def _gn_inputs(self, particle, condition, y, unit, row_unit):
+        # one forward pass, so the pre-GN IS-moment checkpoint costs no extra fit_quantity call;
+        # q carries n_row/n_max, as 1/(q g) alone weights conditional rows by n
+        q = particle.outer_log_prob(y).reshape(-1).exp().detach() * row_unit
         g = particle.fit_quantity(condition, y).reshape(-1).detach()
-        return fisher_weight(q, g, self.eps), g, q
+        return fisher_weight(q, g, self._fisher_floor(unit, row_unit)), g, q
+
+    def _fisher_floor(self, unit, row_unit):
+        # on q*g, which carries row_unit twice
+        return self.eps * unit * row_unit * row_unit
+
+    def _row_unit(self, particle):
+        """(Ns,) eta per row over its max on a conditional march, else 1."""
+        if not self.condition_prior.dim:
+            return 1.0
+        eta = particle.get_eta_density().reshape(-1).detach().abs()
+        return eta / eta.max()
+
+    @staticmethod
+    def _g_unit(g_minus, row_unit):
+        # absolute floors in max|g_minus| at the most abundant row: a tiny abundance stays visible
+        return (g_minus.abs() / row_unit).max()
 
     @torch.no_grad()
     def _residual_metrics(self, itr):
@@ -190,9 +212,12 @@ class ODEStepper:
         g_targets, err_stds, gs, errs = itr.g_targets, itr.err_stds, itr.gs, itr.errs
         n = len(self.particles)
         en = self.error_norm
+        units = itr.units
         noisefree = [
             v <= self.eps
-            for v in torch.stack([s.reshape(-1).abs().max() for s in err_stds]).tolist()
+            for v in torch.stack(
+                [s.reshape(-1).abs().max() / u for s, u in zip(err_stds, units, strict=True)]
+            ).tolist()
         ]
         rows = gs[0].numel()
         chi, sv, fr, scales = [], [], [], []
@@ -200,25 +225,33 @@ class ODEStepper:
             r = gs[j].reshape(-1) - g_targets[j].reshape(-1)
             std = err_stds[j].reshape(-1)
             # err_std is the damped noise; the plain std lets the chi2 gate accept at iteration 0
-            scales.append(en.atol + en.rtol * itr.g_minuses[j].reshape(-1).abs() + en.c_mc * std)
+            atol = en.atol * units[j] * itr.row_units[j]
+            scales.append(atol + en.rtol * itr.g_minuses[j].reshape(-1).abs() + en.c_mc * std)
             sv.append((r * r * itr.weights[j].reshape(-1)).sum())
             fr.append(((r / scales[j]) ** 2).sum())
             if noisefree[j]:
-                sc = en.noisefree_atol + en.noisefree_rtol * g_targets[j].reshape(-1).abs()
-                chi.append(((r / sc.clamp(min=self.eps)) ** 2).mean())
+                sc = (
+                    en.noisefree_atol * units[j]
+                    + en.noisefree_rtol * g_targets[j].reshape(-1).abs()
+                )
+                chi.append(((r / sc.clamp(min=self.eps * units[j])) ** 2).mean())
             else:  # err_std floored relative to its own max
-                floor = self.weight_rel_floor * std.max().clamp(min=self.eps)
+                floor = self.weight_rel_floor * std.max().clamp(min=self.eps * units[j])
                 z = r / std.clamp(min=floor)
                 chi.append((z * z).median())
         err_terms = None
         if all(e is not None for e in errs):
-            err_terms = [((errs[j].reshape(-1) / scales[j]) ** 2).mean() for j in range(n)]
+            err_terms = [
+                ((errs[j].reshape(-1) / scales[j]) ** 2).mean()
+                for j in range(n)
+                if self.particles[j].track_error
+            ]
         # host arithmetic from here: a device divide differs in the last ulp and drives the exit
         got = torch.stack(chi + sv + fr + (err_terms or [])).tolist()
         chi_by = [v if noisefree[j] else v / self._CHI2_1_MEDIAN for j, v in enumerate(got[:n])]
         fres_by = [v / rows for v in got[2 * n : 3 * n]]
         sval_by = [v / rows for v in got[n : 2 * n]]
-        err = None if err_terms is None else math.sqrt(self._worst(got[3 * n :]))
+        err = None if not err_terms else math.sqrt(self._worst(got[3 * n :]))
         return self._worst(chi_by), max(sval_by), self._worst(fres_by), err
 
     @staticmethod
@@ -263,7 +296,10 @@ class ODEStepper:
 
     def _pin_batch(self, condition, itr):
         """Per-species (condition, y, target, weights, PinChannel, line-search Fisher closure)."""
-        channels = self.pins.build(itr.ys, itr.g_targets, itr.weights, itr.qs, itr.gs)
+        floors = [self._fisher_floor(u, r) for u, r in zip(itr.units, itr.row_units, strict=True)]
+        channels = self.pins.build(
+            itr.ys, itr.g_targets, itr.weights, itr.qs, itr.gs, itr.units, floors
+        )
         return [
             (
                 condition,
@@ -271,21 +307,21 @@ class ODEStepper:
                 itr.g_targets[j].detach(),
                 itr.weights[j],
                 channels[j],
-                partial(fisher_weight, itr.qs[j], eps=self.eps),
+                partial(fisher_weight, itr.qs[j], eps=floors[j]),
             )
             for j in range(len(self.particles))
         ]
 
     @torch.no_grad()
     def _cfl_step(self, condition, itr):
-        # sqrt(<dg,dg>_W / <g,g>_W) in the solver's own metric, max over species
+        # sqrt(<dg,dg>_W / <g,g>_W) in the solver's own metric, max over species; prefit exempt
         worst = 0.0
         for j, p in enumerate(self.particles):
             g_new = p.fit_quantity(condition, itr.ys[j]).reshape(-1)
-            dg = g_new - itr.g_minuses[j].reshape(-1)
+            dg = g_new - itr.g_minuses[j].reshape(-1) * math.exp(self.eta_shifts[j])
             w = itr.weights[j].reshape(-1)
             den = float((w * g_new * g_new).sum())
-            if den > self.eps:
+            if den > self.eps * float(itr.units[j]):
                 worst = max(worst, math.sqrt(float((w * dg * dg).sum()) / den))
         return worst
 
@@ -307,10 +343,68 @@ class ODEStepper:
         consts_minus = [tuple(c.reshape(-1)[0].detach() for c in cs) for cs in consts_all]
         return params_minus, consts_minus
 
+    def _prefit_network(self):
+        """{j: [(e_in, e_out)]}: per prefit species, each number-changing process's prefit legs."""
+        changing = {
+            j: procs
+            for j, (p, ip) in enumerate(zip(self.particles, self.ips, strict=True))
+            if p.prefit_number and (procs := self.bath.number_changing_processes(ip))
+        }
+        columns = [self.ips[j] for j in changing]
+
+        def legs(idxs):
+            return tuple(idxs.count(ip) for ip in columns)
+
+        return {
+            j: [(legs(proc.idxs_in), legs(proc.idxs_out)) for proc in procs]
+            for j, procs in changing.items()
+        }
+
+    def _replay(self, j, condition, y, frozen, history):
+        """g_minus at y and the scheme's history kwargs, replayed from the frozen snapshots."""
+        p = self.particles[j]
+        old, dlogx_prev, old2, dlogx_prev2 = history
+        g_minus = self._g_minus(p, condition, y, frozen[0][j], frozen[1][j])
+        g_prev, g_prev2 = [
+            None if rung is None else self._g_minus(p, condition, y, *rung[j])
+            for rung in (old, old2)
+        ]
+        return g_minus, {
+            "g_prev": g_prev,
+            "dlogx_prev": dlogx_prev,
+            "g_prev2": g_prev2,
+            "dlogx_prev2": dlogx_prev2,
+        }
+
+    @torch.no_grad()
+    def _prefit_number(self, condition, dlogx, frozen, history):
+        """Shift each prefit species onto its number balance. The Picard loop closes only
+        c*kappa_nc/(1 + c*kappa) of the number gap per iterate, ~0 under fast elastic scattering."""
+        for p in self.all_particles:
+            p.prepare(condition)
+        numbers = []  # per species: n_hist, n_live, then gain and loss per process
+        for j in self._prefit:
+            p = self.particles[j]
+            y = self.draw_outer(p, 1).reshape(-1)
+            g_minus, past = self._replay(j, condition, y, frozen, history)
+            coef, hist = self.scheme.history(g_minus, dlogx, **past)
+            rates = self.bath.number_changing_rates(y, self.nsamples, self.ips[j])
+            live = p.fit_quantity(condition, y).reshape(-1)
+            gs = torch.cat([torch.stack([hist.reshape(-1), live]), coef * p.g_weight(y) * rates])
+            q = p.outer_log_prob(y).reshape(-1).exp()
+            numbers.append((p.to_number_units(y, gs) / q).mean(dim=-1))
+        values = iter(torch.cat(numbers).tolist())
+        n_hist, n_live, terms = [], [], []
+        for processes in self._prefit.values():
+            n_hist.append(next(values))
+            n_live.append(next(values))
+            terms.append([(next(values), next(values), *legs) for legs in processes])
+        for j, u in zip(self._prefit, log_balance_shift(n_hist, n_live, terms), strict=True):
+            self.particles[j].shift_log_abundance(u)
+            self.eta_shifts[j] = u
+
     def _assemble(self, condition, dlogx, frozen, history, it):
         """One Picard iterate; a conditional march redraws its rows, the frozen solution replays."""
-        params_minus, consts_minus = frozen
-        old, dlogx_prev, old2, dlogx_prev2 = history
         # no axes: keep the attempt's tensor, the flux coupling keys its hoist on tensor identity
         if self.condition_prior.dim:
             condition = self.sample_condition(self.batchsize)
@@ -325,26 +419,13 @@ class ODEStepper:
             live = self.bath.get_collision_step_term(
                 y, self.nsamples, ip=self.ips[j], accumulate=self.accumulate_nsamples
             )
-            g_minus = self._g_minus(p, condition, y, params_minus[j], consts_minus[j])
             # history at the resampled y, replayed from the frozen snapshots: no interpolation
-            g_prev, g_prev2 = [
-                None if rung is None else self._g_minus(p, condition, y, *rung[j])
-                for rung in (old, old2)
-            ]
+            g_minus, past = self._replay(j, condition, y, frozen, history)
             # kappa + the fit the live collision saw let the scheme reach the contractive point
             g_live = None
             if live.kappa is not None:
                 g_live = p.fit_quantity(condition, y).reshape(-1).detach()
-            target = self.scheme.build(
-                g_minus,
-                live,
-                dlogx,
-                g_prev=g_prev,
-                dlogx_prev=dlogx_prev,
-                g_prev2=g_prev2,
-                dlogx_prev2=dlogx_prev2,
-                g_live=g_live,
-            )
+            target = self.scheme.build(g_minus, live, dlogx, g_live=g_live, **past)
             ys.append(y)
             g_targets.append(target.g_target)
             errs.append(target.err)
@@ -352,10 +433,26 @@ class ODEStepper:
             g_minuses.append(g_minus)
             live_steps.append(live)
 
-        inputs = [self._gn_inputs(p, condition, y) for p, y in zip(self.particles, ys, strict=True)]
+        row_units = [self._row_unit(p) for p in self.particles]
+        units = [self._g_unit(g, r) for g, r in zip(g_minuses, row_units, strict=True)]
+        inputs = [
+            self._gn_inputs(p, condition, y, u, r)
+            for p, y, u, r in zip(self.particles, ys, units, row_units, strict=True)
+        ]
         weights, gs, qs = (list(col) for col in zip(*inputs, strict=True))
         return _Iterate(
-            condition, ys, g_targets, g_minuses, errs, err_stds, live_steps, weights, qs, gs
+            condition,
+            ys,
+            g_targets,
+            g_minuses,
+            errs,
+            err_stds,
+            live_steps,
+            weights,
+            qs,
+            gs,
+            units,
+            row_units,
         )
 
     def run_step(self, logx_minus, logx_new, old_solutions=None, dlogx_prevs=None):
@@ -378,6 +475,8 @@ class ODEStepper:
             observer.on_step_begin(self)
         for p in self.all_particles:
             p.set_logx(logx_new)
+        if self._prefit:
+            self._prefit_number(condition, dlogx, frozen, history)
         sval_hist = []
         self.pins.begin_step()
         # a capped iterate is an ordinary one that ran out of budget, not a failed solve

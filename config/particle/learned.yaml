@@ -6,6 +6,7 @@ _target_: beans.particle.LearnedParticle
 
 condition_dim: 0        # 0 = direct parameters, > 0 = MLP head
 pauli_oversample: 2
+eta_freezeout: false    # comoving eta_ref: a fixed fit keeps n; direct heads prefit n per step
 
 generator_kwargs:
  n_dist: 50

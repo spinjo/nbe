@@ -16,7 +16,9 @@ Step = namedtuple("Step", ["step_term", "std", "kappa"], defaults=[None])
 
 
 def iterate(**fields):
-    """An _Iterate carrying only the fields the method under test reads."""
+    """An _Iterate carrying only the fields the method under test reads, at unit floors."""
+    n = len(next(iter(fields.values())))
+    fields = {"units": [1.0] * n, "row_units": [1.0] * n, **fields}
     return _Iterate(*(fields.get(name) for name in _Iterate.__dataclass_fields__))
 
 
@@ -24,6 +26,8 @@ class ConstParticle(nn.Module):
     """g_hat(condition, y) = theta, restating the plain-attribute surface the stepper reads."""
 
     supports_pins = False
+    track_error = True
+    prefit_number = False
 
     def __init__(self, g0: float):
         super().__init__()

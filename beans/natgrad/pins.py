@@ -168,10 +168,12 @@ class Pins:
         return None if rows is None else PinChannel(rows, (w * g * g).sum(), rcond=self.rcond)
 
     @torch.no_grad()
-    def build(self, ys, g_targets, weights_list, qs_list, gs_list):
+    def build(self, ys, g_targets, weights_list, qs_list, gs_list, units, fisher_floors):
         """Per-species PinChannels, with the pre-GN (n, e) checkpoint `solve`'s fractions use. The
-        target moments gate each species' leverage; they and the checkpoint share one fetch."""
+        target moments gate each species' leverage; they and the checkpoint share one fetch. units
+        scales each species' eps floors; fisher_floors floors q*g in the relinearized weight."""
         pinned = [j for j, p in enumerate(self.particles) if p.supports_pins]
+        self._fisher_floors = fisher_floors
         moments = []  # per pinned species: the target's (n, e), then the pre-GN fit's (n, e)
         for j in pinned:
             p, y, q = self.particles[j], ys[j].reshape(-1), qs_list[j]
@@ -184,8 +186,9 @@ class Pins:
             if j in pinned:
                 k = 4 * pinned.index(j)
                 n_tot, e_tot, pre_n, pre_E = fetched[k : k + 4]
-                if n_tot > self.eps:  # else no moment to pin, and the rows would divide by ~0
-                    tg = PinTargets(moments[k], moments[k + 1], abs(e_tot) > self.eps)
+                floor = self.eps * float(units[j])
+                if n_tot > floor:  # else no moment to pin, and the rows would divide by ~0
+                    tg = PinTargets(moments[k], moments[k + 1], abs(e_tot) > floor)
                     pre_gn = (pre_n, pre_E)
             y, q, w, g = ys[j].reshape(-1), qs_list[j], weights_list[j], gs_list[j]
             self._targets.append(tg)
@@ -197,7 +200,7 @@ class Pins:
     def _relinearize(self, j, p, condition_s, y, q, tg):
         """Re-bind on a fresh Jacobian and Fisher weight at the live theta (q is fixed here)."""
         g = p.fit_quantity(condition_s, y).reshape(-1).detach()
-        w = fisher_weight(q, g, self.eps)
+        w = fisher_weight(q, g, self._fisher_floors[j])
         ch = self._channel(p, y, q, w, g, tg)
         return ch.bind(self.optimizer.relinearize(j, condition_s, y, w))
 

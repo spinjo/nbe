@@ -25,7 +25,7 @@ def eta_particle(Ns=NS, is_boson=True):
 def run_pin_solve(s, condition_s, y, target):
     """The production sequence minus the shape step: build the batch, bind it, run the pin solve."""
     p = s.particles[0]
-    w, g, q = s._gn_inputs(p, condition_s, y)
+    w, g, q = s._gn_inputs(p, condition_s, y, 1.0, 1.0)
     itr = iterate(ys=[y], g_targets=[target], weights=[w], qs=[q], gs=[g.reshape(-1)])
     s.optimizer.step_batch(s._pin_batch(condition_s, itr), apply=False)
     s.pins.solve(condition_s, [y], [q])

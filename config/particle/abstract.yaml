@@ -3,6 +3,7 @@ mass: 0.0
 mass0: 1.0
 dofs: 1
 temperature: 1.0
+track_error: true      # false: left out of the step's embedded error
 
 net:
  _target_: beans.mlp.MLP

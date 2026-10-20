@@ -221,6 +221,8 @@ class StepRecorder:
     def on_step_end(self, stepper, condition, itr, cfl, result):
         tel, eps = self.tel, stepper.eps
         _record(tel, stepper.pins.stats())
+        if any(p.prefit_number for p in stepper.particles):
+            tel.rec_species("eta_shift", stepper.eta_shifts)
         for meter in self.meters:
             _record(tel, meter(stepper))
         # a conditional march redraws the prior rows, so the mean delta would read the draw

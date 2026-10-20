@@ -10,7 +10,7 @@ evolution:
  max_holds: 5             # consecutive rollbacks before the march stops
  cfl_guard: 0.5           # max Fisher-Rao step length; null = off
  error_norm:              # on the predictor error of g = y^2 f
-  atol: 1e-6
+  atol: 1e-6              # in units of each species' max|g_minus| (per row on a conditional march)
   rtol: 1e-3
   c_mc: 2.0               # MC-noise weight in the error scale
   noisefree_atol: 1e-12   # for noise-free species

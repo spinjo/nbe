@@ -116,7 +116,8 @@ class Bath:
     def _reduce_mc_stats(self, mean, m2, n):
         """Per-outer-sample mean and standard error of a (mean, M2, count) summary."""
         var = m2 / (n - 1)
-        return mean, (var.clamp(min=self.tiny) / n).sqrt().clamp(min=self.eps)
+        # relative, or a tiny species' residuals would read as noise
+        return mean, (var.clamp(min=self.tiny) / n).sqrt().clamp(min=self.eps * mean.abs())
 
     def process_keys(self):
         """Identity key per process, class-qualified as repr is only the leg idxs."""
@@ -130,12 +131,12 @@ class Bath:
         history its multistep carry; a conditional march redraws `condition` every iterate."""
 
     @torch.no_grad()  # detached data; also keeps madspace off the autograd tape
-    def _draw_species(self, ip, y1, counts, accumulate, keys, for_training):
-        """Inner-MC draw of the integrand keys over 2*E1*H, for every process of species ip at its
-        own count. Returns the totals and one entry per process, each as ([mean], [std]) per key;
-        the process draws are independent, so their means add and so do their variances. Only a
-        for_training draw hands its flow a training stash."""
-        procs = self.process_list_by_particle[ip]
+    def _draw_species(self, ip, y1, counts, accumulate, keys, for_training, procs=None):
+        """Inner-MC draw of the integrand keys over 2*E1*H, for every process of species ip (or
+        procs) at its own count. Returns the totals and one entry per process, each as ([mean],
+        [std]) per key; the process draws are independent, so their means add and so do their
+        variances. Only a for_training draw hands its flow a training stash."""
+        procs = self.process_list_by_particle[ip] if procs is None else procs
         self.madnis.build(y1.device)
         E1 = self.particles[ip].get_energy(y1)
         H = self.get_hubble().reshape(-1, 1)
@@ -192,6 +193,23 @@ class Bath:
             std=weight * std,
             kappa=kappa_over_h.clamp(min=0.0),
         )
+
+    def number_changing_processes(self, ip):
+        """Species ip's processes with ip unequally often in and out."""
+        procs = self.process_list_by_particle[ip]
+        return [p for p in procs if p.idxs_in.count(ip) != p.idxs_out.count(ip)]
+
+    def number_changing_rates(self, y1, nsamples, ip):
+        """(2P, Ns) gain and loss of each number_changing_processes(ip), at its count in the even
+        split of nsamples over all of ip's processes."""
+        changing = self.number_changing_processes(ip)
+        counts = self._allocation_counts(ip, nsamples, uniform=True)
+        procs = self.process_list_by_particle[ip]
+        counts = [n for p, n in zip(procs, counts, strict=True) if p in changing]
+        _, per_process = self._draw_species(
+            ip, y1.reshape(-1, 1), counts, 1, ("gain", "loss"), for_training=False, procs=changing
+        )
+        return torch.stack([m for means, _ in per_process for m in means])
 
     @torch.no_grad()
     def get_collision_breakdown(self, y1, nsamples, ip=0, accumulate=1):

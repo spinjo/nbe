@@ -253,3 +253,37 @@ def test_boson_moments_underflow_cleanly_at_large_mass():
     assert torch.isfinite(T.grad)
     rho_far, P_far = _boson_rho_P(torch.tensor(1.0), torch.tensor(1e4), 2.0, k)
     assert float(rho_far) == 0.0 and float(P_far) == 0.0
+
+
+@pytest.mark.parametrize("mu_over_T", [5.0, 20.0])
+def test_boson_moments_at_large_chemical_potential(mu_over_T):
+    """n and rho match quadrature of the Bose-Einstein integrals where e^(k mu/T) overflows."""
+    scipy_integrate = pytest.importorskip("scipy.integrate")
+    T, m = 1.0, 24.0
+    mu = mu_over_T * T
+    k = torch.arange(1, 101).double()
+    eta, n, rho, P = boson_moments(*(torch.tensor(v) for v in (T, mu, m)), 1.0, k)
+
+    def integral(power):
+        def f(p):
+            E = math.hypot(p, m)
+            return p**2 * E**power / math.expm1((E - mu) / T)
+
+        return scipy_integrate.quad(f, 0.0, 60.0, epsabs=0, epsrel=1e-12)[0] / (2 * math.pi**2)
+
+    assert float(n) == pytest.approx(integral(0), rel=1e-9)
+    assert float(rho) == pytest.approx(integral(1), rel=1e-9)
+
+
+@pytest.mark.parametrize("make", [direct_particle, mlp_particle])
+def test_comoving_reference_carries_any_abundance(make):
+    """corr is uncapped below, so a uniform logit shift scales n exactly through any freeze-out."""
+    particle = make(mass=5.0, eta_freezeout=True)
+    cond = torch.zeros(1, particle.condition_dim)
+    particle.prepare(cond)
+    n0 = particle.get_number_density()
+    particle.shift_log_abundance(-43.0)
+    particle.prepare(cond)
+    torch.testing.assert_close(
+        particle.get_number_density(), n0 * math.exp(-43.0), rtol=1e-10, atol=0
+    )
