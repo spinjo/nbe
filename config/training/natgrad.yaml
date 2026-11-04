@@ -14,7 +14,6 @@ pin_iters: 6                 # Newton iterations
 pin_tol: 1e-8                # relative residual
 pin_cfl: 1.0                 # max relative Fisher-Rao length per pin move
 pin_rcond: 1e-6
-stratified: false            # stratified outer draw instead of iid
 g_measure: number            # eta | number | energy
 
 scheduler: null              # null | CosineAnnealingLR

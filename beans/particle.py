@@ -10,7 +10,6 @@ from torch.nn import Module, Parameter
 from beans.bessel import bessel_z2k2e, bessel_zk1e
 from beans.generator import GammaMixture, RelativeKineticEnergyGenerator, pad_like
 from beans.quadrature import get_nodes_weights, resolve_use_hermgauss
-from beans.stratified import StratifiedLaw
 
 # g_p(y) = y^2*E(y)^(p-1)*f(y) = g_0(y)*E(y)^p; g_power is p.
 G_MEASURE_POWERS = {"eta": 0, "number": 1, "energy": 2}
@@ -21,18 +20,6 @@ def tilt_weight(y2: torch.Tensor, E: torch.Tensor, p: int) -> torch.Tensor:
     if p == 1:
         return y2
     return y2 / E if p == 0 else y2 * E
-
-
-def _normalize_logits(logits: torch.Tensor) -> torch.Tensor:
-    # the stored k-categorical logits are normalized: StratifiedLaw reads them as log-probabilities
-    return logits - logits.logsumexp(dim=-1, keepdim=True)
-
-
-def _rows_identical(t: torch.Tensor) -> bool:
-    # stride(0)==0 proves it from metadata with no GPU sync; only a materialized tensor syncs
-    if t.shape[0] == 1 or t.stride(0) == 0:
-        return True
-    return bool(torch.equal(t, t[:1].expand_as(t)))
 
 
 @dataclass(frozen=True)
@@ -220,10 +207,6 @@ class AbstractParticle(Module):
         raise NotImplementedError(
             f"{type(self).__name__} has no tilted outer sampler for g_measure={self.g_measure!r}"
         )
-
-    def stratified_law(self) -> StratifiedLaw | None:
-        # q(z) = M(z)*w(z)/Z in kin/T space, in the particle's own tilted measure; None -> iid
-        return None
 
     def _assert_prepared_at(self, n: int):
         assert self.mass is not None and self.mass.shape[0] in (1, n), (
@@ -477,37 +460,6 @@ class LearnedParticle(AbstractParticle):
         samples = self._mixture_draw(nsamples, self.g_power)
         return samples, self.outer_log_prob(samples)
 
-    def stratified_law(self) -> StratifiedLaw | None:
-        # fermion weight = Pauli acceptance; direct-params rows with uniform inputs collapse to one
-        s = self._state
-        if s is None:
-            return None
-        mass_T = s.mass_T.reshape(-1)
-        n_rows = mass_T.shape[0]
-        gen_params, eta_bare = s.gen_params, s.eta_bare
-        if self.condition_dim == 0 and all(_rows_identical(t) for t in (mass_T, eta_bare)):
-            gen_params, mass_T, eta_bare = gen_params[:1], mass_T[:1], eta_bare[:1]
-        temperature = mass_T.new_full(mass_T.shape, float(self.temperature))
-        log_weights, conc, rate = self._law_mixture(gen_params, mass_T, self.g_power)
-
-        weight_fn = None
-        if not self.is_boson:
-
-            def weight_fn(z):
-                y = self.generator._y_from_kin_T(z, pad_like(mass_T, z))
-                f_bare = self._f_bare(y, (gen_params, mass_T, pad_like(eta_bare, y)))
-                return 1.0 / (1.0 + f_bare)
-
-        return StratifiedLaw(
-            log_weights,
-            conc,
-            rate,
-            temperature,
-            mass_T,
-            weight_fn=weight_fn,
-            n_rows=n_rows,
-        )
-
     def _state_inputs(self, y: torch.Tensor):
         # prepared (gen_params, mass_T, eta_bare) shaped to broadcast with y
         s = self._state
@@ -600,7 +552,7 @@ class EquilibriumParticle(AbstractParticle):
         self.number_density = None
         self.energy_density = None
         self.pressure_density = None
-        # normalized k-categorical logits keyed by tilt power; no tilted entry at p == 0
+        # the envelope's k-categorical logits keyed by tilt power; no tilted entry at p == 0
         self.mix_logits = {}
         self._temperature_per_condition = None  # used iff learn_temperature
         self._chem_pot_per_condition = None  # used iff learn_chemical_potential
@@ -680,12 +632,12 @@ class EquilibriumParticle(AbstractParticle):
             # the pre-acceptance k-categorical, built so the accepted k-marginal is propto eta_k
             sqrt_piarg2, sigma = self._envelope_split(arg)
             log_weights = self.k * mu_T - arg - 2 * self.k.log() + torch.log1p(sqrt_piarg2)
-            self.mix_logits = {0: _normalize_logits(log_weights)}
+            self.mix_logits = {0: log_weights}
             # norm_env = E[E^p]_env makes the accepted k-marginal propto g_p; only g_power is built
             if self.g_power:
                 _, comp_w = self._energy_tilt_terms(mass, temperature / self.k, sigma, self.g_power)
                 norm_env = comp_w.sum(-1).clamp(min=self.tiny).log()
-                self.mix_logits[self.g_power] = _normalize_logits(log_weights + norm_env)
+                self.mix_logits[self.g_power] = log_weights + norm_env
 
     def forward(self, condition: torch.Tensor, y: torch.Tensor, mass: torch.Tensor):
         """Per-sample g_p for vmap; shares _occupation (the truncated k-series) with get_f."""
@@ -759,72 +711,45 @@ class EquilibriumParticle(AbstractParticle):
     def get_pressure_density(self):
         return self.pressure_density
 
-    def _law(self, power: int, collapse: bool) -> StratifiedLaw:
-        """E^power-tilted equilibrium law in z = kin/T; collapse folds identical rows into one."""
-        mass = self.mass.unsqueeze(-1)
-        temperature = self.get_temperature().unsqueeze(-1)
-        mass_T = mass / temperature
-        mu_T = self.get_chemical_potential().unsqueeze(-1) / temperature
-        n_rows = mass.shape[0]
-        n_tables = n_rows
-        # condition_dim == 0 alone is not enough: a borrowed net or mass_shift still varies by row
-        if (
-            collapse
-            and self.condition_dim == 0
-            and all(_rows_identical(t.reshape(-1)) for t in (mass_T, temperature, mu_T))
-        ):
-            mass, temperature, mass_T, mu_T = mass[:1], temperature[:1], mass_T[:1], mu_T[:1]
-            n_tables = 1
-
+    def _envelope_mixture(self, mass, temperature, mass_T, power: int):
+        """(logits, conc, rate) of the E^power-tilted Gamma-mixture envelope in z = kin/T, one row
+        per control point: the k-categorical times each k's Gamma(2)/Gamma(3/2) tilt terms."""
+        n = mass.shape[0]
         if self.is_boson:
-            k_vec = self.k.expand(n_tables, -1)  # (n_tables, n_dist)
+            k_vec = self.k.expand(n, -1)  # (n, n_dist)
             log_pi = self.mix_logits[power]
-            if n_tables == 1:
-                log_pi = log_pi[:1]
         else:
-            k_vec = mass.new_ones(n_tables, 1)
+            k_vec = mass.new_ones(n, 1)
             log_pi = torch.zeros_like(k_vec)  # trivial (single, k==1) marginal
 
         _, sigma = self._envelope_split(k_vec * mass_T)
         concs_list, comp_w = self._energy_tilt_terms(mass, temperature / k_vec, sigma, power)
-        # comp_w is (n_tables, n_k, 2*(power+1))
+        # comp_w is (n, n_k, 2*(power+1))
         norm_k = comp_w.sum(-1, keepdim=True).clamp(min=self.tiny)
         log_p = (comp_w / norm_k).clamp(min=self.tiny).log()
         concs = mass.new_tensor(concs_list)
         n_k, n_c = k_vec.shape[-1], concs.shape[0]
-        log_weights = (log_pi.unsqueeze(-1) + log_p).reshape(n_tables, -1)
-        conc = concs.view(1, 1, n_c).expand(n_tables, n_k, n_c).reshape(n_tables, -1)
-        rate = k_vec.unsqueeze(-1).expand(n_tables, n_k, n_c).reshape(n_tables, -1)
-
-        a_row, mu_T_row = mass_T.reshape(-1), mu_T.reshape(-1)
-        # get_mass floors m at sqrt(tiny), so an exact zero never comes back as 0.0
-        massless = bool((mass.reshape(-1).abs() <= math.sqrt(self.tiny) * (1 + 1e-6)).all())
-
-        weight_fn = None
-        if not (self.is_boson and massless):
-
-            def weight_fn(z):
-                a = pad_like(a_row, z)
-                A = (z + 2 * a).sqrt() / (z.sqrt() + (2 * a).sqrt())
-                if self.is_boson:
-                    return A
-                return A * self._pauli_block(z, a, pad_like(mu_T_row, z))
-
-        return StratifiedLaw(
-            log_weights,
-            conc,
-            rate,
-            temperature.reshape(-1),
-            a_row,
-            weight_fn=weight_fn,
-            n_rows=n_rows,
-        )
+        logits = (log_pi.unsqueeze(-1) + log_p).reshape(n, -1)
+        conc = concs.view(1, 1, n_c).expand(n, n_k, n_c).reshape(n, -1)
+        rate = k_vec.unsqueeze(-1).expand(n, n_k, n_c).reshape(n, -1)
+        return logits, conc, rate
 
     def _envelope_draw(self, nsamples: int, power: int):
-        """Rejection draw from _law(power), mapped z -> y."""
-        law = self._law(power, collapse=False)
-        mix = D.Categorical(logits=law.log_weights, validate_args=False)
-        temperature, mass_T = law.temperature.unsqueeze(-1), law.mass_T.unsqueeze(-1)
+        """Rejection draw from the E^power-tilted equilibrium law: the Gamma-mixture envelope in z,
+        accepted by the massive A-factor (times the Pauli block for fermions), mapped z -> y."""
+        mass = self.mass.unsqueeze(-1)
+        temperature = self.get_temperature().unsqueeze(-1)
+        mass_T = mass / temperature
+        mu_T = self.get_chemical_potential().unsqueeze(-1) / temperature
+        logits, conc, rate = self._envelope_mixture(mass, temperature, mass_T, power)
+        mix = D.Categorical(logits=logits, validate_args=False)
+        # get_mass floors m at sqrt(tiny), so an exact zero never comes back as 0.0: A == 1 there
+        massless = bool((mass.reshape(-1).abs() <= math.sqrt(self.tiny) * (1 + 1e-6)).all())
+        accept_all = self.is_boson and massless
+
+        def accept_prob(z):
+            A = (z + 2 * mass_T).sqrt() / (z.sqrt() + (2 * mass_T).sqrt())
+            return A if self.is_boson else A * self._pauli_block(z, mass_T, mu_T)
 
         n_try = self._ENVELOPE_OVERSAMPLE * nsamples
         if not self.is_boson:  # MB acceptance collapses ~exp(-(mu-m)/T) when degenerate
@@ -833,13 +758,13 @@ class EquilibriumParticle(AbstractParticle):
 
         def propose():
             idx = mix.sample((n_try,)).transpose(0, 1)  # (batch, n_try)
-            conc, rate = law.conc.gather(1, idx), law.rate.gather(1, idx).to(law.conc.dtype)
+            conc_i, rate_i = conc.gather(1, idx), rate.gather(1, idx).to(conc.dtype)
             # the gamma draw underflows to 0 in the tail; z > 0 keeps the acceptance ratio finite
-            z = (torch._standard_gamma(conc) / rate).clamp(min=self.eps)
+            z = (torch._standard_gamma(conc_i) / rate_i).clamp(min=self.eps)
             accept = (
                 torch.ones_like(z, dtype=torch.bool)
-                if law.weight_fn is None
-                else torch.rand_like(z) < law.weight_fn(z)
+                if accept_all
+                else torch.rand_like(z) < accept_prob(z)
             )
             return temperature * (z * (z + 2 * mass_T)).sqrt(), accept
 
@@ -852,9 +777,6 @@ class EquilibriumParticle(AbstractParticle):
     def sample_outer(self, nsamples: int):
         samples = self._envelope_draw(nsamples, self.g_power)
         return samples, self.outer_log_prob(samples)
-
-    def stratified_law(self) -> StratifiedLaw | None:
-        return None if self.condition is None else self._law(self.g_power, collapse=True)
 
     def get_log_prob(self, y: torch.Tensor):
         y = y.clamp(min=self.eps)

@@ -42,15 +42,9 @@ class ConditionPrior:
         """(1, dim) reference control point: the centre of every axis."""
         return torch.zeros(1, self.dim, device=device, dtype=dtype)
 
-    def sample(self, n, *, device=None, dtype=None, stratified=False):
-        """(n, dim) U(-1, 1), a column at a time so a new axis leaves earlier draws intact.
-        stratified: each column a jittered permutation of the n strata (Latin hypercube)."""
-        cols = []
-        for _ in range(self.dim):
-            u = torch.rand(n, 1, device=device, dtype=dtype)
-            if stratified:
-                u = (torch.randperm(n, device=device).unsqueeze(-1) + u) / n
-            cols.append(2.0 * u - 1.0)
+    def sample(self, n, *, device=None, dtype=None):
+        """(n, dim) U(-1, 1), a column at a time so a new axis leaves earlier draws intact."""
+        cols = [2.0 * torch.rand(n, 1, device=device, dtype=dtype) - 1.0 for _ in range(self.dim)]
         return torch.cat(cols, dim=-1) if cols else torch.zeros(n, 0, device=device, dtype=dtype)
 
     def value(self, name, condition):

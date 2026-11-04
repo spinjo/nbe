@@ -282,7 +282,6 @@ class MarchingExperiment(BaseExperiment):
                 },
             ),
             condition_prior=self.condition_prior,
-            stratified=cfg.training.stratified,
             tol=ev.pi.tol if ev.step_control == "pi" else None,
             cfl_guard=ev.cfl_guard,
             observer=None

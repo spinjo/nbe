@@ -119,9 +119,6 @@ class EMParticle(EquilibriumParticle):
     def outer_log_prob(self, y: torch.Tensor):
         return torch.zeros_like(y)
 
-    def stratified_law(self):
-        return None
-
 
 class BSMEMParticle(EMParticle):
     """EMParticle plus massive mu=0 bosons {dofs, mass[, r_scaled]}, arXiv:2603.22391 iia."""

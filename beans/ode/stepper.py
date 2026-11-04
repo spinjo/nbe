@@ -10,7 +10,6 @@ import torch.func
 
 from ..condition import ConditionPrior
 from ..natgrad.pins import fisher_weight
-from ..stratified import sample_stratified
 from .schemes import log_balance_shift
 
 # one species' frozen previous solution: theta-dependent params, theta-independent consts
@@ -111,7 +110,6 @@ class ODEStepper:
         tol=None,
         cfl_guard=None,
         observer=None,
-        stratified=False,
         ip=None,
     ):
         self.particles = list(particles)
@@ -145,8 +143,6 @@ class ODEStepper:
         self.cfl_guard = cfl_guard  # max Fisher-Rao step length (None -> off)
         # on_step_begin/on_iterate/on_step_end hooks; None records nothing
         self.observer = observer
-        # exact stratified inverse-CDF outer draw instead of iid: same density, lower variance
-        self._stratified = stratified
         self.eps = self.particles[0].eps
 
         # a natgrad.pins.Pins over these particles; the stepper only decides when it runs
@@ -159,12 +155,8 @@ class ODEStepper:
     def sample_condition(self, n):
         if not self.condition_prior.dim:
             return self.condition0.expand(n, -1)  # no axes: no draw, no sync
-        # stratified y alone leaves the condition main effect: the columns join the Latin hypercube
         return self.condition_prior.sample(
-            n,
-            device=self.condition0.device,
-            dtype=self.condition0.dtype,
-            stratified=self._stratified,
+            n, device=self.condition0.device, dtype=self.condition0.dtype
         )
 
     @torch.compiler.set_stance("force_eager")
@@ -178,8 +170,6 @@ class ODEStepper:
     @torch.no_grad()
     def draw_outer(self, particle, n_per_row):
         # a pure function of the live state, so _gn_inputs can recompute the matching density
-        if self._stratified:
-            return sample_stratified(particle, n_per_row)
         return particle.sample_outer(n_per_row)[0]
 
     @torch.no_grad()

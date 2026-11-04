@@ -13,7 +13,6 @@ validate_interval: 1000
 es_patience: 100000000
 es_min_delta: 0.0
 
-stratified: false
 g_measure: number
 
 scheduler: CosineAnnealingLR
