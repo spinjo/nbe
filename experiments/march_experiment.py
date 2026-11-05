@@ -84,9 +84,10 @@ def log_step(telemetry, clock, last, *, pins, extra, tol):
         suffix = f" err={err:.2g}>tol={tol:.2g}" if (err is not None and tol is not None) else ""
         LOGGER.info(f"{line} -- FLOOR-COMMIT{suffix}")
     for j, total in enumerate(pins.total):
-        if total.skipped:
+        if total.refusal is not None:
             LOGGER.warning(
-                f"[event] pin refused species={j} max|r|={total.res:.2e} vs tol={pins.tol:.1e}"
+                f"[event] pin refused species={j} ({total.refusal}) max|r|={total.res:.2e} "
+                f"vs tol={pins.tol:.1e}"
             )
 
 

@@ -29,8 +29,8 @@ class PinStepTotals:
     pin_E: float = 0.0
     length: float = 0.0  # largest Fisher-Rao move length taken
     iters: float = 0.0
-    skipped: bool = False
     res: float = 0.0  # worst max|r| a refused solve exited on, in the same units as `tol`
+    refusal: str | None = None  # the latest one: "rank", "halving", "iterations"
 
 
 @dataclass
@@ -95,7 +95,7 @@ class Pins:
     """The march's pin channel, relinearized on the shape GN's own Fisher weight."""
 
     _BACKTRACKS = 12  # halvings of one pin move before it is refused whole
-    _MIN_DROP = 0.5  # an accepted alpha must cut max|r| by at least this factor
+    _ARMIJO = 0.5  # sufficient decrease: a move at fraction alpha must cut max|r| by alpha x this
 
     def __init__(self, particles, optimizer, *, number, energy, iters, tol, cfl, rcond):
         self.particles = particles
@@ -208,8 +208,8 @@ class Pins:
     def solve(self, condition_s, ys, qs_list):
         """Match each species' (n, <E>) to `build`'s targets by a Newton iteration whose first step
         reuses the shape GN's factorization. `cfl` and the backtrack are both needed: the length is
-        blind to a saturating dtheta that barely moves g, and the drop alone lets such a move walk
-        theta miles before the refusal fires."""
+        blind to a saturating dtheta that barely moves g, and the Armijo test alone lets such a move
+        walk theta miles before a refusal fires."""
         for j, p in enumerate(self.particles):
             ch, tg = self._channels[j], self._targets[j]
             if tg is None:
@@ -222,37 +222,39 @@ class Pins:
             pre_n, pre_E = self._pre_gn[j]
             tot.solve_mot_n += _fraction(n - pre_n, pre_n, self.eps)
             tot.solve_mot_E += _fraction(e - pre_E, pre_E, self.eps)
-            # nothing pinned (ch None): the solve_mot checkpoint is all this species wanted
-            skipped = ch is not None and not ch.rank  # no leverage on any row, e.g. a flat spectrum
-            if ch is not None and not skipped:
+            # ch None: nothing pinned, the solve_mot checkpoint was all this species wanted
+            refusal = None
+            if ch is not None:
                 snap = self.optimizer.snapshot(j)
                 for it in range(self.iters):
                     if worst <= self.tol:
                         break
                     if it:  # the chord's linearization went stale: make it a true Newton
                         ch = self._relinearize(j, p, condition_s, y, q, tg)
-                        if not ch.rank:
-                            skipped = True
-                            break
+                    if not ch.rank:  # no leverage on any row
+                        refusal = "rank"
+                        break
                     dtheta, length = ch.step(r)
                     scale = min(1.0, self.cfl / length) if length > 0.0 else 1.0
                     for _ in range(self._BACKTRACKS):
                         self.optimizer.restore(j, snap)
                         self.optimizer.add_flat(j, dtheta, alpha=scale)
                         r_try, n_try, e_try, new = self.state(p, condition_s, y, q, tg)
-                        if math.isfinite(new) and new <= self._MIN_DROP * worst:
+                        if math.isfinite(new) and new <= (1.0 - self._ARMIJO * scale) * worst:
                             break
                         scale *= 0.5
-                    else:  # unreachable target: keep the last good iterate
+                    else:  # no acceptable halving: keep the last good iterate
                         self.optimizer.restore(j, snap)
-                        skipped = True
+                        refusal = "halving"
                         break
                     snap = self.optimizer.snapshot(j)
                     r, n, e, worst = r_try, n_try, e_try, new
                     tot.length = max(tot.length, length * scale)
                     tot.iters = max(tot.iters, it + 1.0)
-            if skipped:  # neutralize left this solve as the only carrier of (n, <E>)
-                tot.skipped = True
+                if refusal is None and not worst <= self.tol:  # out of iterations short of tol
+                    refusal = "iterations"
+            if refusal is not None:  # neutralize left this solve as the only carrier of (n, <E>)
+                tot.refusal = refusal
                 tot.res = max(tot.res, worst)  # where it stalled, not 0
             tot.pin_n += _fraction(n - gn_n, pre_n, self.eps)
             tot.pin_E += _fraction(e - gn_E, pre_E, self.eps)

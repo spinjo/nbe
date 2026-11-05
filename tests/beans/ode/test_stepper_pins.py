@@ -64,23 +64,43 @@ def test_pin_number_and_energy_each_pin_their_moment(is_boson):
 
 
 @pytest.mark.parametrize(
-    ("scale", "rcond"),
+    ("scale", "rcond", "refusal"),
     [
-        (None, 1e-6),  # f_target = 1.5 above the Pauli ceiling: every backtrack fails
-        (1.3, 1e100),  # rcond past the Gram's spectrum: rank 0, no leverage
+        (None, 1e-6, "iterations"),  # f_target = 1.5 above the Pauli ceiling: never reached
+        (1.3, 1e100, "rank"),  # rcond past the Gram's spectrum: no leverage
     ],
 )
-def test_refused_pin_restores_theta_and_reports_its_residual(scale, rcond):
-    """A refused pin leaves theta bit-identical, flags the skip and reports where it stalled."""
+def test_unmet_pin_reports_its_refusal_and_residual(scale, rcond, refusal):
+    """An unmet pin reports its refusal and where it stalled; with no leverage theta is
+    bit-identical, else the last good iterate is nearer the target than the start."""
     p, rs = eta_particle(is_boson=False)
     theta0 = p.net.generator_params.detach().clone()
     g0 = p.fit_quantity(rs, Y).reshape(-1).detach()
     target = 1.5 * Y**2 if scale is None else scale * g0
     s = make_stepper(p, ConstBath(const=0.0), pins=dict(number=True, energy=False, rcond=rcond))
     run_pin_solve(s, rs, Y, target)
-    assert s.pins.total[0].skipped
-    assert s.pins.total[0].res > s.pins.tol
-    torch.testing.assert_close(p.net.generator_params.detach(), theta0, rtol=0, atol=0)
+    total = s.pins.total[0]
+    assert total.refusal == refusal
+    assert total.res > s.pins.tol
+    if refusal == "rank":
+        torch.testing.assert_close(p.net.generator_params.detach(), theta0, rtol=0, atol=0)
+    else:
+        g = p.fit_quantity(rs, Y).reshape(-1).detach()
+        assert (target - g).abs().sum() < (target - g0).abs().sum()
+
+
+@pytest.mark.parametrize("cfl", [0.3, 0.03])
+def test_a_cfl_capped_pin_move_reaches_its_target(cfl):
+    """Moves capped below half a Newton step cut the residual by less than half, yet converge."""
+    p, rs = eta_particle(is_boson=False)
+    q = p.outer_log_prob(Y).reshape(-1).exp().detach()
+    E = p.get_energy(Y).reshape(-1).detach()
+    target = 2.0 * p.fit_quantity(rs, Y).reshape(-1).detach()
+    pins = dict(number=True, energy=False, cfl=cfl, iters=40)
+    s = make_stepper(p, ConstBath(const=0.0), pins=pins)
+    run_pin_solve(s, rs, Y, target)
+    assert s.pins.total[0].refusal is None
+    assert moments(p, rs, q, E)[0] == pytest.approx(float((target / q).sum()), rel=1e-8)
 
 
 def test_pin_channel_works_with_mlp_head():
@@ -110,7 +130,7 @@ def test_pin_channel_works_with_mlp_head():
     n, ebar = moments(p, rs, q, E)
     assert n == pytest.approx(n_t, rel=1e-8)
     assert ebar == pytest.approx(ebar_t, rel=1e-8)
-    assert not s.pins.total[0].skipped
+    assert s.pins.total[0].refusal is None
 
 
 def test_solve_motion_recorded_when_pin_off():
@@ -127,7 +147,7 @@ def test_solve_motion_recorded_when_pin_off():
     stats = s.pins.stats()
     assert stats["pin_n"] == [0.0] and stats["pin_E"] == [0.0]
     assert abs(stats["solve_mot_n"][0]) > 1e-6 and abs(stats["solve_mot_E"][0]) > 1e-6
-    assert not s.pins.total[0].skipped
+    assert s.pins.total[0].refusal is None
 
 
 def test_noop_exit_runs_the_pin_channel():
@@ -140,7 +160,7 @@ def test_noop_exit_runs_the_pin_channel():
     res = s.run_step(0.0, 0.05)
     assert res["flag"] == "noop" and res["converged"] and res["iters"] == 1
     assert abs(float(p.get_number_density().mean()) / n_old - 1.0) > 1e-6
-    assert abs(s.pins.total[0].pin_n) > 1e-6 and not s.pins.total[0].skipped
+    assert abs(s.pins.total[0].pin_n) > 1e-6 and s.pins.total[0].refusal is None
 
 
 def test_rejected_exit_does_not_run_the_pin_channel():
@@ -200,7 +220,7 @@ def test_pinned_moments_land_on_target_at_any_conditioning(solver_cls, diag_shif
     s = make_stepper(p, ConstBath(const=0.0), solver=solver_cls(rcond=1e-12, diag_shift=diag_shift))
     run_pin_solve(s, rs, Y, t)
     n, ebar = moments(p, rs, q, E)
-    assert not s.pins.total[0].skipped
+    assert s.pins.total[0].refusal is None
     # the loop stops at max|r| <= pin_tol, so the achieved moments track that knob
     assert n == pytest.approx(n_t, rel=s.pins.tol)
     assert ebar == pytest.approx(ebar_t, rel=s.pins.tol)
