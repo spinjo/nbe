@@ -46,7 +46,7 @@ def _stash(proc, n_train, seed):
     v = torch.rand(n_train, proc.madnis.dim)
     cond = 2 * torch.rand(n_train, proc.madnis.condition_dim) - 1
     row = torch.zeros(n_train, dtype=torch.long)  # condition width 0: the row narrowing ignores it
-    return TrainStash(v, proc.madnis.score(v, cond, row).detach(), cond, row, 0.5)
+    return TrainStash(v, proc.madnis.score(v, cond, row).detach(), cond, row, 0.5, 0.0)
 
 
 # --------------------------------------------------------------------------- unit-cube map
@@ -267,12 +267,30 @@ def test_training_step_on_a_rho_conditional_march():
     before = {n: gp[n].detach().clone() for n in gp}
     diag = proc.madnis.train_step()
 
-    assert set(diag) == {"gnorm", "ess"}  # the keys telemetry and pretrain read
+    assert set(diag) == {"gnorm", "ess", "masked"}  # the keys telemetry and pretrain read
     assert diag["gnorm"] > 0.0 and diag["ess"] == stash.pool_ess
     assert proc.madnis.stash is None
     assert any(not torch.equal(gp[n].detach(), before[n]) for n in gp)
     assert all(q.grad is None or float(q.grad.abs().sum()) == 0.0 for q in df_params)
     torch.testing.assert_close(p.condition, condition, rtol=0, atol=0)
+
+
+def test_stash_law_is_scale_free_and_counts_masked_events():
+    """The training law ignores the integrand's scale, even where c's squares would underflow;
+    non-finite events drop out of it and are reported as a pool fraction."""
+    proc, _ = _rho_march_proc()
+    torch.manual_seed(21)
+    y1 = proc.particles[0].sample(1)[0].reshape(-1, 1)
+    integrand = proc.collision_contribution(24, y1=y1)["net"].clone()
+    denom = torch.full((4, 1), 2.0)
+    ess = []
+    for scale in (1.0, 1e-150):
+        proc.madnis.finish_stash(scale * integrand, y1, denom)
+        ess.append(proc.madnis.stash.pool_ess)
+    assert ess[1] == pytest.approx(ess[0], rel=1e-12)
+    integrand.reshape(-1)[:3] = math.nan
+    proc.madnis.finish_stash(integrand, y1, denom)
+    assert proc.madnis.stash.masked == pytest.approx(3 / integrand.numel())
 
 
 def test_madnis_state_roundtrip_reproduces_scores():

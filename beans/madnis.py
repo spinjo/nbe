@@ -90,6 +90,7 @@ class TrainStash:
     cond: torch.Tensor
     row: torch.Tensor  # (n_train,) outer row each training row came from
     pool_ess: float  # Kish fraction of c over the whole (Ns*N) pool, reported as the ess meter
+    masked: float  # fraction of the pool dropped as non-finite
 
 
 @dataclass(frozen=True)
@@ -287,19 +288,20 @@ class MadnisSampler:
             weighted = (row_weight.reshape(-1, 1) * integrand.detach()).reshape(-1)
             ok = torch.isfinite(weighted) & torch.isfinite(log_q) & torch.isfinite(v).all(-1)
             weighted = torch.where(ok, weighted, torch.zeros_like(weighted))
-            # scale-free: c only sets a law, and the row weight carries 1/H which can be huge
-            weighted = weighted / weighted.abs().amax().clamp(min=self.term.tiny)
-            c = weighted.square()
-            total = float(c.sum())
-            if not math.isfinite(total) or total <= 0.0:
+            # c only sets a law: normalise by the peak so its squares neither over- nor underflow
+            peak = weighted.abs().amax()
+            c = (weighted / peak).square()  # nan for an all-zero draw, never used
+            peak, total, total_sq, masked = torch.stack(
+                [peak, c.sum(), c.square().sum(), (~ok).to(c).mean()]
+            ).tolist()
+            if peak == 0.0:
                 return
-            pool_ess = total**2 / (float(c.square().sum()) * c.numel())
+            pool_ess = total**2 / (total_sq * c.numel())
             n_train = self.train_size(base_shape)
             # with replacement: duplicates are the faithful representation of a concentrated c
             idx = torch.multinomial(c, n_train, replacement=True, generator=self.rng)
-            self.stash = TrainStash(
-                v[idx], log_q[idx], cond[idx], row=idx // base_shape[1], pool_ess=pool_ess
-            )
+            row = idx // base_shape[1]
+            self.stash = TrainStash(v[idx], log_q[idx], cond[idx], row, pool_ess, masked)
 
     def _host_step_state(self):
         """Adam expects its step counter on CPU; set_default_device(cuda) puts it on the GPU."""
@@ -325,7 +327,7 @@ class MadnisSampler:
                 return None
             self.optimizer.step()
             self._host_step_state()
-        return {"gnorm": gnorm, "ess": stash.pool_ess}
+        return {"gnorm": gnorm, "ess": stash.pool_ess, "masked": stash.masked}
 
     @contextlib.contextmanager
     def _frozen_particles(self):

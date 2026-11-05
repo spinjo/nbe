@@ -107,7 +107,7 @@ def test_madnis_meters_fold_training_step_output():
     torch.manual_seed(0)
     toy = ConstParticle(0.5)
     bath = ConstBath(const=2.0, std=1.0)
-    diag = {"a": {"gnorm": 2.0, "ess": 0.5}, "b": None}  # a skipped process reports None
+    diag = {"a": {"gnorm": 2.0, "ess": 0.5, "masked": 0.25}, "b": None}  # b was skipped
     bath.madnis = types.SimpleNamespace(enabled=True, training_step=lambda: diag)
     tel = RecordingTelemetry()
     stepper = make_stepper(toy, bath, batchsize=8, observer=StepRecorder(tel, bath))
@@ -116,4 +116,5 @@ def test_madnis_meters_fold_training_step_output():
     res = stepper.run_step(0.0, 0.1)
     assert tel.picard["madnis_gnorm"] == [2.0] * res["iters"]
     assert tel.picard["madnis_ess"] == [0.5] * res["iters"]
+    assert tel.picard["madnis_masked"] == [0.25] * res["iters"]
     assert tel.step["wall_train"] >= 0.0

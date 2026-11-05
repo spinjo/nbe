@@ -214,8 +214,8 @@ class StepRecorder:
             return
         # a process whose batch was skipped contributes None
         mad = [d for d in self._madnis_diag.values() if d is not None]
-        for key in ("gnorm", "ess"):
-            tel.rec_iter(f"madnis_{key}", _fold([d[key] for d in mad], _mean))
+        for key, reduce in (("gnorm", _mean), ("ess", _mean), ("masked", max)):
+            tel.rec_iter(f"madnis_{key}", _fold([d[key] for d in mad], reduce))
 
     @torch.no_grad()
     def on_step_end(self, stepper, condition, itr, cfl, result):
