@@ -116,21 +116,6 @@ def test_energy_measure_values_and_jacobian_are_e_times_number():
     torch.testing.assert_close(op2.J, op1.J * E.unsqueeze(-1), rtol=1e-9, atol=1e-12)
 
 
-@torch.no_grad()
-def test_tilt_norm_boson_three_ways():
-    """tilt_norm, tilt_energy's log_norm and n/(2*eta) all equal <E> = m_eff + T*E[z]."""
-    p = _learned(2.0, True)
-    s = p._state
-    m_eff = float(s.mass_T.reshape(-1)[0]) * p.temperature
-    closed = m_eff + p.temperature * float(p.generator.mixture.power_moment(s.gen_params, 1))
-    _, _, _, log_norm = p.generator.tilt_energy(s.gen_params, s.mass_T, power=1)
-    n = float(p.get_number_density().reshape(-1)[0])
-    ratio = n / (2 * float(p.get_eta_density().reshape(-1)[0]))
-    assert abs(float(p.tilt_norm(1).reshape(-1)[0]) - closed) < 1e-10
-    assert abs(float(log_norm.reshape(-1)[0].exp()) - closed) < 1e-10
-    assert abs(ratio - closed) < 1e-3  # quadrature vs closed form
-
-
 @pytest.mark.parametrize(
     "ctor,mass,is_boson,measure,mu",
     [

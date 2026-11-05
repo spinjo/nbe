@@ -412,6 +412,9 @@ class LearnedParticle(AbstractParticle):
         return 2 / 3 * self.eta_bare * self._y2_moment()
 
     def get_number_density(self):
+        """A boson's n = 2 eta <E> in closed form, like its energy; a fermion's by quadrature."""
+        if self.is_boson:
+            return 2 * self.eta_bare * self.tilt_norm(1)
         return self.eta_bare * self._physical_moment(lambda y: 2 * self.get_energy(y))
 
     def _mixture_draw(self, nsamples: int, power: int):
@@ -454,7 +457,7 @@ class LearnedParticle(AbstractParticle):
         # the outer law's Gamma mixture: the bare fit mixture at p == 0, its exact E^p tilt above
         if power == 0:
             return self.generator.mixture._unpack_params(gen_params)
-        return self.generator.tilt_energy(gen_params, mass_T, power=power)[:3]
+        return self.generator.tilt_energy(gen_params, mass_T, power=power)
 
     def sample_outer(self, nsamples: int):
         samples = self._mixture_draw(nsamples, self.g_power)

@@ -3,6 +3,7 @@
 import math
 
 import pytest
+import scipy.integrate
 import torch
 
 from beans.particle import (
@@ -131,6 +132,23 @@ def test_massless_boson_draws_its_own_log_prob(g_measure):
     ys, log_q = p.sample_outer(200_000)
     w = torch.exp(-ys - log_q)
     assert float(w.mean()) == pytest.approx(1.0, abs=5 * float(w.std()) / math.sqrt(w.numel()))
+
+
+@pytest.mark.parametrize("mass", [0.0, 0.7, 5.0])
+def test_learned_boson_number_is_exact(mass):
+    """n = 2 eta <E> in closed form equals the adaptive integral of 2 E q(y) to fp64."""
+    torch.manual_seed(0)
+    p = direct_particle(mass=mass, n_dist=5)
+    p.prepare(torch.zeros(1, 0))
+    with torch.no_grad():
+
+        def two_E_q(y):
+            yt = torch.tensor([[y]])
+            return float(2 * p.get_energy(yt) * p.get_log_prob(yt).exp())
+
+        moment = scipy.integrate.quad(two_E_q, 0, math.inf, epsabs=0, epsrel=1e-13, limit=500)[0]
+        n = float(p.get_number_density())
+    assert n == pytest.approx(float(p.eta_bare) * moment, rel=1e-13)
 
 
 def test_fermion_moments_match_an_independent_quadrature_reference():
@@ -279,7 +297,6 @@ def test_boson_moments_underflow_cleanly_at_large_mass():
 @pytest.mark.parametrize("mu_over_T", [5.0, 20.0])
 def test_boson_moments_at_large_chemical_potential(mu_over_T):
     """n and rho match quadrature of the Bose-Einstein integrals where e^(k mu/T) overflows."""
-    scipy_integrate = pytest.importorskip("scipy.integrate")
     T, m = 1.0, 24.0
     mu = mu_over_T * T
     k = torch.arange(1, 101).double()
@@ -290,7 +307,7 @@ def test_boson_moments_at_large_chemical_potential(mu_over_T):
             E = math.hypot(p, m)
             return p**2 * E**power / math.expm1((E - mu) / T)
 
-        return scipy_integrate.quad(f, 0.0, 60.0, epsabs=0, epsrel=1e-12)[0] / (2 * math.pi**2)
+        return scipy.integrate.quad(f, 0.0, 60.0, epsabs=0, epsrel=1e-12)[0] / (2 * math.pi**2)
 
     assert float(n) == pytest.approx(integral(0), rel=1e-9)
     assert float(rho) == pytest.approx(integral(1), rel=1e-9)

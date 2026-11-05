@@ -198,7 +198,7 @@ class RelativeKineticEnergyGenerator:
     def tilt_energy(self, params: torch.Tensor, mass_T: torch.Tensor, power: int):
         """Expanded mixture tables for the E^power reweighting: with E = m_eff + T*z affine in
         z=kin_T, E^power*mixture is exactly a (power+1)*n_dist mixture.
-        Returns (normalized log_weights, conc, rate, log<E^power>)."""
+        Returns (normalized log_weights, conc, rate)."""
         log_weights, conc, rate = self.mixture._unpack_params(params)
         T = self.temperature
         m_eff = pad_like(mass_T, rate).to(rate) * T
@@ -214,8 +214,7 @@ class RelativeKineticEnergyGenerator:
         )
         conc = torch.cat([conc + k for k in range(power + 1)], dim=-1)
         rate = torch.cat([rate] * (power + 1), dim=-1)
-        log_norm = torch.logsumexp(logw, dim=-1, keepdim=True)
-        return logw - log_norm, conc, rate, log_norm.squeeze(-1)
+        return logw - torch.logsumexp(logw, dim=-1, keepdim=True), conc, rate
 
     def square_moment(self, params: torch.Tensor, mass_T: torch.Tensor):
         """E[y^2] via y^2 = T^2*z*(z + 2*mass_T); boson convention, a fermion's Pauli correction is
