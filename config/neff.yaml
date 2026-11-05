@@ -90,8 +90,5 @@ particles:
 evaluation:
  grid_size: 1000
  nsamples: 10000
- num_masses: 1              # m_phi grid of a conditional march; odd
- num_r: 1                   # r grid of a conditional march
- gate_points: null          # per-axis pretrain gate points; null = eval grid
  march_npz_dir: null        # relative to base_dir; null = skip
  march_npz_name: neff_evolution

@@ -14,6 +14,8 @@ from experiments.neff.analytic import neff_from_densities
 from experiments.neff.experiment import NeffATAOExperiment
 from experiments.neff.particle import EMParticle
 
+PHI_DOFS, AP_DOFS = 2, 3
+
 
 class ThermalScalarEMParticle(EMParticle):
     """EMParticle plus massive mu=0 bosons {dofs, mass, r_scaled}, sharing T_EM."""
@@ -47,15 +49,13 @@ class ThermalScalarEMParticle(EMParticle):
         """(rho, P) summed over the extra species."""
         rho_tot = P_tot = torch.zeros_like(T)
         for dofs, ratio, r_scaled in self._extra_species:
-            m_i = mass * ratio * scale
-            if r_scaled:
-                m_i = m_i * r_factor
+            m_i = mass * ratio * scale * (r_factor if r_scaled else 1.0)
             _, _, rho_i, P_i = boson_moments(T, torch.zeros_like(T), m_i, dofs, self._extra_k)
             rho_tot, P_tot = rho_tot + rho_i, P_tot + P_i
         return rho_tot, P_tot
 
     def extra_reference(self):
-        """extra_rho_P at condition0 as a (T, mass) callable that moves its inputs to this device."""
+        """extra_rho_P at condition0 as a (T, mass) callable on this particle's device."""
         dev = self._extra_k.device
         return lambda T, mass: self.extra_rho_P(T.to(dev), mass.to(dev))
 
@@ -88,32 +88,16 @@ class NeffThermalScalarExperiment(NeffATAOExperiment):
         ev = self.cfg.evaluation
         return {"mass": int(ev.num_masses), "r": int(ev.num_r)}, ev.gate_points
 
-    def _r_centre(self):
-        """(centre r baked into the species specs, r bounds or None)."""
-        ts = self.cfg.model.thermalscalar
-        if ts.r_bounds is None:
-            return float(ts.r), None
-        bounds = [float(v) for v in ts.r_bounds]
-        return 0.5 * (bounds[0] + bounds[1]), bounds
-
     def init_physics_pre(self):
         ts = self.cfg.model.thermalscalar
         if not ts.mixing:
             mix = self.cfg.model.mixing
             mix.sin2_th12 = mix.sin2_th13 = mix.sin2_th23 = 0.0
         super().init_physics_pre()
-        r_c, r_bounds = self._r_centre()
-        m_phi = float(ts.m_phi)
-        assert m_phi > 0.0 and r_c > 0.0, "thermalscalar.m_phi and thermalscalar.r must be > 0"
-        species = [
-            {"dofs": int(ts.phi_dofs), "mass": m_phi, "r_scaled": False},
-            {"dofs": int(ts.ap_dofs), "mass": r_c * m_phi, "r_scaled": True},
-        ]
-
         # m_phi(c) = m_phi * 10**(width*c); width=0 drops the axis for a per-point march
         mass_width = float(ts.log_mass_width)
         mass = LogAxis(mass_width) if mass_width > 0.0 else None
-        r = None if r_bounds is None else LinearAxis(*r_bounds)
+        r = None if ts.r_bounds is None else LinearAxis(*ts.r_bounds)
         assert r is None or mass is not None, "thermalscalar.r_bounds needs log_mass_width > 0"
         self.condition_prior = ConditionPrior(mass=mass, r=r)
         if self.condition_prior.dim:
@@ -121,11 +105,17 @@ class NeffThermalScalarExperiment(NeffATAOExperiment):
             for mod in self.cfg.particles.modules:
                 mod.condition_dim = self.condition_prior.dim
 
+        # the A' mass is baked at the centre r; the particle rescales it to r(c)
+        self.r_centre = float(ts.r) if r is None else r.mid
+        m_phi = float(ts.m_phi)
+        species = [
+            {"dofs": PHI_DOFS, "mass": m_phi, "r_scaled": False},
+            {"dofs": AP_DOFS, "mass": self.r_centre * m_phi, "r_scaled": True},
+        ]
         e = self.cfg.electron_particle
         with open_dict(e):
             e._target_ = "experiments.neff.experiment_thermalscalar.ThermalScalarEMParticle"
             e.extra_species = species
-            e.extra_n_dist = int(ts.n_dist)
             e.condition_dim = self.condition_prior.dim
 
     def init_physics_post(self):
@@ -147,14 +137,10 @@ class NeffThermalScalarExperiment(NeffATAOExperiment):
     @torch.no_grad()
     def _endpoint_neff(self):
         """N_eff per eval control point; ends at condition0."""
-        condition = self.eval_conditions
-        for p in (self.electron, self.photon):
-            p.prepare(condition)
+        for p in (self.electron, self.photon, *self.particles):
+            p.prepare(self.eval_conditions)
         rho_em = self.photon.get_energy_density() + self.electron.qed_energy_density
-        e_tot = torch.zeros_like(rho_em)
-        for nu in self.particles:
-            nu.prepare(condition)
-            e_tot = e_tot + nu.get_energy_density()
+        e_tot = sum(nu.get_energy_density() for nu in self.particles)
         neff = neff_from_densities(e_tot, rho_em).tolist()
         for p in (self.electron, self.photon, *self.particles):
             p.prepare(self.condition0)
@@ -170,11 +156,11 @@ class NeffThermalScalarExperiment(NeffATAOExperiment):
 
     def npz_meta_extra(self):
         ts = self.cfg.model.thermalscalar
-        r_c, r_bounds = self._r_centre()
         return dict(
             **super().npz_meta_extra(),
             thermalscalar_m_phi=float(ts.m_phi),
-            thermalscalar_r=r_c,  # the centre r under r conditioning; per-point r is in r_by_point
-            thermalscalar_r_bounds=r_bounds,
+            # the centre r under r conditioning; per-point r is in r_by_point
+            thermalscalar_r=self.r_centre,
+            thermalscalar_r_bounds=None if ts.r_bounds is None else [float(v) for v in ts.r_bounds],
             thermalscalar_log_mass_width=float(ts.log_mass_width),
         )

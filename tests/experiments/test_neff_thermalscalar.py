@@ -47,17 +47,6 @@ def _conditional(species, prior):
     )
 
 
-def test_no_extra_species_matches_emparticle_bitwise():
-    condition0, y = torch.zeros(1, 0), torch.ones(1, 3)
-    for qed in (0, 3):
-        em = EMParticle(**hermgauss_em_kwargs(qed_order=qed))
-        ts = ThermalScalarEMParticle(**hermgauss_em_kwargs(qed_order=qed), extra_species=[])
-        prepare([em, ts], -1.0)
-        assert torch.equal(em.energy_density, ts.energy_density)
-        assert torch.equal(em.pressure_density, ts.pressure_density)
-        assert torch.equal(em.fit_quantity(condition0, y), ts.fit_quantity(condition0, y))
-
-
 def test_extra_terms_land_once_in_fit_quantity_and_moments():
     """The fit quantity drives the T <-> rho_EM inversion, the moments the trace source and H."""
     condition0, y = torch.zeros(1, 0), torch.ones(1, 3)

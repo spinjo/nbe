@@ -11,11 +11,13 @@ model:
   m_phi: 10.0          # MeV
   r: 2.01              # m_A' / m_phi
   r_bounds: null       # [lo, hi]: condition on r (overrides r); null = fixed
-  phi_dofs: 2
-  ap_dofs: 3
-  n_dist: 100          # Bessel series order
   log_mass_width: 0.0  # > 0: condition on m_phi in [m_phi/10^w, m_phi*10^w]
   mixing: true         # false: null mixing angles
+
+evaluation:
+ num_masses: 1      # m_phi grid of a conditional march; odd
+ num_r: 1           # r grid of a conditional march
+ gate_points: null  # per-axis pretrain gate points; null = eval grid
 
 training:
  batchsize: 1000
