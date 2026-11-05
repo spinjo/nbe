@@ -88,20 +88,10 @@ def learned_vals(particle, y):
     }
 
 
-def equilibrium_eta(particle):
-    """The eta normalizing equilibrium_density: the partner's, except for the massless boson, whose
-    truncated k-series sits low and which takes the analytic dofs*T^2/24."""
-    eta = (particle.equilibrium_partner or particle).eta_density
-    if not particle.is_boson or particle._mass != 0:
-        return eta
-    return eta.new_full(eta.shape, particle.dofs * particle.temperature**2 / 24)
-
-
 def equilibrium_density(particle, y):
-    """Exact closed-form equilibrium sampling density at T0; the Bose k-series is too inaccurate at
-    small y/T."""
+    """Exact closed-form equilibrium sampling density at T0."""
     energy = particle.get_energy(y)
-    eta = pad_like(equilibrium_eta(particle), y)
+    eta = pad_like((particle.equilibrium_partner or particle).eta_density, y)
     return particle.dofs * y**2 / (4 * math.pi**2 * energy * eta) * particle._equilibrium_f(y)
 
 

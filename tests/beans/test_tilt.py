@@ -239,9 +239,9 @@ def test_equilibrium_number_kmix_accepted_marginal_matches_number_density(mass, 
     assert float(ratio.std() / ratio.mean()) < 1e-6  # trapezoid-grid-limited
 
 
-@pytest.mark.parametrize("mu", [0.0, -0.5])
-def test_equilibrium_massless_boson_kweights_unchanged(mu):
-    """At zero mass the tilted k-weights reduce to the plain eta weight."""
+def test_equilibrium_massless_boson_kweights_unchanged():
+    """At zero mass and mu < 0 the tilted k-weights reduce to the plain eta weight."""
+    mu = -0.5
     p = _equi(0.0, True, mu=mu)
     k = p.k.reshape(-1)
     expected = k * (mu / p.temperature) - 2 * k.log()

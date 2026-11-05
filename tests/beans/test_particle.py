@@ -109,7 +109,28 @@ def test_massless_boson_energy_density_is_the_analytic_constant():
     """A massless boson with 2 dofs carries the analytic pi^2/15 T^4."""
     ph = EquilibriumParticle(mass=0.0, is_boson=True, temperature=1.0, dofs=2, n_dist=100)
     ph.prepare(torch.zeros(1, 0))
-    assert float(ph.get_energy_density()[0]) == pytest.approx(math.pi**2 / 15, rel=1e-5)
+    assert float(ph.get_energy_density()[0]) == pytest.approx(math.pi**2 / 15, rel=1e-12)
+
+
+def test_massless_boson_f_is_exact_where_the_series_is_not():
+    """The massless law is 1/expm1 at every y, also below T/n_dist where the k-series fails."""
+    p = EquilibriumParticle(mass=0.0, is_boson=True, temperature=1.3, dofs=2, n_dist=100)
+    p.prepare(torch.zeros(1, 0))
+    y = torch.tensor([[1.3e-3, 0.13, 3.9]])
+    torch.testing.assert_close(p.get_f(y), 1 / torch.expm1(y / 1.3), rtol=1e-12, atol=0)
+
+
+@pytest.mark.parametrize("g_measure", ["eta", "number", "energy"])
+def test_massless_boson_draws_its_own_log_prob(g_measure):
+    """E_q[g/q] = int g dy for g = e^-y: the Zipf draw, its tilt and its normalisation agree."""
+    torch.manual_seed(0)
+    p = EquilibriumParticle(
+        mass=0.0, is_boson=True, temperature=1.0, dofs=2, n_dist=100, g_measure=g_measure
+    )
+    p.prepare(torch.zeros(1, 0))
+    ys, log_q = p.sample_outer(200_000)
+    w = torch.exp(-ys - log_q)
+    assert float(w.mean()) == pytest.approx(1.0, abs=5 * float(w.std()) / math.sqrt(w.numel()))
 
 
 def test_fermion_moments_match_an_independent_quadrature_reference():

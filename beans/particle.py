@@ -548,6 +548,7 @@ class EquilibriumParticle(AbstractParticle):
             )
 
         # state set by prepare()
+        self._massless_boson = self._exact_bose = False
         self.eta_density = None
         self.number_density = None
         self.energy_density = None
@@ -584,6 +585,8 @@ class EquilibriumParticle(AbstractParticle):
         # f at (E-mu)/T = arg; k on a leading axis, so arg may be a vmapped scalar or a batched grid
         if not self.is_boson:
             return torch.sigmoid(-arg)
+        if self._exact_bose:
+            return 1.0 / torch.expm1(arg)
         k = self.k.reshape(-1, *([1] * arg.ndim))
         return torch.exp(-k * arg).sum(dim=0)
 
@@ -610,6 +613,14 @@ class EquilibriumParticle(AbstractParticle):
             self.mass = self.mass_solver(self)
         else:
             self.mass = self.get_mass(vacuum=True)
+        # a zero mass comes back at its floor; a mass solve or a get_mass override lifts it off
+        self._massless_boson = (
+            self.is_boson
+            and float(self._mass) == 0.0
+            and bool((self.mass <= math.sqrt(self.tiny) * (1 + 1e-6)).all())
+        )
+        # the exact 1/expm1 law; the k-series undershoots at small y
+        self._exact_bose = self._massless_boson and not self.learn_chemical_potential
 
         if self.learn_temperature:
             T, mu = self._T_mu_from_params(self.net(condition), self.mass)
@@ -626,7 +637,7 @@ class EquilibriumParticle(AbstractParticle):
         )
         self.eta_density, self.number_density, self.energy_density, self.pressure_density = moments
 
-        if self.is_boson:
+        if self.is_boson and not self._exact_bose:  # the exact law needs no k-series
             mu_T = chem_pot / temperature
             arg = self.k * mass / temperature  # a_k = k*m/T
             # the pre-acceptance k-categorical, built so the accepted k-marginal is propto eta_k
@@ -640,7 +651,7 @@ class EquilibriumParticle(AbstractParticle):
                 self.mix_logits[self.g_power] = log_weights + norm_env
 
     def forward(self, condition: torch.Tensor, y: torch.Tensor, mass: torch.Tensor):
-        """Per-sample g_p for vmap; shares _occupation (the truncated k-series) with get_f."""
+        """Per-sample g_p for vmap; shares _occupation with get_f."""
         params = self.net(condition.unsqueeze(0)).squeeze(0)
         T, mu = self._T_mu_from_params(params, mass)
         energy = self._energy_core(y, mass, self.tiny)  # vmap-safe: built from the per-sample mass
@@ -653,6 +664,11 @@ class EquilibriumParticle(AbstractParticle):
         return (self.mass.expand(n).detach(),)
 
     def _get_equi_moments(self, temperature, chemical_potential, mass):
+        if self._exact_bose:  # zeta(2), zeta(3), zeta(4) closed forms; rho = 3P
+            T = temperature.squeeze(-1)
+            pressure = self.dofs * math.pi**2 / 90 * T**4
+            eta, number = self.dofs * T**2 / 24, self.dofs * ZETA3 / math.pi**2 * T**3
+            return eta, number, 3 * pressure, pressure
         if self.is_boson:
             moments = boson_moments(
                 temperature, chemical_potential, mass, self.dofs, self.k.reshape(-1)
@@ -743,9 +759,7 @@ class EquilibriumParticle(AbstractParticle):
         mu_T = self.get_chemical_potential().unsqueeze(-1) / temperature
         logits, conc, rate = self._envelope_mixture(mass, temperature, mass_T, power)
         mix = D.Categorical(logits=logits, validate_args=False)
-        # get_mass floors m at sqrt(tiny), so an exact zero never comes back as 0.0: A == 1 there
-        massless = bool((mass.reshape(-1).abs() <= math.sqrt(self.tiny) * (1 + 1e-6)).all())
-        accept_all = self.is_boson and massless
+        accept_all = self._massless_boson  # A == 1
 
         def accept_prob(z):
             A = (z + 2 * mass_T).sqrt() / (z.sqrt() + (2 * mass_T).sqrt())
@@ -770,12 +784,34 @@ class EquilibriumParticle(AbstractParticle):
 
         return _rejection_sample(nsamples, propose).detach()
 
+    def _exact_bose_draw(self, nsamples: int, power: int):
+        """y = T Gamma(2+p)/k, k ~ Zipf(2+p) (Devroye's rejection): exactly y^(1+p) f_BE."""
+        T = self.get_temperature().unsqueeze(-1)
+        a = 2.0 + power
+        b = 2.0 ** (a - 1)
+        n_try = self._ENVELOPE_OVERSAMPLE * nsamples
+
+        def propose():
+            u = torch.rand(T.shape[0], n_try, dtype=T.dtype, device=T.device).clamp(min=self.tiny)
+            k = torch.floor(u.pow(-1.0 / (a - 1)))
+            t = (1 + 1 / k).pow(a - 1)
+            accept = torch.rand_like(u) * k * (t - 1) / (b - 1) <= t / b
+            z = (torch._standard_gamma(torch.full_like(u, a)) / k).clamp(min=self.eps)
+            return T * z, accept
+
+        return _rejection_sample(nsamples, propose).detach()
+
+    def _draw(self, nsamples: int, power: int):
+        if self._exact_bose:
+            return self._exact_bose_draw(nsamples, power)
+        return self._envelope_draw(nsamples, power)
+
     def sample(self, nsamples: int):
-        samples = self._envelope_draw(nsamples, 0)
+        samples = self._draw(nsamples, 0)
         return samples, self.get_log_prob(samples)
 
     def sample_outer(self, nsamples: int):
-        samples = self._envelope_draw(nsamples, self.g_power)
+        samples = self._draw(nsamples, self.g_power)
         return samples, self.outer_log_prob(samples)
 
     def get_log_prob(self, y: torch.Tensor):
