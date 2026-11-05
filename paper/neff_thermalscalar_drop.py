@@ -1,4 +1,5 @@
-"""neff_bsm/neff_bsm.npz for neff_bsm.py, from one finished neff_bsm_cond run.
+"""neff_thermalscalar/neff_thermalscalar.npz for neff_thermalscalar.py, from one finished
+neff_thermalscalar_cond run.
 
 The march reports N_eff on the coarse evaluation grid (evaluation.num_masses x num_r). The figure
 draws one cell per point, so this re-reads the saved end-of-march state (states/state_run0.pt) on a
@@ -20,7 +21,7 @@ sys.path.insert(0, REPO)
 
 from run import EXPERIMENTS  # noqa: E402
 
-OUT = "paper/neff_bsm/neff_bsm.npz"
+OUT = "paper/neff_thermalscalar/neff_thermalscalar.npz"
 NUM_MASSES, NUM_R = 201, 101
 CHUNK = 2000  # points per batch; bounds the peak memory
 
@@ -52,14 +53,14 @@ def read_out(exp):
     with torch.no_grad():
         for i in range(0, len(conditions), CHUNK):
             exp.eval_conditions = conditions[i : i + CHUNK]
-            neff += exp._endpoint_by_mass()[1]
+            neff += exp._endpoint_neff()
     exp.eval_conditions = conditions
     return dict(m_phi=np.array(exp.eval_masses), r=np.array(exp.eval_r), neff=np.array(neff))
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("exp_dir", help="e.g. runs/neff_bsm")
+    ap.add_argument("exp_dir", help="e.g. runs/neff_thermalscalar")
     ap.add_argument("run", help="run_name inside exp_dir")
     ap.add_argument("--verify", action="store_true")
     args = ap.parse_args()

@@ -1,4 +1,4 @@
-"""The neff march curves as one npz per run, for paper/neff_evolution.py and paper/neff_bsm.py."""
+"""The neff march curves as one npz per run, for paper/neff_{evolution,thermalscalar}.py."""
 
 import json
 import math

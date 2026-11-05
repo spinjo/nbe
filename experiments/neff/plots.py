@@ -49,7 +49,7 @@ def _plot_results(plot_path, plot_dict):
 
 
 def _page_neff(file, plot_dict):
-    # the expected N_eff depends on QED order and any BSM EM sector, so the experiment supplies it
+    # the expected N_eff depends on QED order and any extra EM species, so the experiment supplies it
     import matplotlib.pyplot as plt
 
     neff = plot_dict["march_neff"]

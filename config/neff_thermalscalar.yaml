@@ -1,7 +1,13 @@
-# Overlay: scenario iia of arXiv:2603.22391 (complex scalar + dark photon in the EM bath).
+# Scenario iia of arXiv:2603.22391 at one (m_phi, r) point: phi + dark photon in the EM bath.
+defaults:
+ - neff_fast
+ - _self_
+
+exp_type: neff_thermalscalar
+exp_name: neff_thermalscalar
+
 model:
- bsm:
-  enabled: true
+ thermalscalar:
   m_phi: 10.0          # MeV
   r: 2.01              # m_A' / m_phi
   r_bounds: null       # [lo, hi]: condition on r (overrides r); null = fixed
@@ -9,9 +15,18 @@ model:
   ap_dofs: 3
   n_dist: 100          # Bessel series order
   log_mass_width: 0.0  # > 0: condition on m_phi in [m_phi/10^w, m_phi*10^w]
+  mixing: true         # false: null mixing angles
+
+training:
+ batchsize: 1000
 
 evolution:
  dlogx: 0.02
+
+picard:
+ min_iters: 15
+ max_iters: 60
+ cap_commits: true
 
 em_closure:
  enabled: false

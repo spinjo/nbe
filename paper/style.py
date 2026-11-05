@@ -12,7 +12,7 @@ STACK_PAGE = (5.5, 4.55)
 STACK_MARGINS = dict(left=0.185, right=0.98, top=0.96, bottom=0.15)
 STACK_HEIGHTS = (2.6, 1, 1)
 
-# neff_evolution.py's two pages and neff_bsm.py are set in one row, so they share the axes
+# neff_evolution.py's two pages and neff_thermalscalar.py are set in one row, so they share the axes
 # height and the vertical gutters; only the axes width differs.
 AXES_H = 2.94
 PAD_V = (0.19, 0.68)

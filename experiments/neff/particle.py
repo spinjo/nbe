@@ -5,7 +5,7 @@ import math
 import torch
 
 from beans.condition import ConditionPrior
-from beans.particle import EquilibriumParticle, boson_moments
+from beans.particle import EquilibriumParticle
 from beans.quadrature import get_nodes_weights
 from experiments.neff.qed import make_qed_nodes, qed_correction, thermal_mass2
 
@@ -72,7 +72,7 @@ class EMParticle(EquilibriumParticle):
         return lambda T, mass: self.qed_eos(T.to(dev), mass.to(dev))
 
     def _rho_em(self, T, mass, control):
-        # control is threaded for the BSM subclass, whose species masses need it
+        # control is threaded for ThermalScalarEMParticle, whose species masses need it
         rho_photon = self.photon_dofs * math.pi**2 / 30.0 * T**4
         return self._electron_energy(T, mass) + rho_photon + self.qed_eos(T, mass)[0]
 
@@ -118,70 +118,6 @@ class EMParticle(EquilibriumParticle):
 
     def outer_log_prob(self, y: torch.Tensor):
         return torch.zeros_like(y)
-
-
-class BSMEMParticle(EMParticle):
-    """EMParticle plus massive mu=0 bosons {dofs, mass[, r_scaled]}, arXiv:2603.22391 iia."""
-
-    def __init__(self, *args, bsm_species=(), bsm_n_dist: int = 100, **kwargs):
-        super().__init__(*args, **kwargs)
-        # "mass" scales every BSM mass; "r" retunes the r_scaled ones from the baked mid r to r(c)
-        self._r_mid = self.condition_prior.axes["r"].mid if "r" in self.condition_prior else None
-        me = float(self._mass)  # the comoving BSM mass is the comoving electron mass times m_i/m_e
-        species = []
-        for spec in bsm_species:
-            assert float(spec["mass"]) > 0.0, "a massless BSM species belongs in photon_dofs"
-            species.append((float(spec["dofs"]), float(spec["mass"]) / me, bool(spec["r_scaled"])))
-        # plain floats: a buffer read would sync inside every natgrad forward
-        self._bsm_species = tuple(species)
-        assert self._r_mid is None or any(r_scaled for *_, r_scaled in self._bsm_species), (
-            "an r axis is conditioned on but no species is r_scaled"
-        )
-        self.register_buffer("_bsm_k", torch.arange(1, bsm_n_dist + 1).double(), persistent=False)
-
-    def bsm_mass_factors(self, control):
-        """(mass-prior factor, r(c)/r_mid) per control row, a plain 1.0 where that axis is off."""
-        prior = self.condition_prior
-        scale = prior.value("mass", control) if "mass" in prior else 1.0
-        r_factor = 1.0 if self._r_mid is None else prior.value("r", control) / self._r_mid
-        return scale, r_factor
-
-    def bsm_rho_P(self, T, mass, scale=1.0, r_factor=1.0):
-        """(rho, P) summed over the BSM species; zeros shaped like T when there are none."""
-        rho_tot = P_tot = torch.zeros_like(T)
-        for dofs, ratio, r_scaled in self._bsm_species:
-            m_i = mass * ratio * scale
-            if r_scaled:
-                m_i = m_i * r_factor
-            _, _, rho_i, P_i = boson_moments(T, torch.zeros_like(T), m_i, dofs, self._bsm_k)
-            rho_tot, P_tot = rho_tot + rho_i, P_tot + P_i
-        return rho_tot, P_tot
-
-    def bsm_reference(self, scale: float = 1.0, r: float | None = None):
-        """bsm_rho_P as a (T, mass) callable at one scale and r, or None with no BSM species."""
-        if not self._bsm_species:
-            return None
-        r_factor = 1.0
-        if r is not None:
-            assert self._r_mid is not None, "an r-resolved reference needs an r condition axis"
-            r_factor = float(r) / self._r_mid
-        dev = self._bsm_k.device
-        return lambda T, mass: self.bsm_rho_P(
-            T.to(dev), mass.to(dev), scale=scale, r_factor=r_factor
-        )
-
-    def _rho_em(self, T, mass, control):
-        scale, r_factor = self.bsm_mass_factors(control)
-        return super()._rho_em(T, mass, control) + self.bsm_rho_P(T, mass, scale, r_factor)[0]
-
-    def prepare(self, condition: torch.Tensor):
-        super().prepare(condition)
-        # eta/number stay the ideal electron's: the BSM piece is a separate species
-        rho_bsm, P_bsm = self.bsm_rho_P(
-            self.get_temperature(), self.mass_vac, *self.bsm_mass_factors(condition)
-        )
-        self.energy_density = self.energy_density + rho_bsm
-        self.pressure_density = self.pressure_density + P_bsm
 
 
 class PhotonParticle(EquilibriumParticle):

@@ -16,7 +16,7 @@ meant for a cluster. Wall times of the long runs on one A30 GPU:
 | Figure 7 | `best_2to2`, `best_2to3` | 8 jobs, ~0.9 h (2to2) and ~0.4 h (2to3) each |
 | Table 1, Eq. (17) | `neff_precision` | 9 jobs, ~4 h (Fermi-Dirac row) to ~4.5 h |
 | Figure 3 left, middle | `neff_precision` | `L3` of Table 1 + 1 job, ~4 h |
-| Figure 3 right | `neff_bsm_cond` | 1 job, 5.2 h |
+| Figure 3 right | `neff_thermalscalar_cond` | 1 job, 5.2 h |
 | Table 3, Eq. (66) | `neff_precision` | 74 jobs, 4.5 h or longer each; 18 of them need a 40 GB GPU |
 | Table 4, Eq. (68) | `neff_precision`, `neff_bennett2020` | 10 jobs, ~4.5 h each |
 | Table 6, Eq. (69) | `neff_fast` | 74 jobs, ~0.7 h each (up to 1.3 h) |
@@ -151,10 +151,11 @@ python paper/neff_evolution.py
 
 Figure 3 right (Appendix C.3): one training conditioned on the new physics parameters (m_φ, r)
 ```bash
-python run.py -cn neff_bsm_cond seed=0 exp_name=neff_bsm run_name=plane evaluate=false \
-    evaluation.march_npz_dir=runs/neff_bsm/npz evaluation.march_npz_name=plane
-python paper/neff_bsm_drop.py runs/neff_bsm plane
-python paper/neff_bsm.py
+python run.py -cn neff_thermalscalar_cond seed=0 exp_name=neff_thermalscalar run_name=plane \
+    evaluate=false evaluation.march_npz_dir=runs/neff_thermalscalar/npz \
+    evaluation.march_npz_name=plane
+python paper/neff_thermalscalar_drop.py runs/neff_thermalscalar plane
+python paper/neff_thermalscalar.py
 ```
 
 Table 3 and Eq. (66) (Appendix C.3): solver uncertainty, the defaults on 20 seeds, then the settings
@@ -214,8 +215,8 @@ Comments:
   `config/neff_atao.yaml`, which `neff_precision` and `neff_fast` inherit; `neff_bennett2020`
   replaces them with the inputs of Bennett et al. (2021) and truncates the QED equation of state at
   O(e^3).
-- `neff_bsm_drop.py` evaluates the trained network of the `plane` run on the finer grid drawn in
-  Figure 3 right.
+- `neff_thermalscalar_drop.py` evaluates the trained network of the `plane` run on the finer grid
+  drawn in Figure 3 right.
 - Table 3: the `def` runs give Eq. (66) and the seed statistics row. `bs`, `ns`, `q`, `x0` and `pic`
   each give one row, and `ce`, `fl`, `rt` and `at` together give the step size controller row. `q`
   refines the four quadrature and truncation settings of Table 5 at once, `pic` both fixed-point

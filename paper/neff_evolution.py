@@ -63,7 +63,7 @@ RATIO_YLIM = (0.9980, 1.0170)
 RATIO_YREF = (1.000, 1.005, 1.010, 1.015)
 RATIO_YLABEL = r"$g_\mathrm{spectral} / g_\mathrm{equilib.}$"
 
-# set in one row with neff_bsm.py
+# set in one row with neff_thermalscalar.py
 FONTSIZE = 15
 AXES_W = 1.48
 GUTTER = (0.88, 0.13)

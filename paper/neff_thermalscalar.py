@@ -1,5 +1,6 @@
-"""N_eff over the (m_phi, r) plane of the BSM scenario from one amortised march, against the measured
-N_eff band. Reads neff_bsm/neff_bsm.npz, writes neff_bsm.pdf.
+"""N_eff over the (m_phi, r) plane of the thermal-scalar scenario from one amortised march, against
+the measured N_eff band. Reads neff_thermalscalar/neff_thermalscalar.npz, writes
+neff_thermalscalar.pdf.
 """
 
 import os
@@ -177,8 +178,8 @@ def draw(surface, pdf):
 
 
 def main():
-    with PdfPages(os.path.join(HERE, "neff_bsm.pdf")) as pdf:
-        draw(load(os.path.join(HERE, "neff_bsm", "neff_bsm.npz")), pdf)
+    with PdfPages(os.path.join(HERE, "neff_thermalscalar.pdf")) as pdf:
+        draw(load(os.path.join(HERE, "neff_thermalscalar", "neff_thermalscalar.npz")), pdf)
 
 
 if __name__ == "__main__":

@@ -1,13 +1,13 @@
-# neff_bsm conditioned on (m_phi, r).
+# neff_thermalscalar conditioned on (m_phi, r).
 defaults:
- - neff_bsm
+ - neff_thermalscalar
  - override /training: natgrad_gram
  - _self_
 
-exp_name: neff_bsm_cond
+exp_name: neff_thermalscalar_cond
 
 model:
- bsm:
+ thermalscalar:
   m_phi: 4.472135955
   log_mass_width: 0.650515  # m_phi in [1, 20] MeV
   r_bounds: [2.01, 2.7]

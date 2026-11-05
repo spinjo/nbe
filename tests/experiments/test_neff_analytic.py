@@ -10,7 +10,7 @@ from experiments.neff.analytic import (
     em_temperature_entropy,
     make_electron,
 )
-from experiments.neff.particle import BSMEMParticle
+from experiments.neff.experiment_thermalscalar import ThermalScalarEMParticle
 from experiments.neff.qed import C4, C5, E_SQ
 from tests.experiments.conftest import DOFS_E, ME, PHI_AP, em_particle, hermgauss_em_kwargs
 
@@ -63,26 +63,26 @@ def test_entropy_reference_carries_kept_qed_constant():
     assert em_temperature_entropy(el, 4.0, **kw, qed=kept) == pytest.approx(a_kept, rel=1e-10)
 
 
-def test_entropy_reference_tracks_bsm_eos():
+def test_entropy_reference_tracks_thermalscalar_eos():
     electron = _ref_electron()
     kw = dict(logx0=-4.6, dofs_g=2, T0=1.0)
-    bsm = BSMEMParticle(**hermgauss_em_kwargs(), bsm_species=PHI_AP).bsm_reference()
+    extra = ThermalScalarEMParticle(**hermgauss_em_kwargs(), extra_species=PHI_AP).extra_reference()
     a_sm = em_asymptote(electron, **kw)
-    a_bsm = em_asymptote(electron, **kw, bsm=bsm)
+    a_ts = em_asymptote(electron, **kw, extra=extra)
     # finite-x0 electron mass moves the SM asymptote off (11/4)^(1/3)
     assert a_sm == pytest.approx(T_EM_ASYMPTOTE, rel=1e-4)
     assert a_sm != T_EM_ASYMPTOTE
     # A' is still semi-relativistic at x0, so (21/4)^(1/3) is an upper bound
-    assert a_sm < a_bsm < (21.0 / 4.0) ** (1.0 / 3.0)
-    T_end = em_temperature_entropy(electron, 4.0, **kw, bsm=bsm)
-    assert T_end < a_bsm
-    assert T_end == pytest.approx(a_bsm, rel=1e-10)
+    assert a_sm < a_ts < (21.0 / 4.0) ** (1.0 / 3.0)
+    T_end = em_temperature_entropy(electron, 4.0, **kw, extra=extra)
+    assert T_end < a_ts
+    assert T_end == pytest.approx(a_ts, rel=1e-10)
 
     # bosonic dofs that never decouple reach the bound
     light = [
         {"dofs": 2, "mass": 1e-3, "r_scaled": False},
         {"dofs": 3, "mass": 2e-3, "r_scaled": False},
     ]
-    bsm = BSMEMParticle(**hermgauss_em_kwargs(), bsm_species=light).bsm_reference()
-    T_end = em_temperature_entropy(electron, 20.0, **kw, bsm=bsm)
+    extra = ThermalScalarEMParticle(**hermgauss_em_kwargs(), extra_species=light).extra_reference()
+    T_end = em_temperature_entropy(electron, 20.0, **kw, extra=extra)
     assert T_end == pytest.approx((21.0 / 4.0) ** (1.0 / 3.0), rel=2e-4)
