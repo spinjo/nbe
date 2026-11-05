@@ -54,7 +54,7 @@ class GammaMixture:
         conc_std: float = 5,
         rate_mean: float = 1,
         rate_std: float = 1,
-        num_quad: int = 16,
+        num_quad: int = 32,
         quadrature: str = "adaptive",
         rate_floor: float = 0.0,
         conc_floor: float = 0.0,

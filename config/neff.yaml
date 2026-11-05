@@ -52,9 +52,6 @@ electron_particle:
  n_dist: 1000
  solver_diag_shift: 1e-12
 
-particle0: {generator_kwargs: {num_quad: 32}}
-particle1: {generator_kwargs: {num_quad: 32}}
-
 training:
  pin_tol: 1.0e-10
 

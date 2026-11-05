@@ -23,4 +23,4 @@ natgrad:
  solver:
   name: naive                # naive | gram | assembled
   rcond: 1e-12
-  diag_shift: 1e-8           # relative Tikhonov damping
+  diag_shift: 1e-5           # relative Tikhonov damping; at 1e-8 near-null modes stall low-weight tails

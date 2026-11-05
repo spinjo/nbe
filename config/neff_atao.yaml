@@ -33,8 +33,6 @@ particles:
   - ${particle1}
   - ${particle2}
 
-particle2: {generator_kwargs: {num_quad: 32}}
-
 collision:
  nsamples: 4000
 
