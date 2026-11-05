@@ -11,7 +11,7 @@ from omegaconf import open_dict
 from beans.condition import ConditionPrior, LinearAxis, LogAxis
 from beans.particle import boson_moments
 from experiments.neff.analytic import neff_from_densities
-from experiments.neff.experiment import NeffATAOExperiment, neutrino_fd
+from experiments.neff.experiment import NeffATAOExperiment
 from experiments.neff.particle import EMParticle
 
 
@@ -117,7 +117,7 @@ class NeffThermalScalarExperiment(NeffATAOExperiment):
         assert r is None or mass is not None, "thermalscalar.r_bounds needs log_mass_width > 0"
         self.condition_prior = ConditionPrior(mass=mass, r=r)
         if self.condition_prior.dim:
-            assert not neutrino_fd(self.cfg), "the neutrino_fd head has no condition channel"
+            assert not self.cfg.model.neutrino_fd, "the neutrino_fd head has no condition channel"
             for mod in self.cfg.particles.modules:
                 mod.condition_dim = self.condition_prior.dim
 
@@ -133,7 +133,7 @@ class NeffThermalScalarExperiment(NeffATAOExperiment):
         m = self.cfg.model
         # the reference must share the march's EoS and its k-truncation
         self._ref_extra = self.electron.extra_reference()
-        self.T_EM_asymptote = self._asymptote(self._ref_extra)
+        self.T_EM_asymptote = self._asymptote()
 
         prior, c = self.condition_prior, self.eval_conditions
         scales = prior.value("mass", c).tolist() if "mass" in prior else [1.0] * c.shape[0]

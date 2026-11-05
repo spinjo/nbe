@@ -6,7 +6,7 @@ import torch
 from hydra.utils import instantiate
 from omegaconf import open_dict
 
-from beans.condition import ConditionPrior, LinearAxis, LogAxis
+from beans.condition import ConditionPrior
 from beans.natgrad import NaturalGradientOptimizer
 from experiments.base_experiment import apply_species_spec
 from experiments.eval_utils import (
@@ -109,10 +109,10 @@ class NeffNoMixingExperiment(MarchingExperiment):
         )
         # the entropy reference stays on the march's EoS; None when QED is off
         self._ref_qed = self.electron.qed_eos_reference()
-        self._ref_bsm = None  # extra equilibrium EM species (NeffBSMExperiment sets it)
+        self._ref_extra = None  # extra equilibrium EM species (NeffThermalScalarExperiment sets it)
         self.T_EM_asymptote = self._asymptote()
 
-    def _asymptote(self, bsm=None):
+    def _asymptote(self):
         """T_EM/T0 at x -> infinity on the run's own x0 and EoS, finite-x0 offset included."""
         m = self.cfg.model
         return em_asymptote(
@@ -121,11 +121,11 @@ class NeffNoMixingExperiment(MarchingExperiment):
             dofs_g=m.photon.dofs,
             T0=float(self.electron.temperature),
             qed=self._ref_qed,
-            bsm=bsm,
+            extra=self._ref_extra,
         )
 
     def neff_expected(self):
-        """(value, label) of the closed-form N_eff this run should reach; BSM has none."""
+        """(value, label) of the closed-form N_eff this run should reach."""
         if not self.bath.em_coupling:
             return 3.0, "3 (instant decoupling)"
         if self.cfg.model.background.qed_order:
@@ -207,7 +207,7 @@ class NeffNoMixingExperiment(MarchingExperiment):
             dofs_g=m.photon.dofs,
             T0=float(self.electron.temperature),
             qed=self._ref_qed,
-            bsm=self._ref_bsm,
+            extra=self._ref_extra,
         )
 
     def _march_moments(self, logx):
@@ -266,7 +266,7 @@ class NeffNoMixingExperiment(MarchingExperiment):
             temperature=Tt, chemical_potential=torch.zeros_like(Tt), mass=torch.full_like(Tt, mass)
         )
         rho_e0, P_e0 = float(rho_e), float(P_e)
-        # read off the photon so a non-standard photon_dofs (folded-in BSM dofs) carries through
+        # read off the photon so a non-standard photon_dofs (extra massless dofs) carries through
         rho_g0 = float(self.photon.dofs) * math.pi**2 / 30 * T**4
         self._closure = dict(
             rho_EM0=rho_e0 + rho_g0,
@@ -508,137 +508,3 @@ class NeffATAOExperiment(NeffNoMixingExperiment):
             dm2_21=float(mix.dm2_21),
             dm2_31=float(self.bath.osc.dm2_31),
         )
-
-
-class NeffBSMExperiment(NeffNoMixingExperiment):
-    """Scenario iia of arXiv:2603.22391: an equilibrium scalar phi + dark photon A' in the EM bath.
-
-    The relic has no collision terms, so it enters only through the EM equation of state.
-    """
-
-    def neff_expected(self):
-        # no closed form under BSM dofs, so the results page gets no reference line
-        return (None, None) if self.cfg.model.bsm.enabled else super().neff_expected()
-
-    def _condition_counts(self):
-        # gate_points decouples the grids: the gate walks its points in a loop and stays small
-        ev = self.cfg.evaluation
-        return {"mass": int(ev.num_masses), "r": int(ev.num_r)}, ev.gate_points
-
-    def _bsm_r_centre(self):
-        """(centre r baked into the species specs, r bounds or None)."""
-        b = self.cfg.model.bsm
-        if b.r_bounds is None:
-            return float(b.r), None
-        bounds = [float(v) for v in b.r_bounds]
-        return 0.5 * (bounds[0] + bounds[1]), bounds
-
-    def init_physics_pre(self):
-        super().init_physics_pre()
-        b = self.cfg.model.bsm
-        r_c, r_bounds = self._bsm_r_centre()
-        species = []
-        if bool(b.enabled):
-            m_phi = float(b.m_phi)
-            assert m_phi > 0.0 and r_c > 0.0, "model.bsm.m_phi and model.bsm.r must be positive"
-            species = [
-                {"dofs": int(b.phi_dofs), "mass": m_phi, "r_scaled": False},
-                {"dofs": int(b.ap_dofs), "mass": r_c * m_phi, "r_scaled": True},
-            ]
-        # m_phi(c) = m_phi * 10**(width*c); width=0 drops the axis for a per-point march
-        mass_width = float(b.log_mass_width)
-        mass = LogAxis(mass_width) if mass_width > 0.0 else None
-        r = None if r_bounds is None else LinearAxis(*r_bounds)
-        assert r is None or mass is not None, "model.bsm.r_bounds needs log_mass_width > 0"
-        self.condition_prior = ConditionPrior(mass=mass, r=r)
-        if self.condition_prior.dim:
-            assert bool(b.enabled), "conditioning on m_phi needs model.bsm.enabled"
-            assert not self.cfg.model.neutrino_fd, "the neutrino_fd head has no condition channel"
-            for mod in self.cfg.particles.modules:
-                mod.condition_dim = self.condition_prior.dim
-        # retarget the EM node the same way the parent retargets it to EMParticle
-        e = self.cfg.electron_particle
-        with open_dict(e):
-            e._target_ = "experiments.neff.particle.BSMEMParticle"
-            e.bsm_species = species
-            e.bsm_n_dist = int(b.n_dist)
-            e.condition_dim = self.condition_prior.dim
-
-    def init_physics_post(self):
-        super().init_physics_post()
-        m = self.cfg.model
-
-        # the reference must share the march's EoS and its k-truncation
-        self._ref_bsm = self.electron.bsm_reference()
-        self.T_EM_asymptote = self._asymptote(self._ref_bsm)
-        # the scalar attribute stays the c=0 reference point; eval_asymptote is per control point
-        scales = (
-            [float(s) for s in self.condition_prior.value("mass", self.eval_conditions)]
-            if "mass" in self.condition_prior
-            else [1.0] * self.eval_conditions.shape[0]
-        )
-        self.eval_masses = [float(m.bsm.m_phi) * s for s in scales]
-        self.eval_r = (
-            [float(v) for v in self.condition_prior.value("r", self.eval_conditions)]
-            if "r" in self.condition_prior
-            else None
-        )
-        self.eval_asymptote = [
-            self._asymptote(
-                self.electron.bsm_reference(
-                    scale=s, r=None if self.eval_r is None else self.eval_r[i]
-                )
-            )
-            for i, s in enumerate(scales)
-        ]
-        T0 = float(self.electron.temperature)
-        T_start = T0 * float(m.electron.mass0) / math.exp(self.logx0)  # T at x0, in m_e's units
-        if not self.em_only:  # em_only is also the vehicle for starting at decoupling on purpose
-            assert T_start > 10.0, f"x0 at T = {T_start:.3g} MeV is past weak freeze-out"
-
-    @torch.no_grad()
-    def _endpoint_by_mass(self):
-        """(T_EM/T0, N_eff or None under em_only) per eval control point; ends at condition0."""
-        condition = self.eval_conditions
-        for p in (self.electron, self.photon):
-            p.prepare(condition)
-        T_ratio = (self.electron.get_temperature() / self.electron.temperature).tolist()
-        neff = None
-        if not self.em_only:
-            rho_em = self.photon.get_energy_density() + self.electron.qed_energy_density
-            e_tot = torch.zeros_like(rho_em)
-            for nu in self.particles:
-                nu.prepare(condition)
-                e_tot = e_tot + nu.get_energy_density()
-            neff = neff_from_densities(e_tot, rho_em).tolist()
-        for p in (self.electron, self.photon, *self.particles):
-            p.prepare(self.condition0)
-        return T_ratio, neff
-
-    def npz_arrays_extra(self):
-        if not self.condition_prior.dim:
-            return {}
-        T_ratio, neff = self._endpoint_by_mass()
-        arrays = {"m_phi": self.eval_masses, "T_EM_ratio_by_mass": T_ratio}
-        if neff is not None:
-            arrays["neff_by_mass"] = neff
-        arrays["T_EM_ratio_asymptote_by_mass"] = self.eval_asymptote
-        if self.eval_r is not None:
-            arrays["r_by_point"] = self.eval_r
-        return arrays
-
-    def npz_meta_extra(self):
-        b = self.cfg.model.bsm
-        r_c, r_bounds = self._bsm_r_centre()
-        return dict(
-            **super().npz_meta_extra(),
-            bsm_enabled=bool(b.enabled),
-            bsm_m_phi=float(b.m_phi),
-            bsm_r=r_c,  # the centre r under r conditioning; per-point r is in r_by_point
-            bsm_r_bounds=r_bounds,
-            bsm_log_mass_width=float(b.log_mass_width),
-        )
-
-
-class NeffBSMATAOExperiment(NeffBSMExperiment, NeffATAOExperiment):
-    """The BSM equation of state on the ATAO mixing leg; the matter term never sees phi/A'."""
