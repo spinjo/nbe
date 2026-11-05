@@ -27,12 +27,12 @@ def _largest_remainder(shares, total):
 
 
 def _map_forward(mapping, inputs):
-    """(p (..., n_out, 4), det) for the final state in madspace's z-aligned frame."""
+    """(p (..., n_out, 4), det) for the final state in madspace's z-aligned frame. Inputs are
+    (*randoms, e_cm, *masses); rows outside the physical phase space have det 0."""
     out = mapping.map_forward(inputs)
-    p = torch.stack(out[2:-1], dim=-2)  # stack copies out of madspace's recycled pool
-    det = out.det.clone()
-    # extreme e_cm yields non-finite dets; zero them
-    return p, torch.where(torch.isfinite(det), det, 0.0)
+    p = torch.stack(out[2:-1], dim=-2)
+    e_cm, *masses = inputs[mapping.random_dim() :]
+    return p, torch.where(torch.isfinite(out.det) & (e_cm >= sum(masses)), out.det, 0.0)
 
 
 @dataclass(frozen=True)

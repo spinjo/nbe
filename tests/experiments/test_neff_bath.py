@@ -249,7 +249,7 @@ def test_thermal_mass_scattering_on_m_kin_shell_balanced(y1):
 
 
 def test_thermal_mass_annihilation_threshold_moves_to_2_m_kin():
-    """madspace does not mask sub-threshold rows, so pin that their integrand stays negligible."""
+    """Draws below s = 4 m_kin^2 have det 0; the kept ones sit on the kinetic shell."""
     parts = _thermal_nu_e_parts()
     em = parts[0]
     term = NeutrinoElectronAnnihilation(
@@ -259,16 +259,12 @@ def test_thermal_mass_annihilation_threshold_moves_to_2_m_kin():
     with torch.no_grad():
         p, det = term.sample_phase_space(4096, y1=torch.full((1, 1), 2.0))
         rows = p.shape[:-2]
+        kept = det > 0
+        assert int(kept.sum()) > 0 and int((~kept).sum()) > 0
         s = 2.0 * minkowski_inner(p[..., 0, :], p[..., 1, :])
-        above = s >= 4 * em.mass**2
-        between = (s >= 4 * em.mass_vac**2) & ~above
-        assert int(above.sum()) > 0 and int(between.sum()) > 0
-        assert float(det[between].max()) < 1e-6 * float(det[above].median())
+        assert (s[kept] >= 4 * (em.mass**2).expand(rows)[kept] * (1 - 1e-12)).all()
         for leg in (2, 3):
-            got = _mass2(p[..., leg, :])[above]
-            torch.testing.assert_close(got, (em.mass**2).expand(rows)[above], rtol=1e-10, atol=0)
+            got = _mass2(p[..., leg, :])[kept]
+            torch.testing.assert_close(got, (em.mass**2).expand(rows)[kept], rtol=1e-10, atol=0)
         Lambda, gain, _, _ = term.get_Lambda(p)
-        assert (Lambda[above].abs() <= 1e-10 * gain[above]).all()
-        weight = term.get_amplitude(p) * det
-        leak = float((weight * Lambda)[~above].abs().sum())
-        assert leak < 1e-9 * float((weight * gain)[above].sum())
+        assert (Lambda[kept].abs() <= 1e-10 * gain[kept]).all()
