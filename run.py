@@ -1,5 +1,10 @@
 """Load config and launch the experiment: python run.py --config-name=phi4_1 exp_type=phi4_1 ..."""
 
+import os
+
+# MC draws resized every step fragment torch's default CUDA cache; expandable segments do not
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import hydra
 
 from experiments.best.experiment import BestThermalizationExperiment
