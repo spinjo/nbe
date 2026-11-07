@@ -11,6 +11,7 @@ from experiments.best.experiment import BestThermalizationExperiment
 from experiments.detbal.experiment import DetailedBalanceExperiment
 from experiments.neff.experiment import NeffATAOExperiment, NeffNoMixingExperiment
 from experiments.neff.experiment_thermalscalar import NeffThermalScalarExperiment
+from experiments.neff_alp.experiment import NeffAlpExperiment
 from experiments.phi4.experiment import Phi4SingleExperiment
 from experiments.phi4.experiment_n import Phi4NExperiment
 
@@ -21,6 +22,7 @@ EXPERIMENTS = {
     "neff": NeffNoMixingExperiment,
     "neff_atao": NeffATAOExperiment,
     "neff_thermalscalar": NeffThermalScalarExperiment,
+    "neff_alp": NeffAlpExperiment,
     "best_2to2": BestThermalizationExperiment,
     "best_2to3": BestThermalizationExperiment,
 }

@@ -1,0 +1,14 @@
+# 2602.11100 Fig. 6 right: Primakoff a f <-> gamma f off e, mu, tau and (T >= 1 GeV) the quarks,
+# photon plasma mass 2602 (2.17); one (g_agamma, T_in) per run, F = 0 at T_in.
+defaults:
+ - alp_lepton
+ - _self_
+
+exp_name: alp_photon
+
+model:
+ alp_coupling:
+  channel: primakoff
+
+evolution:
+ logx_min: null            # from model.alp_coupling.t_in_gev

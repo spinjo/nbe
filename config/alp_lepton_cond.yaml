@@ -1,0 +1,31 @@
+# alp_lepton conditioned on f_a: one march gives the Fig. 6 left curve of one lepton (e, mu or tau).
+defaults:
+ - alp_lepton
+ - override /training: natgrad_gram
+ - _self_
+
+exp_name: alp_lepton_cond
+
+model:
+ alp_coupling:
+  fa_gev: 3.1623e5         # centre 10^5.5
+  log_width: 2.75          # eval rows 1e3 .. 1e8, the full Fig. 6 range
+
+particle0:
+ net:                      # conditional head
+  hidden_channels: 32
+  hidden_layers: 2
+
+training:
+ natgrad:
+  chunk_size: 250
+
+picard:
+ min_iters: 30             # fewer under-applies each step
+ max_iters: 60             # above min_iters: min = max rejects every step
+
+pretrain:
+ gate_strict: false        # the seed's own MC deficit exceeds the gate tol
+
+evaluation:
+ num_coupling: 21          # 1e3 .. 1e8 by 0.25 decade

@@ -107,6 +107,7 @@ class AbstractParticle(Module):
         self.mass_shift = None  # callable -> mass^2 added to the vacuum mass, e.g. a self-energy
         self.logx = 0.0  # log freeze-out clock (logx=0 <-> x=1)
         self.equilibrium_partner = None  # non-learned reference; None = be your own reference
+        self.clock = None  # the bath's clock: T = T0 tau(logx); None holds T0
         self.generator = None  # y-proposal; None on species carrying no mixture
         self.condition = None  # set by prepare()
         self.mass = None  # set by prepare(); theta-independent
@@ -128,8 +129,20 @@ class AbstractParticle(Module):
     def reinit_generator_params(self, sub_seed: int | None = None):
         """Redraw the learned generator in place; a particle without one has nothing to redraw."""
 
+    @property
+    def clock(self):
+        return self._clock
+
+    @clock.setter
+    def clock(self, clock):
+        # the reference sits at its owner's bath T, never at a learned one
+        self._clock = clock
+        if self.equilibrium_partner is not None:
+            self.equilibrium_partner.clock = clock
+
     def get_temperature(self):
-        return self.temperature * self.condition.new_ones(self.condition.shape[0])
+        T = self.temperature if self.clock is None else self.temperature * self.clock.tau(self.logx)
+        return T * self.condition.new_ones(self.condition.shape[0])
 
     def get_chemical_potential(self):
         return self.condition.new_zeros(self.condition.shape[0])

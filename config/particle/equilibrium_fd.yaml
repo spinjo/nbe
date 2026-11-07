@@ -1,0 +1,7 @@
+# the N_eff fd tier's neutrinos: a trainable (T, mu) Fermi-Dirac in place of the learned spectrum;
+# one override per neutrino module (particle@particle{0,1}=equilibrium_fd, particle2 on ATAO tiers)
+defaults:
+ - equilibrium_learned
+ - _self_
+
+num_quad: 32  # 16 Laguerre nodes leave the FD moments short of the fd runs' 1e-8 pin tolerance

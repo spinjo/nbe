@@ -28,7 +28,7 @@ class ConstAmpCollision(CollisionTerm):
 class PosLambdaCollision(ConstAmpCollision):
     """Force Lambda = +1 so integrand = det >= 0."""
 
-    def get_Lambda(self, p):
+    def get_Lambda(self, p, occupancies=None):
         o = torch.ones(p.shape[:-2], dtype=p.dtype, device=p.device)  # (Ns, N)
         return o, o, torch.zeros_like(o), torch.zeros_like(o)
 

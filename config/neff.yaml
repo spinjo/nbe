@@ -45,7 +45,6 @@ model:
  GF: 1.1663787e-11          # MeV^-2
  mP: 1.22089e22             # MeV
  processes: all
- neutrino_fd: false         # Fermi-Dirac ansatz
 
 electron_particle:
  num_quad: 64

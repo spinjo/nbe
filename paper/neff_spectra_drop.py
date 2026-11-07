@@ -1,5 +1,6 @@
 """neff_evolution/neff_spectra.npz for neff_evolution.py's page 2, from two finished neff runs that
-differ only in model.neutrino_fd: the spectral arm (false) and the equilibrium-ansatz arm (true).
+differ only in the neutrino particle group: the spectral arm (learned) and the equilibrium-ansatz arm
+(equilibrium_fd on every neutrino module).
 
 Each run's plots_0/endpoint_spectra.npz holds f of the three mass eigenstates at the end of the march
 on the comoving grid y; they are rotated to flavours with the vacuum PMNS, F_a = sum_i |U_ai|^2 f_i.
@@ -33,8 +34,8 @@ def load_arm(exp_dir, run):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("exp_dir", help="e.g. runs/neff_table")
-    ap.add_argument("--spectral", required=True, help="run_name of the neutrino_fd=false arm")
-    ap.add_argument("--ansatz", required=True, help="run_name of the neutrino_fd=true arm")
+    ap.add_argument("--spectral", required=True, help="run_name of the learned-spectrum arm")
+    ap.add_argument("--ansatz", required=True, help="run_name of the equilibrium_fd arm")
     args = ap.parse_args()
 
     y, f_spectral = load_arm(args.exp_dir, args.spectral)

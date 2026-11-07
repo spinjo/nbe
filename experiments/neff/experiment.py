@@ -31,6 +31,15 @@ from experiments.neff.particle import PhotonParticle
 from experiments.neff.plots import PROC_LABELS, eval_plotter, train_plotter
 
 
+def _fd_modules(cfg):
+    return [m._target_ == "beans.particle.EquilibriumParticle" for m in cfg.particles.modules]
+
+
+def neutrino_fd(cfg):
+    """The fd tier: the neutrinos are equilibrium_fd's trainable (T, mu) Fermi-Dirac."""
+    return all(_fd_modules(cfg))
+
+
 class NeffNoMixingExperiment(MarchingExperiment):
     _train_plotter = staticmethod(train_plotter)
     _eval_plotter = staticmethod(eval_plotter)
@@ -41,22 +50,11 @@ class NeffNoMixingExperiment(MarchingExperiment):
     def init_physics_pre(self):
         m = self.cfg.model
         self.condition_prior = ConditionPrior()
-        fd = bool(m.neutrino_fd)
         mods = self.cfg.particles.modules
         assert len(mods) == len(self.SPECIES_SPECS), f"one module per spec {self.SPECIES_SPECS}"
+        assert len(set(_fd_modules(self.cfg))) == 1, "equilibrium_fd on every neutrino or none"
         for mod, name in zip(mods, self.SPECIES_SPECS, strict=True):
             apply_species_spec(mod, getattr(m, name))
-            if fd:
-                # cross-check arm: a trainable (T, mu) Fermi-Dirac instead of a learned spectrum
-                gk = mod.generator_kwargs
-                with open_dict(mod):
-                    mod._target_ = "beans.particle.EquilibriumParticle"
-                    mod.learn_temperature = True
-                    mod.learn_chemical_potential = True
-                    mod.condition_dim = 0
-                    mod.n_dist = gk.n_dist
-                    mod.num_quad = gk.num_quad
-                    mod.pop("generator_kwargs")
 
         e = apply_species_spec(self.cfg.electron_particle, m.electron)
         with open_dict(e):
@@ -167,7 +165,7 @@ class NeffNoMixingExperiment(MarchingExperiment):
 
     def npz_meta_extra(self):
         """Provenance every neff arm carries; subclasses add their own leg's inputs on top."""
-        return dict(neutrino_fd=bool(self.cfg.model.neutrino_fd))
+        return dict(neutrino_fd=neutrino_fd(self.cfg))
 
     def npz_arrays_extra(self):
         """Hook: extra npz arrays that are not per-committed-step."""

@@ -1,6 +1,7 @@
 """beans/bath.py: inner-MC reduction, step term, breakdown, kappa and the per-process allocation."""
 
 import math
+import types
 
 import pytest
 import torch
@@ -309,3 +310,13 @@ def test_a_blown_up_step_does_not_poison_the_allocation():
     _commit(bath, [float("nan"), float("inf")])
     assert bath._shares[0] == good
     assert sum(bath._allocation_counts(0, 400)) == 400
+
+
+def test_a_clock_sets_hubble_per_row():
+    """With a clock, H is the clock's H(logx) on every row, whatever the species carry."""
+    p = direct_particle(n_dist=5)
+    clock = types.SimpleNamespace(hubble=lambda logx: 3.0 + logx)
+    bath = Bath([p], clock=clock)
+    p.set_logx(0.5)
+    p.prepare(torch.zeros(4, 0))
+    torch.testing.assert_close(bath.get_hubble(), torch.full((4, 1, 1), 3.5))

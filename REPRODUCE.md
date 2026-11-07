@@ -124,7 +124,8 @@ for s in 0 1 2 3 4 5; do
   python run.py -cn neff_precision seed=$s exp_name=neff_table run_name=L1_fd_s$s evaluate=false \
       model.mixing.sin2_th12=0 model.mixing.sin2_th13=0 model.mixing.sin2_th23=0 \
       model.background.qed_order=0 model.background.thermal_mass=false \
-      model.neutrino_fd=true training.pin_tol=1.0e-8
+      particle@particle0=equilibrium_fd particle@particle1=equilibrium_fd \
+      particle@particle2=equilibrium_fd training.pin_tol=1.0e-8
 done
 # + spectral distortions
 python run.py -cn neff_precision seed=0 exp_name=neff_table run_name=L1s evaluate=false \
@@ -143,7 +144,8 @@ grep -H "Final: N_eff" runs/neff_table/*/out_0.log
 Figure 3 left and middle: the `L3` run above and its twin with Fermi-Dirac neutrinos
 ```bash
 python run.py -cn neff_precision seed=0 exp_name=neff_table run_name=L3_fd evaluate=false \
-    model.neutrino_fd=true training.pin_tol=1.0e-8
+    particle@particle0=equilibrium_fd particle@particle1=equilibrium_fd \
+    particle@particle2=equilibrium_fd training.pin_tol=1.0e-8
 python paper/neff_evolution_drop.py runs/neff_table L3
 python paper/neff_spectra_drop.py runs/neff_table --spectral L3 --ansatz L3_fd
 python paper/neff_evolution.py

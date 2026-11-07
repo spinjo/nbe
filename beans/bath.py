@@ -57,10 +57,14 @@ class CollisionBreakdown:
 
 
 class Bath:
-    def __init__(self, particles, mP, mass0, madnis=None):
+    def __init__(self, particles, mP=None, mass0=None, madnis=None, clock=None):
+        """H from the species' energy density and the Planck mass mP (mass0: the clock mass), or
+        from a clock's H(logx), e.g. gstar.SMClock with a running g*."""
+        assert mP is None or clock is None, "H from mP or from a clock, not both"
         self.particles = particles
         self.mP = mP
         self.mass0 = mass0
+        self.clock = clock
         self.process_list = []  # derived classes fill these
         self.process_list_by_particle = {}
 
@@ -73,6 +77,9 @@ class Bath:
 
     def get_hubble(self):
         condition = self.particles[0].condition
+        if self.clock is not None:
+            hubble = self.clock.hubble(self.particles[0].logx)
+            return condition.new_full((condition.shape[0], 1, 1), hubble)
         x = condition.new_full((condition.shape[0], 1, 1), math.exp(self.particles[0].logx))
         grav = 1 / (self.mP * x / self.mass0).clamp(min=self.tiny) ** 2
         rho_total = sum(p.get_energy_density().view(-1, 1, 1) for p in self.particles)
@@ -251,11 +258,14 @@ class CollisionTerm:
     def __repr__(self):
         return "".join(map(str, self.idxs_in)) + "<->" + "".join(map(str, self.idxs_out))
 
-    def collision_contribution(self, nsamples, y1):
-        """The net, gain, loss and kappa integrands of nsamples inner draws per outer row."""
+    def collision_contribution(self, nsamples, y1, occupancies=None):
+        """The net, gain, loss and kappa integrands of nsamples inner draws per outer row.
+        occupancies {bath idx: y -> f} sets those species' legs in place of their get_f."""
         p, det = self.sample_phase_space(nsamples, y1=y1)
-        Lambda, Lambda_gain, Lambda_loss, kappa_Lambda = self.get_Lambda(p)
-        prefactor = self.multiplicity * self.get_amplitude(p) * det
+        Lambda, Lambda_gain, Lambda_loss, kappa_Lambda = self.get_Lambda(p, occupancies)
+        # |M|^2 only on the phase space: a dropped row's zeroed momenta are 0/0 in any propagator
+        amplitude = torch.where(det > 0, self.get_amplitude(p), 0.0)
+        prefactor = self.multiplicity * amplitude * det
         return {
             "net": prefactor * Lambda,
             "gain": prefactor * Lambda_gain,
@@ -315,7 +325,10 @@ class CollisionTerm:
         _, trafo_inv = trafo_to_z_axis(p1_bcast, p_rest_sum)
         p_final = matmul_small(p, trafo_inv.transpose(-1, -2))
         p_lab = torch.cat([torch.stack([p1_bcast, *p_rest], dim=-2), p_final], dim=-2)
-        p_lab.masked_fill_(~(det_out >= self.tiny).unsqueeze(-1).unsqueeze(-1), 0.0)
+        # dropped rows have det 0 and zeroed momenta, which keep get_f finite
+        keep = det_out >= self.tiny
+        p_lab.masked_fill_(~keep.unsqueeze(-1).unsqueeze(-1), 0.0)
+        det_out = det_out.where(keep, 0.0)
 
         # one determinant factor per freely-sampled incoming leg; the fixed leg i1 is not integrated
         factors = []
@@ -333,12 +346,13 @@ class CollisionTerm:
         ys = p[..., 1:].square().sum(dim=-1).clamp(min=self.tiny).sqrt()
         return ys.clamp(min=self.f_eval_floor).unbind(dim=-1)
 
-    def get_Lambda(self, p):
+    def get_Lambda(self, p, occupancies=None):
         idxs = self.idxs_in + self.idxs_out
         n_in = len(self.idxs_in)
 
         ys = self._leg_momenta(p)
-        fs = [self.particles[idx].get_f(y) for idx, y in zip(idxs, ys, strict=True)]
+        get_f = {i: self.particles[i].get_f for i in idxs} | (occupancies or {})
+        fs = [get_f[idx](y) for idx, y in zip(idxs, ys, strict=True)]
         blocked = [1 + self.particles[idx].sign * f for idx, f in zip(idxs, fs, strict=True)]
         f_in, f_out = fs[:n_in], fs[n_in:]
         blocked_in, blocked_out = blocked[:n_in], blocked[n_in:]

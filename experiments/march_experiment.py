@@ -18,7 +18,7 @@ from beans.ode import (
     PicardConfig,
     PIController,
 )
-from beans.pretrain import fisher_rao_weights
+from beans.pretrain import fisher_rao_weights, pretrain_batches
 from experiments.base_experiment import BaseExperiment
 from experiments.eval_utils import (
     collision_breakdown_features,
@@ -176,7 +176,7 @@ class MarchingExperiment(BaseExperiment):
             residuals, weights = [], []
             for particle, y in zip(self.particles, self.val_grids, strict=True):
                 particle.prepare(self.gate_conditions[i : i + 1])
-                target = particle.equilibrium_g(y)
+                target = self._boundary_target(particle, y)
                 residuals.append(particle.live_g(y) - target)
                 # zero log q: a deterministic grid has no sampling density to divide out
                 weights.append(fisher_rao_weights(torch.zeros_like(target), target))
@@ -186,6 +186,40 @@ class MarchingExperiment(BaseExperiment):
         for particle in self.particles:
             particle.prepare(self.condition0)
         return self._record_validation(*worst)
+
+    def _boundary_seed(self, particle, condition):
+        """Hook: the x0 seed at these rows as (occupancy, log_n), y -> f/f_eq and the (rows,)
+        ln(n_target/n_eq); None = equilibrium."""
+        return None
+
+    def _boundary_target(self, particle, y):
+        """The x0 fit target in fit_quantity units at the particle's prepared rows."""
+        target = particle.equilibrium_g(y)
+        seed = self._boundary_seed(particle, particle.condition)
+        return target if seed is None else target * seed[0](y)
+
+    def _boundary_log_n(self, particle, condition):
+        seed = self._boundary_seed(particle, condition)
+        return None if seed is None else seed[1]
+
+    def make_batch(self):
+        batches = pretrain_batches(
+            self.particles,
+            self.condition0,
+            self.cfg.training.batchsize,
+            self.condition_prior,
+            lambda particle: lambda y: self._boundary_target(particle, y),
+        )
+        out = []
+        for (condition, y, target, weights), particle in zip(batches, self.particles, strict=True):
+            log_n = self._boundary_log_n(particle, condition)
+            if log_n is not None:
+                # the Fisher-Rao weight 1/(q t) weights a row by its target abundance; divide it
+                # out, as the stepper's row units do in the march
+                weights = weights * (-log_n).exp()
+                weights = weights / weights.mean()
+            out.append((condition, y, target, weights))
+        return out
 
     def train(self):
         self._pretrain_prepare()
@@ -211,22 +245,35 @@ class MarchingExperiment(BaseExperiment):
         self.e_start = sum(self.e_start_species)
 
     def _check_pretrain_gate(self):
-        """Refuse to march a pretrain that missed equilibrium, gated on the worst |n/n_eq - 1|."""
+        """Refuse to march a pretrain that missed equilibrium, gated on the worst |n/n_eq - 1| over
+        species and gate rows: the centre row alone passes a seeded conditional march whose edge
+        rows are off. Without axes the one row is condition0."""
 
         def evaluate():
-            rels = []
+            per = [[] for _ in self.particles]
             for particle in self.particles:
                 particle.set_logx(self.logx0)
+            for i in range(self.gate_conditions.shape[0]):
+                rows = self.gate_conditions[i : i + 1]
+                for j, particle in enumerate(self.particles):
+                    particle.prepare(rows)
+                    n = particle.get_number_density().mean().item()
+                    n_eq = particle.equilibrium_partner.get_number_density().mean().item()
+                    log_n = self._boundary_log_n(particle, rows)
+                    n_target = n_eq if log_n is None else n_eq * log_n.exp().mean().item()
+                    per[j].append(abs(n / n_target - 1.0))
+            for particle in self.particles:
                 particle.prepare(self.condition0)
-                n = particle.get_number_density().mean().item()
-                n_eq = particle.equilibrium_partner.get_number_density().mean().item()
-                rels.append(abs(n / n_eq - 1.0))
+            # torch's max propagates a nan, which then fails the gate
+            rels = [float(torch.tensor(v).max()) for v in per]
+            worst = float(torch.tensor(rels).max())
             desc = (
-                f"Pretrain gate at x0: max|n/n_eq-1|={max(rels):.2%} over {len(rels)} species "
+                f"Pretrain gate at x0: max|n/n_eq-1|={worst:.2%} over {len(rels)} species x "
+                f"{self.gate_conditions.shape[0]} rows "
                 f"(per-species {[f'{r:.2%}' for r in rels]}, "
                 f"tol={float(self.cfg.pretrain.gate_tol):.2%})"
             )
-            return max(rels), desc
+            return worst, desc
 
         enforce_pretrain_gate(
             self,
@@ -416,7 +463,7 @@ class MarchingExperiment(BaseExperiment):
                 for ip, particle in enumerate(self.particles)
             ]
             # B=Ns for the collision; every species, since a process may sample a partner as a leg
-            for particle in self.particles:
+            for particle in self.bath.particles:
                 particle.prepare(self.condition0.expand(Ns, -1))
             self.eval_x.append(self._clock_value(logx))
             parts = []
