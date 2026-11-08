@@ -460,7 +460,7 @@ class BaseExperiment:
         # flows are built lazily at the first collision, so the bath applies them then
         bath, flows = self.bath, state.get("madnis_flows")
         if bath is not None and flows:
-            bath.madnis.load_state(flows)
+            bath.madnis.load_state_dict(flows)
 
     def _save_state(self):
         if not self.cfg.save:

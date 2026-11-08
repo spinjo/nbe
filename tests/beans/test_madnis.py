@@ -293,8 +293,9 @@ def test_stash_law_is_scale_free_and_counts_masked_events():
     assert proc.madnis.stash.masked == pytest.approx(3 / integrand.numel())
 
 
-def test_madnis_state_roundtrip_reproduces_scores():
-    """A saved state loaded into a fresh bath before its lazy build scores fixed v identically."""
+@pytest.mark.parametrize("built", [False, True])
+def test_madnis_state_roundtrip_reproduces_scores(built):
+    """A saved state loaded before or after the lazy build scores fixed v identically."""
     p = direct_particle(mass=1.0, is_boson=True)
     p.prepare(torch.zeros(1, 0))
     src = _built_bath(p, perturb=False)
@@ -304,8 +305,10 @@ def test_madnis_state_roundtrip_reproduces_scores():
     proc.madnis.train_step()  # move off identity
 
     dst = madnis_bath([p], (0, 0), (0, 0, 0), madnis=MADNIS_CFG)
-    dst.madnis.load_state(src.madnis.state_dict())
-    dst.madnis.build(torch.device("cpu"))
+    if built:
+        dst.madnis.build(torch.device("cpu"))
+    dst.madnis.load_state_dict(src.madnis.state_dict())
+    dst.madnis.build(torch.device("cpu"))  # a no-op on built flows
     torch.testing.assert_close(
         dst.process_list[0].madnis.score(stash.v, stash.cond, stash.row),
         proc.madnis.score(stash.v, stash.cond, stash.row),

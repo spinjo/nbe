@@ -16,6 +16,7 @@ use_float64: true
 save: true
 save_source: true
 save_trajectory: true # per-step march states into states/*.pt
+save_madnis_trajectory: false # with save_trajectory, also the MadNIS flows at every step (large)
 warm_start_idx: null
 
 train: true

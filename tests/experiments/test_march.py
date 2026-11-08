@@ -217,6 +217,7 @@ def test_march_builds_only_what_interval_needs(logx0, logx_max, madnis, pretrain
         cfg=OmegaConf.create(
             {"collision": {"madnis": {"enabled": madnis, "pretrain": {"enabled": pretrain}}}}
         ),
+        trajectory=types.SimpleNamespace(flows=None),
         built=0,
         drove=0,
     )

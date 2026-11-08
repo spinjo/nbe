@@ -109,10 +109,12 @@ class MarchingExperiment(BaseExperiment):
 
     def _init_march(self):
         """The stepping scaffold every marching experiment shares; call from init_physics_post."""
+        record_flows = self.cfg.save_trajectory and self.cfg.save_madnis_trajectory
         self.trajectory = ParameterTrajectory(
             torch.nn.ModuleList(self._trajectory_modules()),
             particles=self._trajectory_particles(),
             condition=self.condition0,
+            flows=self.bath.madnis if record_flows else None,
         )
         self.scheme = IntegratorScheme(self.cfg.evolution.integrator)
         self.controller = make_controller(self.cfg, self.scheme)
@@ -295,6 +297,9 @@ class MarchingExperiment(BaseExperiment):
                 self._build_stepper()
             return
         self._build_stepper()
+        # the pretrained proposal; not in _build_stepper, which an eval reruns
+        if self.trajectory.flows is not None:
+            self.trajectory.flows.snapshot(self.logx0)
         self._drive_march()
 
     def _build_stepper(self):

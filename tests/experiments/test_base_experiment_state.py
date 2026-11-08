@@ -63,8 +63,8 @@ def test_trajectory_and_refs_survive_warm_start(tmp_path):
     assert loaded.trajectory.logxs == saved.trajectory.logxs
     for logx in saved.trajectory.logxs:
         torch.testing.assert_close(
-            loaded.trajectory._snaps[logx]["0.net.generator_params"],
-            saved.trajectory._snaps[logx]["0.net.generator_params"],
+            loaded.trajectory.params.snaps[logx]["0.net.generator_params"],
+            saved.trajectory.params.snaps[logx]["0.net.generator_params"],
             rtol=0,
             atol=0,
         )

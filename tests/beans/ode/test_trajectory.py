@@ -40,5 +40,38 @@ def test_trajectory_roundtrip_and_nearest():
     traj2.load_state_dict(sd)
     assert traj2.logxs == [math.log(x) for x in [1.0, 2.0, 5.0, 10.0]]
     torch.testing.assert_close(
-        traj2._snaps[math.log(5.0)]["net.generator_params"], saved[5.0], rtol=0, atol=0
+        traj2.params.snaps[math.log(5.0)]["net.generator_params"], saved[5.0], rtol=0, atol=0
     )
+
+
+class _Flows:
+    """MadnisFlows stand-in: one process whose flow state is a single tensor."""
+
+    def __init__(self):
+        self.w = torch.zeros(3)
+
+    def state_dict(self):
+        return {"proc": {"w": self.w}}
+
+    def load_state_dict(self, state):
+        self.w.copy_(state["proc"]["w"])
+
+
+def test_trajectory_records_flows_without_rolling_them_back():
+    """Flow snapshots are copies that survive a round trip; a rollback leaves the flows."""
+    p = _particle()
+    condition = torch.zeros(1, 0)
+    flows = _Flows()
+    traj = ParameterTrajectory(p, [p], condition, flows=flows)
+    for x in [1.0, 2.0, 5.0]:
+        flows.w.fill_(x)
+        traj.snapshot(math.log(x))
+
+    traj.restore_nearest(math.log(2.0))
+    torch.testing.assert_close(flows.w, torch.full((3,), 5.0), rtol=0, atol=0)
+
+    traj2 = ParameterTrajectory(p, [p], condition, flows=flows)
+    traj2.load_state_dict(traj.state_dict())
+    assert traj2.flows.logxs == traj2.logxs
+    assert traj2.flows.restore_nearest(math.log(1.5)) == math.log(2.0)
+    torch.testing.assert_close(flows.w, torch.full((3,), 2.0), rtol=0, atol=0)

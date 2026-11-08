@@ -373,9 +373,11 @@ class MadnisFlows:
         """Flow parameters per process, keyed by Bath.process_keys, for _save_state."""
         return {key: m.state_dict() for key, m in self._samplers()}
 
-    def load_state(self, state):
-        """Stash a state_dict for the lazy flow build to apply; it then skips the seeded reinit."""
+    def load_state_dict(self, state):
+        """Load built flows now; lazy builds pick it up and skip the seeded reinit."""
         self._state = dict(state)
+        for key, m in self._samplers():
+            m._load(state[key])
 
     def training_step(self):
         """One update per flow off the stash its last solve-path draw left; needs grad."""
