@@ -3,11 +3,21 @@
 import pytest
 import torch
 
+from beans.condition import ConditionPrior, LinearAxis
 from beans.mlp import MLP
 from beans.natgrad import GramEighSolver, NaiveEighSolver
 
 from ...conftest import direct_particle, mlp_particle
-from .conftest import PIN_KNOBS, ConstBath, ConstParticle, LinearBath, iterate, make_stepper
+from .conftest import (
+    PIN_KNOBS,
+    BathDouble,
+    ConstBath,
+    ConstParticle,
+    LinearBath,
+    Step,
+    iterate,
+    make_stepper,
+)
 
 NS = 64
 Y = torch.linspace(0.05, 6.0, NS)
@@ -25,7 +35,7 @@ def eta_particle(Ns=NS, is_boson=True):
 def run_pin_solve(s, condition_s, y, target):
     """The production sequence minus the shape step: build the batch, bind it, run the pin solve."""
     p = s.particles[0]
-    w, g, q = s._gn_inputs(p, condition_s, y, 1.0, 1.0)
+    w, g, q, *_ = s._gn_inputs(p, condition_s, y, target)
     itr = iterate(ys=[y], g_targets=[target], weights=[w], qs=[q], gs=[g.reshape(-1)])
     s.optimizer.step_batch(s._pin_batch(condition_s, itr), apply=False)
     s.pins.solve(condition_s, [y], [q])
@@ -225,3 +235,38 @@ def test_pinned_moments_land_on_target_at_any_conditioning(solver_cls, diag_shif
     assert n == pytest.approx(n_t, rel=s.pins.tol)
     assert ebar == pytest.approx(ebar_t, rel=s.pins.tol)
     assert abs(s.pins.total[0].pin_n) > 1e-6 and abs(s.pins.total[0].pin_E) > 1e-6
+
+
+class TiltBath(BathDouble):
+    """A y-tilted decay, so number and mean energy both move."""
+
+    def __init__(self, particle):
+        self.particle = particle
+
+    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1):
+        g = self.particle.fit_quantity(self.particle.condition, y).detach()
+        return Step(step_term=-g * (3.0 + torch.tanh(y - 2.0)) / 6.0, std=1e-2 * g)
+
+
+def test_a_pinned_conditional_step_is_invariant_under_the_row_masses():
+    """Rows 8 decades apart in mass step to the same theta as equal rows."""
+
+    def step(decades):
+        torch.manual_seed(0)
+        p = mlp_particle(mass=1.0, n_dist=6)
+        forward = p.forward  # the row masses sit outside theta
+        p.forward = lambda c, y, *consts: forward(c, y, *consts) * 10.0 ** (decades * c[0])
+        stepper = make_stepper(
+            p,
+            TiltBath(p),
+            condition0=torch.zeros(1, 1),
+            condition_prior=ConditionPrior(a=LinearAxis(-1.0, 1.0)),
+            batchsize=NS,
+            picard={"fixed_iters": 2},
+        )
+        p.set_logx(0.0)
+        p.prepare(torch.zeros(NS, 1))
+        assert stepper.run_step(0.0, 0.1)["usable"] and stepper.pins.total[0].iters > 0
+        return torch.cat([t.detach().reshape(-1) for t in p.parameters()])
+
+    torch.testing.assert_close(step(4.0), step(0.0), rtol=0, atol=1e-5)

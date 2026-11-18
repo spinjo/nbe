@@ -82,10 +82,10 @@ class _Iterate:
     err_stds: list  # the target's damped MC noise
     live: list  # CollisionStepTerm at this iterate
     weights: list  # Fisher-Rao GN weights 1/(q*g)
-    qs: list  # density the batch was drawn from
+    qs: list  # draw density times the row unit
     gs: list  # fit_quantity at this theta and this draw
-    units: list  # the g unit of each species' absolute floors (_g_unit)
-    row_units: list  # (Ns,) row abundance over its max on a conditional march, else 1
+    units: list  # g unit of the absolute floors
+    row_units: list  # (Ns,) row mass g/q over its max on a conditional march, else 1
 
 
 class ODEStepper:
@@ -173,28 +173,25 @@ class ODEStepper:
         return particle.sample_outer(n_per_row)[0]
 
     @torch.no_grad()
-    def _gn_inputs(self, particle, condition, y, unit, row_unit):
-        # one forward pass, so the pre-GN IS-moment checkpoint costs no extra fit_quantity call;
-        # q carries n_row/n_max, as 1/(q g) alone weights conditional rows by n
-        q = particle.outer_log_prob(y).reshape(-1).exp().detach() * row_unit
+    def _gn_inputs(self, particle, condition, y, g_minus):
+        """(weights, g, q, unit, row_unit) from one forward pass; q carries the row unit."""
+        q = particle.outer_log_prob(y).reshape(-1).exp().detach()
         g = particle.fit_quantity(condition, y).reshape(-1).detach()
-        return fisher_weight(q, g, self._fisher_floor(unit, row_unit)), g, q
+        row_unit = self._row_unit(q, g)
+        unit = (g_minus.abs() / row_unit).max()
+        q = q * row_unit
+        return fisher_weight(q, g, self._fisher_floor(unit, row_unit)), g, q, unit, row_unit
 
     def _fisher_floor(self, unit, row_unit):
         # on q*g, which carries row_unit twice
         return self.eps * unit * row_unit * row_unit
 
-    def _row_unit(self, particle):
-        """(Ns,) eta per row over its max on a conditional march, else 1."""
+    def _row_unit(self, q, g):
+        """(Ns,) row mass g/q (q is g's law over y) over its max on a conditional march, else 1."""
         if not self.condition_prior.dim:
             return 1.0
-        eta = particle.get_eta_density().reshape(-1).detach().abs()
-        return eta / eta.max()
-
-    @staticmethod
-    def _g_unit(g_minus, row_unit):
-        # absolute floors in max|g_minus| at the most abundant row: a tiny abundance stays visible
-        return (g_minus.abs() / row_unit).max()
+        mass = (g / q).abs()
+        return mass / mass.max()
 
     @torch.no_grad()
     def _residual_metrics(self, itr):
@@ -225,9 +222,10 @@ class ODEStepper:
                     + en.noisefree_rtol * g_targets[j].reshape(-1).abs()
                 )
                 chi.append(((r / sc.clamp(min=self.eps * units[j])) ** 2).mean())
-            else:  # err_std floored relative to its own max
-                floor = self.weight_rel_floor * std.max().clamp(min=self.eps * units[j])
-                z = r / std.clamp(min=floor)
+            else:  # err_std floored relative to its max, in row units
+                row = itr.row_units[j]
+                floor = self.weight_rel_floor * (std / row).max().clamp(min=self.eps * units[j])
+                z = r / std.clamp(min=floor * row)
                 chi.append((z * z).median())
         err_terms = None
         if all(e is not None for e in errs):
@@ -423,13 +421,11 @@ class ODEStepper:
             g_minuses.append(g_minus)
             live_steps.append(live)
 
-        row_units = [self._row_unit(p) for p in self.particles]
-        units = [self._g_unit(g, r) for g, r in zip(g_minuses, row_units, strict=True)]
         inputs = [
-            self._gn_inputs(p, condition, y, u, r)
-            for p, y, u, r in zip(self.particles, ys, units, row_units, strict=True)
+            self._gn_inputs(p, condition, y, g)
+            for p, y, g in zip(self.particles, ys, g_minuses, strict=True)
         ]
-        weights, gs, qs = (list(col) for col in zip(*inputs, strict=True))
+        weights, gs, qs, units, row_units = (list(col) for col in zip(*inputs, strict=True))
         return _Iterate(
             condition,
             ys,

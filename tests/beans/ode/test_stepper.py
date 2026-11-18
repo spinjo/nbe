@@ -311,22 +311,35 @@ def test_step_metrics_are_invariant_under_the_species_scale():
     assert second_step(2.0**-40) == pytest.approx(second_step(1.0), rel=1e-9)
 
 
-def test_conditional_rows_carry_equal_fisher_mass():
-    """Rows 1e8 apart in abundance carry equal Fisher mass <g,g>_W; 1/(q g) alone weights by n."""
-    eta = torch.tensor([1.0, 1e-4, 1e-8])
-    toy = ConstParticle(1.0)
-    toy.get_eta_density = lambda: eta
-    toy.fit_quantity = lambda condition, y: 0.3 * eta  # g follows each row's abundance
-    stepper = make_stepper(
-        toy,
-        ConstBath(const=0.0),
-        condition0=torch.zeros(1, 1),
-        condition_prior=ConditionPrior(a=LinearAxis(-1.0, 1.0)),
-        picard={"min_iters": 1},
-    )
-    row_unit = stepper._row_unit(toy)
-    unit = stepper._g_unit(0.3 * eta, row_unit)
-    w, g, _ = stepper._gn_inputs(toy, torch.zeros(3, 1), torch.ones(3), unit, row_unit)
-    assert float(unit) == pytest.approx(0.3)
-    mass = w * g * g
-    torch.testing.assert_close(mass, mass[:1].expand(3), rtol=1e-12, atol=0)
+class RowLinearBath(BathDouble):
+    """dg/dlogx = lam*g with a relative std."""
+
+    def __init__(self, particle, lam, rel_std):
+        self.particle, self.lam, self.rel_std = particle, lam, rel_std
+
+    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1):
+        g = self.particle.fit_quantity(self.particle._rho, y).detach()
+        return Step(step_term=self.lam * g, std=self.rel_std * g)
+
+
+def test_step_metrics_are_invariant_under_the_row_masses():
+    """Rows 8 decades apart in mass step with the same iters, fres, err and redchi2."""
+
+    def second_step(decades):
+        torch.manual_seed(0)
+        toy = ConstParticle(1.0)
+        forward = toy.forward  # the row masses sit outside theta
+        toy.forward = lambda c, y, *consts: forward(c, y, *consts) * 10.0 ** (decades * c[0])
+        stepper = make_stepper(
+            toy,
+            RowLinearBath(toy, lam=0.5, rel_std=1e-3),
+            condition0=torch.zeros(1, 1),
+            condition_prior=ConditionPrior(a=LinearAxis(-1.0, 1.0)),
+            picard={"min_iters": 1},
+        )
+        toy.prepare(torch.zeros(8, 1))
+        r1 = stepper.run_step(0.0, 0.1)
+        r2 = stepper.run_step(0.1, 0.2, old_solutions=[r1["solution_carry"]], dlogx_prevs=[0.1])
+        return r2["iters"], r2["fres"], r2["err"], *stepper.observer.redchi2
+
+    assert second_step(4.0) == pytest.approx(second_step(0.0), rel=1e-9)

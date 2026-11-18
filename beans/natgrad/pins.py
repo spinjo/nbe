@@ -169,9 +169,8 @@ class Pins:
 
     @torch.no_grad()
     def build(self, ys, g_targets, weights_list, qs_list, gs_list, units, fisher_floors):
-        """Per-species PinChannels, with the pre-GN (n, e) checkpoint `solve`'s fractions use. The
-        target moments gate each species' leverage; they and the checkpoint share one fetch. units
-        scales each species' eps floors; fisher_floors floors q*g in the relinearized weight."""
+        """Per-species PinChannels and the pre-GN (n, e) checkpoint `solve` uses. qs_list is in
+        row units, so rows weigh alike; units scales the eps floors; fisher_floors floors q*g."""
         pinned = [j for j, p in enumerate(self.particles) if p.supports_pins]
         self._fisher_floors = fisher_floors
         moments = []  # per pinned species: the target's (n, e), then the pre-GN fit's (n, e)
