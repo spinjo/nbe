@@ -90,9 +90,10 @@ def test_escat_sums_electron_and_positron_targets():
             idxs_in=(1, 0), idxs_out=(1, 0), particles=parts, me=ME, GF=1e-3, g=WEAK.bilinears((a,))
         )
         amp = term.get_amplitude(p)
-        ref = single_target(gL, gR) + single_target(gR, gL)
+        # the observed species' 2 states (nu, nubar) each see both targets
+        ref = 2.0 * (single_target(gL, gR) + single_target(gR, gL))
         torch.testing.assert_close(amp, ref, rtol=1e-10, atol=1e-12)
-        assert not torch.allclose(amp, 2.0 * single_target(gL, gR), rtol=1e-3)
+        assert not torch.allclose(amp, 4.0 * single_target(gL, gR), rtol=1e-3)
 
 
 def test_em_source_without_coupling():

@@ -237,6 +237,9 @@ class Bath:
 
 
 class CollisionTerm:
+    """get_amplitude is |M|^2 summed over the internal states of every leg, the observed one's too:
+    C = 1/(2 E1 g1) int ..., g1 the observed species' dofs, 2 E1 in Bath._draw_species."""
+
     def __init__(self, idxs_in, idxs_out, particles, multiplicity=1.0):
         self.particles = particles
 
@@ -258,6 +261,10 @@ class CollisionTerm:
     def __repr__(self):
         return "".join(map(str, self.idxs_in)) + "<->" + "".join(map(str, self.idxs_out))
 
+    @property
+    def g1(self):
+        return self.particles[self.idxs_in[0]].dofs
+
     def collision_contribution(self, nsamples, y1, occupancies=None):
         """The net, gain, loss and kappa integrands of nsamples inner draws per outer row.
         occupancies {bath idx: y -> f} sets those species' legs in place of their get_f."""
@@ -265,7 +272,7 @@ class CollisionTerm:
         Lambda, Lambda_gain, Lambda_loss, kappa_Lambda = self.get_Lambda(p, occupancies)
         # |M|^2 only on the phase space: a dropped row's zeroed momenta are 0/0 in any propagator
         amplitude = torch.where(det > 0, self.get_amplitude(p), 0.0)
-        prefactor = self.multiplicity * amplitude * det
+        prefactor = self.multiplicity * amplitude * det / self.g1
         return {
             "net": prefactor * Lambda,
             "gain": prefactor * Lambda_gain,

@@ -109,7 +109,8 @@ class NeutrinoElectronScattering(NuElectronTerm):
         s = me2 + 2.0 * minkowski_inner(p1, p2)  # (p1+p2)^2, p1 massless, p2^2 = me2
         t = -2.0 * minkowski_inner(p1, p3)  # (p1-p3)^2, both neutrinos massless
         u = 2.0 * me2 - s - t  # on-shell s+t+u = 2 me^2
-        return mx.nu_electron_weight(s, t, u, me2, gf2, self.ll, self.rr, self.lr)
+        w = mx.nu_electron_weight(s, t, u, me2, gf2, self.ll, self.rr, self.lr)
+        return self.g1 * w
 
 
 class NeutrinoElectronAnnihilation(NuElectronTerm):
@@ -122,12 +123,13 @@ class NeutrinoElectronAnnihilation(NuElectronTerm):
         s = 2.0 * minkowski_inner(p1, p2)  # (p1+p2)^2, massless neutrino pair
         t = me2 - 2.0 * minkowski_inner(p1, p3)  # (p1-p3)^2, p1 massless, p3^2 = me2
         u = 2.0 * me2 - s - t  # on-shell s+t+u = 2 me^2
-        return mx.nu_annihilation_weight(s, t, u, me2, gf2, self.ll, self.rr, self.lr)
+        w = mx.nu_annihilation_weight(s, t, u, me2, gf2, self.ll, self.rr, self.lr)
+        return self.g1 * w
 
 
 class NuNuInteraction(am.NeffCollisionTerm):
-    """Common nu-nu kinematics, all legs massless: 8 G_F^2 (a_s s^2 + a_u u^2) with u = -(s+t).
-    Subclasses set (a_s, a_u), summed over the modes their merged species bundles."""
+    """Common nu-nu kinematics, all legs massless: 8 G_F^2 g1 (a_s s^2 + a_u u^2), u = -(s+t).
+    Subclasses set (a_s, a_u): one observed state's sum over the partner modes."""
 
     a_s = 0.0
     a_u = 0.0
@@ -137,7 +139,7 @@ class NuNuInteraction(am.NeffCollisionTerm):
         s = 2.0 * minkowski_inner(p1, p2)  # (p1+p2)^2, massless pair
         t = -2.0 * minkowski_inner(p1, p3)  # (p1-p3)^2, both massless
         gf2, _ = self._comoving_couplings()  # massless: only the GF rescale
-        return 8.0 * gf2 * (self.a_s * s**2 + self.a_u * (s + t) ** 2)
+        return 8.0 * gf2 * self.g1 * (self.a_s * s**2 + self.a_u * (s + t) ** 2)
 
 
 class NeutrinoSelfInteraction(NuNuInteraction):

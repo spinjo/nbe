@@ -266,7 +266,8 @@ class ATAOCollisionTerm(NeffCollisionTerm):
         V1, F1 = self.state.frame_and_density(y1.clamp(min=self.f_eval_floor))
         # G is diagonal here, so kappa_i = Ghat_i + Lhat_i is affine in f_i like get_Lambda's rate
         net, gain, loss, kappa = _rates(k_g, k_l, F1, V1[..., self.species])
-        prefactor = self.multiplicity * det
+        # the kernels are one state's rate, shared by nu_i and nubar_i: |M|^2 summed over 2 states
+        prefactor = self.multiplicity * det * 2 / self.g1
         return {
             "net": prefactor * net,
             "gain": prefactor * gain,
