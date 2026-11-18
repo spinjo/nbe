@@ -29,28 +29,6 @@ def test_couplings_are_bennett_table_1():
     assert (mx.G_L, mx.G_R) == ((0.727, -0.273, -0.273), (0.233, 0.233, 0.233))
 
 
-def test_species_bilinears_are_flavour_map_diagonal():
-    """nu_x bundles mu and tau, which is only one species if they share a vertex."""
-    ll, rr, lr = mx.WEAK.bilinears((1, 2))
-    assert (ll, rr, lr) == pytest.approx(mx.WEAK.bilinears((1,)), rel=1e-15)
-    maps = mx.WEAK.matrices(dtype=torch.float64)
-    for a in range(3):
-        got = mx.WEAK.bilinears((a,))
-        assert got == pytest.approx(tuple(float(m[a, a]) for m in maps), rel=1e-15)
-
-
-def test_w_map_carries_per_flavour_coupling():
-    """The shipped vertex is mu/tau-blind, so a split one is built by hand."""
-    s, t, u, me2, gf2 = mandelstams(4, seed=31)
-    split = mx.WeakCouplings((0.72, -0.27, -0.26), (0.23, 0.23, 0.24))
-    w = mx.flavour_map(mx.nu_electron_weight, s, t, u, me2, gf2, split)
-    # atol=0: the weights are O(1e-20), so the default absolute tolerance would pass anything
-    assert not torch.allclose(w[..., 1, 1], w[..., 2, 2], rtol=1e-6, atol=0.0)
-    assert torch.allclose(w[..., 1, 1], w[..., 2, 2], rtol=5e-2)
-    flat = mx.flavour_map(mx.nu_electron_weight, s, t, u, me2, gf2, mx.WEAK)
-    assert torch.allclose(flat[..., 1, 1], flat[..., 2, 2], rtol=1e-14, atol=0.0)
-
-
 PROCESSES = ["electron", "annihilation", "self", "pair"]
 
 

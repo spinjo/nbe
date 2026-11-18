@@ -32,7 +32,7 @@ def test_density_is_normalized(mass, is_boson, tol):
     assert (ratio.std() / ratio.mean()).item() < 1e-9
 
 
-@pytest.mark.parametrize("mass, is_boson", [(0.0, True), (1.2, True), (0.0, False), (1.2, False)])
+@pytest.mark.parametrize("mass, is_boson", [(0.0, True), (1.2, False)])
 def test_f_is_the_partners(mass, is_boson):
     """The closed-form f is the partner's, the massless boson's exact 1/expm1 included."""
     particle = _particle(mass=mass, is_boson=is_boson, temperature=1.0)

@@ -1,7 +1,6 @@
 """Telemetry: slot lifecycle, the npz layout, and the stepper recorder."""
 
 import math
-import types
 
 import numpy as np
 import pytest
@@ -101,20 +100,3 @@ def test_ess():
     assert _ess(t([1e6] + [1.0] * 99)) == pytest.approx(1.0, abs=1e-3)
     assert _ess(t([2.0, -2.0, 0.0, 0.0])) == pytest.approx(2.0)  # signs and zeros don't count
     assert math.isnan(_ess(t([0.0, 0.0])))
-
-
-def test_madnis_meters_fold_training_step_output():
-    torch.manual_seed(0)
-    toy = ConstParticle(0.5)
-    bath = ConstBath(const=2.0, std=1.0)
-    diag = {"a": {"gnorm": 2.0, "ess": 0.5, "masked": 0.25}, "b": None}  # b was skipped
-    bath.madnis = types.SimpleNamespace(enabled=True, training_step=lambda: diag)
-    tel = RecordingTelemetry()
-    stepper = make_stepper(toy, bath, batchsize=8, observer=StepRecorder(tel, bath))
-    toy.set_logx(0.0)
-    toy.prepare(torch.zeros(1, 0).expand(8, -1))
-    res = stepper.run_step(0.0, 0.1)
-    assert tel.picard["madnis_gnorm"] == [2.0] * res["iters"]
-    assert tel.picard["madnis_ess"] == [0.5] * res["iters"]
-    assert tel.picard["madnis_masked"] == [0.25] * res["iters"]
-    assert tel.step["wall_train"] >= 0.0

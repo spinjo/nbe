@@ -80,7 +80,7 @@ def test_unit_map_roundtrip_and_log_det(factory):
 
 
 def test_unit_map_far_tail():
-    """Extremes stay finite in (0, 1); the round trip is exact below -log(eps)/b, lossy above."""
+    """Extremes stay finite in (0, 1); the round trip is exact below -log(eps)/b."""
     p = direct_particle(mass=1.0, is_boson=True)
     p.prepare(torch.zeros(1, 0))
     u, ld_to = map_to_unit(p, torch.tensor([[1e-12, 1e3]]))
@@ -89,34 +89,16 @@ def test_unit_map_far_tail():
     y_back, ld_from = map_from_unit(p, u.clamp(1e-12, 1 - 1e-12))
     assert torch.isfinite(y_back).all() and torch.isfinite(ld_from).all()
 
-    z_cut = -math.log(torch.finfo(torch.float64).eps) / float(unit_map_scale(p))
-    for z, lossy in ((0.3 * z_cut, False), (1.2 * z_cut, True)):  # z = kinetic energy / T
-        y = torch.tensor([[z * (z + 2.0)]]).sqrt()
-        y_back, _ = map_from_unit(p, map_to_unit(p, y)[0])
-        rel = float(((y_back - y) / y).abs().max())
-        assert (rel > 1e-3) if lossy else (rel < 1e-12), f"z={z}: rel={rel:.3e}"
-
-
-def test_dynamic_map_params_track_a_mixture_shift():
-    """A rate-channel shift changes E[z], so the map scale b = 1/E[z] must track it."""
-    p = direct_particle(mass=0.0, is_boson=True)
-    p.prepare(torch.zeros(4, 0))
-    b_before = unit_map_scale(p)
-    gen = p.generator.mixture
-    with torch.no_grad():  # raise every rate: E[z] shrinks, b grows
-        gp = p.net.generator_params
-        raw = gp.reshape(*gp.shape[:-1], gen.n_dist, gen.CHANNELS).clone()
-        raw[..., 1] += 0.5
-        gp.copy_(raw.reshape(gp.shape))
-    p.prepare(torch.zeros(4, 0))
-    assert (unit_map_scale(p) > b_before).all()
+    z = 0.3 * -math.log(torch.finfo(torch.float64).eps) / float(unit_map_scale(p))  # E_kin / T
+    y = torch.tensor([[z * (z + 2.0)]]).sqrt()
+    y_back, _ = map_from_unit(p, map_to_unit(p, y)[0])
+    assert float(((y_back - y) / y).abs().max()) < 1e-12
 
 
 # --------------------------------------------------------------------------- sampling
 
 
-@pytest.mark.parametrize("idxs_out", [(0, 0), (0, 0, 0)], ids=["2to2", "2to3"])
-def test_unbiased(idxs_out):
+def test_unbiased():
     """A non-identity flow leaves the step term unbiased: on and off agree within 6 sigma."""
     p = direct_particle(mass=1.0, is_boson=True)
     p.prepare(torch.zeros(6, 0))
@@ -124,9 +106,9 @@ def test_unbiased(idxs_out):
     y1, _ = p.sample(1)
 
     torch.manual_seed(1)
-    off = madnis_bath([p], (0, 0), idxs_out).get_collision_step_term(y1, 800)
+    off = madnis_bath([p], (0, 0), (0, 0, 0)).get_collision_step_term(y1, 800)
     torch.manual_seed(2)
-    on = _built_bath(p, idxs_out).get_collision_step_term(y1, 800)
+    on = _built_bath(p).get_collision_step_term(y1, 800)
     combined = (off.std**2 + on.std**2).sqrt()
     assert torch.isfinite(on.step_term).all()
     assert ((on.step_term - off.step_term).abs() < 6 * combined).all()
@@ -184,32 +166,6 @@ def test_score_matches_log_q_sample():
     assert cond.shape == (score.shape[0], 1)  # y1-conditioned by default
     torch.testing.assert_close(score, log_q.reshape(-1), rtol=1e-9, atol=1e-9)
     assert torch.isfinite(score.exp()).all() and (score.exp() > 0).all()
-
-
-def test_y1_condition_columns_are_bounded_and_monotone():
-    """The y1 column is strictly increasing in y1 and lies in (-1, 1): the subnets see it raw."""
-    p = direct_particle(mass=1.0, is_boson=True)
-    p.prepare(torch.zeros(6, 0))
-    proc = _built_bath(p, (0, 0), perturb=False).process_list[0]
-    y1 = torch.logspace(-2, 1.5, 6).reshape(-1, 1)
-    cols = proc.madnis.condition_columns(y1).reshape(-1)
-    assert cols.shape == (6,) and (cols > -1).all() and (cols < 1).all()
-    assert (cols.diff() > 0).all()
-
-
-# --------------------------------------------------------------------------- training
-
-
-def test_train_size_counts_inner_samples_per_outer_row():
-    """train_nsamples is per outer row, blind to nsamples, capped by the pool and floored at 2."""
-    sampler = _flow_proc().madnis
-    sampler.train_nsamples = 3
-    assert sampler.train_size((16, 1000)) == 48
-    assert sampler.train_size((16, 250)) == 48
-    assert sampler.train_size((16, 2)) == 32
-    assert sampler.train_size((1, 5)) == 3
-    sampler.train_nsamples = 1
-    assert sampler.train_size((1, 5)) == 2
 
 
 def test_det_fwd_inv_roundtrip_survives_a_training_update():

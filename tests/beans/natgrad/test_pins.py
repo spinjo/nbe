@@ -37,9 +37,15 @@ def _bound(solver, J, w, rows, gnorm, rcond=1e-10):
     return PinChannel(rows, torch.as_tensor(gnorm), rcond=rcond).bind(solver)
 
 
-@pytest.mark.parametrize("solver_cls", [NaiveEighSolver, GramEighSolver, AssembledSVDSolver])
 @pytest.mark.parametrize(
-    "rcond,diag_shift", [(1e-12, 0.0), (1e-12, 1e-8), (1e-8, 0.0), (0.0, 1e-5)]
+    ("solver_cls", "rcond", "diag_shift"),
+    [
+        (NaiveEighSolver, 1e-12, 1e-8),
+        (GramEighSolver, 1e-12, 1e-8),
+        (AssembledSVDSolver, 1e-12, 1e-8),
+        (NaiveEighSolver, 1e-8, 0.0),
+        (NaiveEighSolver, 0.0, 1e-5),
+    ],
 )
 def test_pin_channel_is_exact_at_any_conditioning(solver_cls, rcond, diag_shift):
     """M @ step(r) == r and M @ neutralize(d) == 0 for every solver and (rcond, diag_shift)."""

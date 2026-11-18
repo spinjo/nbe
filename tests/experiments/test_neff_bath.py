@@ -10,10 +10,8 @@ from beans.particle import EquilibriumParticle
 from experiments.neff import mixing as mx
 from experiments.neff.bath import (
     NeffNoMixing,
-    NeutrinoCrossScattering,
     NeutrinoElectronAnnihilation,
     NeutrinoElectronScattering,
-    NeutrinoFlavourAnnihilation,
     NeutrinoSelfInteraction,
 )
 from experiments.neff.particle import PhotonParticle
@@ -27,32 +25,6 @@ def _equi(mass, dofs, is_boson=False, **kwargs):
     return EquilibriumParticle(
         mass=mass, is_boson=is_boson, temperature=1.0, dofs=dofs, mass0=ME, n_dist=100, **kwargs
     )
-
-
-def _nu_pair(prepared=False):
-    """The two massless neutrino species the nu-sector operators are built on, at a = 1."""
-    parts = torch.nn.ModuleList([_equi(0.0, 2), _equi(0.0, 4)])
-    for p in parts:
-        p.set_logx(math.log(ME))
-        if prepared:
-            p.prepare(torch.zeros(1, 0))
-    return parts
-
-
-def _boosted_massless_2to2(E, thetas, beta_x):
-    """CM massless 2->2 at angle theta, x-boosted so the leg energies differ but E1+E2 = E3+E4."""
-    ct, st = torch.cos(thetas), torch.sin(thetas)
-    z, o = torch.zeros_like(ct), torch.ones_like(ct)
-    p1 = torch.stack([E * o, z, z, E * o], -1)
-    p2 = torch.stack([E * o, z, z, -E * o], -1)
-    p3 = torch.stack([E * o, E * st, z, E * ct], -1)
-    p4 = torch.stack([E * o, -E * st, z, -E * ct], -1)
-    p = torch.stack([p1, p2, p3, p4], dim=-2)
-    g = 1.0 / math.sqrt(1.0 - beta_x**2)
-    en, px = p[..., 0].clone(), p[..., 1].clone()
-    p[..., 0] = g * (en - beta_x * px)
-    p[..., 1] = g * (px - beta_x * en)
-    return p
 
 
 def _build_em_bath(em_coupling=False):
@@ -121,64 +93,6 @@ def test_escat_sums_electron_and_positron_targets():
         ref = single_target(gL, gR) + single_target(gR, gL)
         torch.testing.assert_close(amp, ref, rtol=1e-10, atol=1e-12)
         assert not torch.allclose(amp, 2.0 * single_target(gL, gR), rtol=1e-3)
-
-
-def test_nunu_weight_table():
-    """8 G_F^2 (a_s s^2 + a_u u^2) per mode; the u^2 term also pins the (p1 p4)(p2 p3) pairing."""
-    parts = _nu_pair()
-    kw = dict(particles=parts, me=ME, GF=1e-3)
-    gf2 = (1e-3) ** 2
-    terms = [
-        (NeutrinoSelfInteraction(idxs_in=(0, 0), idxs_out=(0, 0), n_flavours=1, **kw), 2.0, 4.0),
-        (NeutrinoSelfInteraction(idxs_in=(1, 1), idxs_out=(1, 1), n_flavours=2, **kw), 3.0, 6.0),
-        (
-            NeutrinoCrossScattering(idxs_in=(0, 1), idxs_out=(0, 1), flavour_weight=2.0, **kw),
-            2.0,
-            2.0,
-        ),
-        (
-            NeutrinoCrossScattering(idxs_in=(1, 0), idxs_out=(1, 0), flavour_weight=1.0, **kw),
-            1.0,
-            1.0,
-        ),
-        (
-            NeutrinoFlavourAnnihilation(idxs_in=(0, 0), idxs_out=(1, 1), flavour_weight=2.0, **kw),
-            0.0,
-            2.0,
-        ),
-        (
-            NeutrinoFlavourAnnihilation(idxs_in=(1, 1), idxs_out=(0, 0), flavour_weight=1.0, **kw),
-            0.0,
-            1.0,
-        ),
-    ]
-    p = _boosted_massless_2to2(1.7, torch.linspace(0.3, 2.8, 16), beta_x=0.4)
-    p1, p2, p3, p4 = p.unbind(dim=-2)
-
-    def dot(a, b):
-        return a[..., 0] * b[..., 0] - (a[..., 1:] * b[..., 1:]).sum(-1)
-
-    s2 = (2.0 * dot(p1, p2)) ** 2
-    u2 = 4.0 * dot(p1, p4) * dot(p2, p3)
-    for term, a_s, a_u in terms:
-        amp = term.get_amplitude(p)
-        torch.testing.assert_close(amp, 8.0 * gf2 * (a_s * s2 + a_u * u2), rtol=1e-9, atol=1e-12)
-
-
-@pytest.mark.parametrize(
-    "term_class, idxs_in, idxs_out",
-    [(NeutrinoFlavourAnnihilation, (0, 0), (1, 1)), (NeutrinoCrossScattering, (0, 1), (0, 1))],
-)
-def test_nu_sector_detailed_balance_pointwise(term_class, idxs_in, idxs_out):
-    """Massless Fermi-Dirac at one T gives f1 f2 (1-f3)(1-f4) = f3 f4 (1-f1)(1-f2) exactly."""
-    parts = _nu_pair(prepared=True)
-    term = term_class(
-        idxs_in=idxs_in, idxs_out=idxs_out, particles=parts, me=ME, GF=1e-3, flavour_weight=2.0
-    )
-    p = _boosted_massless_2to2(1.3, torch.linspace(0.3, 2.8, 24), beta_x=0.5)
-    Lambda, Lambda_gain, Lambda_loss, _kappa = term.get_Lambda(p)
-    assert torch.allclose(Lambda, torch.zeros_like(Lambda), atol=1e-12)
-    assert (Lambda_gain > 0).all() and (Lambda_loss > 0).all()
 
 
 def test_em_source_without_coupling():

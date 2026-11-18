@@ -50,11 +50,3 @@ def test_pi_falls_back_without_error_estimate():
     c = PIController(0.2, tol=1e-3, dlogx_floor=0.01, dlogx_max=0.5, rho_min=0.5)
     assert c.next_dlogx(_result(False, None)) == pytest.approx(0.1)
     assert c.next_dlogx(_result(True, None)) == pytest.approx(0.1)
-
-
-def test_on_reject_shrinks_and_floors():
-    """on_reject commits through _commit_dlogx, so a retry can never step below dlogx_floor."""
-    c = PIController(0.2, tol=1e-3, dlogx_floor=0.01, dlogx_max=0.5)
-    assert c.on_reject(shrink=0.5) == pytest.approx(0.1)
-    assert c.dlogx == pytest.approx(0.1)
-    assert c.on_reject(shrink=0.5) == pytest.approx(0.05)

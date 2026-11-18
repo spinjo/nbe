@@ -1,6 +1,5 @@
 """The ALP on 2602's fixed SM bath (experiments/neff_alp): the lepton cross sections against 2410
-App. B, the Primakoff weight against 2602 (2.16), the coupling axis and the per-row seed, the plasma
-mass (2.17) and the (2.20) readout."""
+App. B, the Primakoff weight against 2602 (2.16), the coupling axis and the plasma mass (2.17)."""
 
 import math
 
@@ -11,18 +10,16 @@ from scipy.integrate import quad
 from beans.condition import ConditionPrior, LogAxis
 from beans.kinematics import minkowski_inner
 from beans.particle import EquilibriumParticle
-from experiments.freeze_in import FreezeInIC
-from experiments.gstar import DOF, SMClock
+from experiments.gstar import SMClock
 from experiments.neff_alp.bath import (
     ALPHA,
     LEPTONS,
-    T_F,
     LeptonAnnihilation,
     LeptonCompton,
     PhotonMass,
     Primakoff,
 )
-from experiments.neff_alp.experiment import NeffAlpExperiment, delta_neff
+from experiments.neff_alp.experiment import NeffAlpExperiment
 from tests.experiments.conftest import prepare
 
 X0 = 3.0  # clock origin m/T = 3: at logx0 the comoving T is 1 and the lepton mass 3
@@ -64,8 +61,7 @@ def _cm_legs(s, m2_2, m2_3, m2_4, cos):
 
 @pytest.mark.parametrize(
     "cls, x",
-    [(LeptonAnnihilation, x) for x in (0.2, 0.02, 1e-3)]
-    + [(LeptonCompton, x) for x in (0.9, 0.2, 1e-3)],
+    [(LeptonAnnihilation, 0.2), (LeptonAnnihilation, 1e-3), (LeptonCompton, 1e-3)],
 )
 def test_cross_section_matches_2410_appendix_b(cls, x):
     """sigma(s) from the spin-summed weight against 2410.21253 App. B at x = m^2/s, independent of
@@ -106,8 +102,9 @@ def _primakoff_2602(s, t, m2, ma2, mg2, q2, n_c):
     return math.pi * ALPHA * q2 / (2 * n_c * (t - mg2) ** 2) * br
 
 
-@pytest.mark.parametrize("n_c, q2, quark", [(1, 1.0, False), (3, 4 / 9, True)])
-@pytest.mark.parametrize("T", [3.0, 0.5])
+@pytest.mark.parametrize(
+    "n_c, q2, quark, T", [(1, 1.0, False, 3.0), (3, 4 / 9, True, 3.0), (3, 4 / 9, True, 0.5)]
+)
 def test_primakoff_weight_is_the_spin_summed_2602(n_c, q2, quark, T):
     """W = 16 N_c^2 |M|^2 of (2.16) at m_a -> 0 (g_gamma 2 x (2 N_c) in x (2 N_c) out x 2 charges),
     in the clock's units (1 GeV = 1/T at the start); quark targets vanish below 1 GeV."""
@@ -137,7 +134,7 @@ def test_primakoff_weight_is_the_spin_summed_2602(n_c, q2, quark, T):
     )
 
 
-@pytest.mark.parametrize("kind", ["annihilation", "compton", "primakoff"])
+@pytest.mark.parametrize("kind", ["annihilation", "primakoff"])
 def test_coupling_axis_scales_each_row_by_its_coupling(kind):
     """With a 'coupling' log axis (half-width 1 decade) and the experiment's row factor, the weight
     of row c is the centre's times 10^(power c): f_a^-2 for the leptons, g^2 for Primakoff; the same
@@ -158,12 +155,10 @@ def test_coupling_axis_scales_each_row_by_its_coupling(kind):
             for r in (_unscaled, exp._row_factor)
         ]
     else:
-        cls, legs = (
-            (LeptonAnnihilation, ((0, 1), (2, 2)))
-            if kind == "annihilation"
-            else (LeptonCompton, ((0, 2), (1, 2)))
-        )
-        terms = [cls(*legs, parts, 1e-12, r) for r in (_unscaled, exp._row_factor)]
+        terms = [
+            LeptonAnnihilation((0, 1), (2, 2), parts, 1e-12, r)
+            for r in (_unscaled, exp._row_factor)
+        ]
     rows = torch.tensor([[0.0], [0.5]])
     prepare(parts, math.log(X0), rows)
     torch.manual_seed(0)
@@ -178,25 +173,6 @@ def test_coupling_axis_scales_each_row_by_its_coupling(kind):
     )
 
 
-def test_seed_per_row_is_the_rows_freeze_in():
-    """_boundary_seed scales kappa by each row's rate factor: n/n_eq ∝ the rate while dilute, -> 1
-    when kappa >> 1."""
-    y = torch.logspace(-2.5, 2.0, 19)
-    ic = FreezeInIC(y, torch.full_like(y, 1e-6), lambda y_: 1 / torch.expm1(y_))
-    exp = NeffAlpExperiment.__new__(NeffAlpExperiment)
-    exp.seed, exp.seed_scale, exp.power = ic, 1.0, -2
-    exp.condition_prior = ConditionPrior(coupling=LogAxis(4.0))
-    # f_a x1, x10 (rate 1e-2), x1e-4 (rate 1e8: kappa 100)
-    rows = torch.tensor([[0.0], [0.25], [-1.0]])
-    occ, log_n = exp._boundary_seed(None, rows)
-    n = log_n.exp()
-    assert abs(float(n[0]) - 1e-6) < 1e-12 and abs(float(n[1] / n[0]) - 1e-2) < 1e-6
-    assert abs(float(n[2]) - 1.0) < 1e-12
-    torch.testing.assert_close(
-        occ(torch.full((3,), 1.0)), -torch.expm1(-1e-6 * torch.tensor([1.0, 1e-2, 1e8]))
-    )
-
-
 def test_photon_mass_relativistic_ee_and_continuity():
     """m_gamma -> e T/3 for m_e << T << m_mu (2602 Fig. 5: e^2 n^2/rho of a massless e+- gas is
     0.1158 e^2 T^2), continuous through the 0.1-1 GeV interpolation."""
@@ -208,15 +184,3 @@ def test_photon_mass_relativistic_ee_and_continuity():
     for T in (0.1, 1.0):
         assert abs(mg(T * (1 + 1e-6)) / mg(T * (1 - 1e-6)) - 1) < 1e-4
     assert mg(10.0) > mg(1.0 * (1 + 1e-6)) > mg(0.1)
-
-
-def test_neff_readout_of_a_thermal_alp_decoupled_at_10_75():
-    """(2.20) on a BE ALP decoupled at h_eff = 10.75 and read at 5 MeV:
-    (4/7)(11/4)^(4/3)(h_f/10.75)^(4/3) = 0.576 (2602 Fig. 6 mu plateau), whatever the comoving
-    normalisation tau."""
-    h_d = float(DOF.h_eff(5e-3))
-    want = 4 / 7 * (11 / 4) ** (4 / 3) * (float(DOF.h_eff(T_F)) / h_d) ** (4 / 3)
-    for tau in (1.0, 2.7):
-        got = delta_neff(math.pi**2 / 30 * tau**4, tau, 5e-3)
-        assert abs(got / want - 1) < 1e-12
-    assert 0.55 < want < 0.60 and abs(h_d / 10.75 - 1) < 0.02

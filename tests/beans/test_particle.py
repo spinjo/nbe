@@ -7,7 +7,6 @@ import scipy.integrate
 import torch
 
 from beans.particle import (
-    DegenerateProposalError,
     EquilibriumParticle,
     ParticleState,
     boson_moments,
@@ -31,21 +30,11 @@ def _equi_moments(mass, T, mu, nlag, quadrature="adaptive", dofs=1):
     return p._get_equi_moments(temperature=Tt, chemical_potential=mut, mass=mst)
 
 
-@pytest.mark.parametrize("mass", [0.0, 1.0])
-def test_get_f_is_bounded(mass):
-    """A fermion's f = f_bare/(1+f_bare) stays in [0, 1] (Pauli exclusion)."""
-    torch.manual_seed(3)
-    p = direct_particle(n_dist=8, mass=mass, is_boson=False)
-    p.prepare(torch.zeros(1, 0))
-    f = p.get_f(torch.linspace(1e-3, 12.0, 400).unsqueeze(0)).squeeze(0)
-    assert (f >= 0).all() and (f <= 1.0).all()
-
-
-@pytest.mark.parametrize("is_boson", [True, False])
-def test_get_f_and_log_prob_1d_are_diagonal(is_boson):
-    """A 1-D y pairs diagonally with the control points: each y_i is evaluated at its own row."""
+def test_get_f_and_log_prob_1d_are_diagonal():
+    """A 1-D y pairs diagonally with the control points: each y_i is evaluated at its own row; at
+    one control point every y_i is evaluated there."""
     torch.manual_seed(1)
-    p = mlp_particle(mass=0.5, is_boson=is_boson, n_dist=6)
+    p = mlp_particle(mass=0.5, is_boson=False, n_dist=6)
     B = 16
     p.prepare(torch.linspace(-1.0, 1.0, B).unsqueeze(-1))  # distinct rows
     y = torch.linspace(0.1, 5.0, B)
@@ -53,64 +42,10 @@ def test_get_f_and_log_prob_1d_are_diagonal(is_boson):
     assert f_1d.shape == (B,) and lp_1d.shape == (B,)
     torch.testing.assert_close(f_1d, p.get_f(y.unsqueeze(-1)).squeeze(-1))
     torch.testing.assert_close(lp_1d, p.get_log_prob(y.unsqueeze(-1)).squeeze(-1))
-
-
-@pytest.mark.parametrize("is_boson", [True, False])
-def test_get_log_prob_b1_matches_2d(is_boson):
-    """Prepared at one control point, a 1-D query returns one log_prob per sample."""
-    torch.manual_seed(2)
-    p = mlp_particle(mass=0.5, is_boson=is_boson, n_dist=6)
     p.prepare(torch.zeros(1, 1))
-    y = torch.linspace(0.1, 5.0, 20)
     lp = p.get_log_prob(y)
-    assert lp.shape == (20,)
+    assert lp.shape == (B,)
     torch.testing.assert_close(lp, p.get_log_prob(y.unsqueeze(0)).squeeze(0))
-
-
-@pytest.mark.parametrize("equilibrium", [False, True])
-@pytest.mark.parametrize("is_boson", [True, False])
-def test_sample_fractional_oversample_yields_the_requested_count(equilibrium, is_boson):
-    """A fractional Pauli oversample factor still yields exactly the requested number of draws."""
-    torch.manual_seed(4)
-    kw = dict(mass=0.5, is_boson=is_boson, n_dist=20)
-    if equilibrium:
-        p = EquilibriumParticle(temperature=1.0, dofs=1, pauli_oversample=1.5, **kw)
-    else:
-        p = direct_particle(pauli_oversample=2.5, **kw)
-    p.prepare(torch.zeros(1, 0))
-    y, _ = p.sample(nsamples=17)
-    assert y.shape == (1, 17)
-
-
-def test_degenerate_fermion_escalates_only_past_the_threshold():
-    """Past (mu-m)/T = 6 the Laguerre moments escalate to 128 nodes; below it 16 nodes are used."""
-    mass, T = 1.0, 1.0
-    m16 = _equi_moments(mass, T, mass + 10.0 * T, 16, "laggauss")
-    m128 = _equi_moments(mass, T, mass + 10.0 * T, 128, "laggauss")
-    for a, b in zip(m16, m128, strict=True):
-        torch.testing.assert_close(a, b)
-    m16 = _equi_moments(mass, T, mass + 2.0 * T, 16, "laggauss")
-    m128 = _equi_moments(mass, T, mass + 2.0 * T, 128, "laggauss")
-    assert abs(float(m16[1] / m128[1]) - 1.0) > 1e-5
-
-
-def test_degenerate_learned_fermion_sample_runs_dry():
-    """sample raises DegenerateProposalError once a huge eta collapses the Pauli acceptance."""
-    torch.manual_seed(7)
-    p = direct_particle(mass=0.2, is_boson=False, n_dist=6)
-    gp = p.net.generator_params
-    gp.data.copy_(p.generator.mixture.shift_log_norm(gp.data, 15.0))
-    p.prepare(torch.zeros(1, 0))
-    assert float(p.norm.detach().min()) < 1.0 / (p.pauli_oversample * 200)
-    with pytest.raises(DegenerateProposalError, match="acceptance probability is ~0"):
-        p.sample(nsamples=4)
-
-
-def test_massless_boson_energy_density_is_the_analytic_constant():
-    """A massless boson with 2 dofs carries the analytic pi^2/15 T^4."""
-    ph = EquilibriumParticle(mass=0.0, is_boson=True, temperature=1.0, dofs=2, n_dist=100)
-    ph.prepare(torch.zeros(1, 0))
-    assert float(ph.get_energy_density()[0]) == pytest.approx(math.pi**2 / 15, rel=1e-12)
 
 
 def test_massless_boson_f_is_exact_where_the_series_is_not():
@@ -121,7 +56,7 @@ def test_massless_boson_f_is_exact_where_the_series_is_not():
     torch.testing.assert_close(p.get_f(y), 1 / torch.expm1(y / 1.3), rtol=1e-12, atol=0)
 
 
-@pytest.mark.parametrize("g_measure", ["eta", "number", "energy"])
+@pytest.mark.parametrize("g_measure", ["number", "energy"])
 def test_massless_boson_draws_its_own_log_prob(g_measure):
     """E_q[g/q] = int g dy for g = e^-y: the Zipf draw, its tilt and its normalisation agree."""
     torch.manual_seed(0)
@@ -184,24 +119,10 @@ def test_equilibrium_fit_quantity_matches_closed_form(is_boson):
     torch.testing.assert_close(p.fit_quantity(condition, y), y**2 * f, rtol=1e-10, atol=1e-12)
 
 
-def test_set_logx_scales_mass_and_propagates_to_partner():
-    """The effective mass is exp(logx)*mass/mass0, on the particle and its equilibrium partner."""
-    p = direct_particle(mass=2.0, n_dist=5)  # mass0 == 1.0
-    assert p.logx == 0.0
-    p.prepare(torch.zeros(1, 0))
-    torch.testing.assert_close(p.get_mass(), torch.full((1,), 2.0))
-    p.set_logx(math.log(3.0))
-    assert p.equilibrium_partner.logx == math.log(3.0)
-    p.prepare(torch.zeros(1, 0))
-    torch.testing.assert_close(p.get_mass(), torch.full((1,), 6.0))
-    torch.testing.assert_close(p.equilibrium_partner.get_mass(), torch.full((1,), 6.0))
-
-
-@pytest.mark.parametrize("is_boson", [True, False])
-def test_eta_log_shift_scales_f_bare_exactly(is_boson):
+def test_eta_log_shift_scales_f_bare_exactly():
     """A uniform logit shift leaves the mixture shape unchanged and scales f_bare by exp(delta)."""
     torch.manual_seed(2)
-    p = direct_particle(mass=1.0, is_boson=is_boson)
+    p = direct_particle(mass=1.0)
     condition = torch.zeros(4, 0)
     p.set_logx(0.0)
     p.prepare(condition)

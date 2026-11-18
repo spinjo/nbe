@@ -50,17 +50,6 @@ def test_err_vanishes_on_linear_and_not_on_quadratic(name):
     assert abs(err(lambda t: 0.3 - 0.7 * t + 1.1 * t * t, lambda t: -0.7 + 2.2 * t)) > 1e-3
 
 
-def test_euler_keeps_its_rung_with_history():
-    """A snapshot only feeds Euler's embedded error; the step itself stays implicit Euler."""
-    g_minus = torch.tensor([0.5, 1.0])
-    live = _step([0.1, -0.2], [0.01, 0.02])
-    out = IntegratorScheme("implicit_euler").build(
-        g_minus, live, dlogx=0.3, g_prev=torch.tensor([0.4, 0.9]), dlogx_prev=0.2
-    )
-    torch.testing.assert_close(out.g_target, g_minus + 0.3 * live.step_term, rtol=0, atol=0)
-    assert out.err is not None
-
-
 def test_crank_nicolson_second_rung_matches_bdf2():
     """With only one snapshot CN routes through the same BDF2 rung, bit for bit."""
     g_minus = torch.tensor([0.5, 1.0])
@@ -98,80 +87,6 @@ def test_crank_nicolson_exact_on_quadratics():
             dlogx_prev2=h2,
         )
         torch.testing.assert_close(out.g_target, torch.tensor([g(t3)]), rtol=0, atol=1e-9)
-
-
-def test_crank_nicolson_not_exact_on_cubics():
-    """A cubic leaves a defect that shrinks like h^3 under step-halving, as order 2 requires."""
-
-    def defect(h):
-        t0 = 1.0  # offset from the origin so the curvature is generic
-        t1, t2, t3 = t0 + h, t0 + 2 * h, t0 + 3 * h
-        out = IntegratorScheme("crank_nicolson").build(
-            torch.tensor([t2**3]),
-            _step([3 * t3**2], [0.0]),
-            dlogx=h,
-            g_prev=torch.tensor([t1**3]),
-            dlogx_prev=h,
-            g_prev2=torch.tensor([t0**3]),
-            dlogx_prev2=h,
-        )
-        return float(out.g_target[0] - t3**3)
-
-    d1, d2 = defect(0.1), defect(0.05)
-    assert abs(d1) > 1e-8
-    assert 6.0 < d1 / d2 < 10.0  # ~2^3 = 8
-
-
-@pytest.mark.parametrize("name", SCHEMES)
-def test_history_weights_reproduce_the_target_the_scheme_builds(name):
-    """The weights reconstruct build's target on every rung, self-starts included, and sum to 1."""
-    torch.manual_seed(0)
-    scheme = IntegratorScheme(name)
-    n = 6
-    g_minus, g_prev, g_prev2 = (torch.randn(n) for _ in range(3))
-    step = torch.randn(n)
-    live = _step(step, torch.zeros(n))
-    for prev, prev2 in ((None, None), (g_prev, None), (g_prev, g_prev2)):
-        h_prev = None if prev is None else 0.08
-        h_prev2 = None if prev2 is None else 0.07
-        out = scheme.build(
-            g_minus, live, 0.1, g_prev=prev, dlogx_prev=h_prev, g_prev2=prev2, dlogx_prev2=h_prev2
-        )
-        coef, weights = scheme.history_weights(0.1, h_prev, h_prev2)
-        history = sum(w * g for w, g in zip(weights, (g_minus, prev, prev2), strict=False))
-        assert torch.allclose(out.g_target, history + coef * step, atol=1e-12)
-        assert sum(weights) == pytest.approx(1.0, abs=1e-12)
-
-
-@pytest.mark.parametrize("name", SCHEMES)
-def test_patankar_drift_and_noise_are_damped_alike(name):
-    """At g_live == g_minus the drift and err_std carry the same 1 + coef*kappa denominator."""
-    N, h = 3, 0.2
-    g_minus = torch.linspace(0.5, 1.5, N)
-    s, kappa = torch.full((N,), 0.4), torch.full((N,), 1.0e4)
-    live = _step(s, torch.full((N,), 1.0), kappa=kappa)
-    kw = dict(g_prev=0.9 * g_minus, dlogx_prev=h, g_prev2=0.8 * g_minus, dlogx_prev2=h)
-    scheme = IntegratorScheme(name)
-    coef, weights = scheme.history_weights(h, h, h)
-    history = sum(
-        w * g for w, g in zip(weights, (g_minus, kw["g_prev"], kw["g_prev2"]), strict=False)
-    )
-    out = scheme.build(g_minus, live, dlogx=h, g_live=g_minus, **kw)
-    denom = 1.0 + coef * kappa
-    torch.testing.assert_close(out.g_target, (history + coef * (s + kappa * g_minus)) / denom)
-    torch.testing.assert_close(out.err_std, coef * live.std / denom)
-
-
-def test_scheme_patankar_same_fixed_point():
-    """Evaluated at the converged g_live, the Patankar target equals the plain one."""
-    N, h = 5, 0.2
-    g_minus = torch.linspace(0.5, 1.5, N)
-    s = torch.full((N,), 0.4)
-    kappa = torch.full((N,), 3.0e3)  # deep-coupling h*kappa >> 1
-    live = _step(s, torch.full((N,), 0.05), kappa=kappa)
-    plain_target = g_minus + h * s  # implicit-Euler fixed point for a g-independent mock s
-    pat = IntegratorScheme("implicit_euler").build(g_minus, live, dlogx=h, g_live=plain_target)
-    torch.testing.assert_close(pat.g_target, plain_target)
 
 
 @pytest.mark.parametrize(

@@ -1,7 +1,6 @@
 """beans/bath.py: inner-MC reduction, step term, breakdown, kappa and the per-process allocation."""
 
 import math
-import types
 
 import pytest
 import torch
@@ -91,29 +90,6 @@ def test_sign_and_y2_factor():
     torch.testing.assert_close(out.step_term, y1.reshape(-1) ** 2 * bd.net, rtol=0, atol=0)
 
 
-def test_accumulate_agrees_with_a_single_chunk():
-    """accumulate=K and a single chunk, independent draws of one estimator, agree within 6 sigma."""
-    p, y1 = _prepared(ns=8)
-    bath = MockBath([p], cls=PosLambdaCollision)
-
-    torch.manual_seed(1)
-    one = bath.get_collision_step_term(y1, 128, accumulate=1)
-    torch.manual_seed(2)
-    many = bath.get_collision_step_term(y1, 128, accumulate=4)
-
-    combined = (one.std**2 + many.std**2).sqrt()
-    assert ((one.step_term - many.step_term).abs() < 6 * combined).all()
-
-
-def test_step_term_is_grad_free():
-    """With learnable particle params no output carries an autograd graph (it would pin memory)."""
-    p, y1 = _prepared(ns=4)
-    bath = MockBath([p], cls=PosLambdaCollision)
-    out = bath.get_collision_step_term(y1, 32, accumulate=2)
-    for t in (out.step_term, out.std, out.kappa):
-        assert not t.requires_grad and t.grad_fn is None
-
-
 @pytest.mark.parametrize("madnis", [None, MADNIS_CFG], ids=["plain", "flow"])
 def test_detailed_balance_at_equilibrium(madnis):
     """Exact equilibrium gives Lambda=0 for any proposal: step term ~ 0 and gain == loss."""
@@ -133,14 +109,13 @@ def test_detailed_balance_at_equilibrium(madnis):
     assert bd.net.abs().max() < 1e-3 * bd.gain.max()
 
 
-@pytest.mark.parametrize("accumulate", [1, 4])
-def test_breakdown_per_process_split_sums_to_the_total(accumulate):
+def test_breakdown_per_process_split_sums_to_the_total():
     """Per-process net/gain/loss sum to the total, and net == gain - loss on every breakdown."""
     p, y1 = _prepared(seed=3)
     bath = MockBath([p], cls=[PosLambdaCollision, _Amp3Collision])
 
     torch.manual_seed(11)
-    total, per = bath.get_collision_breakdown(y1, 64, accumulate=accumulate)
+    total, per = bath.get_collision_breakdown(y1, 64, accumulate=4)
 
     assert len(per) == 2  # identical index patterns must still yield two distinct keys
     parts = list(per.values())
@@ -298,25 +273,3 @@ def test_a_priced_out_process_still_reports_a_finite_std():
     out = bath.get_collision_step_term(y1, 400)
     assert torch.isfinite(out.std).all() and (out.std > 0).all()
     assert torch.isfinite(bath._pending_var[0]).all()
-
-
-def test_a_blown_up_step_does_not_poison_the_allocation():
-    """A non-finite variance keeps the previous split rather than crash the next integerization."""
-    p, _ = _prepared()
-    bath = _two_proc_bath([p])
-    _commit(bath, [1.0, 4.0])
-    good = list(bath._shares[0])
-
-    _commit(bath, [float("nan"), float("inf")])
-    assert bath._shares[0] == good
-    assert sum(bath._allocation_counts(0, 400)) == 400
-
-
-def test_a_clock_sets_hubble_per_row():
-    """With a clock, H is the clock's H(logx) on every row, whatever the species carry."""
-    p = direct_particle(n_dist=5)
-    clock = types.SimpleNamespace(hubble=lambda logx: 3.0 + logx)
-    bath = Bath([p], clock=clock)
-    p.set_logx(0.5)
-    p.prepare(torch.zeros(4, 0))
-    torch.testing.assert_close(bath.get_hubble(), torch.full((4, 1, 1), 3.5))

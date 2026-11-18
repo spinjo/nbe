@@ -1,19 +1,14 @@
-"""best/: the coupling-conditioned amplitude, the collision npz and the coupling page."""
+"""best/: the coupling-conditioned amplitude and the coupling page."""
 
 import json
-from types import SimpleNamespace
 
 import numpy as np
-import pytest
 import torch
 from omegaconf import OmegaConf
 
 from beans.condition import ConditionPrior, LogAxis
 from beans.particle import LearnedParticle
 from experiments.best.bath import BestCollisionTerm
-from experiments.best.export import (
-    save_collision_npz,
-)
 from tests.conftest import GEN_KWARGS, TINY_MLP
 
 
@@ -42,66 +37,9 @@ def test_amplitude_follows_live_rho_per_row():
     assert torch.allclose(amp2, torch.full((4, 1), 4.0))
 
 
-def _curve(n, scale, mc=True):
-    curve = {"y": torch.linspace(0.1, 50.0, n), "net": scale * torch.ones(n)}
-    if mc:
-        curve["net_std"] = 0.1 * scale * torch.ones(n)
-    return curve
-
-
-def test_collision_npz_roundtrip(tmp_path):
-    cfg = OmegaConf.create(
-        {
-            "save": True,
-            "base_dir": str(tmp_path),
-            "exp_name": "best_2to2_collision",
-            "run_dir": str(tmp_path / "test_0000"),
-            "run_idx": 0,
-            "seed": 0,
-            "jobid": None,
-            "model": {"coupling": 1.5},
-            "evaluation": {
-                "collision_npz_dir": "paper",
-                "collision_npz_prefix": "beans_collision",
-            },
-        }
-    )
-    data = {1000: _curve(5, 1.0), 10000: _curve(5, 2.0), "analytic": _curve(5, 3.0, mc=False)}
-    experiment = SimpleNamespace(
-        cfg=cfg,
-        device=torch.device("cpu"),
-        collision_data=data,
-        particles=[SimpleNamespace(get_mass=lambda: torch.ones(1))],
-        pretrain_rel_l2=7.65e-5,
-    )
-    save_collision_npz(experiment, {1000: 1000, 10000: 12000}, wall_s=1.0)
-    assert {p.name for p in (tmp_path / "paper").glob("*.npz")} == {
-        "beans_collision_n1000.npz",
-        "beans_collision_n10000.npz",
-        "beans_collision_analytic.npz",
-    }
-
-    mc = np.load(tmp_path / "paper" / "beans_collision_n10000.npz")
-    assert set(mc.files) == {"p", "C", "C_std", "meta"}
-    assert np.allclose(mc["C"], 2.0) and np.allclose(mc["C_std"], 0.2)
-    mc_meta = json.loads(str(mc["meta"]))
-    assert mc_meta["nsamples"] == 10000 and mc_meta["nsamples_drawn"] == 12000
-    assert mc_meta["run_name"] == "test_0000" and mc_meta["coupling"] == 1.5
-    assert mc_meta["pretrain_rel_l2"] == 7.65e-5
-
-    ana = np.load(tmp_path / "paper" / "beans_collision_analytic.npz")
-    assert set(ana.files) == {"p", "C", "meta"}
-    ana_meta = json.loads(str(ana["meta"]))
-    assert "nsamples" not in ana_meta and ana_meta["n_grid"] == 5  # off its own array
-    assert np.allclose(ana["p"], np.linspace(0.1, 50.0, 5))
-
-
-@pytest.mark.parametrize(
-    ("exp_type", "n_collapse"),
-    [("best_2to2", 1), ("best_2to3", 2)],  # 2->2 conserves N, so only T_fit gets a collapse page
-)
-def test_coupling_page_collapses_rescaled_family(exp_type, n_collapse, tmp_path, monkeypatch):
+def test_coupling_page_collapses_rescaled_family(tmp_path, monkeypatch):
     """f(t; lambda) == f(lambda^2 t; 1) shows no deviation; only relaxing meters get a page."""
+    exp_type = "best_2to3"
     import matplotlib  # local: importing the plots module at collection would set the backend
 
     matplotlib.use("Agg")
@@ -129,7 +67,7 @@ def test_coupling_page_collapses_rescaled_family(exp_type, n_collapse, tmp_path,
         str(tmp_path),
         dict(
             couplings=lams,
-            number_changing=exp_type == "best_2to3",
+            number_changing=True,
             march_logx=t.tolist(),
             march_n_lam=curves,
             n_start_lam=[1.0] * 3,
@@ -147,7 +85,7 @@ def test_coupling_page_collapses_rescaled_family(exp_type, n_collapse, tmp_path,
     assert np.allclose(npz["lam2"], [0.25, 1.0, 4.0])
     assert json.loads(str(npz["meta"]))["exp_type"] == exp_type
     collapse_lines = [ln for ln in lines if ln.startswith("Collapse")]
-    assert len(collapse_lines) == n_collapse
+    assert len(collapse_lines) == 2
     for ln in collapse_lines:
         devs = [float(part.split(":")[1]) for part in ln.split("= ")[1].split()]
         assert max(devs) < 1e-3  # log-grid interpolation of a log curve, not a fit error

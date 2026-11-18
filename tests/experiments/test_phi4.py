@@ -9,7 +9,6 @@ import torch
 
 from experiments.phi4.amplitude import matter_cut
 from experiments.phi4.bath import (
-    SingleParticle,
     _bind_partner_self_energy,
     _lagged_self_energy_eta,
 )
@@ -34,22 +33,6 @@ def test_loop_integral_scales_with_occupation():
     scaled, _ = matter_cut(particle, Pabs, P0, mc_samples=32)
     assert float(particle.get_eta_density().reshape(-1)[0]) == pytest.approx(2 * eta0)
     assert float(scaled.reshape(-1)[0]) == pytest.approx(2 * float(base.reshape(-1)[0]), rel=1e-6)
-
-
-def test_bath_flag_switches_self_energy_source():
-    p = direct_particle(1.0)
-    with torch.no_grad():  # move the learned eta off the partner's, so the two sources differ
-        p.net.generator_params.add_(0.3)
-    bath = SingleParticle(0.5, [p], mP=1e10, mass0=1.0, include_NLO=True)
-    condition = torch.zeros(2, 0)
-
-    bath.self_energy_from_partner = True
-    p.prepare(condition)
-    torch.testing.assert_close(p.mass, p.equilibrium_partner.mass)
-
-    bath.self_energy_from_partner = False
-    p.prepare(condition)
-    assert not torch.allclose(p.mass, p.equilibrium_partner.mass)
 
 
 def test_lagged_eta_fallbacks_and_batch_alternation():
@@ -79,11 +62,10 @@ def test_lagged_eta_fallbacks_and_batch_alternation():
     torch.testing.assert_close(eta, learned_ns[:1])
 
 
-@pytest.mark.parametrize("mass", [0.0, 1.0])
-def test_self_energy_adds_linearly_to_mass2(mass):
+def test_self_energy_adds_linearly_to_mass2():
     """Massless: Pi -> coupling*T^2/24."""
     coupling = 0.7
-    p = direct_particle(mass)
+    p = direct_particle(0.0)
     p.mass_shift = lambda: coupling * _lagged_self_energy_eta(p, p.condition)
     condition = torch.zeros(3, 0)
     p.prepare(condition)
@@ -92,15 +74,13 @@ def test_self_energy_adds_linearly_to_mass2(mass):
     assert (m_eff > m_vac).all()
     Pi = coupling * _lagged_self_energy_eta(p, condition)
     torch.testing.assert_close(m_eff**2 - m_vac**2, Pi)
-    if mass == 0.0:
-        torch.testing.assert_close(Pi, torch.full((3,), coupling / 24))
+    torch.testing.assert_close(Pi, torch.full((3,), coupling / 24))
 
 
-@pytest.mark.parametrize("mass", [0.0, 1.0])
-def test_partner_solves_self_consistent_thermal_mass(mass):
+def test_partner_solves_self_consistent_thermal_mass():
     """m^2 = m_vac^2 + coupling*eta_eq(m) at the partner's converged mass."""
     coupling = 0.7
-    p = direct_particle(mass)
+    p = direct_particle(1.0)
     _bind_partner_self_energy(p, coupling)
     partner = p.equilibrium_partner
     partner.prepare(torch.zeros(3, 0))

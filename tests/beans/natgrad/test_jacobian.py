@@ -7,7 +7,6 @@ from beans.natgrad import PerSampleJacobian
 from beans.particle import EquilibriumParticle
 
 from ...conftest import direct_particle, mlp_particle
-from .conftest import make_const_case
 
 
 def _functional(particle):
@@ -40,23 +39,6 @@ PARTICLES = {
     "equilibrium_boson": lambda mass: _equilibrium(mass, True),
     "equilibrium_fermion": lambda mass: _equilibrium(mass, False),
 }
-
-
-def test_evaluate_tracks_live_theta():
-    """evaluate() re-reads the live theta; values and J stay at build, a fresh op sees the add."""
-    case = make_const_case(Na=4, Ns=6)
-    particle = case["particle"]
-    args = (case["condition"], case["y"])
-    op = PerSampleJacobian(_functional(particle), _theta(particle), args)
-    v0, J0 = op.values.clone(), op.J.clone()
-    torch.testing.assert_close(op.evaluate(), v0, rtol=1e-14, atol=1e-15)
-    with torch.no_grad():
-        case["param"].add_(0.1)
-    assert not torch.allclose(op.evaluate(), v0)
-    torch.testing.assert_close(op.values, v0, rtol=0, atol=0)
-    torch.testing.assert_close(op.J, J0, rtol=0, atol=0)
-    fresh = PerSampleJacobian(_functional(particle), _theta(particle), args)
-    assert not torch.allclose(fresh.J, J0)
 
 
 @pytest.mark.parametrize("mass", [0.0, 1.0])

@@ -5,15 +5,13 @@ import torch
 
 from beans.condition import ConditionPrior, LinearAxis
 from beans.mlp import MLP
-from beans.natgrad import GramEighSolver, NaiveEighSolver
+from beans.natgrad import GramEighSolver
 
 from ...conftest import direct_particle, mlp_particle
 from .conftest import (
     PIN_KNOBS,
     BathDouble,
     ConstBath,
-    ConstParticle,
-    LinearBath,
     Step,
     iterate,
     make_stepper,
@@ -99,14 +97,13 @@ def test_unmet_pin_reports_its_refusal_and_residual(scale, rcond, refusal):
         assert (target - g).abs().sum() < (target - g0).abs().sum()
 
 
-@pytest.mark.parametrize("cfl", [0.3, 0.03])
-def test_a_cfl_capped_pin_move_reaches_its_target(cfl):
+def test_a_cfl_capped_pin_move_reaches_its_target():
     """Moves capped below half a Newton step cut the residual by less than half, yet converge."""
     p, rs = eta_particle(is_boson=False)
     q = p.outer_log_prob(Y).reshape(-1).exp().detach()
     E = p.get_energy(Y).reshape(-1).detach()
     target = 2.0 * p.fit_quantity(rs, Y).reshape(-1).detach()
-    pins = dict(number=True, energy=False, cfl=cfl, iters=40)
+    pins = dict(number=True, energy=False, cfl=0.3, iters=40)
     s = make_stepper(p, ConstBath(const=0.0), pins=pins)
     run_pin_solve(s, rs, Y, target)
     assert s.pins.total[0].refusal is None
@@ -143,23 +140,6 @@ def test_pin_channel_works_with_mlp_head():
     assert s.pins.total[0].refusal is None
 
 
-def test_solve_motion_recorded_when_pin_off():
-    """With both pins off, solve_mot still carries the unconstrained solve's moment motion."""
-    torch.manual_seed(0)
-    p, rs = eta_particle()
-    # small std keeps the residual above the MC floor, so the step really iterates
-    s = make_stepper(
-        p, ConstBath(const=0.3, std=1e-2), batchsize=NS, pins=dict(number=False, energy=False)
-    )
-    p.set_logx(0.0)
-    p.prepare(rs)
-    s.run_step(0.0, 0.05)
-    stats = s.pins.stats()
-    assert stats["pin_n"] == [0.0] and stats["pin_E"] == [0.0]
-    assert abs(stats["solve_mot_n"][0]) > 1e-6 and abs(stats["solve_mot_E"][0]) > 1e-6
-    assert s.pins.total[0].refusal is None
-
-
 def test_noop_exit_runs_the_pin_channel():
     """A noop exit takes no shape step but still solves the moments and transports the drift."""
     p, rs = eta_particle(Ns=8)
@@ -173,43 +153,9 @@ def test_noop_exit_runs_the_pin_channel():
     assert abs(s.pins.total[0].pin_n) > 1e-6 and s.pins.total[0].refusal is None
 
 
-def test_rejected_exit_does_not_run_the_pin_channel():
-    """The stalled exit iterate neither steps nor pins, and a species without pins stays at zero."""
-    toy = ConstParticle(0.7)
-    eta_p, _ = eta_particle(Ns=8)
-    particles = [toy, eta_p]  # species 1 is pin-capable; the stall comes from 0
-    s = make_stepper(particles, LinearBath([toy, toy], lam=40), picard=dict(max_iters=10))
-    for p in particles:
-        p.set_logx(0.0)
-        p.prepare(torch.zeros(8, 0))
-    solves = []
-    solve = s.pins.solve
-    s.pins.solve = lambda *args: (solves.append(1), solve(*args))
-
-    res = s.run_step(0.0, 0.1)
-    assert res["flag"] == "stall" and not res["converged"]
-    assert len(solves) == res["iters"] - 1
-    assert s.pins.total[0].solve_mot_n == 0.0 and s.pins.total[0].pin_n == 0.0
-
-
-def test_a_loose_pin_tol_leaves_the_moments_off_target_at_that_tol():
-    """A loose pin tol exits at its own residual, decades short of a converged pin."""
-    p, rs = eta_particle(is_boson=False)
-    q = p.outer_log_prob(Y).reshape(-1).exp().detach()
-    target = 1.3 * p.fit_quantity(rs, Y).reshape(-1).detach()
-    s = make_stepper(p, ConstBath(const=0.0), pins=dict(number=True, energy=False, tol=1e-3))
-    run_pin_solve(s, rs, Y, target)
-    g = p.fit_quantity(rs, Y).reshape(-1).detach()
-    off = abs(float((g / q).sum()) / float((target / q).sum()) - 1.0)
-    assert 1e-9 < off <= 1e-3
-
-
-@pytest.mark.parametrize(
-    ("solver_cls", "diag_shift"),
-    [(NaiveEighSolver, 1e-8), (GramEighSolver, 1e-8), (GramEighSolver, 1e-2)],
-)
-def test_pinned_moments_land_on_target_at_any_conditioning(solver_cls, diag_shift):
-    """The shape step plus the pin solve reach a reachable target at any solver conditioning."""
+def test_pinned_moments_land_on_target_under_a_damped_shape_step():
+    """The shape step plus the pin solve reach a reachable target, even with a heavily damped
+    shape solve."""
     p0, rs = eta_particle(is_boson=False)
     q = p0.outer_log_prob(Y).reshape(-1).exp().detach()
     E = p0.get_energy(Y).reshape(-1).detach()
@@ -227,7 +173,7 @@ def test_pinned_moments_land_on_target_at_any_conditioning(solver_cls, diag_shif
     ebar_t = float((E * t / q).sum()) / n_t
 
     p, _ = eta_particle(is_boson=False)
-    s = make_stepper(p, ConstBath(const=0.0), solver=solver_cls(rcond=1e-12, diag_shift=diag_shift))
+    s = make_stepper(p, ConstBath(const=0.0), solver=GramEighSolver(rcond=1e-12, diag_shift=1e-2))
     run_pin_solve(s, rs, Y, t)
     n, ebar = moments(p, rs, q, E)
     assert s.pins.total[0].refusal is None

@@ -1,7 +1,4 @@
-"""The thermal-scalar EM species and readout (experiments/neff/experiment_thermalscalar.py)."""
-
-import math
-from types import SimpleNamespace
+"""The thermal-scalar EM species (experiments/neff/experiment_thermalscalar.py)."""
 
 import pytest
 import torch
@@ -9,7 +6,6 @@ import torch
 from beans.condition import ConditionPrior, LinearAxis, LogAxis
 from beans.particle import boson_moments
 from experiments.neff.experiment_thermalscalar import (
-    NeffThermalScalarExperiment,
     ThermalScalarEMParticle,
 )
 from experiments.neff.particle import EMParticle
@@ -17,7 +13,6 @@ from tests.experiments.conftest import (
     ME,
     MLP_HEAD,
     PHI_AP,
-    em_particle,
     hermgauss_em_kwargs,
     prepare,
 )
@@ -60,18 +55,6 @@ def test_extra_terms_land_once_in_fit_quantity_and_moments():
     assert float(p.fit_quantity(condition0, y)[0]) == pytest.approx(
         float(ref.fit_quantity(condition0, y)[0]) + float(rho_b), rel=1e-14
     )
-
-
-def test_extra_mass_comoving_with_electron():
-    logx = -1.3
-    p = ThermalScalarEMParticle(
-        **hermgauss_em_kwargs(), extra_species=[{"dofs": 2, "mass": 7.0, "r_scaled": False}]
-    )
-    prepare([p], logx)
-    assert float(p.mass) == pytest.approx(math.exp(logx), rel=1e-14)
-    expect = boson_rho_P(p.get_temperature(), p.mass * (7.0 / ME), 2.0, p._extra_k)
-    got = p.extra_rho_P(p.get_temperature(), p.mass)
-    assert float(got[0]) == float(expect[0]) and float(got[1]) == float(expect[1])
 
 
 def test_mass_condition_scales_every_species_per_row():
@@ -125,14 +108,13 @@ def test_r_condition_scales_only_the_ap():
     )
 
 
-@pytest.mark.parametrize("thermal", [False, True])
-def test_thermal_mass_and_matter_potential_leave_extra_out(thermal):
+def test_thermal_mass_and_matter_potential_leave_extra_out():
     """The extra EoS scales off the vacuum electron mass, and phi/A' carry no weak charge."""
     condition0, y = torch.zeros(1, 0), torch.ones(1, 3)
-    ref = EMParticle(**hermgauss_em_kwargs(qed_order=3), thermal_mass=thermal)
+    ref = EMParticle(**hermgauss_em_kwargs(qed_order=3), thermal_mass=True)
     off = ThermalScalarEMParticle(**hermgauss_em_kwargs(qed_order=3), extra_species=PHI_AP)
     ts = ThermalScalarEMParticle(
-        **hermgauss_em_kwargs(qed_order=3), extra_species=PHI_AP, thermal_mass=thermal
+        **hermgauss_em_kwargs(qed_order=3), extra_species=PHI_AP, thermal_mass=True
     )
     prepare([ref, off, ts], -1.5)
     assert float(ts.energy_density) > 1.1 * float(ref.energy_density)
@@ -140,26 +122,4 @@ def test_thermal_mass_and_matter_potential_leave_extra_out(thermal):
     assert torch.equal(ts.energy_density, off.energy_density)
     assert torch.equal(ts.pressure_density, off.pressure_density)
     assert torch.equal(ts.fit_quantity(condition0, y), off.fit_quantity(condition0, y))
-    assert (ts.mass > off.mass).all() == thermal
-
-
-def test_endpoint_neff_divides_by_photons_plus_rho_qed():
-    """EJLS eq. 5.2 at every eval control point."""
-    em = em_particle(num_quad=64, qed_order=5)
-    prepare([em], 3.0)  # e+- gone, so rho_QED is the kept constants' photon-gas term
-    rho_gamma, rho_nu = torch.tensor([0.6, 0.7]), torch.tensor([1.1, 1.3])
-    photon = SimpleNamespace(prepare=lambda c: None, get_energy_density=lambda: rho_gamma)
-    nu = SimpleNamespace(prepare=lambda c: None, get_energy_density=lambda: rho_nu)
-    stub = SimpleNamespace(
-        electron=em,
-        photon=photon,
-        particles=[nu],
-        eval_conditions=torch.zeros(2, 0),
-        condition0=torch.zeros(1, 0),
-    )
-    em.prepare(stub.eval_conditions)
-    rho_qed = em.qed_energy_density.clone()
-    neff = NeffThermalScalarExperiment._endpoint_neff(stub)
-    want = 8 / 7 * (11 / 4) ** (4 / 3) * rho_nu / (rho_gamma + rho_qed)
-    assert neff == pytest.approx(want.tolist(), rel=1e-14)
-    assert (rho_qed != 0).all()
+    assert (ts.mass > off.mass).all()

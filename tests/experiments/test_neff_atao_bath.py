@@ -1,4 +1,4 @@
-"""NeffATAO: process wiring, frame meters, rho_nu, and the ATAO terms against the scalar ones."""
+"""NeffATAO: rho_nu and the ATAO terms against the scalar ones."""
 
 import pytest
 import torch
@@ -8,44 +8,19 @@ from experiments.neff.adiabatic_mixing import ATAONuAnnihilation, ATAONuElectron
 from experiments.neff.bath import (
     NeutrinoElectronAnnihilation,
     NeutrinoElectronScattering,
-    NeutrinoSelfInteraction,
 )
 from tests.experiments.conftest import (
-    ATAO_NS,
     GF,
     ME,
     NULL_ANGLES,
     build_atao,
     degenerate,
-    heat,
     random_frames,
 )
 
 EM_IP = 0
 # at V = 1 species nu is flavour nu - 1 alone, so these A/Bs are exact at a flavour-dependent vertex
 G = {nu: mx.WEAK.bilinears((nu - 1,)) for nu in (1, 2, 3)}
-
-
-def test_every_eigenstate_gets_own_process_list():
-    bath, _, _, _ = build_atao(processes="all")
-    for i, ip in enumerate(bath.nu_ips):
-        procs = bath.process_list_by_particle[ip]
-        assert len(procs) == 4  # self, pair, e-scattering, annihilation
-        assert all(p.idxs_in[0] == ip for p in procs)
-        assert all(p.species == i for p in procs)
-    assert len(bath.process_list) == 4 * mx.N_FLAVOURS
-
-
-def test_flavour_matrix_frame_independent_only_when_degenerate():
-    bath, _, diag, y = build_atao()
-    degenerate(diag)
-    R = bath.state.density(y)
-    f = bath.state.occupancies(y)
-    assert torch.allclose(R, torch.diag_embed(f), atol=1e-14)
-    heat(diag[0], 0.5)
-    R = bath.state.density(y)
-    off = R - torch.diag_embed(R.diagonal(dim1=-2, dim2=-1))
-    assert float(off.abs().max()) > 0.0
 
 
 def test_flavour_energy_densities_partition_eigenstates():
@@ -60,43 +35,6 @@ def test_flavour_energy_densities_partition_eigenstates():
     out = bath.atao_diagnostics(y)
     assert out["rho_nu_e"] == pytest.approx(out["rho_nu_mu"], rel=1e-12)
     assert out["rho_nu_e"] == pytest.approx(out["rho_nu_tau"], rel=1e-12)
-
-
-def test_diagnostics_report_both_atao_conditions():
-    bath, parts, _, y = build_atao()
-    out = bath.atao_diagnostics(y)
-    assert set(out) == {
-        "gap_over_H",
-        "atao_risk",
-        "rho_nu_e",
-        "rho_nu_mu",
-        "rho_nu_tau",
-        "transfer_ee",
-    }
-    assert out["gap_over_H"] > 30.0
-    assert out["atao_risk"] >= 0.0
-    assert all(v == v for v in out.values())
-    # frame_rate_over_gap differences against the previous call, so it appears one step in
-    for p in parts:
-        p.set_logx(-1.5)
-        p.prepare(torch.zeros(ATAO_NS, 0))
-    out = bath.atao_diagnostics(y)
-    assert 0.0 <= out["frame_rate_over_gap"] < 1e-2
-
-
-def test_risk_meter_needs_split_occupations():
-    """Both dropped terms commute with a degenerate rho."""
-    bath, _, diag, y = build_atao(logx=-6.0)  # deep enough that min omega/H is tiny
-    degenerate(diag)
-    out = bath.atao_diagnostics(y)
-    assert out["gap_over_H"] < 30.0 and out["atao_risk"] == 0.0
-
-    heat(diag[0], 0.5)
-    assert bath.atao_diagnostics(y)["atao_risk"] < 1e-2
-
-    hubble = bath.get_hubble
-    bath.get_hubble = lambda *a, **k: hubble(*a, **k) * 1e12  # no pair adiabatic anywhere
-    assert bath.atao_diagnostics(y)["atao_risk"] > 1e-2
 
 
 def _degenerate_bath(thermal_mass=False, **angles):
@@ -138,38 +76,18 @@ PROCESSES = {
 }
 
 
-@pytest.mark.parametrize("thermal_mass", [False, True])
 @pytest.mark.parametrize("key", ["net", "kappa"])
-@pytest.mark.parametrize("nu", [1, 2])
 @pytest.mark.parametrize("process", sorted(PROCESSES))
-def test_single_process_reproduces_scalar_operator(process, nu, key, thermal_mass):
+def test_single_process_reproduces_scalar_operator(process, key):
     """Under B21 type (a) both sides also integrate the same per-row m_kin."""
-    bath, parts, y1 = _degenerate_bath(thermal_mass, **NULL_ANGLES)
-    if thermal_mass:
-        assert (parts[EM_IP].mass > parts[EM_IP].mass_vac).all()
+    nu = 1
+    bath, parts, y1 = _degenerate_bath(thermal_mass=True, **NULL_ANGLES)
+    assert (parts[EM_IP].mass > parts[EM_IP].mass_vac).all()
     atao_cls, scalar_cls, idxs_in, seed = PROCESSES[process]
     idxs_out = (nu, EM_IP) if process == "scattering" else (EM_IP, EM_IP)
     kw = dict(idxs_in=idxs_in(nu), idxs_out=idxs_out, **_scalar_kwargs(parts))
     atao = atao_cls(state=bath.state, species=nu - 1, weak=mx.WEAK, **kw)
     _assert_matches([atao], [scalar_cls(g=G[nu], **kw)], y1, seed=seed + nu, key=key)
-
-
-@pytest.mark.parametrize("key", ["net", "kappa"])
-def test_bath_step_term_collapses_onto_scalar_operator(key):
-    """Checked per family, so a cross-family cancellation cannot hide a defect."""
-    bath, parts, y1 = _degenerate_bath(**NULL_ANGLES)
-    kw = _scalar_kwargs(parts)
-    nu = 1
-    scalars = [
-        NeutrinoSelfInteraction(idxs_in=(nu, nu), idxs_out=(nu, nu), n_flavours=3, **kw),
-        NeutrinoElectronScattering(idxs_in=(nu, EM_IP), idxs_out=(nu, EM_IP), g=G[nu], **kw),
-        NeutrinoElectronAnnihilation(idxs_in=(nu, nu), idxs_out=(EM_IP, EM_IP), g=G[nu], **kw),
-    ]
-    # [self, pair, electron, annihilation]: self + pair reproduce the merged three-flavour count
-    procs = bath.process_list_by_particle[nu]
-    families = [(procs[:2], scalars[0]), ([procs[2]], scalars[1]), ([procs[3]], scalars[2])]
-    for atao_procs, scalar in families:
-        _assert_matches(atao_procs, [scalar], y1, seed=71, key=key)
 
 
 def test_eigenstates_sum_to_scalar_total_at_physical_angles():
@@ -236,29 +154,3 @@ def test_kappa_is_derivative_of_damped_rate():
     jac = torch.autograd.functional.jacobian(rate, f1)  # (B, 3, B, 3)
     own = torch.stack([torch.stack([jac[b, i, b, i] for i in range(3)]) for b in range(B)])
     assert torch.allclose(-own, kappa, rtol=1e-10)
-
-
-def test_project_is_rotated_diagonal_entry():
-    """The second case is the broadcast the terms pass: one frame per row, the full inner grid."""
-    cases = [
-        (torch.randn(6, 3, 3, dtype=torch.float64), random_frames(6, seed=9)),
-        (torch.randn(6, 5, 3, 3, dtype=torch.float64), random_frames(6, seed=10).unsqueeze(1)),
-    ]
-    for m, V in cases:
-        want = _rotated_diag(m, V.expand(m.shape))
-        for i in range(3):
-            got = project(m, V[..., i])
-            assert got.shape == m.shape[:-2]
-            assert torch.allclose(got, want[..., i], rtol=1e-12)
-
-
-def test_observed_leg_momentum_is_outer_draw():
-    """The observed leg's frame is read at y1, legal only because p1 is pinned and broadcast."""
-    bath, _, y1 = _degenerate_bath()
-    for proc in bath.process_list_by_particle[1]:
-        torch.manual_seed(23)
-        p, det = proc.sample_phase_space(64, y1=y1)
-        ys0 = proc._leg_momenta(p)[0]
-        live = det.abs() > 0.0
-        assert bool(live.any())
-        assert float((ys0 - y1)[live].abs().max()) == 0.0

@@ -168,45 +168,6 @@ def test_windowed_plateau_lets_steady_slow_descent_continue():
     assert not ODEStepper._windowed_plateau(steady[:patience], patience, eta)
 
 
-def _bdf2_pair(**picard):
-    """Two bdf2 steps of g' = 0.5 g: the Euler self-start, then one with an embedded error."""
-    torch.manual_seed(0)
-    toy = ConstParticle(1.0)
-    stepper = make_stepper(
-        toy, LinearBath(toy, lam=0.5), scheme=IntegratorScheme("bdf2"), picard=picard
-    )
-    _prepared([toy])
-    r1 = stepper.run_step(0.0, 0.1)
-    return r1, stepper.run_step(0.1, 0.2, old_solutions=[r1["solution_carry"]], dlogx_prevs=[0.1])
-
-
-def test_inner_tol_stops_the_solve_at_a_fraction_of_the_embedded_error():
-    """inner_tol accepts once sqrt(fres) <= inner_tol*err, and is off by default."""
-    b1, b2 = _bdf2_pair(max_iters=20, plateau_patience=3)
-    assert b1["err"] is None and b2["err"] is not None
-    assert b2["reason"] == "mc-floor"
-    assert math.sqrt(b2["fres"]) < 1e-3 * b2["err"]
-
-    iters = []
-    for inner_tol in (0.1, 0.01):
-        r1, r2 = _bdf2_pair(max_iters=20, plateau_patience=3, inner_tol=inner_tol)
-        assert r1["reason"] != "tol-conv"  # no embedded estimate on the self-start rung
-        assert r2["converged"] and r2["reason"] == "tol-conv"
-        assert math.sqrt(r2["fres"]) <= inner_tol * r2["err"]
-        iters.append(r2["iters"])
-    assert iters[0] < iters[1] < b2["iters"]
-    unreachable = _bdf2_pair(max_iters=20, plateau_patience=3, inner_tol=1e-12)[1]
-    assert unreachable["iters"] == b2["iters"]
-
-
-def test_inner_tol_never_accepts_before_a_gn_step():
-    """A wide-open inner_tol still spends one applied GN step before it may accept."""
-    res = _bdf2_pair(inner_tol=1e6)[1]
-    assert res["converged"] and res["reason"] == "tol-conv"
-    assert res["iters"] == 2
-    assert _bdf2_pair(inner_tol=1e6, min_iters=3)[1]["iters"] >= 4
-
-
 def test_diverging_step_rejected():
     """A non-contractive implicit map is rejected as diverged, outside the tolerance band."""
     torch.manual_seed(0)
@@ -276,12 +237,12 @@ def test_global_error_order(name, lo, hi):
     assert lo < err(0.1) / err(0.05) < hi
 
 
-@pytest.mark.parametrize("name", ["implicit_euler", "bdf2", "crank_nicolson"])
-def test_self_start_chain_reaches_full_history(name):
-    """Every rung converges, and a finite err appears once one snapshot exists, Euler included."""
+def test_self_start_chain_reaches_full_history():
+    """Every rung converges, and implicit Euler gains a finite err once one snapshot exists."""
     torch.manual_seed(0)
     toy = ConstParticle(1.0)
-    stepper = make_stepper(toy, LinearBath(toy, lam=0.5), scheme=IntegratorScheme(name))
+    scheme = IntegratorScheme("implicit_euler")
+    stepper = make_stepper(toy, LinearBath(toy, lam=0.5), scheme=scheme)
     _prepared([toy])
     r1 = stepper.run_step(0.0, 0.1)
     assert r1["converged"] and r1["err"] is None

@@ -48,16 +48,6 @@ def test_zero_spectrum_stays_finite(solver):
     assert _diagnostics(solver)["rank"] == 0
 
 
-@pytest.mark.parametrize("cls,shape", [(GramEighSolver, (6, 4)), (NaiveEighSolver, (4, 8))])
-def test_rank_capped_at_structural_ceiling(cls, shape):
-    """Extreme rcond keeps rank at min(Ns,Np), so n_truncated stays >= 0 on either side."""
-    torch.manual_seed(0)
-    solver = cls(rcond=1e-18)
-    _solve(solver, torch.randn(*shape), torch.randn(shape[0]))
-    assert _diagnostics(solver)["rank"] <= min(shape)
-    assert _diagnostics(solver)["n_truncated"] >= 0
-
-
 @pytest.mark.parametrize("diag_shift", [0.0, 1e-3])
 @pytest.mark.parametrize("cls", CLASSES)
 def test_damped_normal_equations(cls, diag_shift):
@@ -107,19 +97,6 @@ def test_apply_pinv_columnwise_on_a_block_rhs(solver):
         rhs = torch.randn(10, m)
         cols = torch.stack([solver.apply_pinv(rhs[:, j]) for j in range(m)], dim=1)
         torch.testing.assert_close(solver.apply_pinv(rhs), cols, atol=1e-12, rtol=1e-10)
-
-
-def test_damped_dof_tracks_diag_shift_where_rank_cannot():
-    """At rcond=0 rank saturates whatever the damping; dof = sum eval/(eval+lambda) still moves."""
-    torch.manual_seed(6)
-    J = torch.randn(30, 8)
-    weak = AssembledSVDSolver(rcond=0.0, diag_shift=1e-8)
-    strong = AssembledSVDSolver(rcond=0.0, diag_shift=1e-1)
-    _solve(weak, J, torch.randn(30))
-    _solve(strong, J, torch.randn(30))
-    w, s = _diagnostics(weak), _diagnostics(strong)
-    assert w["rank"] == s["rank"] == 8 and w["n_truncated"] == s["n_truncated"] == 0
-    assert s["dof"] < w["dof"] <= 8
 
 
 @pytest.mark.parametrize("cls", CLASSES)

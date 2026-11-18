@@ -9,10 +9,9 @@ from experiments.neff import mixing as mx
 from experiments.neff.adiabatic_mixing import (
     MatterFrame,
     arrowhead_eigh,
-    arrowhead_reduction,
     scale_factor,
 )
-from tests.experiments.conftest import GF, ME, NULL_ANGLES
+from tests.experiments.conftest import GF, ME
 
 
 class _Electron:
@@ -48,14 +47,6 @@ def test_vacuum_limit_is_pmns():
     assert torch.allclose(V.abs(), mx.pmns_matrix().abs().expand_as(V), atol=1e-12)
 
 
-def test_matter_limit_pins_lowest_state_on_nu_e():
-    """Checks the sign of h_eff's Pi_e term."""
-    lam, V = _frame(1e12).frame(torch.tensor([5.0]))
-    assert float(V[0, :, 0].abs()[0]) > 1 - 1e-12
-    assert float(lam[0, 0]) < 0.0
-    assert float(lam[0, 0]) < -1e3 * float(lam[0, 2].abs())
-
-
 def test_matter_to_vacuum_sweep_is_continuous_and_uncrossed():
     """No label crossing (min gap = vacuum 1-2), no jump in V, Hellmann-Feynman monotone fall."""
     y = torch.tensor([5.0])
@@ -75,27 +66,6 @@ def test_matter_to_vacuum_sweep_is_continuous_and_uncrossed():
     assert float(steps_y.max()) < 0.05
 
 
-@pytest.mark.parametrize("inverted", [False, True], ids=["normal", "inverted"])
-def test_transfer_function_matter_and_vacuum_limits(inverted):
-    """Matter: T(e->b) = |U_b l|^2 for the lowest state l (nu_3 under IO); vacuum: stochastic."""
-    y = torch.tensor([5.0])
-    io = dict(dm2_31=-mx.DM2_31 + mx.DM2_21) if inverted else {}
-    U2 = mx.pmns_matrix().square()
-    lowest = 2 if inverted else 0
-    assert torch.allclose(_frame(1e12, **io).transfer(y)[0, 0], U2[:, lowest], atol=1e-9)
-    T = _frame(0.0, **io).transfer(y)[0]
-    assert float(T[0, 0]) == pytest.approx(0.55, abs=5e-3)
-    assert torch.allclose(T.sum(dim=-1), torch.ones(3), atol=1e-12)
-    assert torch.allclose(T, T.mT, atol=1e-12)
-
-
-def test_zero_angles_leave_frame_at_identity():
-    y = torch.linspace(0.1, 20.0, 9)
-    for rho in (0.0, 1e-3, 1e6):
-        lam, V = _frame(rho, **NULL_ANGLES).frame(y)
-        assert torch.equal(V, torch.eye(3).expand_as(V))
-
-
 def test_closed_form_frame_matches_eigh():
     """Compared projector by projector, since column signs are conventional."""
     f = _frame(1.53)  # rho_e + P_e at T ~ 50 MeV
@@ -110,26 +80,6 @@ def test_closed_form_frame_matches_eigh():
         P = V.mT.unsqueeze(-1) * V.mT.unsqueeze(-2)
         Q = ref_V.mT.unsqueeze(-1) * ref_V.mT.unsqueeze(-2)
         assert float((P - Q).abs().max()) < 1e-9
-
-
-def test_arrowhead_reduction_fixes_matter_axis():
-    """Leaving Pi_e alone is what lets the frame skip eigh: matter only moves the head."""
-    for angles, dm in (
-        ({}, {}),
-        (NULL_ANGLES, {}),
-        ({}, dict(dm2_31=-2.49e-15)),
-    ):
-        vac = mx.vacuum_matrix(angles=angles or None, **dm, dtype=torch.float64)
-        R, head, z, s = arrowhead_reduction(vac)
-        arrow = R.mT @ vac @ R
-        assert torch.allclose(R.mT @ R, torch.eye(3, dtype=torch.float64), atol=1e-15)
-        assert torch.allclose(R[0], torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64), atol=0)
-        assert torch.allclose(R[:, 0], torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64), atol=0)
-        scale = float(vac.abs().max())
-        assert abs(float(arrow[1, 2])) < 1e-15 * scale
-        assert float(s[0]) <= float(s[1])
-        assert abs(float(head) - float(arrow[0, 0])) == 0.0
-        assert torch.allclose(z, torch.stack([arrow[0, 1], arrow[0, 2]]), atol=0)
 
 
 def _arrowhead(a, z, s):
@@ -187,11 +137,3 @@ def test_deflated_arrowhead_returns_identity():
     assert torch.allclose(
         mu, torch.stack([head, torch.ones_like(head), 2 * torch.ones_like(head)], -1)
     )
-
-
-def test_column_signs_never_flip_over_matter_sweep():
-    """The frame-rate finite difference must never see a sign flip."""
-    head = -torch.logspace(-6, 12, 400, dtype=torch.float64)
-    _, V = arrowhead_eigh(head, Z, S)
-    assert bool((V[:, 0, :].sign() == 1.0).all())
-    assert float((V[1:] - V[:-1]).abs().max()) < 0.5

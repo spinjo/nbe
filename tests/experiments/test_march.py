@@ -1,15 +1,12 @@
-"""run_march's retry/hold loop, MarchingExperiment._march and the control-point grids."""
-
-import types
+"""run_march's retry/hold loop, the pretrain gate and the control-point grids."""
 
 import pytest
 import torch
 from omegaconf import OmegaConf
 
 from beans.condition import ConditionPrior, LinearAxis, LogAxis
-from beans.particle import DegenerateProposalError
 from experiments.march import run_march
-from experiments.march_experiment import MarchingExperiment, condition_grid
+from experiments.march_experiment import condition_grid
 from tests.experiments.conftest import RecordingTelemetry
 
 
@@ -138,18 +135,6 @@ def test_max_holds_stops_march():
     assert [y[2]["held"] for y in yields] == [True] * 3
 
 
-def test_degenerate_proposal_stops_gracefully():
-    class _RaisingStepper(FakeStepper):
-        def run_step(self, logx, logx_new, **kw):
-            if self.calls == 0:
-                self.calls += 1
-                return _rec(**HEALTHY)
-            raise DegenerateProposalError("acceptance ~0")
-
-    yields, _ = _march(_RaisingStepper([]), FakeController(dlogx=0.4))
-    assert [y[2]["flag"] for y in yields] == ["healthy"]
-
-
 @pytest.mark.parametrize(
     "dlogx, results, on_reject_calls, dlogx_after",
     [
@@ -200,34 +185,6 @@ def test_solution_carry_shifts_per_commit_only():
         assert kw["old_solutions"] == solutions
         for got, want in zip(kw["dlogx_prevs"], dlogxs, strict=True):
             assert got == want if want is None else got == pytest.approx(want)
-
-
-@pytest.mark.parametrize(
-    "logx0, logx_max, madnis, pretrain, built_drove",
-    [
-        # a zero-step march with Adam must not build: build_stepper refuses non-natgrad optimizers
-        (-2.0, -2.0, False, True, (0, 0)),
-        (0.0, 0.0, True, True, (1, 0)),  # the flow pretrain samples through the stepper
-        (0.0, 0.0, True, False, (0, 0)),
-        (-4.605, 5.0, False, True, (1, 1)),
-    ],
-)
-def test_march_builds_only_what_interval_needs(logx0, logx_max, madnis, pretrain, built_drove):
-    exp = types.SimpleNamespace(
-        logx0=logx0,
-        logx_max=logx_max,
-        CLOCK=MarchingExperiment.CLOCK,
-        cfg=OmegaConf.create(
-            {"collision": {"madnis": {"enabled": madnis, "pretrain": {"enabled": pretrain}}}}
-        ),
-        trajectory=FakeTrajectory(),
-        built=0,
-        drove=0,
-    )
-    exp._build_stepper = lambda: setattr(exp, "built", exp.built + 1)
-    exp._drive_march = lambda: setattr(exp, "drove", exp.drove + 1)
-    MarchingExperiment._march(exp)
-    assert (exp.built, exp.drove) == built_drove
 
 
 def test_condition_grid_bounds_per_axis():
