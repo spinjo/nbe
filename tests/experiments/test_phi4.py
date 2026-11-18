@@ -81,7 +81,7 @@ def test_lagged_eta_fallbacks_and_batch_alternation():
 
 @pytest.mark.parametrize("mass", [0.0, 1.0])
 def test_self_energy_adds_linearly_to_mass2(mass):
-    """Massless: Pi -> coupling*T^2/24, loose since the partner's truncated Bose series sits low."""
+    """Massless: Pi -> coupling*T^2/24."""
     coupling = 0.7
     p = direct_particle(mass)
     p.mass_shift = lambda: coupling * _lagged_self_energy_eta(p, p.condition)
@@ -93,13 +93,14 @@ def test_self_energy_adds_linearly_to_mass2(mass):
     Pi = coupling * _lagged_self_energy_eta(p, condition)
     torch.testing.assert_close(m_eff**2 - m_vac**2, Pi)
     if mass == 0.0:
-        torch.testing.assert_close(Pi, torch.full((3,), coupling / 24), rtol=2e-2, atol=0)
+        torch.testing.assert_close(Pi, torch.full((3,), coupling / 24))
 
 
-def test_partner_solves_self_consistent_thermal_mass():
+@pytest.mark.parametrize("mass", [0.0, 1.0])
+def test_partner_solves_self_consistent_thermal_mass(mass):
     """m^2 = m_vac^2 + coupling*eta_eq(m) at the partner's converged mass."""
     coupling = 0.7
-    p = direct_particle(1.0)
+    p = direct_particle(mass)
     _bind_partner_self_energy(p, coupling)
     partner = p.equilibrium_partner
     partner.prepare(torch.zeros(3, 0))

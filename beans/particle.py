@@ -564,7 +564,6 @@ class EquilibriumParticle(AbstractParticle):
             )
 
         # state set by prepare()
-        self._massless_boson = self._exact_bose = False
         self.eta_density = None
         self.number_density = None
         self.energy_density = None
@@ -573,6 +572,16 @@ class EquilibriumParticle(AbstractParticle):
         self.mix_logits = {}
         self._temperature_per_condition = None  # used iff learn_temperature
         self._chem_pot_per_condition = None  # used iff learn_chemical_potential
+
+    @property
+    def _exact_bose(self):
+        """A massless boson at mu = 0 runs the exact 1/expm1 law; the k-series is low at small y."""
+        return (
+            self.is_boson
+            and self._mass == 0.0
+            and self.mass_shift is None
+            and not self.learn_chemical_potential
+        )
 
     @staticmethod
     def _energy_tilt_terms(mass: torch.Tensor, Tk: torch.Tensor, sigma: torch.Tensor, power: int):
@@ -629,14 +638,6 @@ class EquilibriumParticle(AbstractParticle):
             self.mass = self.mass_solver(self)
         else:
             self.mass = self.get_mass(vacuum=True)
-        # a zero mass comes back at its floor; a mass solve or a get_mass override lifts it off
-        self._massless_boson = (
-            self.is_boson
-            and float(self._mass) == 0.0
-            and bool((self.mass <= math.sqrt(self.tiny) * (1 + 1e-6)).all())
-        )
-        # the exact 1/expm1 law; the k-series undershoots at small y
-        self._exact_bose = self._massless_boson and not self.learn_chemical_potential
 
         if self.learn_temperature:
             T, mu = self._T_mu_from_params(self.net(condition), self.mass)
@@ -775,7 +776,6 @@ class EquilibriumParticle(AbstractParticle):
         mu_T = self.get_chemical_potential().unsqueeze(-1) / temperature
         logits, conc, rate = self._envelope_mixture(mass, temperature, mass_T, power)
         mix = D.Categorical(logits=logits, validate_args=False)
-        accept_all = self._massless_boson  # A == 1
 
         def accept_prob(z):
             A = (z + 2 * mass_T).sqrt() / (z.sqrt() + (2 * mass_T).sqrt())
@@ -791,11 +791,7 @@ class EquilibriumParticle(AbstractParticle):
             conc_i, rate_i = conc.gather(1, idx), rate.gather(1, idx).to(conc.dtype)
             # the gamma draw underflows to 0 in the tail; z > 0 keeps the acceptance ratio finite
             z = (torch._standard_gamma(conc_i) / rate_i).clamp(min=self.eps)
-            accept = (
-                torch.ones_like(z, dtype=torch.bool)
-                if accept_all
-                else torch.rand_like(z) < accept_prob(z)
-            )
+            accept = torch.rand_like(z) < accept_prob(z)
             return temperature * (z * (z + 2 * mass_T)).sqrt(), accept
 
         return _rejection_sample(nsamples, propose).detach()
