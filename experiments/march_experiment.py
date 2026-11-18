@@ -114,7 +114,8 @@ class MarchingExperiment(BaseExperiment):
             torch.nn.ModuleList(self._trajectory_modules()),
             particles=self._trajectory_particles(),
             condition=self.condition0,
-            flows=self.bath.madnis if record_flows else None,
+            flows=self.bath.madnis,
+            record_flows=record_flows,
         )
         self.scheme = IntegratorScheme(self.cfg.evolution.integrator)
         self.controller = make_controller(self.cfg, self.scheme)
@@ -298,8 +299,7 @@ class MarchingExperiment(BaseExperiment):
             return
         self._build_stepper()
         # the pretrained proposal; not in _build_stepper, which an eval reruns
-        if self.trajectory.flows is not None:
-            self.trajectory.flows.snapshot(self.logx0)
+        self.trajectory.snapshot_flows(self.logx0)
         self._drive_march()
 
     def _build_stepper(self):

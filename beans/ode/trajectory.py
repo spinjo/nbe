@@ -34,17 +34,22 @@ class StateSnapshots:
 
 
 class ParameterTrajectory:
-    def __init__(self, module, particles, condition, flows=None):
+    def __init__(self, module, particles, condition, flows=None, record_flows=False):
         self.module = module
         self.particles = particles
         self.condition = condition
+        self.record_flows = record_flows
         self.params = StateSnapshots(module)
         # on the host: flow snapshots of a whole march are large
-        self.flows = None if flows is None else StateSnapshots(flows, device="cpu")
+        self.flows = StateSnapshots(flows, device="cpu")
 
     def snapshot(self, logx):
         self.params.snapshot(logx)
-        if self.flows is not None:
+        self.snapshot_flows(logx)
+
+    def snapshot_flows(self, logx):
+        """Only with record_flows; flow snapshots loaded from a state are kept either way."""
+        if self.record_flows:
             self.flows.snapshot(logx)
 
     def restore_nearest(self, logx):
@@ -60,12 +65,8 @@ class ParameterTrajectory:
         return self.params.logxs
 
     def state_dict(self):
-        state = {"snaps": self.params.snaps}
-        if self.flows is not None:
-            state["flow_snaps"] = self.flows.snaps
-        return state
+        return {"snaps": self.params.snaps, "flow_snaps": self.flows.snaps}
 
     def load_state_dict(self, state):
         self.params.snaps = state["snaps"]
-        if self.flows is not None:
-            self.flows.snaps = state["flow_snaps"]
+        self.flows.snaps = state.get("flow_snaps", {})  # absent in older states

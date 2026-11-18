@@ -83,6 +83,9 @@ class FakeTrajectory:
     def snapshot(self, logx):
         self.snapshots.append(logx)
 
+    def snapshot_flows(self, logx):
+        pass
+
 
 def _march(stepper, controller, ev=None, logx_max=1.0, first_only=False):
     """(yields, trajectory); first_only stops after the first yielded slot."""
@@ -217,7 +220,7 @@ def test_march_builds_only_what_interval_needs(logx0, logx_max, madnis, pretrain
         cfg=OmegaConf.create(
             {"collision": {"madnis": {"enabled": madnis, "pretrain": {"enabled": pretrain}}}}
         ),
-        trajectory=types.SimpleNamespace(flows=None),
+        trajectory=FakeTrajectory(),
         built=0,
         drove=0,
     )

@@ -98,5 +98,5 @@ def test_save_trajectory_false_omits_snapshots(tmp_path):
 
     _built(_cfg(tmp_path), warm_start=False)._save_state()  # never marched
     state = torch.load(tmp_path / "states" / "state_run0.pt", weights_only=False)
-    assert state["trajectory"] == {"snaps": {}}
+    assert state["trajectory"] == {"snaps": {}, "flow_snaps": {}}
     assert state["march_refs"] == {"n_start": None, "e_start": None}

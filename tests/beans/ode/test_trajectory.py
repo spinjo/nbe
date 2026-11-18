@@ -58,11 +58,12 @@ class _Flows:
 
 
 def test_trajectory_records_flows_without_rolling_them_back():
-    """Flow snapshots are copies that survive a round trip; a rollback leaves the flows."""
+    """Flow snapshots are copies that survive a round trip, also into a trajectory that records
+    none; a rollback leaves the flows."""
     p = _particle()
     condition = torch.zeros(1, 0)
     flows = _Flows()
-    traj = ParameterTrajectory(p, [p], condition, flows=flows)
+    traj = ParameterTrajectory(p, [p], condition, flows=flows, record_flows=True)
     for x in [1.0, 2.0, 5.0]:
         flows.w.fill_(x)
         traj.snapshot(math.log(x))
@@ -72,6 +73,7 @@ def test_trajectory_records_flows_without_rolling_them_back():
 
     traj2 = ParameterTrajectory(p, [p], condition, flows=flows)
     traj2.load_state_dict(traj.state_dict())
-    assert traj2.flows.logxs == traj2.logxs
+    traj2.snapshot(math.log(7.0))  # not recording: the loaded flow snapshots stay as they are
+    assert traj2.flows.logxs == [math.log(x) for x in [1.0, 2.0, 5.0]]
     assert traj2.flows.restore_nearest(math.log(1.5)) == math.log(2.0)
     torch.testing.assert_close(flows.w, torch.full((3,), 2.0), rtol=0, atol=0)
