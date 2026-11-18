@@ -9,10 +9,10 @@ import torch
 from scipy.integrate import quad
 
 from beans.condition import ConditionPrior, LogAxis
-from beans.gstar import DOF, SMClock
 from beans.kinematics import minkowski_inner
 from beans.particle import EquilibriumParticle
 from experiments.freeze_in import FreezeInIC
+from experiments.gstar import DOF, SMClock
 from experiments.neff_alp.bath import (
     ALPHA,
     LEPTONS,

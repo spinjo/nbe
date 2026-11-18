@@ -9,9 +9,9 @@ import numpy as np
 import torch
 
 from beans.condition import ConditionPrior, LogAxis
-from beans.gstar import DOF, SMClock
 from beans.particle import EquilibriumParticle
 from experiments.freeze_in import FreezeInIC
+from experiments.gstar import DOF, SMClock
 from experiments.logger import LOGGER
 from experiments.march_experiment import MarchingExperiment
 from experiments.plots import plot_common, plot_xdependence

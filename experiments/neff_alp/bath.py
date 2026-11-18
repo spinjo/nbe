@@ -1,4 +1,4 @@
-"""The ALP of 2602.11100 on its fixed SM bath (2.8), Drees g* on the SMClock (beans/gstar.py): the
+"""The ALP of 2602.11100 on its fixed SM bath (2.8), Drees g* on experiments.gstar.SMClock: the
 learned ALP is index 0, then the photon (1) and the charged fermions (2, ...), in equilibrium."""
 
 import math
@@ -8,8 +8,8 @@ from scipy.special import logsumexp
 
 from beans.bath import Bath, CollisionTerm
 from beans.generator import pad_like
-from beans.gstar import DOF
 from beans.kinematics import minkowski_inner
+from experiments.gstar import DOF
 
 ALPHA = 1 / 137.036  # 2602 text at (2.15)
 # PDG 2024 masses [GeV] and charges of the 2602 (2.17)-(2.18) charged fermions

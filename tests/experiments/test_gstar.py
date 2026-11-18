@@ -1,11 +1,11 @@
-"""beans/gstar.py against the Drees et al. table it interpolates, and the march clock on it."""
+"""experiments/gstar.py against the Drees et al. table it interpolates, and its march clock."""
 
 import math
 
 import numpy as np
 import pytest
 
-from beans.gstar import DOF, SMClock
+from experiments.gstar import DOF, M_PL, SMClock
 
 
 def test_table_nodes_are_reproduced():
@@ -36,7 +36,7 @@ def test_temperature_conserves_comoving_entropy():
 def test_hubble_is_the_radiation_form():
     T = 5.0
     rho = math.pi**2 / 30 * DOF.g_eff(T) * T**4
-    assert DOF.hubble(T) == pytest.approx(math.sqrt(8 * math.pi / 3 * rho) / 1.2209e19, rel=1e-12)
+    assert DOF.hubble(T) == pytest.approx(math.sqrt(8 * math.pi / 3 * rho) / M_PL, rel=1e-12)
 
 
 def test_clock_is_tau_one_at_x0_and_hubble_is_comoving():

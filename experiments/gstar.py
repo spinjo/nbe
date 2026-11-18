@@ -14,8 +14,8 @@ M_PL = 1.2209e19  # full Planck mass [GeV]
 
 
 class DegreesOfFreedom:
-    def __init__(self, path=DREES):
-        T, heff, sqrt_geff, sqrt_gstar = np.loadtxt(path, skiprows=1, unpack=True)
+    def __init__(self):
+        T, heff, sqrt_geff, sqrt_gstar = np.loadtxt(DREES, skiprows=1, unpack=True)
         order = np.argsort(T)
         lnT = np.log(T[order])
         self.T_min, self.T_max = T.min(), T.max()
@@ -45,9 +45,9 @@ class DegreesOfFreedom:
     def entropy(self, T):
         return 2 * math.pi**2 / 45 * self.h_eff(T) * T**3
 
-    def hubble(self, T, planck_mass=M_PL):
+    def hubble(self, T):
         """H = sqrt(4 pi^3 g_eff / 45) T^2 / M_Pl, with the full Planck mass."""
-        return np.sqrt(4 * math.pi**3 * self.g_eff(T) / 45) * T**2 / planck_mass
+        return np.sqrt(4 * math.pi**3 * self.g_eff(T) / 45) * T**2 / M_PL
 
     def temperature(self, a, T_ref):
         """T at scale factor a (a = 1 at T_ref) from h_eff a^3 T^3 = const."""

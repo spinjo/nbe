@@ -59,7 +59,7 @@ class CollisionBreakdown:
 class Bath:
     def __init__(self, particles, mP=None, mass0=None, madnis=None, clock=None):
         """H from the species' energy density and the Planck mass mP (mass0: the clock mass), or
-        from a clock's H(logx), e.g. gstar.SMClock with a running g*."""
+        from a clock's hubble(logx), e.g. one with a running g*."""
         assert mP is None or clock is None, "H from mP or from a clock, not both"
         self.particles = particles
         self.mP = mP
