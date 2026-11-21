@@ -33,15 +33,15 @@ class EnergyFluxCoupling:
     @torch.no_grad()
     def _hoist(self, stepper, condition, frozen, history):
         """Replay each coupled species' history rungs onto `condition`'s control points:
-        [rho(g_minus), rho(g_prev), rho(g_prev2)], constant over the attempt's Picard iterates."""
+        [rho(g_minus), *rho(g_prevs)], constant over the attempt's Picard iterates."""
         coupled = self.coupling_source_ips()
         params_minus, consts_minus = frozen
-        old, _, old2, _ = history
+        olds, _ = history
         self._snapshots = {}
         self._snap_condition = condition
         for j, (p, ip) in enumerate(zip(stepper.particles, stepper.ips, strict=True)):
             if ip in coupled:
-                rungs = [(params_minus[j], consts_minus[j]), *(c and c[j] for c in (old, old2))]
+                rungs = [(params_minus[j], consts_minus[j]), *(c and c[j] for c in olds)]
                 self._snapshots[j] = [
                     None if r is None else replay_moment(p, condition, *r) for r in rungs
                 ]
@@ -54,8 +54,7 @@ class EnergyFluxCoupling:
         # identity, not equality: a conditional march redraws its rows every iterate
         if condition is not self._snap_condition:
             self._hoist(stepper, condition, frozen, history)
-        _, dlogx_prev, _, dlogx_prev2 = history
-        coef, weights = stepper.scheme.history_weights(dlogx, dlogx_prev, dlogx_prev2)
+        coef, weights = stepper.scheme.history_weights(dlogx, history[1])
         sources = {}
         for j, rhos in self._snapshots.items():
             rho_hist = sum(w * rho for w, rho in zip(weights, rhos, strict=False))
@@ -75,7 +74,7 @@ class EnergyFluxCoupling:
             return {"drift_E_max": None, "drift_E_spread": None}
         eps = stepper.eps
         worst, spread = [], []
-        for j, (rho_minus, _, _) in self._snapshots.items():
+        for j, (rho_minus, *_) in self._snapshots.items():
             drho = stepper.particles[j].get_energy_density().reshape(-1) - rho_minus
             mean = drho.mean()
             worst.append((drho.abs() / rho_minus.abs().clamp(min=eps)).max())

@@ -174,12 +174,12 @@ def test_solution_carry_shifts_per_commit_only():
     )
     _march(stepper, FakeController(dlogx=0.3), logx_max=1.2)
     expected = [
-        ([None, None], [None, None]),
-        (["SA", None], [0.3, None]),
-        (["SB", "SA"], [0.3, 0.3]),
-        (["SB", "SA"], [0.3, 0.3]),
-        (["SB", "SA"], [0.3, 0.3]),
-        (["SC", "SB"], [0.3, 0.3]),
+        ([None, None, None], [None, None, None]),
+        (["SA", None, None], [0.3, None, None]),
+        (["SB", "SA", None], [0.3, 0.3, None]),
+        (["SB", "SA", None], [0.3, 0.3, None]),
+        (["SB", "SA", None], [0.3, 0.3, None]),
+        (["SC", "SB", "SA"], [0.3, 0.3, 0.3]),
     ]
     for kw, (solutions, dlogxs) in zip(stepper.call_kwargs, expected, strict=True):
         assert kw["old_solutions"] == solutions

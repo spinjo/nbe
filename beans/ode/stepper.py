@@ -351,18 +351,12 @@ class ODEStepper:
     def _replay(self, j, condition, y, frozen, history):
         """g_minus at y and the scheme's history kwargs, replayed from the frozen snapshots."""
         p = self.particles[j]
-        old, dlogx_prev, old2, dlogx_prev2 = history
+        olds, dlogx_prevs = history
         g_minus = self._g_minus(p, condition, y, frozen[0][j], frozen[1][j])
-        g_prev, g_prev2 = [
-            None if rung is None else self._g_minus(p, condition, y, *rung[j])
-            for rung in (old, old2)
-        ]
-        return g_minus, {
-            "g_prev": g_prev,
-            "dlogx_prev": dlogx_prev,
-            "g_prev2": g_prev2,
-            "dlogx_prev2": dlogx_prev2,
-        }
+        g_prevs = tuple(
+            None if rung is None else self._g_minus(p, condition, y, *rung[j]) for rung in olds
+        )
+        return g_minus, {"g_prevs": g_prevs, "dlogx_prevs": dlogx_prevs}
 
     @torch.no_grad()
     def _prefit_number(self, condition, dlogx, frozen, history):
@@ -446,10 +440,8 @@ class ODEStepper:
         # truncated to the snapshots this scheme keeps, so every consumer only tests for None
         n_prev = self.scheme.n_prev_solutions
         history = (
-            _at(old_solutions, 0) if n_prev >= 1 else None,
-            _at(dlogx_prevs, 0) if n_prev >= 1 else None,
-            _at(old_solutions, 1) if n_prev >= 2 else None,
-            _at(dlogx_prevs, 1) if n_prev >= 2 else None,
+            tuple(_at(old_solutions, k) for k in range(n_prev)),
+            tuple(_at(dlogx_prevs, k) for k in range(n_prev)),
         )
         # the attempt's draw, for the frozen snapshot; loop rows are itr.condition
         condition = self.sample_condition(self.batchsize)

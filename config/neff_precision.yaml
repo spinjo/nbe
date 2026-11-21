@@ -6,6 +6,7 @@ defaults:
 exp_name: neff_precision
 
 evolution:
+ integrator: crank_nicolson  # tuned and graded on cn; bdf4 no gain here (test27d)
  dlogx_max: 0.025
  dlogx_min: 0.0025
  error_norm:

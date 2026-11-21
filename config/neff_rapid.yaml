@@ -8,6 +8,7 @@ evaluate: false
 plot: false
 
 evolution:
+ integrator: crank_nicolson  # tuned and graded on cn; bdf4 no gain here (test27d)
  dlogx_max: 0.5
  dlogx_min: 0.005
  logx_min: -4.0

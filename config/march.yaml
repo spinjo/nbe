@@ -1,7 +1,7 @@
 # Shared x-march defaults.
 evolution:
  dlogx: 0.075             # initial step
- integrator: crank_nicolson  # crank_nicolson | implicit_euler | bdf2
+ integrator: bdf4         # implicit_euler | bdf2 | bdf3 | bdf4 | crank_nicolson
  step_control: pi         # pi | fixed
  dlogx_min: 0.02
  dlogx_max: 0.075
@@ -10,8 +10,8 @@ evolution:
  max_holds: 5             # consecutive rollbacks before the march stops
  cfl_guard: 0.5           # max Fisher-Rao step length; null = off
  error_norm:              # on the predictor error of g = y^2 f
-  atol: 1e-6              # in units of each species' max|g_minus| (per row on a conditional march)
-  rtol: 1e-3
+  atol: 3e-6              # in units of each species' max|g_minus| (per row on a conditional march)
+  rtol: 3e-3              # tune per config
   c_mc: 2.0               # MC-noise weight in the error scale
   noisefree_atol: 1e-12   # for noise-free species
   noisefree_rtol: 1e-10
@@ -20,8 +20,7 @@ evolution:
   beta: 0.9               # safety factor
   kI: 0.7
   kP: 0.4
-  rho_min: 0.5            # step ratio bounds
-  rho_grow: 1.5
+  rho_min: 0.5            # step ratio floor; the cap is the integrator's
   err_floor: 0.0          # floor on the control signal
 
 picard:

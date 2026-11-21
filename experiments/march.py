@@ -2,6 +2,7 @@
 
 import time
 
+from beans.ode.schemes import MAX_PREV_SOLUTIONS
 from beans.particle import DegenerateProposalError
 from experiments.logger import LOGGER
 
@@ -24,7 +25,7 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, telemetry
     """Yield (logx_new, dlogx, result) per committed or held slot. A held slot does not advance logx
     and is retried in place; the march stops after ev.max_holds consecutive holds."""
     retry_pi = ev.step_control == "pi"
-    old_solutions, dlogx_prevs = [None, None], [None, None]
+    old_solutions, dlogx_prevs = [None] * MAX_PREV_SOLUTIONS, [None] * MAX_PREV_SOLUTIONS
     logx, last = logx0, None
     consecutive_holds = 0
     # relative: an absolute epsilon is below the float64 spacing at best's largest t_max
@@ -80,8 +81,8 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, telemetry
             trajectory.snapshot(logx_new)
             # the next step's inner-MC split follows this committed sigma
             stepper.bath.commit_allocation()
-            old_solutions = [last["solution_carry"], old_solutions[0]]
-            dlogx_prevs = [dt, dlogx_prevs[0]]
+            old_solutions = [last["solution_carry"], *old_solutions[:-1]]
+            dlogx_prevs = [dt, *dlogx_prevs[:-1]]
             logx = logx_new
             consecutive_holds = 0
 

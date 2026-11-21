@@ -40,16 +40,12 @@ def make_controller(cfg, scheme):
         return FixedStep(ev.dlogx)
     if ev.step_control != "pi":
         raise NotImplementedError(f"step_control {ev.step_control!r} not implemented")
-    if ev.pi.rho_grow > scheme.rho_grow_bound:
-        raise ValueError(
-            f"{scheme.name}+pi needs evolution.pi.rho_grow <= {scheme.rho_grow_bound:.4g} for "
-            f"zero-stability (got {ev.pi.rho_grow})"
-        )
     return PIController(
         ev.dlogx,
         dlogx_floor=ev.dlogx_min,
         dlogx_max=ev.dlogx_max,
         p=scheme.error_order,
+        rho_grow=scheme.rho_grow,
         **ev.pi,
     )
 

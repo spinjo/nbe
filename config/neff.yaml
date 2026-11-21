@@ -71,6 +71,7 @@ evolution:
  max_holds: 25
  error_norm:
   rtol: 1e-4
+  atol: 1e-6              # tested on the N_eff family
  pi:
   err_floor: 1e-3
 
