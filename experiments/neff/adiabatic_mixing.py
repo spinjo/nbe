@@ -11,9 +11,12 @@ import torch
 from beans.bath import CollisionTerm
 from beans.generator import pad_like
 from beans.kinematics import minkowski_inner
+from beans.quadrature import get_nodes_weights
 from experiments.neff import mixing as mx
 
 _TWO_PI_3 = 2.0 * math.pi / 3.0
+# Gauss-Laguerre nodes in y for rho_nu's projector average; the species energies come exactly
+SELF_POTENTIAL_NODES = 48
 
 
 def _cubic_roots(c2, c1, c0):
@@ -134,6 +137,33 @@ def arrowhead_reduction(vac: torch.Tensor):
     return R, arrow[0, 0], z, s
 
 
+def matter_arrowhead(head, z, poles, b, s):
+    """The arrowhead of R^T (2y H_eff) R = (vac part) - s*b per y, for a symmetric b and s = 2 y^2.
+
+    `head`, `z`, `poles` are `arrowhead_reduction`'s constants and b = R^T (c_z rho_nu) R
+    broadcasts against s. b's only shape-breaking entry is its mu-tau off-diagonal; a per-y Jacobi
+    angle J on that block removes it, so the full frame is R J W with W from `arrowhead_eigh` of the
+    returned (head, z, poles). Also returns J's mu-tau block (..., 2, 2).
+    """
+    b00, b01, b02 = b[..., 0, 0], b[..., 0, 1], b[..., 0, 2]
+    b11, b12, b22 = b[..., 1, 1], b[..., 1, 2], b[..., 2, 2]
+    z1, z2 = z[0] - s * b01, z[1] - s * b02
+    a11, a12, a22 = poles[0] - s * b11, -s * b12, poles[1] - s * b22
+    c, sn = _jacobi(a11, a12, a22)
+    t = sn / c  # c >= 1/sqrt2 on the |theta| <= pi/4 branch
+    p1, p2 = a11 - t * a12, a22 + t * a12
+    zz = torch.stack([c * z1 - sn * z2, sn * z1 + c * z2], dim=-1)
+    pp = torch.stack([p1, p2], dim=-1)
+    J = torch.stack([torch.stack([c, sn], dim=-1), torch.stack([-sn, c], dim=-1)], dim=-2)
+    swap = (p1 > p2)[..., None]  # the poles must ascend for the secular interlacing to hold
+    return (
+        head - s * b00,
+        torch.where(swap, zz.flip(-1), zz),
+        torch.where(swap, pp.flip(-1), pp),
+        torch.where(swap[..., None], J.flip(-1), J),  # swapped poles swap J's columns
+    )
+
+
 def scale_factor(electron):
     return math.exp(electron.logx) / electron.mass0
 
@@ -162,20 +192,34 @@ def transfer_matrix(V, U):
 
 
 @torch.compile
-def _frame_at(y64, R, head, z, s, sigma_coef):
-    sigma = sigma_coef * (2.0 * y64.square())  # the charged-lepton term
-    mu, W = arrowhead_eigh(head - sigma, z, s)
+def _frame_at(y64, R, head, z, s, sigma_coef, b=None):
+    ss = 2.0 * y64.square()
+    sigma = sigma_coef * ss  # the charged-lepton term
+    if b is None:
+        mu, W = arrowhead_eigh(head - sigma, z, s)
+    else:
+        head_y, z_y, s_y, J = matter_arrowhead(head, z, s, b, ss)
+        mu, W = arrowhead_eigh(head_y - sigma, z_y, s_y)
+        W = torch.cat([W[..., :1, :], J @ W[..., 1:, :]], dim=-2)  # J W, J on mu-tau only
     lam = mu / (2.0 * y64)[..., None]  # the arrowhead solves 2y*H_eff, whose order is H_eff's
     # a fixed 3x3 against a batch: einsum keeps it one GEMM, `R @ W` would broadcast instead
     return lam, torch.einsum("ij,...jk->...ik", R, W)
 
 
 class MatterFrame:
-    """V(x, y), the sorted eigenframe of H_eff, in float64: eigenvector error is eps ||H|| / gap."""
+    """V(x, y), the sorted eigenframe of H_eff, in float64: eigenvector error is eps ||H|| / gap.
 
-    def __init__(self, electron, couplings: mx.Couplings):
+    rho_nu_fn (None drops the nu self-potential) returns rho_nu (B, 3, 3) of the prepared state on
+    V0 = frame(y, self_potential=False), which errs by the term's own frame shift. At high T and
+    large y the term (~T^5 y) outgrows the mu-tau vacuum splitting (~1/(y T)), so a noise-size
+    mu-tau part of rho_nu sets the mu-tau frame; that acts only inside f_2 = f_3, where F does not
+    see it.
+    """
+
+    def __init__(self, electron, couplings: mx.Couplings, rho_nu_fn=None):
         self.electron = electron
         self.couplings = couplings
+        self.rho_nu_fn = rho_nu_fn
         self._reduction = None  # ((a, device), arrowhead_reduction(vacuum(a)))
 
     def _arrowhead(self, a, device):
@@ -184,14 +228,31 @@ class MatterFrame:
             self._reduction = ((a, device), arrowhead_reduction(vac))
         return self._reduction[1]
 
-    def frame(self, y: torch.Tensor):
-        """(lam (..., 3), V (..., 3, 3)) at y, ascending, in y's dtype, column signs canonical."""
+    def rho_nu(self):
+        """Traceless rho_nu (B, 3, 3) float64, or None with the self-potential off."""
+        if self.rho_nu_fn is None:
+            return None
+        m = self.rho_nu_fn().double()
+        tr = m.diagonal(dim1=-2, dim2=-1).sum(-1)
+        eye = torch.eye(mx.N_FLAVOURS, dtype=m.dtype, device=m.device)
+        # the identity commutes with H_eff, so only the traceless part acts
+        return m - (tr / mx.N_FLAVOURS)[..., None, None] * eye
+
+    def frame(self, y: torch.Tensor, self_potential: bool = True):
+        """(lam (..., 3), V (..., 3, 3)) at y, ascending, in y's dtype; V0 if not self_potential."""
         e = self.electron
         a = scale_factor(e)
         R, head, z, s = self._arrowhead(a, y.device)
         y64 = y.double().clamp(min=e.tiny)
         sigma_coef = self.couplings.c_w(a) * pad_like(e.ideal_rho_plus_P.double(), y64)
-        lam, V = _frame_at(y64, R, head, z, s, sigma_coef)
+        rho = self.rho_nu() if self_potential else None
+        b = None
+        if rho is not None:
+            # R leaves Pi_e alone, so only rho_nu is carried into the arrowhead's frame
+            per_row = rho.reshape(-1, *[1] * (y64.ndim - 1), 3, 3)  # pad_like for a matrix
+            rot = torch.einsum("ji,...jk,kl->...il", R, per_row, R)
+            b = self.couplings.c_z(a) * rot
+        lam, V = _frame_at(y64, R, head, z, s, sigma_coef, b)
         return lam.to(y.dtype), V.to(y.dtype)
 
     def vacuum_frame(self, dtype, device):
@@ -213,10 +274,38 @@ class ATAOState:
             assert int(p.dofs) == 2, f"one eigenstate per species: dofs=2, not {int(p.dofs)}"
         self.particles = list(particles)
         self.frame = frame
+        self._rho_nu = None  # (prepared-state key, energy_matrix())
 
     def occupancies(self, y: torch.Tensor):
         """(..., 3) the marched f_i at y, in eigenstate order."""
         return torch.stack([p.get_f(y) for p in self.particles], dim=-1)
+
+    @torch.no_grad()
+    def energy_matrix(self):
+        """(B, 3, 3) rho_nu = sum_i rho_i <P_i> (nbe.pdf eq. 40): each eigenstate's energy density
+        times its y^3 f_i-weighted projector on V0; one row without condition axes."""
+        # every prepare rebuilds the electron's ideal rho + P and each eigenstate's ParticleState,
+        # so identity tells a re-prepared state apart
+        key = (self.frame.electron.ideal_rho_plus_P, *(p._state for p in self.particles))
+        cached = self._rho_nu
+        if cached is not None and all(u is v for u, v in zip(cached[0], key, strict=True)):
+            return cached[1]
+        p0 = self.particles[0]
+        cond = p0.condition
+        nodes, weights = get_nodes_weights(
+            SELF_POTENTIAL_NODES, dtype=torch.float64, device=cond.device
+        )
+        y = nodes.to(cond.dtype).unsqueeze(0).expand(cond.shape[0], -1)  # (B, Nq), prepared batch
+        _, V = self.frame.frame(y, self_potential=False)
+        g = (weights * nodes.exp() * nodes**3).to(y.dtype)[:, None] * self.occupancies(y)
+        proj = torch.einsum("...qi,...qai,...qbi->...abi", g, V, V)
+        proj = proj / g.sum(dim=-2).clamp(min=p0.tiny)[..., None, None, :]
+        rho = torch.stack([p.get_energy_density().reshape(-1) for p in self.particles], dim=-1)
+        m = (proj * rho[..., None, None, :]).sum(dim=-1)
+        # the prepared batch is the outer sample count: without condition axes it is one point
+        m = m[:1] if p0.condition.shape[-1] == 0 else m
+        self._rho_nu = (key, m)
+        return m
 
     def frame_and_density(self, y: torch.Tensor):
         """(V, F) at y from one frame solve."""

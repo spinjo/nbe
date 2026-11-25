@@ -177,6 +177,8 @@ class NeffATAO(NeffBathBase):
     of H_eff in ascending order. The matrix kernels evaluate the full F = V diag(f) V^H at every leg
     and project the rate onto the observed species' own eigenvector, so the net term and the
     Patankar rate stay scalars and nothing below NeffBathBase needs an override.
+    `self_potential` keeps H_eff's nu self-potential -y c_z rho_nu (nbe.pdf eq. 39, B21 eq. 2.4);
+    FPV drop it.
     """
 
     def __init__(
@@ -190,6 +192,7 @@ class NeffATAO(NeffBathBase):
         sin2_th12=mx.SIN2_TH12,
         sin2_th13=mx.SIN2_TH13,
         sin2_th23=mx.SIN2_TH23,
+        self_potential=True,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -209,6 +212,8 @@ class NeffATAO(NeffBathBase):
         )
         self.frame = am.MatterFrame(self.electron, self.osc)
         self.state = am.ATAOState([self.particles[i] for i in nu_ips], self.frame)
+        if self_potential:
+            self.frame.rho_nu_fn = self.state.energy_matrix
 
         kw = {
             "particles": self.particles,
@@ -235,7 +240,8 @@ class NeffATAO(NeffBathBase):
         self.nu_ips = nu_ips
         self._prev_frame = None  # (logx, V) of the last diagnostics call: the frame-rate meter
         LOGGER.info(
-            f"Initialized ATAO: {len(self.process_list)} processes on {len(nu_ips)} species"
+            f"Initialized ATAO: {len(self.process_list)} processes on {len(nu_ips)} species, "
+            f"nu self-potential {'on' if self_potential else 'off'}"
         )
 
     @torch.no_grad()
@@ -259,7 +265,9 @@ class NeffATAO(NeffBathBase):
             "gap_over_H": float(gap.min()),
             "atao_risk": float(risk.max()),
         }
-        # adiabaticity |Omega_ij|/|omega_ij| by finite difference; align eigh's column sign flips
+        # adiabaticity |Omega_ij|/|omega_ij| by finite difference; align eigh's column sign flips.
+        # Not weighted by the occupation split: at high T the self-potential's mu-tau frame flips
+        # inside f_2 = f_3 and this reads >> 1 while atao_risk stays put (see MatterFrame)
         logx = float(self.electron.logx)
         prev = self._prev_frame
         if prev is not None and logx > prev[0]:

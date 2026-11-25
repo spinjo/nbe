@@ -10,11 +10,13 @@ from experiments.neff.bath import (
     NeutrinoElectronScattering,
 )
 from tests.experiments.conftest import (
+    ATAO_NS,
     GF,
     ME,
     NULL_ANGLES,
     build_atao,
     degenerate,
+    heat,
     random_frames,
 )
 
@@ -154,3 +156,38 @@ def test_kappa_is_derivative_of_damped_rate():
     jac = torch.autograd.functional.jacobian(rate, f1)  # (B, 3, B, 3)
     own = torch.stack([torch.stack([jac[b, i, b, i] for i in range(3)]) for b in range(B)])
     assert torch.allclose(-own, kappa, rtol=1e-10)
+
+
+def test_self_potential_matrix_is_the_flavour_energy_density():
+    """rho_nu = (1/pi^2) int y^3 V0 diag(f) V0^T on a dense grid, off-diagonals included: the node
+    average of the projectors against an independent trapezoid of F itself."""
+    bath, _, _, _ = build_atao()
+    m = bath.state.energy_matrix()
+    assert m.shape == (1, 3, 3)
+    y = torch.linspace(0.0, 80.0, 40001, dtype=torch.float64).expand(ATAO_NS, -1)
+    _, V0 = bath.frame.frame(y, self_potential=False)
+    F = ((V0 * bath.state.occupancies(y).unsqueeze(-2)) @ V0.mT)[0]  # (N, 3, 3)
+    dense = torch.trapezoid(y[0, :, None, None] ** 3 * F, y[0], dim=0) / torch.pi**2
+    tl = dense - dense.diagonal().mean() * torch.eye(3, dtype=torch.float64)
+    assert float(tl.abs().max()) > 1e-3 * float(dense.trace())  # the random states are split
+    assert float((m[0] - dense).abs().max()) < 1e-7 * float(dense.trace())
+
+
+def _traceless_share(bath):
+    trace = bath.state.energy_matrix().diagonal(dim1=-2, dim2=-1).sum(-1)
+    return float((bath.frame.rho_nu().norm(dim=(-2, -1)) / trace).max())
+
+
+def test_self_potential_follows_a_re_prepared_state():
+    """Re-preparing one eigenstate at the SAME condition tensor, the electron untouched, is a new
+    state: the cache must not key on the condition."""
+    bath, _, diag, y = build_atao()
+    degenerate(diag)
+    assert _traceless_share(bath) < 1e-14
+    cond = diag[0].condition
+    heat(diag[0], 0.4)
+    diag[0].prepare(cond)
+    assert _traceless_share(bath) > 1e-3
+    lam, _ = bath.frame.frame(y)
+    lam0, _ = bath.frame.frame(y, self_potential=False)
+    assert float((lam - lam0).abs().max()) > 0.0

@@ -16,6 +16,7 @@ model:
   dm2_21: 7.537e-17        # MeV^2
   dm2_3l_no: 2.521e-15     # Dm2_31
   dm2_3l_io: -2.500e-15    # Dm2_32
+  self_potential: true     # -y c_z rho_nu in H_eff (nbe.pdf eq. 39, B21 eq. 2.4); FPV drop it
 
 bath:
  _target_: experiments.neff.bath.NeffATAO
@@ -26,6 +27,7 @@ bath:
  dm2_21: ${model.mixing.dm2_21}
  dm2_3l_no: ${model.mixing.dm2_3l_no}
  dm2_3l_io: ${model.mixing.dm2_3l_io}
+ self_potential: ${model.mixing.self_potential}
 
 particles:
  modules:

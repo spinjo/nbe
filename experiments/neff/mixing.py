@@ -22,6 +22,7 @@ DM2_21 = 7.537e-17  # 7.537e-5 eV^2
 DM2_3L_NO = 2.521e-15  # +2.521e-3 eV^2
 DM2_3L_IO = -2.500e-15  # -2.500e-3 eV^2
 M_W = 80379.0
+M_Z = 91187.6
 
 
 def dm2_31(inverted: bool = False, dm2_21=DM2_21, dm2_3l_no=DM2_3L_NO, dm2_3l_io=DM2_3L_IO):
@@ -73,16 +74,9 @@ class Couplings:
     def c_w(self, a: float):
         return 4.0 * self.GF / (math.sqrt(2.0) * M_W**2) / a**4
 
-
-def h_eff(y, vac, rho_e_plus_p_e, c_w, y_min):
-    """H_eff(y) = vac/(2y) - c_w*y*(rho_e+P_e)*Pi_e, real and symmetric.
-
-    The nu self-potential is dropped as in FPV 2008.01074 §4.1 (~identity at zero asymmetry).
-    """
-    y = y.clamp(min=y_min)
-    pi_e = torch.diag(vac.new_tensor([1.0, 0.0, 0.0]))
-    matter = (c_w * rho_e_plus_p_e.to(dtype=vac.dtype, device=vac.device))[..., None, None]
-    return (0.5 / y)[..., None, None] * vac - y[..., None, None] * (matter * pi_e)
+    def c_z(self, a: float):
+        # the nu self-potential's coefficient, B21 eq. 2.4 / 1908.10189 Eq. hamiltonian
+        return 8.0 * math.sqrt(2.0) * self.GF / (3.0 * M_Z**2) / a**4
 
 
 # nu-e vertex per flavour, Bennett 2012.02726 Table 1 in eq. A.7's structure;

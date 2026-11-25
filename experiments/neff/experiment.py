@@ -505,4 +505,5 @@ class NeffATAOExperiment(NeffNoMixingExperiment):
             inverted_ordering=bool(mix.inverted_ordering),
             dm2_21=float(mix.dm2_21),
             dm2_31=float(self.bath.osc.dm2_31),
+            self_potential=bool(mix.self_potential),
         )

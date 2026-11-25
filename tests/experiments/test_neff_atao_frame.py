@@ -5,6 +5,7 @@ import math
 import pytest
 import torch
 
+from beans.generator import pad_like
 from experiments.neff import mixing as mx
 from experiments.neff.adiabatic_mixing import (
     MatterFrame,
@@ -33,7 +34,14 @@ def _h_eff(frame, y):
     e = frame.electron
     a = scale_factor(e)
     vac = frame.couplings.vacuum(a, dtype=torch.float64, device=y.device)
-    H = mx.h_eff(y.double(), vac, e.ideal_rho_plus_P.double(), frame.couplings.c_w(a), y_min=e.tiny)
+    y = y.double().clamp(min=e.tiny)
+    pi_e = torch.diag(vac.new_tensor([1.0, 0.0, 0.0]))
+    rho_ep = pad_like(e.ideal_rho_plus_P.double(), y)
+    matter = (frame.couplings.c_w(a) * rho_ep)[..., None, None] * pi_e
+    rho = frame.rho_nu()
+    if rho is not None:  # per row, like rho_e + P_e
+        matter = matter + frame.couplings.c_z(a) * rho.reshape(-1, *[1] * (y.ndim - 1), 3, 3)
+    H = (0.5 / y)[..., None, None] * vac - y[..., None, None] * matter
     return 0.5 * (H + H.mH)
 
 
@@ -80,6 +88,61 @@ def test_closed_form_frame_matches_eigh():
         P = V.mT.unsqueeze(-1) * V.mT.unsqueeze(-2)
         Q = ref_V.mT.unsqueeze(-1) * ref_V.mT.unsqueeze(-2)
         assert float((P - Q).abs().max()) < 1e-9
+
+
+def _sym(seed):
+    m = torch.randn(3, 3, generator=torch.Generator().manual_seed(seed), dtype=torch.float64)
+    return m + m.T
+
+
+ORDERINGS = {
+    "NO": {},
+    "IO": {"dm2_31": mx.dm2_31(True)},
+    "zero_angles": {"sin2_th12": 0.0, "sin2_th13": 0.0, "sin2_th23": 0.0},
+}
+
+
+@pytest.mark.parametrize("ordering", sorted(ORDERINGS))
+@pytest.mark.parametrize("share", [1e-3, -1.0])
+def test_closed_form_frame_with_the_self_potential_matches_eigh(share, ordering):
+    """Two rows with their own rank-three rho_nu (the conditional layout) through the per-y mu-tau
+    rotation, against eigh of the dense H_eff; at share -1 of the trace the term reorders the
+    mu-tau poles over most y at logx < 0."""
+    rho_ep = torch.tensor([1.53, 0.4], dtype=torch.float64)  # rho_e + P_e at T ~ 50 MeV and less
+    eye = torch.eye(3, dtype=torch.float64)
+    rows = []
+    for seed, r in zip((3, 4), rho_ep, strict=True):
+        tl = _sym(seed) - _sym(seed).diagonal().mean() * eye
+        rows.append(0.75 * r * (eye + share * tl / tl.norm()))
+    rho_nu = torch.stack(rows)
+    electron = _Electron(0.0)
+    electron.ideal_rho_plus_P = rho_ep
+    f = MatterFrame(electron, mx.Couplings(GF, **ORDERINGS[ordering]), rho_nu_fn=lambda: rho_nu)
+    for logx in (-4.605, -3.0, -2.0, 0.0):
+        f.electron.logx = logx
+        y = torch.logspace(-3.0, 2.0, 41, dtype=torch.float64).expand(2, -1)
+        lam, V = f.frame(y)
+        H = _h_eff(f, y)
+        ref_lam, ref_V = torch.linalg.eigh(H)
+        scale = H.abs().amax(dim=(-2, -1))
+        assert float(((lam - ref_lam) / scale[..., None]).abs().max()) < 1e-13
+        P = V.mT.unsqueeze(-1) * V.mT.unsqueeze(-2)
+        Q = ref_V.mT.unsqueeze(-1) * ref_V.mT.unsqueeze(-2)
+        assert float((P - Q).abs().max()) < 1e-9
+        lam0, _ = f.frame(y, self_potential=False)
+        assert float((lam - lam0).abs().max()) > 0.0
+
+
+def test_self_potential_proportional_to_the_identity_leaves_the_frame():
+    y = torch.logspace(-2.0, 2.0, 33, dtype=torch.float64)
+    f = MatterFrame(
+        _Electron(1.53, -3.0), mx.Couplings(GF), rho_nu_fn=lambda: 3.7 * torch.eye(3)[None]
+    )
+    assert float(f.rho_nu().abs().max()) < 1e-14
+    lam, V = f.frame(y)
+    lam0, V0 = f.frame(y, self_potential=False)
+    assert float(((lam - lam0).abs() / lam.abs().amax(dim=-1, keepdim=True)).max()) < 1e-14
+    assert float((V - V0).abs().max()) < 1e-12
 
 
 def _arrowhead(a, z, s):
