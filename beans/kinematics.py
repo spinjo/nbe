@@ -35,41 +35,25 @@ def minkowski_inner(p1, p2):
     return p1[..., 0] * p2[..., 0] - (p1[..., 1:] * p2[..., 1:]).sum(dim=-1)
 
 
-def sample_spherical_angles(shape, device=None, dtype=None):
-    """Isotropic (phi, theta) at the constant density UNIFORM_ANGLE_DENSITY."""
-    phi = 2 * torch.pi * torch.rand(shape, device=device, dtype=dtype)
-    u = torch.rand(shape, device=device, dtype=dtype)
-    theta = torch.arccos(2 * u - 1)
-    return phi, theta
-
-
-def spherical_to_cartesian(r, phi, theta):
-    sin_theta = theta.sin()
-    return r * sin_theta * phi.cos(), r * sin_theta * phi.sin(), r * theta.cos()
-
-
-def restframe_boost(p):
-    tiny = _tiny(p)
-    beta = p[..., 1:] / p[..., :1]
-    beta2 = (beta**2).sum(dim=-1, keepdim=True)
-    gamma = torch.rsqrt(torch.clamp_min(1 - beta2, min=tiny))
-    boost = -gamma * beta
-
-    scale = (gamma - 1) / torch.clamp_min(beta2, min=tiny)
-    outer = beta.unsqueeze(-1) * beta.unsqueeze(-2)
-    rot = torch.eye(3, device=p.device, dtype=p.dtype) + scale.unsqueeze(-1) * outer
-
-    row0 = torch.cat((gamma, boost), dim=-1)
-    lower = torch.cat((boost.unsqueeze(-1), rot), dim=-1)
-    trafo = torch.cat((row0.unsqueeze(-2), lower), dim=-2)
-    return trafo
+def onshell_restframe_boost(p, mass):
+    """The boost (..., 4, 4) into the rest frame of p of known mass (..., 1): from gamma = E/m and
+    gamma*beta = p/m, exact where 1 - beta^2 would lose eps*gamma^2 (a hot decay)."""
+    m = mass.clamp_min(_tiny(p))
+    gamma, gb = p[..., :1] / m, p[..., 1:] / m
+    # (gamma - 1)/beta^2 beta beta^T = (gamma beta)(gamma beta)^T/(gamma + 1), no cancellation
+    outer = gb.unsqueeze(-1) * gb.unsqueeze(-2) / (gamma + 1).unsqueeze(-1)
+    rot = torch.eye(3, device=p.device, dtype=p.dtype) + outer
+    row0 = torch.cat((gamma, -gb), dim=-1)
+    lower = torch.cat((-gb.unsqueeze(-1), rot), dim=-1)
+    return torch.cat((row0.unsqueeze(-2), lower), dim=-2)
 
 
 @torch.compile
-def trafo_to_z_axis(p1, p2):
-    """Construct the transformation to the rest frame of p1 + p2 that rotates p1 onto +z."""
+def trafo_to_z_axis(p1, Q, mass):
+    """(lab -> frame, frame -> lab) for the rest frame of Q at its mass (..., 1), the one a map
+    at e_cm = mass draws in, turned so that p1 lies along +z."""
     tiny = _tiny(p1)
-    boost = restframe_boost(p1 + p2)
+    boost = onshell_restframe_boost(Q, mass)
 
     p1_3 = matmul_small(boost, p1.unsqueeze(-1)).squeeze(-1)[..., 1:]
     kx, ky, kz = p1_3.unbind(dim=-1)

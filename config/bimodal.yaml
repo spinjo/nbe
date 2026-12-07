@@ -1,0 +1,56 @@
+# Bimodal freeze-in (Kahlhoefer, Wesener 2611.25812): rho from phi -> rho rho, reshaped by rho rho <-> rho rho rho;
+# impl/bimodal-decay-rho-2to3.md. rho (learned f) with phi (model.phi: cbe = own (T, mu) against psi psi <-> phi phi;
+# thermal = at the bath T, the Fig. 5 check). Maxwell-Boltzmann throughout (2611 fn. 2), g = 1 each.
+defaults:
+ - particle@particle0: learned
+ - particle@particle1: equilibrium_learned
+ - march
+ - default
+ - _self_
+
+exp_type: bimodal
+exp_name: bimodal
+
+model:
+ phi: cbe                  # cbe | thermal (Fig. 5: model.gamma_gev=1e-14, evolution.logx_max=3.401197) | none
+ start_from: null          # phi none: a cbe run's directory (relative to base_dir); rho continues from its last state
+ m_phi_gev: 1000.0         # clock mass (Sec. 4)
+ gamma_gev: 1.0e-17        # phi -> rho rho width (Sec. 4; Fig. 5: 1e-14)
+ amp_annihilation: 2.3e-8  # |M_psi psi -> phi phi|^2 (Sec. 4)
+ m23: 0.0                  # |M_2<->3|^2 [GeV^-2] (Figs. 11-14: 6e-12, 2e-11, 4e-11); 0 = no term
+ m22: 0.0                  # |M_22|^2 (Fig. 9: 2e-14); 0 = no term
+
+bath:
+ _target_: experiments.bimodal.bath.BimodalBath
+
+particle0:                 # rho
+ statistics: boltzmann
+ mass: 1.0e-8              # m_rho/m_phi: 10 keV (Omega h^2 = 0.12 without 2 <-> 3, Sec. 4)
+ freezeout_eta: true       # starts at n/n_eq ~ 1e-9
+
+particle1:                 # phi (model.phi cbe)
+ statistics: boltzmann
+ mass: 1.0
+ freezeout_eta: true
+
+particles:
+ _target_: torch.nn.ModuleList
+ modules:
+  - ${particle0}
+  - ${particle1}
+
+evolution:
+ logx_min: -2.302585       # x0 = 0.1: T0 = 10 m_phi (Sec. 4)
+ logx_max: 6.173786        # x = 480: the handover (D8; cfl holds at 514); phi none: starts at start_from's last clock
+ dlogx_min: 0.04           # St-1: the MC-noise floor sets err ~0.7 early, so the PI sits at the floor
+ error_norm:
+  rtol: 1.0e-2             # St-1: Y_rho within 2 % of rtol 3e-3, half the wall
+
+collision:
+ reverse_sampling_outer: true  # the decay front and the 2 <-> 3 products lie off rho's support
+ reverse_sampling_inner: true
+
+evaluation:
+ grid_size: 1000
+ nsamples: 250
+ snapshot_x: [10, 13, 160, 220, 480]  # f(y) of Figs. 8, 12 (later x: the handover run, model.phi none)

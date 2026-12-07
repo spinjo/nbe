@@ -7,10 +7,11 @@ _FIGSIZE = (7.0, 4.0)
 # Picard exit reasons, healthiest first; cfl and err are post-loop gates that overwrite the rest.
 REASONS = (
     "fixed-iters",
-    "tol-conv",
-    "mc-floor",
-    "plateau",
-    "diverged",
+    "lag",
+    "nonfinite",
+    "unstable",
+    "unphysical",
+    "pin-refused",
     "max-iters",
     "cfl",
     "err",
@@ -192,8 +193,8 @@ def _time_pages(pg):
     )
     pg.page(
         "Time discretization",
-        "embedded local error in the atol/rtol/noise scale; guide = pi tol (accept if err <= tol)",
-        pg.scalar("err", ylabel="err (WRMS embedded error)", scale="log", hlines=(refs["pi_tol"],)),
+        "error estimate in the atol/rtol/noise scale; guide = pi tol (accept if err <= tol)",
+        pg.scalar("err", ylabel="err (WRMS error estimate)", scale="log", hlines=(refs["pi_tol"],)),
     )
 
 
@@ -211,7 +212,7 @@ def _fit_quality_pages(pg):
 
 
 def _invariant_drift_pages(pg):
-    for c, phys in (("n", "number"), ("E", "energy")):
+    for c, phys in (("n", "number"), ("e", "energy")):
         pg.page(
             "Invariant drift",
             f"per-step per-species fractional {phys} drift (solid: >0, dashed: <0)",
@@ -220,15 +221,15 @@ def _invariant_drift_pages(pg):
     pg.page(
         "Invariant drift",
         "coupled species: the worst control point's fractional energy drift and the row spread of "
-        "the committed energy transfer, both hidden by drift_E's average over the control points",
+        "the committed energy transfer, both hidden by drift_e's average over the control points",
         pg.multi(
-            ["drift_E_max", "drift_E_spread"], ylabel="drift_E_max / drift_E_spread", scale="log"
+            ["drift_e_max", "drift_e_spread"], ylabel="drift_e_max / drift_e_spread", scale="log"
         ),
     )
 
 
 def _pin_tracking_pages(pg):
-    for c, phys in (("n", "number"), ("E", "energy")):
+    for c, phys in (("n", "number"), ("e", "energy")):
         pg.page(
             "Pin tracking",
             f"{phys} motion of the shape solve (its curvature leak) vs what the pin then "
@@ -260,8 +261,10 @@ def _stepper_health_pages(pg):
     )
     pg.page(
         "Stepper health",
-        "wall-clock per slot, and the committed attempt's collision and madnis-training share",
-        pg.multi(["wall_dt", "wall_coll", "wall_train"], ylabel="wall (s)", scale="log"),
+        "wall-clock per slot, and the committed attempt's collision, madnis-training and pin share",
+        pg.multi(
+            ["wall_dt", "wall_coll", "wall_train", "wall_pin"], ylabel="wall (s)", scale="log"
+        ),
     )
     pg.page(
         "Stepper health",
@@ -274,6 +277,7 @@ _PICARD_METRICS = [
     ("fres", "fres (fit residual)", True),
     ("cond", "worst cross-species sigma_max / sigma_min", True),
     ("step_scale", "line-search step scale", False),
+    ("rejects", "failed loss tests per step, worst species", False),
     ("redchi2", "robust reduced chi^2", True),
     ("sval", "Fisher solve loss", True),
     ("madnis_gnorm", "madnis flow gradient norm", True),

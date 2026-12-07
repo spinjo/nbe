@@ -1,63 +1,45 @@
-"""The pin channel: constrains a species' (n, <E>) to the target's, instead of leaving these weak,
-near-degenerate Fisher directions to a naive joint fit."""
+"""The pin channel: drives a pinned unknown's moments (its pin state, moments.py: on the rows or in
+closed form, or a fit that is its own moment) to the step's moment target, instead of leaving these
+weak, near-degenerate Fisher directions to a naive joint fit (nbe.pdf App. A.3)."""
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
 from .solvers import filtered_inverse, robust_eigh
 
 
-@torch.no_grad()
-def fisher_weight(q, g, eps):
-    """The shape GN's Fisher-Rao weight 1/(q*g); its scale stationarity sum_i w_i g_i r_i = 0 is the
-    unbiased IS-moment match."""
-    return 1.0 / (q * g).clamp(min=eps)
-
-
 @dataclass
 class PinStepTotals:
-    """One species' pin activity over a step's pinned Picard iterations, as fractions of each
-    iteration's pre-GN IS baseline: solve_mot = post-GN - pre-GN, pin = post-pin - post-GN."""
+    """One unknown's pin activity summed over a step's Picard iterations, per head moment in its
+    equations' relative units: solve_mot the shape GN's own motion of the pinned moment (its
+    curvature leak past the neutralisation), pin what the pin solve then moved."""
 
-    solve_mot_n: float = 0.0
-    solve_mot_E: float = 0.0
-    pin_n: float = 0.0
-    pin_E: float = 0.0
+    solve_mot: dict = field(default_factory=lambda: {"n": 0.0, "e": 0.0, "g": 0.0})
+    pin: dict = field(default_factory=lambda: {"n": 0.0, "e": 0.0, "g": 0.0})
     length: float = 0.0  # largest Fisher-Rao move length taken
     iters: float = 0.0
-    res: float = 0.0  # worst max|r| a refused solve exited on, in the same units as `tol`
-    refusal: str | None = None  # the latest one: "rank", "halving", "iterations"
 
 
 @dataclass
-class PinTargets:
-    """Target IS moments in number units; e / n centers the energy row."""
+class PinRecord:
+    """One species' latest pin solve, the one the committed state carries."""
 
-    n: torch.Tensor
-    e: torch.Tensor
-    has_energy: bool  # leverage gate: a zero total energy has no row
-
-
-def _fraction(delta, base, eps):
-    return delta / base if abs(base) > eps else 0.0
-
-
-def _moments(p, y, q, gn):
-    """The IS (n, e) moments of a number-units quantity, as unfetched scalars."""
-    inv_q = 1.0 / q
-    return (inv_q * gn).sum(), (inv_q * p.get_energy(y).reshape(-1) * gn).sum()
+    refusal: str | None  # None (reached tol), "rank", "iterations"
+    r: tuple  # a refusal's |r_k| per pinned moment, relative (empty when it reached tol)
 
 
 class PinChannel:
-    """The rank-k moment constraint bound to one cached factorization. Operator and Gram both come
-    from the solver's own regularized inverse, so M @ step(r) == r at any solver conditioning."""
+    """The rank-k moment constraint bound to one cached factorization, operator and Gram from the
+    solver's own regularized inverse. Its rows are sampled, so the pin moves only what the fit's
+    rows resolve: directions (r, Np), F^-1 grad m_k in the Gram's kept eigenbasis, squared
+    Fisher-Rao lengths evals (r,)."""
 
     def __init__(self, rows, gnorm, rcond):
-        self.rows = rows  # (Ns, k), whitened and normalized by their own target moments
+        self.rows = rows  # (Ns, k), whitened, each in its own moment's relative units
         self.gnorm = gnorm.clamp_min(torch.finfo(rows.dtype).tiny)  # <g,g>_W
         self.rcond = rcond
         self.rank = 0  # no leverage until bind
@@ -70,41 +52,51 @@ class PinChannel:
         G = self._M @ self._FM.T  # (k, k) Gram G_kl = grad m_k . F^-1 grad m_l
         G = 0.5 * (G + G.T)  # symmetrize away the fp asymmetry of two separate matmuls
         evals, evecs = robust_eigh(G)
-        inv, keep = filtered_inverse(evals.clamp_min(0), self.rcond, 0.0)
+        evals = evals.clamp_min(0)
+        inv, keep = filtered_inverse(evals, self.rcond, 0.0)
         self._Ginv = evecs @ (inv[:, None] * evecs.T)
         self.rank = int(keep.sum())
+        self.directions = evecs[:, keep].T @ self._FM
+        self.evals = evals[keep]
         return self
 
     @torch.no_grad()
     def neutralize(self, delta_flat):
-        """M @ neutralize(d) == 0 exactly: the KKT solution of min ||J d - b|| s.t. M d = 0 in F."""
+        """M @ neutralize(d) == 0 on the Gram's kept subspace: the KKT solution of
+        min ||J d - b|| s.t. M d = 0 in F."""
         if not self.rank:
             return delta_flat
         return delta_flat - self._FM.T @ (self._Ginv @ (self._M @ delta_flat))
 
     @torch.no_grad()
-    def step(self, residual):
-        """Minimum-F-norm move achieving M @ dtheta = residual, with its Fisher-Rao length relative
-        to <g,g>_W -- 1 is a move that doubles the fit."""
-        lam = self._Ginv @ residual
-        length = float((residual @ lam / self.gnorm).clamp_min(0).sqrt())
-        return self._FM.T @ lam, length
+    def neutralize_adjoint(self, vec):
+        if not self.rank:
+            return vec
+        return vec - self._M.T @ (self._Ginv @ (self._FM @ vec))
+
+    @torch.no_grad()
+    def step(self, residual, gain):
+        """(mu, length): the Newton move dtheta = directions^T mu, gain (k, r) the residual
+        functionals' response to the directions (least squares where r < k), with its
+        Fisher-Rao length relative to <g,g>_W (a 0-dim tensor) -- 1 is a move that doubles the
+        fit."""
+        mu = torch.linalg.lstsq(gain, residual.unsqueeze(-1)).solution.squeeze(-1)
+        length = ((self.evals * mu.square()).sum() / self.gnorm).sqrt()
+        return mu, length
 
 
 class Pins:
-    """The march's pin channel, relinearized on the shape GN's own Fisher weight."""
+    """The march's pin channel on the shape GN's own Fisher weight: a Newton solve of the pin
+    state along the pin directions of the one factorization the GN step bound."""
 
-    _BACKTRACKS = 12  # halvings of one pin move before it is refused whole
-    _ARMIJO = 0.5  # sufficient decrease: a move at fraction alpha must cut max|r| by alpha x this
+    # relative residual at which a pin solve stops: the state is the same functional on both sides
+    # (no MC floor), so this sits a few decades above round-off
+    TOL = 1e-10
 
-    def __init__(self, particles, optimizer, *, number, energy, iters, tol, cfl, rcond):
+    def __init__(self, particles, optimizer, *, iters, cfl, rcond):
         self.particles = particles
         self.optimizer = optimizer
-        self.eps = particles[0].eps
-        self.number = number
-        self.energy = energy
-        self.iters = iters  # chord-Newton residual refreshes (one forward each)
-        self.tol = tol  # relative pin residual for early exit
+        self.iters = iters  # Newton moves of one solve
         self.cfl = cfl  # Fisher-Rao cap on one pin move
         self.rcond = rcond  # eigenfilter on the k x k pin Gram, not on F
         self.begin_step()
@@ -112,148 +104,96 @@ class Pins:
     def begin_step(self):
         """Reset the totals that `solve` accumulates over the step's Picard iterations."""
         self.total = [PinStepTotals() for _ in self.particles]
+        self.last = [None] * len(self.particles)
+
+    def refused(self, rtol):
+        """Species whose latest solve missed a moment by more than the step's rtol in relative
+        units: a commit carrying it is a failure; nan fails."""
+        return [
+            j
+            for j, rec in enumerate(self.last)
+            if rec is not None and not all(r <= rtol for r in rec.r)
+        ]
 
     def stats(self):
         """The step's pin motion: per-species lists, then the worst move length and iterations."""
-        keys = ("solve_mot_n", "solve_mot_E", "pin_n", "pin_E")
-        out = {key: [getattr(d, key) for d in self.total] for key in keys}
+        out = {}
+        for key in ("solve_mot", "pin"):
+            for moment in ("n", "e", "g"):
+                out[f"{key}_{moment}"] = [getattr(d, key)[moment] for d in self.total]
         out["pin_len"] = max(d.length for d in self.total)
         out["pin_iters"] = max(d.iters for d in self.total)
         return out
 
-    def _columns(self, p, y, q, tg):
-        """Rows normalized by the moment each pins, so a residual is always relative; the energy
-        row is centered so a degenerate spectrum vanishes instead of aliasing the number row."""
-        inv_q = 1.0 / q
-        cols = []
-        if self.number:
-            cols.append(inv_q / tg.n)
-        if self.energy and tg.has_energy:
-            E = p.get_energy(y).reshape(-1)
-            cols.append(inv_q * (E - tg.e / tg.n) / tg.e)
-        return cols
-
     @torch.no_grad()
-    def rows(self, p, y, q, w, tg):
-        """Whitened pin rows (Ns, k), or None. They act on the fitted g, so the tilt folds in
-        as E^(1-g_power), keeping the pinned functionals the physical n and <E>."""
-        cols = self._columns(p, y, q, tg)
-        if not cols:
-            return None
-        scale = w.sqrt()
-        if p.g_power != 1:  # g_power 1 is E^0: skip the pow so it is exactly, not nearly, a no-op
-            scale = scale * p.get_energy(y).reshape(-1).clamp(min=self.eps) ** (p.g_power - 1)
-        return torch.stack([c / scale for c in cols], dim=1)
-
-    @torch.no_grad()
-    def state(self, p, condition_s, y, q, tg):
-        """(relative residual (k,), n, e, max|residual|) at the live iterate, in the rows' scaling.
-        max|residual| rides the same fetch: the Newton loop needs it every iterate and backtrack."""
-        g = p.to_number_units(y, p.fit_quantity(condition_s, y).reshape(-1).detach())
-        n_dev, e_dev = _moments(p, y, q, g)
-        cols = self._columns(p, y, q, tg)
-        if not cols:  # both pins off: no rows, so there is no residual to form
-            n, e = torch.stack([n_dev, e_dev]).tolist()
-            return g.new_zeros(0), n, e, 0.0
-        # the rows are normalized by n_t and centered on ebar_t, so the target's own functionals
-        # are exactly 1 and 0 -- substituting them is exact, and saves a forward pass
-        residual = -torch.stack([(c * g).sum() for c in cols])
-        if self.number:  # rows are ordered [number, energy]; either may be absent
-            residual[0] += 1.0
-        n, e, worst = torch.stack([n_dev, e_dev, residual.abs().max()]).tolist()
-        return residual, n, e, worst
-
-    def _channel(self, p, y, q, w, g, tg):
-        rows = None if tg is None else self.rows(p, y, q, w, tg)
-        return None if rows is None else PinChannel(rows, (w * g * g).sum(), rcond=self.rcond)
-
-    @torch.no_grad()
-    def build(self, ys, g_targets, weights_list, qs_list, gs_list, units, fisher_floors):
-        """Per-species PinChannels and the pre-GN (n, e) checkpoint `solve` uses. qs_list is in
-        row units, so rows weigh alike; units scales the eps floors; fisher_floors floors q*g."""
-        pinned = [j for j, p in enumerate(self.particles) if p.supports_pins]
-        self._fisher_floors = fisher_floors
-        moments = []  # per pinned species: the target's (n, e), then the pre-GN fit's (n, e)
-        for j in pinned:
-            p, y, q = self.particles[j], ys[j].reshape(-1), qs_list[j]
-            moments += _moments(p, y, q, p.to_number_units(y, g_targets[j].reshape(-1)))
-            moments += _moments(p, y, q, p.to_number_units(y, gs_list[j]))
-        fetched = torch.stack(moments).tolist() if moments else []
-        self._channels, self._targets, self._pre_gn = [], [], []
-        for j, p in enumerate(self.particles):
-            tg = pre_gn = None
-            if j in pinned:
-                k = 4 * pinned.index(j)
-                n_tot, e_tot, pre_n, pre_E = fetched[k : k + 4]
-                floor = self.eps * float(units[j])
-                if n_tot > floor:  # else no moment to pin, and the rows would divide by ~0
-                    tg = PinTargets(moments[k], moments[k + 1], abs(e_tot) > floor)
-                    pre_gn = (pre_n, pre_E)
-            y, q, w, g = ys[j].reshape(-1), qs_list[j], weights_list[j], gs_list[j]
-            self._targets.append(tg)
-            self._pre_gn.append(pre_gn)
-            self._channels.append(self._channel(p, y, q, w, g, tg))
-        return self._channels
-
-    @torch.no_grad()
-    def _relinearize(self, j, p, condition_s, y, q, tg):
-        """Re-bind on a fresh Jacobian and Fisher weight at the live theta (q is fixed here)."""
-        g = p.fit_quantity(condition_s, y).reshape(-1).detach()
-        w = fisher_weight(q, g, self._fisher_floors[j])
-        ch = self._channel(p, y, q, w, g, tg)
-        return ch.bind(self.optimizer.relinearize(j, condition_s, y, w))
-
-    @torch.no_grad()
-    def solve(self, condition_s, ys, qs_list):
-        """Match each species' (n, <E>) to `build`'s targets by a Newton iteration whose first step
-        reuses the shape GN's factorization. `cfl` and the backtrack are both needed: the length is
-        blind to a saturating dtheta that barely moves g, and the Armijo test alone lets such a move
-        walk theta miles before a refusal fires."""
-        for j, p in enumerate(self.particles):
-            ch, tg = self._channels[j], self._targets[j]
-            if tg is None:
+    def build(self, ys, targets, weights_list, gs_list):
+        """channels: per-species PinChannels on the iterate's MomentTargets (None: unpinned)."""
+        self._targets, self.channels = list(targets), []
+        for j, tgt in enumerate(targets):
+            if tgt is None:
+                self.channels.append(None)
                 continue
-            tot = self.total[j]
-            y, q = ys[j].reshape(-1), qs_list[j]
-            # (n, e) track the live moments from here; (gn_n, gn_E) hold the post-GN ones
-            r, n, e, worst = self.state(p, condition_s, y, q, tg)
-            gn_n, gn_E = n, e
-            pre_n, pre_E = self._pre_gn[j]
-            tot.solve_mot_n += _fraction(n - pre_n, pre_n, self.eps)
-            tot.solve_mot_E += _fraction(e - pre_E, pre_E, self.eps)
-            # ch None: nothing pinned, the solve_mot checkpoint was all this species wanted
-            refusal = None
-            if ch is not None:
-                snap = self.optimizer.snapshot(j)
-                for it in range(self.iters):
-                    if worst <= self.tol:
-                        break
-                    if it:  # the chord's linearization went stale: make it a true Newton
-                        ch = self._relinearize(j, p, condition_s, y, q, tg)
-                    if not ch.rank:  # no leverage on any row
-                        refusal = "rank"
-                        break
-                    dtheta, length = ch.step(r)
-                    scale = min(1.0, self.cfl / length) if length > 0.0 else 1.0
-                    for _ in range(self._BACKTRACKS):
-                        self.optimizer.restore(j, snap)
-                        self.optimizer.add_flat(j, dtheta, alpha=scale)
-                        r_try, n_try, e_try, new = self.state(p, condition_s, y, q, tg)
-                        if math.isfinite(new) and new <= (1.0 - self._ARMIJO * scale) * worst:
-                            break
-                        scale *= 0.5
-                    else:  # no acceptable halving: keep the last good iterate
-                        self.optimizer.restore(j, snap)
-                        refusal = "halving"
-                        break
-                    snap = self.optimizer.snapshot(j)
-                    r, n, e, worst = r_try, n_try, e_try, new
-                    tot.length = max(tot.length, length * scale)
-                    tot.iters = max(tot.iters, it + 1.0)
-                if refusal is None and not worst <= self.tol:  # out of iterations short of tol
-                    refusal = "iterations"
-            if refusal is not None:  # neutralize left this solve as the only carrier of (n, <E>)
-                tot.refusal = refusal
-                tot.res = max(tot.res, worst)  # where it stalled, not 0
-            tot.pin_n += _fraction(n - gn_n, pre_n, self.eps)
-            tot.pin_E += _fraction(e - gn_E, pre_E, self.eps)
+            y, w, g = ys[j].reshape(-1), weights_list[j], gs_list[j]
+            cols = tgt.equations.columns(self.particles[j], y)
+            rows = torch.where(w > 0, cols / w.sqrt(), 0.0).T  # an empty reverse row is 0, not 0/0
+            self.channels.append(PinChannel(rows, (w * g * g).sum(), rcond=self.rcond))
+
+    def _residual(self, j, condition_s, theta, mu):
+        """(residual (k,), gain (k, r)) at theta + directions^T mu: the target less the pin state,
+        and its derivative in mu. One backward per equation: a retained graph or a batched backward
+        fails through a compiled region that donates its buffers."""
+        p, equations = self.particles[j], self._targets[j].equations
+        live, directions = dict(p.named_parameters()), self.channels[j].directions
+
+        def state_at(m):
+            at = theta + directions.T @ m
+            params = live | self.optimizer.unflatten(j, at)
+            return equations.functional(p, condition_s, params)
+
+        state, gain = None, []
+        with torch.enable_grad():
+            for eq in range(len(equations.kinds)):
+                m = mu.detach().requires_grad_(True)
+                c = state_at(m)
+                gain.append(torch.autograd.grad(c[eq], m)[0])
+                state = c.detach() if state is None else state
+        return self._targets[j].target - state, torch.stack(gain)
+
+    @torch.no_grad()
+    def solve(self, condition_s):
+        """Newton on each pinned species' pin state toward build's targets, theta +
+        directions^T mu, each move's Fisher-Rao length capped at cfl; theta takes the iterate
+        nearest the target, one short of TOL a refusal."""
+        for j, tgt in enumerate(self._targets):
+            if tgt is None:
+                continue
+            ch, tot = self.channels[j], self.total[j]
+            theta = self.optimizer.flat(j)
+            mu = theta.new_zeros(ch.rank)
+            r, gain = self._residual(j, condition_s, theta, mu)
+            r_gn = r_best = r
+            best, mu_best, its = float(r.abs().max()), mu, 0
+            while ch.rank and its < self.iters and best > self.TOL:
+                step, length = ch.step(r, gain)
+                scale = (self.cfl / length).clamp(max=1.0)  # a zero move: inf -> 1
+                mu = mu + scale * step
+                r, gain = self._residual(j, condition_s, theta, mu)
+                worst, moved = torch.stack([r.abs().max(), length * scale]).tolist()  # one fetch
+                its += 1
+                if not math.isfinite(worst):
+                    break
+                tot.length = max(tot.length, moved)
+                if worst < best:
+                    best, mu_best, r_best = worst, mu, r
+            if its:
+                self.optimizer.add_flat(j, ch.directions.T @ mu_best)
+            tot.iters = max(tot.iters, float(its))
+            refusal = None if best <= self.TOL else "iterations" if ch.rank else "rank"
+            # the GN step was neutralised along the pins, so this solve alone moved the moments
+            self.last[j] = PinRecord(
+                refusal, () if refusal is None else tuple(r_best.abs().tolist())
+            )
+            moved = torch.stack([tgt.move - r_gn, r_gn - r_best]).tolist()
+            for moment, solve_mot, pin in zip(tgt.equations.moments, *moved, strict=True):
+                tot.solve_mot[moment] += solve_mot
+                tot.pin[moment] += pin

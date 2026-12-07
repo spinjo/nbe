@@ -5,31 +5,35 @@ import math
 
 import torch
 
-from beans.bath import CollisionTerm
+from beans.bath import CollisionTerm, Reaction
 from beans.kinematics import UNIFORM_ANGLE_DENSITY
 from experiments.base_experiment import BaseExperiment
 from experiments.eval_utils import setpoint_vals, validation_grid
 from experiments.logger import LOGGER
 from experiments.plots import F_LABELS, P_LABELS, plot_setpoints, plot_training_metric
 
+# int_0^inf y f dy / T^2 of a massless species at mu = 0
+LEG_WEIGHT = {"bose": math.pi**2 / 6, "fermi": math.pi**2 / 12, "boltzmann": 1.0}
 
-class FlatSelfScattering(CollisionTerm):
+
+class FlatSelfScattering(Reaction):
     """One species scattering off itself with a constant |M|^2."""
 
     def __init__(self, particle):
-        super().__init__(idxs_in=(0, 0), idxs_out=(0, 0), particles=[particle])
+        super().__init__((0, 0), (0, 0), [particle])
 
     def get_amplitude(self, p):
-        # normalised by the massless unblocked loss rate, so the integral reads as a relative rate
+        # normalised by the massless unblocked loss rate, so the integral reads as a relative rate:
+        # (int d^3p f / ((2 pi)^3 2E))^2 / (8 pi) per unit |M|^2 of the view (count 2 x 1/(2! 2!))
         particle = self.particles[0]
-        loss_rate = particle.temperature**4 / (18432 * math.pi) * (4 if particle.is_boson else 1)
-        return 1 / loss_rate
+        leg = LEG_WEIGHT[particle.statistics] * particle.temperature**2 / (4 * math.pi**2)
+        return 4 * math.pi / leg**2
 
 
 class DetailedBalanceExperiment(BaseExperiment):
     def init_physics_post(self):
         self.particle = self.particles[0]
-        self.bath = FlatSelfScattering(self.particle)
+        self.bath = CollisionTerm(FlatSelfScattering(self.particle), [self.particle])
         self.val_z = validation_grid().to(self.device)
 
     @torch.no_grad()

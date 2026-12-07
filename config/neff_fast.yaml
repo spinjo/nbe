@@ -1,4 +1,7 @@
-# N_eff with mixing, ~1e-5.
+# N_eff with mixing, ~1e-5 at ~35 min A30: the test35 proposal (impl/generic.md 12-06g; candidate C of test35b).
+# Noise = inner MC (pooled seed sd ~Ns^-1/2: 9.5 / 5.5 / 3.2e-6 at Ns <= 2000 / 4000 / >= 8000); bias ~ -2.7 - 1640/B
+# (1e-6 vs the limit 3.0439230); rtol free to 4e-5; damping 1e-7 cheapest. MadNIS off (user 12-04; MadNIS Ns 200 cells
+# in test35b).
 defaults:
  - neff_atao
  - _self_
@@ -6,12 +9,19 @@ defaults:
 exp_name: neff_fast
 
 evolution:
- integrator: crank_nicolson  # tuned and graded on cn; bdf4 no gain here (test27d)
- dlogx_max: 0.025
+ integrator: bdf4
+ logx_max: 4.0              # N_eff frozen past logx ~3.4
+ dlogx_max: 0.05
  dlogx_min: 0.005
  error_norm:
-  rtol: 6.25e-6
+  rtol: 4.0e-5
   atol: 1.0e-8
 
 training:
  batchsize: 500
+ natgrad:
+  solver:
+   diag_shift: 1e-7
+
+collision:
+ nsamples: 8000

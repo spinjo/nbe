@@ -1,11 +1,9 @@
-"""Lorentz frames, isotropic angles and the small-matrix product in beans.kinematics."""
+"""Lorentz frames: the two-body z-axis transform and the on-shell rest-frame boost."""
 
 import torch
-from madspace import TPropagatorMapping
 
 from beans.kinematics import (
-    matmul_small,
-    sample_spherical_angles,
+    onshell_restframe_boost,
     trafo_to_z_axis,
 )
 
@@ -20,13 +18,17 @@ def sample_momenta(N, mass=None):
     return p, mass
 
 
+def _mass(p):
+    return (p[..., :1].square() - p[..., 1:].square().sum(-1, keepdim=True)).sqrt()
+
+
 def test_trafo_to_z_axis(N=1000):
     """The two-body transform is invertible, puts p1+p2 at rest and both legs on the z axis."""
     p1 = sample_momenta(N)[0]
     p2 = sample_momenta(N)[0]
     psum = p1 + p2
 
-    trafo, trafo_inv = trafo_to_z_axis(p1, p2)
+    trafo, trafo_inv = trafo_to_z_axis(p1, psum, _mass(psum))
 
     expect_unit = torch.einsum("...ij,...jk->...ik", trafo_inv, trafo)
     unit = torch.eye(4).expand_as(expect_unit)
@@ -47,44 +49,26 @@ def test_trafo_to_z_axis(N=1000):
     torch.testing.assert_close(expect_zero_2, torch.zeros_like(expect_zero_2), atol=1e-6, rtol=1e-6)
 
 
-def test_madspace_agreement(N=1000):
-    """The frame transform agrees with madspace's own z-axis alignment, forwards and backwards."""
-    mass = torch.zeros(N)
-    p1 = sample_momenta(N, mass=mass)[0]
-    p2 = sample_momenta(N, mass=mass)[0]
-    praw = torch.stack([p1, p2], dim=-2)
-    psum = praw.sum(dim=-2)
-
-    trafo, trafo_inv = trafo_to_z_axis(p1, p2)
-
-    # madspace applies a global boost to align the initial state with the z axis
-    s = psum[..., 0] ** 2 - psum[..., 1:].square().sum(dim=-1)
-    e_cm = s.sqrt()
-    mapping = TPropagatorMapping(integration_order=[0], invariant_power=0.7)
-    r1, r2 = torch.rand((N, 2)).unbind(dim=-1)
-    inputs = [r1, r2, e_cm, mass, mass]
-    p_madevent = torch.stack(mapping.map_forward(inputs)[:-1], dim=-2)
-
-    p_raw_prime = torch.einsum("...ij,...kj->...ki", trafo, praw)
-    torch.testing.assert_close(p_madevent[..., :2, :], p_raw_prime, atol=1e-6, rtol=1e-6)
-
-    p_madevent_prime = torch.einsum("...ij,...kj->...ki", trafo_inv, p_madevent)
-    torch.testing.assert_close(praw, p_madevent_prime[..., :2, :], atol=1e-6, rtol=1e-6)
+def _decay_energy_error(y_over_m):
+    """|sum E_lab - E1| / E1 of a massless back-to-back pair boosted to the lab."""
+    m = torch.tensor([[1.0]], dtype=torch.float64)
+    y = torch.tensor([[y_over_m]], dtype=torch.float64)
+    E1 = (y.square() + m.square()).sqrt()
+    zero = torch.zeros_like(y)
+    reflected = torch.stack([E1, zero, zero, -y], dim=-1)  # rest -> lab is the reflected p1's boost
+    trafo_inv = onshell_restframe_boost(reflected, m.unsqueeze(-1))
+    daughters = torch.tensor([[0.5, 0.0, 0.0, 0.5], [0.5, 0.0, 0.0, -0.5]], dtype=torch.float64)
+    lab = daughters @ trafo_inv[0, 0].T
+    return float(((lab[:, 0].sum() - E1) / E1).abs())
 
 
-def test_sample_spherical_angles(N=100000):
-    """phi lies in [0, 2pi), theta in [0, pi], and cos(theta) is uniform on [-1, 1]."""
-    phi, theta = sample_spherical_angles((N,))
-    assert phi.shape == (N,) and theta.shape == (N,)
-    assert (phi >= 0).all() and (phi < 2 * torch.pi).all()
-    assert (theta >= 0).all() and (theta <= torch.pi).all()
-    torch.testing.assert_close(theta.cos().mean(), torch.tensor(0.0), atol=0.02, rtol=0)
-
-
-def test_matmul_small_broadcasts_the_batch_axes():
-    """matmul_small equals @ with a (Ns, 1, 3, 3) operand broadcast against (Ns, N, 3, 3)."""
-    gen = torch.Generator().manual_seed(6)
-    A = torch.randn(4, 1, 3, 3, generator=gen, dtype=torch.float64)
-    B = torch.randn(4, 6, 3, 3, generator=gen, dtype=torch.float64)
-    assert torch.allclose(matmul_small(A, B), A @ B, atol=1e-14)
-    assert torch.allclose(matmul_small(B, A), B @ A, atol=1e-14)
+def test_onshell_boost_is_a_lorentz_boost_to_rest_and_stays_exact_when_hot():
+    """L^T g L = g and L p = (m, 0, 0, 0); at y/m 1e5 energy conservation holds to eps, where
+    1 - beta^2 would lose eps*gamma^2."""
+    p = torch.tensor([[2.0, 0.3, -0.4, 1.1]], dtype=torch.float64)
+    L = onshell_restframe_boost(p, _mass(p))[0]
+    g = torch.diag(torch.tensor([1.0, -1.0, -1.0, -1.0], dtype=torch.float64))
+    torch.testing.assert_close(L.T @ g @ L, g, rtol=1e-12, atol=1e-12)
+    rest = torch.cat([_mass(p)[0], torch.zeros(3, dtype=torch.float64)])
+    torch.testing.assert_close(L @ p[0], rest, rtol=1e-12, atol=1e-12)
+    assert _decay_energy_error(1e5) < 1e-14

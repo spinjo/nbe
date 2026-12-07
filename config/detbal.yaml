@@ -7,6 +7,9 @@ defaults:
 exp_type: detbal
 exp_name: detbal
 
+particle0:
+ statistics: bose
+
 particles:
  _target_: torch.nn.ModuleList
  modules:

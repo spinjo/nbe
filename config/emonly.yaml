@@ -10,6 +10,8 @@ evolution:
  logx_max: 6.9
  dlogx: 0.05
  step_control: fixed
+ error_norm:
+  rtol: 1e-6                # fixed steps: rtol sets only the noise-free Picard band (EM node)
 
 em_closure:
  enabled: false

@@ -42,7 +42,7 @@ def _record_rates(feats, bd, suffix=""):
 def process_labels(bath, table):
     """Display label per bath.process_keys() entry, from a table keyed by process repr or class."""
     return {
-        key: table.get(repr(proc)) or table.get(type(proc).__name__) or key
+        key: table.get(repr(proc)) or table.get(proc.name) or key
         for proc, key in zip(bath.process_list, bath.process_keys(), strict=True)
     }
 
@@ -128,7 +128,7 @@ def xdependence_point(particle, y_grid, n_start=None, e_start=None):
     return {
         "n": n,
         "n_eq": n_eq,
-        "n_over_n_eq": n / n_eq,
+        "n_over_n_eq": n / n_eq if n_eq > 0 else math.inf,
         "n_over_n_start": n / n_start if n_start else float("nan"),
         "e_over_e_start": e / e_start if e_start else float("nan"),
         "eta_density": particle.get_eta_density().mean().item(),

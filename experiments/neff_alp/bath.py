@@ -1,12 +1,11 @@
-"""The ALP of 2602.11100 on its fixed SM bath (2.8), Drees g* on experiments.gstar.SMClock: the
-learned ALP is index 0, then the photon (1) and the charged fermions (2, ...), in equilibrium."""
+"""The 2602.11100 ALP (index 0) on a fixed equilibrium bath: photon (1), charged fermions (2+)."""
 
 import math
 
 import numpy as np
 from scipy.special import logsumexp
 
-from beans.bath import Bath, CollisionTerm
+from beans.bath import Bath, Reaction
 from beans.generator import pad_like
 from beans.kinematics import minkowski_inner
 from experiments.gstar import DOF
@@ -23,8 +22,7 @@ QUARKS = {  # name: (mass, Q)
     "t": (172.57, 2 / 3),
 }
 T_QUARK = 1.0  # 2602 (2.18): quark targets and the quark m_gamma for T >= 1 GeV
-T_LEPTON_MGAMMA = 0.1  # leptons alone in m_gamma for T <= 0.1 GeV; log-log interpolation between
-T_F = 1e-5  # 2602's final temperature [GeV] (Sec. 2.2)
+T_LEPTON_MGAMMA = 0.1  # leptons alone in m_gamma below this, log-log interpolated up to T_QUARK
 
 
 def _ln_q2_n2_rho(T, m, g, q2):
@@ -62,7 +60,7 @@ class PhotonMass:
         return float(np.exp(0.5 * np.interp(math.log(T), self.lnT, self.ln_m2)))
 
 
-class _RowScaled(CollisionTerm):
+class _RowScaled(Reaction):
     """An ALP term whose weight carries row_factor(condition): each condition row's rate against
     the centre's (f_a^-2, g^2)."""
 
@@ -106,15 +104,15 @@ class LeptonCompton(LeptonAnnihilation):
 class Primakoff(_RowScaled):
     """a f <-> gamma f (legs a, f, gamma, f), 2602 (2.16) at m_a -> 0, m_gamma(T) in the t channel:
     W = 16 N_c^2 |M|^2 = 8 N_c pi alpha Q^2 g^2 (-t)(2 (s-m^2)^2 + 2 t s + t^2)/(t - m_gamma^2)^2,
-    g [GeV^-1] at the centre. A quark target vanishes below T_QUARK (2.18)."""
+    g [GeV^-1] at the centre. A quark target (n_c = 3) vanishes below T_QUARK (2.18)."""
 
     def __init__(
-        self, idxs_in, idxs_out, particles, *, g_gev, m_gev, q2, n_c, quark, clock, photon_mass,
+        self, idxs_in, idxs_out, particles, *, g_gev, m_gev, q2, n_c, clock, photon_mass,
         row_factor,
     ):  # fmt: skip
         super().__init__(idxs_in, idxs_out, particles, row_factor)
         self.g2, self.m2, self.factor = g_gev**2, m_gev**2, 8.0 * n_c * math.pi * ALPHA * q2
-        self.quark, self.clock, self.photon_mass = quark, clock, photon_mass
+        self.quark, self.clock, self.photon_mass = n_c == 3, clock, photon_mass
 
     def get_amplitude(self, p):
         logx = self.particles[0].logx
@@ -133,5 +131,4 @@ class NeffAlpBath(Bath):
 
     def __init__(self, particles, clock, terms, madnis=None):
         super().__init__(particles, madnis=madnis, clock=clock)
-        self.process_list = list(terms)
-        self.process_list_by_particle = {0: list(terms)}
+        self.set_reactions(terms, observed=(0,))

@@ -1,9 +1,10 @@
 """H=0 thermalization-in-a-box bath: dg/dt = y^2 * integrand/(2E), no Hubble.
 
-BEST's |M|^2 = coupling^2 carries no symmetry divisor (unlike experiments/phi4); multiplicity does.
+BEST's |M|^2 = coupling^2 is the reaction's, its 1/n! included (BEST Eq. 7): phi^n_in <-> phi^n_out
+observed at its n_in in-legs and its n_out out-legs gives n_in C_n_in + n_out C_n_out.
 """
 
-from beans.bath import Bath, CollisionTerm
+from beans.bath import Bath, CollisionTerm, Reaction
 from beans.particle import LearnedParticle
 
 
@@ -14,10 +15,9 @@ class StaticParticle(LearnedParticle):
         super().set_logx(0.0)
 
 
-class BestCollisionTerm(CollisionTerm):
+class BestReaction(Reaction):
     def __init__(self, idxs_in, idxs_out, particles, coupling, condition_prior):
-        super().__init__(idxs_in, idxs_out, particles, multiplicity=len(idxs_in))  # BEST Eq. 7
-        self.f_eval_floor = 1e-2  # f=g/y^2 blows up near rest, where 2->3 final states can land
+        super().__init__(idxs_in, idxs_out, particles)
         self.coupling = coupling
         self.condition_prior = condition_prior
 
@@ -35,17 +35,16 @@ class StaticBox(Bath):
     def __init__(self, coupling, condition_prior, **kwargs):
         super().__init__(mP=None, mass0=None, **kwargs)
         assert len(self.particles) == 1
-        self.process_list = [
-            BestCollisionTerm(
-                idxs_in=(0,) * n_in,
-                idxs_out=(0,) * n_out,
-                particles=self.particles,
-                coupling=coupling,
-                condition_prior=condition_prior,
-            )
+        reactions = [
+            BestReaction((0,) * n_in, (0,) * n_out, self.particles, coupling, condition_prior)
             for n_in, n_out in self.leg_counts
         ]
-        self.process_list_by_particle = {0: self.process_list}
+        self.add_views(reactions)
+        for term in self.process_list:
+            term.f_eval_floor = 1e-2  # f=g/y^2 blows up near rest, where 2->3 final states can land
+
+    def add_views(self, reactions):
+        self.set_reactions(reactions, observed=(0,))
 
     def get_hubble(self):
         condition = self.particles[0].condition
@@ -59,6 +58,18 @@ class Elastic2to2(StaticBox):
 
 
 class Cannibal2to3(StaticBox):
-    """BEST Fig 4: phi phi <-> phi phi phi, C = 2*C2 + 3*C3, C2 observed on the 2-side."""
+    """BEST Fig 4: phi phi <-> phi phi phi, C = 2*C2 + 3*C3, one reaction observed at both sides."""
 
-    leg_counts = [(2, 3), (3, 2)]
+    leg_counts = [(2, 3)]
+
+
+class SideTerm(StaticBox):
+    """n_in * C_{n_in} of phi^n_in <-> phi^n_out alone: the reaction observed at its in side."""
+
+    def __init__(self, n_in, n_out, **kwargs):
+        self.leg_counts = [(n_in, n_out)]
+        super().__init__(**kwargs)
+
+    def add_views(self, reactions):
+        (reaction,) = reactions
+        self.add_term(0, CollisionTerm(reaction, self.particles, 0))

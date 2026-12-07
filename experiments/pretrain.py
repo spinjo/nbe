@@ -34,9 +34,9 @@ def madnis_pretrain(stepper, bath, cfg, *, logx0):
         for p in stepper.all_particles:
             p.set_logx(logx0)
             p.prepare(condition)
-        for j, p in enumerate(stepper.particles):
-            y = stepper.draw_outer(p, 1).reshape(-1).detach()
-            bath.get_collision_step_term(y, nsamples, ip=stepper.ips[j])
+        for j in range(len(stepper.particles)):
+            y, rows = stepper.draw_outer(j)
+            stepper.step_term(j, y.reshape(-1).detach(), nsamples, rows=rows)
         live = {name: d for name, d in bath.madnis.training_step().items() if d is not None}
         if not live:
             continue
@@ -44,10 +44,15 @@ def madnis_pretrain(stepper, bath, cfg, *, logx0):
             ess_by_process.setdefault(name, []).append(d["ess"])
         plateaued = all(_plateaued(h) for h in ess_by_process.values())
 
-    ess = {name: f"{h[-1]:.3f}" for name, h in ess_by_process.items()}
+    ess = {name: h[-1] for name, h in ess_by_process.items()}
+    summary = ""
+    if ess:
+        worst = min(ess, key=ess.get)
+        median = sorted(ess.values())[len(ess) // 2]
+        summary = f", ess min {ess[worst]:.3f} ({worst}), median {median:.3f}"
     LOGGER.info(
-        f"MadNIS pretrain: {used} iterations{' (plateaued)' if plateaued else ''}, ess={ess}, "
-        f"{time.time() - t0:.0f}s"
+        f"MadNIS pretrain: {used} iterations{' (plateaued)' if plateaued else ''}{summary}, "
+        f"{time.time() - t0:.0f} s"
     )
 
 
@@ -60,11 +65,11 @@ def enforce_pretrain_gate(exp, evaluate, retrain, *, fail_hint):
     for attempt in range(retries + 1):
         rel, desc = evaluate()
         if rel < float(pre.gate_tol):
-            LOGGER.info(f"{desc} -> PASS")
+            LOGGER.info(f"{desc}: PASS")
             return
-        msg = f"{desc} -> FAIL"
+        msg = f"{desc}: FAIL"
         if attempt < retries:
-            LOGGER.warning(f"{msg} -- gate retry {attempt + 1}/{retries}")
+            LOGGER.warning(f"{msg}, retry {attempt + 1}/{retries}")
             exp._init_scheduler(reset=True)
             if pre.reinit_on_retry:
                 for ip, particle in enumerate(exp.particles):
@@ -77,4 +82,4 @@ def enforce_pretrain_gate(exp, evaluate, retrain, *, fail_hint):
                 f"{msg} -- {fail_hint} (set pretrain.gate_strict=false to march anyway)."
             )
         else:
-            LOGGER.warning(f"{msg} -- marching anyway (pretrain.gate_strict=false)")
+            LOGGER.warning(f"{msg}, marching anyway (pretrain.gate_strict=false)")

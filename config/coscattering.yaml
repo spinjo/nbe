@@ -1,0 +1,73 @@
+# Singlet-triplet coscattering (1910.01549) at its Fig. 3 point: chi and the triplet psi against the SM bath (one massless
+# fermion, plus W, Z, h, A and the top with the boson / top channels).
+defaults:
+ - particle@particle0: learned
+ - particle@chi_equilibrium: equilibrium_mu
+ - particle@psi: equilibrium_mu
+ - march
+ - default
+ - _self_
+
+exp_type: coscattering
+exp_name: coscattering
+
+model:
+ variant: learned       # learned (learned chi, mu-only psi) | equilibrium (chi mu-only at the bath T: coscattering_equilibrium)
+ m_gev: 490.0
+ M_gev: 500.0
+ theta: 8.626702730475879e-07  # the paper's printed 1.22e-6 / sqrt 2, its rate in correct spin counting
+ # null = one point; else the conditional box around the Omega h^2 = 0.12 surface (surface.Box, coscattering_plane),
+ # replacing m_gev / M_gev / theta. Keys m_range ([lo, hi] GeV), dm_min (GeV), dm_frac (the dm axis' end as a fraction
+ # of the coannihilation edge), u_range ([lo, hi] decades of theta / theta_S)
+ box: null
+ # micrOMEGAs' setup; the paper's: g2 0.65, boson_channels false, top_channels false, annihilation s_wave,
+ # psi_split false, x_end 400
+ mb_partners: true      # Maxwell-Boltzmann SM legs; false: Fermi-Dirac / Bose-Einstein
+ gstar: ss2018          # g* table (experiments.gstar): ss2018 | drees
+ g2: 0.661034           # SU(2) coupling, micrOMEGAs' e / s_W
+ boson_channels: true   # conversions chi X <-> psi Y, X, Y in W Z h A
+ top_channels: true     # conversions chi t <-> psi b, chi bbar <-> psi tbar
+ annihilation: tree     # psi psi -> SM: tree (every tree-level channel) | s_wave
+ psi_split: true        # psi0 and psi+- at their own masses with one mu; needs annihilation tree
+ x_end: 4000.0          # physical x at the march's end (evolution.logx_max null)
+
+bath:
+ _target_: experiments.coscattering.bath.CoscatteringBath
+
+particle0:
+ freezeout_eta: true    # Y_chi / Y_eq grows by many e-folds
+
+psi:                    # mu-only at the bath T; statistics, mass and dofs set in code
+ track_error: false     # its err is the unrepresentable shape: step control follows chi only
+ freezeout_eta: true
+
+chi_equilibrium:        # chi in variant equilibrium
+ freezeout_eta: true
+
+particles:
+ _target_: torch.nn.ModuleList
+ modules:
+  - ${particle0}
+  - ${psi}
+
+evolution:
+ logx_min: 0.0          # x0 = 1, chemical and kinetic equilibrium
+ logx_max: null         # null: the clock of model.x_end
+ dlogx_min: 0.001       # a floor that must not bind through freeze-out
+
+collision:
+ nsamples: 64           # with MadNIS
+ reverse_sampling_outer: false  # no gain here
+ reverse_sampling_inner: false
+ madnis:                # for the conversion's threshold tail
+  enabled: true
+  pretrain:
+   enabled: true
+
+evaluation:
+ grid_size: 1000
+ nsamples: 250
+ num_lm: 1              # eval rows per box axis (odd; bounds included)
+ num_dm: 1
+ num_u: 1
+ dense_factor: null     # a box: also Y at the last clock on a grid k x denser per axis

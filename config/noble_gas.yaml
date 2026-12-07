@@ -1,0 +1,63 @@
+# App. E: isochoric relaxation of a Ne-Ar mixture (Munafo et al. 2014, Sec. 5.1, Table 1):
+# hard-sphere elastic scattering in a flat box from Maxwell-Boltzmann initial conditions. Cheap
+# settings: a laptop GPU or CPU run.
+defaults:
+ - particle@particle0: learned
+ - march
+ - default
+ - _self_
+
+exp_type: noble_gas
+exp_name: noble_gas
+
+# SI, masses and diameters from Bird (1994); species 1 is the code-unit reference
+model:
+ species: [Ne, Ar]
+ masses: [3.35e-26, 6.63e-26]      # kg
+ diameters: [2.77e-10, 4.17e-10]   # m
+ mass_densities: [5.0e-3, 2.0e-3]  # kg/m^3
+ temperatures: [300.0, 500.0]      # K, T_a(0)
+ t_max: 3.0e-7                     # s
+ # fictitious m_1 c^2/(k_B T_1(0)): NR up to O(T/m) ~ 2e-4; species 1 must have the smallest m/T
+ m_over_T: 5000.0
+
+bath:
+ _target_: experiments.noble_gas.bath.ElasticGas
+
+particle0:
+ _target_: experiments.best.bath.StaticParticle
+ statistics: boltzmann      # no 1 +- f factors in Lambda (Eq. 70)
+ freezeout_eta: true      # f = n phi: the number reference n_0 holds past the e^(-m/T) floor
+ generator_kwargs:
+  n_dist: 10
+
+particles:
+ _target_: torch.nn.ModuleList
+ modules: []                # filled from particle0, one per species
+
+training:
+ iterations: 300
+ batchsize: 256
+ validate_interval: 25
+ es_patience: 4
+ es_min_delta: 3e-2
+
+# static box: evolution.dlogx* are dt in units of t0 (~8e-8 s); CN self-starts with one implicit
+# Euler step, so start small
+evolution:
+ dlogx: 0.01
+ dlogx_min: 0.01
+ dlogx_max: 0.25
+
+picard:
+ max_iters: 5
+
+collision:
+ reverse_sampling_outer: false  # neutral (test27e/f: T_end -0.10 vs -0.13 % on Ne-Ar), 1.2-1.8x wall
+ reverse_sampling_inner: false
+ nsamples: 128
+
+evaluate: false
+
+evaluation:
+ grid_size: 1000            # pretrain validation grid

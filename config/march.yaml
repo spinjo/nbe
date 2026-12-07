@@ -9,12 +9,14 @@ evolution:
  max_retries: 4           # retries per step
  max_holds: 5             # consecutive rollbacks before the march stops
  cfl_guard: 0.5           # max Fisher-Rao step length; null = off
- error_norm:              # on the predictor error of g = y^2 f
-  atol: 3e-6              # in units of each species' max|g_minus| (per row on a conditional march)
+ # true: a warm start (warm_start_idx) marches on from that state's last trajectory snapshot to
+ # logx_max, without pretrain or gate; x0 (the clock origin) and the x0 meter refs stay run 0's
+ resume: false
+ # step error = the target's miss of the line through the two newest solutions, ~ h^2 g''
+ error_norm:              # on the step error of g = y^2 f; atols in units of max|g_minus|
+  atol: 3e-6              # per row on a conditional march
   rtol: 3e-3              # tune per config
   c_mc: 2.0               # MC-noise weight in the error scale
-  noisefree_atol: 1e-12   # for noise-free species
-  noisefree_rtol: 1e-10
  pi:
   tol: 1.0                # WRMS setpoint
   beta: 0.9               # safety factor
@@ -24,24 +26,32 @@ evolution:
   err_floor: 0.0          # floor on the control signal
 
 picard:
- max_iters: 30
- chi2_acc: 1.2            # accept at median reduced chi^2 <= this; null = off
- eta_plateau: 0.05        # min relative loss improvement; null = off
- plateau_patience: 3
- div_factor: 5.0          # reject if loss grows by this factor...
- div_fres: 1.0            # ...and fres exceeds this
- inner_tol: null          # accept at sqrt(fres) <= inner_tol*err; null = off
- fixed_iters: null        # run exactly this many iterates
- min_iters: 0             # >= 1 for conditional marches
+ # lag exit (ode/stepper.py picard_lag, _certify): each applied move is read per coordinate, a
+ # species' shape along the previous step's change (none on a first step) and each pinned moment a
+ # process changes, with the MC standard error of the state it reached. The last two ratios of
+ # moves prove a contraction rate rho at c_mc standard errors (moves within their noise prove
+ # none). A coordinate certifies at its first reading of three moves or more whose lag two iterates
+ # on, rho^2 (|R_k| + c_mc s_k) / (1 - rho), is within rtol of its change from the scheme's history.
+ # Once all have, one more GN step is applied and the next iterate judges and commits, so no
+ # decision reads the draw whose move built the committed state: 4 GN steps at the least. Counts
+ # are of applied GN steps
+ max_iters: 30            # uncertified by then: reject
+ min_iters: 0             # no exit before this many (a slow drift below one iterate's noise)
+ fixed_iters: null        # apply exactly this many; one more assembled iterate judges the commit
  cap_commits: false       # commit on a max_iters exit instead of rejecting
- pin_on_exit: false
 
 collision:
  nsamples: 250            # inner MC samples per outer point, total over processes
  accumulate_nsamples: 1   # chunks averaged per evaluation
  weight_rel_floor: 1e-4
+ # PHASESPACE.md U2. outer: half the outer rows from the reverse channels (the processes with a
+ # backward channel, and the Sources), each weighed by its draw density; false: rows from the fit's
+ # law. inner: the inner draw in two channels, forward and backward; false: forward channel alone
+ reverse_sampling_outer: true
+ reverse_sampling_inner: true
  madnis:
   enabled: false
+  backward: false          # the backward channel's own flow, trained in the forward flow's loss (where both exist)
   bin_count: 10
   subnet_hidden_dim: 32
   subnet_layers: 3

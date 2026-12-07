@@ -5,10 +5,11 @@ The eigenbasis comes in closed form: 2y*H_eff is rotated into a symmetric arrowh
 from each pole, the subdominant pair deflating off the dominant one."""
 
 import math
+from contextlib import contextmanager
 
 import torch
 
-from beans.bath import CollisionTerm
+from beans.bath import CollisionTerm, Reaction
 from beans.generator import pad_like
 from beans.kinematics import minkowski_inner
 from beans.quadrature import get_nodes_weights
@@ -267,26 +268,51 @@ class MatterFrame:
 
 
 class ATAOState:
-    """The marched eigen-occupations plus the frame: F = V diag(f) V^T at any momentum."""
+    """The marched eigen-occupations plus the frame: F = V diag(f) V^T at any momentum.
 
-    def __init__(self, particles, frame: MatterFrame):
+    diagonal_partners (a diagnostic, default off): the partner legs see diag(F) only, which is
+    nuDSMC's flavour-channel sampling (2609.31833 Eqs. diag-atao-rate, blocking-flavor-diagonal);
+    the interference terms of the matrix kernel drop, leg 1 keeps its eigenstate.
+    """
+
+    def __init__(self, particles, frame: MatterFrame, diagonal_partners=False):
         for p in particles:
             assert int(p.dofs) == 2, f"one eigenstate per species: dofs=2, not {int(p.dofs)}"
         self.particles = list(particles)
         self.frame = frame
         self._rho_nu = None  # (prepared-state key, energy_matrix())
+        self.diagonal_partners = diagonal_partners
+        self._tilts = {}  # {particle: eps (..., M)} of `tilted`
 
     def occupancies(self, y: torch.Tensor):
-        """(..., 3) the marched f_i at y, in eigenstate order."""
-        return torch.stack([p.get_f(y) for p in self.particles], dim=-1)
+        """(..., 3) the marched f_i at y, in eigenstate order; under `tilted`, f_j e^(eps . m)."""
+        return torch.stack([self.leg_f(p, y) for p in self.particles], dim=-1)
+
+    def leg_f(self, particle, y: torch.Tensor):
+        """particle's f at y (an eigenstate, or a partner leg's species: the electron); under
+        `tilted` of that particle, f e^(eps . m), the tilt the only thing autograd sees."""
+        eps = self._tilts.get(particle)
+        with torch.no_grad():
+            f = particle.get_f(y)
+            m = None if eps is None else particle.pin_modes(y, f)
+        return f if eps is None else f * torch.exp((eps * m).sum(-1))
+
+    @contextmanager
+    def tilted(self, tilts):
+        """Each particle's f tilted by d ln f = eps . m on every leg, {particle: eps (..., M)}, m
+        its pin modes (Particle.pin_modes) and eps broadcast against them."""
+        self._tilts = dict(tilts)
+        try:
+            yield
+        finally:
+            self._tilts = {}
 
     @torch.no_grad()
     def energy_matrix(self):
         """(B, 3, 3) rho_nu = sum_i rho_i <P_i> (nbe.pdf eq. 40): each eigenstate's energy density
         times its y^3 f_i-weighted projector on V0; one row without condition axes."""
-        # every prepare rebuilds the electron's ideal rho + P and each eigenstate's ParticleState,
-        # so identity tells a re-prepared state apart
-        key = (self.frame.electron.ideal_rho_plus_P, *(p._state for p in self.particles))
+        # every prepare rebuilds these tensors, so identity tells a re-prepared state apart
+        key = (self.frame.electron.ideal_rho_plus_P, *(p.mass for p in self.particles))
         cached = self._rho_nu
         if cached is not None and all(u is v for u, v in zip(cached[0], key, strict=True)):
             return cached[1]
@@ -297,7 +323,9 @@ class ATAOState:
         )
         y = nodes.to(cond.dtype).unsqueeze(0).expand(cond.shape[0], -1)  # (B, Nq), prepared batch
         _, V = self.frame.frame(y, self_potential=False)
-        g = (weights * nodes.exp() * nodes**3).to(y.dtype)[:, None] * self.occupancies(y)
+        # the prepared state, untilted
+        f = torch.stack([p.get_f(y) for p in self.particles], dim=-1)
+        g = (weights * nodes.exp() * nodes**3).to(y.dtype)[:, None] * f
         proj = torch.einsum("...qi,...qai,...qbi->...abi", g, V, V)
         proj = proj / g.sum(dim=-2).clamp(min=p0.tiny)[..., None, None, :]
         rho = torch.stack([p.get_energy_density().reshape(-1) for p in self.particles], dim=-1)
@@ -308,22 +336,23 @@ class ATAOState:
         return m
 
     def frame_and_density(self, y: torch.Tensor):
-        """(V, F) at y from one frame solve."""
-        _, V = self.frame.frame(y)
+        """(V, F) at y from one frame solve; the frame is the prepared state's, outside a tilt."""
+        with torch.no_grad():
+            _, V = self.frame.frame(y)
         return V, _density(V, self.occupancies(y))
 
     def density(self, y: torch.Tensor):
         """(..., 3, 3) F at y, real symmetric since delta_CP = 0."""
         return self.frame_and_density(y)[1]
 
+    def partner_density(self, y: torch.Tensor):
+        """(..., 3, 3) F at a partner leg: F, or diag(F) under diagonal_partners."""
+        F = self.density(y)
+        return torch.diag_embed(F.diagonal(dim1=-2, dim2=-1)) if self.diagonal_partners else F
 
-class NeffCollisionTerm(CollisionTerm):
-    """A weak process of the Neff bath, whose electron is bath particle 0."""
 
-    def __init__(self, *args, me, GF, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.me = me
-        self.GF = GF
+class NeffCouplings:
+    """The weak couplings of a Neff process, whose electron is bath particle 0 (self.particles)."""
 
     def _comoving_couplings(self):
         # (GF^2, me^2) in comoving momenta y = a p, where |M|^2 would otherwise pick up powers of a
@@ -339,30 +368,103 @@ class NeffCollisionTerm(CollisionTerm):
         return gf2, me2 + pad_like(thermal_mass2, p1[..., 0])
 
 
-class ATAOCollisionTerm(NeffCollisionTerm):
-    """A QKE process for one marched eigenstate, on that species' own outer draw."""
+class NeffReaction(NeffCouplings, Reaction):
+    """A weak process of the Neff bath."""
 
-    def __init__(self, *args, state: ATAOState, species: int, weak: mx.WeakCouplings, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, idxs_in, idxs_out, particles, *, me, GF):
+        super().__init__(idxs_in, idxs_out, particles)
+        self.me, self.GF = me, GF
+
+
+class ATAOCollisionTerm(NeffCouplings, CollisionTerm):
+    """A QKE process for one marched eigenstate, on that species' own outer draw: its kernels are
+    the eigenstate's whole collision integral over the reaction's phase space (FPV 5.1), partner
+    legs as density matrices, so it is observed at its first in-leg alone; the kernels' |M|^2
+    carries the symmetry factor (1/2 for nu nu -> nu nu)."""
+
+    def __init__(
+        self, idxs_in, idxs_out, particles, *, state: ATAOState, eigenstate: int,
+        weak: mx.WeakCouplings, me, GF,
+    ):  # fmt: skip
+        super().__init__(Reaction(idxs_in, idxs_out, particles), particles)
+        self.me, self.GF = me, GF
         self.state = state
-        self.species = int(species)
+        self.eigenstate = int(eigenstate)
         self.weak = weak
 
-    def collision_contribution(self, nsamples, y1):
-        p, det = self.sample_phase_space(nsamples, y1=y1)
-        k_g, k_l = self.kernels(p, self._leg_momenta(p))
+    def conserves(self, ip):
+        """Nothing per species: the kernels convert eigenstates into each other."""
+        return False, False
+
+    def integrands(self, y1, draw, occupancies=None, pinned=None):
+        assert occupancies is None, "a QKE term reads its state's density"
+        p, det = draw.p, draw.det
+        ys = self._leg_momenta(p)
+        y1 = y1.clamp(min=self.particles[0].eps)
+
         # p1 is pinned to +z and broadcast over the inner draw, so its frame is Ns eigenproblems
-        V1, F1 = self.state.frame_and_density(y1.clamp(min=self.f_eval_floor))
-        # G is diagonal here, so kappa_i = Ghat_i + Lhat_i is affine in f_i like get_Lambda's rate
-        net, gain, loss, kappa = _rates(k_g, k_l, F1, V1[..., self.species])
+        V1, F1 = self.state.frame_and_density(y1)
+        v1 = V1[..., self.eigenstate]
+
+        def rates():
+            # G is diagonal: kappa_i = Ghat_i + Lhat_i is affine in f_i, as in statistical_factors
+            return _rates(*self.kernels(p, ys), F1, v1)
+
+        if pinned is None:
+            net, gain, loss, kappa = rates()
+        else:
+            (net, gain, loss, kappa), response = self._response(rates, y1, ys[1].shape, pinned)
         # the kernels are one state's rate, shared by nu_i and nubar_i: |M|^2 summed over 2 states
-        prefactor = self.multiplicity * det * 2 / self.g1
-        return {
+        prefactor = det * 2 / self.g1
+        out = {
             "net": prefactor * net,
             "gain": prefactor * gain,
             "loss": prefactor * loss,
             "kappa": prefactor * kappa,
         }
+        if pinned is not None:
+            out["response"] = prefactor * response
+        return out
+
+    def _response(self, rates, y1, shape, pinned):
+        """(rates(), (S*2, Ns, N)) CollisionTerm._response for a QKE kernel: the derivative of the
+        net in the tilt d ln f = eps . m (the pin modes, padded to 2) of every pinned unknown it
+        reads, at eps = 0; the frame stays the prepared state's. The net is (1 - f1) v1^T K_G v1 -
+        f1 v1^T K_L v1 (F1 v1 = f1 v1), so leg 1 responds in closed form, -kappa f1 m(y1), to its
+        own eigenstate only (v1 is orthogonal to the others); the partner legs by one reverse pass
+        of the summed net, each sample's net reading only its own eps."""
+        cond = self.state.particles[0].condition
+        dtype, device = cond.dtype, cond.device
+        legs = self.idxs_in[1:] + self.idxs_out
+        partners = [*self.state.particles, *(self.particles[i] for i in legs)]
+        eps = {
+            particle: torch.zeros(
+                *shape, len(particle.pin_moments), dtype=dtype, device=device, requires_grad=True
+            )
+            for _, particle in pinned
+            if any(q is particle for q in partners)
+        }
+        if eps:
+            with torch.enable_grad(), self.state.tilted(eps):
+                out = rates()
+                grads = torch.autograd.grad(out[0].sum(), list(eps.values()), allow_unused=True)
+            out = tuple(o.detach() for o in out)
+        else:
+            out, grads = rates(), ()
+        grad_of = dict(zip(eps, grads, strict=True))
+        observed = self.state.particles[self.eigenstate]
+        rows = torch.zeros(len(pinned), 2, *shape, dtype=dtype, device=device)
+        for k, (_, particle) in enumerate(pinned):
+            g = grad_of.get(particle)
+            if g is not None:
+                rows[k, : g.shape[-1]] = g.movedim(-1, 0)
+            if particle is observed:
+                with torch.no_grad():
+                    f1 = particle.get_f(y1)
+                    m1 = particle.pin_modes(y1, f1)
+                leg1 = -(out[3] * f1).unsqueeze(-1) * m1
+                rows[k, : leg1.shape[-1]] += leg1.movedim(-1, 0)
+        return out, rows.flatten(0, 1)
 
 
 class ATAONuElectron(ATAOCollisionTerm):
@@ -376,8 +478,8 @@ class ATAONuElectron(ATAOCollisionTerm):
         t = -2.0 * minkowski_inner(p1, p3)
         u = 2.0 * me2 - s - t
         w = mx.flavour_map(mx.nu_electron_weight, s, t, u, me2, gf2, self.weak)
-        f2, f4 = electron.get_f(ys[1]), electron.get_f(ys[3])
-        return mx.kernels_nu_electron(self.state.density(ys[2]), f2, f4, w)
+        f2, f4 = self.state.leg_f(electron, ys[1]), self.state.leg_f(electron, ys[3])
+        return mx.kernels_nu_electron(self.state.partner_density(ys[2]), f2, f4, w)
 
 
 class ATAONuAnnihilation(ATAOCollisionTerm):
@@ -391,8 +493,8 @@ class ATAONuAnnihilation(ATAOCollisionTerm):
         t = me2 - 2.0 * minkowski_inner(p1, p3)
         u = 2.0 * me2 - s - t
         w = mx.flavour_map(mx.nu_annihilation_weight, s, t, u, me2, gf2, self.weak)
-        f3, f4 = electron.get_f(ys[2]), electron.get_f(ys[3])
-        return mx.kernels_nu_annihilation(self.state.density(ys[1]), f3, f4, w)
+        f3, f4 = self.state.leg_f(electron, ys[2]), self.state.leg_f(electron, ys[3])
+        return mx.kernels_nu_annihilation(self.state.partner_density(ys[1]), f3, f4, w)
 
 
 class _ATAONuNu(ATAOCollisionTerm):
@@ -405,15 +507,15 @@ class _ATAONuNu(ATAOCollisionTerm):
         return gf2, s, -(s + t)
 
     def _legs(self, ys):
-        return tuple(self.state.density(y) for y in ys[1:4])
+        return tuple(self.state.partner_density(y) for y in ys[1:4])
 
 
 class ATAONuSelf(_ATAONuNu):
-    """nu_alpha nu_beta -> nu_gamma nu_delta (5.1.4); S = 1/2 rides in `multiplicity`."""
+    """nu_alpha nu_beta -> nu_gamma nu_delta (5.1.4), S = 1/2 in the prefactor."""
 
     def kernels(self, p, ys):
         gf2, s, _ = self._mandelstam(p)
-        return mx.kernels_nu_self(*self._legs(ys), 8.0 * gf2 * s**2)
+        return mx.kernels_nu_self(*self._legs(ys), 0.5 * 8.0 * gf2 * s**2)
 
 
 class ATAONuPair(_ATAONuNu):

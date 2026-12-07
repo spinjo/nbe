@@ -4,7 +4,7 @@ from functools import partial
 
 import torch
 
-from beans.bath import Bath, CollisionTerm
+from beans.bath import Bath, CollisionTerm, Reaction
 
 # the full config, as the bath receives it from cfg.collision.madnis
 MADNIS_CFG = dict(
@@ -12,12 +12,14 @@ MADNIS_CFG = dict(
     bin_count=10,
     subnet_hidden_dim=16,
     subnet_layers=2,
-    training=dict(lr=1e-3, train_nsamples=2, init_seed=None),
+    training=dict(lr=1e-3, train_nsamples=2, init_seed=0),  # seeded: madspace inits unseeded
+    backward=False,
 )
 
 
 class ConstAmpCollision(CollisionTerm):
-    """Constant positive amplitude amp; keeps the real get_Lambda (so equilibrium -> 0)."""
+    """A view at leg 0 with a constant positive amplitude amp; keeps the real statistical_factors
+    (so equilibrium -> 0)."""
 
     amp = 1.0
 
@@ -28,13 +30,14 @@ class ConstAmpCollision(CollisionTerm):
 class PosLambdaCollision(ConstAmpCollision):
     """Force Lambda = +1 so integrand = det >= 0."""
 
-    def get_Lambda(self, p, occupancies=None):
-        o = torch.ones(p.shape[:-2], dtype=p.dtype, device=p.device)  # (Ns, N)
+    def statistical_factors(self, fs, blocked):
+        o = torch.ones_like(fs[0])  # (Ns, N)
         return o, o, torch.zeros_like(o), torch.zeros_like(o)
 
 
 class MockBath(Bath):
-    """A real Bath whose processes are built from cls (a class or list), all on particle 0."""
+    """A real Bath with one view per class of cls (a class or list), each at leg 0 of the reaction
+    idxs_in -> idxs_out, all on particle 0."""
 
     def __init__(
         self,
@@ -46,9 +49,8 @@ class MockBath(Bath):
     ):
         super().__init__(particles, mP=1e10, mass0=1.0, madnis=madnis)
         classes = cls if isinstance(cls, (list, tuple)) else [cls]
-        procs = [c(idxs_in=idxs_in, idxs_out=idxs_out, particles=particles) for c in classes]
-        self.process_list = procs
-        self.process_list_by_particle = {0: procs}
+        for c in classes:
+            self.add_term(0, c(Reaction(idxs_in, idxs_out, particles), particles))
 
 
 # Lambda=+1 makes the integrand a pure phase-space volume, proposal-independent in expectation

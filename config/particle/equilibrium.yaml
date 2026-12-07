@@ -6,8 +6,8 @@ _target_: beans.particle.EquilibriumParticle
 
 learn_temperature: false
 learn_chemical_potential: false
+freezeout_eta: false    # with a learned mu: raw output ln z = (mu - m)/T instead of mu/T0 (constant after decoupling)
 
-pauli_oversample: 2
-n_dist: 100
+n_dist: 100             # Bose k-series terms; boltzmann is its k = 1 term alone
 num_quad: 16            # moment quadrature nodes
 quadrature: adaptive    # laggauss | hermgauss | adaptive

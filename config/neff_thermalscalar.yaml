@@ -1,10 +1,20 @@
 # Scenario iia of arXiv:2603.22391 at one (m_phi, r) point: phi + dark photon in the EM bath.
+# Settings = the 11-15 tuning rounds (tune0-tune6.sh, tune_grade.py; full history in
+# ../removed_features/configs_2026-12-06/neff_thermalscalar_tuned.yaml): |dN_eff| vs per-point truths T2 (dt 0.025,
+# K12; dt 0.0125 moves them 2e-6) at 27 points over m_phi 1-20 MeV x r 2.01-2.7. dt 0.05 (PI at rtol 1e-2 stays at
+# dlogx_max), quadratures 32/64/32, B 1000, Ns 1000, n_dist 50: K10 max 4.9e-4 (m 9.46 x r 2.01), rms 1.9e-4, 11.3 min;
+# the error is the Picard truncation (K6 2.3e-3, K5 5.2e-3), dt 0.1 adds -6e-4 at m >= 9.5, dt 0.2 -3.7e-3. bdf4 drops
+# cn's -2.4e-4 step error at this dt (test27d). Lag exit instead of K10 (test34f: 2.788120 vs K10 2.78788-2.78819 at
+# m 10 x r 2.01; 5.5 it/st, 11.5 min). The published plane (nbe16c P1k15, 5.0 h): cn dt 0.02, rtol 6.25e-6, Ns 4000,
+# Picard 15-60, no pad.
 defaults:
- - neff_fast
+ - neff_atao
  - _self_
 
 exp_type: neff_thermalscalar
 exp_name: neff_thermalscalar
+evaluate: false
+plot: false
 
 model:
  thermalscalar:
@@ -15,20 +25,38 @@ model:
   mixing: true         # false: null mixing angles
 
 evaluation:
+ nsamples: 2000
  num_masses: 1      # m_phi grid of a conditional march; odd
  num_r: 1           # r grid of a conditional march
  gate_points: null  # per-axis pretrain gate points; null = eval grid
 
+evolution:
+ integrator: bdf4
+ dlogx: 0.05
+ dlogx_max: 0.05
+ dlogx_min: 0.025
+ logx_min: -3.0
+ logx_max: 3.4
+ error_norm:
+  rtol: 1.0e-2
+  atol: 1.0e-6
+
 training:
+ iterations: 200
  batchsize: 1000
 
-evolution:
- dlogx: 0.02
+collision:
+ nsamples: 1000
 
-picard:
- min_iters: 15
- max_iters: 60
- cap_commits: true
+particle0:
+ generator_kwargs:
+  n_dist: 50
+particle1:
+ generator_kwargs:
+  n_dist: 50
+particle2:
+ generator_kwargs:
+  n_dist: 50
 
 em_closure:
  enabled: false

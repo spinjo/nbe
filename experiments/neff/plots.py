@@ -103,7 +103,8 @@ def _page_background(file, plot_dict):
         ax2.set_ylabel(r"$|T_\mathrm{EM}/T_\mathrm{ref} - 1|$")
     (ax2 if T_ref else ax1).set_xlabel(r"$x$")
     asym = plot_dict["T_EM_asymptote"]
-    ax1.axhline(asym, color="C3", ls=":", lw=1, label=f"entropy asymptote = {asym:.5f}")
+    if np.isfinite(asym):  # nan where entropy is not conserved (neff_reheating's X injection)
+        ax1.axhline(asym, color="C3", ls=":", lw=1, label=f"entropy asymptote = {asym:.5f}")
     ax1.set_ylabel(r"$T_\mathrm{EM}/T_\mathrm{EM,0}$")
     ax1.legend(frameon=False, fontsize=8, loc=2)
     save_page(fig, file)
@@ -172,8 +173,8 @@ def _plot_xdependence(cfg, plot_path, plot_dict):
     ref = plot_dict["eval_T_ref_ratio"]  # empty when the coupling is on
     if ref:
         overlays["T_EM_ratio"] = (ref, dict(color="k", ls="--", lw=1), "entropy reference")
-    # "all" moves neutrino number and energy into the EM sector
-    conserved = cfg.model.processes != "all"
+    # "all" and "electron" move neutrino number and energy into the EM sector
+    conserved = cfg.model.processes in ("none", "self")
     tag = "conserved: deviation = solver error" if conserved else "not conserved: physics + error"
     plot_xdependence(
         plot_path,

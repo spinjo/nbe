@@ -46,7 +46,7 @@ def save_march_npz(experiment):
         processes=m.processes,
         me=m.me,
         mass0=m.electron.mass0,
-        dofs_e=m.electron.dofs,
+        dofs_e=experiment.electron.dofs,
         logx_min=ev.logx_min,
         logx_max=ev.logx_max,
         rtol=ev.error_norm.rtol,

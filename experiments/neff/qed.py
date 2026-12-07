@@ -1,6 +1,6 @@
 """Finite-temperature QED corrections to the EM equation of state, O(e^2) through O(e^5).
 
-O(e^2)/O(e^3) are the standard results (cf. Bennett 1911.04504) at mu_e = 0 and dofs = 4;
+O(e^2)/O(e^3) are the standard results (cf. Bennett 1911.04504) at mu_e = 0;
 O(e^4)/O(e^5) follow Escudero-Jackson-Laine-Sandner 2511.04747 App. D 6, eqs. (D.41)-(D.44).
 """
 
@@ -11,6 +11,7 @@ import torch
 from beans.quadrature import get_legendre_nodes_weights
 
 E_SQ = 4 * math.pi * (1 / 137.035999084)  # e^2 = 4 pi alpha
+ELECTRON_DOFS = 4  # e-, e+ x 2 spins: the corrections are those of the e+- plasma
 
 # the massless three- and four-loop constants of EJLS eq. 4.1, p = (pi^2 T^4/45)[c_0 + ... +
 # e^4 (c~_4 ln(mu_bar/T) + c_4) + e^5 (c~_5 ln(mu_bar/T) + c_5)], at mu_bar = m_e
@@ -39,7 +40,7 @@ def electron_1d_moments(w, nodes_1d):
     e_zeta = zeta + w1  # E/T
     p_zeta = (zeta * (zeta + 2 * w1)).sqrt()  # p/T
     sigma = torch.sigmoid(e_zeta)
-    pref = 2 / math.pi**2 * torch.exp(-w)  # dofs/(2 pi^2) at dofs = 4
+    pref = ELECTRON_DOFS / (2 * math.pi**2) * torch.exp(-w)
     base = zeta_w * p_zeta * sigma
     tau = base.sum(-1) * pref
     d1 = (base * e_zeta * sigma).sum(-1) * pref

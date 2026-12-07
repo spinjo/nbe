@@ -1,0 +1,85 @@
+# MeV-scale reheating by a decaying X (arXiv:1908.10189; 2609.31833 Setup I, 2501.01369) without
+# oscillations: N_eff, R_dist and spectra against T_RH from one conditional march over log T_RH, on
+# neff's standard physics (QED EJLS, thermal m_e). X's clock s = 1 + H0 (t - t0) is a LearnedScalar
+# (decay depth g = 1 + (Gamma/H0)(s - 1)); X starts dominant with its decay products as the radiation
+# (rho_rad/rho_X = (2/5) Gamma/H, the attractor's leading order), the nu are transported from the
+# start (no thermal pre-evolution). One direct row is neff_reheating_direct.
+defaults:
+ - neff
+ - scalar@x_scalar: learned  # s = 1 + H0 (t - t0), H0 = H at x0 per row: 1 at x0, O(1) apart across rows
+ - override /training: natgrad_gram   # the conditional heads outgrow a P x P Fisher
+ - _self_
+
+exp_type: neff_reheating
+exp_name: neff_reheating
+
+x_scalar:
+ _target_: experiments.neff.experiment_reheating.ClockScalar  # lam = 1 + ln s
+
+model:
+ reheating:
+  t_rh_mev: 4.4556          # centre of the T_RH axis
+  log_t_rh_width: 0.55521   # axis 1.24-16 MeV: 2609 Setup I's 1.5-10 MeV padded, the fit is worst near the
+                            # axis ends; 0 = one T_RH (a direct row)
+  t0_over_t_rh: 4.0         # a direct row starts at T0 = min(T(logx_min), k T_RH)
+
+# nu pins OFF on the conditional (test34 / test34a lines, gate vs nuDSMC 1.5e-2 / 1.6e-2): the pinned conditional
+# marched 3-4x slower in Picard stall retries (test32, before the 12-04 row-mass fix; never retried). Direct rows pin.
+particle0:                  # nu_e, nu_x heads: the top rows need 128 on the conditional axis
+ pin_number: false
+ pin_energy: false
+ net:
+  hidden_channels: 128
+particle1:
+ pin_number: false
+ pin_energy: false
+ net:
+  hidden_channels: 128
+
+electron_particle:
+ net:
+  hidden_channels: 32
+  hidden_layers: 2
+
+training:
+ natgrad:
+  chunk_size: 250
+
+evolution:                  # x = m_e/T_comoving; the conditional frame starts at 20 MeV in every row
+ logx_min: -3.66712         # T0 = 20 MeV: no mu+- needed (4 % of rho there), start memory <~ 1e-4
+ logx_max: 8.0              # m_e/T_gamma >~ 30 at the end of the 1.5 MeV row (T_EM/T0 ~ 90); a
+                            # direct row at k = 4 has T_EM/T0 <~ 12 in every row, 6.5 is enough there
+ dlogx: 1e-3                # small first step: X heats 2.5 rho_rad per logx from x0 on
+ dlogx_min: 1e-4            # rows starting inside X's decay need it
+ # dlogx_max: neff's 0.05, the binding step limit from e+- annihilation on; its end N_eff error is
+ # below the conditional's at about half the wall of 0.025 (neff_reheating_direct: 0.025)
+ error_norm:
+  rtol: 1e-2                # an error scale: the estimate, taken on rho_EM with X's exact heat in it,
+                            # overstates the step error ~100x while X decays
+
+collision:                  # MadNIS: the only sampler that brings the conditional rows below 7 MeV
+ nsamples: 500              # to its precision target within 60 iterates
+ madnis:
+  enabled: true
+  pretrain:
+   enabled: true
+   batchsize: 1000
+   nsamples: 125
+
+picard:                     # the conditional's error is Picard lag: fixed count (user 12-06); the early window (clock
+ fixed_iters: 40            # < 33) settles by 31-37 (test34a telemetry, rho 0.9-0.95), later steps by 2
+ max_iters: 40
+
+bath:
+ _target_: experiments.neff.experiment_reheating.NeffReheatingBath
+
+evaluation:
+ num_t_rh: 11               # odd: the gate grid's T_RH points
+ t_rh_rows: [1.5685, 1.8112, 2.2182, 2.3382, 2.48, 2.6513, 2.8637, 3.137, 3.5073, 4.0499, 4.9601, 5.7274, 7.0146, 9.9202]
+                            # [MeV] conditional eval rows (+ the centre) = T_RH of 2609's 14
+                            # nuDSMC lifetimes 0.2 ... 0.005 s, graded against the direct rows there
+ nsamples: 1000             # the breakdown eval under MadNIS runs out of memory at neff's 10000
+ snapshot:                  # f_nu of one T_RH row where T_gamma falls through t_gamma_mev (mid-march)
+  t_rh_mev: null            # null = off; 2.65 = 2609 Fig. Setup-I (l.1640)
+  t_gamma_mev: 1.0
+ march_npz_name: neff_reheating

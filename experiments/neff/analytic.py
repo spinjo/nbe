@@ -6,18 +6,19 @@ import torch
 from scipy.optimize import brentq
 
 from beans.particle import EquilibriumParticle
+from experiments.neff.qed import ELECTRON_DOFS
 
 # electron -> photon entropy transfer asymptote: T_EM/T_EM,0 -> (11/4)^(1/3) as x -> infinity
 T_EM_ASYMPTOTE = (11.0 / 4.0) ** (1.0 / 3.0)
 
 
-def make_electron(me, mass0, dofs_e, *, num_quad, quadrature):
+def make_electron(me, mass0, *, num_quad, quadrature):
     """Share the marched electron's quadrature so max|T_EM-T_ref| is pure discretization error."""
     return EquilibriumParticle(
         mass=me,
-        is_boson=False,
+        statistics="fermi",
         temperature=1.0,
-        dofs=dofs_e,
+        dofs=ELECTRON_DOFS,
         mass0=mass0,
         num_quad=num_quad,
         quadrature=quadrature,

@@ -188,7 +188,8 @@ def _nu_nu_kernels(kernel, F2, F3, F4, pref):
 
 @torch.compile
 def kernels_nu_self(F2, F3, F4, pref):
-    """nu nu -> nu nu, pref = 8 G_F^2 s^2; symmetry factor S = 1/2 lives in multiplicity."""
+    """nu nu -> nu nu, pref = S 8 G_F^2 s^2, S = 1/2 for the identical final pair (|M|^2 carries
+    1/n!, PHASESPACE.md sec. 11)."""
     return _nu_nu_kernels(_self_kernel, F2, F3, F4, pref)
 
 

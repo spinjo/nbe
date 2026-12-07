@@ -7,7 +7,7 @@ import numpy as np
 import torch
 from scipy.optimize import brentq, fsolve
 
-from beans.particle import boson_moments
+from beans.particle import kseries_moments
 from experiments.best.export import is_analytic, save_coupling_npz
 from experiments.logger import LOGGER
 from experiments.plots import plot_common, plot_setpoints, plot_xdependence, save_page
@@ -22,7 +22,7 @@ def _be_moments(T, mu, mass, dofs):
     EquilibriumParticle, mu is allowed up to mass (needed for BEST's fixed-N Fig 3 endpoint)."""
     args = [torch.as_tensor(v, dtype=torch.float64) for v in (T, mu, mass)]
     k = torch.arange(1, _N_DIST + 1, dtype=torch.float64)
-    _, number_density, energy_density, _ = boson_moments(*args, dofs, k)
+    _, number_density, energy_density, _ = kseries_moments(*args, dofs, k)
     return number_density.item(), energy_density.item()
 
 

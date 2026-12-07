@@ -1,12 +1,14 @@
-"""GammaMixture and RelativeKineticEnergyGenerator: log_prob, moments, sampling and layouts."""
+"""GammaMixture: exact moments, the tail log_prob, sampling and the truncated draw."""
 
 import math
 
 import pytest
 import torch
 
-from beans.generator import GammaMixture, RelativeKineticEnergyGenerator
-from beans.quadrature import resolve_use_hermgauss
+from beans.generator import (
+    GammaMixture,
+    sample_truncated_mixture,
+)
 
 GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1)
 
@@ -26,106 +28,51 @@ def test_general_moment_is_exact_on_polynomials(n_dist, power):
     torch.testing.assert_close(exact, quad, atol=1e-3, rtol=1e-5)
 
 
+def test_log_prob_is_exact_in_a_tail_where_every_component_underflows():
+    """Against scipy's gamma logpdf: log_prob keeps its digits e^-2500 deep, prob is its exp (an
+    exact 0 below the smallest double), and both gradients stay finite there."""
+    scipy_stats = pytest.importorskip("scipy.stats")
+    scipy_special = pytest.importorskip("scipy.special")
+    torch.manual_seed(0)
+    gm = _gamma(6)
+    params = torch.randn(1, gm.num_params, dtype=torch.float64, requires_grad=True)
+    z = torch.tensor([[0.5, 30.0, 300.0, 1000.0, 3000.0]], dtype=torch.float64)
+    lw, conc, rate = (t.detach().numpy()[0] for t in gm.unpack(params))
+    ref = [
+        scipy_special.logsumexp(lw + scipy_stats.gamma.logpdf(zi, conc, scale=1 / rate))
+        for zi in z[0].tolist()
+    ]
+    lp, prob = gm.log_prob(params, z), gm.prob(params, z)
+    torch.testing.assert_close(lp[0], torch.tensor(ref), rtol=1e-12, atol=1e-10)
+    torch.testing.assert_close(prob, lp.exp(), rtol=1e-12, atol=0)
+    assert float(lp[0, -1]) < -745  # every component, and the density itself, underflows here
+    for out in (lp, prob):
+        (grad,) = torch.autograd.grad(out.sum(), params)
+        assert torch.isfinite(grad).all()
+
+
 def test_sample_matches_analytic_mean_at_high_nsamples():
     """The sampler's mean converges to the analytic first moment."""
     torch.manual_seed(3)
     gm = GammaMixture(n_dist=6, conc_mean=2, conc_std=1, rate_mean=1, rate_std=1)
     params = torch.randn(4, gm.num_params)
-    mc = gm.sample(params, 200_000).mean(dim=-1)
+    mc = gm.sample(*gm.unpack(params), 200_000).mean(dim=-1)
     torch.testing.assert_close(mc, gm.power_moment(params, 1.0), rtol=2e-2, atol=1e-3)
 
 
-@pytest.mark.parametrize("mass_T_val", [0.0, 0.7])
-def test_log_prob_batched_matches_per_sample_vmap(mass_T_val):
-    """log_prob on (Ns, Na) params and (Ns,) y equals the per-sample form under vmap."""
+def test_truncated_mixture_is_an_unbiased_draw_of_its_window():
+    """Draws stay in [z_lo, z_hi] and mean(h/q) is the window integral of h: a bulk window, one
+    e^-400 deep in both components' tails (the upper-tail branch), and a one-sided one."""
     torch.manual_seed(0)
-    gm = _gamma(8)
-    Ns = 16
-    params = 0.3 * torch.randn(Ns, gm.num_params)
-    y = torch.linspace(0.05, 6.0, Ns)
-    rkeg = RelativeKineticEnergyGenerator(gm, temperature=1.3)
-    fn, args = rkeg.log_prob, (params, y, torch.full((Ns,), mass_T_val))
-    lp = fn(*args)
-    assert lp.shape == (Ns,)
-    torch.testing.assert_close(torch.func.vmap(fn)(*args), lp, rtol=1e-14, atol=0)
-    assert fn(*(a[3] for a in args)).shape == ()
-
-
-def test_log_prob_vmap_grad_matches_fd():
-    """vmap(grad_and_value) of exp(log_prob) wrt params gives the finite-difference J_alpha row."""
-    gm = _gamma(4)
-    rkeg = RelativeKineticEnergyGenerator(gm, temperature=1.3)
-    Ns, Na = 10, gm.num_params
-    params = 0.3 * torch.randn(Ns, Na)
-    y = torch.linspace(0.1, 5.0, Ns)
-    mass_T = torch.zeros(Ns)
-
-    def f_scalar(p, yy, m):
-        return rkeg.log_prob(p, yy, m).exp()
-
-    J, f_val = torch.func.vmap(torch.func.grad_and_value(f_scalar, argnums=0))(params, y, mass_T)
-    assert torch.isfinite(J).all() and torch.isfinite(f_val).all()
-    eps = 1e-6
-    J_fd = torch.zeros(Ns, Na)
-    for j in range(Na):
-        dp = torch.zeros(Na)
-        dp[j] = eps
-        f_plus = torch.func.vmap(f_scalar)(params + dp, y, mass_T)
-        f_minus = torch.func.vmap(f_scalar)(params - dp, y, mass_T)
-        J_fd[:, j] = (f_plus - f_minus) / (2 * eps)
-    torch.testing.assert_close(J, J_fd, atol=1e-5, rtol=1e-4)
-
-
-def test_rkeg_massless_cancellation():
-    """At mass_T=0 the RKEG transform reduces to gm.log_prob(y/T) - log T."""
-    gm = _gamma(8)
-    T = 1.5
-    rkeg = RelativeKineticEnergyGenerator(gm, temperature=T)
-    params = torch.randn(gm.num_params)
-    y = torch.linspace(0.05, 8.0, 50)
-    lhs = rkeg.log_prob(params, y, torch.zeros(()))
-    torch.testing.assert_close(lhs, gm.log_prob(params, y / T) - math.log(T))
-
-
-@pytest.mark.parametrize("mass_T_val", [None, 0.7])
-def test_general_moment_batched_matches_per_sample_vmap(mass_T_val):
-    """general_moment on (B, Na) params equals the per-sample (Na,) form under vmap."""
-    torch.manual_seed(0)
-    gm = _gamma(6)
-    params = 0.3 * torch.randn(3, gm.num_params)
-    if mass_T_val is None:
-
-        def fn(p, m):
-            return gm.general_moment(p, lambda y: y**2 + torch.exp(-y), use_hermgauss=False)
-
-    else:
-        rkeg = RelativeKineticEnergyGenerator(gm, temperature=1.3)
-
-        def fn(p, m):
-            return rkeg.general_moment(p, torch.log1p, m, use_hermgauss=False)
-
-    mass_T = torch.full((3, 1), 0.0 if mass_T_val is None else mass_T_val)
-    ref = fn(params, mass_T)
-    torch.testing.assert_close(torch.func.vmap(fn)(params, mass_T.squeeze(-1)), ref)
-
-
-def test_rkeg_general_moment_mask_is_per_batch_row():
-    """A per-row use_hermgauss mask routes each row to its own rule, also for (B, 1) mass_T."""
-    torch.manual_seed(0)
-    gm = _gamma(6, quadrature="adaptive")
-    rkeg = RelativeKineticEnergyGenerator(gm, temperature=1.3)
-    params = 0.3 * torch.randn(2, gm.num_params)
-    mass_T = torch.tensor([0.05, 5.0])  # below / above MT_CRIT
-    mask = resolve_use_hermgauss(gm.quadrature, mass_T=mass_T)
-
-    def g_func(y):
-        return y.clamp(min=1e-30).sqrt()  # sqrt branch: the two rules differ
-
-    lag = rkeg.general_moment(params, g_func, mass_T, use_hermgauss=False)
-    herm = rkeg.general_moment(params, g_func, mass_T, use_hermgauss=True)
-    assert (lag - herm).abs().max() > 1e-6
-    out = rkeg.general_moment(params, g_func, mass_T, use_hermgauss=mask)
-    torch.testing.assert_close(out, torch.where(mask, herm, lag), rtol=0, atol=0)
-    out2d = rkeg.general_moment(params, g_func, mass_T.reshape(-1, 1), use_hermgauss=mask)
-    assert out2d.shape == out.shape
-    torch.testing.assert_close(out2d, out, rtol=0, atol=0)
+    log_w = torch.tensor([[0.3, 0.7]]).log().expand(3, 2)
+    conc = torch.tensor([[2.0, 5.5]]).expand(3, 2)
+    rate = torch.tensor([[1.0, 2.0]]).expand(3, 2)
+    z_lo = torch.tensor([[0.5], [400.0], [3.0]])
+    z_hi = torch.tensor([[1.5], [400.5], [math.inf]])
+    z, log_q = sample_truncated_mixture(log_w, conc, rate, z_lo, z_hi, 200000)
+    assert torch.all((z >= z_lo) & (z <= z_hi))
+    h = (z.cos() + 2) * torch.where(z_hi.isinf(), (-z).exp(), 1.0)
+    got = (h / log_q.exp()).mean(-1)
+    want = [math.sin(b) - math.sin(a) + 2 * (b - a) for a, b in ((0.5, 1.5), (400.0, 400.5))]
+    want.append(math.exp(-3) * ((math.cos(3) - math.sin(3)) / 2 + 2))
+    torch.testing.assert_close(got, torch.tensor(want), rtol=1e-2, atol=0)

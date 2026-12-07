@@ -66,7 +66,7 @@ class FlowRecordingExperiment(BestThermalizationExperiment):
         for p in stepper.all_particles:
             p.set_logx(self.logx_max)
             p.prepare(condition)
-        y1 = stepper.draw_outer(stepper.particles[0], 1).reshape(-1, 1).detach()
+        y1 = stepper.draw_outer(0)[0].reshape(-1, 1).detach()
         counts = bath._allocation_counts(0, self.cfg.collision.nsamples, uniform=True)
 
         def wall(proc, n):

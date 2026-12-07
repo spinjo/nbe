@@ -1,4 +1,14 @@
-# neff_thermalscalar conditioned on (m_phi, r).
+# neff_thermalscalar conditioned on (m_phi, r): paper Fig. 3 right (paper/neff_thermalscalar_drop.py reads the box
+# m_phi 1-20 MeV x r 2.01-2.7 off the saved state). Stepping, batch and samples as the per-point config (user 11-15:
+# the two differ only in batch / iteration bounds). Tuning rounds 11-15 (vs 31 per-point truths; full history in
+# ../removed_features/configs_2026-12-06/neff_thermalscalar_tuned_cond.yaml):
+# - padding: test masses at c = +-0.6 (m 0.37-54 MeV), r only upward (r <= 2 changes the physics): the best single
+#   lever (m 13.8 x r 2.01 -9.2e-3 -> -3.1e-3). 39 x 21 eval grid, every test point a node.
+# - Picard K is the one lever: K20 / 40 / 60 max 3.5 / 3.0 / 2.3e-3 (2-seed means), K120 / K160 / K60 + B 2000 = K60:
+#   a floor ~2e-3 (r 2.01 column, m 13.8 x r 2.7) plus ~7e-4 per point per run; K60 93 min. dt 0.025, B 2000, Ns 1000,
+#   the plateau exit, heads 128, EM-node net 64x3, diag_shift 1e-6 / 1e-4: no gain or worse.
+# - pins off: a conditional pin is one batch-mean move (the 11-22 pinned plane sat -1.8e-3 below pins off, test28;
+#   test30 ran pins off, 95 min).
 defaults:
  - neff_thermalscalar
  - override /training: natgrad_gram
@@ -9,13 +19,27 @@ exp_name: neff_thermalscalar_cond
 model:
  thermalscalar:
   m_phi: 4.472135955
-  log_mass_width: 0.650515  # m_phi in [1, 20] MeV
-  r_bounds: [2.01, 2.7]
+  log_mass_width: 1.084191666667  # 0.650515 / 0.6: m_phi 1-20 MeV at c = +-0.6
+  r_bounds: [2.01, 2.8725]        # r 2.7 at c = 0.6
+
+particle0:
+ pin_number: false
+ pin_energy: false
+particle1:
+ pin_number: false
+ pin_energy: false
+particle2:
+ pin_number: false
+ pin_energy: false
 
 electron_particle:
  net:
   hidden_channels: 32
   hidden_layers: 2
+
+picard:
+ fixed_iters: 60
+ max_iters: 60  # fixed > max raises
 
 training:
  natgrad:
@@ -23,5 +47,5 @@ training:
 
 evaluation:
  num_masses: 39
- num_r: 25
+ num_r: 21
  gate_points: 5

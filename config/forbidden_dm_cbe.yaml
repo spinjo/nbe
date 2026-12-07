@@ -1,0 +1,16 @@
+# forbidden_dm in variant cbe (phi1 in an equilibrium shape at its own T and mu, DRAKE's cBE): nbe2 Fig. 13's dots.
+defaults:
+ - forbidden_dm
+ - _self_
+
+exp_name: forbidden_dm_cbe
+
+model:
+ variant: cbe
+
+collision:              # no gain (test34g r 1.2: rs - off -0.63 %, same floor commits, 1.35x wall; 3-20x sigma^2 x wall)
+ reverse_sampling_outer: false
+ reverse_sampling_inner: false
+
+training:
+ batchsize: 4000        # the dots' (test32c / test32d); the direct nBE at r 1.2 needs it (Sc3)

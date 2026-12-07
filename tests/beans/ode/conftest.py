@@ -7,43 +7,54 @@ import torch
 import torch.func
 from torch import nn
 
+from beans.bath import MomentParts
 from beans.natgrad import NaiveEighSolver, NaturalGradientOptimizer
 from beans.natgrad.pins import Pins
 from beans.ode import IntegratorScheme, ODEStepper, PicardConfig
 from beans.ode.stepper import _Iterate
+from beans.particle import MarchedUnknown
 
-Step = namedtuple("Step", ["step_term", "std", "kappa"], defaults=[None])
+_Step = namedtuple("Step", ["step_term", "std", "kappa", "row_weight", "moments"])
+
+
+def Step(step_term, std=None, kappa=None, row_weight=None, moments=None):
+    """A CollisionStepTerm double; by default its process changes every moment of a pinned
+    species and does not respond to it (a source independent of f)."""
+    if moments is None:
+        n = step_term.numel()
+        moments = MomentParts(
+            step_term.reshape(n, 1).repeat(1, 3),
+            step_term.new_zeros(n, 3, 1, 2),
+            (True, True, True),
+        )
+    return _Step(step_term, std, kappa, row_weight, moments)
 
 
 def iterate(**fields):
     """An _Iterate carrying only the fields the method under test reads, at unit floors."""
     n = len(next(iter(fields.values())))
-    fields = {"units": [1.0] * n, "row_units": [1.0] * n, **fields}
+    none = [None] * n
+    fields = {
+        "units": [1.0] * n,
+        "row_units": [1.0] * n,
+        "ratios": none,
+        "moment_targets": none,
+        **fields,
+    }
     return _Iterate(*(fields.get(name) for name in _Iterate.__dataclass_fields__))
 
 
-class ConstParticle(nn.Module):
-    """g_hat(condition, y) = theta, restating the plain-attribute surface the stepper reads."""
-
-    supports_pins = False
-    track_error = True
-    prefit_number = False
+class ConstParticle(MarchedUnknown):
+    """g_hat(condition, y) = theta."""
 
     def __init__(self, g0: float):
         super().__init__()
         self.theta = nn.Parameter(torch.tensor([float(g0)]))
-        self.eps = torch.finfo(torch.get_default_dtype()).eps
         self._rho = None
         self.logx = 0.0
 
     def forward(self, condition, y, *consts):
         return self.theta[0] + 0.0 * y  # 0*y ties the output to the vmapped input
-
-    def natgrad_constants(self, condition):
-        return ()
-
-    def fit_quantity(self, condition, y):
-        return torch.func.vmap(self)(condition, y)
 
     def get_number_density(self):
         return self.theta.detach().abs()  # read by experiments/telemetry.py
@@ -70,9 +81,20 @@ class BathDouble:
 
     particles = ()
     madnis = SimpleNamespace(enabled=False, training_step=lambda: {})
+    reverse_sampling_outer = False
+    pinned = []
+
+    def set_pinned(self, particles_by_ip):
+        self.pinned = sorted(particles_by_ip.items())
 
     def before_assemble(self, stepper, condition, dlogx, frozen, history, it):
         pass
+
+    def draw_outer(self, ip):
+        return self.particles[ip].sample_outer(1)[0], None
+
+    def allocation_shares(self):
+        return {}
 
 
 class RecordingObserver:
@@ -99,7 +121,7 @@ class ConstBath(BathDouble):
         self.const = const
         self._std = float(std)
 
-    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1):
+    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1, rows=None):
         c = self.const[ip] if isinstance(self.const, (list, tuple, dict)) else self.const
         o = torch.ones_like(y)
         return Step(step_term=float(c) * o, std=self._std * o)
@@ -113,14 +135,14 @@ class LinearBath(BathDouble):
         self.lam = float(lam)
         self._std = float(std)
 
-    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1):
+    def get_collision_step_term(self, y, nsamples, ip=0, accumulate=1, rows=None):
         g = self.particles[ip].theta[0]
         o = torch.ones_like(y)
         st = self.lam * g * o
         return Step(step_term=st, std=self._std * o)
 
 
-PIN_KNOBS = dict(number=True, energy=True, iters=6, tol=1e-8, cfl=1.0, rcond=1e-6)
+PIN_KNOBS = dict(iters=12, cfl=1.0, rcond=1e-6)
 
 
 def make_stepper(particles, bath, scheme=None, solver=None, **over):
@@ -134,4 +156,5 @@ def make_stepper(particles, bath, scheme=None, solver=None, **over):
     kw.update(over)
     kw["picard"] = PicardConfig(**{"max_iters": 50, **kw.pop("picard", {})})
     kw["pins"] = Pins(particles, opt, **{**PIN_KNOBS, **kw.pop("pins", {})})
+    bath.particles = bath.particles or particles
     return ODEStepper(particles, bath, opt, scheme or IntegratorScheme("implicit_euler"), **kw)

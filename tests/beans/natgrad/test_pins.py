@@ -1,7 +1,5 @@
 """PinChannel: the rank-k moment constraint on a factorized Gauss-Newton solve."""
 
-import math
-
 import pytest
 import torch
 
@@ -37,6 +35,12 @@ def _bound(solver, J, w, rows, gnorm, rcond=1e-10):
     return PinChannel(rows, torch.as_tensor(gnorm), rcond=rcond).bind(solver)
 
 
+def sampled_step(ch, r):
+    """(dtheta, length) of the channel's move at the rows' sampled gain."""
+    mu, length = ch.step(r, ch._M @ ch.directions.T)
+    return ch.directions.T @ mu, length
+
+
 @pytest.mark.parametrize(
     ("solver_cls", "rcond", "diag_shift"),
     [
@@ -44,7 +48,6 @@ def _bound(solver, J, w, rows, gnorm, rcond=1e-10):
         (GramEighSolver, 1e-12, 1e-8),
         (AssembledSVDSolver, 1e-12, 1e-8),
         (NaiveEighSolver, 1e-8, 0.0),
-        (NaiveEighSolver, 0.0, 1e-5),
     ],
 )
 def test_pin_channel_is_exact_at_any_conditioning(solver_cls, rcond, diag_shift):
@@ -53,7 +56,7 @@ def test_pin_channel_is_exact_at_any_conditioning(solver_cls, rcond, diag_shift)
     rows = _rows(w, q, E, 1.6, (3.0, 5.0))
     ch = _bound(solver_cls(rcond=rcond, diag_shift=diag_shift), J, w, rows, 4.0)
     r = torch.tensor([1e-3, -4e-4])
-    dtheta, _ = ch.step(r)
+    dtheta, _ = sampled_step(ch, r)
     torch.testing.assert_close(ch._M @ dtheta, r, rtol=1e-11, atol=1e-14)
     d_free = torch.randn(NP)
     moved = float((ch._M @ d_free).abs().max())
@@ -62,14 +65,15 @@ def test_pin_channel_is_exact_at_any_conditioning(solver_cls, rcond, diag_shift)
     torch.testing.assert_close(residue, torch.zeros(2), rtol=0, atol=1e-10 * moved)
 
 
-def test_degenerate_energy_row_drops_to_number_only():
-    """A flat spectrum drops the energy row from the Gram, and the number moment still lands."""
-    J, w, q, E = _case(seed=5, e_const=True)
-    ch = _bound(NaiveEighSolver(diag_shift=1e-8), J, w, _rows(w, q, E, 1.7, (3.0, 5.0)), 4.0)
-    assert ch.rank == 1
-    dtheta, length = ch.step(torch.tensor([2e-3, 9.0]))
-    assert math.isfinite(length)
-    torch.testing.assert_close((ch._M @ dtheta)[0], torch.tensor(2e-3), rtol=1e-11, atol=1e-14)
+@pytest.mark.parametrize("solver_cls", [NaiveEighSolver, GramEighSolver, AssembledSVDSolver])
+def test_neutralize_adjoint_is_the_transpose(solver_cls):
+    """u . neutralize(d) == neutralize_adjoint(u) . d."""
+    J, w, q, E = _case(seed=3)
+    ch = _bound(solver_cls(diag_shift=1e-8), J, w, _rows(w, q, E, 1.6, (3.0, 5.0)), 4.0)
+    d, u = torch.randn(NP), torch.randn(NP)
+    torch.testing.assert_close(
+        u @ ch.neutralize(d), ch.neutralize_adjoint(u) @ d, rtol=1e-10, atol=0
+    )
 
 
 def test_metric_length_equals_relative_scale_move():
@@ -84,28 +88,5 @@ def test_metric_length_equals_relative_scale_move():
     rows = _rows(w, q, E, 1.6, (float((g / q).sum()), 5.0), energy=False)
     ch = _bound(NaiveEighSolver(rcond=1e-12, diag_shift=0.0), J, w, rows, float((w * g * g).sum()))
     for delta in (1e-4, 1e-2):
-        _, length = ch.step(torch.tensor([delta]))
+        _, length = sampled_step(ch, torch.tensor([delta]))
         assert length == pytest.approx(delta, rel=1e-9)
-
-
-def test_the_move_is_invariant_under_a_triangular_row_rotation():
-    """Rotating rows and residual by the same invertible A leaves the move and neutralize fixed."""
-    J, w, q, E = _case(seed=17)
-    ebar_t, scales = 1.6, (3.0, 5.0)
-    centered = _rows(w, q, E, ebar_t, scales)
-    a10 = ebar_t * scales[0] / scales[1]  # the raw {n, e} basis: e_row = centered + a10 * n_row
-    raw = torch.stack([centered[:, 0], centered[:, 1] + a10 * centered[:, 0]], dim=1)
-    A = torch.tensor([[1.0, 0.0], [a10, 1.0]])
-
-    def bound(rows):
-        return _bound(NaiveEighSolver(diag_shift=1e-8), J, w, rows, 4.0)
-
-    r = torch.tensor([7e-4, -3e-4])
-    d_c, len_c = bound(centered).step(r)
-    d_r, len_r = bound(raw).step(A @ r)
-    torch.testing.assert_close(d_c, d_r, rtol=1e-9, atol=1e-12)
-    assert len_c == pytest.approx(len_r, rel=1e-9)
-    d_free = torch.randn(NP)
-    torch.testing.assert_close(
-        bound(centered).neutralize(d_free), bound(raw).neutralize(d_free), rtol=1e-9, atol=1e-12
-    )

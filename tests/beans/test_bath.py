@@ -1,101 +1,56 @@
-"""beans/bath.py: inner-MC reduction, step term, breakdown, kappa and the per-process allocation."""
+"""beans/bath.py: inner-MC error, detailed balance, kappa, response and the channel draws."""
 
 import math
+from functools import partial
 
 import pytest
 import torch
 
-from beans.bath import Bath, _largest_remainder
+from beans.bath import (
+    Bath,
+    CollisionTerm,
+    Reaction,
+)
+from beans.generator import pad_like
 from beans.particle import EquilibriumParticle
 
 from ..conftest import direct_particle
-from .conftest import MADNIS_CFG, MockBath, PosLambdaCollision
+from .conftest import MockBath
 
 
-class _Amp3Collision(PosLambdaCollision):
-    amp = 3.0
-
-
-class _NoisyCollision(PosLambdaCollision):
-    """Same mean as PosLambdaCollision, far wider per-sample spread."""
-
-    spread = 30.0
-
-    def get_amplitude(self, p):
-        s = p[..., 0, 0]
-        return 1.0 + self.spread * (torch.rand_like(s) - 0.5)
-
-
-def _prepared(ns=6, seed=0):
-    torch.manual_seed(seed)  # before the particle: its init draws too
-    p = direct_particle()
-    p.prepare(torch.zeros(ns, p.condition_dim))
-    y1, _ = p.sample(1)
-    return p, y1
-
-
-def _two_proc_bath(particles, noisy=False, madnis=None):
-    second = _NoisyCollision if noisy else _Amp3Collision
-    return MockBath(particles, madnis=madnis, cls=[PosLambdaCollision, second])
-
-
-def _commit(bath, var):
-    bath._pending_var[0] = torch.tensor(var, dtype=torch.float64)
-    bath.commit_allocation()
-
-
-# --------------------------------------------------------------------------- background / reduction
-
-
-def test_set_logx_scales_hubble():
-    """Massless particle: energy density is x-independent, so H is proportional to 1/x via mP."""
-    p = direct_particle(n_dist=5)
-    bath = Bath([p], mP=1e10, mass0=1.0)
-    condition = torch.zeros(1, 0)
-    p.prepare(condition)
-    H1 = bath.get_hubble()
-    p.set_logx(math.log(2.0))
-    p.prepare(condition)
-    torch.testing.assert_close(bath.get_hubble(), H1 / 2)
-
-
-def test_combine_stats_equals_the_pooled_reduction():
-    """Folding chunk summaries with _combine_stats reproduces the one-pass mean and M2 exactly."""
+@pytest.mark.parametrize("strata", [[3, 2], [2, 1]])
+def test_stratified_error_is_the_variance_of_the_mean(strata):
+    """Over replicate draws of independent blocks with their own mean and spread, the reported
+    variance of the mean (_chunk_stats, _reduce_mc_stats) averages to the empirical one; with a
+    block of one draw it is the plain error, which errs high and is never 0."""
     torch.manual_seed(0)
-    delta = torch.randn(7, 64) + 2.0
-    merged = None
-    for chunk in delta.split([10, 30, 1, 23], dim=-1):
-        stats = Bath._chunk_stats(chunk)
-        merged = stats if merged is None else Bath._combine_stats(merged, stats)
-    mean, m2, n = Bath._chunk_stats(delta)
-    assert merged[2] == n
-    torch.testing.assert_close(merged[0], mean, rtol=1e-13, atol=1e-13)
-    torch.testing.assert_close(merged[1], m2, rtol=1e-12, atol=1e-12)
+    reps = 40000
+    mus, sigmas = (0.0, 3.0, 1.0)[: len(strata)], (1.0, 0.2, 2.0)[: len(strata)]
+    raw = torch.cat(
+        [
+            mu + sd * torch.randn(reps, n, dtype=torch.float64)
+            for n, mu, sd in zip(strata, mus, sigmas, strict=True)
+        ],
+        dim=-1,
+    )
+    mean, m2, n = Bath._chunk_stats(raw, strata)
+    reported = m2 / ((n - 1) * n)
+    empirical = mean.var()
+    exact = sum(k * sd**2 for k, sd in zip(strata, sigmas, strict=True)) / n**2
+    assert reported.min() > 0
+    if min(strata) < 2:
+        assert reported.mean() > 1.5 * empirical
+    else:
+        # the empirical variance's own relative sd is sqrt(2 / reps) = 0.7 %
+        assert abs(reported.mean() / exact - 1) < 0.02
+        assert abs(empirical / exact - 1) < 0.04
 
 
-# --------------------------------------------------------------------------- step term / breakdown
-
-
-def test_sign_and_y2_factor():
-    """Lambda=+1, amp>0 gives step_term >= 0, equal to y^2 times the breakdown's net on one draw."""
-    p, y1 = _prepared(ns=8)
-    bath = MockBath([p], cls=PosLambdaCollision)
-
-    torch.manual_seed(1)
-    out = bath.get_collision_step_term(y1, 64)
-    torch.manual_seed(1)
-    bd, _ = bath.get_collision_breakdown(y1, 64)
-
-    assert (out.step_term >= 0).all() and (out.step_term > 0).any()
-    torch.testing.assert_close(out.step_term, y1.reshape(-1) ** 2 * bd.net, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("madnis", [None, MADNIS_CFG], ids=["plain", "flow"])
-def test_detailed_balance_at_equilibrium(madnis):
+def test_detailed_balance_at_equilibrium():
     """Exact equilibrium gives Lambda=0 for any proposal: step term ~ 0 and gain == loss."""
     torch.manual_seed(0)
-    p = EquilibriumParticle(mass=1.0, is_boson=False, temperature=1.0, dofs=1)
-    bath = MockBath([p], madnis=madnis)
+    p = EquilibriumParticle(mass=1.0, statistics="fermi", temperature=1.0, dofs=1)
+    bath = MockBath([p])
     p.prepare(torch.zeros(8, 0))
     y1, _ = p.sample(1)
 
@@ -107,47 +62,6 @@ def test_detailed_balance_at_equilibrium(madnis):
     assert (bd.gain > 0).all()
     torch.testing.assert_close(bd.gain, bd.loss, rtol=1e-3, atol=0)
     assert bd.net.abs().max() < 1e-3 * bd.gain.max()
-
-
-def test_breakdown_per_process_split_sums_to_the_total():
-    """Per-process net/gain/loss sum to the total, and net == gain - loss on every breakdown."""
-    p, y1 = _prepared(seed=3)
-    bath = MockBath([p], cls=[PosLambdaCollision, _Amp3Collision])
-
-    torch.manual_seed(11)
-    total, per = bath.get_collision_breakdown(y1, 64, accumulate=4)
-
-    assert len(per) == 2  # identical index patterns must still yield two distinct keys
-    parts = list(per.values())
-    for bd in (total, *parts):
-        torch.testing.assert_close(bd.net, bd.gain - bd.loss, rtol=1e-12, atol=1e-300)
-    for field in ("net", "gain", "loss"):
-        summed = sum(getattr(b, field) for b in parts)
-        torch.testing.assert_close(summed, getattr(total, field), rtol=1e-12, atol=1e-300)
-    assert parts[1].gain.sum() > parts[0].gain.sum()
-
-
-def test_get_Lambda_is_rotation_invariant():
-    """Lambda depends on |p| and invariants only, so pinning the observed leg to +z is free."""
-    p = direct_particle(mass=1.0)
-    p.prepare(torch.zeros(4, 0))
-    torch.manual_seed(0)
-    y1, _ = p.sample(1)
-    proc = MockBath([p]).process_list[0]
-    torch.manual_seed(3)
-    p_lab, _ = proc.sample_phase_space(16, y1=y1)
-
-    g = torch.Generator().manual_seed(7)
-    rot, _ = torch.linalg.qr(torch.randn(3, 3, generator=g, dtype=p_lab.dtype))
-    rot = rot * torch.linalg.det(rot).sign()  # proper rotation, no parity flip
-    turned = p_lab.clone()
-    turned[..., 1:] = p_lab[..., 1:] @ rot.T
-
-    for before, after in zip(proc.get_Lambda(p_lab), proc.get_Lambda(turned), strict=True):
-        torch.testing.assert_close(before, after, rtol=1e-11, atol=1e-11)
-
-
-# --------------------------------------------------------------------------- kappa
 
 
 def test_kappa_affine_identity_boson():
@@ -184,92 +98,246 @@ def test_kappa_affine_identity_boson():
     torch.testing.assert_close(live1.step_term, pred, rtol=1e-9, atol=1e-12)
 
 
-# --------------------------------------------------------------------------- allocation
+def _two_species(ns=5):
+    """A learned fermion A and a (T, mu) boson B, prepared on ns rows."""
+    torch.manual_seed(0)
+    pA = direct_particle(mass=0.7, statistics="fermi")
+    pB = EquilibriumParticle(
+        mass=0.3,
+        statistics="bose",
+        temperature=1.0,
+        learn_temperature=True,
+        learn_chemical_potential=True,
+    )
+    with torch.no_grad():
+        pB.net.generator_params[:] = torch.tensor([0.1, -0.2])
+    condition = torch.zeros(ns, 0)
+    for p in (pA, pB):
+        p.prepare(condition)
+    return pA, pB, torch.linspace(0.3, 3.0, ns)
 
 
-def test_largest_remainder_spends_the_budget_exactly():
-    """Whatever the shares, the integer counts sum to the total budget."""
-    for procs in range(2, 8):
-        spreads = (
-            [1.0] * procs,
-            [1.0] + [1e-9] * (procs - 1),
-            [float(i + 1) for i in range(procs)],
-        )
-        for raw in spreads:
-            shares = [x / sum(raw) for x in raw]
-            for total in (3, 10, 250, 999, 4000):
-                counts = _largest_remainder(shares, total)
-                assert sum(counts) == total and min(counts) >= 0
+def test_response_is_the_rates_derivative_along_the_pin_modes():
+    """A + B -> B + B: the response integrand of each species' pin mode m is d(gain - loss)/d eps
+    at f -> f e^(eps m) on every leg of that species (autograd jvp of statistical_factors)."""
+    pA, pB, y1 = _two_species()
+    bath = MockBath([pA, pB], idxs_in=(0, 1), idxs_out=(1, 1))
+    proc = bath.process_list[0]
+    torch.manual_seed(3)
+    p_ev = proc.sample_inner(16, y1[:, None]).p
+    ys, fs, blocked = proc.occupations(p_ev)
+    _, gain, loss, _ = proc.statistical_factors(fs, blocked)
+    resp = proc._response(ys, fs, blocked, gain, loss, [(0, pA), (1, pB)])
+    for k, part in enumerate((pA, pB)):
+        for m in range(2):
+
+            def net(eps, part=part, m=m, k=k):
+                def f(y):
+                    f0 = part.get_f(y)
+                    return f0 * (eps * part.pin_modes(y, f0)[..., m]).exp()
+
+                _, f_legs, blocked_legs = proc.occupations(p_ev, occupancies={k: f})
+                _, g, l_, _ = proc.statistical_factors(f_legs, blocked_legs)
+                return g - l_
+
+            zero = torch.zeros((), dtype=torch.float64)
+            _, ref = torch.func.jvp(net, (zero,), (torch.ones_like(zero),))
+            torch.testing.assert_close(resp[2 * k + m], ref, rtol=1e-10, atol=1e-14)
 
 
-def test_allocation_counts_before_any_commit():
-    """One process takes all; two split evenly, exactly once 2 each fit, else rounded up to 2."""
-    p, _ = _prepared()
-    assert MockBath([p])._allocation_counts(0, 250) == [250]
-
-    two = _two_proc_bath([p])
-    assert two._allocation_counts(0, 1000) == [500, 500]
-    for n in (1, 3, 4):
-        assert two._allocation_counts(0, n) == [2, 2]
-    for n in range(4, 40):
-        counts = two._allocation_counts(0, n)
-        assert sum(counts) == n and min(counts) >= 2
+class _Unit(Reaction):
+    def get_amplitude(self, p):
+        return 1.0
 
 
-def test_allocation_follows_the_last_committed_sigma():
-    """N_i scales with sigma_i, not the variance, and reads the last commit outright."""
-    p, _ = _prepared()
-    bath = _two_proc_bath([p])
-
-    _commit(bath, [1.0, 100.0])
-    assert bath._allocation_counts(0, 1000) == [91, 909]
-    assert bath._allocation_counts(0, 1000, uniform=True) == [500, 500]
-
-    _commit(bath, [100.0, 1.0])
-    assert bath._allocation_counts(0, 1000) == [909, 91]
+def _view(idxs_in, idxs_out, parts, anchor=0):
+    return CollisionTerm(_Unit(idxs_in, idxs_out, parts), parts, anchor)
 
 
-def test_allocation_frozen_until_commit():
-    """Every Picard iterate and retry draws the same counts; only a commit folds new sigma in."""
-    p, y1 = _prepared()
-    bath = _two_proc_bath([p], noisy=True)
+def _decay(masses=(1.0, 0.2, 0.3), y=(1e-6, 0.5, 3.0), statistics=("fermi", "fermi", "bose")):
+    parts = torch.nn.ModuleList(
+        EquilibriumParticle(mass=m, statistics=s, temperature=1.0, mass0=1.0)
+        for m, s in zip(masses, statistics, strict=True)
+    )
+    for p in parts:
+        p.set_logx(0.0)
+        p.prepare(torch.zeros(len(y), 0))
+    return _view((0,), (1, 2), parts), torch.tensor(y).unsqueeze(-1)
 
+
+def test_decay_kinematics_conserve_momentum_on_shell():
+    term, y1 = _decay()
+    draw = term.sample_inner(512, y1)
+    p, det = draw.p, draw.det
+    assert p.shape == (3, 512, 3, 4)
+    torch.testing.assert_close(p[..., 0, :], p[..., 1, :] + p[..., 2, :], rtol=0, atol=1e-12)
+    m2 = p[..., 0].square() - p[..., 1:].square().sum(-1)
+    torch.testing.assert_close(
+        m2, torch.tensor([1.0, 0.04, 0.09]).expand_as(m2), rtol=0, atol=1e-12
+    )
+    assert p[..., 0, 3].sub(y1).abs().max() < 1e-14  # the decaying leg along +z
+    # int dPhi2 = k/(4 pi m1), k = lambda^(1/2)(1, 0.04, 0.09)/2
+    k = math.sqrt((1 - 0.5**2) * (1 - 0.1**2)) / 2
+    torch.testing.assert_close(det, torch.full_like(det, k / (4 * math.pi)), rtol=1e-13, atol=0)
+
+
+def test_decay_detailed_balance_per_event():
+    """Energy conservation makes Lambda vanish event by event at a common T, mu = 0."""
+    term, y1 = _decay()
+    out = term.collision_contribution(256, y1)
+    assert out["net"].abs().max() < 1e-14 * out["loss"].abs().max()
+
+
+def test_boltzmann_legs_carry_no_final_state_factor():
+    """Maxwell-Boltzmann legs: Lambda_loss = f1 and Lambda_gain = f2 f3 with f = e^-E/T, no 1 +- f;
+    kappa = 1."""
+    term, y1 = _decay(statistics=("boltzmann",) * 3)
+    p = term.sample_inner(64, y1).p
+    net, gain, loss, kappa = term.statistical_factors(*term.occupations(p)[1:])
+    f = torch.exp(-p[..., 0])  # T = 1, mu = 0, per leg
+    torch.testing.assert_close(loss, f[..., 0], rtol=1e-14, atol=0)
+    torch.testing.assert_close(gain, f[..., 1] * f[..., 2], rtol=1e-14, atol=0)
+    torch.testing.assert_close(kappa, torch.ones_like(kappa), rtol=0, atol=0)
+
+
+def _inverse_decay(masses=(0.2, 0.3, 1.0), y=(1e-6, 0.5, 3.0)):
+    parts = torch.nn.ModuleList(
+        EquilibriumParticle(mass=m, statistics="bose", temperature=1.0, mass0=1.0) for m in masses
+    )
+    for p in parts:
+        p.set_logx(0.0)
+        p.prepare(torch.zeros(len(y), 0))
+    return _view((0, 1), (2,), parts), torch.tensor(y).unsqueeze(-1)
+
+
+def test_inverse_decay_gain_is_the_e2_integral():
+    """<det f3 (1+f1)(1+f2)> = int_{E-}^{E+} dE2/(8 pi p1) f3 (1+f1)(1+f2), E+- the partner energies
+    of a decay m3 -> m1 m2 that leaves leg 1 at p1: (a E1 +- p1 lambda^(1/2)/2)/m1^2."""
     torch.manual_seed(1)
-    bath.get_collision_step_term(y1, 400)
-    first = bath._allocation_counts(0, 400)
-    bath.get_collision_step_term(y1, 400)
-    assert bath._allocation_counts(0, 400) == first == [200, 200]
-    assert 0 in bath._pending_var
-
-    bath.commit_allocation()
-    assert not bath._pending_var
-    after = bath._allocation_counts(0, 400)
-    assert after != first and sum(after) == 400
-    assert after[1] > after[0]
-
-
-def test_diagnostic_draw_stays_off_the_solve_path():
-    """A breakdown feeds neither the allocator nor the flow trainers; a step term feeds both."""
-    p, y1 = _prepared()
-    bath = _two_proc_bath([p], noisy=True, madnis=MADNIS_CFG)
-
-    bath.get_collision_breakdown(y1, 400)
-    assert not bath._pending_var
-    assert all(proc.madnis.stash is None for proc in bath.process_list)
-
-    bath.get_collision_step_term(y1, 400)
-    assert 0 in bath._pending_var
-    assert all(proc.madnis.stash is not None for proc in bath.process_list)
+    masses, y = (0.2, 0.3, 1.0), (0.02, 0.5, 3.0)
+    term, y1 = _inverse_decay(masses, y)
+    gain = term.collision_contribution(40000, y1)["gain"].mean(dim=-1)
+    m1, m2, m3 = masses
+    a = (m3**2 - m1**2 - m2**2) / 2
+    lam_half = math.sqrt(a**2 - m1**2 * m2**2)
+    for k, p1 in enumerate(y):
+        E1 = math.hypot(p1, m1)
+        lo, hi = ((a * E1 + s * p1 * lam_half) / m1**2 for s in (-1, 1))
+        e2 = torch.linspace(lo, hi, 200001, dtype=torch.float64)
+        bose = lambda e: 1 / torch.expm1(e)  # noqa: E731
+        integrand = bose(E1 + e2) * (1 + bose(torch.tensor(E1))) * (1 + bose(e2))
+        want = float(torch.trapezoid(integrand, e2)) / (8 * math.pi * p1)
+        assert float(gain[k]) == pytest.approx(want, rel=2.5e-2)
 
 
-def test_a_priced_out_process_still_reports_a_finite_std():
-    """The min-2 clamp keeps a priced-out process's correction=1 variance finite end to end."""
-    p, y1 = _prepared()
-    bath = _two_proc_bath([p], noisy=True)
-    _commit(bath, [1e-30, 1.0])
+class _BreitWigner(Reaction):
+    """chi chi -> f f through |M|^2 = 1 / ((s - M^2)^2 + M^2 G^2), at logx 0."""
 
-    assert bath._allocation_counts(0, 400) == [2, 400]
-    torch.manual_seed(5)
-    out = bath.get_collision_step_term(y1, 400)
-    assert torch.isfinite(out.std).all() and (out.std > 0).all()
-    assert torch.isfinite(bath._pending_var[0]).all()
+    def __init__(self, particles, pole):
+        super().__init__((0, 0), (1, 1), particles)
+        self.pole = pole
+
+    def get_amplitude(self, p):
+        P = p[..., 0, :] + p[..., 1, :]
+        s = P[..., 0].square() - P[..., 1:].square().sum(-1)
+        m, w = self.pole
+        return 1 / ((s - m * m).square() + (m * w) ** 2)
+
+
+def _s_channel_term(pole, mapped, y=(0.02, 0.5, 2.0)):
+    parts = torch.nn.ModuleList(
+        EquilibriumParticle(mass=m, statistics="fermi", temperature=1.0, mass0=1.0)
+        for m in (1.0, 0.3)
+    )
+    for p in parts:
+        p.set_logx(0.0)
+        p.prepare(torch.zeros(len(y), 0))
+    reaction = _BreitWigner(parts, pole)
+    if mapped:
+        m, w = pole
+        reaction.set_s_channel(lambda: m * m, w / m)
+    return CollisionTerm(reaction, parts), torch.tensor(y).unsqueeze(-1)
+
+
+def test_s_channel_map_is_the_uniform_draws_integral():
+    """The mapped draw's mean loss per row equals the uniform draw's within 4 combined standard
+    errors (width 0.05, so the uniform draw converges too)."""
+    torch.manual_seed(1)
+    est = []
+    for mapped, n in ((True, 5000), (False, 100000)):
+        term, y1 = _s_channel_term((2.2, 0.05), mapped)
+        loss = term.collision_contribution(n, y1)["loss"]
+        est.append((loss.mean(-1), loss.std(-1) / math.sqrt(n)))
+    (a, da), (b, db) = est
+    assert ((a - b).abs() < 4 * (da.square() + db.square()).sqrt()).all(), (a / b, da / a, db / b)
+
+
+def _like_term(n_in, n_out, mass=0.5, seed=0):
+    torch.manual_seed(seed)
+    p = direct_particle(mass=mass, n_dist=5)
+    p.prepare(torch.zeros(3, p.condition_dim))
+    term = _view((0,) * n_in, (0,) * n_out, [p])
+    return term, torch.tensor([0.3, 2.0, 8.0]).unsqueeze(-1)
+
+
+def channel_log_density(term, channel, p, y1):
+    """The forward (channel 0) or backward (1) channel's flow-free log density per dmu at p."""
+    return term.channels[channel].log_density(p, y1, term._leg_values(p)[1])[0]
+
+
+def _channels(term):
+    """(draw, log density) of the forward and the backward channel."""
+
+    def draw(c):
+        return lambda n, y1: (lambda d: (d.p, d.det))(term.channels[c].draw(n, y1))
+
+    return [(draw(c), partial(channel_log_density, term, c)) for c in (0, 1)]
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: _like_term(2, 3),
+        lambda: _like_term(3, 2),
+        _inverse_decay,
+        _decay,
+        lambda: _s_channel_term((2.2, 0.05), mapped=True),
+    ],
+    ids=["2to3", "3to2", "inverse_decay", "decay", "s_channel"],
+)
+def test_channel_draws_conserve_momentum_and_match_their_density(make):
+    """Each channel's draws are on shell and conserve momentum, its log density at them is -log
+    det, and the other channel reaches them too."""
+    term, y1 = make()
+    n_in, legs = len(term.idxs_in), term.idxs_in + term.idxs_out
+    masses = torch.stack([pad_like(term.particles[i].mass, y1) for i in legs], -1)
+    channels = _channels(term)
+    for draw, log_density in channels:
+        torch.manual_seed(2)
+        p, det = draw(400, y1)
+        ok = det > 0
+        assert ok.float().mean() > 0.05
+        cons = p[..., :n_in, :].sum(-2) - p[..., n_in:, :].sum(-2)
+        assert cons[ok].abs().max() < 1e-11
+        m2 = p[..., 0].square() - p[..., 1:].square().sum(-1)
+        off_shell = (m2 - masses.square().expand_as(m2))[ok.unsqueeze(-1).expand_as(m2)]
+        assert off_shell.abs().max() < 1e-10
+        torch.testing.assert_close(log_density(p, y1)[ok], -det.log()[ok], rtol=0, atol=1e-8)
+        other = [d for _, d in channels if d is not log_density][0]
+        assert torch.isfinite(other(p, y1)[ok]).all()
+
+
+def test_two_channel_agrees_with_the_forward_channel():
+    """Off equilibrium: gain and loss of the two-channel draw match the forward channel's."""
+    term, y1 = _like_term(2, 3, seed=3)
+    torch.manual_seed(4)
+    ref = term.collision_contribution(40000, y1)
+    term.backward_channel = True
+    new = term.collision_contribution(40000, y1)
+    sizes = term.strata(40000)
+    for key in ("gain", "loss"):
+        a, b = ref[key], new[key]
+        se_a = a.std(-1) / math.sqrt(a.shape[-1])
+        se_b = (sum(v.var(-1) * v.shape[-1] for v in b.split(sizes, -1)) / 40000**2).sqrt()
+        pull = (a.mean(-1) - b.mean(-1)) / se_a.hypot(se_b)
+        assert pull.abs().max() < 4, (key, pull)

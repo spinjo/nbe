@@ -1,31 +1,19 @@
-# alp_photon conditioned on g_agamma: one march per T_in gives a Fig. 6 right curve.
+# alp_lepton_cond's method on the Primakoff channel of alp_photon, conditioned on g_agamma: one
+# march per T_in gives a Fig. 6 right curve.
 defaults:
- - alp_photon
- - override /training: natgrad_gram
+ - alp_lepton_cond
  - _self_
 
 exp_name: alp_photon_cond
 
 model:
  alp_coupling:
+  channel: primakoff
   g_gev: 1.7783e-8         # centre 10^-7.75
   log_width: 1.925         # eval rows 10^-9.5 .. 10^-6: the plateau into the e+- annihilation rise
 
-particle0:
- net:                      # conditional head
-  hidden_channels: 32
-  hidden_layers: 2
-
-training:
- natgrad:
-  chunk_size: 250
-
-picard:
- min_iters: 30             # fewer under-applies the strong-coupling rows
- max_iters: 60             # above min_iters: min = max rejects every step
-
-pretrain:
- gate_strict: false        # the seed's own MC deficit exceeds the gate tol
+evolution:
+ logx_min: null            # from model.alp_coupling.t_in_gev
 
 evaluation:
  num_coupling: 21          # 10^-9.5 .. 10^-6 by 0.175 decade

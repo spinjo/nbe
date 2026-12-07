@@ -3,11 +3,18 @@ from __future__ import annotations
 import torch
 
 
+class NonFiniteSolveError(ArithmeticError):
+    """A Gram or Fisher matrix with a nan/inf entry: no jitter repairs it, the step must retry."""
+
+
 def robust_eigh(M):
     """torch.linalg.eigh for symmetric PSD M, retried once under a relative diagonal jitter."""
     try:
         return torch.linalg.eigh(M)
     except RuntimeError:
+        # checked only on failure, so a healthy solve pays no device sync
+        if not bool(torch.isfinite(M).all()):
+            raise NonFiniteSolveError("non-finite matrix in eigh") from None
         scale = max(float(M.diagonal().abs().mean()), torch.finfo(M.dtype).tiny)
         eye = torch.eye(M.shape[-1], dtype=M.dtype, device=M.device)
         return torch.linalg.eigh(M + (1e-9 * scale) * eye)
@@ -40,7 +47,8 @@ def spectrum_diagnostics(values):
 
 
 class _Solver:
-    """rhs (R^Ns) -> dtheta (R^Np) through the regularized pseudo-inverse of J."""
+    """rhs (R^Ns) -> dtheta (R^Np) through the regularized pseudo-inverse of J; apply_pinv_adjoint
+    is its transpose, dtheta-space -> rhs-space."""
 
     def __init__(self, rcond=1e-12, diag_shift=0.0):
         self.rcond = rcond
@@ -85,6 +93,9 @@ class AssembledSVDSolver(_Solver):
     def apply_pinv(self, rhs):
         return self._V @ _scale_rows(self._S * self._inv, self._U.transpose(-2, -1) @ rhs)
 
+    def apply_pinv_adjoint(self, vec):
+        return self._U @ _scale_rows(self._S * self._inv, self._V.transpose(-2, -1) @ vec)
+
 
 class _EighSolver(_Solver):
     """Shared tail of the normal-equation solvers: eigh of whichever side of J^T J / J J^T is small.
@@ -113,6 +124,9 @@ class GramEighSolver(_EighSolver):
     def apply_pinv(self, rhs):
         return self._J.T @ self._eig_pinv(rhs)
 
+    def apply_pinv_adjoint(self, vec):
+        return self._eig_pinv(self._J @ vec)
+
 
 class NaiveEighSolver(_EighSolver):
     """eigh of S = J^T J (Np x Np), Sorella 1998: the direct-param regime, production default."""
@@ -123,3 +137,6 @@ class NaiveEighSolver(_EighSolver):
 
     def apply_pinv(self, rhs):
         return self._eig_pinv(self._J.T @ rhs)
+
+    def apply_pinv_adjoint(self, vec):
+        return self._J @ self._eig_pinv(vec)

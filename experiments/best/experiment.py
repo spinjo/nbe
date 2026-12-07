@@ -27,8 +27,7 @@ from experiments.eval_utils import (
     validation_grid,
     xdependence_point,
 )
-from experiments.logger import LOGGER
-from experiments.march_experiment import MarchingExperiment
+from experiments.march_experiment import MarchingExperiment, log_walk
 from experiments.pretrain import enforce_pretrain_gate
 
 # the quadrature's partner domain: wider than COLLISION_P_*, but at fixed n wider is coarser
@@ -60,9 +59,7 @@ def warm_start_eta(particle, condition0):
     t = t.clamp(min=TARGET_REL_FLOOR * t.max())
     g = particle.live_g(y)
     num, den = float(torch.trapezoid(g, y)), float(torch.trapezoid(g * g / t, y))
-    net = particle.net
-    head = net.generator_params if hasattr(net, "generator_params") else net.output_layer.bias
-    head.copy_(particle.generator.mixture.shift_log_norm(head, math.log(num / den)))
+    particle.shift_corr(math.log(num / den))
 
 
 class BestThermalizationExperiment(MarchingExperiment):
@@ -89,8 +86,8 @@ class BestThermalizationExperiment(MarchingExperiment):
         self._init_march()
         self.eval_couplings = self._couplings(self.eval_conditions)
         self.gate_couplings = self._couplings(self.gate_conditions)
-        # more than one process on the observed particle means a number-changing bath (2<->3)
-        self.number_changing = len(self.bath.process_list_by_particle[0]) > 1
+        # phi number moves unless every process has as many legs in as out
+        self.number_changing = any(n_in != n_out for n_in, n_out in self.bath.leg_counts)
 
         # one (K,) row per committed step, for coupling.pdf
         self.march_n_lam, self.march_e_lam, self.march_T_lam = [], [], []
@@ -188,8 +185,8 @@ class BestThermalizationExperiment(MarchingExperiment):
             val_fail = val_tol is not None and val_now >= float(val_tol)
             self.pretrain_rel_l2 = rel
             desc = (
-                f"Pretrain gate at t=0: relative L2(y^2 f, y^2 f0)={rel:.2%} "
-                f"(tol={float(self.cfg.pretrain.gate_tol):.2%}) val_loss={val_now:.3e}"
+                f"Pretrain gate at t=0: relative L2(y^2 f, y^2 f0) {rel:.2%}, val_loss "
+                f"{val_now:.3e}, tol {float(self.cfg.pretrain.gate_tol):.2%}"
             )
             return (math.inf if val_fail else rel), desc
 
@@ -218,7 +215,6 @@ class BestThermalizationExperiment(MarchingExperiment):
             self.march_T_lam.append(T_lam)
 
     def _evaluate(self):
-        LOGGER.info(f"Evaluating {len(self.trajectory.logxs)} recorded states")
         self.eval_x, self.xdependence = self._eval_xdependence()
         t_collision = time.time()
         self.collision_data, drawn_nsamples = self._eval_collision()
@@ -247,9 +243,10 @@ class BestThermalizationExperiment(MarchingExperiment):
         nsamples = int(self.cfg.evaluation.nsamples)
         y_grid = self._snapshot_grid()
         eval_t, feats = [], {}
-        LOGGER.info("Evaluation walk (t, T_fit, mu_fit, N/N0, E/E0, |C|):")
+        t0 = time.time()
+        ts = self._eval_logxs()
         # at condition0 only; the coupling axis comes off the march, not this walk
-        for t in self._eval_logxs():
+        for t in ts:
             self.trajectory.restore_nearest(t)
             eval_t.append(t)
             # (T, mu) come off the Phi slope, not particle.temperature (only best's momentum unit)
@@ -269,12 +266,7 @@ class BestThermalizationExperiment(MarchingExperiment):
                 per,
                 labels=process_labels(self.bath, PROC_LABELS),
             )
-            LOGGER.info(
-                f"  t={t:.3e}  T_fit={point['temperature']:.4f}  "
-                f"mu_fit={point['chem_potential']:+.4f}  "
-                f"N/N0={point['n_over_n_start']:.4f}  "
-                f"E/E0={point['e_over_e_start']:.4f}  |C|={bd.net.abs().mean().item():.2e}"
-            )
+        log_walk(len(ts), time.time() - t0)
         self.trajectory.restore_nearest(self.logx0)  # leave it at the boundary
         return eval_t, [feats]
 
@@ -305,11 +297,11 @@ class BestThermalizationExperiment(MarchingExperiment):
             }
             drawn_nsamples[requested] = per_chunk * accumulate
 
-        if self.number_changing:  # analytic.py covers 2->2 only
+        if self.bath.leg_counts != [(2, 2)]:  # analytic.py covers 2->2 only
             return out, drawn_nsamples
 
         # the reference every MC curve is judged against, so on the closed-form f0, not the fit
-        multiplicity = self.bath.process_list_by_particle[0][0].multiplicity
+        multiplicity = self.bath.process_list_by_particle[0][0].count
         mass_phys = float(particle.get_mass().mean())
 
         def analytic_on(grid):

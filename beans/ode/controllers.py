@@ -9,6 +9,9 @@ class FixedStep:
     def next_dlogx(self, last_result):
         return self.dlogx
 
+    def restart(self):
+        return self.dlogx
+
 
 @dataclass(eq=False)
 class PIController:
@@ -18,20 +21,19 @@ class PIController:
     dlogx_floor: float
     dlogx_max: float
     err_floor: float = 0.0
-    p: int = 1  # order of the embedded error estimate (err ~ h^(p+1)), not the scheme's own order
+    p: int = 1  # order of the error estimate (err ~ h^(p+1)): error_order, not the scheme's order
     beta: float = 0.9
     kI: float = 0.7
     kP: float = 0.4
     rho_min: float = 0.5
-    rho_grow: float = 1.5
+    rho_grow: float = 1.5  # the scheme's cap on h_{n+1}/h_n
 
     def __post_init__(self):
         self.dlogx = min(max(self.dlogx, self.dlogx_floor), self.dlogx_max)
         self._err_prev = None
 
     def next_dlogx(self, last_result):
-        # the accept gate refused to judge this exit on err, so neither may the control law
-        if last_result is None or not last_result["err_trusted"]:
+        if last_result is None:
             return self.dlogx
         converged = last_result["converged"]
         err = last_result["err"]
@@ -47,6 +49,12 @@ class PIController:
             rho = min(rho, 1.0)  # a rejected step never earns a larger dt
         self._err_prev = err
         return self._commit_dlogx(self.dlogx * rho)
+
+    def restart(self):
+        """The first step without scheme history (a resumed march): the self-start is first
+        order, so it begins at the floor, and no old err steers the growth."""
+        self._err_prev = None
+        return self._commit_dlogx(self.dlogx_floor)
 
     def on_reject(self, *, shrink):
         return self._commit_dlogx(self.dlogx * shrink)

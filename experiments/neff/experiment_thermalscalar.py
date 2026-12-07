@@ -9,7 +9,7 @@ import torch
 from omegaconf import open_dict
 
 from beans.condition import ConditionPrior, LinearAxis, LogAxis
-from beans.particle import boson_moments
+from beans.particle import kseries_moments
 from experiments.neff.analytic import neff_from_densities
 from experiments.neff.experiment import NeffATAOExperiment, neutrino_fd
 from experiments.neff.particle import EMParticle
@@ -20,8 +20,8 @@ PHI_DOFS, AP_DOFS = 2, 3
 class ThermalScalarEMParticle(EMParticle):
     """EMParticle plus massive mu=0 bosons {dofs, mass, r_scaled}, sharing T_EM."""
 
-    def __init__(self, *args, extra_species, extra_n_dist: int = 100, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, extra_species, extra_n_dist: int = 100, **kwargs):
+        super().__init__(**kwargs)
         # "mass" scales every species mass; "r" retunes the r_scaled ones from the mid r to r(c)
         self._r_mid = self.condition_prior.axes["r"].mid if "r" in self.condition_prior else None
         me = float(self._mass)  # a species' comoving mass is the electron's times m_i/m_e
@@ -50,7 +50,7 @@ class ThermalScalarEMParticle(EMParticle):
         rho_tot = P_tot = torch.zeros_like(T)
         for dofs, ratio, r_scaled in self._extra_species:
             m_i = mass * ratio * scale * (r_factor if r_scaled else 1.0)
-            _, _, rho_i, P_i = boson_moments(T, torch.zeros_like(T), m_i, dofs, self._extra_k)
+            _, _, rho_i, P_i = kseries_moments(T, torch.zeros_like(T), m_i, dofs, self._extra_k)
             rho_tot, P_tot = rho_tot + rho_i, P_tot + P_i
         return rho_tot, P_tot
 
@@ -59,9 +59,10 @@ class ThermalScalarEMParticle(EMParticle):
         dev = self._extra_k.device
         return lambda T, mass: self.extra_rho_P(T.to(dev), mass.to(dev))
 
-    def _rho_em(self, T, mass, control):
-        scale, r_factor = self.extra_mass_factors(control)
-        return super()._rho_em(T, mass, control) + self.extra_rho_P(T, mass, scale, r_factor)[0]
+    def _eos(self, T, mass, control):
+        rho, trace = super()._eos(T, mass, control)
+        rho_x, P_x = self.extra_rho_P(T, mass, *self.extra_mass_factors(control))
+        return rho + rho_x, trace + rho_x - 3 * P_x
 
     def prepare(self, condition: torch.Tensor):
         super().prepare(condition)

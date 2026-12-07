@@ -21,8 +21,6 @@ evolution:
 
 picard:
  max_iters: 25
- plateau_patience: 5
- eta_plateau: 0.03
 
 evaluation:
  nsamples: 250

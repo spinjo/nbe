@@ -12,28 +12,25 @@ exp_name: neff
 
 model:
  neutrino:                  # nu_e
-  is_boson: false
+  statistics: fermi
   mass: 0.0
   mass0: ${model.me}
   dofs: 2
   temperature: 1.0
  neutrino_x:                # nu_mu + nu_tau
-  is_boson: false
+  statistics: fermi
   mass: 0.0
   mass0: ${model.me}
   dofs: 4
   temperature: 1.0
- electron:
-  is_boson: false
+ electron:                  # e+-, Fermi with 4 dofs by construction (EMParticle)
   mass: ${model.me}
   mass0: ${model.me}
-  dofs: 4
   temperature: 1.0
- photon:
-  is_boson: true
+ photon:                    # Bose by construction (PhotonParticle)
   mass: 0.0
   mass0: ${model.me}
-  dofs: 2
+  dofs: 2                   # > 2: extra massless Bose dofs
   temperature: 1.0
  background:
   coupling: true            # neutrino energy transfer in the T_EM solve
@@ -50,9 +47,6 @@ electron_particle:
  num_quad: 64
  n_dist: 1000
  solver_diag_shift: 1e-12
-
-training:
- pin_tol: 1.0e-10
 
 bath:
  _target_: experiments.neff.bath.NeffNoMixing
@@ -77,6 +71,8 @@ evolution:
 
 collision:
  nsamples: 5000
+ reverse_sampling_outer: false  # off: the setting neff's results were validated at
+ reverse_sampling_inner: false
 
 em_closure:
  enabled: true

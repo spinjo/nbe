@@ -1,0 +1,6 @@
+defaults:
+ - equilibrium
+ - _self_
+
+learn_chemical_potential: true   # kinetic equilibrium with the bath: mu is the whole fit
+condition_dim: 0

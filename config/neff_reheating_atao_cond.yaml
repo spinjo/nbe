@@ -1,0 +1,10 @@
+# neff_reheating's conditional march over log T_RH with flavour mixing (reheating/atao).
+defaults:
+ - neff_reheating
+ - reheating: atao
+ - _self_
+
+exp_name: neff_reheating_atao_cond
+
+evaluation:
+ march_npz_name: neff_reheating_atao_cond

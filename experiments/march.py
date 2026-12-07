@@ -21,19 +21,36 @@ def _retry_action(last, *, can_shrink, shrink_used, resample_used, max_retries):
     return action if shrink_used + resample_used < max_retries else None
 
 
-def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, telemetry):
-    """Yield (logx_new, dlogx, result) per committed or held slot. A held slot does not advance logx
-    and is retried in place; the march stops after ev.max_holds consecutive holds."""
+def run_march(
+    stepper,
+    controller,
+    trajectory,
+    ev,
+    *,
+    logx0,
+    logx_max,
+    telemetry,
+    restart=False,
+):
+    """Yield (logx_new, dlogx, result) per committed or held slot; a held slot is retried in place,
+    up to ev.max_holds in a row. restart: logx0 carries no scheme history, so the first step
+    self-starts at controller.restart()."""
     retry_pi = ev.step_control == "pi"
     old_solutions, dlogx_prevs = [None] * MAX_PREV_SOLUTIONS, [None] * MAX_PREV_SOLUTIONS
     logx, last = logx0, None
+    dlogx_restart = controller.restart() if restart else None
     consecutive_holds = 0
     # relative: an absolute epsilon is below the float64 spacing at best's largest t_max
     end_eps = 1e-9 * max(abs(logx_max), abs(logx0), 1.0)
     while logx < logx_max - end_eps:
         slot_t0 = time.monotonic()
-        dlogx = min(controller.next_dlogx(last), logx_max - logx)
+        dlogx = min(
+            controller.next_dlogx(last) if dlogx_restart is None else dlogx_restart,
+            logx_max - logx,
+        )
+        dlogx_restart = None
         shrink_used = resample_used = 0
+        rejected = []  # the reasons of this slot's rejected attempts
         while True:
             logx_new = min(logx + dlogx, logx_max)
             try:
@@ -65,11 +82,7 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, telemetry
                 shrink_used += 1
             else:
                 resample_used += 1
-            LOGGER.info(
-                f"  RETRY {shrink_used + resample_used}/{ev.max_retries} {action} "
-                f"[{last['flag']}/{last['reason']}]"
-                + (f" dt->{dlogx:.3g}" if action == "shrink" else "")
-            )
+            rejected.append(last["reason"])
         dt = logx_new - logx
         # a usable iterate commits even when it missed the err tol
         held = not last["usable"] or last["reason"] == "cfl"
@@ -89,6 +102,7 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, telemetry
         telemetry.rec("dt", dt)
         telemetry.rec("n_retry_shrink", shrink_used)
         telemetry.rec("n_retry_resample", resample_used)
+        telemetry.rec("rejected", ",".join(rejected) or None)
         telemetry.rec("held", held)
         telemetry.rec("wall_dt", time.monotonic() - slot_t0)
         yield logx_new, dt, last

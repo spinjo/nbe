@@ -1,0 +1,12 @@
+# One direct T_RH row of neff_reheating_direct with flavour mixing (reheating/atao). Pass
+# model.reheating.t_rh_mev.
+defaults:
+ - neff_reheating_direct
+ - reheating: atao
+ - _self_
+
+exp_name: neff_reheating_atao
+
+evaluation:
+ nsamples: 8000             # neff_atao's: the breakdown eval of three eigenstates (after the npz)
+ march_npz_name: neff_reheating_atao

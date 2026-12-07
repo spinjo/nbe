@@ -20,10 +20,10 @@ def _theta(particle):
     return {n: p for n, p in particle.named_parameters() if p.requires_grad}
 
 
-def _equilibrium(mass, is_boson):
+def _equilibrium(mass, statistics):
     p = EquilibriumParticle(
         mass=mass,
-        is_boson=is_boson,
+        statistics=statistics,
         temperature=1.0,
         learn_temperature=True,
         learn_chemical_potential=True,
@@ -36,8 +36,8 @@ def _equilibrium(mass, is_boson):
 PARTICLES = {
     "direct": lambda mass: direct_particle(n_dist=4, mass=mass),
     "mlp": lambda mass: mlp_particle(n_dist=4, mass=mass),
-    "equilibrium_boson": lambda mass: _equilibrium(mass, True),
-    "equilibrium_fermion": lambda mass: _equilibrium(mass, False),
+    "equilibrium_boson": lambda mass: _equilibrium(mass, "bose"),
+    "equilibrium_fermion": lambda mass: _equilibrium(mass, "fermi"),
 }
 
 

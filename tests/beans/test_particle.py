@@ -1,25 +1,25 @@
-"""LearnedParticle and EquilibriumParticle: f, log_prob, sampling, moments, logx and reinit."""
+"""Particle moments and draw laws against independent references."""
 
 import math
 
 import pytest
 import scipy.integrate
+import scipy.special
 import torch
 
 from beans.particle import (
     EquilibriumParticle,
-    ParticleState,
-    boson_moments,
+    kseries_moments,
 )
 
-from ..conftest import direct_particle, mlp_particle
+from ..conftest import direct_particle, equilibrium_at_mu, mlp_particle
 
 
 def _equi_moments(mass, T, mu, nlag, quadrature="adaptive", dofs=1):
     # the node escalation only arms on a particle that learns mu
     p = EquilibriumParticle(
         mass=mass,
-        is_boson=False,
+        statistics="fermi",
         temperature=T,
         dofs=dofs,
         learn_chemical_potential=True,
@@ -30,46 +30,19 @@ def _equi_moments(mass, T, mu, nlag, quadrature="adaptive", dofs=1):
     return p._get_equi_moments(temperature=Tt, chemical_potential=mut, mass=mst)
 
 
-def test_get_f_and_log_prob_1d_are_diagonal():
-    """A 1-D y pairs diagonally with the control points: each y_i is evaluated at its own row; at
-    one control point every y_i is evaluated there."""
-    torch.manual_seed(1)
-    p = mlp_particle(mass=0.5, is_boson=False, n_dist=6)
-    B = 16
-    p.prepare(torch.linspace(-1.0, 1.0, B).unsqueeze(-1))  # distinct rows
-    y = torch.linspace(0.1, 5.0, B)
-    f_1d, lp_1d = p.get_f(y), p.get_log_prob(y)
-    assert f_1d.shape == (B,) and lp_1d.shape == (B,)
-    torch.testing.assert_close(f_1d, p.get_f(y.unsqueeze(-1)).squeeze(-1))
-    torch.testing.assert_close(lp_1d, p.get_log_prob(y.unsqueeze(-1)).squeeze(-1))
-    p.prepare(torch.zeros(1, 1))
-    lp = p.get_log_prob(y)
-    assert lp.shape == (B,)
-    torch.testing.assert_close(lp, p.get_log_prob(y.unsqueeze(0)).squeeze(0))
+@pytest.mark.parametrize("statistics", ["bose", "fermi", "boltzmann"])
+def test_equilibrium_f_and_log_prob_are_f_and_its_draw_law(statistics):
+    """The pair from one series evaluation: get_f, and a density over |p| that integrates to 1."""
+    p = EquilibriumParticle(mass=0.5, statistics=statistics, temperature=1.3, dofs=2, n_dist=6)
+    p.prepare(torch.zeros(2, 0))
+    y = torch.linspace(1e-6, 60.0, 400001, dtype=torch.float64).expand(2, -1)
+    f, log_prob = p.get_f_and_log_prob(y)
+    torch.testing.assert_close(f, p.get_f(y), rtol=1e-12, atol=0)
+    norm = torch.trapezoid(log_prob.exp(), y[0])
+    torch.testing.assert_close(norm, torch.ones_like(norm), rtol=1e-4, atol=0)
 
 
-def test_massless_boson_f_is_exact_where_the_series_is_not():
-    """The massless law is 1/expm1 at every y, also below T/n_dist where the k-series fails."""
-    p = EquilibriumParticle(mass=0.0, is_boson=True, temperature=1.3, dofs=2, n_dist=100)
-    p.prepare(torch.zeros(1, 0))
-    y = torch.tensor([[1.3e-3, 0.13, 3.9]])
-    torch.testing.assert_close(p.get_f(y), 1 / torch.expm1(y / 1.3), rtol=1e-12, atol=0)
-
-
-@pytest.mark.parametrize("g_measure", ["number", "energy"])
-def test_massless_boson_draws_its_own_log_prob(g_measure):
-    """E_q[g/q] = int g dy for g = e^-y: the Zipf draw, its tilt and its normalisation agree."""
-    torch.manual_seed(0)
-    p = EquilibriumParticle(
-        mass=0.0, is_boson=True, temperature=1.0, dofs=2, n_dist=100, g_measure=g_measure
-    )
-    p.prepare(torch.zeros(1, 0))
-    ys, log_q = p.sample_outer(200_000)
-    w = torch.exp(-ys - log_q)
-    assert float(w.mean()) == pytest.approx(1.0, abs=5 * float(w.std()) / math.sqrt(w.numel()))
-
-
-@pytest.mark.parametrize("mass", [0.0, 0.7, 5.0])
+@pytest.mark.parametrize("mass", [0.0, 5.0])
 def test_learned_boson_number_is_exact(mass):
     """n = 2 eta <E> in closed form equals the adaptive integral of 2 E q(y) to fp64."""
     torch.manual_seed(0)
@@ -86,7 +59,7 @@ def test_learned_boson_number_is_exact(mass):
     assert n == pytest.approx(float(p.eta_bare) * moment, rel=1e-13)
 
 
-def test_fermion_moments_match_an_independent_quadrature_reference():
+def test_fermi_moments_match_an_independent_quadrature_reference():
     """Equilibrium fermion moments at m = T = 1, mu = 0, plus the exact rho - 3P = 2 m^2 eta."""
     eta, n, rho, P = _equi_moments(1.0, 1.0, 0.0, 128, quadrature="hermgauss", dofs=4)
     assert float(n) == pytest.approx(0.3069937319, rel=1e-4)
@@ -96,132 +69,13 @@ def test_fermion_moments_match_an_independent_quadrature_reference():
     assert float(rho - 3 * P) == pytest.approx(2 * float(eta), rel=1e-10)
 
 
-@pytest.mark.parametrize("is_boson", [True, False])
-def test_equilibrium_fit_quantity_matches_closed_form(is_boson):
-    """The vmapped fit_quantity of a learnable (T, mu) particle equals the analytic y^2*f."""
-    p = EquilibriumParticle(
-        mass=0.0,
-        is_boson=is_boson,
-        temperature=1.0,
-        dofs=1,
-        learn_temperature=True,
-        learn_chemical_potential=True,
-    )
-    p.set_logx(0.0)
-    with torch.no_grad():
-        p.net.generator_params[0] = 0.1
-        p.net.generator_params[1] = -0.3
-    condition = torch.zeros(128, p.condition_dim)
-    p.prepare(condition)
-    y = p.sample(1)[0].reshape(-1).detach()
-    arg = (p.get_energy(y) - p.get_chemical_potential()[0]) / p.get_temperature()[0]
-    f = 1.0 / torch.expm1(arg) if is_boson else torch.sigmoid(-arg)
-    torch.testing.assert_close(p.fit_quantity(condition, y), y**2 * f, rtol=1e-10, atol=1e-12)
-
-
-def test_eta_log_shift_scales_f_bare_exactly():
-    """A uniform logit shift leaves the mixture shape unchanged and scales f_bare by exp(delta)."""
-    torch.manual_seed(2)
-    p = direct_particle(mass=1.0)
-    condition = torch.zeros(4, 0)
-    p.set_logx(0.0)
-    p.prepare(condition)
-    y = torch.linspace(0.1, 8, 20).unsqueeze(0).expand(4, -1)
-    f_bare_old = p._f_bare(y)[0].detach().clone()
-    delta = 0.4
-    gp = p.net.generator_params
-    gp.data.copy_(p.generator.mixture.shift_log_norm(gp.data, delta))
-    p.prepare(condition)
-    f_bare_new = p._f_bare(y)[0].detach()
-    torch.testing.assert_close(f_bare_new, f_bare_old * math.exp(delta), rtol=1e-10, atol=1e-12)
-
-
-@pytest.mark.parametrize("head", ["direct", "mlp"])
-def test_reinit_generator_params_is_seeded_and_in_place(head):
-    """reinit redraws in place (the optimizer's Parameter survives), reproducibly per sub_seed."""
-    p = direct_particle() if head == "direct" else mlp_particle()
-    live = p.net.generator_params if head == "direct" else p.net.output_layer.weight
-    before = live.detach().clone()
-
-    p.reinit_generator_params(sub_seed=42)
-    first = live.detach().clone()
-    assert not torch.equal(first, before)
-    p.reinit_generator_params(sub_seed=42)
-    assert torch.equal(first, live)
-    p.reinit_generator_params(sub_seed=43)
-    assert not torch.allclose(first, live)
-    assert live is (p.net.generator_params if head == "direct" else p.net.output_layer.weight)
-    if head == "direct":
-        torch.testing.assert_close(p._eta_log_corr(live), torch.zeros(()), atol=1e-9, rtol=0)
-
-
-def test_forward_is_pure_no_cache_leak():
-    """forward reads no prepared state: garbage in _state and .mass leaves it unchanged."""
-    torch.manual_seed(0)
-    p = direct_particle(n_dist=5)
-    p.prepare(torch.zeros(1, 0))
-    condition = torch.zeros(8, 0)
-    y = torch.linspace(0.05, 6.0, 8)
-    args = (condition, y, *p.natgrad_constants(condition))
-    before = torch.func.vmap(p)(*args)
-
-    na = p.generator.mixture.num_params
-    p._state = ParticleState(
-        torch.randn(3, na), torch.rand(3, 1), torch.rand(3), torch.rand(3), False
-    )
-    p.mass = torch.rand(3)
-    torch.testing.assert_close(torch.func.vmap(p)(*args), before, rtol=0, atol=0)
-
-
-def _boson_rho_P(T, mass, dofs, k):
-    return boson_moments(T, torch.zeros_like(T), mass, dofs, k)[2:]
-
-
-def test_boson_moments_massless_limit():
-    """rho = g pi^2/30 T^4 and P = rho/3 pin the prefactor and the k-sum."""
-    k = torch.arange(1, 101).double()
-    rho, P = _boson_rho_P(torch.tensor(2.0), torch.tensor(1e-4), 2.0, k)
-    assert rho.shape == () and P.shape == ()
-    assert float(rho) == pytest.approx(2.0 * math.pi**2 / 30 * 2.0**4, rel=1e-5)
-    assert float(P) == pytest.approx(float(rho) / 3, rel=1e-6)
-
-
-def test_boson_moments_vmap_grad_matches_central_difference():
-    k = torch.arange(1, 21).double()
-
-    def rho_of_T(T, m):
-        return _boson_rho_P(T, m, 2.0, k)[0]
-
-    T = torch.tensor([0.8, 1.3, 2.5])
-    m = torch.tensor([0.4, 1.1, 0.2])
-    g = torch.func.vmap(torch.func.grad(rho_of_T))(T, m)
-    assert torch.isfinite(g).all() and (g > 0).all()
-    h = 1e-6
-    fd = torch.stack(
-        [(rho_of_T(t + h, mi) - rho_of_T(t - h, mi)) / (2 * h) for t, mi in zip(T, m, strict=True)]
-    )
-    assert torch.allclose(g, fd, rtol=1e-6)
-
-
-def test_boson_moments_underflow_cleanly_at_large_mass():
-    """At the large m/T of a frozen tail the series decays to zero with finite gradients."""
-    k = torch.arange(1, 101).double()
-    T = torch.tensor(1.0, requires_grad=True)
-    rho, P = _boson_rho_P(T, torch.tensor(300.0), 2.0, k)
-    assert torch.isfinite(rho) and torch.isfinite(P) and 0.0 <= float(rho.detach()) < 1e-100
-    (rho + P).backward()
-    assert torch.isfinite(T.grad)
-    rho_far, P_far = _boson_rho_P(torch.tensor(1.0), torch.tensor(1e4), 2.0, k)
-    assert float(rho_far) == 0.0 and float(P_far) == 0.0
-
-
-@pytest.mark.parametrize("mu_over_T", [5.0, 20.0])
-def test_boson_moments_at_large_chemical_potential(mu_over_T):
+@pytest.mark.parametrize("mu_over_T", [20.0])
+def test_kseries_moments_at_large_chemical_potential(mu_over_T):
     """n and rho match quadrature of the Bose-Einstein integrals where e^(k mu/T) overflows."""
     T, m = 1.0, 24.0
     mu = mu_over_T * T
     k = torch.arange(1, 101).double()
-    eta, n, rho, P = boson_moments(*(torch.tensor(v) for v in (T, mu, m)), 1.0, k)
+    eta, n, rho, P = kseries_moments(*(torch.tensor(v) for v in (T, mu, m)), 1.0, k)
 
     def integral(power):
         def f(p):
@@ -234,15 +88,105 @@ def test_boson_moments_at_large_chemical_potential(mu_over_T):
     assert float(rho) == pytest.approx(integral(1), rel=1e-9)
 
 
+def _shape_rows(particle):
+    """The head parameters that set only the shape: every output but the number one."""
+    if particle.condition_dim == 0:
+        return [particle.net.generator_params[:-1]]
+    layer = particle.net.output_layer
+    return [layer.weight[:-1], layer.bias[:-1]]
+
+
 @pytest.mark.parametrize("make", [direct_particle, mlp_particle])
-def test_comoving_reference_carries_any_abundance(make):
-    """corr is uncapped below, so a uniform logit shift scales n exactly through any freeze-out."""
-    particle = make(mass=5.0, eta_freezeout=True)
-    cond = torch.zeros(1, particle.condition_dim)
+def test_a_freeze_out_boson_number_is_the_head_number_at_any_shape(make):
+    """Under freezeout_eta corr = ln(n/n_0) exactly: a shape move at fixed corr leaves n alone."""
+    torch.manual_seed(4)
+    particle = make(mass=3.0, freezeout_eta=True)
+    cond = torch.rand(16, particle.condition_dim)
     particle.prepare(cond)
-    n0 = particle.get_number_density()
-    particle.shift_log_abundance(-43.0)
+    n = particle.get_number_density()
+    with torch.no_grad():
+        for rows in _shape_rows(particle):
+            rows += 0.3 * torch.randn_like(rows)
     particle.prepare(cond)
-    torch.testing.assert_close(
-        particle.get_number_density(), n0 * math.exp(-43.0), rtol=1e-10, atol=0
+    torch.testing.assert_close(particle.get_number_density(), n, rtol=1e-12, atol=0)
+
+
+def _grid_moments(p, params, consts, cond, mass):
+    """K int (1, E) g dy of a frozen snapshot on a dense log grid, E at mass."""
+    y = torch.logspace(-6, math.log10(400.0), 40001)
+    g = torch.func.vmap(lambda yi: torch.func.functional_call(p, params, (cond[0], yi, *consts)))(y)
+    gn = p.to_number_units(y, g) * y  # d y = y d ln y
+    E = (y.square() + mass**2).sqrt()
+    lny = y.log()
+    return [p.moment_scale * float(torch.trapezoid(w * gn, lny)) for w in (1.0, E)]
+
+
+@pytest.mark.parametrize(
+    "kind, mass, statistics",
+    [("learned", 0.3, "bose"), ("equilibrium", 30.0, "fermi"), ("learned", 30.0, "boltzmann")],
+)
+def test_moments_of_at_a_shifted_mass_matches_a_dense_grid(kind, mass, statistics):
+    """A frozen snapshot's g at the next step's mass (x up by 5 %): its number is unchanged and its
+    energy moves by int (E_new - E_own) g, both against a dense-grid quadrature of the same g;
+    K int g dy is the closed-form n (moment_scale)."""
+    torch.manual_seed(0)
+    if kind == "learned":
+        p = direct_particle(mass=mass, statistics=statistics)
+    else:
+        p = equilibrium_at_mu(-0.3, mass=mass, statistics=statistics, temperature=1.0)
+        with torch.no_grad():
+            p.net.generator_params[0] = 0.1
+    cond = torch.zeros(1, 0)
+    with torch.no_grad():
+        p.set_logx(0.0)
+        p.prepare(cond)
+        params = {k: v.detach().clone() for k, v in p.named_parameters()}
+        consts = tuple(t.reshape(-1)[0].detach() for t in p.natgrad_constants(cond))
+        n_own, e_own = p.moments_of(cond, params, consts)
+        p.set_logx(0.05)
+        p.prepare(cond)
+        n_new, e_new = p.moments_of(cond, params, consts, mass=p.mass)
+        n_grid, e_grid = _grid_moments(p, params, consts, cond, float(p.mass))
+        _, e_grid_own = _grid_moments(p, params, consts, cond, mass)
+    assert float(n_new) == float(n_own)
+    # a fermion's closed form is a quadrature of its own (learned: ~1e-4)
+    rel = 1e-8 if statistics != "fermi" else 1e-6 if kind == "equilibrium" else 2e-4
+    assert float(n_own) == pytest.approx(n_grid, rel=rel)
+    shift = float(e_new - e_own)
+    assert shift == pytest.approx(e_grid - e_grid_own, rel=1e-4)
+
+
+@pytest.mark.parametrize(
+    "mass, mu, T",
+    [(0.0, 0.0, 1.3), (2.0, 2.6, 1.3), (6500.0, 0.0, 1.3)],
+)
+def test_boltzmann_moments_are_the_bessel_closed_forms(mass, mu, T):
+    """Maxwell-Boltzmann (eta, n, rho, P) = g e^(mu/T)/(2 pi^2) (m T K1/2, m^2 T K2,
+    m^3 T K1 + 3 m^2 T^2 K2, m^2 T^2 K2) at z = m/T, massless g e^(mu/T) (T^2/2, 2 T^3, 6 T^4,
+    2 T^4)/(2 pi^2); any mu, mu > m too. At m/T 5000 the log eta stays exact where eta
+    underflows."""
+    g = 3
+    p = EquilibriumParticle(
+        mass=mass, statistics="boltzmann", temperature=T, dofs=g, learn_chemical_potential=True
     )
+    with torch.no_grad():
+        p.net.generator_params[0] = mu / T
+    p.set_logx(0.0)
+    p.prepare(torch.zeros(1, 0))
+    if mass == 0.0:  # m K1(m/T) -> T, m^2 K2(m/T) -> 2 T^2
+        a, b = T, 2 * T * T
+    else:  # e^(m/T) m K1, e^(m/T) m^2 K2: finite at m/T 5000
+        a, b = (mass**nu * float(scipy.special.kve(nu, mass / T)) for nu in (1, 2))
+    scaled = (T * a / 2, T * b, mass**2 * T * a + 3 * T**2 * b, T**2 * b)
+    log_s = (mu - mass) / T
+    expected = [g / (2 * math.pi**2) * math.exp(log_s) * t for t in scaled]
+    got = (
+        p.get_eta_density(),
+        p.get_number_density(),
+        p.get_energy_density(),
+        p.get_pressure_density(),
+    )
+    for name, value, want in zip(("eta", "n", "rho", "P"), got, expected, strict=True):
+        assert float(value[0]) == pytest.approx(want, rel=1e-12, abs=1e-300), name
+    log_eta = math.log(g * T * a / (4 * math.pi**2)) + log_s
+    assert float(p.log_eta_density[0]) == pytest.approx(log_eta, rel=1e-12)

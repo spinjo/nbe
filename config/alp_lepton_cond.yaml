@@ -12,6 +12,8 @@ model:
   log_width: 2.75          # eval rows 1e3 .. 1e8, the full Fig. 6 range
 
 particle0:
+ pin_number: false         # pins off: a conditional march's pin is one batch-mean move, set by the stiff strong-coupling
+ pin_energy: false         # rows, that lifts the freeze-in rows by 2-3 % (test33c: off max 0.37 % vs pinned 2.2 %)
  net:                      # conditional head
   hidden_channels: 32
   hidden_layers: 2
@@ -20,9 +22,8 @@ training:
  natgrad:
   chunk_size: 250
 
-picard:
- min_iters: 30             # fewer under-applies each step
- max_iters: 60             # above min_iters: min = max rejects every step
+picard:                    # fixed count: the lag exit cannot see a displacement common to the rows (user 12-06);
+ fixed_iters: 30           # = the old min_iters exit (31-32 it/st); residual tail rho 0.85-0.95 settles by ~25
 
 pretrain:
  gate_strict: false        # the seed's own MC deficit exceeds the gate tol

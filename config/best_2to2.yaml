@@ -9,7 +9,7 @@ exp_type: best_2to2
 exp_name: best_2to2
 
 model:
- is_boson: true
+ statistics: bose
  coupling: 1.0            # |M|^2 = coupling^2
  log_coupling_width: 0.0  # prior half-width in decades of coupling^2; 0 = direct params
  mass: 1.0
@@ -38,6 +38,9 @@ evolution:
   err_floor: 1e-3
 
 collision:
+ # off: the outer law already covers the products, and reverse rows cost more than they gain
+ reverse_sampling_outer: false
+ reverse_sampling_inner: false
  nsamples: 2000
  accumulate_nsamples: 3
  madnis:

@@ -1,4 +1,6 @@
-# N_eff with mixing, ~1e-4.
+# N_eff with mixing at ~1e-4: the laptop-CPU tier. test35b candidate (impl/generic.md 12-06i): bdf4 on the lag exit,
+# B800 Ns1000 (sd^2 ~ h / (B Ns)), the step through rtol (dlogx_min 0.01), damping 1e-7; n_dist 20 (final timing on the
+# laptop CPU later).
 defaults:
  - neff_atao
  - _self_
@@ -8,18 +10,44 @@ evaluate: false
 plot: false
 
 evolution:
- integrator: crank_nicolson  # tuned and graded on cn; bdf4 no gain here (test27d)
- dlogx_max: 0.5
- dlogx_min: 0.005
- logx_min: -4.0
- logx_max: 3.8
+ integrator: bdf4
+ dlogx: 0.1
+ dlogx_max: 0.1
+ dlogx_min: 0.01
+ logx_min: -3.0
+ logx_max: 3.4
  error_norm:
-  atol: 1.0e-8
+  rtol: 5.0e-4
+  atol: 1.0e-6
 
 training:
- batchsize: 500
+ iterations: 200
+ batchsize: 800
+ natgrad:
+  solver:
+   diag_shift: 1e-7
 
 collision:
  nsamples: 1000
 evaluation:
  nsamples: 2000
+
+model:
+ background:
+  qed_num_quad_2d: 16
+
+electron_particle:
+ num_quad: 32
+
+particle0:
+ generator_kwargs:
+  n_dist: 20
+  num_quad: 16
+particle1:
+ generator_kwargs:
+  n_dist: 20
+  num_quad: 16
+particle2:
+ generator_kwargs:
+  n_dist: 20
+  num_quad: 16

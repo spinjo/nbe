@@ -12,8 +12,13 @@ model:
 evaluation:
  num_couplings: 5
 
-picard:
- min_iters: 1
+picard:                 # conditional march: a fixed count (user 12-06; no current-tree run to set it from: ablated)
+ fixed_iters: 6
+
+collision:
+ # the 4000 inner draws in two chunks: one call of 1000 rows x 4000 runs madspace out of GPU memory
+ nsamples: 2000
+ accumulate_nsamples: 2
 
 training:
  batchsize: 1000

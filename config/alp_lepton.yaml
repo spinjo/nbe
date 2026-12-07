@@ -18,6 +18,7 @@ model:
   seed_efolds: 0.05        # primakoff: the march starts this many e-folds below T_in
   x_end: 50.0              # march end at m/T: the partner gone (e: 2602's T_f)
   log_width: 0.0           # > 0: log axis on the coupling, half-width in decades (alp_*_cond.yaml)
+ gstar: ss2018             # experiments.gstar table: 2602 fn. at (2.8), Saikawa-Shirai 1803.01038
 
 partner:                   # the photon and the charged fermions, equilibrium on the clock
  n_dist: 100
@@ -26,10 +27,8 @@ partner:                   # the photon and the charged fermions, equilibrium on
 bath:
  _target_: experiments.neff_alp.bath.NeffAlpBath
 
-particle0:                 # the ALP: massless boson, g_a = 1 (2602 m_a = 1e-3 eV)
- is_boson: true
- mass: 0.0
- dofs: 1
+particle0:                 # the ALP: massless, g_a = 1 (2602 m_a 1e-3 eV); pinned (direct; test34 pinned dots <= 0.35 %
+ statistics: bose          # from the paper's pins-off dots); alp_lepton_cond: pins off
 
 particles:
  _target_: torch.nn.ModuleList
@@ -38,10 +37,11 @@ particles:
 
 collision:
  nsamples: 1000            # fewer lets an above-threshold annihilation outlier commit
+ reverse_sampling_outer: false  # not needed: p follows the produced spectrum
+ reverse_sampling_inner: false
 
 evolution:
  logx_min: -4.605170       # x0 = m/T = 0.01, seeded from F = 0 at T -> inf
- logx_max: null            # null: from model.alp_coupling.x_end
  dlogx_max: 0.5
 
 evaluation:

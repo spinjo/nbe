@@ -1,0 +1,14 @@
+# A LearnedScalar (beans/scalar.py): s = value0 + scale (lam - 1), lam = 1 + raw per control point.
+_target_: beans.scalar.LearnedScalar
+
+value0: 1.0             # s at x0 on every row
+scale: 1.0              # s's unit in the affine map: keep lam = O(1)
+condition_dim: 0        # set by the experiment from its condition prior; 0 = one parameter
+solver_diag_shift: 1e-12  # natgrad damping of s alone, round-off: a noise-free rate; null: solver's
+
+net:
+ _target_: beans.mlp.MLP
+ _partial_: true
+ activation: tanh
+ hidden_channels: 64
+ hidden_layers: 3

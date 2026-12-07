@@ -1,13 +1,13 @@
 """N_eff freeze-out: learned neutrinos marched in logx, coupled to the marched EM temperature."""
 
 import math
+import time
 
 import torch
 from hydra.utils import instantiate
 from omegaconf import open_dict
 
 from beans.condition import ConditionPrior
-from beans.natgrad import NaturalGradientOptimizer
 from experiments.base_experiment import apply_species_spec
 from experiments.eval_utils import (
     collision_breakdown_features,
@@ -18,7 +18,7 @@ from experiments.eval_utils import (
     xdependence_point,
 )
 from experiments.logger import LOGGER
-from experiments.march_experiment import MarchingExperiment
+from experiments.march_experiment import MarchingExperiment, log_walk
 from experiments.neff.analytic import (
     em_asymptote,
     em_temperature_entropy,
@@ -58,6 +58,10 @@ class NeffNoMixingExperiment(MarchingExperiment):
 
         e = apply_species_spec(self.cfg.electron_particle, m.electron)
         with open_dict(e):
+            # EMParticle's own: the e+- pair (Fermi, 4 dofs) at a learned T_EM
+            for key in ("statistics", "dofs", "learn_temperature"):
+                # pop, not `in`: `in` is False on a ??? value; a re-read config.yaml lacks them
+                e.pop(key, None)
             e._target_ = "experiments.neff.particle.EMParticle"
             e.photon_dofs = m.photon.dofs
             e.qed_order = m.background.qed_order
@@ -74,7 +78,6 @@ class NeffNoMixingExperiment(MarchingExperiment):
         self.photon = PhotonParticle(
             self.electron,
             mass=ph.mass,
-            is_boson=ph.is_boson,
             temperature=ph.temperature,
             dofs=ph.dofs,
             mass0=ph.mass0,
@@ -89,6 +92,12 @@ class NeffNoMixingExperiment(MarchingExperiment):
         # the EM sector marches too, and init_particles only reaches self.particles
         self.stamp_g_measure([self.electron, self.photon])
         self._init_march()
+        bg, on = m.background, {True: "on", False: "off"}
+        LOGGER.info(
+            f"neff: {'EM sector only' if self.em_only else f'processes {m.processes}'}, "
+            f"nu-EM energy coupling {on[bool(bg.coupling)]}, QED order {bg.qed_order}, "
+            f"thermal mass {on[bool(bg.thermal_mass)]}, photon dofs {m.photon.dofs}"
+        )
 
         self.eval_T_ref_ratio = []  # entropy-reference T_EM/T0 on the eval walk (Runs A/B only)
         self.march_T_EM_ratio, self.march_T_ref = [], []
@@ -98,12 +107,12 @@ class NeffNoMixingExperiment(MarchingExperiment):
         self._em_closure_on = bool(self.cfg.em_closure.enabled)
         self.em_closure, self.q_leak = [], []
         self.em_closure_logx = []  # committed steps only
+        self.em_closure_rows = []  # per committed step, the drift on every closure row
         self._ref_electron = make_electron(
             m.me,
             m.electron.mass0,
-            m.electron.dofs,
             num_quad=self.cfg.electron_particle.num_quad,
-            quadrature=self.cfg.electron_particle.quadrature,
+            quadrature=self.electron.quadrature,
         )
         # the entropy reference stays on the march's EoS; None when QED is off
         self._ref_qed = self.electron.qed_eos_reference()
@@ -146,19 +155,6 @@ class NeffNoMixingExperiment(MarchingExperiment):
 
     def _trajectory_particles(self):
         return [*self._trajectory_modules(), self.photon]
-
-    def _build_stepper(self):
-        # the optimizer captures its parameters at construction, so rebuild rather than mutate
-        old = self.optimizer
-        marched = self._marched()
-        self.optimizer = NaturalGradientOptimizer(
-            marched,
-            solver=old.solver,
-            lr=old.lr,
-            chunk_size=old.chunk_size,
-            diag_shifts=[p.solver_diag_shift if p is self.electron else None for p in marched],
-        )
-        super()._build_stepper()
 
     def _step_meters(self):
         return (self.bath.attempt_stats,)
@@ -222,7 +218,7 @@ class NeffNoMixingExperiment(MarchingExperiment):
         self.march_e_species.append(state["e_species"])
         # dlogx is None at the x0 boundary point, where there is no interval to integrate
         if self._em_closure_on and dlogx is not None:
-            self._accumulate_closure(logx, dlogx, state["e"], state["rho_gamma"])
+            self._accumulate_closure(logx, dlogx)
 
     def _record_start(self):
         # the x0 boundary point, so the paper figure's normalization is a recorded state
@@ -242,21 +238,19 @@ class NeffNoMixingExperiment(MarchingExperiment):
             if not held:
                 self.march_logx.append(logx)
                 self._record_em_step(logx, self._T_EM())
-            return None
+            return
         # trace meters: the parent sums over self.particles, so flavour conversion is not a leak
-        return super()._record_step(logx, dlogx, held)
-
-    def _step_line_extra(self, state, held):
-        # T_EM / N_eff are evaluated at logx, and a held slot never reached that x
-        if held:
-            return []
-        return [
-            f"T_EM/T0={state['T_EM'] / self.electron.temperature:.4f}",
-            f"N_eff={state['n_eff']:.4f}",
-        ]
+        super()._record_step(logx, dlogx, held)
 
     def _init_closure(self):
-        """x0 baselines for the trapezoid closure integrals, on the ideal e+-/photon EoS."""
+        """x0 baselines of the trapezoid closure integrals on the ideal e+-/photon EoS, per eval row
+        of a conditional march (condition0 alone otherwise); em_closure is condition0's row."""
+        self._closure_rows, self._closure_i0 = self.condition0, 0
+        if self.condition0.shape[-1]:
+            match = torch.isclose(self.eval_conditions, self.condition0, rtol=0.0, atol=1e-12)
+            i0 = match.all(-1).nonzero()
+            assert len(i0) == 1, "the eval grid must hold condition0 once"
+            self._closure_rows, self._closure_i0 = self.eval_conditions, int(i0[0])
         T = float(self.electron.temperature)
         Tt = torch.tensor([[T]], device=self.device, dtype=self.dtype)
         mass = math.exp(self.logx0) * self.cfg.model.me / self.bath.mass0
@@ -266,29 +260,60 @@ class NeffNoMixingExperiment(MarchingExperiment):
         rho_e0, P_e0 = float(rho_e), float(P_e)
         # read off the photon so a non-standard photon_dofs (extra massless dofs) carries through
         rho_g0 = float(self.photon.dofs) * math.pi**2 / 30 * T**4
-        self._closure = dict(
-            rho_EM0=rho_e0 + rho_g0,
-            W=0.0,
-            Q=0.0,
-            Qfit=0.0,
+        self._closure = dict(rho_EM0=rho_e0 + rho_g0, W=0.0, Q=0.0, Qfit=0.0)
+        self._closure.update(
             prev_src=rho_e0 - 3 * P_e0,
             prev_qsrc=0.0,
-            prev_rho_nu=self.e_start,
+            prev_rho_fit=self._closure_rows_state(self.logx0, None)["rho_fit"],
         )
 
-    def _accumulate_closure(self, logx, dlogx, e, rho_gamma):
+    def _closure_rows_state(self, logx, dlogx):
+        """Per closure row rho_e, P_e, rho_gamma, the coupled species' fitted energy and Q after x0;
+        the trajectory is left prepared at condition0 in the caller's grad mode."""
+        rows = self._closure_rows
+        for p in self._trajectory_particles():
+            p.set_logx(logx)
+            p.prepare(rows)
+        with torch.no_grad():
+            e = self.electron
+            coupled = self.bath.coupling_source_ips()
+            rho_fit = sum(
+                (self.bath.particles[ip].get_energy_density().reshape(-1) for ip in coupled), 0.0
+            )
+            st = dict(
+                rho_e=e.get_energy_density().reshape(-1),
+                P_e=e.get_pressure_density().reshape(-1),
+                rho_gamma=self.photon.get_energy_density().reshape(-1),
+                rho_fit=rho_fit + self._closure_fit_extra(dlogx),
+            )
+            if dlogx is not None:
+                st["qsrc"] = self.bath.closure_source(rows)
+        for p in self._trajectory_particles():
+            p.prepare(self.condition0)
+        return st
+
+    def _closure_fit_extra(self, dlogx):
+        """Hook: per-row energy added to the coupled species' fitted energy (dlogx None at x0), with
+        the trajectory prepared at the closure rows and logx, as for bath.closure_source."""
+        return 0.0
+
+    def _accumulate_closure(self, logx, dlogx):
+        # per closure row; em_closure / q_leak are condition0's row, the row the curves read
         c = self._closure
-        em = self.bath.em_last
-        src_new = em["src_new"]
-        qsrc = em["coupling_source"]
-        rho_EM_tr = float(self.electron.get_energy_density().mean()) + rho_gamma
-        c["W"] += 0.5 * (c["prev_src"] + src_new) * dlogx
-        c["Q"] += 0.5 * (c["prev_qsrc"] + qsrc) * dlogx
-        c["Qfit"] += e - c["prev_rho_nu"]
+        st = self._closure_rows_state(logx, dlogx)
+        src_new = st["rho_e"] - 3.0 * st["P_e"]
+        rho_EM_tr = st["rho_e"] + st["rho_gamma"]
+        c["W"] = c["W"] + 0.5 * (c["prev_src"] + src_new) * dlogx
+        c["Q"] = c["Q"] + 0.5 * (c["prev_qsrc"] + st["qsrc"]) * dlogx
+        c["Qfit"] = c["Qfit"] + (st["rho_fit"] - c["prev_rho_fit"])
+        drift = rho_EM_tr - (c["rho_EM0"] + c["W"] - c["Q"])
+        leak = c["Qfit"] - c["Q"]
+        i0 = self._closure_i0
         self.em_closure_logx.append(logx)
-        self.em_closure.append(rho_EM_tr - (c["rho_EM0"] + c["W"] - c["Q"]))
-        self.q_leak.append(c["Qfit"] - c["Q"])
-        c["prev_src"], c["prev_qsrc"], c["prev_rho_nu"] = src_new, qsrc, e
+        self.em_closure.append(float(drift[i0]))
+        self.q_leak.append(float(leak[i0]))
+        self.em_closure_rows.append(drift.tolist())
+        c["prev_src"], c["prev_qsrc"], c["prev_rho_fit"] = src_new, st["qsrc"], st["rho_fit"]
 
     def _report_march(self, committed, held, floor_commits):
         super()._report_march(committed, held, floor_commits)
@@ -351,6 +376,12 @@ class NeffNoMixingExperiment(MarchingExperiment):
                 f"Q_fitted-Q (final)={self.q_leak[-1]:.3e}; "
                 f"EM-solve drift (final, signed)={self.em_closure[-1]:+.3e}"
             )
+            if len(self.em_closure_rows[-1]) > 1:
+                rows = [max(abs(d) for d in col) for col in zip(*self.em_closure_rows, strict=True)]
+                LOGGER.info(
+                    f"Closure telemetry over {len(rows)} eval rows: |EM-solve drift|_max per row "
+                    + " ".join(f"{d:.2e}" for d in rows)
+                )
 
     def _evaluate(self):
         # walk x: xdependence curves, EM/N_eff observables, and the MC collision breakdown
@@ -363,8 +394,9 @@ class NeffNoMixingExperiment(MarchingExperiment):
         proc_labels = process_labels(self.bath, PROC_LABELS)
 
         self.eval_x, feats = [], {}
-        LOGGER.info("Evaluation walk (x, n/n_eq, T_EM/T0, N_eff, |C/H|):")
-        for logx in self._eval_logxs():
+        t0 = time.time()
+        logxs = self._eval_logxs()
+        for logx in logxs:
             self.trajectory.restore_nearest(logx)  # set_logx + prepare for every particle
             x = math.exp(logx)
             point = xdependence_point(
@@ -406,12 +438,8 @@ class NeffNoMixingExperiment(MarchingExperiment):
                 per,
                 labels=proc_labels,
             )
-            LOGGER.info(
-                f"  x={x:.3e}  n/n_eq={point['n_over_n_eq']:6.3f}  "
-                f"T_EM/T0={point['T_EM_ratio']:.4f}  N_eff={n_eff:.4f}  "
-                f"|C/H|={bd.net.abs().mean().item():.2e} +/- {bd.net_std.mean().item():.2e}"
-            )
         self.xdependence = [feats]
+        log_walk(len(logxs), time.time() - t0)
 
     @torch.no_grad()
     def _eval_setpoints(self):
@@ -488,11 +516,10 @@ class NeffATAOExperiment(NeffNoMixingExperiment):
         super().init_physics_pre()
 
     def _record_step(self, logx, dlogx, held):
-        extra = super()._record_step(logx, dlogx, held)
+        super()._record_step(logx, dlogx, held)
         y = self.val_grids[0].reshape(-1)
         for key, val in self.bath.atao_diagnostics(y).items():
             self.telemetry.rec(key, val)
-        return extra
 
     def npz_meta_extra(self):
         # the physics inputs an arm is scanned over, without which two arms of one config match

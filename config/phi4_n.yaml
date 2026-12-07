@@ -9,7 +9,7 @@ exp_type: phi4_n
 exp_name: phi4_n_debug
 
 model:
- is_boson: true
+ statistics: bose
  num_particles: 2
  processes: all            # elastic | all
  coupling_mean: 1.0

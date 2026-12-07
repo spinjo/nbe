@@ -14,7 +14,7 @@ def save_page(fig, file):
 
 
 def plot_common(cfg, plot_path, plot_dict, *, extra_pages=None):
-    """pretraining.pdf, and stepping.pdf plus telemetry.npz, for every marching experiment."""
+    """pretraining.pdf and stepping.pdf for every marching experiment (telemetry.npz: run())."""
     from matplotlib.backends.backend_pdf import PdfPages
 
     if plot_dict["train_loss"]:
@@ -42,7 +42,6 @@ def plot_common(cfg, plot_path, plot_dict, *, extra_pages=None):
         "cfl_guard": ev.cfl_guard,
     }
     tel = plot_dict["telemetry"]
-    tel.save_npz(f"{plot_path}/telemetry.npz")
     with PdfPages(f"{plot_path}/stepping.pdf") as file:
         plot_stepping(tel, file, refs)
         if extra_pages is not None:
@@ -233,8 +232,8 @@ def plot_setpoints(
                 ax1.plot(z, learned, "r-", label="learned")
                 ax1.plot(z, true, "k--", label=true_label)
                 ax1.set_ylabel(ylabel)
-                if fix_ylim:
-                    top = float(true.max())
+                top = float(true.max())
+                if fix_ylim and np.isfinite(top):  # the eq reference is 0/0 where n_eq underflows
                     ax1.set_ylim(-0.05 * top, 1.1 * top)
                 ax1.legend(frameon=False, loc=3)
 

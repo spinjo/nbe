@@ -8,12 +8,9 @@ validate_interval: 100
 es_patience: 10
 es_min_delta: 0.0            # min relative improvement
 
-pin_number: true
-pin_energy: true
-pin_iters: 6                 # Newton iterations
-pin_tol: 1e-8                # relative residual
+pin_iters: 12                # Newton moves of one pin solve, on the pin state's residual
 pin_cfl: 1.0                 # max relative Fisher-Rao length per pin move
-pin_rcond: 1e-6
+pin_rcond: 1e-6              # eigenfilter on the k x k pin Gram, not on F
 g_measure: number            # eta | number | energy
 
 scheduler: null              # null | CosineAnnealingLR

@@ -1,6 +1,4 @@
-"""2602.11100 Fig. 6 on 2602's fixed SM bath (bath.py): one lepton's c_l = 1 (alp_lepton.yaml) or
-g_agamma (alp_photon.yaml); model.alp_coupling.log_width > 0 marches the coupling curve as condition
-rows (alp_*_cond.yaml)."""
+"""2602.11100 Fig. 6: Delta N_eff of a freeze-in ALP, one coupling or (log_width > 0) a curve."""
 
 import json
 import math
@@ -11,7 +9,7 @@ import torch
 from beans.condition import ConditionPrior, LogAxis
 from beans.particle import EquilibriumParticle
 from experiments.freeze_in import FreezeInIC
-from experiments.gstar import DOF, SMClock
+from experiments.gstar import SMClock, degrees_of_freedom
 from experiments.logger import LOGGER
 from experiments.march_experiment import MarchingExperiment
 from experiments.plots import plot_common, plot_xdependence
@@ -21,7 +19,6 @@ from .bath import (
     ALPHA,
     LEPTONS,
     QUARKS,
-    T_F,
     T_QUARK,
     LeptonAnnihilation,
     LeptonCompton,
@@ -30,12 +27,13 @@ from .bath import (
 )
 
 SEED_Y = (-2.5, 2.0, 19)  # log10 y nodes of the seed's kappa table
+T_F = 1e-5  # 2602's final temperature [GeV] (Sec. 2.2)
 
 
-def delta_neff(rho_a, tau, T_gev):
+def delta_neff(rho_a, tau, T_gev, dof):
     """2602 (2.20) of rho_a (a float or rows) at the comoving bath T tau, physical T_gev, redshifted
-    to T_F on h_eff: F is frozen once the partners are gone."""
-    h = float(DOF.h_eff(T_F) / DOF.h_eff(T_gev))
+    to T_F on dof's h_eff: F is frozen once the partners are gone."""
+    h = float(dof.h_eff(T_F) / dof.h_eff(T_gev))
     return 8 / 7 * (11 / 4) ** (4 / 3) * rho_a / (math.pi**2 / 15 * tau**4) * h ** (4 / 3)
 
 
@@ -48,7 +46,7 @@ def eval_plotter(cfg, plot_path, plot_dict):
 class NeffAlpExperiment(MarchingExperiment):
     """model.alp_coupling.channel: e | mu | tau (fa_gev) or primakoff (g_gev, t_in_gev)."""
 
-    _train_plotter = staticmethod(plot_common)  # pretraining.pdf, stepping.pdf
+    _train_plotter = staticmethod(plot_common)
     _eval_plotter = staticmethod(eval_plotter)
 
     def init_physics_pre(self):
@@ -63,20 +61,22 @@ class NeffAlpExperiment(MarchingExperiment):
     def _condition_counts(self):
         return {"coupling": int(self.cfg.evaluation.num_coupling)}, None
 
-    def _row_factor(self, condition):
-        """(rows,) rate of each row's coupling against the centre's, (coupling/centre)^power."""
+    def _coupling_ratio(self, condition):
+        """(rows,) each row's coupling over the centre's."""
         if "coupling" not in self.condition_prior:
             return condition.new_ones(condition.shape[0])
-        return self.condition_prior.value("coupling", condition).reshape(-1) ** self.power
+        return self.condition_prior.value("coupling", condition).reshape(-1)
+
+    def _row_factor(self, condition):
+        """(rows,) each row's rate over the centre's."""
+        return self._coupling_ratio(condition) ** self.power
 
     def _eval_couplings(self, conditions=None):
         """The coupling of each condition row (default: the eval rows)."""
         conditions = self.eval_conditions if conditions is None else conditions
         a = self.cfg.model.alp_coupling
-        c = float(a.g_gev if self.channel == "primakoff" else a.fa_gev)
-        if "coupling" not in self.condition_prior:
-            return [c] * conditions.shape[0]
-        return [c * float(v) for v in self.condition_prior.value("coupling", conditions)]
+        centre = float(a.g_gev if self.channel == "primakoff" else a.fa_gev)
+        return (centre * self._coupling_ratio(conditions)).tolist()
 
     def init_physics_post(self):
         a, pc = self.cfg.model.alp_coupling, self.cfg.partner
@@ -89,44 +89,33 @@ class NeffAlpExperiment(MarchingExperiment):
             x0 = self.m_gev * math.exp(float(a.seed_efolds)) / float(a.t_in_gev)
         else:
             x0 = math.exp(float(self.cfg.evolution.logx_min))
-        self.clock = SMClock(x0, self.m_gev)
+        self.clock = SMClock(x0, self.m_gev, dof=degrees_of_freedom(str(self.cfg.model.gstar)))
 
-        def partner(m_gev, dofs, is_boson, **kw):
+        def partner(m_gev, dofs, statistics, **kw):
             p = EquilibriumParticle(
-                mass=m_gev, mass0=self.m_gev, temperature=1.0, dofs=dofs, is_boson=is_boson,
+                mass=m_gev, mass0=self.m_gev, temperature=1.0, dofs=dofs, statistics=statistics,
                 n_dist=int(pc.n_dist), num_quad=int(pc.num_quad), **kw,
             )  # fmt: skip
             p.clock = self.clock
             return p.to(self.device, dtype=self.dtype)
 
         if primakoff:
-            targets = [(m, 1.0, 1, False) for m in LEPTONS.values()]
+            targets = [(m, 1.0, 1) for m in LEPTONS.values()]
             if self.clock.T_ref >= T_QUARK:
-                targets += [(m, q * q, 3, True) for m, q in QUARKS.values()]
+                targets += [(m, q * q, 3) for m, q in QUARKS.values()]
         else:
-            targets = [(self.m_gev, 1.0, 1, False)]
+            targets = [(self.m_gev, 1.0, 1)]
         # fermions cross m/T ~ 0.1 inside the window: hermgauss throughout (beans/particle.py)
-        self.partners = [partner(0.0, 2, True)] + [
-            partner(m, 4 * n_c, False, quadrature="hermgauss") for m, _, n_c, _ in targets
+        self.partners = [partner(0.0, 2, "bose")] + [
+            partner(m, 4 * n_c, "fermi", quadrature="hermgauss") for m, _, n_c in targets
         ]
         particles = [*self.particles, *self.partners]
         if primakoff:
-            mg = PhotonMass()
+            g, mg, rf = float(a.g_gev), PhotonMass(), self._row_factor
+            kw = dict(g_gev=g, clock=self.clock, photon_mass=mg, row_factor=rf)
             terms = [
-                Primakoff(
-                    (0, 2 + k),
-                    (1, 2 + k),
-                    particles,
-                    g_gev=float(a.g_gev),
-                    m_gev=m,
-                    q2=q2,
-                    n_c=n_c,
-                    quark=quark,
-                    clock=self.clock,
-                    photon_mass=mg,
-                    row_factor=self._row_factor,
-                )  # fmt: skip
-                for k, (m, q2, n_c, quark) in enumerate(targets)
+                Primakoff((0, 2 + k), (1, 2 + k), particles, m_gev=m, q2=q2, n_c=n_c, **kw)
+                for k, (m, q2, n_c) in enumerate(targets)
             ]
         else:
             c = 4 * math.pi * ALPHA * self.m_gev**2 / (2 * float(a.fa_gev) ** 2)
@@ -136,21 +125,18 @@ class NeffAlpExperiment(MarchingExperiment):
             ]
         self.bath = self._make_bath(particles, clock=self.clock, terms=terms)
         self._init_march()
-        self.curves = {k: [] for k in ("x_clock", "T_gev", "dneff")}
+        self.curves = {"x_clock": [], "dneff": []}
         T0, T1 = (self.clock.temperature(lx) for lx in (self.logx0, self.logx_max))
         cs = self._eval_couplings()
         LOGGER.info(
-            f"ALP channel {self.channel}: T {T0:.4g} -> {T1:.4g} GeV, logx {self.logx0:.4f} -> "
-            f"{self.logx_max:.4f}, {len(cs)} coupling rows {cs[0]:.4g} .. {cs[-1]:.4g}"
+            f"neff_alp: {self.channel}, T {T0:.4g} -> {T1:.4g} GeV, {len(cs)} coupling rows "
+            f"{cs[0]:.4g}..{cs[-1]:.4g}"
         )
 
     def _clock_range(self):
-        """To x_end = m/T on the SM plan; evolution.logx_max, when set, cuts it."""
-        ev = self.cfg.evolution
-        lo = math.log(self.clock.x0)
-        if ev.logx_max is not None:
-            return lo, float(ev.logx_max)
-        return lo, self.clock.logx_of(float(self.cfg.model.alp_coupling.x_end))
+        """March end at x_end = m/T on the clock."""
+        x_end = float(self.cfg.model.alp_coupling.x_end)
+        return math.log(self.clock.x0), self.clock.logx_of(x_end)
 
     def _trajectory_particles(self):
         return [*self._trajectory_modules(), *self.partners]
@@ -168,11 +154,6 @@ class NeffAlpExperiment(MarchingExperiment):
         self.seed = FreezeInIC.from_terms(self.particles[0], bath.process_list, y, hubble)
         d = float(self.cfg.model.alp_coupling.seed_efolds)
         self.seed_scale = math.expm1(d) if self.channel == "primakoff" else 1.0
-        log_n = float(self._boundary_log_n(self.particles[0], c0))
-        LOGGER.info(
-            f"ALP seed at x0: kappa(y=1) {float(self.seed.kappa(y.new_ones(1))):.3e}, scale "
-            f"{self.seed_scale:.4g}, n/n_eq {math.exp(log_n):.4e}"
-        )
 
     def _boundary_seed(self, particle, condition):
         s = self.seed_scale * self._row_factor(condition)  # kappa ∝ the row's rate
@@ -186,27 +167,14 @@ class NeffAlpExperiment(MarchingExperiment):
         alp.prepare(conditions)
         rho = alp.get_energy_density().reshape(-1).cpu().numpy()
         alp.prepare(self.condition0)
-        return delta_neff(rho, self.clock.tau(logx), self.clock.temperature(logx))
-
-    def _readout(self, logx):
-        """Delta N_eff per eval row at a committed logx."""
-        c = self.curves
-        c["x_clock"].append(math.exp(logx))
-        c["T_gev"].append(self.clock.temperature(logx))
-        c["dneff"].append(self.dneff_rows(logx, self.eval_conditions).tolist())
+        return delta_neff(rho, self.clock.tau(logx), self.clock.temperature(logx), self.clock.dof)
 
     def _record_start(self):
-        self._readout(self.logx0)
+        self._append_march_curves(self.logx_start, None, None)
 
     def _append_march_curves(self, logx, dlogx, state):
-        self._readout(logx)
-
-    def _step_line_extra(self, state, held):
-        c = self.curves
-        return [
-            *super()._step_line_extra(state, held),
-            f"T={c['T_gev'][-1]:.4g}GeV dNeff={c['dneff'][-1][len(c['dneff'][-1]) // 2]:.5e}",
-        ]
+        self.curves["x_clock"].append(math.exp(logx))
+        self.curves["dneff"].append(self.dneff_rows(logx, self.eval_conditions).tolist())
 
     def train(self):
         super().train()
@@ -218,22 +186,9 @@ class NeffAlpExperiment(MarchingExperiment):
             return
         arrays = {k: np.asarray(v) for k, v in self.curves.items()}  # dneff: (commits, rows)
         arrays["coupling"] = np.asarray(self._eval_couplings())
-        coupling = (
-            {"g_gev": float(a.g_gev), "t_in_gev": float(a.t_in_gev)}
-            if self.channel == "primakoff"
-            else {"fa_gev": float(a.fa_gev)}
-        )
-        meta = dict(
-            run_meta(cfg, device=self.device, wall_s=self.march_wall_s),
-            channel=self.channel,
-            m_gev=self.m_gev,
-            x0=self.clock.x0,
-            seed_efolds=float(a.seed_efolds),
-            log_width=float(a.log_width),
-            **coupling,
-        )
+        meta = run_meta(cfg, device=self.device, wall_s=self.march_wall_s)
+        meta["channel"] = self.channel
+        if self.channel == "primakoff":
+            meta["t_in_gev"] = float(a.t_in_gev)
         arrays["meta"] = json.dumps(meta)
-        LOGGER.info(
-            f"Delta N_eff ({coupling}): {arrays['dneff'][-1][len(arrays['coupling']) // 2]:.6e}"
-        )
         LOGGER.info(f"Wrote npz {save_npz(cfg.run_dir, 'alp', arrays)}")

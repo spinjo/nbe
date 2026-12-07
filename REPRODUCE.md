@@ -8,7 +8,9 @@ Run all commands from the repository root. Each `paper/<name>.py` draws `paper/<
 data in `paper/<name>/` where it needs any. Each `paper/*_runs.sh` runs the trainings, copies their
 outputs to `paper/`, deletes the run directories and draws the figure. The equilibrium fits and the
 collision operator at t = 0 run in minutes on a laptop GPU. The time evolutions take hours and are
-meant for a cluster. Wall times of the long runs on one A30 GPU:
+meant for a cluster. The commands pin `collision.reverse_sampling=false` (the config default is
+true): the paper's runs draw their outer rows from the outer law and their inner events forward,
+and the neutrino-decoupling configs have it off already. Wall times of the long runs on one A30 GPU:
 
 | paper | config | runs |
 |---|---|---|
@@ -79,7 +81,7 @@ bash paper/collision_runs.sh
 
 Figure 2 right: one coupling-conditional training
 ```bash
-python run.py -cn best_2to3_rho seed=0 exp_name=best_evolution run_name=coupling
+python run.py -cn best_2to3_rho seed=0 exp_name=best_evolution run_name=coupling collision.reverse_sampling=false
 mkdir -p paper/best_evolution
 cp runs/best_evolution/coupling/plots_0/coupling.npz paper/best_evolution/best_evolution.npz
 python paper/best_evolution.py
@@ -87,7 +89,8 @@ python paper/best_evolution.py
 
 Figure 6 right (Appendix D.3): gain from neural importance sampling with MadNIS
 ```bash
-python paper/best_madnis_run.py -cn best_2to3 seed=0 exp_name=best_madnis run_name=march evaluate=false
+python paper/best_madnis_run.py -cn best_2to3 seed=0 exp_name=best_madnis run_name=march evaluate=false \
+    collision.reverse_sampling=false
 python paper/best_madnis_eval.py runs/best_madnis/march
 python paper/best_madnis.py
 ```
@@ -95,12 +98,13 @@ python paper/best_madnis.py
 Figure 7 (Appendix D.4): conserved moments ψ = (1, E), (1), (E) and (), i.e. both, one or neither of
 the number and energy pins, for `best_2to2` (left) and `best_2to3` (right)
 ```bash
+OFF=collision.reverse_sampling=false
+RUN="python run.py seed=0 exp_name=best_pins evaluate=false $OFF"
 for p in 2to2 2to3; do
-  python run.py -cn best_$p seed=0 exp_name=best_pins run_name=${p}_pin_NE evaluate=false
-  python run.py -cn best_$p seed=0 exp_name=best_pins run_name=${p}_pin_N evaluate=false training.pin_energy=false
-  python run.py -cn best_$p seed=0 exp_name=best_pins run_name=${p}_pin_E evaluate=false training.pin_number=false
-  python run.py -cn best_$p seed=0 exp_name=best_pins run_name=${p}_pin_off evaluate=false \
-      training.pin_number=false training.pin_energy=false
+  $RUN -cn best_$p run_name=${p}_pin_NE particle0.pin_number=true particle0.pin_energy=true
+  $RUN -cn best_$p run_name=${p}_pin_N particle0.pin_number=true particle0.pin_energy=false
+  $RUN -cn best_$p run_name=${p}_pin_E particle0.pin_number=false particle0.pin_energy=true
+  $RUN -cn best_$p run_name=${p}_pin_off particle0.pin_number=false particle0.pin_energy=false
 done
 python paper/best_pins.py --install
 ```
@@ -125,7 +129,7 @@ for s in 0 1 2 3 4 5; do
       model.mixing.sin2_th12=0 model.mixing.sin2_th13=0 model.mixing.sin2_th23=0 \
       model.background.qed_order=0 model.background.thermal_mass=false \
       particle@particle0=equilibrium_fd particle@particle1=equilibrium_fd \
-      particle@particle2=equilibrium_fd training.pin_tol=1.0e-8
+      particle@particle2=equilibrium_fd
 done
 # + spectral distortions
 python run.py -cn neff_precision seed=0 exp_name=neff_table run_name=L1s evaluate=false \
@@ -145,7 +149,7 @@ Figure 3 left and middle: the `L3` run above and its twin with Fermi-Dirac neutr
 ```bash
 python run.py -cn neff_precision seed=0 exp_name=neff_table run_name=L3_fd evaluate=false \
     particle@particle0=equilibrium_fd particle@particle1=equilibrium_fd \
-    particle@particle2=equilibrium_fd training.pin_tol=1.0e-8
+    particle@particle2=equilibrium_fd
 python paper/neff_evolution_drop.py runs/neff_table L3
 python paper/neff_spectra_drop.py runs/neff_table --spectral L3 --ansatz L3_fd
 python paper/neff_evolution.py

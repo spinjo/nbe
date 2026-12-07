@@ -1,8 +1,9 @@
 """Collision operator for phi4 theory."""
 
+import math
 import random
 
-from beans.bath import Bath, CollisionTerm
+from beans.bath import Bath, Reaction
 from experiments.logger import LOGGER
 from experiments.phi4.amplitude import get_amp_NLO
 
@@ -71,16 +72,14 @@ class SingleParticle(Bath):
             )
             _bind_partner_self_energy(p0, coupling)
 
-        self.process_list = [
-            Phi4CollisionTerm(
-                coupling,
-                idxs_in=(0, 0),
-                idxs_out=(0, 0),
-                particles=self.particles,
-                nlo_mc_samples=nlo_mc_samples if include_NLO else None,
-            )
-        ]
-        self.process_list_by_particle = {0: list(self.process_list)}
+        reaction = Phi4Reaction(
+            coupling,
+            idxs_in=(0, 0),
+            idxs_out=(0, 0),
+            particles=self.particles,
+            nlo_mc_samples=nlo_mc_samples if include_NLO else None,
+        )
+        self.set_reactions([reaction], observed=(0,))
 
 
 class NParticles(Bath):
@@ -98,33 +97,32 @@ class NParticles(Bath):
                 coupling = max(0, rng.gauss(coupling_mean, coupling_std_rel * coupling_mean))
                 couplings[(i, j)] = couplings[(j, i)] = coupling
 
-        # "elastic": all (i,j)<->(i,j); "all": elastic + (i,i)<->(j,j)
-        self.process_list = []
-        self.process_list_by_particle = {i: [] for i in range(n)}
+        # "elastic": all (i,j)<->(i,j); "all": elastic + (i,i)<->(j,j); each reaction once
+        reactions = []
         for i in range(n):
-            for j in range(n):
+            for j in range(i, n):
                 idxs = [((i, j), (i, j))]
                 if processes == "all" and i != j:
                     idxs.append(((i, i), (j, j)))
-                for idxs_in, idxs_out in idxs:
-                    proc = Phi4CollisionTerm(
-                        couplings[(i, j)],
-                        idxs_in=idxs_in,
-                        idxs_out=idxs_out,
-                        particles=self.particles,
-                    )
-                    self.process_list.append(proc)
-                    self.process_list_by_particle[i].append(proc)
+                reactions += [
+                    Phi4Reaction(couplings[(i, j)], idxs_in=a, idxs_out=b, particles=self.particles)
+                    for a, b in idxs
+                ]
+        self.set_reactions(reactions, observed=range(n))
         LOGGER.info(f"Initialized {len(self.process_list)} processes: {self.process_list}")
 
 
-class Phi4CollisionTerm(CollisionTerm):
+class Phi4Reaction(Reaction):
     def __init__(self, coupling, *args, nlo_mc_samples=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.coupling = coupling
         self.nlo_mc_samples = nlo_mc_samples  # None = LO; the NLO amplitude is single-species
-        # 1/S! for identical final-state particles; the loop symmetry factor sits in get_amp_NLO
-        self.symmetry_factor = 2 if self.idxs_out[0] == self.idxs_out[1] else 1
+        # 1/n! per identical legs on each side; the loop symmetry factor sits in get_amp_NLO
+        self.symmetry_factor = math.prod(
+            math.factorial(side.count(i))
+            for side in (self.idxs_in, self.idxs_out)
+            for i in set(side)
+        )
 
     def get_amplitude(self, p):
         amp = self.coupling**2

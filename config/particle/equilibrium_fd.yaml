@@ -4,4 +4,4 @@ defaults:
  - equilibrium_learned
  - _self_
 
-num_quad: 32  # 16 Laguerre nodes leave the FD moments short of the fd runs' 1e-8 pin tolerance
+num_quad: 32  # the FD moments' nodes, which the pins solve on: 16 miss the pin tolerance
