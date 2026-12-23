@@ -1,4 +1,4 @@
-"""The run logger; the beans package logs through the same handlers."""
+"""The run logger; the nbe package logs through the same handlers."""
 
 import logging
 
@@ -7,7 +7,7 @@ FORMATTER = logging.Formatter(
 )
 
 LOGGER = logging.getLogger("main")
-LIBRARY_LOGGER = logging.getLogger("beans")
+LIBRARY_LOGGER = logging.getLogger("nbe")
 
 _stream_handler = logging.StreamHandler()
 _stream_handler.setFormatter(FORMATTER)

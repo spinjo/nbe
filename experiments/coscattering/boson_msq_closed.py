@@ -1,16 +1,18 @@
-"""GENERATED (impl/coscattering-singlet-triplet/mo/r24_boson_traces.py); do not edit. Closed-form spin- and
-polarisation-summed |M|^2 at theta = 1 of boson_msq's three base amplitudes (v_to_w, h_to_w, w_to_w0: unitary gauge,
-m_psi+ = m_psi0 = M) by an exact symbolic trace, as Laurent polynomials in the propagator denominators a, b (c).
-constants_<base>(masses, couplings) -> k, kernel_<base>(s, t, k) -> sum |M|^2, s = (p1 + p2)^2, t = (p1 - p3)^2 of
-chi(p1) X(p2) -> Y(p3) psi(p4); any consistent mass unit. fp64: <= 1e-13 of 50-digit arithmetic from threshold to
-sqrt(s) - threshold = 5 TeV at m 490, M 500."""
+"""Generated closed forms from symbolic traces, not to be edited by hand: spin- and
+polarisation-summed |M|^2 at theta = 1 of boson_msq's three base amplitudes (v_to_w, h_to_w,
+w_to_w0: unitary gauge, m_psi2+ = m_psi2_0 = M) by an exact symbolic trace, as Laurent polynomials
+in the propagator denominators a, b (c). constants_<base>(masses, couplings) -> k, kernel_<base>(s,
+t, k) -> sum |M|^2, s = (p1 + p2)^2, t = (p1 - p3)^2 of psi1(p1) X(p2) -> Y(p3) psi2(p4); any
+consistent mass unit. fp64: <= 1e-13 of 50-digit arithmetic from threshold to sqrt(s) -
+threshold = 5 TeV at m 490, M 500."""
 
 import torch
 
 
 def constants_v_to_w(m, M, mv, mw, cv, g):
-    """chi(p1) V(p2) -> W-(p3) psi+(p4), V = Z (mv = m_Z, cv = g c_W) or the photon (mv = 0, cv = e): its formula is the
-    m_V -> 0 limit (the V current is conserved at m_psi+ = m_psi0). a = t - M^2 (psi+ exchange), b = u - m_W^2 (W)."""
+    """psi1(p1) V(p2) -> W-(p3) psi2+(p4), V = Z (mv = m_Z, cv = g c_W) or the photon (mv = 0, cv =
+    e): its formula is the m_V -> 0 limit (the V current is conserved at m_psi2+ = m_psi2_0). a =
+    t - M^2 (psi2+ exchange), b = u - m_W^2 (W)."""
     cc = cv**2 * g**2
     return (
         M**2,  # a
@@ -176,7 +178,8 @@ def constants_v_to_w(m, M, mv, mw, cv, g):
 
 @torch.compile
 def kernel_v_to_w(s, t, k):
-    """k = constants_v_to_w(...): k[0..1] the denominators' shifts, k[2..] the coefficient of each monomial."""
+    """k = constants_v_to_w(...): k[0..1] the denominators' shifts, k[2..] the coefficient of each
+    monomial."""
     a = t - k[0]
     b = k[1] - s - t
     ia, ib = 1 / a, 1 / b
@@ -196,7 +199,7 @@ def kernel_v_to_w(s, t, k):
 
 
 def constants_h_to_w(m, M, mw, mh, g):
-    """chi(p1) h(p2) -> W-(p3) psi+(p4); a = s - M^2 (psi0 in s), b = u - m_W^2 (W exchange)."""
+    """psi1(p1) h(p2) -> W-(p3) psi2+(p4); a = s - M^2 (psi2_0 in s), b = u - m_W^2 (W exchange)."""
     cc = g**4
     return (
         M**2,  # a
@@ -310,7 +313,8 @@ def constants_h_to_w(m, M, mw, mh, g):
 
 @torch.compile
 def kernel_h_to_w(s, t, k):
-    """k = constants_h_to_w(...): k[0..1] the denominators' shifts, k[2..] the coefficient of each monomial."""
+    """k = constants_h_to_w(...): k[0..1] the denominators' shifts, k[2..] the coefficient of each
+    monomial."""
     a = s - k[0]
     b = k[1] - s - t
     ia, ib = 1 / a, 1 / b
@@ -330,8 +334,8 @@ def kernel_h_to_w(s, t, k):
 
 
 def constants_w_to_w0(m, M, mw, mh, g):
-    """chi(p1) W+(p2) -> W+(p3) psi0(p4); a = s - M^2 (psi+ in s), b = t - M^2 (crossed psi exchange, momentum p1 - p3),
-    c = u - m_h^2 (h exchange)."""
+    """psi1(p1) W+(p2) -> W+(p3) psi2_0(p4); a = s - M^2 (psi2+ in s), b = t - M^2 (crossed psi2
+    exchange, momentum p1 - p3), c = u - m_h^2 (h exchange)."""
     cc = g**4
     return (
         M**2,  # a
@@ -479,7 +483,8 @@ def constants_w_to_w0(m, M, mw, mh, g):
 
 @torch.compile
 def kernel_w_to_w0(s, t, k):
-    """k = constants_w_to_w0(...): k[0..2] the denominators' shifts, k[3..] the coefficient of each monomial."""
+    """k = constants_w_to_w0(...): k[0..2] the denominators' shifts, k[3..] the coefficient of each
+    monomial."""
     a = s - k[0]
     b = t - k[1]
     c = k[2] - s - t

@@ -1,10 +1,9 @@
 # Electrophilic Co-SIMP (2002.04038): chi chi e <-> chibar e at one parameter point;
-# impl/cosimp-electrophilic-hot-kick.md. chi (chi + chibar, g = 2) against e+- at the photon T.
-# model.variant: fbe (learned f), nbe (mu at the bath T), cbe (own T and mu).
+# chi (chi + chibar, g = 2) against e+- at the photon T.
 defaults:
  - particle@particle0: learned
- - particle@nbe: equilibrium_mu
- - particle@cbe: equilibrium_learned
+ - particle@eq_mu: eq_mu
+ - particle@eq_muT: eq_muT
  - march
  - default
  - _self_
@@ -13,47 +12,30 @@ exp_type: cosimp
 exp_name: cosimp
 
 model:
- variant: fbe
- statistics: boltzmann  # as Eq. (1) and the reference
- mass: 1.0
- mass0: 1.0
- temperature: 1.0
- dofs: 2                # chi, chibar merged (n the total density)
- m_gev: 1.5e-4          # M = 150 keV (D2)
- sigma_v2: 7.786e16     # <sigma v^2>_0 [GeV^-5]: Eq. (1) with r = 1 gives Omega h^2 = 0.12 (D3)
- kappa_self: 1.0        # sigma_self over the paper's estimate (Suppl.); 0 = no term (D5)
+ variant: learned       # learned: learned f | eq_mu: mu at the bath T | eq_muT: own T and mu
+ m_gev: 1.5e-4          # M = 150 keV
+ sigma_v2: 7.786e16     # <sigma v^2>_0 [GeV^-5]: Eq. (1) with r = 1 gives Omega h^2 = 0.12
+ kappa_self: 1.0        # sigma_self over the paper's estimate (Suppl.); 0 = no term
 
 bath:
  _target_: experiments.cosimp.bath.CosimpBath
 
 particle0:
- freezeout_eta: true    # n/n_eq grows by many e-folds
+ exponential_eta: true  # n/n_eq grows by many e-folds
 
-nbe:
- freezeout_eta: true
+eq_mu:
+ exponential_eta: true
 
-cbe:
- freezeout_eta: true
-
-particles:
- _target_: torch.nn.ModuleList
- modules:
-  - ${particle0}
+eq_muT:
+ exponential_eta: true
 
 evolution:
- logx_min: 2.079442     # z = 8: chemical equilibrium for every variant (D6)
+ logx_min: 2.079442     # z = 8: chemical equilibrium for every variant
  logx_max: 4.094345     # z = 60: M Y at its frozen value
- dlogx: 0.01
  dlogx_min: 0.0025      # the default floor binds on most early steps
 
 picard:
  max_iters: 100         # small kappa_self needs more iterates than the default
 
 collision:
- nsamples: 1000         # late single inner events at the 2 -> 3 threshold set whole steps at fewer
- reverse_sampling_outer: true  # the 2 -> 3 inverse needs the electron tail
- reverse_sampling_inner: true
-
-evaluation:
- grid_size: 1000
- nsamples: 250
+ nsamples: 1000         # late single events at the 2 -> 3 threshold set whole steps at fewer

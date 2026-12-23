@@ -5,12 +5,12 @@ import math
 
 import torch
 
-from beans.bath import CollisionTerm, Reaction
-from beans.kinematics import UNIFORM_ANGLE_DENSITY
 from experiments.base_experiment import BaseExperiment
 from experiments.eval_utils import setpoint_vals, validation_grid
 from experiments.logger import LOGGER
 from experiments.plots import F_LABELS, P_LABELS, plot_setpoints, plot_training_metric
+from nbe.bath import CollisionTerm, Reaction
+from nbe.kinematics import UNIFORM_ANGLE_DENSITY
 
 # int_0^inf y f dy / T^2 of a massless species at mu = 0
 LEG_WEIGHT = {"bose": math.pi**2 / 6, "fermi": math.pi**2 / 12, "boltzmann": 1.0}
@@ -65,21 +65,19 @@ class DetailedBalanceExperiment(BaseExperiment):
         LOGGER.info(f"Collision integral = {integrand.mean().item():.2e} +/- {stderr.item():.2e}")
 
     def plot_training(self):
-        self._render_plots(
-            _plot_loss,
-            {
-                "train": self.train_loss,
-                "val": self.val_loss,
-                "val_step": self.val_metrics["step"],
-                "lr": self.train_lr,
-            },
-        )
+        curves = {
+            "train": self.train_loss,
+            "val": self.val_loss,
+            "val_step": self.val_step,
+            "lr": self.train_lr,
+        }
+        _plot_loss(self.cfg, self._plot_dir(), curves)
 
     @torch.no_grad()
     def plot(self):
         self.particle.prepare(self.condition0)
         final_fit = {len(self.train_loss): setpoint_vals(self.particle, self.val_z)}
-        self._render_plots(_plot_fit, final_fit)
+        _plot_fit(self.cfg, self._plot_dir(), final_fit)
 
 
 def _plot_loss(cfg, plot_path, curves):

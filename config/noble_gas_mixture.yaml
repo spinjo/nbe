@@ -1,5 +1,5 @@
-# App. E: a four-component extension of noble_gas.yaml from Table 7, Ne-Ar-Kr-Xe (He's mass ratio
-# 33 to Xe is left out); all else as there
+# 2608.23022 App. E: a four-component extension of noble_gas.yaml from Table 7, Ne-Ar-Kr-Xe (He's
+# mass ratio 33 to Xe is left out); all else as there
 defaults:
  - noble_gas
  - _self_
@@ -16,5 +16,4 @@ model:
 
 # denser than Ne-Ar: Ne heats faster at t = 0, so the self-start step is smaller
 evolution:
- dlogx: 0.002
  dlogx_min: 0.002

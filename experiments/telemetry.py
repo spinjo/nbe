@@ -2,6 +2,7 @@
 
 import time
 
+import numpy as np
 import torch
 
 
@@ -58,9 +59,7 @@ class Telemetry:
         ]
 
     def step_line(self, clock_str):
-        """The per-step line from the open slot, the same for every experiment: step size, Picard
-        iterations, step error and fit residual in error-band units, outer ESS, the Picard exit
-        and the rejected attempts before this one."""
+        """The per-step log line off the open slot."""
         s = self._open_step
         parts = [clock_str, f"dt={s['dt']:.3g}"]
         if s.get("iters") is not None:
@@ -82,8 +81,7 @@ class Telemetry:
         """Persist every curve to one npz. Step scalars -> step/<name> float64 with NaN holes;
         string curves -> int16 codes plus a legend/<name> array; per-species -> spec/<name>
         (n_steps, n_species); per-Picard -> flat picard/<name>_vals plus picard/<name>_lens;
-        set_aux -> aux/<name>. Scan and paper scripts read this layout with a plain np.load."""
-        import numpy as np
+        set_aux -> aux/<name>."""
 
         def floats(values):
             return np.asarray([np.nan if v is None else float(v) for v in values], dtype=np.float64)
@@ -160,9 +158,8 @@ def _drifts(new, old, eps):
 
 
 class StepRecorder:
-    """ODEStepper observer filling the open Telemetry slot; the collision, flow-training and pin
-    walls are timed around the bath's and the stepper's own calls, so build one recorder per bath.
-    meters are extra callables(stepper) -> stats dict."""
+    """ODEStepper observer filling the open Telemetry slot. It wraps the bath's calls to time them,
+    so build one per bath; meters are extra callables(stepper) -> stats dict."""
 
     def __init__(self, telemetry, bath, meters=()):
         self.tel = telemetry
@@ -220,20 +217,12 @@ class StepRecorder:
             return
         # a process whose batch was skipped contributes None
         mad = [d for d in self._madnis_diag.values() if d is not None]
-        for key, reduce in (("gnorm", _mean), ("ess", _mean), ("masked", max)):
-            tel.rec_iter(f"madnis_{key}", _fold([d[key] for d in mad], reduce))
-
-    def _reverse_rows(self, itr):
-        """collision.reverse_sampling_outer: per species the shares of reverse and empty rows and
-        the Kish fraction of the row weights p/rho."""
-        stats = [live.reverse for live in itr.live]
-        for key in ("reverse_share", "empty_share", "row_ess"):
-            self.tel.rec_species(key, [None if st is None else float(st[key]) for st in stats])
+        for key in ("gnorm", "ess"):
+            tel.rec_iter(f"madnis_{key}", _fold([d[key] for d in mad], _mean))
 
     @torch.no_grad()
-    def on_step_end(self, stepper, condition, itr, cfl, result):
+    def on_step_end(self, stepper, itr, cfl, result):
         tel, eps = self.tel, stepper.eps
-        _record(tel, stepper.pins.stats())
         for meter in self.meters:
             _record(tel, meter(stepper))
         # a conditional march redraws the prior rows, so the mean delta would read the draw
@@ -246,20 +235,18 @@ class StepRecorder:
             free_b, total_b = torch.cuda.mem_get_info()
             tel.rec("gpu_used_gb", (total_b - free_b) / 1024**3)
             tel.rec("gpu_peak_gb", torch.cuda.max_memory_allocated() / 1024**3)
-        # reliability of the flux weights s/q, clamped since outer_log_prob underflows in the tail
+        # reliability of the flux weights s/q, clamped since skewed_log_prob underflows in the tail
         live = [
             (s.step_term.reshape(-1), s.std.reshape(-1), q.reshape(-1).clamp(min=eps))
             for s, q in zip(itr.live, itr.qs, strict=True)
         ]
         tel.rec_species("ess", [_ess(st / q) for st, _, q in live])
-        if stepper.bath.reverse_sampling_outer:
-            self._reverse_rows(itr)
-        # this step's inner-budget and reverse-row splits (step/share_<ip>_<k>, step/beta_<ip>_<k>)
-        for name, shares in stepper.bath.allocation_shares().items():
-            for k, s in enumerate(shares):
-                tel.rec(f"{name}_{k}", float(s))
-        # the in-march analogue of the paper sigma_bar, comparable at equal collision.nsamples; a
-        # noise-free species has none, it would read as the clamp
+        if stepper.bath.backward_test_momenta:
+            # per species the shares of backward and empty rows, and the Kish fraction of p/rho
+            stats = [s.backward for s in itr.live]
+            for key in ("backward_share", "empty_share", "row_ess"):
+                tel.rec_species(key, [None if st is None else float(st[key]) for st in stats])
+        # the in-march analogue of 2608.23022's sigma_bar; a noise-free species would read the clamp
         sigma_rel = []
         for st, std, q in live:
             if std.abs().max() <= eps:
@@ -272,5 +259,5 @@ class StepRecorder:
         tel.rec("fres", result["fres"])
         tel.rec("err", result["err"])
         tel.rec("cfl", cfl)
-        for key in ("iters", "flag", "reason", "converged", "rho"):
+        for key in ("iters", "flag", "reason", "converged"):
             tel.rec(key, result[key])

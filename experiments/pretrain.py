@@ -6,8 +6,7 @@ from experiments.logger import LOGGER
 
 
 def _plateaued(history, patience=50, tol=0.02, window=25):
-    """True once the window-wide mean of a noisy curve has improved by less than tol (relative)
-    over the last patience iterations."""
+    """Whether the windowed mean gained less than tol (relative) over the last patience entries."""
     if len(history) < patience + window:
         return False
     now = sum(history[-window:]) / window
@@ -15,13 +14,8 @@ def _plateaued(history, patience=50, tol=0.02, window=25):
     return abs(before - now) <= tol * abs(before)
 
 
-def madnis_pretrain(stepper, bath, cfg, *, logx0):
-    """Train only the MadNIS flow at the march's start state, each iteration mirroring one Picard
-    iterate's sampling. No-op unless collision.madnis.pretrain.enabled."""
-    mad = cfg.collision.madnis
-    if not (mad.enabled and mad.pretrain.enabled):
-        return
-    pre = mad.pretrain
+def madnis_pretrain(stepper, bath, pre, *, logx0):
+    """Train only the MadNIS flow at the march's start state, sampling as a Picard iterate does."""
     iterations, nsamples, batchsize = int(pre.iterations), int(pre.nsamples), int(pre.batchsize)
 
     ess_by_process = {}
@@ -35,7 +29,7 @@ def madnis_pretrain(stepper, bath, cfg, *, logx0):
             p.set_logx(logx0)
             p.prepare(condition)
         for j in range(len(stepper.particles)):
-            y, rows = stepper.draw_outer(j)
+            y, rows = stepper.draw_test_momenta(j)
             stepper.step_term(j, y.reshape(-1).detach(), nsamples, rows=rows)
         live = {name: d for name, d in bath.madnis.training_step().items() if d is not None}
         if not live:
@@ -56,10 +50,9 @@ def madnis_pretrain(stepper, bath, cfg, *, logx0):
     )
 
 
-def enforce_pretrain_gate(exp, evaluate, retrain, *, fail_hint):
-    """Shared pretrain-gate verdict with retry. evaluate returns (rel, desc); on FAIL, retrain up to
-    pretrain.gate_retries times, first redrawing the particles from per-attempt sub-seeds when
-    pretrain.reinit_on_retry is set."""
+def enforce_pretrain_gate(exp, evaluate, retrain):
+    """The gate verdict: evaluate returns (rel, desc); a fail retrains, pretrain.gate_retries times
+    at most, on reseeded particles when pretrain.reinit_on_retry is set."""
     pre = exp.cfg.pretrain
     retries = int(pre.gate_retries)
     for attempt in range(retries + 1):
@@ -79,7 +72,7 @@ def enforce_pretrain_gate(exp, evaluate, retrain, *, fail_hint):
             retrain()
         elif pre.gate_strict:
             raise RuntimeError(
-                f"{msg} -- {fail_hint} (set pretrain.gate_strict=false to march anyway)."
+                f"{msg}, refusing to march (set pretrain.gate_strict=false to march anyway)"
             )
         else:
             LOGGER.warning(f"{msg}, marching anyway (pretrain.gate_strict=false)")

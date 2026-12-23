@@ -1,5 +1,5 @@
 """Vanilla N1 leptogenesis (2605.16540 Fig. 5): f_N(z, y) and N_B-L(z) marched together in ln z.
-model.variant fbe learns f_N, nbe a chemical potential at the bath T. N_B-L is a LearnedScalar
+model.variant learned learns f_N, eq_mu a chemical potential at the bath T. N_B-L is a LearnedScalar
 with dN_B-L/dz = eps S - N_B-L W from the learned f_N; an optional condition axis puts K on rows."""
 
 import json
@@ -8,38 +8,37 @@ import math
 import numpy as np
 import torch
 from hydra.utils import instantiate
-from omegaconf import OmegaConf, open_dict
+from omegaconf import open_dict
 
-from beans.condition import ConditionPrior, LogAxis
-from beans.generator import pad_like
-from beans.scalar import ScalarRate
 from experiments.base_experiment import apply_species_spec
 from experiments.freeze_in import FreezeInIC
 from experiments.logger import LOGGER
 from experiments.march_experiment import MarchingExperiment
 from experiments.provenance import run_meta, save_npz
+from nbe.condition import ConditionPrior, LogAxis
+from nbe.generator import pad_like
+from nbe.scalar import ScalarRate
 
 from . import amplitudes as amp
 from .bath import make_partners
-from .plots import eval_plotter, train_plotter
+from .plots import train_plotter
 
 SEED_Y = (-2.5, 2.0, 19)  # log10 y nodes of the seed's kappa table
-VARIANTS = ("fbe", "nbe")  # model.variant
+VARIANTS = ("learned", "eq_mu")  # model.variant
 Y_READ = np.geomspace(0.03, 40.0, 25)  # f_N readout grid y = p/T per commit
 
 
-class LeptoExperiment(MarchingExperiment):
+class VanillaLeptogenesisExperiment(MarchingExperiment):
     _train_plotter = staticmethod(train_plotter)
-    _eval_plotter = staticmethod(eval_plotter)
 
     def init_physics_pre(self):
         variant = self.cfg.model.variant
         assert variant in VARIANTS, f"model.variant must be one of {VARIANTS}"
-        if variant == "nbe":  # N1 = the nbe block with particle0's species keys
+        if variant == "eq_mu":  # N1 = the eq_mu block with particle0's species keys
             with open_dict(self.cfg):
-                self.cfg.particle0 = apply_species_spec(self.cfg.nbe, self.cfg.particle0)
-        decades = self.cfg.condition.K_decades
-        prior = ConditionPrior(K=None if decades is None else LogAxis(decades))
+                self.cfg.particle0 = apply_species_spec(self.cfg.eq_mu, self.cfg.particle0)
+        width = float(self.cfg.model.log_K_width)
+        prior = ConditionPrior(K=LogAxis(width) if width > 0.0 else None)
         self.condition_prior = prior
         self.cfg.particle0.condition_dim = prior.dim
         self.cfg.asymmetry.scalar.condition_dim = prior.dim
@@ -47,14 +46,6 @@ class LeptoExperiment(MarchingExperiment):
     def _condition_counts(self):
         ev = self.cfg.evaluation
         return {"K": int(ev.num_K)}, ev.gate_points
-
-    def _row_couplings(self):
-        """The bath's K per condition row on a K axis."""
-        prior = self.condition_prior
-        if "K" not in prior:
-            return {}
-        k0 = float(self.cfg.bath.K)
-        return {"K": lambda c: k0 * prior.value("K", c)}
 
     def init_physics_post(self):
         a = self.cfg.asymmetry
@@ -67,7 +58,7 @@ class LeptoExperiment(MarchingExperiment):
         self.bath = self._make_bath(
             torch.nn.ModuleList([*self.particles, *self.partners]),
             mP=amp.M_PL / amp.M1_GEV,
-            **self._row_couplings(),
+            K=self._k_rows,
         )
         self.n_bl = instantiate(a.scalar).to(**kw)
         self.n_bl.rate = self._bl_rate
@@ -107,7 +98,8 @@ class LeptoExperiment(MarchingExperiment):
     @torch.no_grad()
     def _bl_rate(self, condition):
         """ScalarRate of s = N_B-L/u per row: z (eps S/u - s W), its pin response, MC std and
-        kappa z W; the kernels run on every condition row, then the species return to condition."""
+        stiffness z W; the kernels run on every condition row, then the species return to
+        condition."""
         a, eps = self.cfg.asymmetry, float(self.cfg.model.epsilon)
         z = math.exp(self.particles[0].logx)
         u = self._bl_unit(condition)
@@ -125,7 +117,7 @@ class LeptoExperiment(MarchingExperiment):
         response = {
             q: z * (src.unsqueeze(-1) * dS - b.unsqueeze(-1) * dW) for q, (dS, dW) in dSW.items()
         }
-        return ScalarRate(rate, response, std=std, kappa=(z * W).expand_as(b))
+        return ScalarRate(rate, response, std=std, stiffness=(z * W).expand_as(b))
 
     def _pretrain_prepare(self):
         super()._pretrain_prepare()
@@ -161,12 +153,16 @@ class LeptoExperiment(MarchingExperiment):
             return prior.value("K", condition).reshape(-1)
         return condition.new_ones(condition.shape[0])
 
+    def _k_rows(self, condition):
+        """(rows,) the bath's K per condition row."""
+        return float(self.cfg.bath.K) * self._k_scale(condition)
+
     def _boundary_seed(self, particle, condition):
         if particle is not self.particles[0] or self.seed is None:
             return None  # model.thermal_ic: f_N(z0) = f_eq
         k = self._k_scale(condition)
         log_n = self.seed.log_number(k)
-        if self.cfg.model.variant == "fbe":
+        if self.cfg.model.variant == "learned":
             return (lambda y: self.seed.occupancy(y, pad_like(k, y))), log_n
         z0 = math.exp(self.logx0)
         mu = seed_mu(self.seed, z0, log_n)
@@ -210,9 +206,8 @@ class LeptoExperiment(MarchingExperiment):
         )
         arrays = dict({k: np.asarray(v) for k, v in self.curves.items()}, y_read=Y_READ)
         if self.condition_prior.dim:
-            k = self._row_couplings()["K"](self.eval_conditions)
-            arrays["K_rows"] = k.reshape(-1).cpu().numpy()
-            meta["condition"] = OmegaConf.to_container(cfg.condition)
+            arrays["K_rows"] = self._k_rows(self.eval_conditions).cpu().numpy()
+            meta["log_K_width"] = float(cfg.model.log_K_width)
         LOGGER.info(f"N_BL(z = {arrays['z'][-1]:.4g}) = {arrays['N_BL'][-1]:.6e}")
         path = save_npz(cfg.run_dir, "curves", dict(arrays, meta=json.dumps(meta)))
         LOGGER.info(f"Wrote curves npz {path}")

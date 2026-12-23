@@ -6,14 +6,14 @@ import math
 import numpy as np
 import torch
 
-from beans.condition import ConditionPrior, LogAxis
-from beans.particle import EquilibriumParticle
 from experiments.freeze_in import FreezeInIC
 from experiments.gstar import SMClock, degrees_of_freedom
 from experiments.logger import LOGGER
 from experiments.march_experiment import MarchingExperiment
-from experiments.plots import plot_common, plot_xdependence
+from experiments.plots import plot_common
 from experiments.provenance import run_meta, save_npz
+from nbe.condition import ConditionPrior, LogAxis
+from nbe.particle import EquilibriumParticle
 
 from .bath import (
     ALPHA,
@@ -37,17 +37,10 @@ def delta_neff(rho_a, tau, T_gev, dof):
     return 8 / 7 * (11 / 4) ** (4 / 3) * rho_a / (math.pi**2 / 15 * tau**4) * h ** (4 / 3)
 
 
-def eval_plotter(cfg, plot_path, plot_dict):
-    if plot_dict["eval_x"]:
-        p = {k: plot_dict[k] for k in ("clock_label", "log_clock")}
-        plot_xdependence(plot_path, plot_dict["eval_x"], plot_dict["xdependence"], **p)
-
-
 class NeffAlpExperiment(MarchingExperiment):
     """model.alp_coupling.channel: e | mu | tau (fa_gev) or primakoff (g_gev, t_in_gev)."""
 
     _train_plotter = staticmethod(plot_common)
-    _eval_plotter = staticmethod(eval_plotter)
 
     def init_physics_pre(self):
         a = self.cfg.model.alp_coupling
@@ -105,7 +98,7 @@ class NeffAlpExperiment(MarchingExperiment):
                 targets += [(m, q * q, 3) for m, q in QUARKS.values()]
         else:
             targets = [(self.m_gev, 1.0, 1)]
-        # fermions cross m/T ~ 0.1 inside the window: hermgauss throughout (beans/particle.py)
+        # fermions cross m/T ~ 0.1 inside the window: hermgauss throughout (nbe/particle.py)
         self.partners = [partner(0.0, 2, "bose")] + [
             partner(m, 4 * n_c, "fermi", quadrature="hermgauss") for m, _, n_c in targets
         ]

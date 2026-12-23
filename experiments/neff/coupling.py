@@ -3,8 +3,8 @@ exact quadrature and handed to the bath once per Picard iterate."""
 
 import torch
 
-from beans.bath import MomentSource
-from beans.natgrad.moments import moments_on
+from nbe.bath import MomentSource
+from nbe.natgrad.moments import moments_on
 
 
 class EnergyFluxCoupling:
@@ -27,26 +27,21 @@ class EnergyFluxCoupling:
         return term
 
     @torch.no_grad()
-    def _replay_rungs(self, stepper, condition, frozen, history):
-        """{j: [rho(g_minus), *rho(g_prevs)]}: each coupled species' history rungs on `condition`'s
-        control points, closed forms at the live mass."""
+    def _hoist(self, stepper, condition, frozen, history):
+        """_snapshots = {j: [rho(g_minus), *rho(g_prevs)]}: each coupled species' history rungs on
+        the batch rows, closed forms at the live mass, constant over the attempt's Picard
+        iterates."""
         coupled = self.coupling_source_ips()
         params_minus, consts_minus = frozen
         olds, _ = history
-        rungs = {}
+        self._snapshots = {}
         for j, (p, ip) in enumerate(zip(stepper.particles, stepper.ips, strict=True)):
             if ip in coupled:
                 pairs = [(params_minus[j], consts_minus[j]), *(c and c[j] for c in olds)]
-                rungs[j] = [
+                self._snapshots[j] = [
                     None if r is None else moments_on(p, condition, *r, mass=p.mass)[1]
                     for r in pairs
                 ]
-        return rungs
-
-    @torch.no_grad()
-    def _hoist(self, stepper, condition, frozen, history):
-        """The rungs on the batch rows, constant over the attempt's Picard iterates."""
-        self._snapshots = self._replay_rungs(stepper, condition, frozen, history)
         self._snap_condition = condition
 
     def _pinned_sources(self):
@@ -78,15 +73,14 @@ class EnergyFluxCoupling:
             for j, rhos in self._snapshots.items()
         }
         self.set_coupling_source(sources)
-        self._attempt = (stepper, frozen, history, dlogx, it)
         self._live = {}
         self._iterate_at = (condition, coef, it)
 
     @torch.no_grad()
     def source_std(self, like):
-        """MC std of the summed flux per control point, shaped like `like`: each coupled species'
-        target noise coef*std/(1 + coef*kappa) through its energy moment, pooled per condition; zero
-        at iterate 0, where the fit is still the committed snapshot."""
+        """MC std of the summed flux per control point: each species' target noise
+        coef*std/(1 + coef*stiffness) via its energy moment, pooled per condition; 0 at iterate
+        0."""
         at = self._iterate_at
         if not self.coupling_source_ips() or at is None or at[2] == 0:
             return torch.zeros_like(like)
@@ -97,11 +91,11 @@ class EnergyFluxCoupling:
         for ip in self.coupling_source_ips():
             p, y, live, w = self._source_rows(ip, condition)
             std = coef * live.std.reshape(-1)
-            if live.kappa is not None:
-                std = std / (1.0 + coef * live.kappa.reshape(-1))
+            if live.stiffness is not None:
+                std = std / (1.0 + coef * live.stiffness.reshape(-1))
             g = p.fit_quantity(condition, y).reshape(-1)
-            num = like.new_zeros(n).index_add_(0, group, (w * p.to_number_units(y, std)).square())
-            den = like.new_zeros(n).index_add_(0, group, w * p.to_number_units(y, g))
+            num = like.new_zeros(n).index_add_(0, group, (w * std).square())
+            den = like.new_zeros(n).index_add_(0, group, w * g)
             rel = num.sqrt() / den.abs().clamp(min=torch.finfo(den.dtype).tiny)
             var = var + (p.get_energy_density().reshape(-1) * rel[group]).square()
         return var.sqrt() / coef
@@ -115,22 +109,20 @@ class EnergyFluxCoupling:
 
     def _source_rows(self, ip, condition):
         """(particle, y, CollisionStepTerm, E/rho) of coupled species ip on this iterate's draw, rho
-        the rows' density (the term's row_weight is 1/rho; None: the outer law p)."""
+        the rows' density (the term's row_weight is 1/rho; None: the skewed density p)."""
         assert ip in self._live, "the flux's node must march after the species that feed it"
         p, (y, live) = self.particles[ip], self._live[ip]
         y = y.reshape(-1)
         if live.row_weight is None:
-            row_weight = 1.0 / p.outer_log_prob(y).reshape(-1).exp()
+            row_weight = 1.0 / p.skewed_log_prob(y).reshape(-1).exp()
         else:
             row_weight = live.row_weight.reshape(-1)
         return p, y, live, p.get_energy(y).reshape(-1) * row_weight
 
     @torch.no_grad()
     def source_moments(self, like):
-        """MomentSource of the node's -flux, rows shaped like `like`: each pinned species' flux
-        responds to its pin modes by (d rho/d a)/coef, the IS moment its own moment step moves its
-        energy by (pooled per condition), so the joint step conserves the total energy. Empty
-        outside an iterate (the MadNIS pretrain's draws), where no flux is live."""
+        """MomentSource of the node's -flux: each pinned species responds by (d rho/d a)/coef,
+        so the joint step conserves the total energy; empty outside an iterate."""
         sources = self._pinned_sources()
         if not sources or self._iterate_at is None:
             return MomentSource({})
@@ -141,26 +133,12 @@ class EnergyFluxCoupling:
         response = {}
         for ip in sources:
             p, y, _, w = self._source_rows(ip, condition)
-            wg = w * p.to_number_units(y, p.fit_quantity(condition, y).reshape(-1))
+            wg = w * p.fit_quantity(condition, y).reshape(-1)
             modes = p.pin_modes(y.unsqueeze(-1), p.get_f(y.unsqueeze(-1))).squeeze(1)
             drho = like.new_zeros(n, modes.shape[-1])
             drho.index_add_(0, group, wg.unsqueeze(-1) * modes)
             response[p] = -p.moment_scale * (drho / count.unsqueeze(-1))[group] / coef
         return MomentSource(response)
-
-    @torch.no_grad()
-    def closure_source(self, condition):
-        """The last iterate's summed coupled flux per row of `condition` (prepared by the caller):
-        closure telemetry, by before_assemble's rule, on rows the batch need not hold."""
-        if not self.coupling_source_ips():
-            return torch.zeros(condition.shape[0], dtype=condition.dtype, device=condition.device)
-        stepper, frozen, history, dlogx, it = self._attempt
-        coef, weights = stepper.scheme.history_weights(dlogx, history[1])
-        rungs = self._replay_rungs(stepper, condition, frozen, history)
-        return sum(
-            self._flux(stepper.ips[j], rhos, weights, coef, it).reshape(-1)
-            for j, rhos in rungs.items()
-        )
 
     @torch.no_grad()
     def attempt_stats(self, stepper):

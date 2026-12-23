@@ -1,11 +1,11 @@
-# Semi-production freeze-in, Bringmann et al. 2103.16572 Fig. 3 (middle curve): real scalar chi (m 1 GeV) marched
-# against psi (m 2 GeV, at the bath temperature, not marched); chi psi -> chi chi on a psi psi -> chi chi freeze-in seed.
+# Semiproduction freeze-in, Bringmann et al. 2103.16572 Fig. 3 (middle curve): real scalar phi1
+# (m 1 GeV) marched against phi2 (m 2 GeV, at the bath temperature, not marched);
+# phi1 phi2 -> phi1 phi1 on a phi2 phi2 -> phi1 phi1 freeze-in seed.
 # The other curves: lambda_tr 4.5e-7, lambda_fi 2.37e-13; lambda_tr 5.5e-7, lambda_fi 1.08e-14.
-# model.variant: fbe (learned f), nbe (mu at the bath T), cbe (own T and mu).
 defaults:
  - particle@particle0: learned
- - particle@nbe: equilibrium_mu
- - particle@cbe: equilibrium_learned
+ - particle@eq_mu: eq_mu
+ - particle@eq_muT: eq_muT
  - march
  - default
  - _self_
@@ -14,41 +14,37 @@ exp_type: semiproduction
 exp_name: semiproduction
 
 model:
- variant: fbe
- m_chi_gev: 1.0
- m_mediator: 2.0        # m_psi / m_chi
- lambda_tr: 5.0e-7      # chi psi -> chi chi, |M|^2 = lambda_tr^2
- lambda_fi: 5.53e-14    # psi psi -> chi chi, |M|^2 = lambda_fi^2
- mb_partners: false     # true: Maxwell-Boltzmann psi, the paper's <sigma v>; false: Bose psi
- lm_bounds: null        # [lo, hi] of lm = log10 m_chi/GeV for the (lm, u) march; null = one m_chi_gev
- u_bounds: null         # [lo, hi] of u = log10 lambda_tr - lm/2 (with lm_bounds); null = one lambda_tr
+ variant: learned       # learned: learned f | eq_mu: mu at the bath T | eq_muT: own T and mu
+ m_phi1_gev: 1.0
+ m_mediator: 2.0        # m_phi2 / m_phi1
+ lambda_tr: 5.0e-7      # phi1 phi2 -> phi1 phi1, |M|^2 = lambda_tr^2
+ lambda_fi: 5.53e-14    # phi2 phi2 -> phi1 phi1, |M|^2 = lambda_fi^2
+ mb_partners: false     # true: Maxwell-Boltzmann phi2, the paper's <sigma v>; false: Bose phi2
+ lm_bounds: null        # [lo, hi] of lm = log10 m_phi1/GeV, the (lm, u) march; null = one mass
+ u_bounds: null         # [lo, hi] of u = log10 lambda_tr - lm/2, with lm_bounds; null = one value
 
 bath:
- _target_: experiments.semiproduction.bath.SemiProductionBath
+ _target_: experiments.semiproduction.bath.SemiproductionBath
  lambda_tr: ${model.lambda_tr}
  lambda_fi: ${model.lambda_fi}
 
-particle0:              # chi, real scalar
+particle0:              # phi1, real scalar
  statistics: bose
  mass: 1.0
- dofs: 1
- freezeout_eta: true    # the seed starts far below n_eq
+ exponential_eta: true  # the seed starts far below n_eq
 
-nbe:                    # the (T, mu) species of the variants; particle0 gives mass and dofs
- # off: the Bose ln z = -softplus(-raw) barely moves near z ~ 1, so the pretrain's first step to the seed's tiny z
- # overshoots to f = 0
- freezeout_eta: false
+# eq_mu keeps exponential_eta off: the Bose ln z = -softplus(-raw) barely moves near z ~ 1, so the
+# pretrain's first step to the seed's tiny z overshoots to f = 0
 
-cbe:
- freezeout_eta: true
-
-particles:
- _target_: torch.nn.ModuleList
- modules:
-  - ${particle0}
+eq_muT:
+ exponential_eta: true
 
 training:
  batchsize: 4000
+
+collision:
+ backward_test_momenta: false   # leaves Y unchanged within noise and costs wall time
+ backward_channel: false
 
 evolution:
  logx_min: -7.600902    # x_phys 5e-4: the seed's x0 sits deep in the freeze-in power law
@@ -56,7 +52,3 @@ evolution:
  dlogx_max: 0.2         # the freeze-in power law is featureless
  error_norm:
   rtol: 1.0e-2
-
-evaluation:
- grid_size: 1000
- nsamples: 250

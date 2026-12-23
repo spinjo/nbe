@@ -1,8 +1,0 @@
-defaults:
- - natgrad
- - _self_
-
-natgrad:
- solver:
-  name: assembled
-  diag_shift: 1e-5

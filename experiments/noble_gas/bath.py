@@ -1,13 +1,14 @@
-"""Noble gas in a flat box (App. E): N species under hard-sphere elastic scattering, no Hubble."""
+"""Noble gas in a flat box (2608.23022 App. E): N species under hard-sphere elastic
+scattering, no Hubble."""
 
 import math
 
-from beans.bath import Bath, Reaction
+from nbe.bath import Bath, Reaction
 
 
 class HardSphere(Reaction):
     """a + b -> a + b, dsigma/dOmega = d_ab^2/4 in the CM frame: |M|^2 = 16 pi^2 s d_ab^2 at the
-    NR s = (m_a + m_b)^2 (Eq. 74), / 2 for a = b (observed at both legs)."""
+    NR s = (m_a + m_b)^2 (2608.23022 Eq. 74), / 2 for a = b (observed at both legs)."""
 
     def __init__(self, d_ab, idxs, particles):
         super().__init__(idxs, idxs, particles)

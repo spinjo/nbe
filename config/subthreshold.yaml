@@ -1,0 +1,48 @@
+# Sub-threshold ('forbidden') scalar DM, 2103.01944 Sec. 5.3 (DRAKE TH model, Figs. 7, 8).
+# phi1 against phi2 at the SM temperature; clock x_clock = x0 a, physical x from the Drees g* table.
+defaults:
+ - particle@particle0: learned
+ - particle@eq_mu: eq_mu
+ - particle@eq_muT: eq_muT
+ - march
+ - default
+ - _self_
+
+exp_type: subthreshold
+exp_name: subthreshold
+
+model:
+ variant: learned       # learned: learned f | eq_mu: mu at the bath T | eq_muT: own T and mu
+ statistics: bose       # phi1 Bose (DRAKE: Maxwell-Boltzmann)
+ mass: 1.0
+ m_gev: 100.0           # m1 (Fig. 7)
+ r: 1.07                # m2/m1; lambda(r) from lambda_r.csv: (Omega h^2)_nBE = 0.12
+ r_bounds: null         # [lo, hi]: march conditioned on r (LinearAxis); r unused
+
+bath:
+ _target_: experiments.subthreshold.bath.SubthresholdBath
+
+particle0:
+ exponential_eta: true  # Y/Y_eq grows exponentially after freeze-out
+
+eq_mu:
+ exponential_eta: true  # raw ln z = (mu - m)/T
+
+eq_muT:
+ exponential_eta: true  # ln z constant after kinetic decoupling: no window limit
+
+evolution:
+ logx_min: 2.302585     # x_clock 10 = x_phys 10: chemical and kinetic equilibrium
+ logx_max: 9.193546     # x_phys 5000: below r 1.01 phi1 still annihilates past x 500
+                        # eq_mu: pass 6.463958 (x 500), its n_eq ~ e^-x underflows fp64 near x 740
+ dlogx_min: 0.0025      # below the PI steps near x 10 (the march default would bind there)
+ dlogx_max: 0.2         # the late tail takes long steps (the march default adds steps there)
+
+picard:
+ max_iters: 100         # eq_muT first steps at x 10 need many iterates
+
+collision:              # plain MC: MadNIS's gain does not pay for its flow training
+ nsamples: 500
+
+evaluation:
+ num_r: 51              # eval rows on the r axis (odd), on r_bounds

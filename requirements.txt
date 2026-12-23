@@ -5,12 +5,14 @@ pre-commit>=3.7
 tqdm
 
 # standard science stack
-numpy
+numpy>=2.0
 matplotlib
 scipy
 
 # deep learning
-torch>=2.0.0
+torch>=2.7
 
-# project-specific: MadSpace from our fork, with the CUDA backend
-madspace @ git+https://github.com/spinjo/MadGraph7.git@improve-streams#subdirectory=madspace --config-settings=cmake.define.ENABLE_CUDA=ON
+# project-specific: MadSpace (part of MadGraph7); its Linux wheel links the CUDA 12 cuBLAS, which
+# the default torch wheels (CUDA 13) do not bring along
+madspace>=1.0.0
+nvidia-cublas-cu12; platform_system == "Linux" and platform_machine == "x86_64"

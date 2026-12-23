@@ -12,12 +12,12 @@ import numpy as np
 import torch
 
 REPO = Path(__file__).resolve().parent.parent  # this repo, not the launcher's cwd
-SOURCE_TREES = ("beans", "experiments", "config")
+SOURCE_TREES = ("nbe", "experiments", "config")
 
 
 @functools.cache
 def git_sha():
-    """Short beans commit, "-dirty" on uncommitted changes, "unknown" outside a git tree."""
+    """Short commit sha, "-dirty" on uncommitted changes, "unknown" outside a git tree."""
     try:
         sha = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], text=True, cwd=REPO, stderr=subprocess.DEVNULL
@@ -32,12 +32,13 @@ def git_sha():
 
 def source_files():
     """Repo-relative names of every file that defines what ran, sorted."""
-    return sorted(
+    files = [
         str(path.relative_to(REPO))
         for tree in SOURCE_TREES
         for path in (REPO / tree).rglob("*")
         if path.is_file() and "__pycache__" not in path.parts
-    )
+    ]
+    return sorted([*files, "run.py"])
 
 
 @functools.cache
@@ -70,15 +71,14 @@ def madspace_hash():
 def run_meta(cfg, *, device, wall_s):
     """Which tree, which run, which arithmetic; the physics keys are the caller's."""
     return dict(
-        beans_git_sha=git_sha(),
-        beans_source_hash=source_hash(),
+        nbe_git_sha=git_sha(),
+        nbe_source_hash=source_hash(),
         madspace=madspace_hash(),
         host=socket.gethostname(),
         exp_name=cfg.exp_name,
         run_name=Path(cfg.run_dir).name,
-        run_idx=cfg.run_idx,
         seed=cfg.seed,
-        jobid=cfg.jobid,  # jobid=$SLURM_JOB_ID off the sbatch line, null on the laptop
+        jobid=cfg.jobid,  # the batch system's job id if passed, else null
         dtype=str(torch.get_default_dtype()).removeprefix("torch."),
         device=str(device),
         wall_s=round(wall_s, 1),

@@ -2,7 +2,7 @@
 
 ## Neural Boltzmann Equations
 
-[![pytorch](https://img.shields.io/badge/PyTorch_2.0+-ee4c2c?logo=pytorch&logoColor=white)](https://pytorch.org/get-started/locally/)
+[![pytorch](https://img.shields.io/badge/PyTorch_2.7+-ee4c2c?logo=pytorch&logoColor=white)](https://pytorch.org/get-started/locally/)
 [![hydra](https://img.shields.io/badge/Config-Hydra_1.3-89b8cd)](https://hydra.cc/)
 [![ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 
@@ -10,12 +10,11 @@
 
 </div>
 
-This repository contains `beans`, a framework for solving early-universe Boltzmann equations with neural distribution functions, Monte Carlo collision integrals, and natural gradient time stepping. We use it for toy problems, the BEST benchmark, and a precision calculation of N_eff in the Standard Model and beyond.
+This repository contains `nbe`, a framework for solving early-universe Boltzmann equations with neural distribution functions, Monte Carlo collision integrals, and natural gradient time stepping. We use it for toy problems, the BEST benchmark, and a precision calculation of N_eff in the Standard Model and beyond.
 
-A complete explanation on how to reproduce the results of the paper is available in [REPRODUCE.md](REPRODUCE.md). This contains useful information on
-- setting up the code and the BEST reference solver
+A complete explanation on how to reproduce the results of our papers is available in [REPRODUCE.md](REPRODUCE.md). This contains useful information on
+- setting up the code
 - the runs behind each figure and table, and their compute cost
-- the N_eff calculation and its uncertainty studies
 
 ## Citation
 

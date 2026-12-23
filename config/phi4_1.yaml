@@ -6,7 +6,7 @@ defaults:
  - _self_
 
 exp_type: phi4_1
-exp_name: phi4_1_debug
+exp_name: phi4_1
 
 model:
  statistics: bose
@@ -14,16 +14,12 @@ model:
  mass: 0.0
  mass0: 1.0
  mP: 1e4
- temperature: 1.0
- dofs: 1
 
 bath:
  _target_: experiments.phi4.bath.SingleParticle
  coupling: ${model.coupling}
  mP: ${model.mP}
  mass0: ${model.mass0}
- include_NLO: false
- nlo_mc_samples: 32       # MC samples of the 1-loop integral
 
 training:
  batchsize: 300
@@ -36,11 +32,6 @@ evolution:
  logx_max: 0.0
  cfl_guard: 0.03
 
-particles:
- _target_: torch.nn.ModuleList
- modules:
-  - ${particle0}
-
-evaluation:
- grid_size: 1000
- nsamples: 500
+collision:
+ backward_test_momenta: false
+ backward_channel: false

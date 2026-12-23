@@ -1,0 +1,29 @@
+# N_eff with mixing to ~1e-5, ~18 min on one A30 GPU (108 steps). -7.6e-6 from the reference
+# 3.0439230, sd 4.8e-6 over 10 seeds; total solver uncertainty of a single run 9.6e-6.
+defaults:
+ - neff_atao
+ - _self_
+
+exp_name: neff_default
+
+evolution:
+ logx_min: -3.0             # x 0.05; x 0.025 shifts N_eff by -0.1e-6
+ logx_max: 4.0              # N_eff frozen past logx ~3.4
+ dlogx_min: 0.06
+ dlogx_max: 0.1             # step bias ~ -7e-6, the largest part of the uncertainty
+ error_norm:
+  rtol: 1.0e-5
+  atol: 1.0e-8
+
+training:
+ batchsize: 1000
+ natgrad:
+  solver:
+   diag_shift: 1e-7
+
+collision:
+ nsamples: 400              # MadNIS; 800 shifts N_eff by +2.5e-6
+ madnis:
+  enabled: true
+  pretrain:
+   enabled: true

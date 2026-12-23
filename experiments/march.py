@@ -1,15 +1,16 @@
-"""The shared x-march loop, used by phi4 / phi4_n / best / neff."""
+"""The shared march loop."""
 
 import time
 
-from beans.ode.schemes import MAX_PREV_SOLUTIONS
-from beans.particle import DegenerateProposalError
 from experiments.logger import LOGGER
+from nbe.particle import DegenerateProposalError
+
+MAX_RETRIES = 4  # per step, shrinks and resamples together
 
 
-def _retry_action(last, *, can_shrink, shrink_used, resample_used, max_retries):
-    """How to retry a failed attempt: "shrink" (pi above the floor), "resample" (same dlogx, fresh
-    draw), or None to stop. Both draw on max_retries, but a stall gets at most one resample."""
+def _retry_action(last, *, can_shrink, shrink_used, resample_used):
+    """The retry of a failed attempt: "shrink" (pi above the floor), "resample" (same dlogx, fresh
+    draw) or None to stop; a stall gets at most one resample."""
     if last["converged"]:
         return None
     if last["reason"] == "err" and not can_shrink:
@@ -18,7 +19,7 @@ def _retry_action(last, *, can_shrink, shrink_used, resample_used, max_retries):
     action = "shrink" if can_shrink else "resample"
     if action == "resample" and last["flag"] == "stall":
         return "resample" if resample_used < 1 else None
-    return action if shrink_used + resample_used < max_retries else None
+    return action if shrink_used + resample_used < MAX_RETRIES else None
 
 
 def run_march(
@@ -30,25 +31,18 @@ def run_march(
     logx0,
     logx_max,
     telemetry,
-    restart=False,
 ):
-    """Yield (logx_new, dlogx, result) per committed or held slot; a held slot is retried in place,
-    up to ev.max_holds in a row. restart: logx0 carries no scheme history, so the first step
-    self-starts at controller.restart()."""
+    """Yield (logx_new, dlogx, result) per slot; a held slot is retried in place."""
     retry_pi = ev.step_control == "pi"
-    old_solutions, dlogx_prevs = [None] * MAX_PREV_SOLUTIONS, [None] * MAX_PREV_SOLUTIONS
+    n_prev = stepper.scheme.n_prev_solutions
+    old_solutions, dlogx_prevs = [], []  # newest first
     logx, last = logx0, None
-    dlogx_restart = controller.restart() if restart else None
     consecutive_holds = 0
-    # relative: an absolute epsilon is below the float64 spacing at best's largest t_max
+    # relative: an absolute epsilon is below the float64 spacing at thermalisation's largest t_max
     end_eps = 1e-9 * max(abs(logx_max), abs(logx0), 1.0)
     while logx < logx_max - end_eps:
         slot_t0 = time.monotonic()
-        dlogx = min(
-            controller.next_dlogx(last) if dlogx_restart is None else dlogx_restart,
-            logx_max - logx,
-        )
-        dlogx_restart = None
+        dlogx = min(controller.next_dlogx(last), logx_max - logx)
         shrink_used = resample_used = 0
         rejected = []  # the reasons of this slot's rejected attempts
         while True:
@@ -71,7 +65,6 @@ def run_march(
                 can_shrink=retry_pi and dlogx > controller.dlogx_floor * (1 + 1e-9),
                 shrink_used=shrink_used,
                 resample_used=resample_used,
-                max_retries=ev.max_retries,
             )
             if action is None:
                 break
@@ -92,10 +85,10 @@ def run_march(
             consecutive_holds += 1
         else:
             trajectory.snapshot(logx_new)
-            # the next step's inner-MC split follows this committed sigma
+            # the next step's sample split and backward rows follow this step's last draw
             stepper.bath.commit_allocation()
-            old_solutions = [last["solution_carry"], *old_solutions[:-1]]
-            dlogx_prevs = [dt, *dlogx_prevs[:-1]]
+            old_solutions = [last["solution_carry"], *old_solutions][:n_prev]
+            dlogx_prevs = [dt, *dlogx_prevs][:n_prev]
             logx = logx_new
             consecutive_holds = 0
 

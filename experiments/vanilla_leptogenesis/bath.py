@@ -9,10 +9,10 @@ import math
 import torch
 from madspace import TPropagatorMapping
 
-from beans.bath import RadiationBath, Reaction
-from beans.generator import pad_like
-from beans.kinematics import minkowski_inner
-from beans.particle import EquilibriumParticle
+from nbe.bath import RadiationBath, Reaction
+from nbe.generator import pad_like
+from nbe.kinematics import minkowski_inner
+from nbe.particle import EquilibriumParticle
 
 from . import amplitudes as amp
 
@@ -47,8 +47,8 @@ class UnitScaledMapping(TPropagatorMapping):
 
 
 def per_row(v, particles, like):
-    """A coupling: the float v, or v(condition) on the condition rows, padded to like's axes."""
-    return pad_like(v(particles[0].condition).reshape(-1), like) if callable(v) else v
+    """The coupling v(condition) on the prepared condition rows, padded to like's axes."""
+    return pad_like(v(particles[0].condition).reshape(-1), like)
 
 
 def make_partners():
@@ -66,7 +66,7 @@ class LeptoProcess(Reaction):
 
 def asymmetry(term, p, pinned=()):
     """(src, wash, response) per event of a LeptoProcess observed at N (a CollisionTerm): src =
-    loss_N - gain_N (eps per N destroyed), wash = kappa_l (2/3) f_l with kappa_l = -d net_l/df_l;
+    loss_N - gain_N (eps per N destroyed), wash = D_l (2/3) f_l with D_l = -d net_l/df_l;
     response {particle: (d src, d wash)} (..., M) to the pin modes of each pinned (bath idx,
     particle)."""
     source = term.reaction.source
@@ -127,7 +127,7 @@ class SChannel(LeptoProcess):
         s = minkowski_inner(pn + pl, pn + pl)
         num = minkowski_inner(pn, pl) * minkowski_inner(pt, pq)
         pre = per_row(self.prefactor, self.particles, num)
-        return 2 * pre * num / s.square().clamp(min=self.tiny)
+        return 2 * pre * num / s.square().clamp(min=self.particles[0].tiny)
 
 
 class TChannel(LeptoProcess):
@@ -153,22 +153,18 @@ class TChannel(LeptoProcess):
         pre = per_row(self.prefactor, self.particles, num)
         mu = self.a_h * pad_like(self.particles[0].mass, t)
         keep = k[..., 1:].norm(dim=-1) - k[..., 0].abs() >= mu
-        return torch.where(keep, 4 * pre * num / t.square().clamp(min=self.tiny), 0.0)
+        tiny = self.particles[0].tiny
+        return torch.where(keep, 4 * pre * num / t.square().clamp(min=tiny), 0.0)
 
 
-class LeptoBath(RadiationBath):
-    """K: a float, or a callable of the condition rows."""
+class VanillaLeptogenesisBath(RadiationBath):
+    """K: a callable of the condition rows."""
 
     def __init__(self, particles, mP, gstar, K, a_h, madnis=None):
         super().__init__(particles, mP=mP, gstar=gstar, madnis=madnis)  # N1 left out of H
         assert len(self.particles) == 1 + len(PARTNERS)
-        self.hm = self.h_rad / mP  # H(M)/M
-        hm = self.hm
-        pre = (
-            (lambda c: amp.scattering_prefactor(K(c), hm))
-            if callable(K)
-            else amp.scattering_prefactor(K, hm)
-        )
+        self.hm = hm = self.h_rad / mP  # H(M)/M
+        pre = lambda c: amp.scattering_prefactor(K(c), hm)  # noqa: E731
         reactions = [
             N1Decay(self.particles, K, hm),
             SChannel(self.particles, pre),
@@ -190,7 +186,7 @@ class LeptoBath(RadiationBath):
         out = torch.zeros(4, rows, dtype=y.dtype, device=y.device)
         response = {}  # {particle: [dS, dW]}
         for proc in self.process_list:
-            draw = proc.sample_inner(nsamples, y)
+            draw = proc.sample_events(nsamples, y)
             p, det = draw.p, draw.det
             w = proc.count * torch.where(det > 0, proc.get_amplitude(p), 0.0) * det
             src, wash, moves = asymmetry(proc, p, self.pinned)

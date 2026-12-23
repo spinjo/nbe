@@ -1,11 +1,6 @@
-"""Non-relativistic noble gas mixture in a flat box (App. E, Munafo et al. 2014 Sec. 5.1):
-hard-sphere elastic scattering from Maxwell-Boltzmann initial conditions, marched in time t in
-logx's place.
-
-Inputs are SI (kg, m, kg/m^3, K, s). The classical NR equation depends only on m_a/m_b, T_a/T_b and
-n_b sigma_ab sqrt(T/m) t, so the run uses code units (hbar = c = k_B = 1) with
-  T_1(0) = 1, n_1 = 1, m_1 = m_over_T,  time unit t0 = 1/(n_1 pi d_1^2 sqrt(k_B T_1(0)/m_1)),
-i.e. a fictitious speed of light at m_1 c^2 = m_over_T k_B T_1(0). Corrections are O(T/m)."""
+"""Noble gas mixture in a flat box (2608.23022 App. E, Munafo et al. 2014 Sec. 5.1), marched in time
+t. SI inputs; code units T_1(0) = n_1 = 1, m_1 = m_over_T (a fictitious c, corrections O(T/m)) and
+time unit t0 = 1/(n_1 pi d_1^2 sqrt(k_B T_1(0)/m_1))."""
 
 import json
 import math
@@ -16,7 +11,7 @@ from omegaconf import OmegaConf
 
 from experiments.base_experiment import BaseExperiment
 from experiments.march_experiment import MarchingExperiment
-from experiments.noble_gas.plots import eval_plotter, train_plotter
+from experiments.noble_gas.plots import train_plotter
 from experiments.pretrain import enforce_pretrain_gate
 from experiments.provenance import run_meta
 
@@ -26,29 +21,24 @@ N_GRID = 4000
 
 
 def maxwell_f(y, mass, temperature, density):
-    """Eq. (75): n (2 pi/(m T))^(3/2) exp(-y^2/(2 m T)), per degree of freedom."""
+    """2608.23022 Eq. (75): n (2 pi/(m T))^(3/2) exp(-y^2/(2 m T)), per degree of freedom."""
     norm = density * (2 * math.pi / (mass * temperature)) ** 1.5
     return norm * torch.exp(-(y**2) / (2 * mass * temperature))
 
 
 def code_units(masses, diameters, mass_densities, temperatures, m_over_T):
-    """SI species -> code (mass, T, n, d) per species and the time unit t0 [s]; species 1 sets
-    the reference. n_code sigma_code v_code = n sigma v t0 for every pair."""
+    """SI -> per-species code (m_a, T_a(0), n_a(0)), code diameters, and the SI units (t0, T, n);
+    n_code sigma_code v_code = n sigma v t0 for every pair."""
     m, d = np.asarray(masses, float), np.asarray(diameters, float)
     T, n = np.asarray(temperatures, float), np.asarray(mass_densities, float) / m
     t0 = 1 / (n[0] * math.pi * d[0] ** 2 * math.sqrt(K_B * T[0] / m[0]))
-    code = dict(
-        mass=m_over_T * m / m[0],
-        T=T / T[0],
-        n=n / n[0],
-        d=d / d[0] * m_over_T**0.25 / math.sqrt(math.pi),
-    )
-    return code, dict(t0=t0, T=T[0], n=n[0])
+    species = np.stack([m_over_T * m / m[0], T / T[0], n / n[0]], axis=1).tolist()
+    code_d = (d / d[0] * m_over_T**0.25 / math.sqrt(math.pi)).tolist()
+    return species, code_d, dict(t0=t0, T=T[0], n=n[0])
 
 
 class NobleGasExperiment(MarchingExperiment):
     _train_plotter = staticmethod(train_plotter)
-    _eval_plotter = staticmethod(eval_plotter)
     CLOCK = "t"
     CLOCK_LABEL = r"$t/t_0$"
     LOG_CLOCK = False
@@ -56,19 +46,14 @@ class NobleGasExperiment(MarchingExperiment):
 
     def init_physics_pre(self):
         m = self.cfg.model
-        code, self.unit = code_units(
+        # T_a(0) is also species a's momentum unit
+        self.species, self.diameters, self.unit = code_units(
             m.masses, m.diameters, m.mass_densities, m.temperatures, float(m.m_over_T)
         )
-        self.diameters = [float(x) for x in code["d"]]
-        # (m_a, T_a(0), n_a(0)) in code units; T_a(0) is also species a's momentum unit
-        self.species = [
-            (float(a), float(b), float(c))
-            for a, b, c in zip(code["mass"], code["T"], code["n"], strict=True)
+        p0 = OmegaConf.to_container(self.cfg.particle0, resolve=True)
+        self.cfg.particles.modules = [
+            dict(p0, mass=mass, temperature=T0) for mass, T0, _ in self.species
         ]
-        for mass, T0, _ in self.species:
-            p = OmegaConf.to_container(self.cfg.particle0, resolve=True)
-            p["mass"], p["temperature"] = mass, T0
-            self.cfg.particles.modules.append(OmegaConf.create(p))
 
     def init_physics_post(self):
         self.bath = self._make_bath(self.particles, diameters=self.diameters)
@@ -85,62 +70,42 @@ class NobleGasExperiment(MarchingExperiment):
     def _clock_range(self):
         return 0.0, float(self.cfg.model.t_max) / self.unit["t0"]
 
-    def _index(self, particle):
-        return next(i for i, p in enumerate(self.particles) if p is particle)
-
     def _boundary_target(self, particle, y):
-        return particle.g_weight(y) * maxwell_f(y, *self.species[self._index(particle)])
+        species = self.species[list(self.particles).index(particle)]
+        return particle.g_weight(y) * maxwell_f(y, *species)
 
     @torch.no_grad()
-    def _moments(self):
-        """Per species (n_a, T_a), T_a = <y^2>/(3 m_a) of Eq. (75), on the prepared B=1 state."""
-        ns, Ts = [], []
+    def _temperatures(self):
+        """Per species T_a = <y^2>/(3 m_a) of Eq. (75), on the prepared B=1 state."""
+        Ts = []
         for particle, y, (mass, _, _) in zip(
             self.particles, self.moment_grids, self.species, strict=True
         ):
             g = y**2 * particle.get_f(y.unsqueeze(0)).squeeze(0)
-            ns.append(particle.get_number_density().item())
             Ts.append(float(torch.trapezoid(y**2 * g, y) / torch.trapezoid(g, y)) / (3 * mass))
-        return ns, Ts
+        return Ts
 
     def _check_pretrain_gate(self):
         def evaluate():
-            for particle in self.particles:
-                particle.prepare(self.condition0)
-            ns, Ts = self._moments()
+            ns = self._march_moments(self.logx0)["n_species"]
             rels = [
                 max(abs(n / n0 - 1), abs(T / T0 - 1))
-                for n, T, (_, T0, n0) in zip(ns, Ts, self.species, strict=True)
+                for n, T, (_, T0, n0) in zip(ns, self._temperatures(), self.species, strict=True)
             ]
-            worst = max(rels)
-            desc = (
-                f"Pretrain gate at t=0: max|n/n0-1|,|T/T0-1| {worst:.2%} "
-                f"(per species {' '.join(f'{r:.2%}' for r in rels)}), "
-                f"tol {float(self.cfg.pretrain.gate_tol):.2%}"
-            )
-            return worst, desc
+            worst, per = max(rels), " ".join(f"{r:.2%}" for r in rels)
+            tol = float(self.cfg.pretrain.gate_tol)
+            desc = f"max|n/n0-1|,|T/T0-1| {worst:.2%} ({per}), tol {tol:.2%}"
+            return worst, f"Pretrain gate at t=0: {desc}"
 
-        enforce_pretrain_gate(
-            self,
-            evaluate,
-            lambda: BaseExperiment.train(self),
-            fail_hint="boundary condition missed the Maxwell-Boltzmann IC; refusing to march",
-        )
-
-    def _record_curve(self, t):
-        ns, Ts = self._moments()
-        self.curves["t"].append(t)
-        self.curves["n"].append(ns)
-        self.curves["T"].append(Ts)
+        enforce_pretrain_gate(self, evaluate, lambda: BaseExperiment.train(self))
 
     def _record_start(self):
-        for particle in self.particles:
-            particle.set_logx(self.logx_start)
-            particle.prepare(self.condition0)
-        self._record_curve(self.logx_start)
+        self._append_march_curves(self.logx_start, None, self._march_moments(self.logx_start))
 
     def _append_march_curves(self, t, dt, state):
-        self._record_curve(t)  # _march_moments left the committed state prepared at B=1
+        self.curves["t"].append(t)
+        self.curves["n"].append(state["n_species"])
+        self.curves["T"].append(self._temperatures())  # _march_moments left the state at B=1
 
     def _training_plot_extra(self):
         m = self.cfg.model

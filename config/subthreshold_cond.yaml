@@ -1,0 +1,32 @@
+# subthreshold conditioned on r = m2/m1, variant learned only: one march over r 0.90-1.20 of
+# 2103.01944 Fig. 7 plus a margin. The axis is padded only a little: stiff high-r rows would
+# dominate the batch-mean pin.
+defaults:
+ - subthreshold
+ - override /training: natgrad_gram
+ - _self_
+
+exp_name: subthreshold_cond
+
+model:
+ r_bounds: [0.87, 1.23]
+
+particle0:
+ net:                   # conditional head, the shared conditional size
+  hidden_channels: 32
+  hidden_layers: 2
+
+evolution:
+ error_norm:
+  rtol: 0.01
+  atol: 1e-5
+
+evaluation:
+ num_r: 37               # the lambda table's 0.01 nodes on r_bounds
+
+training:
+ batchsize: 4000
+ # natgrad diag_shift: the default (smaller over-populates the tail, larger rounds the cusp)
+
+picard:                  # fixed count: the lag exit cannot see a displacement common to the rows
+ fixed_iters: 50

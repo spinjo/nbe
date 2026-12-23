@@ -5,8 +5,8 @@ import math
 import torch
 from scipy.optimize import brentq
 
-from beans.particle import EquilibriumParticle
 from experiments.neff.qed import ELECTRON_DOFS
+from nbe.particle import EquilibriumParticle
 
 # electron -> photon entropy transfer asymptote: T_EM/T_EM,0 -> (11/4)^(1/3) as x -> infinity
 T_EM_ASYMPTOTE = (11.0 / 4.0) ** (1.0 / 3.0)

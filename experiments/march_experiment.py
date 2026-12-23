@@ -1,24 +1,12 @@
-"""Shared scaffold of the marching experiments (best / phi4 / phi4_n / neff)."""
+"""Shared scaffold of the marching experiments."""
 
 import math
 import time
+from collections import Counter
 
 import torch
 from hydra.utils import instantiate
 
-from beans.condition import LogAxis
-from beans.natgrad import NaturalGradientOptimizer
-from beans.natgrad.pins import Pins
-from beans.ode import (
-    ErrorNorm,
-    FixedStep,
-    IntegratorScheme,
-    ODEStepper,
-    ParameterTrajectory,
-    PicardConfig,
-    PIController,
-)
-from beans.pretrain import fisher_rao_weights, pretrain_batches
 from experiments.base_experiment import BaseExperiment
 from experiments.eval_utils import (
     collision_breakdown_features,
@@ -29,22 +17,34 @@ from experiments.eval_utils import (
 )
 from experiments.logger import LOGGER
 from experiments.march import run_march
+from experiments.plots import plot_eval_xdependence
 from experiments.pretrain import enforce_pretrain_gate, madnis_pretrain
 from experiments.telemetry import StepRecorder, Telemetry
+from nbe.condition import LogAxis
+from nbe.natgrad import NaturalGradientOptimizer
+from nbe.natgrad.pins import Pins
+from nbe.ode import (
+    ErrorNorm,
+    FixedStep,
+    IntegratorScheme,
+    ODEStepper,
+    ParameterTrajectory,
+    PicardConfig,
+    PIController,
+)
+from nbe.pretrain import fisher_rao_weights, pretrain_batches
 
 
 def make_controller(cfg, scheme):
     """Step-size controller from cfg.evolution.step_control (fixed | pi)."""
     ev = cfg.evolution
     if ev.step_control == "fixed":
-        return FixedStep(ev.dlogx)
+        return FixedStep(ev.dlogx_min)
     if ev.step_control != "pi":
         raise NotImplementedError(f"step_control {ev.step_control!r} not implemented")
     return PIController(
-        ev.dlogx,
         dlogx_floor=ev.dlogx_min,
         dlogx_max=ev.dlogx_max,
-        p=scheme.error_order,
         rho_grow=scheme.rho_grow,
         **ev.pi,
     )
@@ -69,9 +69,8 @@ def condition_grid(prior, counts, *, gate=False, gate_points=None, device=None, 
 
 
 def log_step(telemetry, clock, last, *, pins, rtol):
-    """One step's log line off the open telemetry slot, plus an event per species whose latest pin
-    missed a moment by more than rtol (Pins.refused); a solve short of Pins.TOL within rtol
-    commits."""
+    """One step's log line off the open telemetry slot, and a warning per species whose pin missed a
+    moment by more than rtol."""
     line = telemetry.step_line(clock)
     if last["converged"]:
         LOGGER.info(line)
@@ -80,10 +79,7 @@ def log_step(telemetry, clock, last, *, pins, rtol):
     else:
         LOGGER.info(f"{line} FLOOR-COMMIT")
     for j in pins.refused(rtol):
-        rec = pins.last[j]
-        LOGGER.warning(
-            f"pin refused species={j} ({rec.refusal}) max|r|={max(rec.r):.2e} > rtol={rtol:.1e}"
-        )
+        LOGGER.warning(f"pin refused species={j} max|r|={max(pins.last[j]):.2e} > rtol={rtol:.1e}")
 
 
 def picard_exits(picard):
@@ -95,10 +91,7 @@ def picard_exits(picard):
 
 def _tally(values):
     """'a 3, b 1', most frequent first."""
-    counts = {}
-    for v in values:
-        counts[v] = counts.get(v, 0) + 1
-    return ", ".join(f"{k} {n}" for k, n in sorted(counts.items(), key=lambda kv: -kv[1]))
+    return ", ".join(f"{k} {n}" for k, n in Counter(values).most_common())
 
 
 def log_walk(n_states, wall_s):
@@ -106,31 +99,31 @@ def log_walk(n_states, wall_s):
 
 
 class MarchingExperiment(BaseExperiment):
-    """`logx` names the march clock throughout, including best's physical time t."""
+    """`logx` names the march clock throughout, including thermalisation's physical time t."""
 
     CLOCK = "logx"
     CLOCK_FMT = ".3f"
     CLOCK_LABEL = r"$x$ (freeze-out clock)"
-    LOG_CLOCK = True  # the reported clock is x = exp(logx); False -> logx itself (best's t)
-    SETPOINTS_MULTI = False  # setpoint pages keyed clock -> {ip: vals} instead of clock -> vals
+    LOG_CLOCK = True  # the reported clock is x = exp(logx); False -> logx itself (the box's t)
     RELIC_METER = True  # n/n_eq telemetry curve
-    _MARCH_REF_ATTRS = ("n_start", "e_start", "n_start_species", "e_start_species")
+    _eval_plotter = staticmethod(plot_eval_xdependence)
 
     def _make_bath(self, particles, **extra):
         c = self.cfg.collision
         bath = instantiate(self.cfg.bath, particles=particles, madnis=c.madnis, **extra)
-        bath.set_reverse_sampling(c.reverse_sampling_outer, c.reverse_sampling_inner)
+        bath.set_backward(c.backward_test_momenta, c.backward_channel)
         return bath
 
     def _init_march(self):
         """The stepping scaffold every marching experiment shares; call from init_physics_post."""
+        self.logx0, self.logx_max = self._clock_range()
         record_flows = self.cfg.save_trajectory and self.cfg.save_madnis_trajectory
         self.trajectory = ParameterTrajectory(
             torch.nn.ModuleList(self._trajectory_modules()),
             particles=self._trajectory_particles(),
             condition=self.condition0,
             flows=self.bath.madnis,
-            record_flows=record_flows,
+            flow_range=(self.logx0, self.logx_max) if record_flows else None,
         )
         ev = self.cfg.evolution
         self.scheme = IntegratorScheme(ev.integrator)
@@ -140,8 +133,7 @@ class MarchingExperiment(BaseExperiment):
             * particle.temperature
             for particle in self.particles
         ]
-        self.logx0, self.logx_max = self._clock_range()
-        self.logx_start = self.logx0  # the march's first clock; evolution.resume moves it, x0 stays
+        self.logx_start = self.logx0  # the march's first clock; a resume moves it, x0 stays
         counts, gate_points = self._condition_counts()
         # odd counts, so the eval and gate grids contain the reference point
         even = [k for k in self.condition_prior.axes if int(counts[k]) % 2 == 0]
@@ -165,9 +157,9 @@ class MarchingExperiment(BaseExperiment):
         cfg, ev, c = self.cfg, self.cfg.evolution, self.cfg.collision
         fmt, norm = self.CLOCK_FMT, ErrorNorm(**ev.error_norm)
         step = (
-            f"pi step (dlogx {ev.dlogx:g}, {ev.dlogx_min:g}..{ev.dlogx_max:g}, tol {ev.pi.tol:g})"
+            f"pi step ({ev.dlogx_min:g}..{ev.dlogx_max:g}, tol {self.controller.tol:g})"
             if ev.step_control == "pi"
-            else f"fixed step {ev.dlogx:g}"
+            else f"fixed step {ev.dlogx_min:g}"
         )
         rows, axes = "", ", ".join(self.condition_prior.axes)
         if axes:
@@ -176,15 +168,19 @@ class MarchingExperiment(BaseExperiment):
             f"March: {self.CLOCK} {self.logx0:{fmt}} -> {self.logx_max:{fmt}}, {ev.integrator}, "
             f"{step}, rtol {norm.rtol:g}, atol {norm.atol:g}{rows}"
         )
-        solver = cfg.training.natgrad.solver
+        if cfg.training.mode == "gd":
+            fit = f"gd {cfg.training.optimizer}, lr {cfg.training.lr:g}"
+        else:
+            solver = cfg.training.natgrad.solver
+            fit = f"natgrad {solver.name}, diag_shift {solver.diag_shift:g}"
         acc = f" x{c.accumulate_nsamples}" if c.accumulate_nsamples != 1 else ""
         on = {True: "on", False: "off"}
-        outer, inner = on[bool(c.reverse_sampling_outer)], on[bool(c.reverse_sampling_inner)]
+        momenta, channel = on[bool(c.backward_test_momenta)], on[bool(c.backward_channel)]
         LOGGER.info(
-            f"Solver: Ns {cfg.training.batchsize}, nsamples {c.nsamples}{acc}, reverse sampling "
-            f"outer {outer} inner {inner}, MadNIS {on[bool(c.madnis.enabled)]}; "
+            f"Solver: batchsize {cfg.training.batchsize}, nsamples {c.nsamples}{acc}, backward "
+            f"test momenta {momenta} channel {channel}, MadNIS {on[bool(c.madnis.enabled)]}; "
             f"Picard {picard_exits(PicardConfig(**cfg.picard))}; "
-            f"natgrad {solver.name}, diag_shift {solver.diag_shift:g}"
+            f"{fit}"
         )
 
     def _clock_range(self):
@@ -200,7 +196,7 @@ class MarchingExperiment(BaseExperiment):
         return list(self.particles)
 
     def _marched_ips(self):
-        """Bath index per marched species; None -> the marched list IS the bath list."""
+        """Bath index per marched species; None -> the marched list is the bath list."""
         return None
 
     def _trajectory_modules(self):
@@ -270,25 +266,42 @@ class MarchingExperiment(BaseExperiment):
         return out
 
     def train(self):
-        if self.cfg.evolution.resume:
-            self._resume()
-        else:
-            self._pretrain_prepare()
-            BaseExperiment.train(self)  # the x0 boundary fit
-            self._check_pretrain_gate()
-            self.post_pretrain()
+        if self.cfg.evolution.resume is None:
+            self._initial_state()
             self.trajectory.snapshot(self.logx0)  # after the gate: a gate retry retrains the params
+        else:
+            self._load_state(self.cfg.evolution.resume)
+            self.logx_start = self.trajectory.logxs[-1]
+            LOGGER.info(f"Resuming the march at {self.CLOCK}={self.logx_start:{self.CLOCK_FMT}}")
         self._march()
 
-    def _resume(self):
-        """Continue a warm start from its last snapshot; the x0 refs came with _load_warm_state."""
-        snaps = self._warm_state()["trajectory"] if self.warm_start else None
-        if not snaps:
-            raise ValueError("evolution.resume needs a warm start saved with save_trajectory=true")
-        self.trajectory.load_state_dict(snaps)
-        self.logx_start = self.trajectory.logxs[-1]
-        self.trajectory.restore_nearest(self.logx_start)
-        LOGGER.info(f"Resuming the march at {self.CLOCK}={self.logx_start:{self.CLOCK_FMT}}")
+    def _initial_state(self):
+        """The state at x0: the gated boundary fit."""
+        self._pretrain_prepare()
+        BaseExperiment.train(self)
+        self._check_pretrain_gate()
+        self.post_pretrain()
+
+    def _state(self):
+        return super()._state() | {
+            "trajectory": self.trajectory.state_dict() if self.cfg.save_trajectory else None,
+            "madnis_flows": self.bath.madnis.state_dict(),
+        }
+
+    def _load_state(self, run_dir):
+        """The run's trajectory, x0 references and flows, left at its last step."""
+        state = super()._load_state(run_dir)
+        if not state["trajectory"]:
+            raise ValueError(f"{run_dir} was saved with save_trajectory=false")
+        self.trajectory.load_state_dict(state["trajectory"])
+        logxs = self.trajectory.logxs
+        self.trajectory.restore_nearest(logxs[0])
+        self.post_pretrain()
+        self.trajectory.restore_nearest(logxs[-1])
+        # flows are built lazily at the first collision, so the bath applies them then
+        self.bath.madnis.load_state_dict(state["madnis_flows"])
+        LOGGER.info(f"Loaded {len(logxs)} trajectory snapshots")
+        return state
 
     def _pretrain_prepare(self):
         """Put the marched species at the boundary clock and into their pretrain regime."""
@@ -297,7 +310,7 @@ class MarchingExperiment(BaseExperiment):
             particle.start_at_equilibrium(self.condition0)
 
     def post_pretrain(self):
-        """Record the x0 references the meters divide by."""
+        """Record the x0 references the meters divide by; a loaded run repeats it at its x0."""
         for particle in self.particles:
             particle.set_logx(self.logx0)
             particle.prepare(self.condition0)
@@ -307,9 +320,8 @@ class MarchingExperiment(BaseExperiment):
         self.e_start = sum(self.e_start_species)
 
     def _check_pretrain_gate(self):
-        """Refuse to march a pretrain that missed equilibrium, gated on the worst |n/n_eq - 1| over
-        species and gate rows: the centre row alone passes a seeded conditional march whose edge
-        rows are off. Without axes the one row is condition0."""
+        """Refuse to march a pretrain whose worst |n/n_target - 1| over species and gate rows misses
+        gate_tol; the centre row alone passes a seeded conditional march whose edge rows are off."""
 
         def evaluate():
             per = [[] for _ in self.particles]
@@ -336,27 +348,26 @@ class MarchingExperiment(BaseExperiment):
             )
             return worst, desc
 
-        enforce_pretrain_gate(
-            self,
-            evaluate,
-            lambda: BaseExperiment.train(self),
-            fail_hint="boundary condition did not reach equilibrium; refusing to march a bad "
-            "initial condition",
-        )
+        enforce_pretrain_gate(self, evaluate, lambda: BaseExperiment.train(self))
 
     def _march(self):
+        mad = self.cfg.collision.madnis
+        # a resumed march has its flows already
+        fit_flows = mad.enabled and mad.pretrain.enabled and self.cfg.evolution.resume is None
         if self.logx_max <= self.logx_start:  # boundary-condition-only run
             LOGGER.info(
                 f"Skipping march ({self.CLOCK}_max={self.logx_max:.3g} "
                 f"<= {self.CLOCK}_start={self.logx_start:.3g})"
             )
             # the MadNIS flow pretrain samples through a stepper, even for a zero-step march
-            mad = self.cfg.collision.madnis
-            if mad.enabled and mad.pretrain.enabled:
+            if fit_flows:
                 self._build_stepper()
+                madnis_pretrain(self.stepper, self.bath, mad.pretrain, logx0=self.logx0)
             return
         self._build_stepper()
-        # the pretrained proposal; not in _build_stepper, which an eval reruns
+        if fit_flows:
+            madnis_pretrain(self.stepper, self.bath, mad.pretrain, logx0=self.logx0)
+        # the pretrained proposal
         self.trajectory.snapshot_flows(self.logx_start)
         self._drive_march()
 
@@ -367,9 +378,6 @@ class MarchingExperiment(BaseExperiment):
                 f"the march needs training.mode=natgrad, not {type(self.optimizer).__name__}"
             )
         cfg, c, ev = self.cfg, self.cfg.collision, self.cfg.evolution
-        if c.madnis.enabled and not cfg.use_float64:
-            # madspace keeps the flow parameters in float64 whatever the torch default dtype
-            raise ValueError("collision.madnis.enabled=true needs use_float64=true")
         particles = self._marched()
         shifts = [p.solver_diag_shift for p in particles]
         if particles != list(self.particles) or any(s is not None for s in shifts):
@@ -386,23 +394,15 @@ class MarchingExperiment(BaseExperiment):
             accumulate_nsamples=c.accumulate_nsamples,
             picard=PicardConfig(**cfg.picard),
             error_norm=ErrorNorm(**ev.error_norm),
-            weight_rel_floor=c.weight_rel_floor,
-            pins=Pins(
-                particles,
-                self.optimizer,
-                iters=cfg.training.pin_iters,
-                cfl=cfg.training.pin_cfl,
-                rcond=cfg.training.pin_rcond,
-            ),
+            pins=Pins(particles, self.optimizer, rcond=cfg.training.pin_rcond),
             condition_prior=self.condition_prior,
-            tol=ev.pi.tol if ev.step_control == "pi" else None,
+            tol=self.controller.tol,
             cfl_guard=ev.cfl_guard,
             observer=None
             if self.telemetry is None
             else StepRecorder(self.telemetry, self.bath, self._step_meters()),
             ip=self._marched_ips(),
         )
-        madnis_pretrain(self.stepper, self.bath, self.cfg, logx0=self.logx_start)
 
     def _step_meters(self):
         """Hook: extra callables(stepper) -> stats dict the step recorder logs."""
@@ -420,7 +420,6 @@ class MarchingExperiment(BaseExperiment):
             logx0=self.logx_start,
             logx_max=self.logx_max,
             telemetry=self.telemetry,
-            restart=ev.resume,
         )
         held = committed = floor_commits = 0
         for logx_new, dlogx, last in march:
@@ -476,18 +475,13 @@ class MarchingExperiment(BaseExperiment):
             self._append_march_curves(logx, dlogx, state)
         self.telemetry.rec("n_over_n0", state["n"] / self.n_start)
         self.telemetry.rec("e_over_e0", state["e"] / self.e_start)
-        self._record_meters(state)
+        if self.RELIC_METER:
+            # n_eq underflows to 0 past m/T ~ 740 (e^-m/T) while a relic n stays finite
+            ratio = state["n"] / state["n_eq"] if state["n_eq"] > 0 else math.inf
+            self.telemetry.rec("n_over_neq", ratio)
 
     def _append_march_curves(self, logx, dlogx, state):
         """Hook: the committed-step curves; dlogx is None at the x0 boundary point."""
-
-    def _record_meters(self, state):
-        """Hook: this slot's physics telemetry; here the n/n_eq relic."""
-        if not self.RELIC_METER:
-            return
-        # n_eq underflows to 0 past m/T ~ 740 (e^-m/T) while a relic n stays finite
-        ratio = state["n"] / state["n_eq"] if state["n_eq"] > 0 else math.inf
-        self.telemetry.rec("n_over_neq", ratio)
 
     def _report_march(self, committed, held, floor_commits):
         step = self.telemetry.step
@@ -518,11 +512,9 @@ class MarchingExperiment(BaseExperiment):
 
     def _evaluate(self):
         """Walk the clock: per-species moments and (T, mu) fit, then the MC collision breakdown."""
-        Ns, nsamples = self.cfg.training.batchsize, self.cfg.evaluation.nsamples
+        batchsize, c = self.cfg.training.batchsize, self.cfg.collision
         feats = [{} for _ in self.particles]
         self.eval_x = []
-        # an eval-only rerun recorded no x0 anchors, so the meters that divide by them are skipped
-        anchored = len(self.n_start_species) == len(self.particles)
         t0 = time.time()
         logxs = self._eval_logxs()
         for logx in logxs:
@@ -531,19 +523,22 @@ class MarchingExperiment(BaseExperiment):
                 xdependence_point(
                     particle,
                     self.val_grids[ip],
-                    n_start=self.n_start_species[ip] if anchored else None,
-                    e_start=self.e_start_species[ip] if anchored else None,
+                    n_start=self.n_start_species[ip],
+                    e_start=self.e_start_species[ip],
                 )
                 for ip, particle in enumerate(self.particles)
             ]
-            # B=Ns for the collision; every species, since a process may sample a partner as a leg
+            # one row per test momentum; every species: a process may sample a partner as a leg
             for particle in self.bath.particles:
-                particle.prepare(self.condition0.expand(Ns, -1))
+                particle.set_logx(logx)
+                particle.prepare(self.condition0.expand(batchsize, -1))
             self.eval_x.append(self._clock_value(logx))
             bath_ips = self._marched_ips() or range(len(self.particles))
             for ip, particle in enumerate(self.particles):
                 y_s = particle.sample(1)[0].reshape(-1).detach()
-                bd, per = self.bath.get_collision_breakdown(y_s, nsamples, ip=bath_ips[ip])
+                bd, per = self.bath.get_collision_breakdown(
+                    y_s, c.nsamples, ip=bath_ips[ip], accumulate=c.accumulate_nsamples
+                )
                 for key, value in points[ip].items():
                     record_feature(feats[ip], key, value)
                 collision_breakdown_features(
@@ -559,26 +554,18 @@ class MarchingExperiment(BaseExperiment):
         """The clocks the evaluation walk visits: every committed step."""
         return list(self.trajectory.logxs)
 
-    def _setpoint_logxs(self):
-        """Up to five committed clocks spread evenly over the trajectory."""
-        logxs = self.trajectory.logxs
-        idx = torch.linspace(0, len(logxs) - 1, min(5, len(logxs))).round().long().tolist()
-        return [logxs[i] for i in dict.fromkeys(idx)]
-
     @torch.no_grad()
     def _eval_setpoints(self):
-        """Learned-vs-equilibrium distribution (+ Phi fits) at each setpoint, keyed by clock."""
-        if not self.trajectory.logxs:
+        """Learned vs equilibrium distribution at up to five evenly spread committed clocks."""
+        logxs = self.trajectory.logxs
+        if not logxs:
             return {}
         z = validation_grid(self.cfg.evaluation.grid_size).to(self.device)
+        idx = torch.linspace(0, len(logxs) - 1, min(5, len(logxs))).round().long().tolist()
         out = {}
-        for logx in self._setpoint_logxs():
+        for logx in [logxs[i] for i in dict.fromkeys(idx)]:
             self.trajectory.restore_nearest(logx)
-            out[self._clock_value(logx)] = (
-                {ip: setpoint_vals(p, z) for ip, p in enumerate(self.particles)}
-                if self.SETPOINTS_MULTI
-                else setpoint_vals(self.particles[0], z)
-            )
+            out[self._clock_value(logx)] = setpoint_vals(self.particles[0], z)
         self.trajectory.restore_nearest(self.logx0)  # leave it at the boundary
         return out
 
@@ -586,18 +573,18 @@ class MarchingExperiment(BaseExperiment):
         plot_dict = dict(
             train_loss=self.train_loss,
             val_loss=self.val_loss,
-            val_step=self.val_metrics["step"],
+            val_step=self.val_step,
             train_lr=self.train_lr,
             train_metrics=self.train_metrics,
             telemetry=self.telemetry,
             setpoints=self._eval_setpoints(),
             march_logx=self.march_logx,
-            multi=self.SETPOINTS_MULTI,
             clock_label=self.CLOCK_LABEL,
             log_clock=self.LOG_CLOCK,
+            pi_tol=self.controller.tol,
             **self._training_plot_extra(),
         )
-        self._render_plots(self._train_plotter, plot_dict)
+        self._train_plotter(self.cfg, self._plot_dir(), plot_dict)
 
     def _training_plot_extra(self):
         return {}
@@ -606,12 +593,11 @@ class MarchingExperiment(BaseExperiment):
         plot_dict = dict(
             eval_x=self.eval_x,
             xdependence=self.xdependence,
-            multi=self.SETPOINTS_MULTI,
             clock_label=self.CLOCK_LABEL,
             log_clock=self.LOG_CLOCK,
             **self._plot_extra(),
         )
-        self._render_plots(self._eval_plotter, plot_dict)
+        self._eval_plotter(self.cfg, self._plot_dir(), plot_dict)
 
     def _plot_extra(self):
         return {}

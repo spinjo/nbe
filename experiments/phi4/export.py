@@ -4,7 +4,7 @@ import json
 
 import torch
 
-from beans.generator import align_row_params, gamma_log_prob
+from nbe.generator import align_row_params, gamma_log_norm
 
 
 def f_components(particle, y):
@@ -14,7 +14,8 @@ def f_components(particle, y):
     generator, mixture = particle.generator, particle.generator.mixture
     kin_T, log_jac = generator._kin_from_y(y.clamp(min=particle.eps), mass_T)
     log_weights, conc, rate = align_row_params(*mixture.unpack(gen_params), kin_T)
-    comp = log_weights + gamma_log_prob(kin_T.clamp(min=mixture.z_min).unsqueeze(-1), conc, rate)
+    z = kin_T.clamp(min=mixture.z_min).unsqueeze(-1)
+    comp = log_weights + (gamma_log_norm(conc, rate) + (conc - 1) * z.log() - rate * z)
     log_prob = comp + log_jac.unsqueeze(-1)
     f_comp = particle._f_bare_params(log_prob, y.unsqueeze(-1), mass_T, eta_bare.unsqueeze(-1))
     if particle.is_fermi:
@@ -40,8 +41,6 @@ def export_mixture(particle, y, meta):
         "temperature": particle.temperature,
         "dofs": particle.dofs,
         "n_dist": int(weights.shape[-1]),
-        "g_measure": particle.g_measure,
-        "g_power": int(particle.g_power),
         **meta,
     }
     arrays = {

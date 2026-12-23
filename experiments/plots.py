@@ -6,7 +6,7 @@ from experiments.telemetry_plots import plot_stepping
 
 
 def save_page(fig, file):
-    """Write `fig` as one page of the open PdfPages `file` and close it."""
+    """Write fig as one page of the open PdfPages file and close it."""
     import matplotlib.pyplot as plt
 
     fig.savefig(file, format="pdf", bbox_inches="tight")
@@ -14,7 +14,7 @@ def save_page(fig, file):
 
 
 def plot_common(cfg, plot_path, plot_dict, *, extra_pages=None):
-    """pretraining.pdf and stepping.pdf for every marching experiment (telemetry.npz: run())."""
+    """pretraining.pdf and stepping.pdf for every marching experiment."""
     from matplotlib.backends.backend_pdf import PdfPages
 
     if plot_dict["train_loss"]:
@@ -38,7 +38,7 @@ def plot_common(cfg, plot_path, plot_dict, *, extra_pages=None):
         "log_clock": plot_dict["log_clock"],
         "dlogx_min": ev.dlogx_min,
         "dlogx_max": ev.dlogx_max,
-        "pi_tol": float(ev.pi.tol) if ev.step_control == "pi" else None,
+        "pi_tol": plot_dict["pi_tol"],
         "cfl_guard": ev.cfl_guard,
     }
     tel = plot_dict["telemetry"]
@@ -49,7 +49,7 @@ def plot_common(cfg, plot_path, plot_dict, *, extra_pages=None):
 
 
 def plot_training_metric(file, metrics, metric_label, labels, *, xs=None, lr=None, logy=False):
-    """Training curves vs iteration; `xs` places a series recorded at other steps (val_step)."""
+    """Training curves vs iteration; xs places a series recorded at other steps (val_step)."""
     import matplotlib.pyplot as plt
 
     fig, ax = plt.subplots()
@@ -92,18 +92,9 @@ def decade_guides(ax):
         ax.axhline(yv, color="k", ls="--", lw=0.5)
 
 
-def _iter_setpoints(setpoints):
-    """(clock, ip, vals) from clock -> vals or clock -> {ip: vals}; ip is None for the former."""
-    for clock, entry in sorted(setpoints.items()):
-        per_species = entry if isinstance(next(iter(entry)), int) else {None: entry}
-        for ip, vals in sorted(per_species.items()):
-            yield clock, ip, vals
-
-
-def _setpoint_tag(clock, ip, clock_name):
+def _setpoint_tag(clock, clock_name):
     value = f"{clock:.2e}" if isinstance(clock, float) else f"{clock}"  # detbal clocks iterations
-    tag = f"{clock_name} = {value}"
-    return tag if ip is None else tag + rf", $p_{ip}$"
+    return f"{clock_name} = {value}"
 
 
 def _tag(ax, text):
@@ -141,7 +132,7 @@ def _mixture_pages(file, setpoints, clock_name):
     """Gamma-mixture components in (alpha, lambda), marker area ~ weight."""
     import matplotlib.pyplot as plt
 
-    for clock, ip, vals in _iter_setpoints(setpoints):
+    for clock, vals in sorted(setpoints.items()):
         if vals["n_dist"] == 0:  # EquilibriumParticle
             continue
         fig, ax = plt.subplots(1, 1, figsize=(5, 4))
@@ -159,17 +150,17 @@ def _mixture_pages(file, setpoints, clock_name):
         ax.set_ylim(0, 5)
         ax.grid()
         ax.legend(frameon=False, loc=2)
-        _tag(ax, _setpoint_tag(clock, ip, clock_name))
+        _tag(ax, _setpoint_tag(clock, clock_name))
         save_page(fig, file)
 
 
 def _phi_fit_pages(file, setpoints, clock_name):
     """Phi = (E-mu)/T vs E against its straight-line fit."""
-    for clock, ip, vals in _iter_setpoints(setpoints):
+    for clock, vals in sorted(setpoints.items()):
         fit = vals["phi_fit"]
         E = np.asarray(fit["energy_rel"])
         Phi, Phi_fit = np.asarray(fit["Phi_learned"]), np.asarray(fit["Phi_fit"])
-        fig, ax1, ax2, ax3 = _three_panel_figure(_setpoint_tag(clock, ip, clock_name))
+        fig, ax1, ax2, ax3 = _three_panel_figure(_setpoint_tag(clock, clock_name))
         ax1.set_xscale("log")
         ax1.set_yscale("log")
         ax1.plot(E, np.abs(Phi), "r-", label="learned")
@@ -216,19 +207,17 @@ def plot_setpoints(
     xlabel=r"$z = y/T_0$",
     true_label="true",
 ):
-    """One PDF per (name, stem, labels, fix_ylim) spec, `stem`_learned vs `stem`_true per setpoint.
-
-    `setpoints` maps clock -> vals, or clock -> {ip: vals} for several species. fix_ylim pins the
-    top panel to the reference's range; phi_fit and mixture add phi_fit.pdf and mixture.pdf."""
+    """One PDF per (name, stem, labels, fix_ylim) page: stem_learned vs stem_true per setpoint;
+    fix_ylim pins the top panel to the reference's range."""
     from matplotlib.backends.backend_pdf import PdfPages
 
     for name, stem, (ylabel, diff_label, ratio_label), fix_ylim in pages:
         with PdfPages(f"{plot_path}/{name}.pdf") as file:
-            for clock, ip, vals in _iter_setpoints(setpoints):
+            for clock, vals in sorted(setpoints.items()):
                 z = np.asarray(vals[grid_key])
                 learned = np.asarray(vals[f"{stem}_learned"])
                 true = np.asarray(vals[f"{stem}_true"])
-                fig, ax1, ax2, ax3 = _three_panel_figure(_setpoint_tag(clock, ip, clock_name))
+                fig, ax1, ax2, ax3 = _three_panel_figure(_setpoint_tag(clock, clock_name))
                 ax1.plot(z, learned, "r-", label="learned")
                 ax1.plot(z, true, "k--", label=true_label)
                 ax1.set_ylabel(ylabel)
@@ -250,7 +239,7 @@ def plot_setpoints(
             _mixture_pages(file, setpoints, clock_name)
 
 
-# phi4's features, in default page order
+# the eval walk's features, in default page order
 _FEATURE_LABELS = {
     "n_over_n_eq": r"$n / n_\mathrm{eq}$ (relic)",
     "n_over_n_start": r"$n / n(x_0)$ (conservation)",
@@ -282,7 +271,7 @@ _LOGY_FEATURES = {
 
 
 def _expand_order(order, series):
-    """Features in `order`, each followed by its [process] variants; unlisted ones last."""
+    """Features in order, each followed by its [process] variants; unlisted ones last."""
     present = list(dict.fromkeys(name for feats in series for name in feats))
     out = []
     for base in order:
@@ -290,6 +279,19 @@ def _expand_order(order, series):
             out.append(base)
         out += sorted(n for n in present if n.startswith(f"{base}["))
     return out + [n for n in present if n not in out]
+
+
+def plot_eval_xdependence(cfg, plot_path, plot_dict):
+    """The eval walk's xdependence.pdf: MarchingExperiment's default eval plotter."""
+    if plot_dict["eval_x"]:
+        plot_xdependence(
+            plot_path,
+            plot_dict["eval_x"],
+            plot_dict["xdependence"],
+            clock_label=plot_dict["clock_label"],
+            log_clock=plot_dict["log_clock"],
+            hlines={"n_over_n_eq": 1.0},
+        )
 
 
 def plot_xdependence(
@@ -304,9 +306,8 @@ def plot_xdependence(
     hlines=None,
     overlays=None,
 ):
-    """xdependence.pdf: per feature, a mean line (+/- std band) per species of `series` vs `x`.
-
-    overlays: {feature: (y_values, style, label)}, kept out of the autoscale like the bands."""
+    """xdependence.pdf: per feature a mean line (+/- std band) per species of series vs x; overlays
+    maps a feature to (y_values, style, label)."""
     import matplotlib.pyplot as plt
     from matplotlib.backends.backend_pdf import PdfPages
 

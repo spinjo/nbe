@@ -1,4 +1,4 @@
-# alp_lepton_cond's method on the Primakoff channel of alp_photon, conditioned on g_agamma: one
+# alp_lepton_cond's method on the Primakoff channel a f <-> gamma f, conditioned on g_agamma: one
 # march per T_in gives a Fig. 6 right curve.
 defaults:
  - alp_lepton_cond
@@ -14,6 +14,3 @@ model:
 
 evolution:
  logx_min: null            # from model.alp_coupling.t_in_gev
-
-evaluation:
- num_coupling: 21          # 10^-9.5 .. 10^-6 by 0.175 decade

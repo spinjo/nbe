@@ -1,0 +1,27 @@
+# BEST Fig. 4, conditioned on the coupling.
+defaults:
+ - thermalisation_2to3
+ - override /training: natgrad_gram
+ - _self_
+
+exp_name: thermalisation_2to3_cond
+
+model:
+ log_coupling_width: 0.25
+
+evaluation:
+ num_coupling: 5
+
+picard:                 # conditional march: a fixed count
+ fixed_iters: 10
+
+collision:
+ # the 4000 samples in two chunks: one call of 1000 rows x 4000 runs madspace out of GPU memory
+ nsamples: 2000
+ accumulate_nsamples: 2
+
+training:
+ batchsize: 1000
+
+pretrain:
+ gate_val_tol: 1e-2

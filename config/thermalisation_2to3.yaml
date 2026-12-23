@@ -1,0 +1,20 @@
+# BEST Fig. 4: phi phi <-> phi phi phi thermalisation in a static box.
+defaults:
+ - thermalisation_2to2
+ - _self_
+
+exp_type: thermalisation_2to3
+exp_name: thermalisation_2to3
+
+bath:
+ _target_: experiments.thermalisation.bath.Cannibal2to3
+
+# nsamples are totals over the two processes
+collision:
+ nsamples: 4000
+ madnis:
+  pretrain:
+   nsamples: 500
+
+training:
+ batchsize: 300

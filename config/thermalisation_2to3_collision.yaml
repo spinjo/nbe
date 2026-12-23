@@ -1,0 +1,17 @@
+# BEST Fig. 4 process: |C[f](p)| at t=0, no march.
+defaults:
+ - thermalisation_2to3
+ - _self_
+
+exp_name: thermalisation_2to3_collision
+
+evolution:
+ t_max: 0.0
+
+collision:
+ madnis:
+  enabled: false
+
+evaluation:
+ nsamples_collision: [1000, 10000, 1000000]
+ collision_npz_prefix: nbe_collision_2to3

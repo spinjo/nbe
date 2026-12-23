@@ -1,23 +1,21 @@
-"""Bath of 2611.25812: rho (index 0, learned f), phi (index 1: marched (T, mu) species or thermal at
-the bath T) and psi (index 2, massless at the bath T, only beside a marched phi), all real scalars,
-Maxwell-Boltzmann. Units T = 1, clock x = m_phi/T, masses x m/m_phi. Reactions, |M|^2 with 1/n! per
-identical legs (2611 (A.1)), observed at rho (and phi when marched) by Bath.set_reactions:
-  rho rho <-> phi            amp_decay / 2
-  rho rho <-> rho rho rho    m23 / 12   (rho's views: 2 x 1/12 = 1/6 and 3 x 1/12 = 1/4)
-  rho rho <-> rho rho        m22 / 4
-  phi phi <-> psi psi        amp_annihilation / 4  (when phi is marched)
-|M|^2 summed over every leg's states (all g = 1). A reaction at amplitude 0 is left out."""
+"""Bath of 2611.25812: phi1 (learned f), phi2 (marched (T, mu)) and phi3 (massless at the bath T),
+all real scalars with g = 1. Units T = 1, clock x = m_phi2/T. Reactions, |M|^2 with 1/n! per
+identical legs (2611 (A.1)):
+  phi1 phi1 <-> phi2            amp_decay / 2
+  phi1 phi1 <-> phi1 phi1 phi1    m23 / 12   (phi1's views: 2 x 1/12 = 1/6 and 3 x 1/12 = 1/4)
+  phi2 phi2 <-> phi3 phi3        amp_annihilation / 4
+amp_decay 0: the handover bath, phi1 alone with its self-interaction."""
 
 import math
 
-from beans.bath import ConstantAmplitude, RadiationBath, Reaction
+from nbe.bath import ConstantAmplitude, RadiationBath, Reaction
 
-RHO, PHI, PSI = 0, 1, 2
+PHI1, PHI2, PHI3 = 0, 1, 2
 
 
 class ScaledAmplitude(Reaction):
     """|M|^2 = amplitude [GeV^power] x T^-power in T units, T = m_gev/x: a decay (power 2) or the
-    dimension-five rho^5 contact term (power -2)."""
+    dimension-five phi1^5 contact term (power -2)."""
 
     def __init__(self, idxs_in, idxs_out, particles, amplitude, power, m_gev):
         super().__init__(idxs_in, idxs_out, particles)
@@ -29,24 +27,21 @@ class ScaledAmplitude(Reaction):
 
 
 class BimodalBath(RadiationBath):
-    def __init__(self, particles, mP, gstar, m_gev, amp_decay, amp_annihilation, m23, m22,
-                 phi_marched, madnis=None):
+    def __init__(self, particles, mP, gstar, m_gev, amp_decay, amp_annihilation, m23, madnis=None):
         super().__init__(particles, mP=mP, gstar=gstar, madnis=madnis)
-        # rho, phi, psi | rho, thermal phi | rho alone (no decay)
-        assert len(self.particles) == (3 if phi_marched else 2 if amp_decay > 0 else 1)
+        with_phi2 = amp_decay > 0
+        assert len(self.particles) == (3 if with_phi2 else 1)
 
         def scaled(i, o, amp, power):
             return ScaledAmplitude(i, o, self.particles, amp, power, m_gev)
 
         reactions = []
-        if amp_decay > 0:
-            reactions.append(scaled((RHO, RHO), (PHI,), amp_decay / 2, 2))
+        if with_phi2:
+            reactions.append(scaled((PHI1, PHI1), (PHI2,), amp_decay / 2, 2))
         if m23 > 0:
-            reactions.append(scaled((RHO, RHO), (RHO, RHO, RHO), m23 / 12, -2))
-        if m22 > 0:
-            reactions.append(ConstantAmplitude((RHO, RHO), (RHO, RHO), self.particles, m22 / 4))
-        if phi_marched:
+            reactions.append(scaled((PHI1, PHI1), (PHI1, PHI1, PHI1), m23 / 12, -2))
+        if with_phi2:
             reactions.append(
-                ConstantAmplitude((PHI, PHI), (PSI, PSI), self.particles, amp_annihilation / 4)
+                ConstantAmplitude((PHI2, PHI2), (PHI3, PHI3), self.particles, amp_annihilation / 4)
             )
-        self.set_reactions(reactions, observed=(RHO, PHI) if phi_marched else (RHO,))
+        self.set_reactions(reactions, observed=(PHI1, PHI2) if with_phi2 else (PHI1,))

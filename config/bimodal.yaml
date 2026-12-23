@@ -1,56 +1,56 @@
-# Bimodal freeze-in (Kahlhoefer, Wesener 2611.25812): rho from phi -> rho rho, reshaped by rho rho <-> rho rho rho;
-# impl/bimodal-decay-rho-2to3.md. rho (learned f) with phi (model.phi: cbe = own (T, mu) against psi psi <-> phi phi;
-# thermal = at the bath T, the Fig. 5 check). Maxwell-Boltzmann throughout (2611 fn. 2), g = 1 each.
+# Bimodal freeze-in (Kahlhoefer, Wesener 2611.25812): phi1 from phi2 -> phi1 phi1, reshaped by
+# phi1 phi1 <-> phi1 phi1 phi1.
+# Run 1 marches phi1 and phi2 to x = 480; run 2 continues phi1 alone:
+#   model.phi2=none model.start_from=<run 1> evolution.logx_max=9.546813
 defaults:
  - particle@particle0: learned
- - particle@particle1: equilibrium_learned
+ - particle@particle1: eq_muT
  - march
  - default
  - _self_
 
 exp_type: bimodal
 exp_name: bimodal
+evaluate: false
+plot: false
 
 model:
- phi: cbe                  # cbe | thermal (Fig. 5: model.gamma_gev=1e-14, evolution.logx_max=3.401197) | none
- start_from: null          # phi none: a cbe run's directory (relative to base_dir); rho continues from its last state
- m_phi_gev: 1000.0         # clock mass (Sec. 4)
- gamma_gev: 1.0e-17        # phi -> rho rho width (Sec. 4; Fig. 5: 1e-14)
- amp_annihilation: 2.3e-8  # |M_psi psi -> phi phi|^2 (Sec. 4)
- m23: 0.0                  # |M_2<->3|^2 [GeV^-2] (Figs. 11-14: 6e-12, 2e-11, 4e-11); 0 = no term
- m22: 0.0                  # |M_22|^2 (Fig. 9: 2e-14); 0 = no term
+ phi2: eq_muT              # eq_muT | none (the handover run)
+ start_from: null          # phi2 none: run 1's directory, relative to base_dir
+ m_phi2_gev: 1000.0
+ gamma_gev: 1.0e-17        # phi2 -> phi1 phi1 width
+ amp_annihilation: 2.3e-8  # |M_phi3 phi3 -> phi2 phi2|^2
+ m23: 2.0e-11              # |M_2<->3|^2 [GeV^-2]; 0 = no term
+ mb_partners: false        # true: Maxwell-Boltzmann for all three as in 2611; false: Bose-Einstein
 
 bath:
  _target_: experiments.bimodal.bath.BimodalBath
 
-particle0:                 # rho
- statistics: boltzmann
- mass: 1.0e-8              # m_rho/m_phi: 10 keV (Omega h^2 = 0.12 without 2 <-> 3, Sec. 4)
- freezeout_eta: true       # starts at n/n_eq ~ 1e-9
+particle0:                 # phi1
+ mass: 1.0e-8              # m_phi1/m_phi2
+ exponential_eta: true
+ generator_kwargs:
+  n_dist: 100
 
-particle1:                 # phi (model.phi cbe)
- statistics: boltzmann
+particle1:                 # phi2
  mass: 1.0
- freezeout_eta: true
+ exponential_eta: true
 
 particles:
- _target_: torch.nn.ModuleList
  modules:
   - ${particle0}
   - ${particle1}
 
 evolution:
- logx_min: -2.302585       # x0 = 0.1: T0 = 10 m_phi (Sec. 4)
- logx_max: 6.173786        # x = 480: the handover (D8; cfl holds at 514); phi none: starts at start_from's last clock
- dlogx_min: 0.04           # St-1: the MC-noise floor sets err ~0.7 early, so the PI sits at the floor
- error_norm:
-  rtol: 1.0e-2             # St-1: Y_rho within 2 % of rtol 3e-3, half the wall
+ logx_min: -2.302585       # x0 = 0.1
+ logx_max: 6.173786        # x = 480
 
-collision:
- reverse_sampling_outer: true  # the decay front and the 2 <-> 3 products lie off rho's support
- reverse_sampling_inner: true
+collision:                 # the smallest count without a low bias in Y_phi1. Against >= 8000:
+ nsamples: 4000            # 1000 -7..-10 %, 2000 -4..-8 %, 4000 -1 +- 2 %; seed sd of ln Y 5 %.
+                           # One chunk: 11 GB (16 GB Bose)
+
+training:
+ batchsize: 2000
 
 evaluation:
- grid_size: 1000
- nsamples: 250
- snapshot_x: [10, 13, 160, 220, 480]  # f(y) of Figs. 8, 12 (later x: the handover run, model.phi none)
+ snapshot_x: [10, 13, 160, 220, 480]

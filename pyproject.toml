@@ -3,13 +3,13 @@ requires = ["setuptools>=68", "wheel>=0.42"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "beans"
+name = "nbe"
 version = "1.0.0"
 requires-python = ">=3.11"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["experiments*", "beans*"]
+include = ["experiments*", "nbe*"]
 exclude = ["tests*"]
 
 [tool.ruff]

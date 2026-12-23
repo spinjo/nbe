@@ -1,8 +1,6 @@
 """Co-SIMP run plots: the common training pages plus Y(z) and T_chi/T(z)."""
 
-import numpy as np
-
-from experiments.plots import F_LABELS, P_LABELS, plot_common, plot_setpoints, plot_xdependence
+from experiments.plots import F_LABELS, P_LABELS, plot_common, plot_setpoints
 from experiments.telemetry_plots import Pages
 
 
@@ -17,18 +15,22 @@ def _yield_pages(file, plot_dict):
         def fn(ax):
             if not c[key]:
                 return False
-            ax.plot(c["z"], np.asarray(c[key]), lw=1.2)
-            ax.set_xscale("log")
+            ax.plot(c["z"], c[key], lw=1.2)
             if logy:
                 ax.set_yscale("log")
-            ax.set_xlabel(r"$z = M/T$")
             ax.set_ylabel(ylabel)
             return True
 
         return fn
 
-    pg.page("Outcome", "yield Y = n/s (committed steps)", draw("Y", r"$Y$", True))
-    pg.page("Outcome", "kinetic temperature P/n over T", draw("T_chi", r"$T_\chi/T$", False))
+    z_label = r"$z = M/T$"
+    pg.page("Outcome", "yield Y = n/s (committed steps)", draw("Y", r"$Y$", True), xlabel=z_label)
+    pg.page(
+        "Outcome",
+        "kinetic temperature P/n over T",
+        draw("T_chi", r"$T_\chi/T$", False),
+        xlabel=z_label,
+    )
 
 
 def train_plotter(cfg, plot_path, plot_dict):
@@ -38,15 +40,3 @@ def train_plotter(cfg, plot_path, plot_dict):
         plot_dict["setpoints"],
         [("distribution", "f", F_LABELS, False), ("density", "prob", P_LABELS, True)],
     )
-
-
-def eval_plotter(cfg, plot_path, plot_dict):
-    if plot_dict["eval_x"]:
-        plot_xdependence(
-            plot_path,
-            plot_dict["eval_x"],
-            plot_dict["xdependence"],
-            clock_label=plot_dict["clock_label"],
-            log_clock=plot_dict["log_clock"],
-            hlines={"n_over_n_eq": 1.0},
-        )

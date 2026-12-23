@@ -5,10 +5,10 @@ import math
 import numpy as np
 from scipy.special import logsumexp
 
-from beans.bath import Bath, Reaction
-from beans.generator import pad_like
-from beans.kinematics import minkowski_inner
-from experiments.gstar import DOF
+from experiments.gstar import degrees_of_freedom
+from nbe.bath import Bath, Reaction
+from nbe.generator import pad_like
+from nbe.kinematics import minkowski_inner
 
 ALPHA = 1 / 137.036  # 2602 text at (2.15)
 # PDG 2024 masses [GeV] and charges of the 2602 (2.17)-(2.18) charged fermions
@@ -43,7 +43,7 @@ class PhotonMass:
     leptons + quarks for T >= 1 GeV, log-log linear in between (2602 Fig. 5 leaves it open)."""
 
     def __init__(self):
-        lnT = np.linspace(math.log(1e-6), math.log(DOF.T_max), 600)
+        lnT = np.linspace(math.log(1e-6), math.log(degrees_of_freedom().T_max), 600)
         T = np.exp(lnT)
         lep = [_ln_q2_n2_rho(T, m, 4, 1.0) for m in LEPTONS.values()]
         qrk = [_ln_q2_n2_rho(T, m, 12, q * q) for m, q in QUARKS.values()]

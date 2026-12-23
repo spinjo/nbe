@@ -6,12 +6,12 @@ from functools import partial
 import pytest
 import torch
 
-from beans.mlp import MLP
-from beans.particle import EquilibriumParticle, LearnedParticle
+from nbe.mlp import MLP
+from nbe.particle import EquilibriumParticle, LearnedParticle
 
 # Test tensors are small enough that the thread pool costs an order of magnitude more than the math.
 torch.set_num_threads(1)
-# Tests check the math, not the compiler: recompiling every new shape doubled the suite.
+# Tests check the math, not the compiler: recompiling every new shape is slow.
 torch._dynamo.config.disable = True
 
 GEN_KWARGS = dict(conc_mean=2, conc_std=5, rate_mean=1, rate_std=1, num_quad=32)

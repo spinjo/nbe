@@ -1,23 +1,20 @@
-"""ATAO-(V,0) (FPV 2008.01074): the flavour QKEs as three occupations in H_eff's eigenbasis.
-
-The eigenbasis comes in closed form: 2y*H_eff is rotated into a symmetric arrowhead
-[[a, z1, z2], [z1, s1, 0], [z2, 0, s2]], s1 <= s2, whose roots are solved as distances mu - s_i
-from each pole, the subdominant pair deflating off the dominant one."""
+"""ATAO-(V,0) (FPV 2008.01074): the flavour QKEs as three occupations in H_eff's eigenbasis,
+solved in closed form as a symmetric 3x3 arrowhead."""
 
 import math
 from contextlib import contextmanager
 
 import torch
 
-from beans.bath import CollisionTerm, Reaction
-from beans.generator import pad_like
-from beans.kinematics import minkowski_inner
-from beans.quadrature import get_nodes_weights
 from experiments.neff import mixing as mx
+from nbe.bath import CollisionTerm, Reaction
+from nbe.generator import pad_like
+from nbe.kinematics import minkowski_inner
+from nbe.quadrature import get_nodes_weights
 
 _TWO_PI_3 = 2.0 * math.pi / 3.0
-# Gauss-Laguerre nodes in y for rho_nu's projector average; the species energies come exactly
-SELF_POTENTIAL_NODES = 48
+# Gauss-Laguerre nodes in y/T_EM of the flavour projectors (ATAOState.projector)
+PROJECTOR_NODES = 48
 
 
 def _cubic_roots(c2, c1, c0):
@@ -105,11 +102,7 @@ def arrowhead_eigh(a, z, s):
 
 
 def _jacobi(m11, m12, m22):
-    """(c, sn) of the Jacobi rotation diagonalising [[m11, m12], [m12, m22]].
-
-    The |theta| <= pi/4 branch, so an already-diagonal block gives exactly the identity rather than
-    a signed permutation.
-    """
+    """(c, sn) diagonalising [[m11, m12], [m12, m22]] on |theta| <= pi/4: diagonal gives I."""
     flat = m12 == 0
     tau = (m22 - m11) / torch.where(flat, torch.ones_like(m12), 2.0 * m12)
     sgn = torch.where(tau < 0, -torch.ones_like(tau), torch.ones_like(tau))
@@ -119,14 +112,9 @@ def _jacobi(m11, m12, m22):
 
 
 def arrowhead_reduction(vac: torch.Tensor):
-    """(R, head, z, s) writing 2y*H_eff = vac - sigma*Pi_e as an arrowhead in one fixed frame:
-
-        R^T (2y H_eff) R = [[head - sigma, z1, z2], [z1, s1, 0], [z2, 0, s2]] ,   s1 <= s2
-
-    all four constant over the batch, for `arrowhead_eigh` to solve in closed form --
-    no `eigh`, no per-matrix workspace. One Jacobi rotation of the mu-tau block does it, since that
-    plane commutes with Pi_e and the whole (x, y) dependence sits in sigma = 2 y^2 c_w (rho_e+P_e).
-    """
+    """(R, head, z, s), constant over the batch: R^T (2y H_eff) R = [[head - sigma, z1, z2],
+    [z1, s1, 0], [z2, 0, s2]], s1 <= s2, by one Jacobi rotation of the mu-tau block, which commutes
+    with Pi_e, so all (x, y) dependence sits in sigma = 2 y^2 c_w (rho_e + P_e)."""
     c, sn = _jacobi(vac[1, 1], vac[1, 2], vac[2, 2])
     R = torch.eye(mx.N_FLAVOURS, dtype=vac.dtype, device=vac.device)
     R[1, 1], R[1, 2], R[2, 1], R[2, 2] = c, sn, -sn, c
@@ -139,13 +127,8 @@ def arrowhead_reduction(vac: torch.Tensor):
 
 
 def matter_arrowhead(head, z, poles, b, s):
-    """The arrowhead of R^T (2y H_eff) R = (vac part) - s*b per y, for a symmetric b and s = 2 y^2.
-
-    `head`, `z`, `poles` are `arrowhead_reduction`'s constants and b = R^T (c_z rho_nu) R
-    broadcasts against s. b's only shape-breaking entry is its mu-tau off-diagonal; a per-y Jacobi
-    angle J on that block removes it, so the full frame is R J W with W from `arrowhead_eigh` of the
-    returned (head, z, poles). Also returns J's mu-tau block (..., 2, 2).
-    """
+    """(head, z, poles, J) of R^T (2y H_eff) R = vac - s b per y, b = R^T (c_z rho_nu) R, s = 2 y^2:
+    a per-y Jacobi J removes b's mu-tau off-diagonal, so the frame is R J W (W: arrowhead_eigh)."""
     b00, b01, b02 = b[..., 0, 0], b[..., 0, 1], b[..., 0, 2]
     b11, b12, b22 = b[..., 1, 1], b[..., 1, 2], b[..., 2, 2]
     z1, z2 = z[0] - s * b01, z[1] - s * b02
@@ -170,8 +153,9 @@ def scale_factor(electron):
 
 
 def project(m, v):
-    """(...,) v^T m v."""
-    return torch.einsum("...ab,...a,...b->...", m, v, v)
+    """(...,) v^T m v; no einsum: a 3-operand einsum's contraction path guards the batch sizes,
+    so a compiled caller would recompile per sample count."""
+    return (v.unsqueeze(-1) * m * v.unsqueeze(-2)).sum((-2, -1))
 
 
 @torch.compile
@@ -182,19 +166,14 @@ def _density(V, f):
 
 @torch.compile(options={"coordinate_descent_tuning": True})
 def _rates(k_g, k_l, F1, v1):
-    """(net, gain, loss, kappa) projected onto v1."""
+    """(net, gain, loss, stiffness) projected onto v1."""
     gain, loss = mx.collision_gain_loss(k_g, k_l, F1)
     return project(gain - loss, v1), project(gain, v1), project(loss, v1), project(k_g + k_l, v1)
 
 
-def transfer_matrix(V, U):
-    """(..., 3, 3) T[a, b] = sum_i |V_ai|^2 |U_bi|^2 (FPV 4.12): flavour a in frame V to b in U."""
-    return torch.einsum("...ai,bi->...ab", V.square(), U.square())
-
-
 @torch.compile
-def _frame_at(y64, R, head, z, s, sigma_coef, b=None):
-    ss = 2.0 * y64.square()
+def _frame_at(y, R, head, z, s, sigma_coef, b=None):
+    ss = 2.0 * y.square()
     sigma = sigma_coef * ss  # the charged-lepton term
     if b is None:
         mu, W = arrowhead_eigh(head - sigma, z, s)
@@ -202,19 +181,16 @@ def _frame_at(y64, R, head, z, s, sigma_coef, b=None):
         head_y, z_y, s_y, J = matter_arrowhead(head, z, s, b, ss)
         mu, W = arrowhead_eigh(head_y - sigma, z_y, s_y)
         W = torch.cat([W[..., :1, :], J @ W[..., 1:, :]], dim=-2)  # J W, J on mu-tau only
-    lam = mu / (2.0 * y64)[..., None]  # the arrowhead solves 2y*H_eff, whose order is H_eff's
+    lam = mu / (2.0 * y)[..., None]  # the arrowhead solves 2y*H_eff, whose order is H_eff's
     # a fixed 3x3 against a batch: einsum keeps it one GEMM, `R @ W` would broadcast instead
     return lam, torch.einsum("ij,...jk->...ik", R, W)
 
 
 class MatterFrame:
-    """V(x, y), the sorted eigenframe of H_eff, in float64: eigenvector error is eps ||H|| / gap.
+    """V(x, y), the sorted eigenframe of H_eff (eigenvector error eps ||H|| / gap).
 
-    rho_nu_fn (None drops the nu self-potential) returns rho_nu (B, 3, 3) of the prepared state on
-    V0 = frame(y, self_potential=False), which errs by the term's own frame shift. At high T and
-    large y the term (~T^5 y) outgrows the mu-tau vacuum splitting (~1/(y T)), so a noise-size
-    mu-tau part of rho_nu sets the mu-tau frame; that acts only inside f_2 = f_3, where F does not
-    see it.
+    rho_nu_fn (None: no nu self-potential) gives rho_nu on V0 = frame(y, self_potential=False). At
+    high T a noise-size mu-tau part of rho_nu sets the mu-tau frame; F does not see it (f_2 = f_3).
     """
 
     def __init__(self, electron, couplings: mx.Couplings, rho_nu_fn=None):
@@ -225,55 +201,40 @@ class MatterFrame:
 
     def _arrowhead(self, a, device):
         if self._reduction is None or self._reduction[0] != (a, device):
-            vac = self.couplings.vacuum(a, dtype=torch.float64, device=device)
+            vac = self.couplings.vacuum(a, device=device)
             self._reduction = ((a, device), arrowhead_reduction(vac))
         return self._reduction[1]
 
     def rho_nu(self):
-        """Traceless rho_nu (B, 3, 3) float64, or None with the self-potential off."""
+        """Traceless rho_nu (B, 3, 3), or None with the self-potential off."""
         if self.rho_nu_fn is None:
             return None
-        m = self.rho_nu_fn().double()
+        m = self.rho_nu_fn()
         tr = m.diagonal(dim1=-2, dim2=-1).sum(-1)
         eye = torch.eye(mx.N_FLAVOURS, dtype=m.dtype, device=m.device)
         # the identity commutes with H_eff, so only the traceless part acts
         return m - (tr / mx.N_FLAVOURS)[..., None, None] * eye
 
     def frame(self, y: torch.Tensor, self_potential: bool = True):
-        """(lam (..., 3), V (..., 3, 3)) at y, ascending, in y's dtype; V0 if not self_potential."""
+        """(lam (..., 3), V (..., 3, 3)) at y, ascending; V0 if not self_potential."""
         e = self.electron
         a = scale_factor(e)
         R, head, z, s = self._arrowhead(a, y.device)
-        y64 = y.double().clamp(min=e.tiny)
-        sigma_coef = self.couplings.c_w(a) * pad_like(e.ideal_rho_plus_P.double(), y64)
+        y = y.clamp(min=e.tiny)
+        sigma_coef = self.couplings.c_w(a) * pad_like(e.ideal_rho_plus_P, y)
         rho = self.rho_nu() if self_potential else None
         b = None
         if rho is not None:
             # R leaves Pi_e alone, so only rho_nu is carried into the arrowhead's frame
-            per_row = rho.reshape(-1, *[1] * (y64.ndim - 1), 3, 3)  # pad_like for a matrix
+            per_row = rho.reshape(-1, *[1] * (y.ndim - 1), 3, 3)  # pad_like for a matrix
             rot = torch.einsum("ji,...jk,kl->...il", R, per_row, R)
             b = self.couplings.c_z(a) * rot
-        lam, V = _frame_at(y64, R, head, z, s, sigma_coef, b)
-        return lam.to(y.dtype), V.to(y.dtype)
-
-    def vacuum_frame(self, dtype, device):
-        """(3, 3) the PMNS matrix with columns in eigenvalue order: where eigenstate i ends up."""
-        _, U = torch.linalg.eigh(self.couplings.vacuum(1.0, dtype=torch.float64, device=device))
-        return U.to(dtype)
-
-    def transfer(self, y: torch.Tensor):
-        """(..., 3, 3) the transfer matrix at y, a read-out."""
-        _, V = self.frame(y)
-        return transfer_matrix(V, self.vacuum_frame(y.dtype, y.device))
+        return _frame_at(y, R, head, z, s, sigma_coef, b)
 
 
 class ATAOState:
-    """The marched eigen-occupations plus the frame: F = V diag(f) V^T at any momentum.
-
-    diagonal_partners (a diagnostic, default off): the partner legs see diag(F) only, which is
-    nuDSMC's flavour-channel sampling (2609.31833 Eqs. diag-atao-rate, blocking-flavor-diagonal);
-    the interference terms of the matrix kernel drop, leg 1 keeps its eigenstate.
-    """
+    """The marched eigen-occupations plus the frame, F = V diag(f) V^T; under diagonal_partners
+    the partner legs see diag(F) only, nuDSMC's flavour-channel sampling (2609.31833)."""
 
     def __init__(self, particles, frame: MatterFrame, diagonal_partners=False):
         for p in particles:
@@ -308,30 +269,34 @@ class ATAOState:
             self._tilts = {}
 
     @torch.no_grad()
+    def projector(self, power: int, self_potential: bool):
+        """(B, 3, 3, 3) <P_i>_ab = int y^power f_i V_ai V_bi / int y^power f_i at the prepared rows:
+        eigenstate i's y^power f_i-weighted flavour content, untilted; Laguerre in y/T_EM, whose
+        Jacobian cancels in the ratio; V0 if not self_potential."""
+        p0 = self.particles[0]
+        zeta, w = get_nodes_weights(PROJECTOR_NODES, device=p0.condition.device)
+        T = self.frame.electron.get_temperature().reshape(-1, 1)
+        y = (T * zeta).expand(p0.condition.shape[0], -1)  # (B, Nq), the prepared batch
+        _, V = self.frame.frame(y, self_potential=self_potential)
+        f = torch.stack([p.get_f(y) for p in self.particles], dim=-1)
+        g = (w * zeta.exp() * zeta**power)[:, None] * f
+        proj = torch.einsum("...qi,...qai,...qbi->...abi", g, V, V)
+        return proj / g.sum(dim=-2).clamp(min=p0.tiny)[..., None, None, :]
+
+    @torch.no_grad()
     def energy_matrix(self):
-        """(B, 3, 3) rho_nu = sum_i rho_i <P_i> (nbe.pdf eq. 40): each eigenstate's energy density
-        times its y^3 f_i-weighted projector on V0; one row without condition axes."""
+        """(B, 3, 3) rho_nu = sum_i rho_i <P_i> (2608.23022 eq. 40): each eigenstate's energy
+        density times its y^3 f_i-weighted projector on V0; one row without condition axes."""
         # every prepare rebuilds these tensors, so identity tells a re-prepared state apart
         key = (self.frame.electron.ideal_rho_plus_P, *(p.mass for p in self.particles))
         cached = self._rho_nu
         if cached is not None and all(u is v for u, v in zip(cached[0], key, strict=True)):
             return cached[1]
-        p0 = self.particles[0]
-        cond = p0.condition
-        nodes, weights = get_nodes_weights(
-            SELF_POTENTIAL_NODES, dtype=torch.float64, device=cond.device
-        )
-        y = nodes.to(cond.dtype).unsqueeze(0).expand(cond.shape[0], -1)  # (B, Nq), prepared batch
-        _, V = self.frame.frame(y, self_potential=False)
-        # the prepared state, untilted
-        f = torch.stack([p.get_f(y) for p in self.particles], dim=-1)
-        g = (weights * nodes.exp() * nodes**3).to(y.dtype)[:, None] * f
-        proj = torch.einsum("...qi,...qai,...qbi->...abi", g, V, V)
-        proj = proj / g.sum(dim=-2).clamp(min=p0.tiny)[..., None, None, :]
+        proj = self.projector(3, self_potential=False)
         rho = torch.stack([p.get_energy_density().reshape(-1) for p in self.particles], dim=-1)
         m = (proj * rho[..., None, None, :]).sum(dim=-1)
-        # the prepared batch is the outer sample count: without condition axes it is one point
-        m = m[:1] if p0.condition.shape[-1] == 0 else m
+        # the prepared batch is the batch size: without condition axes it is one point
+        m = m[:1] if self.particles[0].condition.shape[-1] == 0 else m
         self._rho_nu = (key, m)
         return m
 
@@ -341,13 +306,9 @@ class ATAOState:
             _, V = self.frame.frame(y)
         return V, _density(V, self.occupancies(y))
 
-    def density(self, y: torch.Tensor):
-        """(..., 3, 3) F at y, real symmetric since delta_CP = 0."""
-        return self.frame_and_density(y)[1]
-
     def partner_density(self, y: torch.Tensor):
         """(..., 3, 3) F at a partner leg: F, or diag(F) under diagonal_partners."""
-        F = self.density(y)
+        F = self.frame_and_density(y)[1]
         return torch.diag_embed(F.diagonal(dim1=-2, dim2=-1)) if self.diagonal_partners else F
 
 
@@ -377,20 +338,14 @@ class NeffReaction(NeffCouplings, Reaction):
 
 
 class ATAOCollisionTerm(NeffCouplings, CollisionTerm):
-    """A QKE process for one marched eigenstate, on that species' own outer draw: its kernels are
-    the eigenstate's whole collision integral over the reaction's phase space (FPV 5.1), partner
-    legs as density matrices, so it is observed at its first in-leg alone; the kernels' |M|^2
-    carries the symmetry factor (1/2 for nu nu -> nu nu)."""
+    """A QKE process observed at one eigenstate's leg 1 (FPV 5.1), partner legs as density
+    matrices; the kernels' |M|^2 carries the symmetry factor."""
 
-    def __init__(
-        self, idxs_in, idxs_out, particles, *, state: ATAOState, eigenstate: int,
-        weak: mx.WeakCouplings, me, GF,
-    ):  # fmt: skip
+    def __init__(self, idxs_in, idxs_out, particles, *, state: ATAOState, eigenstate: int, me, GF):
         super().__init__(Reaction(idxs_in, idxs_out, particles), particles)
         self.me, self.GF = me, GF
         self.state = state
         self.eigenstate = int(eigenstate)
-        self.weak = weak
 
     def conserves(self, ip):
         """Nothing per species: the kernels convert eigenstates into each other."""
@@ -402,37 +357,34 @@ class ATAOCollisionTerm(NeffCouplings, CollisionTerm):
         ys = self._leg_momenta(p)
         y1 = y1.clamp(min=self.particles[0].eps)
 
-        # p1 is pinned to +z and broadcast over the inner draw, so its frame is Ns eigenproblems
+        # p1 is pinned to +z and broadcast over the event draw, so its frame is B eigenproblems
         V1, F1 = self.state.frame_and_density(y1)
         v1 = V1[..., self.eigenstate]
 
         def rates():
-            # G is diagonal: kappa_i = Ghat_i + Lhat_i is affine in f_i, as in statistical_factors
+            # G is diagonal: stiffness_i = Ghat_i + Lhat_i, affine in f_i as in statistical_factors
             return _rates(*self.kernels(p, ys), F1, v1)
 
         if pinned is None:
-            net, gain, loss, kappa = rates()
+            net, gain, loss, stiffness = rates()
         else:
-            (net, gain, loss, kappa), response = self._response(rates, y1, ys[1].shape, pinned)
+            (net, gain, loss, stiffness), response = self._response(rates, y1, ys[1].shape, pinned)
         # the kernels are one state's rate, shared by nu_i and nubar_i: |M|^2 summed over 2 states
         prefactor = det * 2 / self.g1
         out = {
             "net": prefactor * net,
             "gain": prefactor * gain,
             "loss": prefactor * loss,
-            "kappa": prefactor * kappa,
+            "stiffness": prefactor * stiffness,
         }
         if pinned is not None:
             out["response"] = prefactor * response
         return out
 
     def _response(self, rates, y1, shape, pinned):
-        """(rates(), (S*2, Ns, N)) CollisionTerm._response for a QKE kernel: the derivative of the
-        net in the tilt d ln f = eps . m (the pin modes, padded to 2) of every pinned unknown it
-        reads, at eps = 0; the frame stays the prepared state's. The net is (1 - f1) v1^T K_G v1 -
-        f1 v1^T K_L v1 (F1 v1 = f1 v1), so leg 1 responds in closed form, -kappa f1 m(y1), to its
-        own eigenstate only (v1 is orthogonal to the others); the partner legs by one reverse pass
-        of the summed net, each sample's net reading only its own eps."""
+        """(rates(), (S*2, B, N)): d net/d eps of each pinned unknown's tilt d ln f = eps . m at a
+        fixed frame; leg 1 in closed form (-stiffness f1 m, own eigenstate only), partners by
+        autograd."""
         cond = self.state.particles[0].condition
         dtype, device = cond.dtype, cond.device
         legs = self.idxs_in[1:] + self.idxs_out
@@ -477,7 +429,7 @@ class ATAONuElectron(ATAOCollisionTerm):
         s = me2 + 2.0 * minkowski_inner(p1, p2)
         t = -2.0 * minkowski_inner(p1, p3)
         u = 2.0 * me2 - s - t
-        w = mx.flavour_map(mx.nu_electron_weight, s, t, u, me2, gf2, self.weak)
+        w = mx.flavour_map(mx.nu_electron_weight, s, t, u, me2, gf2, mx.WEAK)
         f2, f4 = self.state.leg_f(electron, ys[1]), self.state.leg_f(electron, ys[3])
         return mx.kernels_nu_electron(self.state.partner_density(ys[2]), f2, f4, w)
 
@@ -492,7 +444,7 @@ class ATAONuAnnihilation(ATAOCollisionTerm):
         s = 2.0 * minkowski_inner(p1, p2)
         t = me2 - 2.0 * minkowski_inner(p1, p3)
         u = 2.0 * me2 - s - t
-        w = mx.flavour_map(mx.nu_annihilation_weight, s, t, u, me2, gf2, self.weak)
+        w = mx.flavour_map(mx.nu_annihilation_weight, s, t, u, me2, gf2, mx.WEAK)
         f3, f4 = self.state.leg_f(electron, ys[2]), self.state.leg_f(electron, ys[3])
         return mx.kernels_nu_annihilation(self.state.partner_density(ys[1]), f3, f4, w)
 

@@ -1,7 +1,6 @@
 """Electrophilic Co-SIMP (2002.04038): chi chi e <-> chibar e against e+- at the photon T with
 the prescribed density, plus chi chi -> chi chi at kappa_self x the paper's sigma_self; marched
-in logx = ln(M/T) from equilibrium. model.variant: fbe = learned f(p); nbe = learned mu at the
-bath T; cbe = learned T and mu. Readouts per step: Y = n/s and T_chi/T = P/n."""
+in logx = ln(M/T) from equilibrium. Readouts per step: Y = n/s and T_chi/T = P/n."""
 
 import json
 import math
@@ -15,44 +14,44 @@ from experiments.logger import LOGGER
 from experiments.march_experiment import MarchingExperiment
 from experiments.provenance import run_meta, save_npz
 
-from . import reference
-from .bath import Electron
-from .plots import eval_plotter, train_plotter
+from . import bath
+from .plots import train_plotter
 
 
 class CosimpExperiment(MarchingExperiment):
     _train_plotter = staticmethod(train_plotter)
-    _eval_plotter = staticmethod(eval_plotter)
-    VARIANTS = ("fbe", "nbe", "cbe")
+    VARIANTS = ("learned", "eq_mu", "eq_muT")
 
     def init_physics_pre(self):
         m = self.cfg.model
         assert m.variant in self.VARIANTS, f"model.variant must be one of {self.VARIANTS}"
-        if m.variant != "fbe":
+        if m.variant != "learned":
             with open_dict(self.cfg):
                 self.cfg.particle0 = self.cfg[m.variant]
-        apply_species_spec(self.cfg.particles.modules[0], m)
+        apply_species_spec(
+            self.cfg.particles.modules[0], {}, statistics="bose", mass=1.0, dofs=bath.DOFS
+        )
         self.m_gev = float(m.m_gev)
 
     def init_physics_post(self):
         m = self.cfg.model
         sigma_v2 = float(m.sigma_v2)
-        self.sigma_self = float(m.kappa_self) * reference.sigma_self_paper(self.m_gev, sigma_v2)
-        self.electron = Electron(self.m_gev).to(self.device, dtype=self.dtype)
+        sigma_self = float(m.kappa_self) * bath.sigma_self_paper(self.m_gev, sigma_v2)
+        electron = bath.Electron(self.m_gev).to(self.device, dtype=self.dtype)
         self.bath = self._make_bath(
-            [*self.particles, self.electron],
-            mP=reference.MP / self.m_gev,
-            gstar=reference.GSTAR,
-            coefficient=reference.amplitude_coefficient(self.m_gev, sigma_v2),
+            [*self.particles, electron],
+            mP=bath.MP / self.m_gev,
+            gstar=bath.GSTAR,
+            coefficient=bath.amplitude_coefficient(self.m_gev, sigma_v2),
             m_gev=self.m_gev,
-            self_amplitude=reference.self_amplitude(self.m_gev, self.sigma_self),
+            self_amplitude=bath.self_amplitude(self.m_gev, sigma_self),
         )
         self._init_march()
-        self.entropy = reference.entropy(1.0)
+        self.entropy = bath.entropy(1.0)
         self.curves = {k: [] for k in ("z", "Y", "T_chi")}
         LOGGER.info(
             f"cosimp: {m.variant}, M {self.m_gev:.4g} GeV, <sigma v^2>_0 {sigma_v2:.4g} GeV^-5, "
-            f"sigma_self {self.sigma_self * reference.GEV2_CM2:.4g} cm^2 "
+            f"sigma_self {sigma_self * bath.GEV2_CM2:.4g} cm^2 "
             f"(kappa_self {float(m.kappa_self):.4g})"
         )
 
@@ -82,21 +81,16 @@ class CosimpExperiment(MarchingExperiment):
         if not cfg.save or not self.curves["Y"]:
             return
         arrays = {k: np.asarray(v) for k, v in self.curves.items()}
-        arrays["Y_eq"] = np.array(
-            [reference.yield_eq(self.m_gev, self.m_gev / z) for z in arrays["z"]]
-        )
         meta = dict(
             run_meta(cfg, device=self.device, wall_s=self.march_wall_s),
             variant=str(m.variant),
             m_gev=self.m_gev,
             sigma_v2=float(m.sigma_v2),
             kappa_self=float(m.kappa_self),
-            gstar=reference.GSTAR,
-            gstar_s=reference.GSTAR_S,
         )
         LOGGER.info(
             f"z = {arrays['z'][-1]:.5g}: Y = {arrays['Y'][-1]:.6e}, M Y / (M Y)_relic = "
-            f"{self.m_gev * arrays['Y'][-1] / reference.M_Y_RELIC:.6g}, "
+            f"{self.m_gev * arrays['Y'][-1] / bath.M_Y_RELIC:.6g}, "
             f"T_chi/T = {arrays['T_chi'][-1]:.5g}"
         )
         arrays["meta"] = json.dumps(meta)

@@ -1,10 +1,10 @@
-"""rho's sampling diagnostics at committed steps of finished bimodal marches (impl/bimodal-decay-rho-2to3.md S5),
-from the saved trajectory, no march: on a log y grid of Ns rows, f and each process's gain and loss over H
-(Bath.get_collision_breakdown); the outer rows by origin (p, a reverse channel, empty) from DRAWS draws of
-Bath.draw_outer; and the Kish efficiency of the step-term row sum, (sum |s w|)^2 / (N sum (s w)^2), s the step term
-at the rows, w their 1/density, for rows from p alone and for the half-reverse rows the march uses.
+"""phi1's sampling diagnostics at committed steps of finished bimodal marches, from the saved
+trajectory: on a log y grid of B rows, f and each process's gain and loss over H; the test momenta
+by origin (p, a backward channel, empty) from DRAWS draws of Bath.draw_test_momenta; and the Kish
+efficiency (sum |s w|)^2 / (N sum (s w)^2) of the step-term row sum, s the step term at the rows
+and w their 1/density, for rows from p alone and for the march's rows.
 
-  CUDA_VISIBLE_DEVICES= venv/bin/python -m experiments.bimodal.diagnostics <out.npz> <run_dir>:<x>,<x>... ...
+  venv/bin/python -m experiments.bimodal.diagnostics <out.npz> <run_dir>:<x>,<x>... ...
 """
 
 import json
@@ -14,82 +14,73 @@ import sys
 
 import numpy as np
 import torch
-from omegaconf import OmegaConf, open_dict
 
 from experiments.provenance import git_sha, source_hash
 
-from .bath import RHO
+from .bath import PHI1
 from .experiment import BimodalExperiment
 
-Y_GRID = (-2.0, 3.5)  # log10 y of the breakdown grid (Ns points)
+Y_GRID = (-3.0, 3.5)  # log10 y of the breakdown grid (B points), below Fig. 12's lowest bin
 LNY_EDGES = np.linspace(math.log(1e-3), math.log(1e4), 141)  # row histograms per unit ln y
-DRAWS = 20  # draw_outer calls per snapshot
-
-
-def load(run_dir):
-    cfg = OmegaConf.load(os.path.join(run_dir, "config.yaml"))
-    with open_dict(cfg):
-        cfg.gpus = 0
-        cfg.save = False
-    exp = BimodalExperiment(cfg)
-    exp._init_backend()
-    exp.init_physics_pre()
-    exp.init_particles()
-    exp.condition0 = exp.condition_prior.zeros(device=exp.device, dtype=exp.dtype)
-    exp.init_physics_post()
-    state = torch.load(
-        os.path.join(run_dir, "states", "state_run0.pt"), map_location="cpu", weights_only=False
-    )
-    bad = exp.trajectory.module.load_state_dict(state["particles"], strict=False)
-    assert not bad.missing_keys and not bad.unexpected_keys, bad
-    exp.trajectory.load_state_dict(state["trajectory"])
-    return exp
+DRAWS = 20  # draw_test_momenta calls per snapshot
 
 
 def kish(s, w):
+    """Kish efficiency over the finite rows."""
     v = (s * w).abs()
+    v = v[torch.isfinite(v)]
     return float(v.sum() ** 2 / (v.numel() * v.square().sum()))
 
 
 @torch.no_grad()
 def snapshot(exp, x):
-    bath, rho = exp.bath, exp.particles[RHO]
+    bath, phi1 = exp.bath, exp.particles[PHI1]
     logx = exp.trajectory.params.restore_nearest(math.log(x))
-    ns, nsamples = int(exp.cfg.training.batchsize), int(exp.cfg.evaluation.nsamples)
+    batchsize, nsamples = int(exp.cfg.training.batchsize), int(exp.cfg.collision.nsamples)
     for p in bath.particles:
         p.set_logx(logx)
-        p.prepare(exp.condition0.expand(ns, -1))
-    y = torch.logspace(*Y_GRID, ns, dtype=exp.dtype, device=exp.device)
-    total, per = bath.get_collision_breakdown(y, nsamples, ip=RHO)
+        p.prepare(exp.condition0.expand(batchsize, -1))
+    y = torch.logspace(*Y_GRID, batchsize, dtype=exp.dtype, device=exp.device)
+    total, per = bath.get_collision_breakdown(y, nsamples, ip=PHI1)
     keys = list(per)
     out = dict(
         x=math.exp(logx),
-        y=y.numpy(),
-        f=rho.get_f(y.unsqueeze(-1)).reshape(-1).numpy(),
-        net=total.net.reshape(-1).numpy(),
-        net_std=total.net_std.reshape(-1).numpy(),
-        gain=np.stack([per[k].gain.reshape(-1).numpy() for k in keys]),
-        loss=np.stack([per[k].loss.reshape(-1).numpy() for k in keys]),
-        gain_std=np.stack([per[k].gain_std.reshape(-1).numpy() for k in keys]),
-        loss_std=np.stack([per[k].loss_std.reshape(-1).numpy() for k in keys]),
+        y=y.cpu().numpy(),
+        f=phi1.get_f(y.unsqueeze(-1)).reshape(-1).cpu().numpy(),
+        net=total.net.reshape(-1).cpu().numpy(),
+        gain=np.stack([per[k].gain.reshape(-1).cpu().numpy() for k in keys]),
+        loss=np.stack([per[k].loss.reshape(-1).cpu().numpy() for k in keys]),
+        gain_std=np.stack([per[k].gain_std.reshape(-1).cpu().numpy() for k in keys]),
+        loss_std=np.stack([per[k].loss_std.reshape(-1).cpu().numpy() for k in keys]),
     )
-    channels = [repr(p) for p in bath._reverse_channels(RHO)]
+    channels = [repr(p) for p in bath._backward_channels(PHI1)]
     counts = np.zeros((len(channels) + 2, len(LNY_EDGES) - 1))  # p, channels..., empty
     eff_p, eff_rows = [], []
+    # a rebuilt run has no committed channel shares: one draw sets them to the march's Gamma_k
+    y_r, rows = bath.draw_test_momenta(PHI1)
+    bath.get_collision_step_term(y_r.reshape(-1), nsamples, ip=PHI1, rows=rows)
+    bath.commit_allocation()
     for _ in range(DRAWS):
-        y_p = rho.sample_outer(1)[0].reshape(-1)
-        s_p = bath.get_collision_step_term(y_p, nsamples, ip=RHO).step_term
-        eff_p.append(kish(s_p, 1.0 / rho.outer_log_prob(y_p).reshape(-1).exp()))
-        y_r, rows = bath.draw_outer(RHO)
+        y_p = phi1.sample_skewed(1)[0].reshape(-1)
+        s_p = bath.get_collision_step_term(y_p, nsamples, ip=PHI1).step_term
+        eff_p.append(kish(s_p, 1.0 / phi1.skewed_log_prob(y_p).reshape(-1).exp()))
+        y_r, rows = bath.draw_test_momenta(PHI1)
         y_r = y_r.reshape(-1)
-        term = bath.get_collision_step_term(y_r, nsamples, ip=RHO, rows=rows)
-        eff_rows.append(kish(term.step_term, term.row_weight))
-        lny = torch.log(y_r).numpy()
-        origin = np.where(rows.empty.numpy(), len(channels) + 1, rows.proc.numpy() + 1)
+        term = bath.get_collision_step_term(y_r, nsamples, ip=PHI1, rows=rows)
+        w_r = term.row_weight  # None: the rows are p's own (backward_test_momenta false)
+        if w_r is None:
+            w_r = 1.0 / phi1.skewed_log_prob(y_r).reshape(-1).exp()
+        eff_rows.append(kish(term.step_term, w_r))
+        lny = torch.log(y_r).cpu().numpy()
+        if rows is None:  # every row from p
+            origin = np.zeros(lny.shape, dtype=int)
+        else:
+            empty, proc = rows.empty.cpu().numpy(), rows.proc.cpu().numpy()
+            origin = np.where(empty, len(channels) + 1, proc + 1)
         for k in range(len(channels) + 2):
             counts[k] += np.histogram(lny[origin == k], LNY_EDGES)[0]
     out |= dict(
-        rows=counts / (DRAWS * ns * np.diff(LNY_EDGES)),
+        rows=counts / (DRAWS * batchsize * np.diff(LNY_EDGES)),
         eff_p=np.asarray(eff_p),
         eff_rows=np.asarray(eff_rows),
     )
@@ -102,7 +93,7 @@ def main(out_path, *specs):
     arrays, meta = {"lny_edges": LNY_EDGES}, {"snapshots": []}
     for spec in specs:
         run_dir, xs = spec.rsplit(":", 1)
-        exp = load(run_dir)
+        exp = BimodalExperiment.from_run(run_dir, {"gpus": int(torch.cuda.is_available())})
         for x in map(float, xs.split(",")):
             snap, keys, channels = snapshot(exp, x)
             tag = f"s{len(meta['snapshots'])}"
@@ -111,20 +102,18 @@ def main(out_path, *specs):
                 dict(
                     tag=tag,
                     run=os.path.basename(os.path.normpath(run_dir)),
-                    x_target=x,
                     x=snap["x"],
                     processes=keys,
                     channels=channels,
                 )
             )
             print(
-                f"{tag} {meta['snapshots'][-1]['run']} x {snap['x']:.4g}: eff p {snap['eff_p'].mean():.3f}, "
-                f"rows {snap['eff_rows'].mean():.3f}; processes {keys}; channels {channels}"
+                f"{tag} {meta['snapshots'][-1]['run']} x {snap['x']:.4g}: "
+                f"eff p {snap['eff_p'].mean():.3f}, rows {snap['eff_rows'].mean():.3f}; "
+                f"processes {keys}; channels {channels}"
             )
-    arrays["meta"] = json.dumps(
-        meta
-        | dict(draws=DRAWS, y_grid=Y_GRID, beans_git_sha=git_sha(), beans_source_hash=source_hash())
-    )
+    provenance = dict(nbe_git_sha=git_sha(), nbe_source_hash=source_hash())
+    arrays["meta"] = json.dumps(meta | dict(draws=DRAWS, y_grid=Y_GRID) | provenance)
     np.savez(out_path, **arrays)
     print(f"wrote {out_path}")
 

@@ -1,6 +1,5 @@
-"""Freeze-in seed at the march start x0: f/f_eq = 1 - e^(-kappa(y) s), kappa = C_prod/(r H f_eq),
-the solution from f = 0 at T -> inf while C/H ~ a^r and the partners are thermal; s scales the rate
-per condition row (1 unconditional)."""
+"""Freeze-in seed at the march start: f/f_eq = 1 - e^(-kappa(y) s), the solution from f = 0 at
+T -> inf while C/H ~ a^r and the partners are thermal; s scales the rate per condition row."""
 
 import torch
 
@@ -19,19 +18,18 @@ class FreezeInIC:
 
     @classmethod
     @torch.no_grad()
-    def from_terms(cls, particle, terms, y, hubble, r=1, nsamples=IC_NSAMPLES, occupancies=None):
-        """kappa(y) = C_prod/(r H f_eq) from the MC gain of terms at the prepared state, with
-        C_prod = gain/(2E) at the species' own f = 0 (the seed is dilute, the untrained fit is not)
-        and the partners at occupancies {bath idx: y -> f}, else their get_f.
-        Nodes where no partner reaches threshold are floored at tiny."""
+    def from_terms(cls, particle, terms, y, hubble, r=1):
+        """kappa(y) = C_prod/(r H f_eq), C_prod = gain/(2E) of terms at the prepared state."""
         norm = (2 * r * particle.get_energy(y) * particle._equilibrium_f(y) * hubble).tolist()
         kappa = torch.zeros_like(y)
         for j, yj in enumerate(y.tolist()):
             y1 = y.new_full((1, 1), yj)
             for term in terms:
-                occ = (occupancies or {}) | {term.idxs_in[0]: torch.zeros_like}
-                gain = term.collision_contribution(nsamples, y1=y1, occupancies=occ)["gain"].mean()
-                kappa[j] += float(gain) / norm[j]
+                # the species' own f = 0: the seed is dilute, the untrained fit is not
+                occ = {term.idxs_in[0]: torch.zeros_like}
+                gain = term.collision_contribution(IC_NSAMPLES, y1=y1, occupancies=occ)["gain"]
+                kappa[j] += float(gain.mean()) / norm[j]
+        # nodes where no partner reaches threshold have zero gain
         return cls(y, kappa.clamp(min=particle.tiny), particle._equilibrium_f)
 
     def kappa(self, y):

@@ -1,6 +1,7 @@
-"""MB thermally averaged rates at one (m, M) for the surface locator: chi's conversion rate per unit x at theta = 1,
-k_hat(x) (k = theta^2 k_hat), and A(x) with dY_psi / dx = -A (Y_psi^2 - Y_psi^eq^2), from processes.processes'
-|M|^2 by Gondolo-Gelmini reaction densities."""
+"""MB thermally averaged rates at one (m, M) for the surface locator: psi1's conversion rate per
+unit x at theta = 1, k_hat(x) (k = theta^2 k_hat), and A(x) with
+dY_psi2 / dx = -A (Y_psi2^2 - Y_psi2^eq^2), from processes.processes' |M|^2 by Gondolo-Gelmini
+reaction densities."""
 
 import math
 
@@ -23,7 +24,10 @@ def reaction_density(T, ma, mb, mc, md, msq, shift):
     pin, pout = amp.momentum_cm(s, ma, mb), amp.momentum_cm(s, mc, md)
     e1, e3 = (s + ma * ma - mb * mb) / (2 * rs), (s + mc * mc - md * md) / (2 * rs)
     t = ma * ma + mc * mc - 2 * (e1[:, None] * e3[:, None] - (pin * pout)[:, None] * _C[None, :])
-    s_t, t_t = (torch.as_tensor(np.array(v), dtype=torch.float64, device="cpu") for v in (np.broadcast_to(s[:, None], t.shape), t))
+    s_t, t_t = (
+        torch.as_tensor(np.array(v), dtype=torch.float64, device="cpu")
+        for v in (np.broadcast_to(s[:, None], t.shape), t)
+    )
     ang = np.sum(_WC * msq(s_t, t_t).numpy(), axis=1)
     radial = 2 * T * _V * k1e(rs / T) * np.exp(-(rs - shift) / T) * pin * pout
     return T / (128 * math.pi**5) * float(np.sum(_WV * radial * ang))
@@ -35,13 +39,14 @@ def _n_eq_scaled(T, mass, g, ref):
 
 
 class Rates:
-    """k_hat(x), A(x) and the MB equilibrium yields at one (m, M) [GeV]; setup: processes.processes' keywords."""
+    """k_hat(x), A(x) and the MB equilibrium yields at one (m, M) [GeV]; setup:
+    processes.processes' keywords."""
 
     def __init__(self, m, M, *, dof, **setup):
         self.m, self.M, self.dof = float(m), float(M), dof
-        psi = amp.psi_species(self.M, setup["psi_split"])
-        self.psi = {name: dofs for name, (_, dofs) in psi.items()}
-        self.mass = {"chi": self.m} | {name: mass for name, (mass, _) in psi.items()}
+        psi2 = amp.psi2_species(self.M, setup["psi2_split"])
+        self.psi2 = {name: dofs for name, (_, dofs) in psi2.items()}
+        self.mass = {"psi1": self.m} | {name: mass for name, (mass, _) in psi2.items()}
         self.mass |= {name: mass for name, (_, mass, _) in amp.PARTNERS.items()}
         self.processes = [(p, p.msq(self.mass)) for p in processes(**setup)]
 
@@ -52,28 +57,36 @@ class Rates:
             c, d = d, c
         return process.multiplicity * reaction_density(T, a, b, c, d, msq, ref)
 
-    def _F(self, T):
+    def _dt_dx(self, T):
         return (1.0 + float(self.dof.dlnh_dlnT(T)) / 3.0) / (float(self.dof.hubble(T)) * self.m / T)
 
     def k_hat(self, x):
-        """F Gamma_conv of chi at theta = 1."""
+        """dt/dx Gamma_conv of psi1 at theta = 1."""
         T, ref = self.m / x, self.M
-        r = sum(self.density(T, p, msq, ref) for p, msq in self.processes if p.legs[0] == "chi")
-        return self._F(T) * r / _n_eq_scaled(T, self.m, amp.G_CHI, ref)
+        r = sum(self.density(T, p, msq, ref) for p, msq in self.processes if p.legs[0] == "psi1")
+        return self._dt_dx(T) * r / _n_eq_scaled(T, self.m, amp.G_PSI1, ref)
 
     def sigma_v_eff(self, x):
-        """<sigma v>_eff [GeV^-2] of the total psi density."""
+        """<sigma v>_eff [GeV^-2] of the total psi2 density; a mixed state pair counts in both
+        orders."""
         T = self.m / x
-        gam = sum(self.density(T, p, msq, 2 * self.M) for p, msq in self.processes if p.legs[1] in self.psi)
-        return gam / sum(_n_eq_scaled(T, self.mass[name], g, self.M) for name, g in self.psi.items()) ** 2
+        gam = sum(
+            (1 if p.legs[0] == p.legs[1] else 2) * self.density(T, p, msq, 2 * self.M)
+            for p, msq in self.processes
+            if p.legs[1] in self.psi2
+        )
+        return (
+            gam
+            / sum(_n_eq_scaled(T, self.mass[name], g, self.M) for name, g in self.psi2.items()) ** 2
+        )
 
     def A(self, x):
         T = self.m / x
-        return self._F(T) * float(self.dof.entropy(T)) * self.sigma_v_eff(x)
+        return self._dt_dx(T) * float(self.dof.entropy(T)) * self.sigma_v_eff(x)
 
     def ln_y_eq(self, x, which):
-        """ln Y^eq (MB) of chi or of the total psi at x."""
+        """ln Y^eq (MB) of psi1 or of the total psi2 at x."""
         T = self.m / x
-        dofs = {"chi": amp.G_CHI} if which == "chi" else self.psi
+        dofs = {"psi1": amp.G_PSI1} if which == "psi1" else self.psi2
         n = sum(_n_eq_scaled(T, self.mass[name], g, self.m) for name, g in dofs.items())
         return math.log(n / float(self.dof.entropy(T))) - x

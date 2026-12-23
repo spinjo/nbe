@@ -1,4 +1,4 @@
-"""The neff march curves as one npz per run, for paper/neff_{evolution,thermalscalar}.py."""
+"""The neff march curves as one npz per run."""
 
 import json
 import math
@@ -8,24 +8,6 @@ import numpy as np
 
 from experiments.logger import LOGGER
 from experiments.provenance import run_meta, save_npz
-
-
-def march_npz_arrays(x, T_EM_over_T0, meta, *, neff=None, rho_nu=None, rho_nu0=None, dofs=None):
-    """{name: array} over the committed steps (x0 first) plus meta as JSON; rho_nu0 is rho_nu's x0
-    anchor. An absent curve is omitted, so a consumer gets a KeyError rather than a flat line."""
-    per_step = {"x": x, "T_EM_over_T0": T_EM_over_T0, "neff": neff, "rho_nu": rho_nu}
-    arrays = {n: np.asarray(c, dtype=float) for n, c in per_step.items() if c is not None}
-    n_steps = len(arrays["x"])
-    for name, curve in arrays.items():
-        if len(curve) != n_steps:
-            raise ValueError(f"{name}: {len(curve)} entries, expected {n_steps} committed steps")
-    if rho_nu is not None:
-        if rho_nu0 is None or dofs is None:
-            raise ValueError("rho_nu needs rho_nu0 and dofs (one entry per species)")
-        arrays["rho_nu0"] = np.asarray(rho_nu0, dtype=float)
-        arrays["dofs"] = np.asarray(dofs, dtype=float)
-    arrays["meta"] = json.dumps(meta)
-    return arrays
 
 
 def save_march_npz(experiment):
@@ -39,9 +21,13 @@ def save_march_npz(experiment):
         run_meta(cfg, device=experiment.device, wall_s=experiment.march_wall_s),
         exp_type=cfg.exp_type,
         species=list(experiment.SPECIES_LABELS[: len(experiment.particles)]),
-        coupling=experiment.bath.em_coupling,
         em_only=experiment.em_only,
         qed_order=m.background.qed_order,
+        # the run's discrete EM EoS, for a replay on it
+        qed_num_quad_2d=m.background.qed_num_quad_2d,
+        electron_num_quad=experiment.electron.num_quad,
+        electron_quadrature=experiment.electron.quadrature,  # resolved at x = 1
+        photon_dofs=m.photon.dofs,
         thermal_mass=m.background.thermal_mass,
         processes=m.processes,
         me=m.me,
@@ -58,15 +44,19 @@ def save_march_npz(experiment):
         march_incomplete=bool(experiment.march_logx[-1] < ev.logx_max - 1e-9),
         **experiment.npz_meta_extra(),
     )
-    arrays = march_npz_arrays(
-        [math.exp(lx) for lx in experiment.march_logx],
-        experiment.march_T_EM_ratio,
-        meta,
-        neff=experiment.march_neff or None,
-        rho_nu=experiment.march_e_species or None,
-        rho_nu0=experiment.e_start_species,
-        dofs=[nu.dofs for nu in experiment.particles],
-    )
+    # per committed step, x0 first; an absent curve is omitted so a consumer gets a KeyError
+    per_step = {
+        "x": [math.exp(lx) for lx in experiment.march_logx],
+        "T_EM_over_T0": experiment.march_T_EM_ratio,
+        "neff": experiment.march_neff,
+        "rho_nu": experiment.march_e_species,
+    }
+    arrays = {n: np.asarray(c, dtype=float) for n, c in per_step.items() if c}
+    assert len({len(c) for c in arrays.values()}) == 1, "march curves of unequal length"
+    if "rho_nu" in arrays:
+        arrays["rho_nu0"] = np.asarray(experiment.e_start_species, dtype=float)
+        arrays["dofs"] = np.asarray([nu.dofs for nu in experiment.particles], dtype=float)
+    arrays["meta"] = json.dumps(meta)
     # extra curves live on the control-point axis, not the committed-step one
     arrays.update({n: np.asarray(c, dtype=float) for n, c in experiment.npz_arrays_extra().items()})
     path = save_npz(os.path.join(cfg.base_dir, npz_dir), cfg.evaluation.march_npz_name, arrays)

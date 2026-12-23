@@ -1,0 +1,48 @@
+# neff_reheating as one conditional march over log T_RH: N_eff, R_dist and spectra against T_RH.
+defaults:
+ - neff_reheating
+ - _self_
+
+exp_name: neff_reheating_cond
+
+model:
+ reheating:
+  log_t_rh_width: 0.55521   # axis 1.24-16 MeV: 2609.31833 Setup I's 1.5-10 MeV padded, the fit
+                            # is worst near the axis ends
+
+# nu pins off: pinned, the conditional marches several times slower in Picard stall retries
+particle0: &nu              # nu_e, nu_x heads: the top rows need 128
+ pin_number: false
+ pin_energy: false
+ net:
+  hidden_channels: 128
+particle1: *nu
+
+electron_particle:
+ net:
+  hidden_channels: 32
+  hidden_layers: 2
+
+evolution:                  # the conditional frame starts at 20 MeV in every row
+ logx_max: 8.0              # m_e/T_gamma >~ 30 at the end of the 1.5 MeV row
+ dlogx_max: 0.05
+
+collision:                  # MadNIS: the only sampler that brings the conditional rows below 7 MeV
+ nsamples: 500              # to its precision target
+ madnis:
+  enabled: true
+  pretrain:
+   enabled: true
+   batchsize: 1000
+   nsamples: 125
+
+picard:                     # a fixed count, set by the slow early window (clock < 33)
+ fixed_iters: 40
+
+evaluation:
+ num_t_rh: 11               # gate rows
+ t_rh_rows: [1.5685, 1.8112, 2.2182, 2.3382, 2.48, 2.6513, 2.8637,
+             3.137, 3.5073, 4.0499, 4.9601, 5.7274, 7.0146, 9.9202]
+                            # [MeV] conditional eval rows (+ the centre) = T_RH of the 14 nuDSMC
+                            # lifetimes 0.2 ... 0.005 s of 2609.31833
+ march_npz_name: neff_reheating_cond

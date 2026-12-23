@@ -1,8 +1,11 @@
-# Vanilla N1 leptogenesis (2605.16540 Fig. 5, ULYSSES CaseS2): f_N and N_B-L marched together, T = 1, z = M/T.
+# Vanilla N1 leptogenesis (2605.16540 Fig. 5, ULYSSES CaseS2): f_N and N_B-L marched together,
+# T = 1, z = M/T.
+# N1 in kinetic equilibrium: model.variant=eq_mu evolution.cfl_guard=null (one linear mu, no trust
+# region to guard) evolution.error_norm.rtol=1e-2 (3e-3 puts every step at dlogx_min).
 defaults:
  - particle@particle0: learned
- - particle@nbe: equilibrium_mu
- - scalar@asymmetry.scalar: learned
+ - particle@eq_mu: eq_mu
+ - particle@asymmetry.scalar: scalar
  - march
  - default
  - _self_
@@ -12,12 +15,13 @@ exp_name: vanilla_leptogenesis
 evaluate: false         # results are curves.npz; the generic eval walk is too heavy here
 
 model:
- variant: fbe           # fbe: f_N learned; nbe: N1 in kinetic equilibrium, mu learned
+ variant: learned       # learned: f_N learned; eq_mu: N1 in kinetic equilibrium, mu learned
  epsilon: 1.0e-6        # CP asymmetry of N1 decays, also N_B-L's scale on the march
  thermal_ic: false      # true: f_N(z0) = f_eq; false: the freeze-in seed from f_N = 0 at z = 0
+ log_K_width: 0.0       # > 0: K log-uniform over bath.K x 10^(+-log_K_width), half-width in decades
 
 bath:
- _target_: experiments.vanilla_leptogenesis.bath.LeptoBath
+ _target_: experiments.vanilla_leptogenesis.bath.VanillaLeptogenesisBath
  gstar: 106.75          # constant (HPW)
  K: 10.0                # Gamma_rf/H(M)
  a_h: 1.0e-5            # HPW's IR cut m_Phi/M on the t-channel exchange
@@ -25,18 +29,11 @@ bath:
 particle0:
  statistics: fermi
  mass: 1.0
- mass0: 1.0
  dofs: 2
- temperature: 1.0
- freezeout_eta: true    # f_N/f_eq spans e^-20..e^20 over the window
+ exponential_eta: true  # f_N/f_eq spans e^-20..e^20 over the window
 
-nbe:                    # model.variant nbe: N1 = this block with particle0's species keys
- freezeout_eta: true
-
-particles:
- _target_: torch.nn.ModuleList
- modules:
-  - ${particle0}
+eq_mu:                  # model.variant eq_mu: N1 = this block with particle0's species keys
+ exponential_eta: true
 
 asymmetry:              # N_B-L, a LearnedScalar in the row unit eps (K/K0)^unit_power
  scalar:
@@ -47,19 +44,13 @@ asymmetry:              # N_B-L, a LearnedScalar in the row unit eps (K/K0)^unit
  unit_power: 0.0
 
 collision:
- reverse_sampling_outer: false
- reverse_sampling_inner: false
- madnis:
-  enabled: false
+ backward_test_momenta: false
+ backward_channel: false
 
 evolution:
  logx_min: -4.605170    # z = 1e-2
  logx_max: 2.995732     # z = 20
 
-condition:
- K_decades: null        # K log-uniform over bath.K x 10^(+-K_decades); null = no axis
-
 evaluation:
- grid_size: 1000
  num_K: 1               # eval rows on the K axis (odd)
  gate_points: null      # pretrain gate rows; null = num_K

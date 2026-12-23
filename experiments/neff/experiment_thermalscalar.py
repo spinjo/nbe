@@ -1,26 +1,25 @@
-"""Scenario iia of arXiv:2603.22391: an equilibrium scalar phi + dark photon A' in the EM bath.
-
-The pair has no collision terms, so it enters only through the EM equation of state.
-"""
+"""Scenario iia of arXiv:2603.22391: an equilibrium scalar phi and dark photon A' in the EM bath,
+entering only through the EM equation of state."""
 
 import math
 
 import torch
 from omegaconf import open_dict
 
-from beans.condition import ConditionPrior, LinearAxis, LogAxis
-from beans.particle import kseries_moments
 from experiments.neff.analytic import neff_from_densities
 from experiments.neff.experiment import NeffATAOExperiment, neutrino_fd
 from experiments.neff.particle import EMParticle
+from nbe.condition import ConditionPrior, LinearAxis, LogAxis
+from nbe.particle import kseries_moments
 
 PHI_DOFS, AP_DOFS = 2, 3
+EXTRA_N_DIST = 100  # k-series terms of the extra species' Bose moments
 
 
 class ThermalScalarEMParticle(EMParticle):
     """EMParticle plus massive mu=0 bosons {dofs, mass, r_scaled}, sharing T_EM."""
 
-    def __init__(self, extra_species, extra_n_dist: int = 100, **kwargs):
+    def __init__(self, extra_species, **kwargs):
         super().__init__(**kwargs)
         # "mass" scales every species mass; "r" retunes the r_scaled ones from the mid r to r(c)
         self._r_mid = self.condition_prior.axes["r"].mid if "r" in self.condition_prior else None
@@ -35,7 +34,7 @@ class ThermalScalarEMParticle(EMParticle):
             "an r axis is conditioned on but no species is r_scaled"
         )
         self.register_buffer(
-            "_extra_k", torch.arange(1, extra_n_dist + 1).double(), persistent=False
+            "_extra_k", torch.arange(1, EXTRA_N_DIST + 1).double(), persistent=False
         )
 
     def extra_mass_factors(self, control):
@@ -75,14 +74,8 @@ class ThermalScalarEMParticle(EMParticle):
 
 
 class NeffThermalScalarExperiment(NeffATAOExperiment):
-    """The ATAO neff march with phi and A' in the EM bath, optionally conditioned on (m_phi, r).
-
-    The matter term never sees phi/A'. mixing=false zeros the angles: the bath's no-mixing limit.
-    """
-
-    def neff_expected(self):
-        # no closed form with phi/A' in the bath, so the results page gets no reference line
-        return None, None
+    """The ATAO neff march with phi and A' in the EM bath, optionally conditioned on (m_phi, r);
+    the matter term never sees them."""
 
     def _condition_counts(self):
         # gate_points decouples the grids: the gate walks its points in a loop and stays small
@@ -91,9 +84,6 @@ class NeffThermalScalarExperiment(NeffATAOExperiment):
 
     def init_physics_pre(self):
         ts = self.cfg.model.thermalscalar
-        if not ts.mixing:
-            mix = self.cfg.model.mixing
-            mix.sin2_th12 = mix.sin2_th13 = mix.sin2_th23 = 0.0
         super().init_physics_pre()
         # m_phi(c) = m_phi * 10**(width*c); width=0 drops the axis for a per-point march
         mass_width = float(ts.log_mass_width)
@@ -102,7 +92,7 @@ class NeffThermalScalarExperiment(NeffATAOExperiment):
         assert r is None or mass is not None, "thermalscalar.r_bounds needs log_mass_width > 0"
         self.condition_prior = ConditionPrior(mass=mass, r=r)
         if self.condition_prior.dim:
-            assert not neutrino_fd(self.cfg), "equilibrium_fd neutrinos have no condition channel"
+            assert not neutrino_fd(self.cfg), "eq_muT neutrinos have no condition channel"
             for mod in self.cfg.particles.modules:
                 mod.condition_dim = self.condition_prior.dim
 
@@ -138,13 +128,11 @@ class NeffThermalScalarExperiment(NeffATAOExperiment):
     @torch.no_grad()
     def _endpoint_neff(self):
         """N_eff per eval control point; ends at condition0."""
-        for p in (self.electron, self.photon, *self.particles):
-            p.prepare(self.eval_conditions)
+        self._prepare_all(self.eval_conditions)
         rho_em = self.photon.get_energy_density() + self.electron.qed_energy_density
         e_tot = sum(nu.get_energy_density() for nu in self.particles)
         neff = neff_from_densities(e_tot, rho_em).tolist()
-        for p in (self.electron, self.photon, *self.particles):
-            p.prepare(self.condition0)
+        self._prepare_all(self.condition0)
         return neff
 
     def npz_arrays_extra(self):

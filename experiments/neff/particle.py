@@ -4,11 +4,16 @@ import math
 
 import torch
 
-from beans.condition import ConditionPrior
-from beans.generator import pad_like
-from beans.particle import EquilibriumParticle
-from beans.quadrature import get_nodes_weights, resolve_use_hermgauss
-from experiments.neff.qed import ELECTRON_DOFS, make_qed_nodes, qed_correction, thermal_mass2
+from experiments.neff.qed import (
+    ELECTRON_DOFS,
+    electron_moments,
+    qed_correction,
+    thermal_mass_shift,
+)
+from nbe.condition import ConditionPrior
+from nbe.generator import pad_like
+from nbe.particle import EquilibriumParticle
+from nbe.quadrature import get_nodes_weights, resolve_use_hermgauss
 
 
 class EMParticle(EquilibriumParticle):
@@ -37,11 +42,15 @@ class EMParticle(EquilibriumParticle):
         use_hermgauss = bool(resolve_use_hermgauss(self.quadrature, mass_T=m_over_T))
         self.quadrature = "hermgauss" if use_hermgauss else "laggauss"
         self.equilibrium_partner.quadrature = self.quadrature
-        nodes, weights = get_nodes_weights(self.num_quad, use_hermgauss=use_hermgauss)
-        self.register_buffer("_em_nodes", nodes, persistent=False)
-        self.register_buffer("_em_weights", weights, persistent=False)
-        qed_2d = torch.stack(make_qed_nodes(qed_num_quad_2d))
-        self.register_buffer("_qed_2d", qed_2d, persistent=False)
+        # (2, n) (nodes, weights) rules: the e+- EoS rule, and the QED log kernel's Laguerre over
+        # zeta and hermgauss fold over the inner ratio
+        for name, num, fold in (
+            ("_em_rule", self.num_quad, use_hermgauss),
+            ("_qed_out", qed_num_quad_2d, False),
+            ("_qed_in", qed_num_quad_2d, True),
+        ):
+            rule = torch.stack(get_nodes_weights(num, use_hermgauss=fold))
+            self.register_buffer(name, rule, persistent=False)
         # rho_EM, the fit, is the moment the energy-balance source balances (bath.MomentSource)
         self.pin_moments = ("g",)
         self._slopes = None  # eos_slopes() of the prepared state, once per prepare
@@ -51,38 +60,34 @@ class EMParticle(EquilibriumParticle):
         self.mass_vac = None
         self.thermal_mass2 = None
 
-    def _electron_eos(self, T, mass):
-        # (rho, rho - 3P) from the mu=0 fermion branch on the frozen nodes; the base builds four
-        zeta = self._em_nodes
-        w = self._em_weights
-        mass_T = mass / T
-        sqrt = (zeta * (zeta + 2 * mass_T)).sqrt()
-        pauli = torch.sigmoid(zeta + mass_T)  # mu_T = 0
-        common = self.dofs / (2 * math.pi**2) * torch.exp(-mass_T)
-        eta = (w * sqrt * pauli).sum(-1) * common * T**2 / 2
-        pressure = (w * sqrt * zeta * (zeta + 2 * mass_T) * pauli).sum(-1) * common * T**4 / 3
-        trace = 2 * mass**2 * eta
-        return 3 * pressure + trace, trace
+    def pair_moments(self, T, mass):
+        """(tau, p, d1, d2) of the ideal pair at (T, mass) on the EoS rule: qed.electron_moments."""
+        return electron_moments(mass / T, self._em_rule)
 
-    def qed_eos(self, T, mass):
-        """(rho_QED, P_QED) for the whole EM bath; exactly zero at qed_order=0."""
-        em_1d = (self._em_nodes, self._em_weights)
-        return qed_correction(T, mass, self.qed_order, em_1d, self._qed_2d)
+    def qed_eos(self, T, mass, moments=None):
+        """(rho_QED, P_QED) for the whole EM bath; exactly zero at qed_order=0. moments: the
+        caller's pair_moments at (T, mass), computed here if None."""
+        if moments is None:
+            moments = self.pair_moments(T, mass)
+        return qed_correction(T, mass, self.qed_order, moments, self._qed_out, self._qed_in)
 
     def qed_eos_reference(self):
         """qed_eos as a (T, mass) callable that moves its inputs to this device, or None if off."""
         if not self.qed_order:
             return None
-        dev = self._em_nodes.device
+        dev = self._em_rule.device
         return lambda T, mass: self.qed_eos(T.to(dev), mass.to(dev))
 
     def _eos(self, T, mass, control):
         """(rho_EM, rho_EM - 3 P_EM): the pair, the photons (traceless) and the QED correction;
         control is threaded for ThermalScalarEMParticle, whose species masses need it."""
-        rho_e, trace_e = self._electron_eos(T, mass)
-        rho_qed, P_qed = self.qed_eos(T, mass)
-        rho_photon = self.photon_dofs * math.pi**2 / 30.0 * T**4
-        return rho_e + rho_photon + rho_qed, trace_e + rho_qed - 3 * P_qed
+        moments = self.pair_moments(T, mass)
+        rho_qed, P_qed = self.qed_eos(T, mass, moments)
+        tau, p = moments[:2]
+        T4 = T**4
+        trace_e = (mass * T) ** 2 * tau  # 2 m^2 eta_e
+        rho_photon = self.photon_dofs * math.pi**2 / 30.0 * T4
+        return 3 * p * T4 + trace_e + rho_photon + rho_qed, trace_e + rho_qed - 3 * P_qed
 
     def _rho_em(self, T, mass, control):
         return self._eos(T, mass, control)[0]
@@ -93,7 +98,9 @@ class EMParticle(EquilibriumParticle):
         # the nu matter potential is a W self-energy on an ideal e+- loop: capture the pair first
         self.ideal_rho_plus_P = (self.energy_density + self.pressure_density).detach()
         # keeps the accessors in step with _rho_em; eta/number stay ideal; an (n,1) here goes (n,n)
-        rho_qed, P_qed = self.qed_eos(self.get_temperature(), self.mass)
+        T = self.get_temperature()
+        moments = self.pair_moments(T, self.mass)
+        rho_qed, P_qed = self.qed_eos(T, self.mass, moments)
         self.qed_energy_density = rho_qed
         self.energy_density = self.energy_density + rho_qed
         self.pressure_density = self.pressure_density + P_qed
@@ -101,8 +108,7 @@ class EMParticle(EquilibriumParticle):
         if not self.thermal_mass:
             return
         # sampler, get_f, madspace and the matter term see m_kin; rho/P stay vacuum (B21 fn. 5)
-        T = self.get_temperature()
-        dm2 = thermal_mass2(T, self.mass_vac, (self._em_nodes, self._em_weights)).detach()
+        dm2 = thermal_mass_shift(T, moments[0]).detach()
         m_kin = (self.mass_vac**2 + dm2).sqrt()
         Tc = T.unsqueeze(-1)
         eta, number, rho, P = self._get_equi_moments(Tc, torch.zeros_like(Tc), m_kin.unsqueeze(-1))
@@ -145,12 +151,12 @@ class EMParticle(EquilibriumParticle):
         T, _ = self._T_mu_from_params(params, mass)
         return self._rho_em(T, mass, condition)
 
-    # rho_EM ignores y, so the outer draw is an identity; sample() stays the real electron's
-    def sample_outer(self, nsamples: int):
+    # rho_EM ignores y, so the skewed draw is an identity; sample() stays the real electron's
+    def sample_skewed(self, nsamples: int):
         y = self.condition.new_ones(self.condition.shape[0], nsamples)
         return y, torch.zeros_like(y)
 
-    def outer_log_prob(self, y: torch.Tensor):
+    def skewed_log_prob(self, y: torch.Tensor):
         return torch.zeros_like(y)
 
     def row_mass(self, g: torch.Tensor, p: torch.Tensor):

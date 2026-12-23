@@ -1,5 +1,5 @@
 # 2602.11100 Fig. 6 left on 2602's fixed SM bath (2.8): c_l = 1 for one lepton, one f_a per run.
-# Primakoff (Fig. 6 right): alp_photon.yaml. impl/electrophilic-alp-freezein-neff.md (neff_alp).
+# Primakoff (Fig. 6 right): alp_photon_cond.yaml.
 defaults:
  - particle@particle0: learned
  - march
@@ -11,13 +11,13 @@ exp_name: alp_lepton
 
 model:
  alp_coupling:
-  channel: e               # e | mu | tau: that lepton's c_l = 1 alone; primakoff: alp_photon.yaml
+  channel: e               # e | mu | tau: that lepton's c_l = 1 alone | primakoff
   fa_gev: 1.0e6            # lepton: f_a [GeV]
   g_gev: 1.0e-8            # primakoff: g_agamma [GeV^-1]
   t_in_gev: 10.0           # primakoff: T_in [GeV], F = 0 there
   seed_efolds: 0.05        # primakoff: the march starts this many e-folds below T_in
   x_end: 50.0              # march end at m/T: the partner gone (e: 2602's T_f)
-  log_width: 0.0           # > 0: log axis on the coupling, half-width in decades (alp_*_cond.yaml)
+  log_width: 0.0           # > 0: log axis on the coupling, half-width in decades
  gstar: ss2018             # experiments.gstar table: 2602 fn. at (2.8), Saikawa-Shirai 1803.01038
 
 partner:                   # the photon and the charged fermions, equilibrium on the clock
@@ -27,24 +27,18 @@ partner:                   # the photon and the charged fermions, equilibrium on
 bath:
  _target_: experiments.neff_alp.bath.NeffAlpBath
 
-particle0:                 # the ALP: massless, g_a = 1 (2602 m_a 1e-3 eV); pinned (direct; test34 pinned dots <= 0.35 %
- statistics: bose          # from the paper's pins-off dots); alp_lepton_cond: pins off
-
-particles:
- _target_: torch.nn.ModuleList
- modules:
-  - ${particle0}
+particle0:                 # the ALP: massless (2602: m_a 1e-3 eV), g_a = 1
+ statistics: bose
+ exponential_eta: true     # n_a grows from 0 by many e-folds
 
 collision:
  nsamples: 1000            # fewer lets an above-threshold annihilation outlier commit
- reverse_sampling_outer: false  # not needed: p follows the produced spectrum
- reverse_sampling_inner: false
+ backward_test_momenta: false   # p follows the produced spectrum
+ backward_channel: false
 
 evolution:
  logx_min: -4.605170       # x0 = m/T = 0.01, seeded from F = 0 at T -> inf
  dlogx_max: 0.5
 
 evaluation:
- grid_size: 1000
  num_coupling: 1           # eval rows on the coupling axis (odd)
- nsamples: 250

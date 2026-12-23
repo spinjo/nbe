@@ -65,8 +65,8 @@ def _hlines(ax, values):
 
 
 class Pages:
-    """Page factory for one stepping.pdf: page renders, multi and its delegates build the draw(ax)
-    callables it takes, and refs holds the guide-line values."""
+    """The pages of one stepping.pdf: page renders a draw(ax) callable, multi and its delegates
+    build one; refs holds the guide-line values."""
 
     def __init__(self, tel, pdf, plt, refs):
         self.tel = tel
@@ -126,12 +126,9 @@ class Pages:
     def scalar(self, name, **kw):
         return self.multi([(None, self.tel.step.get(name, []))], **kw)
 
-    def species_lines(self, name, prefix=""):
-        tags = [rf"$p_{j}$" for j in range(self.ns)] if self.ns > 1 else [""]
-        return [
-            (f"{prefix} {tag}".strip() or None, self.tel.species_line(name, j))
-            for j, tag in enumerate(tags)
-        ]
+    def species_lines(self, name):
+        tags = [rf"$p_{j}$" for j in range(self.ns)] if self.ns > 1 else [None]
+        return [(tag, self.tel.species_line(name, j)) for j, tag in enumerate(tags)]
 
     def species(self, name, **kw):
         return self.multi(self.species_lines(name), **kw)
@@ -149,7 +146,6 @@ def plot_stepping(tel, pdf, refs):
     _fit_quality_pages(pg)
     _picard_pages(pg)
     _invariant_drift_pages(pg)
-    _pin_tracking_pages(pg)
     _stepper_health_pages(pg)
     _flag_timeline(pg)
 
@@ -225,26 +221,6 @@ def _invariant_drift_pages(pg):
         pg.multi(
             ["drift_e_max", "drift_e_spread"], ylabel="drift_e_max / drift_e_spread", scale="log"
         ),
-    )
-
-
-def _pin_tracking_pages(pg):
-    for c, phys in (("n", "number"), ("e", "energy")):
-        pg.page(
-            "Pin tracking",
-            f"{phys} motion of the shape solve (its curvature leak) vs what the pin then "
-            "transported; solid: >0, dashed: <0",
-            pg.multi(
-                pg.species_lines(f"solve_mot_{c}", "solve") + pg.species_lines(f"pin_{c}", "pin"),
-                ylabel=f"solve_mot_{c} / pin_{c}",
-                signed=True,
-            ),
-        )
-    pg.page(
-        "Pin tracking",
-        "Fisher-Rao length of the pin move and the solve iterations it took, worst species "
-        "(physics-scale correction vs runaway)",
-        pg.multi(["pin_len", "pin_iters"], ylabel="pin_len / pin_iters"),
     )
 
 

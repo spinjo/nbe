@@ -8,7 +8,3 @@ from experiments.plots import plot_common
 def train_plotter(cfg, plot_path, plot_dict):
     plot_common(cfg, plot_path, plot_dict)
     np.savez_compressed(f"{plot_path}/noble_gas.npz", **plot_dict["curves"])
-
-
-def eval_plotter(cfg, plot_path, plot_dict):
-    pass

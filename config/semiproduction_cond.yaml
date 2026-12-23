@@ -1,6 +1,7 @@
-# Bringmann et al. 2103.16572 Fig. 5 as one march: chi (Bose psi) conditioned on lm = log10 m_chi/GeV and
-# u = log10 lambda_tr - lm/2, each row in its own units (RowSMClock). The box pads the figure's frame; m_psi = m_h/2 =
-# 62.5 GeV; m_chi_gev, m_mediator, lambda_tr and lambda_fi are the centre row's.
+# Bringmann et al. 2103.16572 Fig. 5 as one march: phi1 (Bose phi2) conditioned on
+# lm = log10 m_phi1/GeV and u = log10 lambda_tr - lm/2, each row in its own units (RowSMClock). The
+# box pads the figure's frame; m_phi2 = m_h/2 = 62.5 GeV; m_phi1_gev, m_mediator, lambda_tr and
+# lambda_fi are the centre row's.
 defaults:
  - semiproduction
  - override /training: natgrad_gram
@@ -9,8 +10,8 @@ defaults:
 exp_name: semiproduction_cond
 
 model:
- m_chi_gev: 831.763771  # 10^2.92, the lm centre
- m_mediator: 0.07514153 # 62.5 GeV / m_chi_gev
+ m_phi1_gev: 831.763771  # 10^2.92, the lm centre
+ m_mediator: 0.07514153 # 62.5 GeV / m_phi1_gev
  lambda_tr: 1.16e-6     # rows take 10^(u + lm/2)
  lambda_fi: 3.405e-11   # lambda_fi0 at the centre m
  lm_bounds: [1.74, 4.10]
@@ -26,19 +27,17 @@ particle0:
   hidden_layers: 2
 
 training:
- batchsize: 1000        # the gram solve is O(bs^3)
  iterations: 300
- natgrad:
-  chunk_size: 250
 
 picard:
- fixed_iters: 6         # conditional march: a fixed count
+ fixed_iters: 20        # conditional march: a fixed count
 
 pretrain:
  gate_tol: 0.05         # the x0 seed is a tiny fraction of the final Y
 
 evolution:
  logx_max: 2.302585     # x_clock 10, Y frozen on every row
+ dlogx_max: 0.05        # the rms step error averages the top-edge rows out
 
 evaluation:
  num_lm: 23             # eval mesh points per axis (odd)

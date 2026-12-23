@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from beans.generator import pad_like
+from nbe.generator import pad_like
 
 
 def validation_grid(n=1000):
@@ -48,8 +48,7 @@ def process_labels(bath, table):
 
 
 def collision_breakdown_features(feats, breakdown, hubble, per_process, labels=None):
-    """Record gain/loss/|net| rates, plus per-process copies named like coll_over_h[label] when
-    there is more than one process."""
+    """Record the gain, loss and |net| rates, and per process as coll_over_h[label] when several."""
     _record_rates(feats, breakdown)
     record_feature(feats, "hubble", hubble)
     if len(per_process) > 1:
@@ -88,36 +87,31 @@ def learned_vals(particle, y):
     }
 
 
-def equilibrium_density(particle, y):
-    """Exact closed-form equilibrium sampling density at T0."""
-    energy = particle.get_energy(y)
-    eta = pad_like((particle.equilibrium_partner or particle).eta_density, y)
-    return particle.dofs * y**2 / (4 * math.pi**2 * energy * eta) * particle._equilibrium_f(y)
-
-
 def setpoint_vals(particle, z):
     """Learned-vs-equilibrium distribution + Phi fit at the particle's current x; B=1, z = y/T."""
     T = particle.temperature
     y = z * T
     f_true = particle._equilibrium_f(y)
+    energy = particle.get_energy(y)
+    eta = pad_like((particle.equilibrium_partner or particle).eta_density, y)
     out = {
         "z": z,
         "f_true": f_true,
-        "prob_true": equilibrium_density(particle, y),
+        "prob_true": particle.dofs * y**2 / (4 * math.pi**2 * energy * eta) * f_true,
         "y2f_true": y**2 * f_true,
     }
     if particle.generator is not None:  # EquilibriumParticle has no gamma mixture
         weights, conc, rate = particle.mixture_params()
         out |= {"weights": weights.squeeze(0), "conc": conc.squeeze(0), "rate": rate.squeeze(0)}
     learned = learned_vals(particle, y)
-    fit = phi_fit(learned["f_learned"].to(y.device), particle.get_energy(y), T, particle.sign)
+    fit = phi_fit(learned["f_learned"].to(y.device), energy, T, particle.sign)
     out = {k: v.detach().cpu() for k, v in out.items()} | learned
     out["n_dist"] = int(out["weights"].shape[-1]) if "weights" in out else 0
     out["phi_fit"] = fit
     return out
 
 
-def xdependence_point(particle, y_grid, n_start=None, e_start=None):
+def xdependence_point(particle, y_grid, n_start, e_start):
     """Scalar moments and the Phi-fit (T, mu) at the particle's current x (B=1)."""
     T = particle.temperature
     n = particle.get_number_density().mean().item()
@@ -129,8 +123,8 @@ def xdependence_point(particle, y_grid, n_start=None, e_start=None):
         "n": n,
         "n_eq": n_eq,
         "n_over_n_eq": n / n_eq if n_eq > 0 else math.inf,
-        "n_over_n_start": n / n_start if n_start else float("nan"),
-        "e_over_e_start": e / e_start if e_start else float("nan"),
+        "n_over_n_start": n / n_start,
+        "e_over_e_start": e / e_start,
         "eta_density": particle.get_eta_density().mean().item(),
         "energy_density": e,
         "pressure_density": particle.get_pressure_density().mean().item(),
