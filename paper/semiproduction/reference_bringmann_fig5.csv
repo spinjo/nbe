@@ -1,6 +1,8 @@
-# source: digitised figure, vector paths of the e-print PDF; Fig. 5 of arXiv:2103.16572 (figures/pheno_plot_censored.pdf): x = m_chi / GeV, y = lambda_tr; m_psi = m_h/2, lambda_fi per point for Omega_chi = 0.8 Omega_DM, lambda_hpsi for Omega_psi = 0.2 Omega_DM
-# extraction: impl/semi-production-freezein-mediator/d40/digitise_fig45.py (pdfpaths.py): every painted path of the plot area in the paper's draw order; axes on the major ticks, checked on every minor tick
-# element = the path's role (styles in paper/semiproduction.py); sub = subpath; log10 axis units
+# Third-party result, digitised from Fig. 5 of arXiv:2103.16572 (Bringmann et al.). Please cite the
+# original work when using it.
+# x = m_chi / GeV, y = lambda_tr, log10 units; m_psi = m_h/2, lambda_fi per point for Omega_chi =
+# 0.8 Omega_DM, lambda_hpsi for Omega_psi = 0.2 Omega_DM. Every vector path of the plot area in the
+# paper's draw order: element = the path's role (styles in paper/semiproduction.py), sub = subpath.
 element,sub,log10_x,log10_y
 fill_freezein,0,1.79239,-6.98963
 fill_freezein,0,1.79239,-6.97926

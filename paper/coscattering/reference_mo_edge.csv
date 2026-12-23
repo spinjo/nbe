@@ -1,4 +1,5 @@
-# micrOMEGAs 7.1.1 STFM full (SS2018, Beps 1e-6): dm where Omega h^2(theta 1e-4) = 0.12 (code output, impl/coscattering-singlet-triplet/mo/r65_mo_edge.py); plateau = Omega(3e-4) / Omega(1e-4) at that dm
+# Output of micrOMEGAs 7.1.1, STFM model, full treatment (SS2018 g*, Beps 1e-6): dm where Omega h^2
+# = 0.12 at theta = 1e-4; plateau = Omega(3e-4) / Omega(1e-4) at that dm.
 m,dm_edge,plateau
 100,13.06,0.98805
 106.518,13.623,0.99043

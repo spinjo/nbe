@@ -1,4 +1,8 @@
-# source: digitised (vector) arXiv:2609.31833 figures/setup-1-delta-neff.pdf, setup-1-neutrino-spectra-{core,tail}.pdf.pdf (Setup I = late EM reheating, m_X = 100 MeV -> e+e-, Gamma_X = 3 H(T_reh), QED on; Fig. Setup-I); pgfplots polyline vertices; calibrated on tick marks (max residual printed by impl/mev-reheating-neutrino-spectra/digitise_2609.py); panel delta_neff: x = T_reh [MeV], y = Delta N_eff = N_eff - 3.044 (fixed reference, tex l.1579); panels spec_core / spec_tail: x = p/T_gamma, y = (p/T_gamma)^2 f_nue at T_gamma ~ 1 MeV, T_RH = 2.65 MeV (tex l.1640). Target of the nbe qed arm: nudsmc_noosc and qcbe_noosc (agree to 5.5e-3 in N_eff)
+# Third-party result, digitised from Fig. 2 (Scenario I) of arXiv:2609.31833 (Akita et al.). Please
+# cite the original work when using it.
+# Late EM reheating, m_X = 100 MeV -> e+e-, Gamma_X = 3 H(T_reh), QED on. Read from the vector
+# paths. panel delta_neff: x = T_reh [MeV], y = Delta N_eff = N_eff - 3.044; panels spec_core /
+# spec_tail: x = p/T_gamma, y = (p/T_gamma)^2 f_nue at T_gamma ~ 1 MeV, T_RH = 2.65 MeV.
 panel,curve,x,y
 delta_neff,nudsmc_osc,1.56541,-2.32076
 delta_neff,nudsmc_osc,1.80749,-2.06498

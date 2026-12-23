@@ -1,5 +1,11 @@
-# code output: 2602.11100's own pipeline rerun (boltzmann_code collision.py integrand, solver.py) for Primakoff, which their public code lacks: our (A.16) amplitude (= their (2.16)), m_gamma(T) (2.17), targets e mu tau + u d s c b t at T >= 1 GeV (2.18; their T grid has no node at 1 GeV, the quarks fade in between 0.73 and 1.03 GeV, as in their published curve), with two fixes: Cuba cosine domain c = 2x - 1 (Jacobian 4) and ln C PCHIP in (ln T, then ln k/T) on their table grid instead of linear in (k/T, T); Cuba Vegas replaced by vegas 6.4.1 on Cuba's schedule (epsrel 1e-3, maxeval 1e7)
-# method: impl/electrophilic-alp-freezein-neff/r84/{their_tables.py, their_solve.py --tables mc --domain full --interp logpchip, write_fixed.py}; g = geomspace(1e-10, 1e-6, 60), T_start = T_in
+# Fig. 6 right of arXiv:2602.11100 (Barbieri et al.), recomputed with the authors' public code
+# (collision.py, solver.py) and our amplitude for Primakoff production, their Eq. (2.16), which the
+# public code lacks: m_gamma(T) of Eq. (2.17); targets e mu tau + u d s c b t at T >= 1 GeV, Eq.
+# (2.18), where the quarks fade in between 0.73 and 1.03 GeV on their T grid, as in the published
+# curve; g = geomspace(1e-10, 1e-6, 60), T_start = T_in.
+# Two fixes: the Cuba cosine domain is c = 2x - 1 (Jacobian 4), and ln C is interpolated with PCHIP
+# in ln T, then ln k/T, on their table grid instead of linearly in (k/T, T). Cuba Vegas is replaced
+# by vegas 6.4.1 on the same schedule (epsrel 1e-3, maxeval 1e7).
 curve,log10_g_gev,log10_delta_neff
 tin_0.1,-10.00000,-5.36136
 tin_0.1,-9.93220,-5.22579

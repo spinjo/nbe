@@ -1,4 +1,4 @@
-"""MeV reheating by X decaying into the EM plasma (1908.10189; 2609.31833 Setup I; 2501.01369):
+"""MeV reheating by X decaying into the EM plasma (1908.10189; 2609.31833 Scenario I; 2501.01369):
 a^4 rho_X = rho0 (a/a0) e^{1-g}, g = 1 + (Gamma/H0)(s - 1), s X's learned clock (1908 Eq. 2.35)."""
 
 import math
@@ -194,7 +194,7 @@ class NeffReheatingATAOBath(ReheatingBath, NeffATAO):
 
 
 class ReheatingExperiment:
-    """Experiment mixin for a neff march while X decays into EM (Setup I): the T_RH axis, X's clock
+    """Mixin for a neff march while X decays into EM (Scenario I): the T_RH axis, X's clock
     s (bound in _make_bath) and the per-T_RH endpoint readouts."""
 
     def init_physics_post(self):

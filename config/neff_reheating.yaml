@@ -1,4 +1,4 @@
-# MeV-scale reheating by a decaying X (1908.10189; 2609.31833 Setup I; 2501.01369), no oscillations:
+# MeV reheating by a decaying X (1908.10189; 2609.31833 Scenario I; 2501.01369), no oscillations:
 # one T_RH row (model.reheating.t_rh_mev), the precision reference of neff_reheating_cond's curve.
 # X starts dominant with its decay products as the radiation (the attractor's leading order), at
 # T0 = min(20 MeV, t0_over_t_rh T_RH).

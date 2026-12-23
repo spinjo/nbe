@@ -1,4 +1,6 @@
-# source: 2611.25812 Fig. 12 (freezein_freezeout_2to3_histogram_evolution.pdf, panel 2), digitised from the vector PDF paths (impl/bimodal-decay-rho-2to3/extract_figures.py); #k = k-th path of a curve
+# Third-party result, digitised from Fig. 12 panel 3 of arXiv:2611.25812 (Kahlhoefer, Wesener).
+# Please cite the original work when using it.
+# Read from the vector paths of the figure; #k = k-th path of a curve.
 curve,x,y
 baseline#0,0.0362228,0
 baseline#0,0.0362228,1.09394e-06

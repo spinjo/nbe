@@ -1,8 +1,8 @@
 """Neutrinos after MeV-scale electromagnetic reheating by a decaying X (m_X = 100 MeV, Gamma_X = 3
-H(T_RH)) against the reheating temperature T_RH: arXiv:2609.31833 Setup I, QED and thermal m_e on.
+H(T_RH)) against the reheating temperature T_RH: 2609.31833 Scenario I, QED and thermal m_e on.
 NBE_f (solid) is one conditional march over log T_RH, read off its saved networks
 (neff_reheating/eval.py); nuDSMC (red, dashed) and QCBE (green, dotted) are digitised from 2609 Fig.
-Setup-I, FortEPiaNO (purple) from arXiv:2501.01369 Fig. 1. 2609 plots T = 0.7 MeV s^1/2 / sqrt(tau);
+2, FortEPiaNO (purple) from arXiv:2501.01369 Fig. 1. 2609 plots T = 0.7 MeV s^1/2 / sqrt(tau);
 NBE is drawn at 2609's x for the same tau.
 p1: Delta N_eff = N_eff - 3.044 without oscillations, with the variant NBE_f (No nu-nu) (nu-e
 processes only, dashed).

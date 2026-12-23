@@ -7,12 +7,14 @@
 [![ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 
 [![arXiv](http://img.shields.io/badge/paper-arxiv.2608.23022-B31B1B.svg)](https://arxiv.org/abs/2608.23022)
+[![arXiv](http://img.shields.io/badge/paper-arxiv.TODO-B31B1B.svg)](https://arxiv.org/abs/TODO)
 
 </div>
 
-This repository contains `nbe`, a framework for solving early-universe Boltzmann equations with neural distribution functions, Monte Carlo collision integrals, and natural gradient time stepping. We use it for toy problems, the BEST benchmark, and a precision calculation of N_eff in the Standard Model and beyond.
+This repository contains `nbe`, a framework for solving early-universe Boltzmann equations with neural distribution functions, Monte Carlo collision integrals, and natural gradient time stepping. Networks can be conditioned on masses and couplings, so that a single run covers a parameter scan. We used this repository for studies of neutrino decoupling (N_eff in the Standard Model, axion-like particles, low-scale reheating), leptogenesis, and dark matter production (sub-threshold annihilation, co-SIMPs, semiproduction, coscattering).
 
-A complete explanation on how to reproduce the results of our papers is available in [REPRODUCE.md](REPRODUCE.md). This contains useful information on
+A complete explanation of how to reproduce the results of our papers is available in [REPRODUCE.md](REPRODUCE.md). This contains useful information on
+
 - setting up the code
 - the runs behind each figure and table, and their compute cost
 
@@ -33,15 +35,30 @@ ln -s ../../.agents/skills/new-experiment .claude/skills/new-experiment
 
 ## Citation
 
-If you find this code useful in your research, please cite our paper
+If you find this code useful in your research, please cite our papers
 
 ```bibtex
-@article{Spinner:2026nbe,
+@article{Spinner:2026ytq,
     author = "Spinner, Jonas and Shergold, Jack D.",
     title = "{Neural Boltzmann Equations}",
     eprint = "2608.23022",
     archivePrefix = "arXiv",
+    primaryClass = "hep-ph",
     month = "8",
     year = "2026"
 }
+
+@article{Shergold:2026nbe,
+    author = "Shergold, Jack D. and Spinner, Jonas",
+    title = "{A universal Boltzmann solver for the early Universe}",
+    eprint = "TODO",
+    archivePrefix = "arXiv",
+    primaryClass = "hep-ph",
+    month = "12",
+    year = "2026"
+}
 ```
+
+## License
+
+The code is released under the [MIT License](LICENSE). The license does not cover the `paper/` folder, which also contains digitised results of other authors, or the third-party g\*(T) tables `experiments/dof_*.dat`.

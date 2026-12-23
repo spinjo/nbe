@@ -1,4 +1,6 @@
-# source: code output. micrOMEGAs 7.1.1 STFM full (psi+- splitting, every channel; MB, g = e/s_W, SS2018 g*; impl/coscattering-singlet-triplet/mo/r30_line.py + r30_precheck.py + r34_mo_beps.py, Beps 1e-6, logs mo/r34_<tag>.log: its y mode on its log-x nodes 5..4000) and the own MB nBE on the same inputs and nodes (mo/r29_late.solve via r32_own_scan.py); Y = total over chi + all 6 triplet states
+# *_mo: output of micrOMEGAs 7.1.1, STFM model, full treatment (psi+- splitting, every channel, MB,
+# g = e/s_W, SS2018 g*, Beps 1e-6) on its own log-x nodes 5..4000. *_own: our number-density
+# Boltzmann equation (MB) on the same inputs and nodes. Y = total over chi and all 6 triplet states.
 tag,m,M,theta,x,Y_tot_mo,Y_psi_mo,Y_tot_own,Y_psi_own
 line_dm1,500,501,6.29319e-07,7.80800000e+00,1.35211450e-04,9.94302100e-05,1.35221298e-04,9.94231438e-05
 line_dm1,500,501,6.29319e-07,9.75600000e+00,2.67840450e-05,1.93759000e-05,2.68841160e-05,1.94647775e-05

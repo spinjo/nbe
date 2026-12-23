@@ -1,6 +1,9 @@
-# source: digitised figure, vector paths of the e-print PDF; Fig. 3 of arXiv:2103.16572 (figures/initial_sneeze-in.pdf): m_chi 1 GeV, m_psi 2 GeV, real scalars, constant |M|^2, nBE (2)/(8) with MB <sv>, Y_chi(x_psi 1e-4) = 0
-# extraction: impl/semi-production-freezein-mediator/digitise_bringmann.py (extract_paths.py of the old S1), axes on the major ticks, linear resampling in plot coordinates at d log10 x_psi = 0.02; blank = not drawn or outside the frame
-# curves per lambda_tr 4.5/5.0/5.5e-7 (suffix 45/50/55; lambda_fi 2.37e-13/5.53e-14/1.08e-14): Y = full, Yfi = freeze-in alone (lambda_tr 0), R = n_psi <sv>_tr / (3H); x_psi = m_psi / T
+# Third-party result, digitised from Fig. 3 of arXiv:2103.16572 (Bringmann et al.). Please cite the
+# original work when using it.
+# m_chi 1 GeV, m_psi 2 GeV, real scalars, constant |M|^2, Y_chi(x_psi 1e-4) = 0; x_psi = m_psi / T.
+# Read from the vector paths, resampled at d log10 x_psi = 0.02; blank = not drawn or outside the
+# frame. Suffix 45/50/55: lambda_tr 4.5/5.0/5.5e-7 (lambda_fi 2.37e-13/5.53e-14/1.08e-14). Y = full,
+# Yfi = freeze-in alone (lambda_tr 0), R = n_psi <sv>_tr / (3H).
 log10_x_psi,log10_Y_45,log10_Y_50,log10_Y_55,log10_Yfi_45,log10_Yfi_50,log10_Yfi_55,R_45,R_50,R_55
 -3.00,-17.3072,-18.5731,-19.9908,,,,0.0032,0.0047,0.0045
 -2.98,-17.2847,-18.5506,-19.9683,,,,0.0032,0.0048,0.0049

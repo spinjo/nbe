@@ -1,4 +1,8 @@
-# source: digitised (vector) arXiv:2501.01369 (Barbieri et al. 2025) Fig. 1, trh_to_neff_paper.pdf (matplotlib polyline vertices); calibrated on major ticks (residual printed by impl/mev-reheating-neutrino-spectra/digitise_2501.py). x = T_RH [MeV] as FortEPiaNO sets it: Gamma = (T_RH/0.7)^2 s^-1 (public FortEPiaNO 6cac851 sources/config.f90 l.499; the paper's M_pl 2.4e18 enters only its text formula), i.e. 2609's x 0.7000/sqrt(tau); ours = x * 1.00209 at equal Gamma. y = N_eff. FortEPiaNO with QED. 2501's nu-nu setting is not stated (it cites Bennett 2020's kinetic equations; 2609 l.1655-1657: the public low-reheating ini omits nu-nu, its rerun gives 2.838 at 4.95 where fortepiano_osc reads 2.876); compare NBE at standard physics and discuss (impl Verdict R17). 2609's qke_* points = these points (R15). desalas2015 = 1511.00672 red dotted
+# Third-party result, digitised from Fig. 1 of arXiv:2501.01369 (Barbieri et al.). Please cite the
+# original work when using it.
+# FortEPiaNO with QED; the desalas2015 curve is arXiv:1511.00672 (de Salas et al.) as drawn there.
+# Read from the vector paths of the figure. y = N_eff, x = T_RH [MeV] as FortEPiaNO sets it: Gamma =
+# (T_RH/0.7)^2 s^-1, i.e. the x of arXiv:2609.31833; ours = x * 1.00209 at equal Gamma.
 curve,x,y
 desalas2015,0.596268,0.0682843
 desalas2015,0.749962,0.111541

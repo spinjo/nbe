@@ -2,10 +2,10 @@
 
 This file lists the commands behind the results of our papers. Figure, table and equation numbers refer to
 
-- **NBE**: Neural Boltzmann Equations, [arXiv:2608.23022](https://arxiv.org/abs/2608.23022)
-- **NBE2**: A universal Boltzmann solver for the early Universe, arXiv:TODO
+- **NBE1**: Neural Boltzmann Equations, [arXiv:2608.23022](https://arxiv.org/abs/2608.23022)
+- **NBE2**: A universal Boltzmann solver for the early Universe, [arXiv:TODO](https://arxiv.org/abs/TODO)
 
-Run all commands from the repository root, in bash. Runtimes are for one NVIDIA A30 GPU unless stated otherwise. Curves taken from the literature or from other codes are not covered, and neither are analytic curves (NBE Figure 5; NBE2 Figure 2 top left and Figure 8).
+Run all commands from the repository root, in bash. Runtimes are for one NVIDIA A30 GPU unless stated otherwise. Curves taken from the literature or from other codes are not covered, and neither are analytic curves (NBE1 Figure 5; NBE2 Figure 2 top left and Figure 8).
 
 ### 1) Setup environment
 
@@ -45,7 +45,7 @@ Comments:
 
 These fits take seconds to minutes on a laptop GPU.
 
-NBE Figure 2 left / NBE2 Figure 2 right: Learned distribution functions
+NBE1 Figure 2 left / NBE2 Figure 2 right: Learned distribution functions
 ```bash
 python run.py -cn equilibrium
 python run.py -cn equilibrium model.mass=1
@@ -56,7 +56,7 @@ python run.py -cn equilibrium model.statistics=fermi model.mass=1
 python run.py -cn equilibrium particle0.generator_kwargs.n_dist=10
 ```
 
-NBE Figure 6 / NBE2 Figure 2 bottom left: Number of mixture components
+NBE1 Figure 6 / NBE2 Figure 2 bottom left: Number of mixture components
 ```bash
 python run.py -cn equilibrium training.iterations=300 particle0.generator_kwargs.n_dist=3
 python run.py -cn equilibrium training.iterations=300 particle0.generator_kwargs.n_dist=5
@@ -65,7 +65,7 @@ python run.py -cn equilibrium training.iterations=300 particle0.generator_kwargs
 # Repeat for the different masses and statistics like above
 ```
 
-NBE Figure 2 right and Figure 7 / NBE2 Figure 5: Natural gradient vs Adam
+NBE1 Figure 2 right and Figure 7 / NBE2 Figure 5: Natural gradient vs Adam
 ```bash
 python run.py -cn equilibrium training.iterations=110
 python run.py -cn equilibrium training.iterations=110 training=gd training.lr=0.03 training.betas=[0.9,0.99]
@@ -76,13 +76,13 @@ python run.py -cn equilibrium training.iterations=10000 training=gd training.lr=
 
 ### 3) Scalar thermalisation
 
-NBE Figure 3 left: Collision operator for 2->2, about one minute per run
+NBE1 Figure 3 left: Collision operator for 2->2, about one minute per run
 ```bash
 python run.py -cn thermalisation_2to2_collision
 python run.py -cn thermalisation_2to2_collision collision.madnis.enabled=true
 ```
 
-NBE Figure 8: Collision operator for n->m
+NBE1 Figure 8: Collision operator for n->m
 ```bash
 python run.py -cn thermalisation_side_collision bath.n_in=3 bath.n_out=2
 python run.py -cn thermalisation_side_collision bath.n_in=3 bath.n_out=2 collision.madnis.enabled=true
@@ -99,12 +99,12 @@ python run.py -cn thermalisation_2to2_collision evaluation.collision_p_max=100 c
 # Repeat for 3->2, 2->3, 4->2, 3->3 and 2->4 with -cn thermalisation_side_collision bath.n_in=... bath.n_out=...
 ```
 
-NBE Figure 3 right / NBE2 Figure 6: Coupling-conditional evolution, 1.4h
+NBE1 Figure 3 right / NBE2 Figure 6: Coupling-conditional evolution, 1.4h
 ```bash
 python run.py -cn thermalisation_2to3_cond
 ```
 
-NBE Figure 10: Number and energy conservation in the natural gradient update, 0.4h to 0.9h per run
+NBE1 Figure 10: Number and energy conservation in the natural gradient update, 0.4h to 0.9h per run
 ```bash
 python run.py -cn thermalisation_2to2
 python run.py -cn thermalisation_2to2 particle0.pin_energy=false
@@ -138,25 +138,25 @@ python -m experiments.bimodal.diagnostics runs/bimodal/test_momenta.npz runs/bim
 
 Each run prints its result as `Final: N_eff=...` in `out_0.log`.
 
-NBE Eq. (17) and Eq. (69) / NBE2 Eq. (3.10): N_eff in the Standard Model for the three solver settings
+NBE1 Eq. (17) and Eq. (69) / NBE2 Eq. (3.10): N_eff in the Standard Model for the three solver settings
 ```bash
 python run.py -cn neff_precision  # 91min
 python run.py -cn neff_default  # 18min
 python run.py -cn neff_fast  # 4min, or 8min on a laptop CPU with gpus=0
 ```
 
-NBE Figure 4 left and middle / NBE2 Figure 9: Learned distribution functions, and equilibrium distributions for the neutrinos (NBE_mu,T)
+NBE1 Figure 4 left and middle / NBE2 Figure 9: Learned distribution functions, and equilibrium distributions for the neutrinos (NBE_mu,T)
 ```bash
 python run.py -cn neff_precision
 python run.py -cn neff_precision particle@particle{0,1,2}=eq_muT particle{0,1,2}.num_quad=32
 ```
 
-NBE Figure 4 right: Dark photon and scalar dark matter, conditioned on the scalar mass and the mass ratio, 2h
+NBE1 Figure 4 right: Dark photon and scalar dark matter, conditioned on the scalar mass and the mass ratio, 2h
 ```bash
 python run.py -cn neff_thermalscalar_cond
 ```
 
-NBE Table 1: Individual contributions to N_eff, on top of N_eff=3 for instantaneous decoupling
+NBE1 Table 1: Individual contributions to N_eff, on top of N_eff=3 for instantaneous decoupling
 ```bash
 # + neutrino-electron interactions, averaged over six seeds
 python run.py -cn neff_precision model.mixing.sin2_th{12,13,23}=0 model.background.qed_order=0 model.background.thermal_mass=false particle@particle{0,1,2}=eq_muT particle{0,1,2}.num_quad=32
@@ -168,7 +168,7 @@ python run.py -cn neff_precision model.mixing.sin2_th{12,13,23}=0
 python run.py -cn neff_precision
 ```
 
-NBE Tables 3, 5, 6 / NBE2 Tables 2 and 3: Solver uncertainty
+NBE1 Tables 3, 5, 6 / NBE2 Tables 2 and 3: Solver uncertainty
 ```bash
 # precision
 python run.py -cn neff_precision
@@ -207,7 +207,7 @@ python run.py -cn neff_fast picard.min_iters=10
 # Repeat for ten seeds (first line of each block) or six seeds (all other lines)
 ```
 
-NBE Table 4 / NBE2 Eq. (3.11) and Table 4: Experimental uncertainty
+NBE1 Table 4 / NBE2 Eq. (3.11) and Table 4: Experimental uncertainty
 ```bash
 python run.py -cn neff_precision
 python run.py -cn neff_precision model.mixing.sin2_th12=0.2893
@@ -219,7 +219,7 @@ python run.py -cn neff_precision model.mixing.dm2_21=7.823e-17
 python run.py -cn neff_precision model.mixing.inverted_ordering=true model.mixing.sin2_th13=0.02261 model.mixing.sin2_th23=0.555
 ```
 
-NBE Eq. (68) / NBE2 Eq. (3.12): Inputs of Bennett et al. (2021)
+NBE1 Eq. (68) / NBE2 Eq. (3.12): Inputs of Bennett et al. (2021)
 ```bash
 python run.py -cn neff_bennett2020
 python run.py -cn neff_bennett2020 model.mixing.sin2_th12=0.270
@@ -356,7 +356,7 @@ python run.py -cn coscattering_cond model.variant=eq_mu evolution.dlogx_min=0.00
 
 ### 13) Noble gases
 
-NBE Figure 11: Relaxation of a two-component and a four-component mixture
+NBE1 Figure 11: Relaxation of a two-component and a four-component mixture
 ```bash
 python run.py -cn noble_gas gpus=0  # 4min on a laptop CPU
 python run.py -cn noble_gas_mixture  # 3min on a laptop GPU
@@ -368,4 +368,4 @@ These results use the output of the runs above.
 
 - NBE2 Table 6: Steps, iterations, memory and runtime are in the logs.
 - NBE2 Figure 22: The fitting error per step is in `plots_0/telemetry.npz`.
-- NBE Figure 9 / NBE2 Figure 23: The gain from neural importance sampling is evaluated on the normalising flows, which each run saves in `states/` at about 100 time steps. NBE uses the runs `thermalisation_2to3` (left) and `neff_precision` (right). NBE2 uses `neff_precision`, `thermalisation_2to3_cond`, `neff_reheating_cond`, `coscattering` (simplified and full treatment, NBE_f), and `coscattering_cond` (NBE_f).
+- NBE1 Figure 9 / NBE2 Figure 23: The gain from neural importance sampling is evaluated on the normalising flows, which each run saves in `states/` at about 100 time steps. NBE1 uses the runs `thermalisation_2to3` (left) and `neff_precision` (right). NBE2 uses `neff_precision`, `thermalisation_2to3_cond`, `neff_reheating_cond`, `coscattering` (simplified and full treatment, NBE_f), and `coscattering_cond` (NBE_f).

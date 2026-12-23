@@ -7,7 +7,7 @@ exp_name: neff_reheating_cond
 
 model:
  reheating:
-  log_t_rh_width: 0.55521   # axis 1.24-16 MeV: 2609.31833 Setup I's 1.5-10 MeV padded, the fit
+  log_t_rh_width: 0.55521   # axis 1.24-16 MeV: 2609.31833 Scenario I's 1.5-10 MeV padded, the fit
                             # is worst near the axis ends
 
 # nu pins off: pinned, the conditional marches several times slower in Picard stall retries

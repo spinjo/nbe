@@ -1,4 +1,10 @@
-# source: author-supplied code output (2609.31833 corresponding author, private communication 2026-12-20): nuDSMC, Setup I (EM reheating, m_X = 100 MeV, Gamma_X = 3 H(T_RH)), oscillations on (ATAO propagation basis). dNeff_interference = collisions with flavour interference (2609 v2 Sec. oscillations; replaces the 'with oscillations' curve of v1/v2 Fig. Setup-I, update announced for the journal version); dNeff_interference_selfrefraction = the same + the nu self-refraction term (not described in v2, l.601-603 neglect it); dNeff_old_Fig2 = the v1/v2 curve (= reference_2609_setup1.csv nudsmc_osc to <= 2e-4). T_RH on 2609's x (0.7 MeV s^1/2 / sqrt(tau)); Delta N_eff = N_eff - 3.044; err = standard error of the mean over their runs.
+# Third-party result, provided by the authors of arXiv:2609.31833 (Akita et al.). Please cite the
+# original work when using it.
+# nuDSMC, Scenario I (EM reheating, m_X = 100 MeV, Gamma_X = 3 H(T_RH)) with oscillations (ATAO
+# propagation basis). dNeff_interference: collisions with flavour interference;
+# dNeff_interference_selfrefraction: the same with the neutrino self-refraction term;
+# dNeff_old_Fig2: the curve of the arXiv version v2. T_RH as in the paper (0.7 MeV s^1/2 /
+# sqrt(tau)); Delta N_eff = N_eff - 3.044; err = standard error of the mean over their runs.
 T_RH_MeV,dNeff_interference,err,dNeff_interference_selfrefraction,err_selfrefraction,dNeff_old_Fig2
 1.56525,-2.32107,0.00017,-2.30916,0.00017,-2.32062
 1.80739,-2.06770,0.00017,-2.04630,0.00029,-2.06486

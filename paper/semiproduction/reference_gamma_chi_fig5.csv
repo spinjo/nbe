@@ -1,5 +1,6 @@
-# source: code output, Bringmann et al. 2103.16572 eq. (Gamma_x) with the SM Higgs width Gamma_h(q) of our HDECAY v6.61 run (experiments/semiproduction/hdecay_sm_width.csv: default input, full EW corrections, ~ q^3 above 2 TeV)
-# extraction: impl/semi-production-freezein-mediator/d45/cmb_table.py (decay_width.f_of_m); m_psi 62.5, m_h 125.0, v 246.0, lambda_hpsi 0.00039; f = Gamma_chi / (lambda_tr lambda_fi)^2
+# Own evaluation of Gamma_chi of arXiv:2103.16572 (Bringmann et al.) with the SM Higgs width
+# Gamma_h(q) from HDECAY v6.61 (default input, full EW corrections, ~ q^3 above 2 TeV): m_psi 62.5,
+# m_h 125.0, v 246.0, lambda_hpsi 0.00039; f = Gamma_chi / (lambda_tr lambda_fi)^2.
 log10_m_chi_gev,f_gev
 1.7924,0.00000000e+00
 1.7944,0.00000000e+00

@@ -1,4 +1,7 @@
-T [GeV]		heff			          Sqrt[geff]		      Sqrt[g*]
+# Third-party data, not covered by the license of this repository. Please cite the original work:
+# M. Drees, F. Hajkarim, E. R. Schmitz, arXiv:1503.03513. Copied from DRAKE v1.0 (arXiv:2103.01944,
+# GPL-3).
+# T [GeV]		heff			          Sqrt[geff]		      Sqrt[g*]
 12589.25	106.83001038648813	10.335866352203652	10.335880201584999
 11885.04	106.82996211229715	10.335864682199732	10.335879911011949
 11220.19	106.82990859923521	10.335862836309042	10.33587969062987

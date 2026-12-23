@@ -1,29 +1,17 @@
-# pytest
-.coverage
-.pytest
-.pytest_cache
-
 # Python
-*__pycache__*
-*.egg-info
-*.py[cod]
-*.sh.e*
-*.sh.o*
-
-# Folders
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
 venv/
-runs/
-outputs/
-scratchpad_runs/
-notebooks/
 
-# Others
-*~
-*.md.backup
+# Run output; the data behind the figures in paper/ is tracked
+runs/
+*.npz
+!paper/*/*.npz
 
 # Local folders of coding agents
 .claude/
 
-# Data, kept out of git except the figure data
-*.npz
-!paper/*/*.npz
+# Editor backups
+*~

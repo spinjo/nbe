@@ -1,4 +1,6 @@
-# source: digitised figure, vector paths of the e-print PDF, axes on the ticks; Fig. 7 of arXiv:2103.01944v2 (TH_main.pdf): Omega h^2 over the nBE result against r = m_phi2 / m_phi1
+# Third-party result, digitised from Fig. 7 of arXiv:2103.01944 (Binder et al.). Please cite the
+# original work when using it.
+# Omega h^2 over the nBE result against r = m_phi2 / m_phi1, read from the vector paths.
 r,ratio,curve
 0.906870,1.000249,cBE_FP
 0.913232,1.001627,cBE_FP

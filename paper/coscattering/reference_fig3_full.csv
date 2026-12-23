@@ -1,6 +1,8 @@
-# Fig. 3 left of arXiv:1910.01549 (M = 500, m = 490 GeV, theta = 1.22e-6 in the paper's counting): Y_chi(x) of the full BEs (solid)
-# source: digitised raster, e-print approximations.png, raw (impl/coscattering-singlet-triplet/digitise_fig3.py): one point per pixel column, the centre of the solid curve's run in the column (lowest run below x 22, highest above: the curves' order in Fig. 3 right); no point where another curve merges into it; no smoothing
-# axis fit residual 0.00 px (x), 0.37 px (y); 1 px = 0.0137 decades in Y; line width ~4 px
+# Third-party result, digitised from Fig. 3 left of arXiv:1910.01549 (Brümmer). Please cite the
+# original work when using it.
+# Y_chi(x) of the full Boltzmann equations (solid) at M = 500, m = 490 GeV, theta = 1.22e-6 in the
+# paper's counting. Read from the raster image, one point per pixel column at the centre of the
+# line; no point where another curve merges into it. 1 px = 0.0137 decades in Y, line width ~4 px.
 x,Y_chi_full
 5.04593,0.00027377
 5.06876,0.000269494

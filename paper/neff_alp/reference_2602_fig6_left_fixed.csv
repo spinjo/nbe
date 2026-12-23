@@ -1,5 +1,10 @@
-# code output: 2602.11100's own pipeline rerun (boltzmann_code collision.py integrand + tutorial amplitudes, solver.py), c_l = 1, one lepton at a time, with two fixes: Cuba cosine domain c = 2x - 1 (Jacobian 4) and ln C PCHIP in (ln T, then ln k/T) on their table grid instead of linear in (k/T, T); Cuba Vegas replaced by vegas 6.4.1 on Cuba's schedule (epsrel 1e-3, maxeval 1e7; unfixed, it reproduces their curve to 0.994-1.000)
-# method: impl/electrophilic-alp-freezein-neff/r84/{their_tables.py, their_solve.py --tables mc --domain full --interp logpchip, write_fixed.py}; f_a = geomspace(1e3, 4e8, 64)
+# Fig. 6 left of arXiv:2602.11100 (Barbieri et al.), recomputed with the authors' public code
+# (collision.py, tutorial amplitudes, solver.py): c_l = 1, one lepton at a time, f_a =
+# geomspace(1e3, 4e8, 64).
+# Two fixes: the Cuba cosine domain is c = 2x - 1 (Jacobian 4), and ln C is interpolated with PCHIP
+# in ln T, then ln k/T, on their table grid instead of linearly in (k/T, T). Cuba Vegas is replaced
+# by vegas 6.4.1 on the same schedule (epsrel 1e-3, maxeval 1e7); without the fixes, this reproduces
+# the published curve to 0.994-1.000.
 curve,log10_fa_gev,log10_delta_neff
 e,8.60206,-5.38386
 e,8.51314,-5.20602

@@ -23,10 +23,10 @@ OMEGA_PER_Y = 2.7633e8
 class DegreesOfFreedom:
     def __init__(self, table="drees"):
         if table == "drees":
-            T, heff, sqrt_geff, _ = np.loadtxt(TABLES[table], skiprows=1, unpack=True)
+            T, heff, sqrt_geff, _ = np.loadtxt(TABLES[table], unpack=True)
             geff = sqrt_geff**2
         else:  # T, g_rho, its error, g_s, its error
-            T, geff, _, heff, _ = np.loadtxt(TABLES[table], comments="#", unpack=True)
+            T, geff, _, heff, _ = np.loadtxt(TABLES[table], unpack=True)
         order = np.argsort(T)
         lnT = np.log(T[order])
         self.T_min, self.T_max = T.min(), T.max()

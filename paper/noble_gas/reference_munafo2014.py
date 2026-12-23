@@ -1,6 +1,7 @@
 """Munafo et al. 2014 (arXiv:1305.5268v1) Fig. 1b, the Ne-Ar isochoric relaxation, read exactly from
 the figure's vector paths: BESS lines (their spectral solver) and DSMC symbols (Torres). Writes
-reference_munafo2014.npz. Needs poppler's pdftocairo.
+reference_munafo2014.npz. Needs poppler's pdftocairo. Third-party result: please cite the original
+work when using it.
   python paper/noble_gas/reference_munafo2014.py [--pdf 1305.5268v1.pdf]  # default: from arXiv
 """
 
