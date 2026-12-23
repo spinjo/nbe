@@ -1,48 +1,38 @@
 # Shared x-march defaults.
 evolution:
- dlogx: 0.075             # initial step
- integrator: crank_nicolson  # crank_nicolson | implicit_euler | bdf2
- step_control: pi         # pi | fixed
- dlogx_min: 0.02
+ integrator: bdf4         # implicit_euler | bdf2 | bdf3 | bdf4
+ step_control: pi         # pi | fixed (at dlogx_min)
+ dlogx_min: 0.02          # also the first step
  dlogx_max: 0.075
  shrink: 0.5              # step factor on reject
- max_retries: 4           # retries per step
  max_holds: 5             # consecutive rollbacks before the march stops
  cfl_guard: 0.5           # max Fisher-Rao step length; null = off
- error_norm:              # on the predictor error of g = y^2 f
-  atol: 1e-6
-  rtol: 1e-3
+ resume: null             # dir of a finished run: march on from its last step, in a new run dir
+ error_norm:              # on the step error of g = y^2 f; atols in units of max|g_minus|
+  atol: 3e-6              # per row on a conditional march
+  rtol: 3e-3              # tune per config
   c_mc: 2.0               # MC-noise weight in the error scale
-  noisefree_atol: 1e-12   # for noise-free species
-  noisefree_rtol: 1e-10
  pi:
-  tol: 1.0                # WRMS setpoint
-  beta: 0.9               # safety factor
-  kI: 0.7
-  kP: 0.4
-  rho_min: 0.5            # step ratio bounds
-  rho_grow: 1.5
   err_floor: 0.0          # floor on the control signal
 
-picard:
- max_iters: 30
- chi2_acc: 1.2            # accept at median reduced chi^2 <= this; null = off
- eta_plateau: 0.05        # min relative loss improvement; null = off
- plateau_patience: 3
- div_factor: 5.0          # reject if loss grows by this factor...
- div_fres: 1.0            # ...and fres exceeds this
- inner_tol: null          # accept at sqrt(fres) <= inner_tol*err; null = off
- fixed_iters: null        # run exactly this many iterates
- min_iters: 0             # >= 1 for conditional marches
+picard:                   # the lag exit: nbe/ode/stepper.py; max_iters / min_iters count
+                          # applied GN steps
+ max_iters: 30            # uncertified by then: reject
+ min_iters: 0             # no exit before this many
+ fixed_iters: null        # exactly this many assembled iterates: the last judges the commit,
+                          # the others apply a GN step
  cap_commits: false       # commit on a max_iters exit instead of rejecting
- pin_on_exit: false
 
 collision:
- nsamples: 250            # inner MC samples per outer point, total over processes
+ nsamples: 250            # MC samples N_s per test momentum, total over processes
  accumulate_nsamples: 1   # chunks averaged per evaluation
- weight_rel_floor: 1e-4
+ backward_test_momenta: true   # half the test momenta from the backward channels;
+                               # needs backward_channel
+ backward_channel: true        # events from forward and backward channels
  madnis:
   enabled: false
+  backward: false          # the backward channel's own flow, trained in the forward flow's loss
+                           # (where both exist)
   bin_count: 10
   subnet_hidden_dim: 32
   subnet_layers: 3
@@ -62,3 +52,6 @@ pretrain:
  gate_strict: true        # false = warn only
  gate_retries: 2
  reinit_on_retry: false
+
+evaluation:
+ grid_size: 1000          # momentum grid of the validation, setpoints and spectra

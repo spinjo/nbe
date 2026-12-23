@@ -1,0 +1,7 @@
+# equilibrium shape at its own T and mu
+defaults:
+ - eq
+ - _self_
+
+learn_temperature: true
+learn_chemical_potential: true

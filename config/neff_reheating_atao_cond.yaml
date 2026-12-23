@@ -1,0 +1,19 @@
+# neff_reheating_cond with flavour mixing, ATAO-(V,0): 2609.31833 Scenario I's oscillation curve.
+defaults:
+ - neff_reheating_cond
+ - atao
+ - _self_
+
+exp_type: neff_reheating_atao
+exp_name: neff_reheating_atao_cond
+
+model:
+ mixing:
+  self_potential: false     # 2609.31833 drops the nu self-potential (Scenario I)
+
+bath:
+ _target_: experiments.neff.experiment_reheating.NeffReheatingATAOBath
+ diagonal_partners: false   # true: partner legs see diag(F), nuDSMC's channel sampling (diagnostic)
+
+evaluation:
+ march_npz_name: neff_reheating_atao_cond

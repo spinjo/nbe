@@ -3,6 +3,6 @@ defaults:
  - _self_
 
 natgrad:
+ chunk_size: 250
  solver:
   name: gram
-  diag_shift: 1e-5

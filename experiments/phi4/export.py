@@ -1,10 +1,10 @@
-"""phi4's mixture.npz: the pretrained boundary fit, read by paper/equilibrium.py."""
+"""phi4's mixture.npz: the pretrained boundary fit, read by paper/equilibrium/eval.py."""
 
 import json
 
 import torch
 
-from beans.generator import align_row_params, gamma_log_prob
+from nbe.generator import align_row_params, gamma_log_norm
 
 
 def f_components(particle, y):
@@ -13,13 +13,12 @@ def f_components(particle, y):
     gen_params, mass_T, eta_bare = particle._state_inputs(y)
     generator, mixture = particle.generator, particle.generator.mixture
     kin_T, log_jac = generator._kin_from_y(y.clamp(min=particle.eps), mass_T)
-    log_weights, conc, rate = align_row_params(*mixture._unpack_params(gen_params), kin_T)
-    comp = log_weights + gamma_log_prob(kin_T.clamp(min=mixture.z_min).unsqueeze(-1), conc, rate)
-    # lift the whole set so log_prob's floor is reproduced additively, not by clipping a term
-    total = torch.logsumexp(comp, dim=-1, keepdim=True)
-    log_prob = comp + (total.clamp(min=mixture._log_tiny) - total) + log_jac.unsqueeze(-1)
+    log_weights, conc, rate = align_row_params(*mixture.unpack(gen_params), kin_T)
+    z = kin_T.clamp(min=mixture.z_min).unsqueeze(-1)
+    comp = log_weights + (gamma_log_norm(conc, rate) + (conc - 1) * z.log() - rate * z)
+    log_prob = comp + log_jac.unsqueeze(-1)
     f_comp = particle._f_bare_params(log_prob, y.unsqueeze(-1), mass_T, eta_bare.unsqueeze(-1))
-    if not particle.is_boson:
+    if particle.is_fermi:
         return f_comp / (1 + f_comp.sum(dim=-1, keepdim=True))
     return f_comp
 
@@ -36,14 +35,12 @@ def export_mixture(particle, y, meta):
     idx = torch.argsort(weights, descending=True)
     mass = particle.get_mass().mean().item()
     info = {
-        "is_boson": bool(particle.is_boson),
+        "statistics": particle.statistics,
         "mass": mass,
         "m_over_T": mass / particle.temperature,
         "temperature": particle.temperature,
         "dofs": particle.dofs,
         "n_dist": int(weights.shape[-1]),
-        "g_measure": particle.g_measure,
-        "g_power": int(particle.g_power),
         **meta,
     }
     arrays = {

@@ -1,0 +1,45 @@
+# vanilla_leptogenesis conditioned on K: one march over bath.K x 10^(+-model.log_K_width) (log),
+# K 0.025-40, z 0.01-30. Thermal start: model.thermal_ic=true asymmetry.unit_power=0.0
+# (N_B-L ~ K^0 per row there). N1 in kinetic equilibrium: the overrides in vanilla_leptogenesis.
+defaults:
+ - vanilla_leptogenesis
+ - override /training: natgrad_gram
+ - _self_
+
+exp_name: vanilla_leptogenesis_cond
+
+bath:
+ K: 1.0                 # the K axis' geometric centre (condition0)
+
+model:
+ log_K_width: 1.6       # K 0.025-40
+
+asymmetry:              # kernels per condition row: rows x nodes x nsamples draws per process
+ nodes: 16
+ nsamples: 64
+ unit_power: 0.5        # N_B-L in eps sqrt(K/K0) per row
+ scalar:
+  solver_diag_shift: 1e-7
+  net:
+   hidden_channels: 32
+   hidden_layers: 2
+
+evolution:
+ logx_max: 3.401197     # z = 30
+ dlogx_min: 0.01
+
+collision:              # set by the MC noise of the per-row N1 number rate in variant eq_mu:
+ nsamples: 1000         # seed spread 3.6 % rms at 250, 1.8 % at 1000 for 1.15x the wall time
+
+training:
+ batchsize: 2000
+
+picard:                 # conditional march: a fixed count; the residual flattens by iterate 3-4
+ fixed_iters: 20
+
+pretrain:
+ gate_tol: 1e-2         # the row-scaled seed is a few % off per row at z0
+
+evaluation:
+ num_K: 31
+ gate_points: 5

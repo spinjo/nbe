@@ -1,0 +1,17 @@
+# equilibrium shape at fixed T and mu
+defaults:
+ - abstract
+ - _self_
+
+_target_: nbe.particle.EquilibriumParticle
+
+learn_temperature: false
+learn_chemical_potential: false
+exponential_eta: false  # with a learned mu: raw output ln z = (mu - m)/T instead of mu/T0 (constant
+                        # after decoupling)
+                        # on when frozen or seeded most of the march; off for partners tracking
+                        # n_eq on conditional mass axes
+
+n_dist: 100             # Bose k-series terms; boltzmann is its k = 1 term alone
+num_quad: 16            # moment quadrature nodes
+quadrature: adaptive    # laggauss | hermgauss | adaptive

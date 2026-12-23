@@ -1,0 +1,34 @@
+# Scenario iia of arXiv:2603.22391 at one (m_phi, r) point: phi + dark photon in the EM bath.
+defaults:
+ - neff_atao
+ - _self_
+
+exp_type: neff_thermalscalar
+exp_name: neff_thermalscalar
+evaluate: false
+plot: false
+
+model:
+ thermalscalar:
+  m_phi: 10.0          # MeV
+  r: 2.01              # m_A' / m_phi
+  r_bounds: null       # [lo, hi]: condition on r (overrides r); null = fixed
+  log_mass_width: 0.0  # > 0: condition on m_phi in [m_phi/10^w, m_phi*10^w]
+
+evaluation:
+ num_masses: 1      # m_phi grid of a conditional march; odd
+ num_r: 1           # r grid of a conditional march
+ gate_points: null  # per-axis pretrain gate points; null = eval grid
+
+evolution:
+ dlogx_min: 0.025
+ logx_min: -3.0
+ logx_max: 3.4
+ error_norm:
+  rtol: 1.0e-2
+
+training:
+ iterations: 200
+
+collision:
+ nsamples: 1000

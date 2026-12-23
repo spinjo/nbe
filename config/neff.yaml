@@ -2,7 +2,7 @@
 defaults:
  - particle@particle0: learned
  - particle@particle1: learned
- - particle@electron_particle: equilibrium
+ - particle@electron_particle: eq
  - march
  - default
  - _self_
@@ -12,51 +12,34 @@ exp_name: neff
 
 model:
  neutrino:                  # nu_e
-  is_boson: false
-  mass: 0.0
+  statistics: fermi
   mass0: ${model.me}
   dofs: 2
-  temperature: 1.0
  neutrino_x:                # nu_mu + nu_tau
-  is_boson: false
-  mass: 0.0
+  statistics: fermi
   mass0: ${model.me}
   dofs: 4
-  temperature: 1.0
- electron:
-  is_boson: false
+ electron:                  # e+-, Fermi with 4 dofs by construction (EMParticle)
   mass: ${model.me}
   mass0: ${model.me}
-  dofs: 4
-  temperature: 1.0
- photon:
-  is_boson: true
+ photon:                    # Bose by construction (PhotonParticle)
   mass: 0.0
   mass0: ${model.me}
-  dofs: 2
+  dofs: 2                   # > 2: extra massless Bose dofs
   temperature: 1.0
  background:
-  coupling: true            # neutrino energy transfer in the T_EM solve
-  em_only: false
   qed_order: 5              # finite-T QED EoS order; 0 = off
   qed_num_quad_2d: 32
   thermal_mass: true        # thermal electron mass in rates and matter term
  me: 0.51099895             # MeV
  GF: 1.1663787e-11          # MeV^-2
  mP: 1.22089e22             # MeV
- processes: all
- neutrino_fd: false         # Fermi-Dirac ansatz
+ processes: all             # electron: nu-e alone; none: the EM sector alone, no neutrinos
 
 electron_particle:
  num_quad: 64
  n_dist: 1000
  solver_diag_shift: 1e-12
-
-particle0: {generator_kwargs: {num_quad: 32}}
-particle1: {generator_kwargs: {num_quad: 32}}
-
-training:
- pin_tol: 1.0e-10
 
 bath:
  _target_: experiments.neff.bath.NeffNoMixing
@@ -65,36 +48,28 @@ bath:
  mP: ${model.mP}
  mass0: ${model.me}
  processes: ${model.processes}
- em_coupling: ${model.background.coupling}
 
 evolution:
  logx_min: -4.605
  logx_max: 5.0
- dlogx: 0.2
  dlogx_max: 0.05
  max_holds: 25
  error_norm:
   rtol: 1e-4
+  atol: 1e-6
  pi:
   err_floor: 1e-3
 
 collision:
  nsamples: 5000
-
-em_closure:
- enabled: true
+ backward_test_momenta: false   # off: the setting neff's results were validated at
+ backward_channel: false
 
 particles:
- _target_: torch.nn.ModuleList
  modules:
   - ${particle0}
   - ${particle1}
 
 evaluation:
- grid_size: 1000
- nsamples: 10000
- num_masses: 1              # m_phi grid of a conditional march; odd
- num_r: 1                   # r grid of a conditional march
- gate_points: null          # per-axis pretrain gate points; null = eval grid
  march_npz_dir: null        # relative to base_dir; null = skip
  march_npz_name: neff_evolution

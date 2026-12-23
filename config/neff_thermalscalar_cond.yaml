@@ -1,0 +1,28 @@
+# neff_thermalscalar conditioned on (m_phi, r): 2608.23022 Fig. 4 right, the box m_phi 1-20 MeV x
+# r 2.01-2.7. The axes are padded, r only upward (r <= 2 changes the physics); every test point is
+# an eval grid node.
+defaults:
+ - neff_thermalscalar
+ - override /training: natgrad_gram
+ - _self_
+
+exp_name: neff_thermalscalar_cond
+
+model:
+ thermalscalar:
+  m_phi: 4.472135955
+  log_mass_width: 1.084191666667  # 0.650515 / 0.6: m_phi 1-20 MeV at c = +-0.6
+  r_bounds: [2.01, 2.8725]        # r 2.7 at c = 0.6
+
+electron_particle:
+ net:
+  hidden_channels: 32
+  hidden_layers: 2
+
+picard:
+ fixed_iters: 60
+
+evaluation:
+ num_masses: 39
+ num_r: 21
+ gate_points: 5

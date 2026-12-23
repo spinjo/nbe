@@ -1,14 +1,18 @@
-is_boson: true
+statistics: ???        # bose | fermi | boltzmann (Maxwell-Boltzmann: no 1 +- f factors)
 mass: 0.0
 mass0: 1.0
 dofs: 1
 temperature: 1.0
+track_error: true      # false: left out of the step's error estimate
+pin_number: true       # pin the moments the head moves (2608.23022 App. A.3); off where a few
+                       # conditional rows dominate the batch-mean pin
+pin_energy: true
+condition_dim: 0       # 0 = direct parameters, > 0 = MLP head
 
 net:
- _target_: beans.mlp.MLP
+ _target_: nbe.mlp.MLP
  _partial_: true
  in_channels: 1
  out_channels: null
- activation: tanh
  hidden_channels: 64
  hidden_layers: 3

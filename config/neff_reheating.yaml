@@ -1,0 +1,45 @@
+# MeV reheating by a decaying X (1908.10189; 2609.31833 Scenario I; 2501.01369), no oscillations:
+# one T_RH row (model.reheating.t_rh_mev), the precision reference of neff_reheating_cond's curve.
+# X starts dominant with its decay products as the radiation (the attractor's leading order), at
+# T0 = min(20 MeV, t0_over_t_rh T_RH).
+defaults:
+ - neff
+ # s = 1 + H0 (t - t0), H0 = H at x0 per row: 1 at x0, O(1) apart across rows
+ - particle@x_scalar: scalar
+ - override /training: natgrad_gram
+ - _self_
+
+exp_type: neff_reheating
+exp_name: neff_reheating
+
+x_scalar:
+ _target_: experiments.neff.experiment_reheating.ClockScalar  # lam = 1 + ln s
+
+model:
+ reheating:
+  t_rh_mev: 4.4556
+  log_t_rh_width: 0.0       # > 0: the T_RH axis (neff_reheating_cond)
+  t0_over_t_rh: 4.0         # a row starts at T0 = min(T(logx_min), k T_RH)
+
+bath:
+ _target_: experiments.neff.experiment_reheating.NeffReheatingBath
+
+evolution:                  # x = m_e/T_comoving
+ logx_min: -3.66712         # T0 = 20 MeV: no mu+- needed (4 % of rho there), start memory <~ 1e-4
+ logx_max: 6.5              # T_EM/T0 <~ 12 at k = 4: e+- gone (m_e/T_gamma >= 55)
+ dlogx_min: 1e-4            # rows starting inside X's decay need it
+ dlogx_max: 0.025           # the end N_eff converges at half neff's cap
+ error_norm:
+  rtol: 1e-2                # an error scale: the estimate, taken on rho_EM with X's exact heat in
+                            # it, overstates the step error ~100x while X decays
+
+collision:                  # plain MC: the seed noise is below the precision target
+ nsamples: 1000
+
+picard:
+ max_iters: 60
+
+evaluation:
+ num_t_rh: 1                # gate rows on the T_RH axis (odd); eval rows too if t_rh_rows is null
+ t_rh_rows: null            # [MeV] eval rows of a conditional march (+ the centre)
+ march_npz_name: neff_reheating

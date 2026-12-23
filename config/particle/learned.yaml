@@ -2,19 +2,16 @@ defaults:
  - abstract
  - _self_
 
-_target_: beans.particle.LearnedParticle
+_target_: nbe.particle.LearnedParticle
 
-condition_dim: 0        # 0 = direct parameters, > 0 = MLP head
-pauli_oversample: 2
+exponential_eta: false  # f = n(c) phi: a number output ln(n/n_0) beside a unit-number shape
+                        # (decoupled species). On when the species is out of chemical equilibrium
+                        # most of the march; off when relativistic
 
 generator_kwargs:
  n_dist: 50
- num_quad: 16           # moment quadrature nodes
+ num_quad: 32           # moment quadrature nodes; exact to conc ~ 2 num_quad - 1 > 1 + conc_ceil
  quadrature: adaptive   # laggauss | hermgauss | adaptive
- conc_mean: 2
- conc_std: 5
- rate_mean: 1
- rate_std: 1
  rate_floor: 0          # 0 = off
  rate_ceil: 1000
  conc_ceil: 50

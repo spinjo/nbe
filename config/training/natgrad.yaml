@@ -2,26 +2,19 @@ mode: natgrad                # gd | natgrad
 
 lr: 1.0
 iterations: 1500
-batchsize: 1000              # outer samples Ns
+batchsize: 1000              # test momenta B
 
 validate_interval: 100
 es_patience: 10
 es_min_delta: 0.0            # min relative improvement
 
-pin_number: true
-pin_energy: true
-pin_iters: 6                 # Newton iterations
-pin_tol: 1e-8                # relative residual
-pin_cfl: 1.0                 # max relative Fisher-Rao length per pin move
-pin_rcond: 1e-6
-stratified: false            # stratified outer draw instead of iid
-g_measure: number            # eta | number | energy
+pin_rcond: 1e-6              # eigenfilter on the k x k pin Gram, not on F
 
 scheduler: null              # null | CosineAnnealingLR
 
 natgrad:
  chunk_size: null            # Jacobian vmap chunk
  solver:
-  name: naive                # naive | gram | assembled
-  rcond: 1e-12
-  diag_shift: 1e-8           # relative Tikhonov damping
+  name: naive                # naive | gram
+  diag_shift: 1e-5           # relative Tikhonov damping; at 1e-8 near-null modes stall
+                             # low-weight tails

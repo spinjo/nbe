@@ -1,0 +1,41 @@
+# Template experiment (experiments/template): freeze-out of a scalar chi by chi chi <-> psi psi
+# on a bath scalar psi, with elastic scattering. Copy this file together with the folder.
+# The settings below are the ones to choose in every experiment: the window, the step bounds and
+# the two Monte Carlo budgets; everything else is a shared default.
+# Expected: Y = 1.87e-11 at x = 1000, within 0.3 %, after about 12 minutes on a laptop CPU with
+# OMP_NUM_THREADS=4. The check of the environment in REPRODUCE.md, evolution.logx_max=2.33, ends
+# with Y = 1.95e-06 at x = 10.28.
+defaults:
+ - particle@particle0: learned
+ - march
+ - default
+ - _self_
+
+exp_type: template
+exp_name: template
+
+model:
+ chi: {statistics: bose, mass: 1.0, dofs: 1}   # mass0 = 1: logx = ln(m_chi/T)
+ psi: {statistics: bose, mass: 0.5, dofs: 1}
+ amplitude: 1.0         # lambda^2
+ mP: 1e14               # full Planck mass in units of m_chi
+ gstar: 100.0
+
+bath:
+ _target_: experiments.template.bath.TemplateBath
+
+particle0:
+ exponential_eta: true  # n/n_eq grows by many e-folds after freeze-out
+
+evolution:
+ logx_min: 2.302585     # x = 10: chemical equilibrium (freeze-out near x = 20)
+ logx_max: 6.907755     # x = 1000: Y within a few per cent of its final value, approached as 1/x
+ dlogx_max: 0.046       # window / 100
+ dlogx_min: 0.0023      # window / 2000: before freeze-out n follows n_eq, which falls as e^-x,
+                        # and with window / 1000 the step error stays above its tolerance there
+
+training:
+ batchsize: 500         # test momenta; two smooth processes need fewer than the default 1000
+
+collision:
+ nsamples: 100          # samples per test momentum; fewer than the default 250, as above

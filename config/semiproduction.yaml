@@ -1,0 +1,54 @@
+# Semiproduction freeze-in, Bringmann et al. 2103.16572 Fig. 3 (middle curve): real scalar phi1
+# (m 1 GeV) marched against phi2 (m 2 GeV, at the bath temperature, not marched);
+# phi1 phi2 -> phi1 phi1 on a phi2 phi2 -> phi1 phi1 freeze-in seed.
+# The other curves: lambda_tr 4.5e-7, lambda_fi 2.37e-13; lambda_tr 5.5e-7, lambda_fi 1.08e-14.
+defaults:
+ - particle@particle0: learned
+ - particle@eq_mu: eq_mu
+ - particle@eq_muT: eq_muT
+ - march
+ - default
+ - _self_
+
+exp_type: semiproduction
+exp_name: semiproduction
+
+model:
+ variant: learned       # learned: learned f | eq_mu: mu at the bath T | eq_muT: own T and mu
+ m_phi1_gev: 1.0
+ m_mediator: 2.0        # m_phi2 / m_phi1
+ lambda_tr: 5.0e-7      # phi1 phi2 -> phi1 phi1, |M|^2 = lambda_tr^2
+ lambda_fi: 5.53e-14    # phi2 phi2 -> phi1 phi1, |M|^2 = lambda_fi^2
+ mb_partners: false     # true: Maxwell-Boltzmann phi2, the paper's <sigma v>; false: Bose phi2
+ lm_bounds: null        # [lo, hi] of lm = log10 m_phi1/GeV, the (lm, u) march; null = one mass
+ u_bounds: null         # [lo, hi] of u = log10 lambda_tr - lm/2, with lm_bounds; null = one value
+
+bath:
+ _target_: experiments.semiproduction.bath.SemiproductionBath
+ lambda_tr: ${model.lambda_tr}
+ lambda_fi: ${model.lambda_fi}
+
+particle0:              # phi1, real scalar
+ statistics: bose
+ mass: 1.0
+ exponential_eta: true  # the seed starts far below n_eq
+
+# eq_mu keeps exponential_eta off: the Bose ln z = -softplus(-raw) barely moves near z ~ 1, so the
+# pretrain's first step to the seed's tiny z overshoots to f = 0
+
+eq_muT:
+ exponential_eta: true
+
+training:
+ batchsize: 4000
+
+collision:
+ backward_test_momenta: false   # leaves Y unchanged within noise and costs wall time
+ backward_channel: false
+
+evolution:
+ logx_min: -7.600902    # x_phys 5e-4: the seed's x0 sits deep in the freeze-in power law
+ logx_max: 2.907802     # x_phys 10, Y frozen
+ dlogx_max: 0.2         # the freeze-in power law is featureless
+ error_norm:
+  rtol: 1.0e-2

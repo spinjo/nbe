@@ -1,36 +1,31 @@
-"""Three-flavour QKE algebra.
-
-F is the real symmetric 3x3 flavour matrix (e, mu, tau) at delta_CP = 0; everything is comoving
-(y = a*p_phys, a = x/mass0), so each dimensionful constant carries its own a-power.
-"""
+"""Three-flavour QKE algebra on the real symmetric flavour matrix F (delta_CP = 0), comoving
+(y = a p_phys, a = x/mass0): each dimensionful constant carries its own a-power."""
 
 import math
 
 import torch
 
-from beans.kinematics import matmul_small
+from nbe.kinematics import matmul_small
 
 FLAVOURS = ("e", "mu", "tau")
 N_FLAVOURS = len(FLAVOURS)
 
 # NuFIT 6.1 normal ordering at delta_CP = 0, in MeV (www.nu-fit.org node/309: the 6.0 fit,
-# JHEP 12 (2024) 216, updated with JUNO arXiv:2511.14593).
+# JHEP 12 (2024) 216, updated with JUNO arXiv:2511.14593). Readout defaults: marches take theirs
+# from config/atao.yaml.
 SIN2_TH12 = 0.3088
 SIN2_TH13 = 0.02249
 SIN2_TH23 = 0.470  # lower octant
 DM2_21 = 7.537e-17  # 7.537e-5 eV^2
-DM2_3L_NO = 2.521e-15  # +2.521e-3 eV^2
-DM2_3L_IO = -2.500e-15  # -2.500e-3 eV^2
+DM2_31 = 2.521e-15  # +2.521e-3 eV^2
 M_W = 80379.0
+M_Z = 91187.6
 
 
-def dm2_31(inverted: bool = False, dm2_21=DM2_21, dm2_3l_no=DM2_3L_NO, dm2_3l_io=DM2_3L_IO):
+def dm2_31(inverted: bool, dm2_21, dm2_3l_no, dm2_3l_io):
     """m3^2 - m1^2 from NuFIT's per-ordering Dm2_3l, which is Dm2_31 for NO and Dm2_32 for IO."""
     assert inverted in (True, False), f"inverted_ordering={inverted!r} is not a bool"
     return dm2_3l_io + dm2_21 if inverted else dm2_3l_no
-
-
-DM2_31 = dm2_31()
 
 
 def pmns_matrix(sin2_th12=SIN2_TH12, sin2_th13=SIN2_TH13, sin2_th23=SIN2_TH23, **tensor_kwargs):
@@ -58,7 +53,7 @@ def tilde(F: torch.Tensor):
 class Couplings:
     """Comoving oscillation couplings at a = x/mass0: vacuum ~ a^2, thermal ~ a^-4, H_eff ~ a."""
 
-    def __init__(self, GF, dm2_21=DM2_21, dm2_31=DM2_31, **angles):
+    def __init__(self, GF, dm2_21, dm2_31, **angles):
         self.GF = GF
         self.dm2_21 = dm2_21
         self.dm2_31 = dm2_31
@@ -73,16 +68,9 @@ class Couplings:
     def c_w(self, a: float):
         return 4.0 * self.GF / (math.sqrt(2.0) * M_W**2) / a**4
 
-
-def h_eff(y, vac, rho_e_plus_p_e, c_w, y_min):
-    """H_eff(y) = vac/(2y) - c_w*y*(rho_e+P_e)*Pi_e, real and symmetric.
-
-    The nu self-potential is dropped as in FPV 2008.01074 §4.1 (~identity at zero asymmetry).
-    """
-    y = y.clamp(min=y_min)
-    pi_e = torch.diag(vac.new_tensor([1.0, 0.0, 0.0]))
-    matter = (c_w * rho_e_plus_p_e.to(dtype=vac.dtype, device=vac.device))[..., None, None]
-    return (0.5 / y)[..., None, None] * vac - y[..., None, None] * (matter * pi_e)
+    def c_z(self, a: float):
+        # the nu self-potential's coefficient, B21 eq. 2.4 / 1908.10189 Eq. hamiltonian
+        return 8.0 * math.sqrt(2.0) * self.GF / (3.0 * M_Z**2) / a**4
 
 
 # nu-e vertex per flavour, Bennett 2012.02726 Table 1 in eq. A.7's structure;
@@ -111,10 +99,8 @@ class WeakCouplings:
         return (self.g_l[a] ** 2, self.g_r[a] ** 2, 2.0 * self.g_l[a] * self.g_r[a])
 
     def matrices(self, dtype=None, device=None):
-        """(L_a L_b, R_a R_b, L_a R_b + R_a L_b), each (3, 3).
-
-        Cached per (dtype, device): a torch.tensor inside a kernel is a blocking host->device copy.
-        """
+        """(L_a L_b, R_a R_b, L_a R_b + R_a L_b), each (3, 3), cached per (dtype, device): a
+        torch.tensor inside a kernel is a blocking host->device copy."""
         key = (dtype, device)
         if key not in self._cache:
             L = torch.tensor(self.g_l, dtype=dtype, device=device)
@@ -131,11 +117,7 @@ WEAK = WeakCouplings(G_L, G_R)
 
 
 def nu_electron_weight(s, t, u, me2, gf2, ll, rr, lr):
-    """nu_alpha e^-/e^+ -> nu_alpha e^-/e^+ elastic, both targets summed.
-
-    Merging the e^- and e^+ targets is exact at zero lepton asymmetry: the maps differ by
-    G_L <-> G_R.
-    """
+    """nu_alpha e^-/e^+ -> nu_alpha e^-/e^+, both targets summed (exact at zero asymmetry)."""
     return 32.0 * gf2 * ((ll + rr) * ((s - me2) ** 2 + (u - me2) ** 2) + 2.0 * lr * (me2 * t))
 
 
@@ -194,7 +176,8 @@ def _nu_nu_kernels(kernel, F2, F3, F4, pref):
 
 @torch.compile
 def kernels_nu_self(F2, F3, F4, pref):
-    """nu nu -> nu nu, pref = 8 G_F^2 s^2; symmetry factor S = 1/2 lives in multiplicity."""
+    """nu nu -> nu nu, pref = S 8 G_F^2 s^2, S = 1/2 for the identical final pair (|M|^2 carries
+    1/n!)."""
     return _nu_nu_kernels(_self_kernel, F2, F3, F4, pref)
 
 

@@ -1,16 +1,32 @@
-# N_eff with mixing, ~2e-6.
+# N_eff with mixing to ~2e-6, ~1.5 h on one A30 GPU (2.5 GB). -2.1e-6 from the reference 3.0439230,
+# sd 0.7e-6 over 10 seeds; total solver uncertainty of a single run 2.2e-6. A poor pretrain
+# fit can stretch a run to 3 h (1 seed of 10) with N_eff unaffected.
 defaults:
  - neff_atao
  - _self_
 
 exp_name: neff_precision
+evaluate: false
 
 evolution:
+ logx_max: 4.0              # N_eff frozen past logx ~3.4
  dlogx_max: 0.025
- dlogx_min: 0.0025
+ dlogx_min: 0.02            # floors 0.0025 .. 0.02 agree (+0.2 +- 0.5 e-6; 1503 -> 399 steps).
+                            # The step error estimate is first order, so mid-march steps sit here
+                            # above tol
  error_norm:
   rtol: 1.0e-6
   atol: 1.0e-8
 
 training:
  batchsize: 4000
+ natgrad:
+  solver:
+   diag_shift: 1e-7         # 1e-5 stalls the early window (+45 min, -3e-6 in N_eff)
+
+collision:
+ nsamples: 400              # with MadNIS; plain B4000 x Ns4000 needs 33 GB
+ madnis:
+  enabled: true
+  pretrain:
+   enabled: true

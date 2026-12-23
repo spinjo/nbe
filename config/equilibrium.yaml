@@ -1,0 +1,24 @@
+# Equilibrium distribution of a single scalar: the fit at the start of a march, without the march.
+defaults:
+ - phi4_1
+ - _self_
+
+exp_name: equilibrium
+evaluate: false
+
+evolution:
+ logx_min: 0.0
+ logx_max: 0.0
+
+pretrain:
+ gate_strict: false
+ gate_retries: 0
+
+training:
+ iterations: 1500
+ validate_interval: 1
+ es_patience: 100000
+ es_min_delta: 0.0
+ natgrad:
+  solver:
+   diag_shift: 1e-8

@@ -1,0 +1,12 @@
+# A LearnedScalar (nbe/scalar.py): s = value0 + lam - 1, lam = 1 + raw per control point.
+_target_: nbe.scalar.LearnedScalar
+
+value0: 1.0             # s at x0 on every row
+condition_dim: 0        # set by the experiment from its condition prior; 0 = one parameter
+solver_diag_shift: 1e-12  # natgrad damping of s alone, round-off: a noise-free rate; null: solver's
+
+net:
+ _target_: nbe.mlp.MLP
+ _partial_: true
+ hidden_channels: 64
+ hidden_layers: 3

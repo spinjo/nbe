@@ -1,0 +1,42 @@
+# coscattering conditioned on the box around the Omega h^2 = 0.12 surface (surface.Box): psi1 and
+# psi2 heads take c = (lm, v, u_S), every row in its own units (RowSMClock).
+# psi1 in kinetic equilibrium: model.variant=eq_mu evolution.dlogx_min=0.001.
+defaults:
+ - coscattering
+ - override /training: natgrad_gram
+ - _self_
+
+exp_name: coscattering_cond
+
+model:
+ x_end: 400.0
+ box:
+  m_range: [163.553, 1222.845] # GeV
+  dm_min: 1.0              # GeV
+  dm_frac: 0.95
+  u_range: [-0.065, 0.36]
+
+particle0:
+ net: &head
+  hidden_channels: 32
+  hidden_layers: 2
+
+eq_mu:
+ net: *head
+
+psi2:
+ net: *head
+
+evolution:
+ dlogx_min: 5e-4
+ dlogx_max: 0.01        # longer late steps let psi2 (untracked) and MC noise move the small-dm rows
+ error_norm:
+  rtol: 1e-2
+
+picard:                 # a fixed count: only the fit moves a row, so the lag exit cannot see a
+ fixed_iters: 10        # common displacement
+
+evaluation:
+ num_lm: 11
+ num_dm: 13
+ num_u: 11

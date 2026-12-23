@@ -10,27 +10,25 @@ from hydra.utils import instantiate
 from omegaconf import OmegaConf, open_dict
 from tqdm.auto import tqdm
 
-from beans.bath import Bath
-from beans.condition import ConditionPrior
-from beans.natgrad import (
-    AssembledSVDSolver,
-    GramEighSolver,
-    NaiveEighSolver,
-    NaturalGradientOptimizer,
-)
-from beans.particle import G_MEASURE_POWERS
-from beans.pretrain import pretrain_batches
 from experiments.logger import LOGGER, add_file_handler
 from experiments.provenance import git_sha, madspace_hash, source_hash, write_source_zip
+from nbe.condition import ConditionPrior
+from nbe.natgrad import GramEighSolver, NaiveEighSolver, NaturalGradientOptimizer
+from nbe.particle import (
+    AbstractParticle,
+    EquilibriumParticle,
+    LearnedParticle,
+)
+from nbe.pretrain import pretrain_batches
 
 # the compiled particle kernels recompile per input shape; past the limit they silently run eager
 torch._dynamo.config.recompile_limit = 32
 
-SPECIES_KEYS = ("is_boson", "mass", "mass0", "dofs", "temperature")
+SPECIES_KEYS = ("statistics", "mass", "mass0", "dofs", "temperature")
 
 
 def apply_species_spec(module_cfg, spec, **overrides):
-    """Copy the species keys `spec` declares onto a particle module node; `overrides` win."""
+    """Copy the species keys spec declares onto a particle module node; overrides win."""
     values = {key: spec[key] for key in SPECIES_KEYS if key in spec}
     values.update(overrides)
     for key, value in values.items():
@@ -38,28 +36,45 @@ def apply_species_spec(module_cfg, spec, **overrides):
     return module_cfg
 
 
-class BaseExperiment:
-    _MARCH_REF_ATTRS = ()  # march-derived scalars evaluate() reads; saved with the trajectory
+def species_desc(particle, j):
+    """'p0 learned fermi dofs 2, 2434 params': what is solved for, and its size."""
+    if isinstance(particle, LearnedParticle):
+        kind = "learned"
+    elif isinstance(particle, EquilibriumParticle):
+        mu, T = particle.learn_chemical_potential, particle.learn_temperature
+        kind = "eq_muT" if mu and T else "eq_mu" if mu else "eq_T" if T else "eq"
+    else:
+        kind = type(particle).__name__
+    out = f"p{j} {kind}"
+    if isinstance(particle, AbstractParticle):
+        out += f" {particle.statistics} dofs {particle.dofs:g}"
+    out += f", {sum(p.numel() for p in particle.parameters() if p.requires_grad)} params"
+    return out
 
+
+class BaseExperiment:
     def __init__(self, cfg):
         self.cfg = cfg
-        self._warm_state_cache = None
         self.device = torch.device("cpu")  # _init_backend resolves device and dtype from cfg
         self.dtype = torch.get_default_dtype()
         self.condition_prior = ConditionPrior()  # unconditional unless init_physics_pre widens it
         self.condition0 = None
         self.bath = None
-        self.trajectory = None
         self.telemetry = None
-        self.val_grids = []  # deterministic validation grid per species
 
     def __call__(self):
         try:
             run_name = self._init()
             LOGGER.info(
-                f"### Starting experiment {self.cfg.exp_name}/{run_name} (git_hash={git_sha()}, "
-                f"source={source_hash()}, madspace={madspace_hash()}, jobid={self.cfg.jobid}) ###"
+                f"### Starting experiment {self.cfg.exp_name}/{run_name} "
+                f"(git_hash={git_sha()}, source={source_hash()}, "
+                f"madspace={madspace_hash()}, jobid={self.cfg.jobid}, seed={self.cfg.seed}) ###"
             )
+            cuda = self.device.type == "cuda"
+            gpu = f" ({torch.cuda.get_device_name(self.device)})" if cuda else ""
+            LOGGER.info(f"Backend: {self.device}{gpu}, {str(self.dtype).removeprefix('torch.')}")
+            if not self.cfg.save:
+                LOGGER.info("save=False: no outputs are written")
             self.full_run()
         except Exception:
             LOGGER.exception("Exiting with error")
@@ -68,16 +83,10 @@ class BaseExperiment:
     def full_run(self):
         t0 = time.time()
 
-        self.init_physics_pre()
-        self.init_particles()
-        self.condition0 = self.condition_prior.zeros(device=self.device, dtype=self.dtype)
-        self.init_physics_post()
-        self._load_warm_state()  # needs the species / trajectory / bath from init_physics_post
+        self._init_physics()
+        self._save_config()
 
-        if not self.warm_start:  # don't overwrite run 0's config.yaml
-            self._save_config("config.yaml")
-        self._save_config(f"config_{self.cfg.run_idx}.yaml")
-
+        self._init_train_curves()  # empty until a pretrain fills it
         if self.cfg.train:
             self._init_optimizer()
             self._init_scheduler()
@@ -85,6 +94,8 @@ class BaseExperiment:
             self._attach_pretrain_curves()
             self._save_state()
 
+        if self.cfg.train and self.cfg.save and self.telemetry is not None:
+            self.telemetry.save_npz(os.path.join(self._plot_dir(), "telemetry.npz"))
         if self.cfg.train and self.cfg.plot and self.cfg.save:
             self.plot_training()  # before evaluate() can OOM and lose them
 
@@ -94,34 +105,42 @@ class BaseExperiment:
         if self.cfg.plot and self.cfg.save:
             self.plot()
 
+        peaks = []
         if self.device.type == "cuda":
-            max_gpuram_used = torch.cuda.max_memory_allocated() / 1024**3
-            LOGGER.info(f"GPU_RAM_max_used = {max_gpuram_used:.3} GB")
-        max_cpuram_used = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024**2
-        LOGGER.info(f"CPU_RAM_max_used = {max_cpuram_used:.3} GB")
+            peaks.append(f"GPU {torch.cuda.max_memory_allocated() / 1024**3:.3g} GB")
+        peaks.append(f"CPU {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024**2:.3g} GB")
         dt = time.time() - t0
         LOGGER.info(
-            f"Finished experiment {self.cfg.exp_name}/{self.cfg.run_name} after {dt / 60:.2f}min = {dt / 60**2:.2f}h"
+            f"Finished experiment {self.cfg.exp_name}/{self.cfg.run_name} after {dt / 60:.2f}min "
+            f"(peak {', '.join(peaks)})"
         )
+
+    @classmethod
+    def from_run(cls, run_dir, overrides=None):
+        """A finished run rebuilt on the CPU for readouts; overrides: dotted cfg key -> value."""
+        cfg = OmegaConf.load(os.path.join(run_dir, "config.yaml"))
+        with open_dict(cfg):
+            cfg.run_dir, cfg.gpus, cfg.save = run_dir, 0, False
+            for key, value in (overrides or {}).items():
+                OmegaConf.update(cfg, key, value)
+        exp = cls(cfg)
+        exp._init_backend()
+        exp._init_physics()
+        exp._load_state(run_dir)
+        return exp
+
+    def _init_physics(self):
+        self.init_physics_pre()
+        self.init_particles()
+        self.condition0 = self.condition_prior.zeros(device=self.device, dtype=self.dtype)
+        self.init_physics_post()
 
     def init_particles(self):
         self.particles = instantiate(self.cfg.particles)
-
-        self.stamp_g_measure(self.particles)
-
-        num_parameters = sum(p.numel() for p in self.particles.parameters() if p.requires_grad)
-        LOGGER.info(f"Instantiated particle list with {num_parameters} learnable parameters")
-
-        self.particles.to(self.device, dtype=self.dtype)
-
-    def stamp_g_measure(self, particles):
-        """Give every marched species the run's g_measure, even ones hydra injection misses."""
-        g_measure = self.cfg.training.g_measure
-        assert g_measure in G_MEASURE_POWERS, (
-            f"training.g_measure must be one of {tuple(G_MEASURE_POWERS)}, got {g_measure!r}"
+        LOGGER.info(
+            "Species: " + "; ".join(species_desc(p, j) for j, p in enumerate(self.particles))
         )
-        for particle in particles:
-            particle.g_measure = g_measure
+        self.particles.to(self.device, dtype=self.dtype)
 
     def _init(self):
         run_name = self._init_experiment()
@@ -133,71 +152,40 @@ class BaseExperiment:
         return run_name
 
     def _init_experiment(self):
-        self.warm_start = self.cfg.warm_start_idx is not None
-
-        if not self.warm_start:
-            if self.cfg.run_name is None:
-                # drawn before seeding: a seed-derived name would collide with the existing run dir
-                run_name = f"{self.cfg.exp_type}_{np.random.randint(low=0, high=9999):04}"
-            else:
-                run_name = self.cfg.run_name
-
-            run_dir = os.path.join(self.cfg.base_dir, "runs", self.cfg.exp_name, run_name)
-            run_idx = 0
-            LOGGER.info(f"Creating new experiment {self.cfg.exp_name}/{run_name}")
-
-        else:
-            run_name = self.cfg.run_name
-            run_idx = self.cfg.run_idx + 1
-            LOGGER.info(
-                f"Warm-starting from existing experiment {self.cfg.exp_name}/{run_name} for run {run_idx}"
-            )
-
+        run_name = self.cfg.run_name
+        if run_name is None:
+            # drawn before _init_backend seeds: a seed-derived name would collide with an old run's
+            run_name = f"{self.cfg.exp_type}_{np.random.randint(low=0, high=9999):04}"
         with open_dict(self.cfg):
-            self.cfg.run_idx = run_idx
-            if not self.warm_start:
-                self.cfg.warm_start_idx = 0
-                self.cfg.run_name = run_name
-                self.cfg.run_dir = run_dir
-
-        if self.cfg.seed is not None:
-            LOGGER.info(f"Using seed {self.cfg.seed}")
-            torch.random.manual_seed(self.cfg.seed)
-            np.random.seed(self.cfg.seed)
-
+            self.cfg.run_name = run_name
+            self.cfg.run_dir = os.path.join(self.cfg.base_dir, "runs", self.cfg.exp_name, run_name)
         return run_name
 
     def _init_directory(self):
         if not self.cfg.save:
-            LOGGER.info("Running with save=False, i.e. no outputs will be saved")
             return
         run_dir = Path(self.cfg.run_dir).resolve()
-        if run_dir.exists() and not self.warm_start:
+        if run_dir.exists():
             raise ValueError(
                 f"Experiment in directory {self.cfg.run_dir} already exists. Aborting."
             )
         os.makedirs(run_dir, exist_ok=True)
         os.makedirs(os.path.join(run_dir, "states"), exist_ok=True)
 
-        if self.cfg.save_source and not self.warm_start:
-            LOGGER.debug(f"Saving source to {run_dir}/source.zip ({source_hash()})")
+        if self.cfg.save_source:
             write_source_zip(run_dir)
 
     def _init_logger(self):
         # silence third-party loggers; PlaceHolder entries have no level, hence getLogger
         for name in list(logging.root.manager.loggerDict):
-            if "main" not in name and not name.startswith("beans"):
+            if "main" not in name and not name.startswith("nbe"):
                 logging.getLogger(name).setLevel(logging.WARNING)
 
         # a second run in the same process keeps logging into the first run's file
         if any(isinstance(handler, logging.FileHandler) for handler in LOGGER.handlers):
-            LOGGER.info("Logger already initialized")
             return
-
         if self.cfg.save:
-            add_file_handler(Path(self.cfg.run_dir) / f"out_{self.cfg.run_idx}.log")
-
-        LOGGER.debug("Logger initialized")
+            add_file_handler(Path(self.cfg.run_dir) / "out_0.log")
 
     def _init_backend(self):
         self.device = (
@@ -206,23 +194,17 @@ class BaseExperiment:
             else torch.device("cpu")
         )
         torch.set_default_device(self.device)
-        LOGGER.info(f"Using device {self.device}")
-        if self.device.type == "cuda":
-            LOGGER.info(f"GPU: {torch.cuda.get_device_name(self.device)}")
-
-        self.dtype = torch.float64 if self.cfg.use_float64 else torch.float32
+        self.dtype = torch.float64
         torch.set_default_dtype(self.dtype)
-        LOGGER.debug(f"Using dtype {self.dtype}")
+        if self.cfg.seed is not None:
+            torch.random.manual_seed(self.cfg.seed)
+            np.random.seed(self.cfg.seed)
 
     _OPTIM_CLASSES = {"Adam": torch.optim.Adam, "AdamW": torch.optim.AdamW}
-    _SOLVER_CLASSES = {
-        "gram": GramEighSolver,
-        "assembled": AssembledSVDSolver,
-        "naive": NaiveEighSolver,
-    }
+    _SOLVER_CLASSES = {"gram": GramEighSolver, "naive": NaiveEighSolver}
 
     def _state_modules(self):
-        """The modules a checkpoint carries; experiments marching Python-built species extend it."""
+        """The modules a saved state carries; experiments marching Python-built species extend it."""
         return self.particles
 
     def _init_optimizer(self):
@@ -234,13 +216,12 @@ class BaseExperiment:
                 betas=tuple(self.cfg.training.betas),
                 eps=self.cfg.training.eps,
                 weight_decay=self.cfg.training.weight_decay,
+                fused=True,  # see nbe.madnis: no host read of a device-resident step
             )
         elif mode == "natgrad":
             natgrad_cfg = self.cfg.training.natgrad
             solver_cfg = natgrad_cfg.solver
-            solver = self._SOLVER_CLASSES[solver_cfg.name](
-                rcond=solver_cfg.rcond, diag_shift=solver_cfg.diag_shift
-            )
+            solver = self._SOLVER_CLASSES[solver_cfg.name](diag_shift=solver_cfg.diag_shift)
             self.optimizer = NaturalGradientOptimizer(
                 self.particles,
                 solver=solver,
@@ -249,14 +230,9 @@ class BaseExperiment:
             )
         else:
             raise ValueError(f"training.mode {mode!r} not implemented; expected 'gd' or 'natgrad'")
-        LOGGER.debug(f"Using {mode} optimizer with lr={self.cfg.training.lr}")
-
-        # natgrad's state is param_groups only, and neff rebuilds it over other parameters
-        if self.warm_start and mode != "natgrad":
-            self.optimizer.load_state_dict(self._warm_state()["optimizer"])
 
     def _init_scheduler(self, reset=False):
-        """reset=True is the gate retry: restore the initial lr and skip the warm-start reload."""
+        """reset=True is the gate retry: restore the initial lr."""
         name = self.cfg.training.scheduler
         if reset:
             # a fresh CosineAnnealingLR starts from the group's current, annealed lr
@@ -272,10 +248,6 @@ class BaseExperiment:
             raise ValueError(
                 f"training.scheduler {name!r} not implemented; expected null or 'CosineAnnealingLR'"
             )
-        LOGGER.debug(f"Using learning rate scheduler {name}")
-
-        if self.warm_start and not reset and self.scheduler is not None:
-            self.scheduler.load_state_dict(self._warm_state()["scheduler"])
 
     def _init_train_curves(self):
         """Empty pretrain history; runs that skip the fit (neff's em_only) need it too."""
@@ -283,10 +255,10 @@ class BaseExperiment:
         self.train_loss = []
         self.val_loss = []
         self.val_mae = []
-        self.train_time = []  # cumulative training seconds per iteration
-        self.train_metrics = self._init_metrics()
-        self.val_metrics = self._init_metrics()
-        self.val_metrics["step"] = []
+        self.val_step = []  # the training iteration of each validation point
+        # natgrad's solver diagnostics; gd leaves them empty
+        keys = (*NaturalGradientOptimizer.STEP_KEYS, *NaturalGradientOptimizer.DIAGNOSTIC_KEYS)
+        self.train_metrics = {k: [] for k in keys}
 
     def train(self):
         self._init_train_curves()
@@ -297,24 +269,15 @@ class BaseExperiment:
         best_step = None
         patience = 0
         es_min_delta = float(self.cfg.training.es_min_delta)
-
-        LOGGER.info(
-            f"Starting to train for {self.cfg.training.iterations} iterations "
-            f"using early stopping with patience {self.cfg.training.es_patience} "
-            f"while validating every {self.cfg.training.validate_interval} iterations"
-        )
+        stop = ""
         start_time = time.time()
-        train_time = 0.0
 
         if self.cfg.training.iterations > 0:
             self.validate()  # the untrained anchor, outside the early-stopping bookkeeping
 
         for step in (pbar := tqdm(range(self.cfg.training.iterations), dynamic_ncols=True)):
-            t0 = time.time()
             loss = self._step()
             pbar.set_description(f"Loss = {loss:>10.2e}")
-            train_time += time.time() - t0
-            self.train_time.append(train_time)  # validation is not a production cost
 
             if step == 0 or (step + 1) % self.cfg.training.validate_interval == 0:
                 val_loss = self.validate()
@@ -330,38 +293,30 @@ class BaseExperiment:
                 else:
                     patience += 1
                     if patience > self.cfg.training.es_patience:
-                        best = (
-                            f", best {smallest_val_loss:.4g} at iteration {best_step + 1}"
-                            if best_step is not None
-                            else ", no improvement ever recorded"
-                        )
-                        LOGGER.info(
-                            f"Early stopping in iteration {step + 1} after {patience} val checks "
-                            f"without > {es_min_delta:.1%} relative improvement "
-                            f"(val {val_loss:.4g}{best})"
-                        )
+                        stop = f", early stop after {patience} val checks without gain"
                         break
 
         if best_state is not None:
             self.particles.load_state_dict(best_state)
 
-        full_time = time.time() - start_time
+        best = (
+            f", best val {smallest_val_loss:.3g} at iteration {best_step + 1}"
+            if best_step is not None
+            else ""
+        )
         LOGGER.info(
-            f"Finished training for {len(self.train_loss)} iterations after "
-            f"{full_time / 60:.2f}min = {full_time / 60**2:.2f}h"
+            f"Pretrain: {len(self.train_loss)}/{self.cfg.training.iterations} iterations{stop}"
+            f"{best}, {time.time() - start_time:.0f} s"
         )
 
     def _attach_pretrain_curves(self):
-        """Copy the pretrain history into the run's Telemetry, so telemetry.npz carries it."""
+        """Copy the validation history into the run's Telemetry, so telemetry.npz carries it."""
         tel = self.telemetry
         if tel is None:
             return
-        tel.set_aux("pretrain_train_loss", self.train_loss)
         tel.set_aux("pretrain_val_loss", self.val_loss)
         tel.set_aux("pretrain_val_mae", self.val_mae)
-        tel.set_aux("pretrain_val_step", self.val_metrics["step"])
-        tel.set_aux("pretrain_train_time", self.train_time)
-        tel.set_aux("pretrain_lr", self.train_lr)
+        tel.set_aux("pretrain_val_step", self.val_step)
 
     def make_batch(self):
         return pretrain_batches(
@@ -393,15 +348,13 @@ class BaseExperiment:
         self.train_loss.append(loss)
         self.train_lr.append(float(self.optimizer.param_groups[0]["lr"]))
         for key in self.train_metrics.keys() & info.keys():
-            value = info[key][0]
-            if value is not None:
-                self.train_metrics[key].append(float(value))
+            value = info[key][0]  # None (a step not tried, no gain ratio) keeps its slot
+            self.train_metrics[key].append(np.nan if value is None else float(value))
         return loss
 
     @staticmethod
     def _residual_metrics(*residuals, weights=None):
-        """Pooled (0.5 sum w r^2, mean |r|); `weights`: one mean-1 tensor per residual, or None.
-        The MAE stays unweighted: it is the plain |g - g_target| the paper plots."""
+        """Pooled (0.5 sum w r^2, unweighted mean |r|); weights: a mean-1 tensor per residual."""
         n = sum(r.numel() for r in residuals)
         ws = [None] * len(residuals) if weights is None else weights
         loss = abs_sum = 0.0
@@ -415,74 +368,35 @@ class BaseExperiment:
         """Commit one validation point and return its loss for early stopping."""
         self.val_loss.append(val_loss)
         self.val_mae.append(val_mae)
-        self.val_metrics["step"].append(len(self.train_loss))  # the training curves' abscissa
+        self.val_step.append(len(self.train_loss))
         return val_loss
 
-    def _save_config(self, filename):
+    def _save_config(self):
         if not self.cfg.save:
             return
 
-        config_filename = Path(self.cfg.run_dir) / filename
-        LOGGER.debug(f"Saving config at {config_filename}")
-        with open(config_filename, "w", encoding="utf-8") as file:
+        with open(Path(self.cfg.run_dir) / "config.yaml", "w", encoding="utf-8") as file:
             file.write(OmegaConf.to_yaml(self.cfg))
 
-    def _warm_state(self):
-        """The warm-start checkpoint, read once."""
-        if self._warm_state_cache is None:
-            state_path = os.path.join(
-                self.cfg.run_dir, "states", f"state_run{self.cfg.warm_start_idx}.pt"
-            )
-            LOGGER.info(f"Loading state from {state_path}")
-            self._warm_state_cache = torch.load(state_path, map_location="cpu", weights_only=False)
-        return self._warm_state_cache
+    @staticmethod
+    def _state_path(run_dir):
+        return os.path.join(run_dir, "states", "state_run0.pt")
 
-    def _load_warm_state(self):
-        """Restore particles, march refs and flows, and the trajectory only when not re-marching."""
-        if not self.warm_start:
-            return
-        state = self._warm_state()
-        modules = self._state_modules()
-        # non-strict for checkpoints predating a module set change
-        incompatible = modules.load_state_dict(state["particles"], strict=False)
-        if incompatible.missing_keys or incompatible.unexpected_keys:
-            LOGGER.warning(
-                f"Checkpoint/module mismatch: missing {list(incompatible.missing_keys)}, "
-                f"unexpected {list(incompatible.unexpected_keys)}"
-            )
-        # snapshots are keyed by logx and never cleared, so a re-march could roll back into them
-        trajectory, snaps = self.trajectory, state.get("trajectory")
-        if trajectory is not None and snaps and not self.cfg.train:
-            trajectory.load_state_dict(snaps)
-            LOGGER.info(f"Loaded {len(trajectory.logxs)} trajectory snapshots")
-        for key, value in (state.get("march_refs") or {}).items():
-            setattr(self, key, value)
-        # flows are built lazily at the first collision, so the bath applies them then
-        bath, flows = self.bath, state.get("madnis_flows")
-        if bath is not None and flows:
-            bath.madnis.load_state(flows)
+    def _state(self):
+        """What a finished run saves; _load_state reads it back."""
+        return {"particles": self._state_modules().state_dict()}
 
     def _save_state(self):
-        if not self.cfg.save:
-            return
+        if self.cfg.save:
+            torch.save(self._state(), self._state_path(self.cfg.run_dir))
 
-        state_path = os.path.join(self.cfg.run_dir, "states", f"state_run{self.cfg.run_idx}.pt")
-        LOGGER.debug(f"Saving state at {state_path}")
-        # detbal has no trajectory, and its bath is a bare CollisionTerm
-        bath, trajectory = self.bath, self.trajectory
-        save_trajectory = trajectory is not None and self.cfg.save_trajectory
-        madnis_flows = bath.madnis.state_dict() if isinstance(bath, Bath) else {}
-        torch.save(
-            {
-                "particles": self._state_modules().state_dict(),
-                "optimizer": self.optimizer.state_dict(),
-                "scheduler": (self.scheduler.state_dict() if self.scheduler is not None else None),
-                "madnis_flows": madnis_flows,  # a warm start resumes the proposal
-                "trajectory": (trajectory.state_dict() if save_trajectory else None),
-                "march_refs": {k: getattr(self, k, None) for k in self._MARCH_REF_ATTRS},
-            },
-            state_path,
-        )
+    def _load_state(self, run_dir):
+        """Put a finished run's saved state into this experiment; returns the state."""
+        path = self._state_path(run_dir)
+        LOGGER.info(f"Loading state from {path}")
+        state = torch.load(path, map_location="cpu", weights_only=False)
+        self._state_modules().load_state_dict(state["particles"])
+        return state
 
     def init_physics_pre(self):
         pass
@@ -490,15 +404,7 @@ class BaseExperiment:
     def init_physics_post(self):
         pass
 
-    def _render_plots(self, plotter, plot_dict, msg="Creating plots"):
-        """Resolve the run's plot dir and hand `plot_dict` to `plotter`."""
-        plot_path = os.path.join(self.cfg.run_dir, f"plots_{self.cfg.run_idx}")
+    def _plot_dir(self):
+        plot_path = os.path.join(self.cfg.run_dir, "plots_0")
         os.makedirs(plot_path, exist_ok=True)
-        LOGGER.info(f"{msg} in {plot_path}")
-        plotter(self.cfg, plot_path, plot_dict)
-
-    def _init_metrics(self):
-        """Empty per-metric curves in page order; gd records no solver diagnostics."""
-        natgrad = self.cfg.training.mode == "natgrad"
-        keys = ["step_scale", *NaturalGradientOptimizer.DIAGNOSTIC_KEYS] if natgrad else []
-        return {k: [] for k in keys}
+        return plot_path

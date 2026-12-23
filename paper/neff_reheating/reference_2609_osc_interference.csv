@@ -1,0 +1,22 @@
+# Third-party result, provided by the authors of arXiv:2609.31833 (Akita et al.). Please cite the
+# original work when using it.
+# nuDSMC, Scenario I (EM reheating, m_X = 100 MeV, Gamma_X = 3 H(T_RH)) with oscillations (ATAO
+# propagation basis). dNeff_interference: collisions with flavour interference;
+# dNeff_interference_selfrefraction: the same with the neutrino self-refraction term;
+# dNeff_old_Fig2: the curve of the arXiv version v2. T_RH as in the paper (0.7 MeV s^1/2 /
+# sqrt(tau)); Delta N_eff = N_eff - 3.044; err = standard error of the mean over their runs.
+T_RH_MeV,dNeff_interference,err,dNeff_interference_selfrefraction,err_selfrefraction,dNeff_old_Fig2
+1.56525,-2.32107,0.00017,-2.30916,0.00017,-2.32062
+1.80739,-2.06770,0.00017,-2.04630,0.00029,-2.06486
+2.21359,-1.63170,0.00022,-1.59293,0.00029,-1.62294
+2.33333,-1.50710,0.00025,-1.46436,0.00015,-1.49723
+2.47487,-1.36503,0.00022,-1.31779,0.00035,-1.35666
+2.64575,-1.20356,0.00060,-1.15149,0.00049,-1.18929
+2.85774,-1.01965,0.00060,-0.96420,0.00049,-1.00407
+3.13049,-0.81294,0.00091,-0.75813,0.00019,-0.79783
+3.50000,-0.58842,0.00071,-0.53574,0.00036,-0.57070
+4.04145,-0.35428,0.00070,-0.31461,0.00116,-0.34338
+4.94975,-0.14929,0.00117,-0.12181,0.00090,-0.13485
+5.71548,-0.06970,0.00170,-0.05756,0.00043,-0.06779
+7.00000,-0.02157,0.00118,-0.01415,0.00168,-0.01334
+9.89949,-0.00230,0.00175,-0.00203,0.00134,-0.00505

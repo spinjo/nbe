@@ -1,0 +1,19 @@
+# 2608.23022 App. E: a four-component extension of noble_gas.yaml from Table 7, Ne-Ar-Kr-Xe (He's
+# mass ratio 33 to Xe is left out); all else as there
+defaults:
+ - noble_gas
+ - _self_
+
+exp_name: noble_gas_mixture
+
+model:
+ species: [Ne, Ar, Kr, Xe]
+ masses: [3.35e-26, 6.63e-26, 1.39e-25, 2.18e-25]      # kg
+ diameters: [2.77e-10, 4.17e-10, 4.76e-10, 5.74e-10]   # m
+ mass_densities: [5.0e-3, 2.0e-3, 2.0e-2, 3.0e-2]      # kg/m^3
+ temperatures: [300.0, 500.0, 600.0, 700.0]            # K, T_a(0)
+ t_max: 1.0e-7                                         # s; past it the dt collapses
+
+# denser than Ne-Ar: Ne heats faster at t = 0, so the self-start step is smaller
+evolution:
+ dlogx_min: 0.002

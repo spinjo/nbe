@@ -11,14 +11,19 @@ base_dir: .
 gpus: -1 # 0 -> cpu, else cuda
 jobid: null
 seed: null
-use_float64: true
 
 save: true
 save_source: true
 save_trajectory: true # per-step march states into states/*.pt
-warm_start_idx: null
+# with save_trajectory, also the MadNIS flows at ~100 steps (up to 0.25 GB)
+save_madnis_trajectory: true
 
 train: true
 evaluate: true
 
 plot: true
+
+particles:
+ _target_: torch.nn.ModuleList
+ modules:
+  - ${particle0}  # multi-species roots list their own

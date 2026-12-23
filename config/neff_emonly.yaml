@@ -1,7 +1,0 @@
-# N_eff EM sector alone.
-defaults:
- - neff
- - emonly
- - _self_
-
-exp_name: neff_emonly

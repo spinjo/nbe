@@ -1,0 +1,41 @@
+# Electrophilic Co-SIMP (2002.04038): chi chi e <-> chibar e at one parameter point;
+# chi (chi + chibar, g = 2) against e+- at the photon T.
+defaults:
+ - particle@particle0: learned
+ - particle@eq_mu: eq_mu
+ - particle@eq_muT: eq_muT
+ - march
+ - default
+ - _self_
+
+exp_type: cosimp
+exp_name: cosimp
+
+model:
+ variant: learned       # learned: learned f | eq_mu: mu at the bath T | eq_muT: own T and mu
+ m_gev: 1.5e-4          # M = 150 keV
+ sigma_v2: 7.786e16     # <sigma v^2>_0 [GeV^-5]: Eq. (1) with r = 1 gives Omega h^2 = 0.12
+ kappa_self: 1.0        # sigma_self over the paper's estimate (Suppl.); 0 = no term
+
+bath:
+ _target_: experiments.cosimp.bath.CosimpBath
+
+particle0:
+ exponential_eta: true  # n/n_eq grows by many e-folds
+
+eq_mu:
+ exponential_eta: true
+
+eq_muT:
+ exponential_eta: true
+
+evolution:
+ logx_min: 2.079442     # z = 8: chemical equilibrium for every variant
+ logx_max: 4.094345     # z = 60: M Y at its frozen value
+ dlogx_min: 0.0025      # the default floor binds on most early steps
+
+picard:
+ max_iters: 100         # small kappa_self needs more iterates than the default
+
+collision:
+ nsamples: 1000         # late single events at the 2 -> 3 threshold set whole steps at fewer

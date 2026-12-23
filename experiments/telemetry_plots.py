@@ -7,10 +7,11 @@ _FIGSIZE = (7.0, 4.0)
 # Picard exit reasons, healthiest first; cfl and err are post-loop gates that overwrite the rest.
 REASONS = (
     "fixed-iters",
-    "tol-conv",
-    "mc-floor",
-    "plateau",
-    "diverged",
+    "lag",
+    "nonfinite",
+    "unstable",
+    "unphysical",
+    "pin-refused",
     "max-iters",
     "cfl",
     "err",
@@ -64,8 +65,8 @@ def _hlines(ax, values):
 
 
 class Pages:
-    """Page factory for one stepping.pdf: page renders, multi and its delegates build the draw(ax)
-    callables it takes, and refs holds the guide-line values."""
+    """The pages of one stepping.pdf: page renders a draw(ax) callable, multi and its delegates
+    build one; refs holds the guide-line values."""
 
     def __init__(self, tel, pdf, plt, refs):
         self.tel = tel
@@ -125,12 +126,9 @@ class Pages:
     def scalar(self, name, **kw):
         return self.multi([(None, self.tel.step.get(name, []))], **kw)
 
-    def species_lines(self, name, prefix=""):
-        tags = [rf"$p_{j}$" for j in range(self.ns)] if self.ns > 1 else [""]
-        return [
-            (f"{prefix} {tag}".strip() or None, self.tel.species_line(name, j))
-            for j, tag in enumerate(tags)
-        ]
+    def species_lines(self, name):
+        tags = [rf"$p_{j}$" for j in range(self.ns)] if self.ns > 1 else [None]
+        return [(tag, self.tel.species_line(name, j)) for j, tag in enumerate(tags)]
 
     def species(self, name, **kw):
         return self.multi(self.species_lines(name), **kw)
@@ -148,7 +146,6 @@ def plot_stepping(tel, pdf, refs):
     _fit_quality_pages(pg)
     _picard_pages(pg)
     _invariant_drift_pages(pg)
-    _pin_tracking_pages(pg)
     _stepper_health_pages(pg)
     _flag_timeline(pg)
 
@@ -192,8 +189,8 @@ def _time_pages(pg):
     )
     pg.page(
         "Time discretization",
-        "embedded local error in the atol/rtol/noise scale; guide = pi tol (accept if err <= tol)",
-        pg.scalar("err", ylabel="err (WRMS embedded error)", scale="log", hlines=(refs["pi_tol"],)),
+        "error estimate in the atol/rtol/noise scale; guide = pi tol (accept if err <= tol)",
+        pg.scalar("err", ylabel="err (WRMS error estimate)", scale="log", hlines=(refs["pi_tol"],)),
     )
 
 
@@ -211,7 +208,7 @@ def _fit_quality_pages(pg):
 
 
 def _invariant_drift_pages(pg):
-    for c, phys in (("n", "number"), ("E", "energy")):
+    for c, phys in (("n", "number"), ("e", "energy")):
         pg.page(
             "Invariant drift",
             f"per-step per-species fractional {phys} drift (solid: >0, dashed: <0)",
@@ -220,30 +217,10 @@ def _invariant_drift_pages(pg):
     pg.page(
         "Invariant drift",
         "coupled species: the worst control point's fractional energy drift and the row spread of "
-        "the committed energy transfer, both hidden by drift_E's average over the control points",
+        "the committed energy transfer, both hidden by drift_e's average over the control points",
         pg.multi(
-            ["drift_E_max", "drift_E_spread"], ylabel="drift_E_max / drift_E_spread", scale="log"
+            ["drift_e_max", "drift_e_spread"], ylabel="drift_e_max / drift_e_spread", scale="log"
         ),
-    )
-
-
-def _pin_tracking_pages(pg):
-    for c, phys in (("n", "number"), ("E", "energy")):
-        pg.page(
-            "Pin tracking",
-            f"{phys} motion of the shape solve (its curvature leak) vs what the pin then "
-            "transported; solid: >0, dashed: <0",
-            pg.multi(
-                pg.species_lines(f"solve_mot_{c}", "solve") + pg.species_lines(f"pin_{c}", "pin"),
-                ylabel=f"solve_mot_{c} / pin_{c}",
-                signed=True,
-            ),
-        )
-    pg.page(
-        "Pin tracking",
-        "Fisher-Rao length of the pin move and the solve iterations it took, worst species "
-        "(physics-scale correction vs runaway)",
-        pg.multi(["pin_len", "pin_iters"], ylabel="pin_len / pin_iters"),
     )
 
 
@@ -260,8 +237,10 @@ def _stepper_health_pages(pg):
     )
     pg.page(
         "Stepper health",
-        "wall-clock per slot, and the committed attempt's collision and madnis-training share",
-        pg.multi(["wall_dt", "wall_coll", "wall_train"], ylabel="wall (s)", scale="log"),
+        "wall-clock per slot, and the committed attempt's collision, madnis-training and pin share",
+        pg.multi(
+            ["wall_dt", "wall_coll", "wall_train", "wall_pin"], ylabel="wall (s)", scale="log"
+        ),
     )
     pg.page(
         "Stepper health",
@@ -274,6 +253,7 @@ _PICARD_METRICS = [
     ("fres", "fres (fit residual)", True),
     ("cond", "worst cross-species sigma_max / sigma_min", True),
     ("step_scale", "line-search step scale", False),
+    ("rejects", "failed loss tests per step, worst species", False),
     ("redchi2", "robust reduced chi^2", True),
     ("sval", "Fisher solve loss", True),
     ("madnis_gnorm", "madnis flow gradient norm", True),

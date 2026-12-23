@@ -1,14 +1,16 @@
-"""The shared x-march loop, used by phi4 / phi4_n / best / neff."""
+"""The shared march loop."""
 
 import time
 
-from beans.particle import DegenerateProposalError
 from experiments.logger import LOGGER
+from nbe.particle import DegenerateProposalError
+
+MAX_RETRIES = 4  # per step, shrinks and resamples together
 
 
-def _retry_action(last, *, can_shrink, shrink_used, resample_used, max_retries):
-    """How to retry a failed attempt: "shrink" (pi above the floor), "resample" (same dlogx, fresh
-    draw), or None to stop. Both draw on max_retries, but a stall gets at most one resample."""
+def _retry_action(last, *, can_shrink, shrink_used, resample_used):
+    """The retry of a failed attempt: "shrink" (pi above the floor), "resample" (same dlogx, fresh
+    draw) or None to stop; a stall gets at most one resample."""
     if last["converged"]:
         return None
     if last["reason"] == "err" and not can_shrink:
@@ -17,22 +19,32 @@ def _retry_action(last, *, can_shrink, shrink_used, resample_used, max_retries):
     action = "shrink" if can_shrink else "resample"
     if action == "resample" and last["flag"] == "stall":
         return "resample" if resample_used < 1 else None
-    return action if shrink_used + resample_used < max_retries else None
+    return action if shrink_used + resample_used < MAX_RETRIES else None
 
 
-def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, telemetry):
-    """Yield (logx_new, dlogx, result) per committed or held slot. A held slot does not advance logx
-    and is retried in place; the march stops after ev.max_holds consecutive holds."""
+def run_march(
+    stepper,
+    controller,
+    trajectory,
+    ev,
+    *,
+    logx0,
+    logx_max,
+    telemetry,
+):
+    """Yield (logx_new, dlogx, result) per slot; a held slot is retried in place."""
     retry_pi = ev.step_control == "pi"
-    old_solutions, dlogx_prevs = [None, None], [None, None]
+    n_prev = stepper.scheme.n_prev_solutions
+    old_solutions, dlogx_prevs = [], []  # newest first
     logx, last = logx0, None
     consecutive_holds = 0
-    # relative: an absolute epsilon is below the float64 spacing at best's largest t_max
+    # relative: an absolute epsilon is below the float64 spacing at thermalisation's largest t_max
     end_eps = 1e-9 * max(abs(logx_max), abs(logx0), 1.0)
     while logx < logx_max - end_eps:
         slot_t0 = time.monotonic()
         dlogx = min(controller.next_dlogx(last), logx_max - logx)
         shrink_used = resample_used = 0
+        rejected = []  # the reasons of this slot's rejected attempts
         while True:
             logx_new = min(logx + dlogx, logx_max)
             try:
@@ -53,7 +65,6 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, telemetry
                 can_shrink=retry_pi and dlogx > controller.dlogx_floor * (1 + 1e-9),
                 shrink_used=shrink_used,
                 resample_used=resample_used,
-                max_retries=ev.max_retries,
             )
             if action is None:
                 break
@@ -64,11 +75,7 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, telemetry
                 shrink_used += 1
             else:
                 resample_used += 1
-            LOGGER.info(
-                f"  RETRY {shrink_used + resample_used}/{ev.max_retries} {action} "
-                f"[{last['flag']}/{last['reason']}]"
-                + (f" dt->{dlogx:.3g}" if action == "shrink" else "")
-            )
+            rejected.append(last["reason"])
         dt = logx_new - logx
         # a usable iterate commits even when it missed the err tol
         held = not last["usable"] or last["reason"] == "cfl"
@@ -78,22 +85,23 @@ def run_march(stepper, controller, trajectory, ev, *, logx0, logx_max, telemetry
             consecutive_holds += 1
         else:
             trajectory.snapshot(logx_new)
-            # the next step's inner-MC split follows this committed sigma
+            # the next step's sample split and backward rows follow this step's last draw
             stepper.bath.commit_allocation()
-            old_solutions = [last["solution_carry"], old_solutions[0]]
-            dlogx_prevs = [dt, dlogx_prevs[0]]
+            old_solutions = [last["solution_carry"], *old_solutions][:n_prev]
+            dlogx_prevs = [dt, *dlogx_prevs][:n_prev]
             logx = logx_new
             consecutive_holds = 0
 
         telemetry.rec("dt", dt)
         telemetry.rec("n_retry_shrink", shrink_used)
         telemetry.rec("n_retry_resample", resample_used)
+        telemetry.rec("rejected", ",".join(rejected) or None)
         telemetry.rec("held", held)
         telemetry.rec("wall_dt", time.monotonic() - slot_t0)
         yield logx_new, dt, last
         if consecutive_holds > ev.max_holds:
             LOGGER.warning(
                 f"MARCH INCOMPLETE: {consecutive_holds} consecutive holds at logx={logx:.4f} "
-                f"({last['flag']}/{last['reason']}, dlogx={dt:.3g}); raise evolution.max_holds"
+                f"({last['flag']}/{last['reason']}, dlogx={dt:.3g}), more than evolution.max_holds"
             )
             return

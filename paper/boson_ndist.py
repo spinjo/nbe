@@ -4,13 +4,10 @@ gamma(eps|2, k), k <= M; analytic. Writes boson_ndist.pdf.
 
 import os
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
-import numpy as np  # noqa: E402
-from matplotlib.ticker import MaxNLocator  # noqa: E402
-from style import save, use_house_style  # noqa: E402
+import matplotlib.pyplot as plt
+import numpy as np
+from matplotlib.ticker import MaxNLocator
+from style import save, use_house_style
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 N_DIST = (3, 5, 10, 50)
@@ -42,18 +39,18 @@ def _colors(n):
     return [plt.get_cmap(CMAP)(lo + (hi - lo) * i / max(n - 1, 1)) for i in range(n)]
 
 
-def g_exact(y):
+def h_exact(y):
     return y**2 / np.expm1(y)
 
 
-def g_series(y, n_dist):
+def h_series(y, n_dist):
     """y^2 * sum_{k=1}^{n_dist} e^{-k y}; term k is the gamma(eps|2, k) component."""
     k = np.arange(1, n_dist + 1)[:, None]
     return y**2 * np.exp(-k * y).sum(axis=0)
 
 
 def deviation(y, n_dist):
-    """|g_M / g - 1| = e^{-M y}, in closed form to resolve it below 1e-16."""
+    """|h_M / h - 1| = e^{-M y}, in closed form to resolve it below 1e-16."""
     return np.exp(-n_dist * y)
 
 
@@ -66,14 +63,14 @@ def plot(y, path):
         height_ratios=[3, 1],
         gridspec_kw={"hspace": 0.0},
     )
-    ax.plot(y, g_exact(y), label=r"boson, $m/T = 0$", **TRUTH_STYLE)
+    ax.plot(y, h_exact(y), label=r"Boson, $m/T = 0$", **TRUTH_STYLE)
     for m, color in zip(N_DIST, _colors(len(N_DIST)), strict=True):
-        ax.plot(y, g_series(y, m), color=color, lw=LW, label=rf"$M = {m}$", zorder=3)
+        ax.plot(y, h_series(y, m), color=color, lw=LW, label=rf"$k = {m}$", zorder=3)
         ax_dev.plot(y, deviation(y, m), color=color, lw=LW)
 
     ax.set_xlim(*XLIM)
     ax.set_ylim(*TOP_YLIM)
-    ax.set_ylabel(r"$g(y) = y^2 f(y)$")
+    ax.set_ylabel(r"$h(y) = y^2 f(y)$")
     ax.yaxis.set_major_locator(MaxNLocator(nbins=4, prune="lower"))
     ax.legend(
         loc="upper right",
@@ -88,7 +85,7 @@ def plot(y, path):
     ax_dev.set_yscale("log")
     ax_dev.set_ylim(*DEV_YLIM)
     ax_dev.set_xlabel(XLABEL)
-    ax_dev.set_ylabel(r"$|g_M / g - 1|$")
+    ax_dev.set_ylabel(r"$|h / h_\mathrm{target} - 1|$")
     ax_dev.set_yticks(
         DEV_YREF,
         labels=[rf"$10^{{{round(np.log10(v))}}}$" if v in DEV_YLABELED else "" for v in DEV_YREF],

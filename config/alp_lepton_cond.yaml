@@ -1,0 +1,28 @@
+# alp_lepton conditioned on f_a: one march gives the Fig. 6 left curve of one lepton (e, mu or tau).
+defaults:
+ - alp_lepton
+ - override /training: natgrad_gram
+ - _self_
+
+exp_name: alp_lepton_cond
+
+model:
+ alp_coupling:
+  fa_gev: 3.1623e5         # centre 10^5.5
+  log_width: 2.75          # eval rows 1e3 .. 1e8, the full Fig. 6 range
+
+particle0:
+ pin_number: false         # pins off: a conditional march's pin is one batch-mean move, set
+ pin_energy: false         # by the stiff strong-coupling rows, that lifts the freeze-in rows
+ net:                      # conditional head
+  hidden_channels: 32
+  hidden_layers: 2
+
+picard:                    # fixed count: the lag exit cannot see a displacement common to the rows
+ fixed_iters: 30
+
+pretrain:                  # the x0 fit is good to 0.04-0.3 %; it enters dN through the seed's share
+ gate_tol: 5e-3            # dN(x0)/dN(end) <= 0.63: <= 0.12 %, below the seed noise of 0.5-1.4 %
+
+evaluation:
+ num_coupling: 21          # 1e3 .. 1e8 by 0.25 decade

@@ -1,0 +1,16 @@
+# BEST Fig. 2 (massive): |C[f](p)| at t=0, no march.
+defaults:
+ - thermalisation_2to2
+ - _self_
+
+exp_name: thermalisation_2to2_collision
+
+evolution:
+ t_max: 0.0
+
+collision:
+ madnis:
+  enabled: false
+
+evaluation:
+ nsamples_collision: [1000000]

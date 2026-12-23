@@ -1,21 +1,31 @@
 [build-system]
-requires = ["setuptools>=68", "wheel>=0.42"]
+requires = ["setuptools>=77", "wheel>=0.42"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "beans"
+name = "nbe"
 version = "1.0.0"
+description = "Neural Boltzmann Equations for the early Universe"
 requires-python = ">=3.11"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Jonas Spinner", email = "jonas.spinner@durham.ac.uk" },
+]
+
+[project.urls]
+repository = "https://github.com/spinjo/nbe"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["experiments*", "beans*"]
+include = ["experiments*", "nbe*"]
 exclude = ["tests*"]
 
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-extend-exclude = ["runs/", "notebooks/"]
+extend-exclude = ["runs/"]
 
 [tool.ruff.lint]
 select = ["E","F","I","B","UP"]
