@@ -35,7 +35,7 @@ class LambdaOfR:
     tensor rows need no host sync."""
 
     def __init__(self, device, dtype):
-        r, v = np.loadtxt(LAMBDA_TABLE, delimiter=",", skiprows=1, unpack=True)
+        r, v = np.loadtxt(LAMBDA_TABLE, delimiter=",", skiprows=2, unpack=True)
         self.bounds = (float(r[0]), float(r[-1]))
         fine = np.arange(r[0], r[-1] + 0.5 * LAMBDA_DR, LAMBDA_DR)
         log_v = CubicSpline(r, np.log(v))(fine)

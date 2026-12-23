@@ -1,4 +1,4 @@
-"""Load config and launch the experiment: python run.py --config-name=phi4_1 exp_type=phi4_1 ..."""
+"""Load a config and launch its experiment: python run.py -cn <config> [key=value ...]"""
 
 import os
 
@@ -10,7 +10,6 @@ import hydra
 from experiments.bimodal.experiment import BimodalExperiment
 from experiments.coscattering.experiment import CoscatteringExperiment
 from experiments.cosimp.experiment import CosimpExperiment
-from experiments.detbal.experiment import DetailedBalanceExperiment
 from experiments.neff.experiment import NeffATAOExperiment, NeffNoMixingExperiment
 from experiments.neff.experiment_reheating import (
     NeffReheatingATAOExperiment,
@@ -22,11 +21,12 @@ from experiments.noble_gas.experiment import NobleGasExperiment
 from experiments.phi4.experiment import Phi4SingleExperiment
 from experiments.semiproduction.experiment import SemiproductionExperiment
 from experiments.subthreshold.experiment import SubthresholdExperiment
+from experiments.template.experiment import TemplateExperiment
 from experiments.thermalisation.experiment import ThermalisationExperiment
 from experiments.vanilla_leptogenesis.experiment import VanillaLeptogenesisExperiment
 
 EXPERIMENTS = {
-    "detbal": DetailedBalanceExperiment,
+    "template": TemplateExperiment,
     "phi4_1": Phi4SingleExperiment,
     "neff": NeffNoMixingExperiment,
     "neff_atao": NeffATAOExperiment,
@@ -47,7 +47,7 @@ EXPERIMENTS = {
 }
 
 
-@hydra.main(config_path="config", config_name="detbal", version_base=None)
+@hydra.main(config_path="config", config_name="template", version_base=None)
 def main(cfg):
     if cfg.exp_type not in EXPERIMENTS:
         raise ValueError(f"exp_type {cfg.exp_type} not implemented")

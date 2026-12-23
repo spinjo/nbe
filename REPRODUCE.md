@@ -1,29 +1,18 @@
 ## Reproducing our results
 
-Section, figure, table and equation numbers refer to the paper,
-[arXiv:2608.23022](https://arxiv.org/abs/2608.23022). Sections 2 to 4 below follow the results in
-Section 5 of the paper, with the related appendix results folded in.
+This file lists the commands behind the results of our papers. Figure, table and equation numbers refer to
 
-Run all commands from the repository root. Each `paper/<name>.py` draws `paper/<name>.pdf`, from the
-data in `paper/<name>/` where it needs any. Each `paper/*_runs.sh` runs the trainings, copies their
-outputs to `paper/`, deletes the run directories and draws the figure. The equilibrium fits and the
-collision operator at t = 0 run in minutes on a laptop GPU. The time evolutions take hours and are
-meant for a cluster. The commands pin `collision.reverse_sampling=false` (the config default is
-true): the paper's runs draw their outer rows from the outer law and their inner events forward,
-and the neutrino-decoupling configs have it off already. Wall times of the long runs on one A30 GPU:
+- **NBE**: Neural Boltzmann Equations, [arXiv:2608.23022](https://arxiv.org/abs/2608.23022)
+- **NBE2**: A universal Boltzmann solver for the early Universe, arXiv:TODO
 
-| paper | config | runs |
-|---|---|---|
-| Figure 2 right | `best_2to3_rho` | 1 job, 2.4 h |
-| Figure 7 | `best_2to2`, `best_2to3` | 8 jobs, ~0.9 h (2to2) and ~0.4 h (2to3) each |
-| Table 1, Eq. (17) | `neff_precision` | 9 jobs, ~4 h (Fermi-Dirac row) to ~4.5 h |
-| Figure 3 left, middle | `neff_precision` | `L3` of Table 1 + 1 job, ~4 h |
-| Figure 3 right | `neff_thermalscalar_cond` | 1 job, 5.2 h |
-| Table 3, Eq. (66) | `neff_precision` | 74 jobs, 4.5 h or longer each; 18 of them need a 40 GB GPU |
-| Table 4, Eq. (68) | `neff_precision`, `neff_bennett2020` | 10 jobs, ~4.5 h each |
-| Table 6, Eq. (69) | `neff_fast` | 74 jobs, ~0.7 h each (up to 1.3 h) |
+Run all commands from the repository root, in bash. Runtimes are for one NVIDIA A30 GPU unless stated otherwise. Curves taken from the literature or from other codes are not covered, and neither are analytic curves (NBE Figure 5; NBE2 Figure 2 top left and Figure 8).
 
 ### 1) Setup environment
+
+```bash
+git clone https://github.com/spinjo/nbe
+cd nbe
+```
 
 ```bash
 python -m venv venv
@@ -32,204 +21,351 @@ pip install -e .
 pip install -r requirements.txt
 ```
 
-`requirements.txt` builds MadSpace (Heimel et al. 2026) from the `improve-streams` branch of our
-fork, with its CUDA backend and our changes to the CUDA handling; the PyPI `madspace` does not work
-with this code. The build needs a C++20 compiler and the CUDA toolkit. To build only for the local
-GPU, append `--config-settings=cmake.define.CMAKE_CUDA_ARCHITECTURES=native` to its line in
-`requirements.txt`.
+`requirements.txt` installs MadSpace, part of MadGraph7, from PyPI. Its Linux wheel includes the CUDA backend and needs the CUDA 12 version of cuBLAS, which `requirements.txt` adds because the default PyTorch wheels ship CUDA 13. The MadSpace wheels cover Linux (x86_64) and macOS (arm64) with Python 3.11 to 3.14.
 
-The BEST baseline of Figure 2 left needs the BEST code (Yoon 2026) next to this repository, or at
-`$BEST_DIR`
+Quickly test your environment with a few steps of the template experiment
 ```bash
-git clone https://github.com/best-hep/best ../best
-pip install -r ../best/requirements.txt
+python run.py -cn template evolution.logx_max=2.33
 ```
 
-Quick check
+To contribute code, set up the pre-commit hooks with `pre-commit install`; `pre-commit` comes with `requirements.txt`. The hooks run `ruff check` and `ruff format` on every commit. To run ruff by hand, install it with `pip install ruff`.
+
+Comments:
+
+- Each run writes to `runs/<config>/<run_name>/`: the log `out_0.log`, the full config `config.yaml`, plots and `.npz` files in `plots_0/`, and the distribution functions at every time step in `states/`. Many experiments also write their main result to an `.npz` file directly in the run directory, e.g. `yields.npz`.
+- `run_name` is random by default. The commands below only set it if a later command reads the run. A run does not start if its directory already exists.
+- The files in `config/` contain the settings used in the papers, with one config per calculation. The commands below only override what differs between the runs of a figure or table. `config/march.yaml` holds the shared defaults for the time evolution.
+- Some commands appear for several results, e.g. `python run.py -cn neff_precision`. These have to be run only once.
+- Runs are not seeded by default. We use a single run with `seed=0`, or `seed=0`, `seed=1`, ... where several seeds are mentioned.
+- `_cond` configs train one network conditioned on model parameters, i.e. they cover a parameter scan with a single run.
+- The dark matter and leptogenesis configs select the distribution function with `model.variant`: `learned` is NBE_f (default), `eq_mu` is NBE_mu, and `eq_muT` is NBE_mu,T. Some NBE_mu runs use different time stepping settings than NBE_f.
+- Runs use the GPU if there is one; use `gpus=0` to run on the CPU.
+
+### 2) Equilibrium distributions
+
+These fits take seconds to minutes on a laptop GPU.
+
+NBE Figure 2 left / NBE2 Figure 2 right: Learned distribution functions
 ```bash
-python run.py -cn detbal training.iterations=100
+python run.py -cn equilibrium
+python run.py -cn equilibrium model.mass=1
+python run.py -cn equilibrium model.statistics=fermi
+python run.py -cn equilibrium model.statistics=fermi model.mass=1
+
+# mixture components (NBE2 Figure 2 top right)
+python run.py -cn equilibrium particle0.generator_kwargs.n_dist=10
 ```
 
-### 2) Equilibrium distributions (Section 5.1)
-
-Figure 1 and Figure 6 left (Appendix D.2): equilibrium fits, natural gradient vs Adam over ten
-seeds, and a long Adam training over ten seeds
+NBE Figure 6 / NBE2 Figure 2 bottom left: Number of mixture components
 ```bash
-bash paper/equilibrium_runs.sh
+python run.py -cn equilibrium training.iterations=300 particle0.generator_kwargs.n_dist=3
+python run.py -cn equilibrium training.iterations=300 particle0.generator_kwargs.n_dist=5
+python run.py -cn equilibrium training.iterations=300 particle0.generator_kwargs.n_dist=10
+python run.py -cn equilibrium training.iterations=300 particle0.generator_kwargs.n_dist=50
+# Repeat for the different masses and statistics like above
 ```
 
-Figure 4 (Appendix D.1): truncated gamma mixture series for massless bosons, analytic
+NBE Figure 2 right and Figure 7 / NBE2 Figure 5: Natural gradient vs Adam
 ```bash
-python paper/boson_ndist.py
+python run.py -cn equilibrium training.iterations=110
+python run.py -cn equilibrium training.iterations=110 training=gd training.lr=0.03 training.betas=[0.9,0.99]
+python run.py -cn equilibrium training.iterations=10000 training=gd training.lr=0.03 training.betas=[0.9,0.99]
+# Repeat with model.statistics=fermi
+# Repeat for ten seeds
 ```
 
-Figure 5 (Appendix D.1): fits with different numbers of mixture components M
+### 3) Scalar thermalisation
+
+NBE Figure 3 left: Collision operator for 2->2, about one minute per run
 ```bash
-bash paper/equilibrium_ndist_runs.sh
+python run.py -cn thermalisation_2to2_collision
+python run.py -cn thermalisation_2to2_collision collision.madnis.enabled=true
+```
+
+NBE Figure 8: Collision operator for n->m
+```bash
+python run.py -cn thermalisation_side_collision bath.n_in=3 bath.n_out=2
+python run.py -cn thermalisation_side_collision bath.n_in=3 bath.n_out=2 collision.madnis.enabled=true
+# Repeat for 2->3, 4->2, 3->3, 2->4 and 5->5 by changing bath.n_in and bath.n_out
+# 5->5 also needs collision.nsamples=2000 to save memory
+```
+
+NBE2 Figure 4: Collision operator with neural importance sampling and the backward channel, on a larger momentum range
+```bash
+python run.py -cn thermalisation_2to2_collision evaluation.collision_p_max=100
+python run.py -cn thermalisation_2to2_collision evaluation.collision_p_max=100 collision.madnis.enabled=true
+python run.py -cn thermalisation_2to2_collision evaluation.collision_p_max=100 collision.backward_test_momenta=true collision.backward_channel=true
+python run.py -cn thermalisation_2to2_collision evaluation.collision_p_max=100 collision.backward_test_momenta=true collision.backward_channel=true collision.madnis.enabled=true collision.madnis.backward=true
+# Repeat for 3->2, 2->3, 4->2, 3->3 and 2->4 with -cn thermalisation_side_collision bath.n_in=... bath.n_out=...
+```
+
+NBE Figure 3 right / NBE2 Figure 6: Coupling-conditional evolution, 1.4h
+```bash
+python run.py -cn thermalisation_2to3_cond
+```
+
+NBE Figure 10: Number and energy conservation in the natural gradient update, 0.4h to 0.9h per run
+```bash
+python run.py -cn thermalisation_2to2
+python run.py -cn thermalisation_2to2 particle0.pin_energy=false
+python run.py -cn thermalisation_2to2 particle0.pin_number=false
+python run.py -cn thermalisation_2to2 particle0.pin_number=false particle0.pin_energy=false
+# Repeat with -cn thermalisation_2to3
 ```
 
 Comments:
 
-- `paper/equilibrium.pdf` holds Figure 1 left, Figure 1 right and Figure 6 left on three pages.
+- The collision operator runs save their curves as `.npz` files if `evaluation.collision_npz_dir` is set to a folder.
+- If a collision operator run exceeds the GPU memory, reduce `collision.nsamples`. It only sets the chunk size of these runs, not the total number of samples.
 
-### 3) Thermalisation (Section 5.2)
+### 4) Bimodal freeze-in
 
-Figure 2 left: collision operator at t = 0 from BEST, NBE and NBE+MadNIS, and the semi-analytic rate
+NBE2 Figure 7: Two runs per curve, one until the heavy scalar has decayed and one that continues with the light scalar alone; 46min in total per curve, 16GB of GPU memory
 ```bash
-bash paper/collision_runs.sh
+# quantum statistics
+python run.py -cn bimodal run_name=quantum
+python run.py -cn bimodal run_name=quantum_late model.phi2=none model.start_from=runs/bimodal/quantum evolution.logx_max=9.546813 evaluation.snapshot_x=[14000]
+
+# Boltzmann statistics
+python run.py -cn bimodal run_name=boltzmann model.mb_partners=true
+python run.py -cn bimodal run_name=boltzmann_late model.mb_partners=true model.phi2=none model.start_from=runs/bimodal/boltzmann evolution.logx_max=9.546813 evaluation.snapshot_x=[14000]
+
+# lower panels: contributions to the test momentum density
+python -m experiments.bimodal.diagnostics runs/bimodal/test_momenta.npz runs/bimodal/quantum:13,220 runs/bimodal/quantum_late:14000
 ```
 
-Figure 2 right: one coupling-conditional training
+### 5) Neutrino decoupling
+
+Each run prints its result as `Final: N_eff=...` in `out_0.log`.
+
+NBE Eq. (17) and Eq. (69) / NBE2 Eq. (3.10): N_eff in the Standard Model for the three solver settings
 ```bash
-python run.py -cn best_2to3_rho seed=0 exp_name=best_evolution run_name=coupling collision.reverse_sampling=false
-mkdir -p paper/best_evolution
-cp runs/best_evolution/coupling/plots_0/coupling.npz paper/best_evolution/best_evolution.npz
-python paper/best_evolution.py
+python run.py -cn neff_precision  # 91min
+python run.py -cn neff_default  # 18min
+python run.py -cn neff_fast  # 4min, or 8min on a laptop CPU with gpus=0
 ```
 
-Figure 6 right (Appendix D.3): gain from neural importance sampling with MadNIS
+NBE Figure 4 left and middle / NBE2 Figure 9: Learned distribution functions, and equilibrium distributions for the neutrinos (NBE_mu,T)
 ```bash
-python paper/best_madnis_run.py -cn best_2to3 seed=0 exp_name=best_madnis run_name=march evaluate=false \
-    collision.reverse_sampling=false
-python paper/best_madnis_eval.py runs/best_madnis/march
-python paper/best_madnis.py
+python run.py -cn neff_precision
+python run.py -cn neff_precision particle@particle{0,1,2}=eq_muT particle{0,1,2}.num_quad=32
 ```
 
-Figure 7 (Appendix D.4): conserved moments ψ = (1, E), (1), (E) and (), i.e. both, one or neither of
-the number and energy pins, for `best_2to2` (left) and `best_2to3` (right)
+NBE Figure 4 right: Dark photon and scalar dark matter, conditioned on the scalar mass and the mass ratio, 2h
 ```bash
-OFF=collision.reverse_sampling=false
-RUN="python run.py seed=0 exp_name=best_pins evaluate=false $OFF"
-for p in 2to2 2to3; do
-  $RUN -cn best_$p run_name=${p}_pin_NE particle0.pin_number=true particle0.pin_energy=true
-  $RUN -cn best_$p run_name=${p}_pin_N particle0.pin_number=true particle0.pin_energy=false
-  $RUN -cn best_$p run_name=${p}_pin_E particle0.pin_number=false particle0.pin_energy=true
-  $RUN -cn best_$p run_name=${p}_pin_off particle0.pin_number=false particle0.pin_energy=false
-done
-python paper/best_pins.py --install
+python run.py -cn neff_thermalscalar_cond
 ```
 
-Comments:
-
-- `best_madnis_run.py` is the `best_2to3` training, saving the MadNIS flow at every step;
-  `best_madnis_eval.py` then compares plain and flow sampling along that training and needs a GPU.
-- `best_pins.py --install` collects the run outputs into `paper/best_pins/`; without it the script
-  redraws `paper/best_pins.pdf` from the stored data.
-
-### 4) Neutrino decoupling (Section 5.3)
-
-Each N_eff run prints its result as `Final: N_eff=...` in `runs/<exp_name>/<run_name>/out_0.log`.
-
-Table 1 and Eq. (17): each row adds one effect to the one above, `L3` gives the central value of
-Eq. (17); the first row, instantaneous decoupling, needs no run
+NBE Table 1: Individual contributions to N_eff, on top of N_eff=3 for instantaneous decoupling
 ```bash
-# + nu-e interactions (Fermi-Dirac neutrinos), mean over six seeds
-for s in 0 1 2 3 4 5; do
-  python run.py -cn neff_precision seed=$s exp_name=neff_table run_name=L1_fd_s$s evaluate=false \
-      model.mixing.sin2_th12=0 model.mixing.sin2_th13=0 model.mixing.sin2_th23=0 \
-      model.background.qed_order=0 model.background.thermal_mass=false \
-      particle@particle0=equilibrium_fd particle@particle1=equilibrium_fd \
-      particle@particle2=equilibrium_fd
-done
+# + neutrino-electron interactions, averaged over six seeds
+python run.py -cn neff_precision model.mixing.sin2_th{12,13,23}=0 model.background.qed_order=0 model.background.thermal_mass=false particle@particle{0,1,2}=eq_muT particle{0,1,2}.num_quad=32
 # + spectral distortions
-python run.py -cn neff_precision seed=0 exp_name=neff_table run_name=L1s evaluate=false \
-    model.mixing.sin2_th12=0 model.mixing.sin2_th13=0 model.mixing.sin2_th23=0 \
-    model.background.qed_order=0 model.background.thermal_mass=false
+python run.py -cn neff_precision model.mixing.sin2_th{12,13,23}=0 model.background.qed_order=0 model.background.thermal_mass=false
 # + finite-temperature QED
-python run.py -cn neff_precision seed=0 exp_name=neff_table run_name=L2 evaluate=false \
-    model.mixing.sin2_th12=0 model.mixing.sin2_th13=0 model.mixing.sin2_th23=0
-# + flavour oscillations = Eq. (17)
-python run.py -cn neff_precision seed=0 exp_name=neff_table run_name=L3 evaluate=false \
-    evaluation.march_npz_dir=runs/neff_table/npz evaluation.march_npz_name=L3
-
-grep -H "Final: N_eff" runs/neff_table/*/out_0.log
+python run.py -cn neff_precision model.mixing.sin2_th{12,13,23}=0
+# + flavour oscillations
+python run.py -cn neff_precision
 ```
 
-Figure 3 left and middle: the `L3` run above and its twin with Fermi-Dirac neutrinos
+NBE Tables 3, 5, 6 / NBE2 Tables 2 and 3: Solver uncertainty
 ```bash
-python run.py -cn neff_precision seed=0 exp_name=neff_table run_name=L3_fd evaluate=false \
-    particle@particle0=equilibrium_fd particle@particle1=equilibrium_fd \
-    particle@particle2=equilibrium_fd
-python paper/neff_evolution_drop.py runs/neff_table L3
-python paper/neff_spectra_drop.py runs/neff_table --spectral L3 --ansatz L3_fd
-python paper/neff_evolution.py
+# precision
+python run.py -cn neff_precision
+python run.py -cn neff_precision training.batchsize=8000
+python run.py -cn neff_precision collision.nsamples=800
+python run.py -cn neff_precision particle{0,1,2}.generator_kwargs.num_quad=64 electron_particle.num_quad=128 electron_particle.n_dist=2000 model.background.qed_num_quad_2d=64
+python run.py -cn neff_precision evolution.logx_min=-5.298
+python run.py -cn neff_precision evolution.dlogx_max=0.0125 evolution.dlogx_min=0.01
+python run.py -cn neff_precision evolution.dlogx_min=0.01
+python run.py -cn neff_precision evolution.error_norm.rtol=5e-7
+python run.py -cn neff_precision evolution.error_norm.atol=5e-9
+python run.py -cn neff_precision picard.min_iters=10
+
+# default
+python run.py -cn neff_default
+python run.py -cn neff_default training.batchsize=2000
+python run.py -cn neff_default collision.nsamples=800
+python run.py -cn neff_default particle{0,1,2}.generator_kwargs.num_quad=64 electron_particle.num_quad=128 electron_particle.n_dist=2000 model.background.qed_num_quad_2d=64
+python run.py -cn neff_default evolution.logx_min=-3.693
+python run.py -cn neff_default evolution.dlogx_max=0.05 evolution.dlogx_min=0.05
+python run.py -cn neff_default evolution.dlogx_min=0.03
+python run.py -cn neff_default evolution.error_norm.rtol=5e-6
+python run.py -cn neff_default evolution.error_norm.atol=5e-9
+python run.py -cn neff_default picard.min_iters=10
+
+# fast
+python run.py -cn neff_fast
+python run.py -cn neff_fast training.batchsize=400
+python run.py -cn neff_fast collision.nsamples=2000
+python run.py -cn neff_fast particle{0,1,2}.generator_kwargs.num_quad=32 electron_particle.num_quad=64 electron_particle.n_dist=2000 model.background.qed_num_quad_2d=32
+python run.py -cn neff_fast evolution.logx_min=-3.193
+python run.py -cn neff_fast evolution.dlogx_max=0.05 evolution.dlogx_min=0.05
+python run.py -cn neff_fast evolution.error_norm.rtol=5e-4
+python run.py -cn neff_fast picard.min_iters=10
+
+# Repeat for ten seeds (first line of each block) or six seeds (all other lines)
 ```
 
-Figure 3 right (Appendix C.3): one training conditioned on the new physics parameters (m_φ, r)
+NBE Table 4 / NBE2 Eq. (3.11) and Table 4: Experimental uncertainty
 ```bash
-python run.py -cn neff_thermalscalar_cond seed=0 exp_name=neff_thermalscalar run_name=plane \
-    evaluate=false evaluation.march_npz_dir=runs/neff_thermalscalar/npz \
-    evaluation.march_npz_name=plane
-python paper/neff_thermalscalar_drop.py runs/neff_thermalscalar plane
-python paper/neff_thermalscalar.py
+python run.py -cn neff_precision
+python run.py -cn neff_precision model.mixing.sin2_th12=0.2893
+python run.py -cn neff_precision model.mixing.sin2_th12=0.3295
+python run.py -cn neff_precision model.mixing.sin2_th13=0.02070
+python run.py -cn neff_precision model.mixing.sin2_th13=0.02420
+python run.py -cn neff_precision model.mixing.dm2_21=7.236e-17
+python run.py -cn neff_precision model.mixing.dm2_21=7.823e-17
+python run.py -cn neff_precision model.mixing.inverted_ordering=true model.mixing.sin2_th13=0.02261 model.mixing.sin2_th23=0.555
 ```
 
-Table 3 and Eq. (66) (Appendix C.3): solver uncertainty, the defaults on 20 seeds, then the settings
-of Table 5 refined in nine groups of 6 seeds
+NBE Eq. (68) / NBE2 Eq. (3.12): Inputs of Bennett et al. (2021)
 ```bash
-for s in $(seq 0 19); do python run.py -cn neff_precision seed=$s exp_name=neff_solver run_name=def_s$s evaluate=false; done
-for s in $(seq 20 25); do python run.py -cn neff_precision seed=$s exp_name=neff_solver run_name=bs_s$s evaluate=false training.batchsize=8000; done
-for s in $(seq 26 31); do python run.py -cn neff_precision seed=$s exp_name=neff_solver run_name=ns_s$s evaluate=false collision.nsamples=8000; done
-for s in $(seq 32 37); do python run.py -cn neff_precision seed=$s exp_name=neff_solver run_name=q_s$s evaluate=false \
-    particle0.generator_kwargs.num_quad=64 particle1.generator_kwargs.num_quad=64 particle2.generator_kwargs.num_quad=64 \
-    electron_particle.num_quad=128 electron_particle.n_dist=2000 model.background.qed_num_quad_2d=64; done
-for s in $(seq 38 43); do python run.py -cn neff_precision seed=$s exp_name=neff_solver run_name=x0_s$s evaluate=false evolution.logx_min=-6.908; done
-for s in $(seq 44 49); do python run.py -cn neff_precision seed=$s exp_name=neff_solver run_name=ce_s$s evaluate=false evolution.dlogx_max=0.00625; done
-for s in $(seq 50 55); do python run.py -cn neff_precision seed=$s exp_name=neff_solver run_name=fl_s$s evaluate=false evolution.dlogx_min=6.25e-4; done
-for s in $(seq 56 61); do python run.py -cn neff_precision seed=$s exp_name=neff_solver run_name=rt_s$s evaluate=false evolution.error_norm.rtol=4e-7; done
-for s in $(seq 62 67); do python run.py -cn neff_precision seed=$s exp_name=neff_solver run_name=at_s$s evaluate=false evolution.error_norm.atol=2.5e-9; done
-for s in $(seq 68 73); do python run.py -cn neff_precision seed=$s exp_name=neff_solver run_name=pic_s$s evaluate=false picard.eta_plateau=0.0125 picard.max_iters=60; done
-
-grep -H "Final: N_eff" runs/neff_solver/*/out_0.log
-```
-
-Table 4 (Appendix C.3): experimental uncertainty, each NuFIT-6.1 input at both ends of its 3σ band,
-and the inverted ordering
-```bash
-python run.py -cn neff_precision seed=0 exp_name=neff_inputs run_name=th12_lo evaluate=false model.mixing.sin2_th12=0.2893
-python run.py -cn neff_precision seed=0 exp_name=neff_inputs run_name=th12_hi evaluate=false model.mixing.sin2_th12=0.3295
-python run.py -cn neff_precision seed=0 exp_name=neff_inputs run_name=th13_lo evaluate=false model.mixing.sin2_th13=0.02070
-python run.py -cn neff_precision seed=0 exp_name=neff_inputs run_name=th13_hi evaluate=false model.mixing.sin2_th13=0.02420
-python run.py -cn neff_precision seed=0 exp_name=neff_inputs run_name=dm21_lo evaluate=false model.mixing.dm2_21=7.236e-17
-python run.py -cn neff_precision seed=0 exp_name=neff_inputs run_name=dm21_hi evaluate=false model.mixing.dm2_21=7.823e-17
-python run.py -cn neff_precision seed=0 exp_name=neff_inputs run_name=IO evaluate=false \
-    model.mixing.inverted_ordering=true model.mixing.sin2_th13=0.02261 model.mixing.sin2_th23=0.555
-```
-
-Eq. (68) (Appendix C.3): the inputs of Bennett et al. (2021), with sin2_th12 at both ends of its 3σ
-band
-```bash
-python run.py -cn neff_bennett2020 seed=0 exp_name=neff_inputs run_name=B21 evaluate=false
-python run.py -cn neff_bennett2020 seed=0 exp_name=neff_inputs run_name=B21_th12_lo evaluate=false model.mixing.sin2_th12=0.270
-python run.py -cn neff_bennett2020 seed=0 exp_name=neff_inputs run_name=B21_th12_hi evaluate=false model.mixing.sin2_th12=0.366
-
-grep -H "Final: N_eff" runs/neff_inputs/*/out_0.log
-```
-
-Table 6 and Eq. (69) (Appendix D.5): the study of Table 3 for the fast solver, with
-`-cn neff_fast exp_name=neff_solver_fast` in every command of Table 3, except for three settings
-```bash
-for s in $(seq 20 25); do python run.py -cn neff_fast seed=$s exp_name=neff_solver_fast run_name=bs_s$s evaluate=false training.batchsize=1000; done
-for s in $(seq 50 55); do python run.py -cn neff_fast seed=$s exp_name=neff_solver_fast run_name=fl_s$s evaluate=false evolution.dlogx_min=1.25e-3; done
-for s in $(seq 56 61); do python run.py -cn neff_fast seed=$s exp_name=neff_solver_fast run_name=rt_s$s evaluate=false evolution.error_norm.rtol=1.5625e-6; done
+python run.py -cn neff_bennett2020
+python run.py -cn neff_bennett2020 model.mixing.sin2_th12=0.270
+python run.py -cn neff_bennett2020 model.mixing.sin2_th12=0.366
 ```
 
 Comments:
 
-- m_e, G_F and m_Pl of Table 2 are set under `model` in `config/neff.yaml`, the other inputs of
-  Table 2 in `experiments/neff/`. The NuFIT-6.1 inputs of Eq. (65) sit under `model.mixing` in
-  `config/neff_atao.yaml`, which `neff_precision` and `neff_fast` inherit; `neff_bennett2020`
-  replaces them with the inputs of Bennett et al. (2021) and truncates the QED equation of state at
-  O(e^3).
-- `neff_thermalscalar_drop.py` evaluates the trained network of the `plane` run on the finer grid
-  drawn in Figure 3 right.
-- Table 3: the `def` runs give Eq. (66) and the seed statistics row. `bs`, `ns`, `q`, `x0` and `pic`
-  each give one row, and `ce`, `fl`, `rt` and `at` together give the step size controller row. `q`
-  refines the four quadrature and truncation settings of Table 5 at once, `pic` both fixed-point
-  settings. `bs`, `ns` and `rt` need a 40 GB GPU.
-- Each row of Table 3 follows Eq. (67) after subtracting the mean shift c of the nine settings from
-  every setting; the step size controller row also includes |c|, and all rows add in quadrature.
-- Table 4: each row is the mean of its two shifts against `L3`, the ordering row the single `IO`
-  shift. The totals of Tables 3 and 4 are the uncertainties of Eq. (17).
-- Table 6 is built like Table 3, and Eq. (69) is the mean of the `def` runs of each study with the
-  total of Table 6.
+- Set `evaluation.march_npz_dir` to a folder to save the evolution of the temperatures, energy densities and N_eff as an `.npz` file.
+- `save_madnis_trajectory=false` skips saving the normalising flows, which saves up to 0.25GB per run.
+- In the solver tables, `dlogx_max`, `dlogx_min`, `rtol` and `atol` are combined into 'step size controller'. `neff_fast` uses a constant step size, so a single run varies the minimum and maximum step size together, and the absolute tolerance has no effect.
+- The oscillation parameters are defined in `config/atao.yaml`, the other experimental inputs in `config/neff.yaml` and `experiments/neff/`.
+
+### 6) Axion-like particles
+
+NBE2 Figure 10: Conditioned on the coupling, 8min per run on average
+```bash
+# left: coupling to leptons
+python run.py -cn alp_lepton_cond model.alp_coupling.channel=e
+python run.py -cn alp_lepton_cond model.alp_coupling.channel=mu
+python run.py -cn alp_lepton_cond model.alp_coupling.channel=tau
+
+# right: Primakoff production for different initial temperatures
+python run.py -cn alp_photon_cond model.alp_coupling.t_in_gev=0.1
+python run.py -cn alp_photon_cond model.alp_coupling.t_in_gev=1
+python run.py -cn alp_photon_cond model.alp_coupling.t_in_gev=10
+python run.py -cn alp_photon_cond model.alp_coupling.t_in_gev=100
+python run.py -cn alp_photon_cond model.alp_coupling.t_in_gev=1000
+```
+
+### 7) Low-scale reheating
+
+NBE2 Figure 11: Conditioned on the reheating temperature, 2.3h per run on average
+```bash
+# left: without oscillations
+python run.py -cn neff_reheating_cond
+python run.py -cn neff_reheating_cond model.processes=electron  # no neutrino self-interactions
+
+# right: with oscillations
+python run.py -cn neff_reheating_atao_cond
+```
+
+### 8) Vanilla leptogenesis
+
+NBE2 Figures 12 and 13: Vanishing and thermal initial abundance, 3min per run
+```bash
+# NBE_f
+python run.py -cn vanilla_leptogenesis bath.K=0.1
+python run.py -cn vanilla_leptogenesis bath.K=0.1 model.thermal_ic=true
+
+# NBE_mu
+python run.py -cn vanilla_leptogenesis bath.K=0.1 model.variant=eq_mu evolution.cfl_guard=null evolution.error_norm.rtol=1e-2
+python run.py -cn vanilla_leptogenesis bath.K=0.1 model.variant=eq_mu evolution.cfl_guard=null evolution.error_norm.rtol=1e-2 model.thermal_ic=true
+
+# Repeat for bath.K=10
+```
+
+NBE2 Figure 14: Conditioned on K, 49min per run
+```bash
+# NBE_f
+python run.py -cn vanilla_leptogenesis_cond
+python run.py -cn vanilla_leptogenesis_cond model.thermal_ic=true asymmetry.unit_power=0
+
+# NBE_mu
+python run.py -cn vanilla_leptogenesis_cond model.variant=eq_mu evolution.cfl_guard=null evolution.error_norm.rtol=1e-2
+python run.py -cn vanilla_leptogenesis_cond model.variant=eq_mu evolution.cfl_guard=null evolution.error_norm.rtol=1e-2 model.thermal_ic=true asymmetry.unit_power=0
+```
+
+### 9) Sub-threshold annihilation
+
+NBE2 Figure 15: 7min per unconditional run, 1.8h for the conditional run
+```bash
+python run.py -cn subthreshold model.r=0.90
+# Repeat for model.r=0.91, 0.92, ..., 1.20
+
+python run.py -cn subthreshold_cond
+```
+
+### 10) Co-SIMP dark matter
+
+NBE2 Figure 16: 9min per run
+```bash
+python run.py -cn cosimp run_name=f
+python run.py -cn cosimp run_name=muT model.variant=eq_muT
+python run.py -cn cosimp run_name=mu model.variant=eq_mu
+
+# right: distribution functions
+python -m experiments.cosimp.export_spectra runs/cosimp/f runs/cosimp/muT runs/cosimp/mu runs/cosimp/spectra.npz
+```
+
+### 11) Semiproduction
+
+NBE2 Figure 17: 5min per run
+```bash
+python run.py -cn semiproduction run_name=f
+python run.py -cn semiproduction model.variant=eq_muT
+python run.py -cn semiproduction model.variant=eq_mu
+python run.py -cn semiproduction model.variant=eq_mu model.mb_partners=true
+
+# right: distribution functions
+python -m experiments.semiproduction.export_spectra runs/semiproduction/f runs/semiproduction/spectra.npz
+```
+
+NBE2 Figure 18: Conditioned on the dark matter mass and the transformation coupling, 34min
+```bash
+python run.py -cn semiproduction_cond
+```
+
+### 12) Coscattering
+
+NBE2 Figure 19 left: Simplified treatment, 12min per run
+```bash
+SIMPLIFIED="model.x_end=400 model.g2=0.65 model.boson_channels=false model.top_channels=false model.annihilation=s_wave model.psi2_split=false"
+python run.py -cn coscattering $SIMPLIFIED
+python run.py -cn coscattering $SIMPLIFIED model.mb_partners=true
+python run.py -cn coscattering $SIMPLIFIED model.variant=eq_mu evolution.error_norm.rtol=1e-2
+```
+
+NBE2 Figure 19 right and Figure 20: Full treatment, 76min per run
+```bash
+python run.py -cn coscattering run_name=f
+python run.py -cn coscattering model.variant=eq_mu evolution.error_norm.rtol=1e-2
+python run.py -cn coscattering run_name=mu_boltzmann model.variant=eq_mu evolution.error_norm.rtol=1e-2 model.mb_partners=true
+
+# Figure 20 left: distribution functions
+python -m experiments.coscattering.export_spectra runs/coscattering/f runs/coscattering/mu_boltzmann/yields.npz runs/coscattering/spectra.npz
+```
+
+NBE2 Figure 21: Conditioned on both masses and the mixing angle, 3.6h per run
+```bash
+python run.py -cn coscattering_cond
+python run.py -cn coscattering_cond model.variant=eq_mu evolution.dlogx_min=0.001 model.mb_partners=true
+```
+
+### 13) Noble gases
+
+NBE Figure 11: Relaxation of a two-component and a four-component mixture
+```bash
+python run.py -cn noble_gas gpus=0  # 4min on a laptop CPU
+python run.py -cn noble_gas_mixture  # 3min on a laptop GPU
+```
+
+### 14) Solver diagnostics
+
+These results use the output of the runs above.
+
+- NBE2 Table 6: Steps, iterations, memory and runtime are in the logs.
+- NBE2 Figure 22: The fitting error per step is in `plots_0/telemetry.npz`.
+- NBE Figure 9 / NBE2 Figure 23: The gain from neural importance sampling is evaluated on the normalising flows, which each run saves in `states/` at about 100 time steps. NBE uses the runs `thermalisation_2to3` (left) and `neff_precision` (right). NBE2 uses `neff_precision`, `thermalisation_2to3_cond`, `neff_reheating_cond`, `coscattering` (simplified and full treatment, NBE_f), and `coscattering_cond` (NBE_f).

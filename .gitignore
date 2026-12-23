@@ -21,5 +21,6 @@ notebooks/
 *~
 *.md.backup
 
-# Data, kept out of git (figure data lives in paper/*/ on disk only)
+# Data, kept out of git except the figure data
 *.npz
+!paper/*/*.npz

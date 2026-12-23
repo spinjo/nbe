@@ -169,6 +169,15 @@ class CollisionBreakdown:
 
 
 class Bath:
+    """The species, the reactions among them, and the Hubble rate.
+
+    particles lists every species of the reactions; a reaction names its legs by their index in
+    this list. The species the march evolves come first, in the stepper's order (or the stepper
+    is given their indices), and particles[0] carries the clock value and the condition rows.
+    H comes from the species' energy density and mP, or from a clock object with
+    hubble(logx, condition) and tau(logx, condition), the comoving bath temperature; a subclass
+    with another expansion history overrides get_hubble. set_reactions takes each reaction once."""
+
     def __init__(self, particles, mP=None, mass0=None, madnis=None, clock=None):
         """H from the species' energy density and mP (mass0: the clock mass), or clock.hubble."""
         assert mP is None or clock is None, "H from mP or from a clock, not both"

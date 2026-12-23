@@ -1,4 +1,4 @@
-"""Noble gas plots: stepping.pdf, and noble_gas.npz for paper/noble_gas.py."""
+"""Noble gas plots: stepping.pdf, and noble_gas.npz for paper/noble_gas/eval.py."""
 
 import numpy as np
 

@@ -93,7 +93,7 @@ def decade_guides(ax):
 
 
 def _setpoint_tag(clock, clock_name):
-    value = f"{clock:.2e}" if isinstance(clock, float) else f"{clock}"  # detbal clocks iterations
+    value = f"{clock:.2e}" if isinstance(clock, float) else f"{clock}"  # an int is printed as it is
     return f"{clock_name} = {value}"
 
 

@@ -102,6 +102,6 @@ def run_march(
         if consecutive_holds > ev.max_holds:
             LOGGER.warning(
                 f"MARCH INCOMPLETE: {consecutive_holds} consecutive holds at logx={logx:.4f} "
-                f"({last['flag']}/{last['reason']}, dlogx={dt:.3g}); raise evolution.max_holds"
+                f"({last['flag']}/{last['reason']}, dlogx={dt:.3g}), more than evolution.max_holds"
             )
             return

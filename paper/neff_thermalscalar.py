@@ -1,19 +1,16 @@
-"""N_eff over the (m_phi, r) plane of the thermal-scalar scenario from one amortised march, against
-the measured N_eff band. Reads neff_thermalscalar/neff_thermalscalar.npz, writes
+"""N_eff over the (m_phi, r) plane of the thermal-scalar scenario from one conditional march,
+against the measured N_eff band. Reads neff_thermalscalar/neff_thermalscalar.npz, writes
 neff_thermalscalar.pdf.
 """
 
 import os
 
-import matplotlib
+import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.colors import LinearSegmentedColormap, Normalize
-from matplotlib.ticker import FixedFormatter, FixedLocator
-from style import page, use_house_style
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib.ticker import FixedFormatter, FixedLocator, NullFormatter, ScalarFormatter
+from style import page, save, use_house_style
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -41,8 +38,6 @@ FONTSIZE = 15
 BLOCK_W = 4.07
 GUTTER = (0.65, 0.33)  # right gutter holds the colorbar labels
 YLABEL_IN = 0.42
-
-
 PAGE, MARGINS = page(BLOCK_W, GUTTER)
 
 use_house_style(FONTSIZE, legend_fontsize=FONTSIZE - 2)
@@ -66,22 +61,6 @@ def _traffic(vmin, vmax):
     stops = [(v - vmin) / (vmax - vmin) for v, _ in nodes]
     colors = [c for _, c in nodes]
     return LinearSegmentedColormap.from_list("neff", list(zip(stops, colors, strict=True)))
-
-
-def load(path):
-    """{(m_phi, r): N_eff} over the plane."""
-    d = np.load(path)
-    return {
-        (round(float(a), 6), round(float(b), 6)): float(c)
-        for a, b, c in zip(d["m_phi"], d["r"], d["neff"], strict=True)
-    }
-
-
-def as_surface(points):
-    ms = sorted({m for m, _ in points})
-    rs = sorted({r for _, r in points})
-    z = np.array([[points[(m, r)] for r in rs] for m in ms])
-    return np.array(ms), np.array(rs), z
 
 
 def round_levels(vmin, vmax):
@@ -134,13 +113,13 @@ def axes_style(ax, ms, rs):
     ax.set_yticks(np.arange(R_AXIS_MIN, rs[-1] + 1e-9, 0.1))
     ax.set_xlabel(XLABEL)
     ax.set_ylabel(YLABEL)
-    ax.xaxis.set_major_formatter(matplotlib.ticker.ScalarFormatter())
-    ax.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+    ax.xaxis.set_major_formatter(ScalarFormatter())
+    ax.xaxis.set_minor_formatter(NullFormatter())
     ax.set_xticks([2, 3, 5, 10, 20])
 
 
-def draw(surface, pdf):
-    ms, rs, z = as_surface(surface)
+def draw(d, pdf):
+    ms, rs, z = d["m_phi"], d["r"], d["neff"]  # z on (m_phi, r)
 
     fig, ax = plt.subplots(figsize=PAGE)
     vmin, vmax = CB_RANGE
@@ -173,13 +152,14 @@ def draw(surface, pdf):
     axes_style(ax, ms, rs)
     fig.subplots_adjust(**MARGINS)
     place_ylabel(fig, ax)
-    pdf.savefig(fig)
-    plt.close(fig)
+    save(fig, pdf, MARGINS)
 
 
 def main():
-    with PdfPages(os.path.join(HERE, "neff_thermalscalar.pdf")) as pdf:
-        draw(load(os.path.join(HERE, "neff_thermalscalar", "neff_thermalscalar.npz")), pdf)
+    with PdfPages(
+        os.path.join(HERE, "neff_thermalscalar.pdf"), metadata={"CreationDate": None}
+    ) as pdf:
+        draw(np.load(os.path.join(HERE, "neff_thermalscalar", "neff_thermalscalar.npz")), pdf)
 
 
 if __name__ == "__main__":

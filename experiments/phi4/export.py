@@ -1,4 +1,4 @@
-"""phi4's mixture.npz: the pretrained boundary fit, read by paper/equilibrium.py."""
+"""phi4's mixture.npz: the pretrained boundary fit, read by paper/equilibrium/eval.py."""
 
 import json
 

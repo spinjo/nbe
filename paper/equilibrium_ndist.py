@@ -4,23 +4,19 @@ per case. Reads equilibrium_ndist/, writes equilibrium_ndist.pdf.
 
 import os
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
-import numpy as np  # noqa: E402
-from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
-from matplotlib.ticker import MaxNLocator  # noqa: E402
-from style import save, use_house_style  # noqa: E402
+import matplotlib.pyplot as plt
+import numpy as np
+from matplotlib.backends.backend_pdf import PdfPages
+from matplotlib.ticker import MaxNLocator
+from style import save, use_house_style
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CASES = (
-    ("boson_m0", r"boson, $m/T = 0$"),
-    ("boson_m1", r"boson, $m/T = 1$"),
-    ("fermion_m0", r"fermion, $m/T = 0$"),
-    ("fermion_m1", r"fermion, $m/T = 1$"),
+    ("boson_m0", r"Boson, $m/T = 0$"),
+    ("boson_m1", r"Boson, $m/T = 1$"),
+    ("fermion_m0", r"Fermion, $m/T = 0$"),
+    ("fermion_m1", r"Fermion, $m/T = 1$"),
 )
-N_DIST = (3, 5, 10, 50)
 CMAP = "Blues"
 CMAP_RANGE = (0.42, 0.95)
 XLIM = (0.0, 12.0)
@@ -49,18 +45,9 @@ def _colors(n):
 
 
 def load_case(npz_dir, name, label):
-    fits = []
-    for n in N_DIST:
-        mix = np.load(os.path.join(npz_dir, f"{name}.n{n}.mixture.npz"))
-        fits.append(
-            dict(
-                n_dist=n,
-                y=mix["y"],
-                g=mix["g_learned"],
-                g_target=mix["g_true"],
-            )
-        )
-    return dict(name=name, label=label, fits=fits)
+    d = np.load(os.path.join(npz_dir, f"{name}.npz"))
+    fits = [dict(n_dist=n, h=h) for n, h in zip(d["n_dist"], d["h"], strict=True)]
+    return dict(label=label, y=d["y"], h_target=d["h_target"], fits=fits)
 
 
 def plot_case(case, file):
@@ -72,15 +59,14 @@ def plot_case(case, file):
         height_ratios=[3, 1],
         gridspec_kw={"hspace": 0.0},
     )
-    ref = case["fits"][0]
-    ax.plot(ref["y"], ref["g_target"], label=case["label"], **TARGET_STYLE)
+    ax.plot(case["y"], case["h_target"], label=case["label"], **TARGET_STYLE)
     for f, color in zip(case["fits"], _colors(len(case["fits"])), strict=True):
-        ax.plot(f["y"], f["g"], color=color, lw=LW, label=rf"NBE $M = {f['n_dist']}$", zorder=3)
-        ax_dev.plot(f["y"], np.abs(f["g"] / f["g_target"] - 1.0), color=color, lw=LW)
+        ax.plot(case["y"], f["h"], color=color, lw=LW, label=rf"NBE $M = {f['n_dist']}$", zorder=3)
+        ax_dev.plot(case["y"], np.abs(f["h"] / case["h_target"] - 1.0), color=color, lw=LW)
 
     ax.set_xlim(*XLIM)
     ax.set_ylim(*TOP_YLIM)
-    ax.set_ylabel(r"$g(y) = y^2 f(y)$")
+    ax.set_ylabel(r"$h(y) = y^2 f(y)$")
     ax.yaxis.set_major_locator(MaxNLocator(nbins=4, prune="lower"))
     ax.legend(
         loc="upper right",
@@ -95,7 +81,7 @@ def plot_case(case, file):
     ax_dev.set_yscale("log")
     ax_dev.set_ylim(*DEV_YLIM)
     ax_dev.set_xlabel(XLABEL)
-    ax_dev.set_ylabel(r"$|g / g_\mathrm{target} - 1|$")
+    ax_dev.set_ylabel(r"$|h / h_\mathrm{target} - 1|$")
     ax_dev.set_yticks(
         DEV_YREF,
         labels=[rf"$10^{{{round(np.log10(v))}}}$" if v in DEV_YLABELED else "" for v in DEV_YREF],
@@ -111,7 +97,9 @@ def plot_case(case, file):
 
 def main():
     npz_dir = os.path.join(HERE, "equilibrium_ndist")
-    with PdfPages(os.path.join(HERE, "equilibrium_ndist.pdf")) as file:
+    with PdfPages(
+        os.path.join(HERE, "equilibrium_ndist.pdf"), metadata={"CreationDate": None}
+    ) as file:
         for spec in CASES:
             plot_case(load_case(npz_dir, *spec), file)
 

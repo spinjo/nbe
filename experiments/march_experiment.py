@@ -17,7 +17,7 @@ from experiments.eval_utils import (
 )
 from experiments.logger import LOGGER
 from experiments.march import run_march
-from experiments.plots import plot_eval_xdependence
+from experiments.plots import plot_common, plot_eval_xdependence
 from experiments.pretrain import enforce_pretrain_gate, madnis_pretrain
 from experiments.telemetry import StepRecorder, Telemetry
 from nbe.condition import LogAxis
@@ -106,6 +106,7 @@ class MarchingExperiment(BaseExperiment):
     CLOCK_LABEL = r"$x$ (freeze-out clock)"
     LOG_CLOCK = True  # the reported clock is x = exp(logx); False -> logx itself (the box's t)
     RELIC_METER = True  # n/n_eq telemetry curve
+    _train_plotter = staticmethod(plot_common)  # run plots; an experiment adds its own pages
     _eval_plotter = staticmethod(plot_eval_xdependence)
 
     def _make_bath(self, particles, **extra):
@@ -117,6 +118,12 @@ class MarchingExperiment(BaseExperiment):
     def _init_march(self):
         """The stepping scaffold every marching experiment shares; call from init_physics_post."""
         self.logx0, self.logx_max = self._clock_range()
+        ips = self._marched_ips() or range(len(self._marched()))
+        for j, (particle, ip) in enumerate(zip(self._marched(), ips, strict=True)):
+            assert ip is None or self.bath.particles[ip] is particle, (
+                f"marched species {j} is not species {ip} of the bath: list the evolved species "
+                "first and in the same order, or override _marched_ips"
+            )
         record_flows = self.cfg.save_trajectory and self.cfg.save_madnis_trajectory
         self.trajectory = ParameterTrajectory(
             torch.nn.ModuleList(self._trajectory_modules()),

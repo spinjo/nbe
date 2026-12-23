@@ -22,7 +22,7 @@ def _relic_pages(file, plot_dict):
 def train_plotter(cfg, plot_path, plot_dict):
     plot_common(cfg, plot_path, plot_dict, extra_pages=_relic_pages)
     if plot_dict.get("boundary"):
-        # the data sibling of mixture.pdf; paper/equilibrium.py reads it
+        # the data sibling of mixture.pdf; paper/equilibrium/eval.py reads it
         np.savez_compressed(f"{plot_path}/mixture.npz", **plot_dict["boundary"])
     plot_setpoints(
         plot_path,

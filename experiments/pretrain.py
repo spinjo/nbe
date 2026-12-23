@@ -71,8 +71,6 @@ def enforce_pretrain_gate(exp, evaluate, retrain):
                     )
             retrain()
         elif pre.gate_strict:
-            raise RuntimeError(
-                f"{msg}, refusing to march (set pretrain.gate_strict=false to march anyway)"
-            )
+            raise RuntimeError(f"{msg}, refusing to march (pretrain.gate_strict)")
         else:
             LOGGER.warning(f"{msg}, marching anyway (pretrain.gate_strict=false)")

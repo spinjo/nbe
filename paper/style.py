@@ -7,7 +7,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 FONTSIZE = 15
 
-# best_collision.py and best_evolution.py are set side by side, so they share a page.
+# thermalisation_collision.py and thermalisation_evolution.py are set side by side: one page size
 STACK_PAGE = (5.5, 4.55)
 STACK_MARGINS = dict(left=0.185, right=0.98, top=0.96, bottom=0.15)
 STACK_HEIGHTS = (2.6, 1, 1)
@@ -16,6 +16,16 @@ STACK_HEIGHTS = (2.6, 1, 1)
 # height and the vertical gutters; only the axes width differs.
 AXES_H = 2.94
 PAD_V = (0.19, 0.68)
+
+LEGEND = dict(
+    frameon=False,
+    handlelength=1.6,
+    handletextpad=0.4,
+    labelspacing=0.25,
+    borderpad=0.2,
+    borderaxespad=0.6,
+)
+GRID_LINE = dict(color="k", alpha=0.2, lw=0.8)
 
 
 def use_house_style(fontsize=FONTSIZE, legend_fontsize=None):
@@ -41,6 +51,12 @@ def use_house_style(fontsize=FONTSIZE, legend_fontsize=None):
             "ytick.major.size": 4,
         }
     )
+
+
+def grid(ax, axis="both"):
+    """Thin lines at the major ticks, behind everything drawn."""
+    ax.set_axisbelow(True)
+    ax.grid(axis=axis, which="major", **GRID_LINE)
 
 
 def page(axes_w, gutter):
