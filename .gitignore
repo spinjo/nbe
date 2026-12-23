@@ -21,6 +21,9 @@ notebooks/
 *~
 *.md.backup
 
+# Local folders of coding agents
+.claude/
+
 # Data, kept out of git except the figure data
 *.npz
 !paper/*/*.npz

@@ -39,7 +39,7 @@ Comments:
 - Runs are not seeded by default. We use a single run with `seed=0`, or `seed=0`, `seed=1`, ... where several seeds are mentioned.
 - `_cond` configs train one network conditioned on model parameters, i.e. they cover a parameter scan with a single run.
 - The dark matter and leptogenesis configs select the distribution function with `model.variant`: `learned` is NBE_f (default), `eq_mu` is NBE_mu, and `eq_muT` is NBE_mu,T. Some NBE_mu runs use different time stepping settings than NBE_f.
-- Runs use the GPU if there is one; use `gpus=0` to run on the CPU.
+- Runs use the GPU if there is one; use `gpus=0` to run on the CPU. CPU runs are fastest with a few threads, e.g. `OMP_NUM_THREADS=4`; the default of one thread per core can be several times slower.
 
 ### 2) Equilibrium distributions
 

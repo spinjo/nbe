@@ -16,6 +16,21 @@ A complete explanation on how to reproduce the results of our papers is availabl
 - setting up the code
 - the runs behind each figure and table, and their compute cost
 
+## Computing your own model
+
+The repository is prepared for coding agents. After the [setup](REPRODUCE.md#1-setup-environment), open it in an agent and describe the calculation, for example "Implement the model of arXiv:xxxx.xxxxx as a new experiment and reproduce its Figure 3". The agent works from two sources, which are written for human readers as well:
+
+- [AGENTS.md](AGENTS.md): the layout, the vocabulary, the commands and the rules of the code
+- the skill [new-experiment](.agents/skills/new-experiment/SKILL.md): how to map a model onto the code, how to check and tune a run, and the known limitations of the method
+
+`experiments/template/` with `config/template.yaml` is the minimal experiment to start from.
+
+Both sources follow open formats, [AGENTS.md](https://agents.md) and [Agent Skills](https://agentskills.io). `AGENTS.md` points to the skill, so an agent that reads `AGENTS.md` needs no further setup. An agent that lists skills from a folder of its own also shows the skill there once that folder links to it, for example for Claude Code
+```bash
+mkdir -p .claude/skills
+ln -s ../../.agents/skills/new-experiment .claude/skills/new-experiment
+```
+
 ## Citation
 
 If you find this code useful in your research, please cite our paper
