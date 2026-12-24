@@ -13,7 +13,7 @@ section before changing anything in `nbe/`.
 
 - **NBE1**: "Neural Boltzmann Equations", arXiv:2608.23022. Introduces the method and applies it
   to N_eff in the Standard Model.
-- **NBE2**: "A universal Boltzmann solver for the early Universe", arXiv:TODO. The complete
+- **NBE2**: "A universal Boltzmann solver for the early Universe", arXiv:2612.37781. The complete
   description of the method (Sec. 2), eight applications in neutrino decoupling, leptogenesis and
   dark matter production (Secs. 3-5), and the practical experience with it: precision and runtime,
   physics-dependent options, conditional training, limitations (Sec. 6), hyperparameters (App. B).

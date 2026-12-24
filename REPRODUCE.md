@@ -3,7 +3,7 @@
 This file lists the commands behind the results of our papers. Figure, table and equation numbers refer to
 
 - **NBE1**: Neural Boltzmann Equations, [arXiv:2608.23022](https://arxiv.org/abs/2608.23022)
-- **NBE2**: A universal Boltzmann solver for the early Universe, [arXiv:TODO](https://arxiv.org/abs/TODO)
+- **NBE2**: A universal Boltzmann solver for the early Universe, [arXiv:2612.37781](https://arxiv.org/abs/2612.37781)
 
 Run all commands from the repository root, in bash. Runtimes are for one NVIDIA A30 GPU unless stated otherwise. Curves taken from the literature or from other codes are not covered, and neither are analytic curves (NBE1 Figure 5; NBE2 Figure 2 top left and Figure 8).
 

@@ -7,7 +7,7 @@
 [![ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 
 [![arXiv](http://img.shields.io/badge/paper-arxiv.2608.23022-B31B1B.svg)](https://arxiv.org/abs/2608.23022)
-[![arXiv](http://img.shields.io/badge/paper-arxiv.TODO-B31B1B.svg)](https://arxiv.org/abs/TODO)
+[![arXiv](http://img.shields.io/badge/paper-arxiv.2612.37781-B31B1B.svg)](https://arxiv.org/abs/2612.37781)
 
 </div>
 
@@ -48,10 +48,10 @@ If you find this code useful in your research, please cite our papers
     year = "2026"
 }
 
-@article{Shergold:2026nbe,
+@article{Shergold:2026lyo,
     author = "Shergold, Jack D. and Spinner, Jonas",
     title = "{A universal Boltzmann solver for the early Universe}",
-    eprint = "TODO",
+    eprint = "2612.37781",
     archivePrefix = "arXiv",
     primaryClass = "hep-ph",
     month = "12",

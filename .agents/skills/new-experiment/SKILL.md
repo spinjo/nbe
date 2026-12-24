@@ -10,7 +10,7 @@ an entry in `run.py`. `experiments/template/` with `config/template.yaml` is a c
 experiment, made to be copied. `AGENTS.md` at the repository root holds the rules for every
 change, the commands, the hardware advice and the vocabulary used below (march, pretrain, gate,
 pin, backward, conditional, unconditional). The method is described in NBE1 (arXiv:2608.23022)
-and NBE2 (arXiv:TODO).
+and NBE2 (arXiv:2612.37781).
 
 Two more terms are used throughout. The **window** is the range of the clock that a run covers,
 from `evolution.logx_min` to `evolution.logx_max`. The **backward keys** are
